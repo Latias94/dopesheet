@@ -1,8 +1,25 @@
-//! Monotonic 2D cubic Bezier F-Curve math, `AutoClamped` / segmented `AutoSmoothC2` tangents,
+//! Monotonic 2D cubic Bezier F-Curve math, automatic tangents and continuous acceleration,
 //! easing functions, `i128` extrapolation, De Casteljau breakdown, and quaternion/Euler manifolds (ADR-0002).
 
 use crate::error::{CoreError, Result};
-use crate::time::{Tick, TickReal};
+mod bezier;
+mod easing;
+mod extrap;
+mod rotation;
+mod tangent;
+
+pub use bezier::{
+    BreakdownSpan, bezier_parameter_at_real, correct_bezpart_span, cubic_inflections,
+    de_casteljau_split_at_u, eval_span_at_real, insert_breakdown_span, span_value_bounds,
+    span_value_bounds_subinterval,
+};
+pub use easing::eval_easing;
+pub use extrap::{ExtrapolationMap, extrapolation_endpoint_slope, map_extrapolation};
+pub use rotation::{
+    euler_to_quat, euler_unroll_filter, eval_quat_edge, normalize_quat, quat_conj, quat_dot,
+    quat_exp, quat_log, quat_mul, quat_slerp, quat_squad_inner_tangent, quat_to_euler,
+};
+pub use tangent::{TangentScratch, recalc_tangents_with_scratch};
 
 /// Segment interpolation mode (orthogonal to [`TangentMode`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -140,7 +157,7 @@ pub enum QuatInterp {
     Squad,
 }
 
-/// Intrinsic/extrinsic Euler rotation sequence for `ChannelGroup::Euler`.
+/// Order of fixed-axis rotations for `ChannelGroup::Euler`. Axes are applied in the listed order.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EulerOrder {
@@ -169,85 +186,5 @@ pub struct SpanValueBounds {
     pub max_v: f64,
 }
 
-/// Clamps both Bezier handles independently to `[0, dt_span]` scaling `(dt, dv)` isotropically (Wave 1B).
-#[inline]
-pub fn correct_bezpart_span(
-    dt_span: f64,
-    out_handle: (f64, f64),
-    in_handle: (f64, f64),
-) -> ((f64, f64), (f64, f64)) {
-    let mut a = (out_handle.0.max(0.0), out_handle.1);
-    if a.0 > dt_span && a.0 > 0.0 {
-        let fac = dt_span / a.0;
-        a.0 = dt_span;
-        a.1 *= fac;
-    }
-    let mut b = (in_handle.0.min(0.0), in_handle.1);
-    let len_b = -b.0;
-    if len_b > dt_span && len_b > 0.0 {
-        let fac = dt_span / len_b;
-        b.0 = -dt_span;
-        b.1 *= fac;
-    }
-    (a, b)
-}
-
-/// Evaluates a single span `[t0, t1]` at `eval_t` using explicit `(left_out_val, right_in_val)` (Wave 1B replaces stub).
-pub fn eval_span_at_real(
-    t0: Tick,
-    left_out_val: f64,
-    left_tangent: &KeyTangent,
-    t1: Tick,
-    right_in_val: f64,
-    right_tangent: &KeyTangent,
-    eval_t: TickReal,
-) -> f64 {
-    let _ = right_tangent;
-    let span = t1.diff_i128(t0) as f64;
-    if span <= 0.0 {
-        return left_out_val;
-    }
-    let s = (eval_t.diff_f64(TickReal::from_tick(t0)) / span).clamp(0.0, 1.0);
-    match left_tangent.interpolation {
-        Interpolation::Constant => left_out_val,
-        Interpolation::Linear | Interpolation::CubicBezier | Interpolation::Easing(_) => {
-            left_out_val + (right_in_val - left_out_val) * s
-        }
-    }
-}
-
-/// Computes exact vertical `(min_v, max_v)` of a span including cubic interior extrema (Wave 1B replaces stub).
-pub fn span_value_bounds(
-    t0: Tick,
-    left_out_val: f64,
-    left_tangent: &KeyTangent,
-    t1: Tick,
-    right_in_val: f64,
-    right_tangent: &KeyTangent,
-) -> SpanValueBounds {
-    let dt = (t1.diff_i128(t0) as f64).max(0.0);
-    let (a, b) = correct_bezpart_span(
-        dt,
-        (left_tangent.out_dt, left_tangent.out_dv),
-        (right_tangent.in_dt, right_tangent.in_dv),
-    );
-    let c1 = left_out_val + a.1;
-    let c2 = right_in_val + b.1;
-    SpanValueBounds {
-        min_v: left_out_val.min(right_in_val).min(c1).min(c2),
-        max_v: left_out_val.max(right_in_val).max(c1).max(c2),
-    }
-}
-
-/// Validates and unit-normalizes a finite non-zero quaternion `[x, y, z, w]`.
-pub fn normalize_quat(q: [f64; 4]) -> Result<[f64; 4]> {
-    if !q.iter().all(|c| c.is_finite()) {
-        return Err(CoreError::InvalidQuaternion);
-    }
-    let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    if !norm_sq.is_finite() || norm_sq <= 1e-24 {
-        return Err(CoreError::InvalidQuaternion);
-    }
-    let inv = 1.0 / libm::sqrt(norm_sq);
-    Ok([q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv])
-}
+#[cfg(test)]
+mod tests;
