@@ -1,0 +1,754 @@
+use core::fmt::Write as _;
+
+use dear_imgui_rs::{Color, DrawFlags, DrawListMut, Ui};
+use dopesheet::PayloadId;
+use dopesheet::curve::Interpolation;
+use dopesheet::model::TimelineDoc;
+use dopesheet::time::ruler::TickTier;
+use dopesheet::view::{TimelineViewSnapshot, Viewport2D, VisibleCurveSegment, YAxisMode};
+
+use crate::format::{append_unit, format_axis_value, format_grid_label};
+use crate::theme::alpha;
+use crate::{StackLabel, TimelineTheme};
+
+pub(crate) type PayloadLabel = fn(PayloadId) -> Option<&'static str>;
+
+/// Draws an already projected snapshot into a Dear `ImGui` draw list.
+/// `canvas_origin` is the screen position corresponding to snapshot pixel `(0, 0)`.
+/// The viewport and document must match the snapshot's projection.
+pub fn render_snapshot_to_draw_list(
+    ui: &Ui,
+    draw_list: &DrawListMut<'_>,
+    canvas_origin: [f32; 2],
+    viewport: &Viewport2D,
+    doc: &TimelineDoc,
+    snapshot: &TimelineViewSnapshot,
+    theme: &TimelineTheme,
+) {
+    Canvas {
+        draw: draw_list,
+        origin: canvas_origin,
+        theme,
+    }
+    .render(ui, viewport, doc, snapshot, None);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Canvas<'a, 'ui> {
+    pub draw: &'a DrawListMut<'ui>,
+    pub origin: [f32; 2],
+    pub theme: &'a TimelineTheme,
+}
+
+impl Canvas<'_, '_> {
+    pub(crate) fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [self.origin[0] + x, self.origin[1] + y]
+    }
+
+    pub(crate) fn fill(self, min: [f32; 2], max: [f32; 2], color: Color, radius: f32) {
+        self.draw
+            .add_rect(self.point(min), self.point(max), color)
+            .filled(true)
+            .rounding(radius)
+            .build();
+    }
+
+    fn outline(self, min: [f32; 2], max: [f32; 2], color: Color, radius: f32) {
+        self.draw
+            .add_rect(self.point(min), self.point(max), color)
+            .rounding(radius)
+            .build();
+    }
+
+    pub(crate) fn line(self, a: [f32; 2], b: [f32; 2], color: Color, width: f32) {
+        self.draw
+            .add_line(self.point(a), self.point(b), color)
+            .thickness(width)
+            .build();
+    }
+
+    pub(crate) fn text(self, p: [f32; 2], color: Color, text: impl AsRef<str>) {
+        self.draw.add_text(self.point(p), color, text);
+    }
+
+    pub(crate) fn render(
+        self,
+        ui: &Ui,
+        viewport: &Viewport2D,
+        doc: &TimelineDoc,
+        snapshot: &TimelineViewSnapshot,
+        payload_label: Option<PayloadLabel>,
+    ) {
+        let (w, h) = viewport.canvas_px;
+        if viewport.validate().is_err() || !self.origin.into_iter().all(f32::is_finite) {
+            return;
+        }
+        let _clip = self
+            .draw
+            .push_clip_rect(self.origin, self.point([w, h]), true);
+        self.fill([0.0, 0.0], [w, h], self.theme.canvas, 0.0);
+        if snapshot.identity.is_none() {
+            return;
+        }
+        let ruler = viewport.layout.ruler_height_px.min(h);
+        let panes = viewport.pane_y_ranges();
+        if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
+            let _pane =
+                self.draw
+                    .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
+            for row in &snapshot.visible_rows {
+                let color = self.theme.row_color(
+                    *row,
+                    viewport.layout.row_height_px,
+                    ruler,
+                    viewport.scroll_y_px,
+                );
+                self.fill(
+                    [0.0, row.row_y_px],
+                    [w, row.row_y_px + row.height_px],
+                    color,
+                    0.0,
+                );
+                self.line(
+                    [0.0, row.row_y_px + row.height_px],
+                    [w, row.row_y_px + row.height_px],
+                    alpha(self.theme.border, 0.55),
+                    1.0,
+                );
+            }
+        }
+        if let Some((x0, x1)) = snapshot.loop_range_x_px {
+            self.fill([x0, ruler], [x1, h], alpha(self.theme.snap, 0.055), 0.0);
+        }
+        self.ruler(ui, viewport, doc, snapshot);
+        if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
+            let _pane =
+                self.draw
+                    .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
+            self.dopesheet(
+                ui,
+                doc,
+                snapshot,
+                viewport.layout.row_height_px,
+                payload_label,
+            );
+        }
+        if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
+            let _pane =
+                self.draw
+                    .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
+            self.axis_grid(w, top, bottom, snapshot);
+            self.curves(snapshot);
+            self.graph_controls(snapshot);
+            self.axis_labels(ui, w, top, bottom, snapshot);
+            if panes.dopesheet.is_some() {
+                self.line([0.0, top], [w, top], self.theme.border, 1.0);
+                self.badge(ui, [10.0, top + 8.0], "GRAPH EDITOR");
+            }
+        }
+        self.overlays(viewport, snapshot);
+    }
+
+    fn ruler(
+        self,
+        ui: &Ui,
+        viewport: &Viewport2D,
+        doc: &TimelineDoc,
+        snapshot: &TimelineViewSnapshot,
+    ) {
+        let (w, h) = viewport.canvas_px;
+        let top = viewport.layout.ruler_height_px.min(h);
+        self.fill([0.0, 0.0], [w, top], self.theme.header, 0.0);
+        self.line([0.0, top], [w, top], self.theme.border, 1.0);
+        let text_height = ui.text_line_height();
+        if top >= text_height * 2.0 + 12.0 {
+            let label = if viewport.pane_y_ranges().dopesheet.is_some() {
+                "DOPE SHEET"
+            } else {
+                "GRAPH EDITOR"
+            };
+            self.text([10.0, 5.0], self.theme.muted_text, label);
+        }
+        if let Some((x0, x1)) = snapshot.loop_range_x_px {
+            self.fill(
+                [x0, (top - 3.0).max(0.0)],
+                [x1, top],
+                alpha(self.theme.snap, 0.65),
+                0.0,
+            );
+        }
+        let mut grid_label = StackLabel::<64>::new();
+        let mut last_end = 0.0;
+        let mut major = snapshot
+            .ruler_ticks
+            .iter()
+            .filter(|tick| tick.tier == TickTier::Big && tick.label_alpha > 0.2)
+            .peekable();
+        for tick in &snapshot.ruler_ticks {
+            let x = tick.x_px;
+            let (length, strength) = match tick.tier {
+                TickTier::Small => (4.0, 0.24),
+                TickTier::Medium => (7.0, 0.39),
+                TickTier::Big => (11.0, 0.70),
+            };
+            self.line(
+                [x, top],
+                [x, h],
+                alpha(self.theme.grid, strength * tick.line_strength),
+                1.0,
+            );
+            self.line(
+                [x, (top - length).max(0.0)],
+                [x, top],
+                alpha(self.theme.muted_text, strength * tick.line_strength),
+                1.0,
+            );
+            while major.peek().is_some_and(|next| next.x_px <= x) {
+                major.next();
+            }
+            if tick.label_alpha <= 0.2 || top < text_height + 10.0 {
+                continue;
+            }
+            format_grid_label(doc.timebase(), tick.label, &mut grid_label);
+            let label_x = x + 5.0;
+            let label_width = ui.calc_text_size(grid_label.as_str())[0];
+            let next_major = major.peek().map_or(w, |next| next.x_px);
+            if label_x >= last_end
+                && label_x + label_width <= w
+                && (tick.tier == TickTier::Big || label_x + label_width + 5.0 < next_major)
+            {
+                self.text(
+                    [label_x, top - text_height - 8.0],
+                    alpha(self.theme.text, tick.label_alpha),
+                    &grid_label,
+                );
+                last_end = label_x + label_width + 10.0;
+            }
+        }
+    }
+
+    fn dopesheet(
+        self,
+        ui: &Ui,
+        doc: &TimelineDoc,
+        snapshot: &TimelineViewSnapshot,
+        row_height: f32,
+        payload_label: Option<PayloadLabel>,
+    ) {
+        let theme = self.theme;
+        for span in &snapshot.density_spans {
+            self.fill(
+                [span.min_x_px, span.row_y_px - 5.0],
+                [span.max_x_px, span.row_y_px + 5.0],
+                alpha(
+                    theme.curve(span.track_id.index()),
+                    0.25 + 0.60 * span.normalized_density.sqrt(),
+                ),
+                0.0,
+            );
+        }
+        for key in &snapshot.summary_keys {
+            let points = diamond([key.x_px, key.row_y_px], 4.0).map(|p| self.point(p));
+            let [a, b, c, d] = points;
+            if key.all_selected {
+                self.draw.add_quad_filled(a, b, c, d, theme.playhead);
+            } else {
+                self.draw.add_quad(
+                    a,
+                    b,
+                    c,
+                    d,
+                    if key.any_selected {
+                        theme.playhead
+                    } else {
+                        theme.muted_text
+                    },
+                    1.0,
+                    DrawFlags::NONE,
+                );
+                if key.any_selected {
+                    self.draw
+                        .add_triangle(a, c, d, theme.playhead)
+                        .filled(true)
+                        .build();
+                }
+            }
+        }
+        for key in &snapshot.dopesheet_keys {
+            let color = if key.selected {
+                theme.playhead
+            } else if key.hovered {
+                theme.text
+            } else {
+                theme.curve(key.track_id.index())
+            };
+            self.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
+            if key.has_dual_value {
+                self.line(
+                    [key.x_px, key.row_y_px - 2.0],
+                    [key.x_px, key.row_y_px + 2.0],
+                    theme.canvas,
+                    1.0,
+                );
+            }
+        }
+        let mut fallback = StackLabel::<64>::new();
+        for clip in &snapshot.clips {
+            let min = [clip.x0, clip.row_y + 3.0];
+            let max = [clip.x1, clip.row_y + clip.height - 3.0];
+            if max[1] <= min[1] {
+                continue;
+            }
+            let edge = if clip.selected {
+                theme.playhead
+            } else if clip.hovered {
+                theme.text
+            } else {
+                alpha(theme.clip, 0.82)
+            };
+            self.fill(min, max, alpha(theme.clip, 0.29), 4.0);
+            self.outline(min, max, edge, 4.0);
+            let width = (max[0] - min[0] - 8.0).max(0.0);
+            if width > 10.0 {
+                let (a, b) = clip.source_uv;
+                let source_x = |u: f32| min[0] + 4.0 + width * u.clamp(0.0, 1.0);
+                let y = max[1] - 3.0;
+                self.line(
+                    [source_x(0.0), y],
+                    [source_x(1.0), y],
+                    alpha(theme.clip, 0.30),
+                    1.0,
+                );
+                self.line(
+                    [source_x(a), y],
+                    [source_x(b), y],
+                    alpha(theme.clip, 0.76),
+                    1.0,
+                );
+            }
+            if width > 20.0 {
+                let track_name = doc
+                    .track(clip.track_id)
+                    .map_or("Clip", |entry| entry.properties().name.as_str());
+                let label = doc.clip(clip.clip_id).map_or(track_name, |clip| {
+                    payload_label
+                        .and_then(|resolve| resolve(clip.payload))
+                        .unwrap_or_else(|| {
+                            fallback.clear();
+                            let _ = write!(
+                                fallback,
+                                "{} / {}",
+                                if track_name.is_empty() {
+                                    "Clip"
+                                } else {
+                                    track_name
+                                },
+                                clip.payload.0
+                            );
+                            fallback.as_str()
+                        })
+                });
+                let pad = if clip.has_warp && width > 46.0 {
+                    let x = max[0] - 13.0;
+                    let y = min[1].midpoint(max[1]);
+                    self.stroke(
+                        [
+                            [x - 3.0, y + 3.0],
+                            [x, y - 4.0],
+                            [x + 1.0, y],
+                            [x + 4.0, y - 3.0],
+                        ],
+                        theme.retime,
+                        1.25,
+                    );
+                    21.0
+                } else {
+                    2.0
+                };
+                let left_fade_end = snapshot
+                    .crossfades
+                    .iter()
+                    .filter(|fade| {
+                        fade.track_id == clip.track_id
+                            && fade.x0 <= min[0] + 1.5
+                            && fade.x1 > min[0]
+                    })
+                    .map(|fade| fade.x1)
+                    .fold(min[0], f32::max);
+                let text_left = (left_fade_end + 7.0).min(max[0] - pad);
+                if text_left < max[0] - pad - 4.0 {
+                    let _clip = self.draw.push_clip_rect(
+                        self.point([left_fade_end + 2.0, min[1]]),
+                        self.point([max[0] - pad, max[1]]),
+                        true,
+                    );
+                    self.text(
+                        [
+                            text_left,
+                            min[1].midpoint(max[1]) - ui.text_line_height() * 0.53,
+                        ],
+                        theme.text,
+                        label,
+                    );
+                }
+            }
+        }
+        for fade in &snapshot.crossfades {
+            let top = fade.row_y + 3.0;
+            let bottom = fade.row_y + fade.height - 3.0;
+            if bottom <= top {
+                continue;
+            }
+            self.fill(
+                [fade.x0, top],
+                [fade.x1, bottom],
+                alpha(theme.crossfade, 0.12),
+                2.0,
+            );
+            for inverse in [false, true] {
+                self.stroke(
+                    (0..=16).map(|step| {
+                        let u = f64::from(step) / 16.0;
+                        let weight = fade.curve.right_weight(u) as f32;
+                        let weight = if inverse { 1.0 - weight } else { weight };
+                        [
+                            (fade.x1 - fade.x0).mul_add(u as f32, fade.x0),
+                            (top - bottom).mul_add(weight, bottom),
+                        ]
+                    }),
+                    alpha(theme.crossfade, if inverse { 0.40 } else { 0.87 }),
+                    1.1,
+                );
+            }
+        }
+        for marker in &snapshot.markers {
+            let top = marker.row_y + 5.0;
+            let color = if marker.selected {
+                theme.playhead
+            } else {
+                theme.marker
+            };
+            let bottom = marker.row_y + (row_height - 5.0).max(5.0);
+            if marker.x1 > marker.x0 {
+                self.fill(
+                    [marker.x0, top],
+                    [marker.x1, bottom],
+                    alpha(color, 0.16),
+                    3.0,
+                );
+                self.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
+                self.line(
+                    [marker.x1, top],
+                    [marker.x1, bottom],
+                    alpha(color, 0.60),
+                    1.0,
+                );
+            }
+            self.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
+            self.draw
+                .add_triangle(
+                    self.point([marker.x0, top]),
+                    self.point([marker.x0 + 6.0, top]),
+                    self.point([marker.x0, top + 6.0]),
+                    color,
+                )
+                .filled(true)
+                .build();
+            if let Some(marker_doc) = doc.marker(marker.marker_id) {
+                let label = payload_label
+                    .and_then(|resolve| resolve(marker.payload))
+                    .unwrap_or(&marker_doc.label);
+                self.text([marker.x0 + 10.0, top + 2.0], color, label);
+            }
+        }
+    }
+
+    pub(crate) fn curves(self, snapshot: &TimelineViewSnapshot) {
+        for strip in &snapshot.m4_strips {
+            if let Some(points) = snapshot
+                .m4_points
+                .get(strip.point_start..strip.point_start.saturating_add(strip.point_len))
+            {
+                self.stroke(
+                    points.iter().copied(),
+                    alpha(self.theme.curve(strip.color_token), 0.81),
+                    1.15,
+                );
+            }
+        }
+        for segment in &snapshot.curve_segments {
+            let (token, selected) = match *segment {
+                VisibleCurveSegment::CubicBezier {
+                    color_token,
+                    selected,
+                    ..
+                }
+                | VisibleCurveSegment::Line {
+                    color_token,
+                    selected,
+                    ..
+                }
+                | VisibleCurveSegment::Step {
+                    color_token,
+                    selected,
+                    ..
+                }
+                | VisibleCurveSegment::Polyline {
+                    color_token,
+                    selected,
+                    ..
+                } => (color_token, selected),
+            };
+            let color = self.theme.curve(token);
+            let width = if selected { 2.6 } else { 1.8 };
+            match *segment {
+                VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
+                    self.draw
+                        .add_bezier_curve(
+                            self.point(p0),
+                            self.point(p1),
+                            self.point(p2),
+                            self.point(p3),
+                            color,
+                        )
+                        .thickness(width)
+                        .build();
+                }
+                VisibleCurveSegment::Line { p0, p1, .. } => self.line(p0, p1, color, width),
+                VisibleCurveSegment::Step { p0, p1, p2, .. } => {
+                    self.stroke([p0, p1, p2], color, width);
+                }
+                VisibleCurveSegment::Polyline {
+                    point_start,
+                    point_len,
+                    ..
+                } => {
+                    if let Some(points) = snapshot
+                        .polyline_points
+                        .get(point_start..point_start.saturating_add(point_len))
+                    {
+                        self.stroke(points.iter().copied(), color, width);
+                    }
+                }
+            }
+        }
+    }
+
+    fn graph_controls(self, snapshot: &TimelineViewSnapshot) {
+        for handle in &snapshot.tangent_handles {
+            let color = if handle.selected {
+                self.theme.playhead
+            } else {
+                self.theme.text
+            };
+            self.line(handle.knot_px, handle.handle_px, alpha(color, 0.69), 1.0);
+            self.draw
+                .add_circle(self.point(handle.handle_px), 4.0, self.theme.canvas)
+                .filled(true)
+                .build();
+            self.draw
+                .add_circle(self.point(handle.handle_px), 4.0, color)
+                .build();
+        }
+        for key in &snapshot.graph_keys {
+            let color = if key.selected {
+                self.theme.playhead
+            } else if key.hovered {
+                self.theme.text
+            } else {
+                self.theme.curve(key.track_id.index())
+            };
+            self.key(key.position_px, key.interpolation, self.theme.canvas, 5.0);
+            self.key(key.position_px, key.interpolation, color, 3.5);
+        }
+    }
+
+    fn key(self, [x, y]: [f32; 2], interpolation: Interpolation, color: Color, radius: f32) {
+        match interpolation {
+            Interpolation::Constant => self.fill(
+                [x - radius, y - radius],
+                [x + radius, y + radius],
+                color,
+                1.0,
+            ),
+            Interpolation::Easing(_) => self
+                .draw
+                .add_circle(self.point([x, y]), radius, color)
+                .filled(true)
+                .build(),
+            _ => {
+                let [top, right, bottom, left] = diamond([x, y], radius).map(|p| self.point(p));
+                self.draw.add_quad_filled(top, right, bottom, left, color);
+            }
+        }
+    }
+
+    pub(crate) fn stroke(
+        self,
+        points: impl IntoIterator<Item = [f32; 2]>,
+        color: Color,
+        width: f32,
+    ) {
+        self.draw.path_clear();
+        for point in points {
+            self.draw.path_line_to(self.point(point));
+        }
+        self.draw.path_stroke(color, width, DrawFlags::NONE);
+    }
+
+    fn axis_grid(self, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
+        for (_, fraction) in axis_ticks(snapshot, bottom - top) {
+            let y = (top - bottom).mul_add(fraction as f32, bottom);
+            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.26), 1.0);
+        }
+        let axis = &snapshot.y_axis_info;
+        if axis.min_label < 0.0 && axis.max_label > 0.0 {
+            let fraction = -axis.min_label * 0.5 / (axis.max_label * 0.5 - axis.min_label * 0.5);
+            let y = (top - bottom).mul_add(fraction as f32, bottom);
+            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.70), 1.1);
+        }
+    }
+
+    fn axis_labels(self, ui: &Ui, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
+        let mut label = StackLabel::<64>::new();
+        let axis = &snapshot.y_axis_info;
+        if axis.effective_mode == YAxisMode::Normalized {
+            let _ = label.write_str("NORMALIZED");
+        } else if let Some(unit) = axis.unit {
+            append_unit(unit, &mut label);
+        }
+        let text_height = ui.text_line_height();
+        if !label.as_str().is_empty() {
+            self.badge(
+                ui,
+                [w - ui.calc_text_size(label.as_str())[0] - 22.0, top + 8.0],
+                label.as_str(),
+            );
+        }
+        for (value, fraction) in axis_ticks(snapshot, bottom - top) {
+            let y = (top - bottom).mul_add(fraction as f32, bottom);
+            if y < top + text_height + 14.0 || y > bottom - text_height * 0.5 {
+                continue;
+            }
+            format_axis_value(value, None, &mut label);
+            let text_w = ui.calc_text_size(label.as_str())[0];
+            self.fill(
+                [w - text_w - 17.0, y - text_height * 0.5 - 1.0],
+                [w - 6.0, y + text_height * 0.5 + 1.0],
+                alpha(self.theme.canvas, 0.88),
+                3.0,
+            );
+            self.text(
+                [w - text_w - 11.0, y - text_height * 0.5],
+                self.theme.muted_text,
+                &label,
+            );
+        }
+    }
+
+    fn badge(self, ui: &Ui, p: [f32; 2], text: &str) {
+        let [w, h] = ui.calc_text_size(text);
+        self.fill(p, [p[0] + w + 12.0, p[1] + h + 6.0], self.theme.header, 4.0);
+        self.text([p[0] + 6.0, p[1] + 3.0], self.theme.muted_text, text);
+    }
+
+    fn overlays(self, viewport: &Viewport2D, snapshot: &TimelineViewSnapshot) {
+        let (w, h) = viewport.canvas_px;
+        let theme = self.theme;
+        for ghost in &snapshot.ripple_ghosts_px {
+            let top = ghost.row_y + 4.0;
+            let bottom = ghost.row_y + ghost.height - 4.0;
+            if top >= bottom {
+                continue;
+            }
+            let end = ghost.x1.min(w);
+            self.fill([ghost.x0, top], [end, bottom], alpha(theme.snap, 0.14), 3.0);
+            let mut x = ghost.x0;
+            while x < end {
+                for y in [top, bottom] {
+                    self.line(
+                        [x, y],
+                        [(x + 5.0).min(end), y],
+                        alpha(theme.snap, 0.72),
+                        1.0,
+                    );
+                }
+                x += 9.0;
+            }
+        }
+        if let Some(cage) = snapshot.retime_cage_px {
+            let (top, bottom) = cage
+                .y_range_px
+                .unwrap_or((viewport.layout.ruler_height_px, h));
+            let x0 = cage.x0.max(-8.0);
+            let x1 = cage.x1.min(w + 8.0);
+            let y0 = top.max(-8.0);
+            let y1 = bottom.min(h + 8.0);
+            if x0 <= x1 && y0 <= y1 {
+                self.fill([x0, y0], [x1, y1], alpha(theme.retime, 0.09), 0.0);
+                self.outline([x0, y0], [x1, y1], theme.retime, 0.0);
+                if (0.0..=w).contains(&cage.pivot_x_px) {
+                    self.line(
+                        [cage.pivot_x_px, y0],
+                        [cage.pivot_x_px, y1],
+                        alpha(theme.retime, 0.74),
+                        1.0,
+                    );
+                }
+                for x in [cage.x0, cage.x1] {
+                    for y in [top, bottom] {
+                        if (-4.0..=w + 4.0).contains(&x) && (-4.0..=h + 4.0).contains(&y) {
+                            self.fill([x - 3.0, y - 3.0], [x + 3.0, y + 3.0], theme.retime, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rect) = snapshot.selection_rect {
+            let a = [rect.min_x.clamp(0.0, w), rect.min_y.clamp(0.0, h)];
+            let b = [rect.max_x.clamp(0.0, w), rect.max_y.clamp(0.0, h)];
+            self.fill(a, b, theme.marquee, 1.0);
+            self.outline(a, b, alpha(theme.clip, 0.9), 1.0);
+        }
+        for guide in &snapshot.snap_guides_px {
+            self.line([guide.x_px, 0.0], [guide.x_px, h], theme.snap, 1.0);
+        }
+        let x = snapshot.playhead_x_px;
+        if (0.0..=w).contains(&x) {
+            self.line([x, 0.0], [x, h], theme.playhead, 1.0);
+            if viewport.layout.ruler_height_px >= 12.0 {
+                self.fill([x - 6.0, 0.0], [x + 6.0, 7.0], theme.playhead, 2.0);
+                self.draw
+                    .add_triangle(
+                        self.point([x - 6.0, 6.0]),
+                        self.point([x + 6.0, 6.0]),
+                        self.point([x, 12.0]),
+                        theme.playhead,
+                    )
+                    .filled(true)
+                    .build();
+            }
+        }
+    }
+}
+
+fn diamond([x, y]: [f32; 2], radius: f32) -> [[f32; 2]; 4] {
+    [
+        [x, y - radius],
+        [x + radius, y],
+        [x, y + radius],
+        [x - radius, y],
+    ]
+}
+
+fn axis_ticks(snapshot: &TimelineViewSnapshot, height: f32) -> impl Iterator<Item = (f64, f64)> {
+    let axis = &snapshot.y_axis_info;
+    let min = axis.min_label;
+    let max = axis.max_label;
+    let half = (height / 96.0).round().clamp(1.0, 5.0) as u32;
+    let count = half * 2;
+    (0..=count).map(move |i| {
+        let fraction = f64::from(i) / f64::from(count);
+        (min * (1.0 - fraction) + max * fraction, fraction)
+    })
+}

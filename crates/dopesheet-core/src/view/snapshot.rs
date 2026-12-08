@@ -154,6 +154,17 @@ pub struct VisibleTangentHandle {
     pub hovered: bool,
 }
 
+/// An authored key projected onto the graph axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleGraphKey {
+    pub track_id: TrackId,
+    pub key_id: KeyId,
+    pub position_px: [f32; 2],
+    pub interpolation: Interpolation,
+    pub selected: bool,
+    pub hovered: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleClip {
     pub clip_id: ClipId,
@@ -249,6 +260,7 @@ pub struct TimelineViewSnapshot {
     pub polyline_points: Vec<[f32; 2]>,
     pub m4_strips: Vec<VisibleM4Strip>,
     pub m4_points: Vec<[f32; 2]>,
+    pub graph_keys: Vec<VisibleGraphKey>,
     pub tangent_handles: Vec<VisibleTangentHandle>,
     pub clips: Vec<VisibleClip>,
     pub crossfades: Vec<VisibleCrossfade>,
@@ -281,6 +293,7 @@ impl TimelineViewSnapshot {
         self.polyline_points.clear();
         self.m4_strips.clear();
         self.m4_points.clear();
+        self.graph_keys.clear();
         self.tangent_handles.clear();
         self.clips.clear();
         self.crossfades.clear();

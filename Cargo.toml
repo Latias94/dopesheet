@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/dopesheet-core",
     "crates/dopesheet",
+    "crates/dopesheet-imgui",
 ]
 exclude = [
     "repo-ref",

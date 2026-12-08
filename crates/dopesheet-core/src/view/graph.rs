@@ -13,7 +13,7 @@ use super::bezier_clip::{self, Cubic, CurveStyle, PixelRect, Point, PolylineWrit
 use super::snapshot::{ProjectionInput, finite_pixel};
 use super::{
     TangentSide, TimelineViewSnapshot, TrackNormalizationRange, VisibleCurveSegment,
-    VisibleTangentHandle, YAxisMode,
+    VisibleGraphKey, VisibleTangentHandle, YAxisMode,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -186,6 +186,9 @@ fn project_curve(
     let samples = curve.samples();
     let times = samples.times();
     let window = input.window;
+    let spans = span_indices(times, window.min, window.max);
+    let dense = spans.len() as f64 > window.width * super::m4::DENSE_SPANS_PER_PX;
+    project_controls(graph, curve, dense, out);
     if times.len() < 2 {
         let y = axis.y(samples.held_value_at(window.min, curve.default_value()));
         bezier_clip::emit_line(
@@ -196,10 +199,8 @@ fn project_curve(
         );
         return Ok(());
     }
-    let spans = span_indices(times, window.min, window.max);
     project_exterior(doc, graph, samples, &mut out.curve_segments)?;
-    project_handles(graph, curve, out);
-    if spans.len() as f64 > window.width * super::m4::DENSE_SPANS_PER_PX {
+    if dense {
         return super::m4::project(doc, graph, out);
     }
     let keys = GraphKeys::new(curve);
@@ -480,9 +481,10 @@ impl<'a> GraphKeys<'a> {
     }
 }
 
-fn project_handles(
+fn project_controls(
     graph: GraphCurve<'_>,
     curve: ResolvedCurveTrack<'_>,
+    dense: bool,
     out: &mut TimelineViewSnapshot,
 ) {
     let GraphCurve { input, style, axis } = graph;
@@ -492,7 +494,7 @@ fn project_handles(
         .hovered_key
         .filter(|&(id, _)| id == style.track_id)
         .map(|(_, key)| key);
-    if selected_keys.is_empty() && hovered.is_none() {
+    if dense && selected_keys.is_empty() && hovered.is_none() {
         return;
     }
     let samples = curve.samples();
@@ -503,6 +505,19 @@ fn project_handles(
         let key_id = keys.ids[i];
         let selected = keys.selected(input, style.track_id, i);
         let hovered = hovered == Some(key_id);
+        if !dense || selected || hovered {
+            let position = graph.point(samples.times()[i].into(), samples.values()[i]);
+            if axis.rect.contains(position) {
+                out.graph_keys.push(VisibleGraphKey {
+                    track_id: style.track_id,
+                    key_id,
+                    position_px: position.map(finite_pixel),
+                    interpolation: samples.tangents()[i].interpolation,
+                    selected,
+                    hovered,
+                });
+            }
+        }
         if !selected && !hovered {
             return;
         }
@@ -540,7 +555,8 @@ fn project_handles(
             add(i, TangentSide::Outgoing);
         }
     };
-    if let ResolvedCurveTrack::Committed(track) = curve
+    if dense
+        && let ResolvedCurveTrack::Committed(track) = curve
         && selected_keys.len() < visible.len()
     {
         let mut previous = None;

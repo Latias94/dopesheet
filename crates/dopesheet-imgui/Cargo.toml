@@ -1,0 +1,25 @@
+[package]
+name = "dopesheet-imgui"
+description = "Dear ImGui renderer and interactive timeline widget adapter for dopesheet"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["animation", "timeline", "dopesheet", "imgui", "fcurve"]
+categories = ["gui", "game-development", "multimedia"]
+
+[lints]
+workspace = true
+
+[dependencies]
+dopesheet = { version = "0.1.0", path = "../dopesheet", features = ["edit", "std"] }
+dear-imgui-rs = "0.23.0"
+
+[dev-dependencies]
+allocation-counter.workspace = true
+dear-app = "0.23.0"
+dear-imgui-wgpu = "0.23.0"
+png = "0.17"
+pollster = "0.4"

@@ -54,6 +54,20 @@ fn small_medium_and_big_strengths_transition_continuously() {
     for tier in [TickTier::Small, TickTier::Medium, TickTier::Big] {
         assert!(marks.iter().any(|mark| mark.tier == tier));
     }
+
+    // Seconds mode uses a smooth 5/2 decimal ladder so whole seconds are labeled on a 10s span.
+    let sec_marks = viewport_marks(
+        &timebase,
+        RulerMode::Seconds,
+        0,
+        10 * FLICKS_PER_SECOND,
+        900.0,
+    );
+    let labeled_secs = sec_marks.iter().filter(|m| m.label_alpha > 0.25).count();
+    assert!(
+        labeled_secs >= 8,
+        "expected labeled seconds ticks, got {labeled_secs}"
+    );
 }
 
 #[test]
