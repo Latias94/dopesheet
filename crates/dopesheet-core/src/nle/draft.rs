@@ -1,0 +1,304 @@
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+
+use crate::error::{CoreError, Result};
+use crate::id::{ClipId, LinkGroupId, TrackId};
+use crate::model::doc::edit::{clip_id_at, link_id_at};
+use crate::model::{Clip, Marker, TimelineDoc, TrackFlags};
+use crate::time::{Tick, TickRange};
+use crate::transaction::{EditDelta, EditOp};
+
+use super::geometry::{GeometryResult, Motion, MotionKind, TrackMotion, connected_side};
+use super::{ConstraintBlocker, EditFeasibility, EditPlan, PlanResult, SplitRecord};
+
+#[derive(Debug)]
+pub(super) enum MarkerEdit {
+    Shift(Marker),
+    Remove(Marker),
+}
+
+/// Prospective clip placement and marker changes, shared by checking and emitting plans.
+pub(super) struct Draft<'a> {
+    pub doc: &'a TimelineDoc,
+    pub splits: Vec<SplitRecord>,
+    tracks: BTreeMap<TrackId, TrackMotion>,
+    new_clips: Vec<(TrackId, ClipId)>,
+    right_groups: Vec<Vec<ClipId>>,
+    markers: Vec<(TrackId, MarkerEdit)>,
+    edit_point_bounds: (i128, i128),
+    blocked: Option<ConstraintBlocker>,
+}
+
+impl<'a> Draft<'a> {
+    pub fn new(doc: &'a TimelineDoc) -> Self {
+        Self {
+            doc,
+            splits: Vec::new(),
+            tracks: BTreeMap::new(),
+            new_clips: Vec::new(),
+            right_groups: Vec::new(),
+            markers: Vec::new(),
+            edit_point_bounds: (i128::MIN, i128::MAX),
+            blocked: None,
+        }
+    }
+
+    pub fn clip(&self, id: ClipId) -> Result<&'a Clip> {
+        self.doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))
+    }
+
+    pub fn put(&mut self, owner: TrackId, clip: Clip, kind: MotionKind) -> Result<()> {
+        let track = self.track_mut(owner)?;
+        track.changed.insert(clip.id);
+        track.clips.insert(clip.id, Motion { clip, kind });
+        Ok(())
+    }
+
+    pub fn add(&mut self, track: TrackId, mut clip: Clip, kind: MotionKind) -> Result<ClipId> {
+        let id = clip_id_at(self.doc, self.new_clips.len())?;
+        clip.id = id;
+        self.put(track, clip, kind)?;
+        self.new_clips.push((track, id));
+        Ok(id)
+    }
+
+    pub fn remove(&mut self, owner: TrackId, clip: ClipId) -> Result<()> {
+        let track = self.track_mut(owner)?;
+        track.changed.insert(clip);
+        track.clips.remove(&clip);
+        Ok(())
+    }
+
+    pub fn link_right_fragments(&mut self, mut members: Vec<ClipId>) -> Result<LinkGroupId> {
+        let group = link_id_at(self.doc, self.right_groups.len())?;
+        members.sort_unstable();
+        self.right_groups.push(members);
+        Ok(group)
+    }
+
+    pub fn marker(&mut self, track: TrackId, edit: MarkerEdit) {
+        self.check_lock(track);
+        self.markers.push((track, edit));
+    }
+
+    pub fn block(&mut self, blocker: ConstraintBlocker) {
+        self.blocked.get_or_insert(blocker);
+    }
+
+    pub fn bound_edit_point(&mut self, min: i128, max: i128) {
+        self.edit_point_bounds = (min, max);
+    }
+
+    fn track_mut(&mut self, track: TrackId) -> Result<&mut TrackMotion> {
+        use alloc::collections::btree_map::Entry;
+        self.check_lock(track);
+        match self.tracks.entry(track) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let source = self.doc.clip_track(track)?;
+                let clips = source
+                    .clips()
+                    .iter()
+                    .map(|&id| {
+                        let clip = self
+                            .doc
+                            .clip(id)
+                            .ok_or(CoreError::InvalidHandle("clip"))?
+                            .clone();
+                        Ok((
+                            id,
+                            Motion {
+                                clip,
+                                kind: MotionKind::Fixed,
+                            },
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(entry.insert(TrackMotion {
+                    policy: source.policy(),
+                    clips,
+                    changed: BTreeSet::new(),
+                }))
+            }
+        }
+    }
+
+    fn check_lock(&mut self, track: TrackId) {
+        if let Some(locked) = core::iter::once(track)
+            .chain(self.doc.ancestors_of(track))
+            .find(|&id| {
+                self.doc
+                    .track(id)
+                    .is_some_and(|entry| entry.properties().flags.contains(TrackFlags::LOCKED))
+            })
+        {
+            self.block(ConstraintBlocker::LockedTrack(locked));
+        }
+    }
+
+    pub fn validate_span(&self, first: i64, last: i64) -> GeometryResult<()> {
+        if let Some(blocker) = self.blocked {
+            return Err(blocker);
+        }
+        let (min, max) = self.edit_point_bounds;
+        if [first, last]
+            .into_iter()
+            .any(|delta| !(min..=max).contains(&i128::from(delta)))
+        {
+            return Err(ConstraintBlocker::MinClipDuration);
+        }
+        for (&id, track) in &self.tracks {
+            track.validate_span(self.doc, id, first, last)?;
+        }
+        for (_, edit) in &self.markers {
+            if let MarkerEdit::Shift(marker) = edit {
+                shift_marker(marker, first)?;
+                shift_marker(marker, last)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn feasibility(&self) -> EditFeasibility {
+        if let Err(blocker) = self.validate_span(0, 0) {
+            return EditFeasibility {
+                contiguous_delta_range: (0, 0),
+                min_blocker: Some(blocker),
+                max_blocker: Some(blocker),
+            };
+        }
+        let events: Vec<_> = self.tracks.values().map(TrackMotion::events).collect();
+        let (min, min_blocker) = connected_side(&events, -1, |a, b| self.validate_span(a, b));
+        let (max, max_blocker) = connected_side(&events, 1, |a, b| self.validate_span(a, b));
+        EditFeasibility {
+            contiguous_delta_range: (min, max),
+            min_blocker,
+            max_blocker,
+        }
+    }
+
+    pub fn plan(self, delta: i64) -> PlanResult<EditPlan> {
+        self.validate_span(delta, delta)?;
+        let mut ops = Vec::new();
+        let mut affected = BTreeSet::new();
+        // Allocation order matches the model's free stack, including pre-existing vacant slots.
+        for &(track, id) in &self.new_clips {
+            let clip = self.tracks[&track].clips[&id].clip_at(delta)?;
+            ops.push(EditOp::AddClip { track, clip });
+            affected.insert(track);
+        }
+        for (&track, motion) in &self.tracks {
+            for &id in &motion.changed {
+                if self.doc.clip(id).is_none() {
+                    continue;
+                }
+                if let Some(candidate) = motion.clips.get(&id) {
+                    ops.push(EditOp::ReplaceClip {
+                        track,
+                        id,
+                        clip: candidate.clip_at(delta)?,
+                    });
+                } else {
+                    ops.push(EditOp::RemoveClip { track, id });
+                }
+                affected.insert(track);
+            }
+        }
+        for clips in self.right_groups {
+            ops.push(EditOp::AddLinkGroup { clips });
+        }
+        for (track, edit) in self.markers {
+            ops.push(match edit {
+                MarkerEdit::Shift(marker) => {
+                    let id = marker.id;
+                    EditOp::ReplaceMarker {
+                        track,
+                        id,
+                        marker: shift_marker(&marker, delta)?,
+                    }
+                }
+                MarkerEdit::Remove(marker) => EditOp::RemoveMarker {
+                    track,
+                    id: marker.id,
+                },
+            });
+            affected.insert(track);
+        }
+        let affected_tracks: Vec<_> = affected.into_iter().collect();
+        let mut delta = EditDelta::new(self.doc, ops);
+        delta.dirty_tracks.clone_from(&affected_tracks);
+        Ok(EditPlan {
+            doc_id: delta.doc_id,
+            base_head: delta.expected_head,
+            delta,
+            splits: self.splits,
+            affected_tracks,
+        })
+    }
+}
+
+pub(super) fn owner_of(doc: &TimelineDoc, id: ClipId) -> Result<TrackId> {
+    doc.tracks()
+        .find_map(|(track, _)| {
+            doc.clip_track(track)
+                .ok()
+                .filter(|index| index.clips().contains(&id))
+                .map(|_| track)
+        })
+        .ok_or(CoreError::InvalidHandle("clip"))
+}
+
+pub(super) fn placement_clip(clip: &Clip, start: Tick, end: Tick) -> GeometryResult<Clip> {
+    let duration = end
+        .checked_sub(start)
+        .filter(|d| *d > Tick::ZERO)
+        .ok_or(ConstraintBlocker::MinClipDuration)?;
+    let phase = i128::from(clip.warp_phase_offset.0) + start.diff_i128(clip.start);
+    let mut cropped = clip.clone();
+    cropped.warp_phase_offset =
+        Tick(i64::try_from(phase).map_err(|_| ConstraintBlocker::WarpBoundsExceeded(clip.id))?);
+    cropped.start = start;
+    cropped.duration = duration;
+    cropped.fade_in = if start == clip.start {
+        clip.fade_in.min(duration)
+    } else {
+        Tick::ZERO
+    };
+    cropped.fade_out = if end
+        == clip
+            .range()
+            .map_err(|_| ConstraintBlocker::TimelineFloor)?
+            .end()
+    {
+        clip.fade_out.min(duration)
+    } else {
+        Tick::ZERO
+    };
+    Ok(cropped)
+}
+
+fn shift_marker(marker: &Marker, delta: i64) -> GeometryResult<Marker> {
+    let range = marker
+        .range
+        .checked_add(Tick(delta))
+        .ok_or(ConstraintBlocker::TimelineFloor)?;
+    if range.start() < marker.range.start().min(Tick::ZERO) {
+        return Err(ConstraintBlocker::TimelineFloor);
+    }
+    Ok(Marker {
+        range,
+        ..marker.clone()
+    })
+}
+
+pub(super) fn require_nonempty(range: TickRange) -> GeometryResult<()> {
+    if range.is_empty() {
+        return Err(ConstraintBlocker::MinClipDuration);
+    }
+    if range.start() < Tick::ZERO {
+        return Err(ConstraintBlocker::TimelineFloor);
+    }
+    Ok(())
+}

@@ -14,6 +14,9 @@ use crate::time::{FrameRate, TempoPoint, TickRange, TickReal, Timebase};
 
 #[cfg(feature = "edit")]
 use super::preview::PreviewWorkspace;
+#[cfg(feature = "edit")]
+#[path = "../transaction/staging.rs"]
+pub(crate) mod edit;
 use super::{
     ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
     DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackKind, TrackProperties, TrackTree,
@@ -27,6 +30,9 @@ pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
 pub struct TimelineDoc {
     pub(super) doc_id: DocId,
     pub(super) history_head: HistoryHeadId,
+    // An exact restore identifies its canonical contents separately from its publication head.
+    #[cfg(feature = "edit")]
+    restored_from: Option<HistoryHeadId>,
     pub(super) publish_rev: u64,
     pub(super) preview_seq: u64,
     pub(super) timebase: Timebase,
@@ -45,6 +51,7 @@ pub struct TimelineDoc {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "edit", derive(Clone))]
 pub(super) struct DocVacancies {
     pub tracks: Vacancies<TrackId>,
     pub clips: Vacancies<ClipId>,
@@ -60,6 +67,8 @@ impl TimelineDoc {
         Self {
             doc_id,
             history_head: HistoryHeadId(0),
+            #[cfg(feature = "edit")]
+            restored_from: None,
             publish_rev: 0,
             preview_seq: 0,
             timebase: Timebase::default(),
@@ -700,6 +709,10 @@ impl TimelineDoc {
             .ok_or(CoreError::ArithmeticOverflow)?;
         self.invalidate_preview()?;
         self.history_head = HistoryHeadId(head);
+        #[cfg(feature = "edit")]
+        {
+            self.restored_from = None;
+        }
         self.publish_rev = revision;
         Ok(())
     }
