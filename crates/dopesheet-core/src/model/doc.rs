@@ -1,0 +1,753 @@
+//! Authoritative document state and atomic committed mutations.
+
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+
+use crate::error::{CoreError, Result};
+use crate::id::{
+    ChannelGroupId, ClipId, DocId, HistoryHeadId, LinkGroupId, MarkerId, ScalarCurveRef, SlotArena,
+    TrackId, TransitionId,
+};
+use crate::time::{FrameRate, TempoPoint, TickRange, TickReal, Timebase};
+
+#[cfg(feature = "edit")]
+use super::preview::PreviewWorkspace;
+use super::{
+    ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
+    DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackKind, TrackProperties, TrackTree,
+    TransitionCurve, arena::Vacancies,
+};
+
+pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
+
+/// The canonical state of one logical document. All writes publish through document methods.
+#[derive(Debug)]
+pub struct TimelineDoc {
+    pub(super) doc_id: DocId,
+    pub(super) history_head: HistoryHeadId,
+    pub(super) publish_rev: u64,
+    pub(super) preview_seq: u64,
+    pub(super) timebase: Timebase,
+    pub(super) tracks: SlotArena<TrackId, TrackEntry>,
+    pub(super) root_tracks: Vec<TrackId>,
+    pub(super) clips: SlotArena<ClipId, Clip>,
+    pub(super) transitions: SlotArena<TransitionId, CrossfadeEdge>,
+    pub(super) markers: SlotArena<MarkerId, Marker>,
+    pub(super) link_groups: SlotArena<LinkGroupId, LinkGroup>,
+    pub(super) channel_groups: SlotArena<ChannelGroupId, ChannelGroup>,
+    pub(super) warp_dependents: BTreeMap<TrackId, BTreeSet<ClipId>>,
+    pub(super) transitions_by_pair: BTreeMap<TransitionPair, TransitionId>,
+    pub(super) vacancies: DocVacancies,
+    #[cfg(feature = "edit")]
+    pub(super) preview: PreviewWorkspace,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DocVacancies {
+    pub tracks: Vacancies<TrackId>,
+    pub clips: Vacancies<ClipId>,
+    pub transitions: Vacancies<TransitionId>,
+    pub markers: Vacancies<MarkerId>,
+    pub link_groups: Vacancies<LinkGroupId>,
+    pub channel_groups: Vacancies<ChannelGroupId>,
+}
+
+impl TimelineDoc {
+    /// Creates a document with an identity supplied by the host and the default timebase.
+    pub fn new(doc_id: DocId) -> Self {
+        Self {
+            doc_id,
+            history_head: HistoryHeadId(0),
+            publish_rev: 0,
+            preview_seq: 0,
+            timebase: Timebase::default(),
+            tracks: SlotArena::new(),
+            root_tracks: Vec::new(),
+            clips: SlotArena::new(),
+            transitions: SlotArena::new(),
+            markers: SlotArena::new(),
+            link_groups: SlotArena::new(),
+            channel_groups: SlotArena::new(),
+            warp_dependents: BTreeMap::new(),
+            transitions_by_pair: BTreeMap::new(),
+            vacancies: DocVacancies::default(),
+            #[cfg(feature = "edit")]
+            preview: PreviewWorkspace::default(),
+        }
+    }
+
+    pub const fn doc_id(&self) -> DocId {
+        self.doc_id
+    }
+
+    pub const fn history_head(&self) -> HistoryHeadId {
+        self.history_head
+    }
+
+    pub const fn publish_rev(&self) -> u64 {
+        self.publish_rev
+    }
+
+    pub const fn preview_seq(&self) -> u64 {
+        self.preview_seq
+    }
+
+    pub const fn timebase(&self) -> &Timebase {
+        &self.timebase
+    }
+
+    pub fn set_timebase(&mut self, timebase: Timebase) -> Result<()> {
+        validate_timebase(&timebase)?;
+        self.publish()?;
+        self.timebase = timebase;
+        Ok(())
+    }
+
+    pub fn track_tree(&self) -> TrackTree<'_> {
+        TrackTree {
+            tracks: &self.tracks,
+            roots: &self.root_tracks,
+        }
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&TrackEntry> {
+        self.tracks.get(id)
+    }
+
+    pub fn tracks(&self) -> impl Iterator<Item = (TrackId, &TrackEntry)> {
+        self.tracks.iter()
+    }
+
+    pub fn root_tracks(&self) -> &[TrackId] {
+        &self.root_tracks
+    }
+
+    pub fn children_of(&self, id: TrackId) -> Option<&[TrackId]> {
+        self.track_tree().children_of(id)
+    }
+
+    pub fn ancestors_of(&self, id: TrackId) -> impl Iterator<Item = TrackId> + '_ {
+        self.track_tree().ancestors_of(id)
+    }
+
+    pub fn add_track(&mut self, parent: Option<TrackId>, kind: TrackKind) -> Result<TrackId> {
+        self.validate_parent(parent)?;
+        if matches!(&kind, TrackKind::Clip(track) if !track.clips.is_empty())
+            || matches!(&kind, TrackKind::Marker(track) if !track.markers.is_empty())
+        {
+            return Err(CoreError::EditRejected(
+                "add document-owned clips and markers after adding the track",
+            ));
+        }
+        self.vacancies.tracks.next(&self.tracks)?;
+        self.publish()?;
+        let entry = TrackEntry {
+            kind,
+            parent,
+            properties: TrackProperties::default(),
+            revision: self.publish_rev,
+            children: Vec::new(),
+        };
+        let id = self.vacancies.tracks.insert(&mut self.tracks, entry);
+        self.siblings_mut(parent).push(id);
+        Ok(id)
+    }
+
+    /// Removes an unreferenced leaf or empty group. Move or remove owned contents first.
+    pub fn remove_track(&mut self, id: TrackId) -> Result<TrackEntry> {
+        let entry = self.require_track(id)?;
+        let parent = entry.parent;
+        if !entry.children.is_empty()
+            || self.warp_dependents.contains_key(&id)
+            || self
+                .channel_groups
+                .iter()
+                .any(|(_, group)| group.tracks().contains(&id))
+            || matches!(&entry.kind, TrackKind::Clip(track) if !track.clips.is_empty())
+            || matches!(&entry.kind, TrackKind::Marker(track) if !track.markers.is_empty())
+        {
+            return Err(CoreError::EditRejected(
+                "track still owns contents or is referenced",
+            ));
+        }
+        self.publish()?;
+        self.siblings_mut(parent).retain(|&child| child != id);
+        Ok(self
+            .vacancies
+            .tracks
+            .remove(&mut self.tracks, id)
+            .expect("validated track"))
+    }
+
+    pub fn reparent_track(&mut self, id: TrackId, parent: Option<TrackId>) -> Result<()> {
+        let old_parent = self.require_track(id)?.parent;
+        self.validate_parent(parent)?;
+        if let Some(parent) = parent
+            && (parent == id || self.ancestors_of(parent).any(|ancestor| ancestor == id))
+        {
+            return Err(CoreError::EditRejected("track hierarchy cycle"));
+        }
+        if old_parent == parent {
+            return Ok(());
+        }
+        self.publish()?;
+        self.siblings_mut(old_parent).retain(|&child| child != id);
+        self.siblings_mut(parent).push(id);
+        self.changed_track(id).parent = parent;
+        Ok(())
+    }
+
+    pub fn set_track_properties(
+        &mut self,
+        track: TrackId,
+        properties: TrackProperties,
+    ) -> Result<()> {
+        self.require_track(track)?;
+        self.publish()?;
+        self.changed_track(track).properties = properties;
+        Ok(())
+    }
+
+    pub fn curve_track(&self, id: TrackId) -> Result<&CurveTrack> {
+        match self.require_track(id)?.kind() {
+            TrackKind::Curve(curve) => Ok(curve),
+            _ => Err(CoreError::TrackKindMismatch { track: id }),
+        }
+    }
+
+    /// Stages a scalar edit and checks every dependent clip before publishing it.
+    pub fn edit_curve_track<T>(
+        &mut self,
+        track: TrackId,
+        edit: impl FnOnce(&mut CurveTrack) -> Result<T>,
+    ) -> Result<T> {
+        let mut candidate = self.curve_track(track)?.clone();
+        let result = edit(&mut candidate)?;
+        for dependent in self.warp_dependents(track) {
+            self.require_clip(dependent)?
+                .validate_clip_source_bounds(Some(&candidate))?;
+        }
+        self.publish()?;
+        self.changed_track(track).kind = TrackKind::Curve(candidate);
+        Ok(result)
+    }
+
+    pub fn edit_quat_track<T>(
+        &mut self,
+        track: TrackId,
+        edit: impl FnOnce(&mut QuatTrack) -> Result<T>,
+    ) -> Result<T> {
+        let TrackKind::Quat(quats) = self.require_track(track)?.kind() else {
+            return Err(CoreError::TrackKindMismatch { track });
+        };
+        let mut quats = quats.clone();
+        let result = edit(&mut quats)?;
+        self.publish()?;
+        self.changed_track(track).kind = TrackKind::Quat(quats);
+        Ok(result)
+    }
+
+    pub fn edit_discrete_track<T>(
+        &mut self,
+        track: TrackId,
+        edit: impl FnOnce(&mut DiscreteTrack) -> Result<T>,
+    ) -> Result<T> {
+        let TrackKind::Discrete(keys) = self.require_track(track)?.kind() else {
+            return Err(CoreError::TrackKindMismatch { track });
+        };
+        let mut keys = keys.clone();
+        let result = edit(&mut keys)?;
+        self.publish()?;
+        self.changed_track(track).kind = TrackKind::Discrete(keys);
+        Ok(result)
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<&Clip> {
+        self.clips.get(id)
+    }
+
+    pub fn clip_track(&self, id: TrackId) -> Result<&ClipTrack> {
+        match self.require_track(id)?.kind() {
+            TrackKind::Clip(track) => Ok(track),
+            _ => Err(CoreError::TrackKindMismatch { track: id }),
+        }
+    }
+
+    pub fn clip_source_tick_at(&self, id: ClipId, local: TickReal) -> Result<TickReal> {
+        let clip = self.require_clip(id)?;
+        clip.source_tick_at(local, self.resolve_warp(clip.time_warp)?)
+    }
+
+    pub fn warp_dependents(&self, track: TrackId) -> impl Iterator<Item = ClipId> + '_ {
+        self.warp_dependents
+            .get(&track)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    pub fn validate_clip_source_bounds(&self, clip: &Clip) -> Result<()> {
+        clip.validate_clip_source_bounds(self.resolve_warp(clip.time_warp)?)
+    }
+
+    pub fn add_clip(&mut self, track: TrackId, mut clip: Clip) -> Result<ClipId> {
+        self.validate_clip_source_bounds(&clip)?;
+        self.validate_link(clip.link_group)?;
+        let id = self.vacancies.clips.next(&self.clips)?;
+        clip.id = id;
+        let policy = self.clip_track(track)?.policy;
+        let plan = self.plan_clip_index(track, policy, Some(id), Some(&clip))?;
+        self.publish()?;
+        self.update_clip_refs(None, Some(&clip));
+        self.vacancies.clips.insert(&mut self.clips, clip);
+        self.publish_clip_index(track, plan);
+        Ok(id)
+    }
+
+    pub fn replace_clip(&mut self, track: TrackId, id: ClipId, mut clip: Clip) -> Result<()> {
+        let old = self.clip_on_track(track, id)?.clone();
+        clip.id = id;
+        self.validate_clip_source_bounds(&clip)?;
+        self.validate_link(clip.link_group)?;
+        let policy = self.clip_track(track)?.policy;
+        let plan = self.plan_clip_index(track, policy, Some(id), Some(&clip))?;
+        self.publish()?;
+        self.update_clip_refs(Some(&old), Some(&clip));
+        *self.clips.get_mut(id).expect("validated clip") = clip;
+        self.publish_clip_index(track, plan);
+        Ok(())
+    }
+
+    pub fn remove_clip(&mut self, track: TrackId, id: ClipId) -> Result<Clip> {
+        self.clip_on_track(track, id)?;
+        let policy = self.clip_track(track)?.policy;
+        let plan = self.plan_clip_index(track, policy, Some(id), None)?;
+        self.publish()?;
+        let clip = self
+            .vacancies
+            .clips
+            .remove(&mut self.clips, id)
+            .expect("validated clip");
+        self.update_clip_refs(Some(&clip), None);
+        self.publish_clip_index(track, plan);
+        Ok(clip)
+    }
+
+    pub fn set_clip_placement_policy(
+        &mut self,
+        track: TrackId,
+        policy: ClipPlacementPolicy,
+    ) -> Result<()> {
+        let plan = self.plan_clip_index(track, policy, None, None)?;
+        self.publish()?;
+        self.publish_clip_index(track, plan);
+        Ok(())
+    }
+
+    pub fn transition(&self, id: TransitionId) -> Option<&CrossfadeEdge> {
+        self.transitions.get(id)
+    }
+
+    pub fn crossfade(&self, track: TrackId, left: ClipId, right: ClipId) -> Option<&CrossfadeEdge> {
+        self.transition(*self.transitions_by_pair.get(&(track, left, right))?)
+    }
+
+    pub fn set_transition_curve(&mut self, id: TransitionId, curve: TransitionCurve) -> Result<()> {
+        let track = self
+            .transition(id)
+            .ok_or(CoreError::InvalidHandle("transition"))?
+            .track;
+        self.publish()?;
+        self.transitions
+            .get_mut(id)
+            .expect("validated transition")
+            .curve = curve;
+        self.changed_track(track);
+        Ok(())
+    }
+
+    pub fn marker(&self, id: MarkerId) -> Option<&Marker> {
+        self.markers.get(id)
+    }
+
+    pub fn add_marker(&mut self, track: TrackId, mut marker: Marker) -> Result<MarkerId> {
+        let id = self.vacancies.markers.next(&self.markers)?;
+        marker.id = id;
+        let ids = self.plan_markers(track, id, Some(&marker))?;
+        self.publish()?;
+        self.vacancies.markers.insert(&mut self.markers, marker);
+        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        Ok(id)
+    }
+
+    pub fn replace_marker(
+        &mut self,
+        track: TrackId,
+        id: MarkerId,
+        mut marker: Marker,
+    ) -> Result<()> {
+        self.require_marker_on_track(track, id)?;
+        marker.id = id;
+        let ids = self.plan_markers(track, id, Some(&marker))?;
+        self.publish()?;
+        *self.markers.get_mut(id).expect("validated marker") = marker;
+        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        Ok(())
+    }
+
+    pub fn remove_marker(&mut self, track: TrackId, id: MarkerId) -> Result<Marker> {
+        self.require_marker_on_track(track, id)?;
+        let ids = self.plan_markers(track, id, None)?;
+        self.publish()?;
+        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        Ok(self
+            .vacancies
+            .markers
+            .remove(&mut self.markers, id)
+            .expect("validated marker"))
+    }
+
+    pub fn link_group(&self, id: LinkGroupId) -> Option<&LinkGroup> {
+        self.link_groups.get(id)
+    }
+
+    pub fn add_link_group(&mut self, members: &[ClipId]) -> Result<LinkGroupId> {
+        let mut members = members.to_vec();
+        members.sort_unstable();
+        if members.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(CoreError::EditRejected("duplicate clip in link group"));
+        }
+        for &id in &members {
+            if self.require_clip(id)?.link_group.is_some() {
+                return Err(CoreError::EditRejected(
+                    "clip already belongs to a link group",
+                ));
+            }
+        }
+        let id = self.vacancies.link_groups.next(&self.link_groups)?;
+        self.publish()?;
+        for &member in &members {
+            self.clips
+                .get_mut(member)
+                .expect("validated member")
+                .link_group = Some(id);
+        }
+        self.vacancies
+            .link_groups
+            .insert(&mut self.link_groups, LinkGroup { clips: members });
+        Ok(id)
+    }
+
+    pub fn remove_link_group(&mut self, id: LinkGroupId) -> Result<LinkGroup> {
+        self.validate_link(Some(id))?;
+        self.publish()?;
+        let group = self
+            .vacancies
+            .link_groups
+            .remove(&mut self.link_groups, id)
+            .expect("validated link group");
+        for &member in &group.clips {
+            self.clips
+                .get_mut(member)
+                .expect("live linked clip")
+                .link_group = None;
+        }
+        Ok(group)
+    }
+
+    pub fn channel_group(&self, id: ChannelGroupId) -> Option<&ChannelGroup> {
+        self.channel_groups.get(id)
+    }
+
+    pub fn add_channel_group(&mut self, group: ChannelGroup) -> Result<ChannelGroupId> {
+        self.validate_channel_group(&group)?;
+        self.vacancies.channel_groups.next(&self.channel_groups)?;
+        self.publish()?;
+        Ok(self
+            .vacancies
+            .channel_groups
+            .insert(&mut self.channel_groups, group))
+    }
+
+    pub fn remove_channel_group(&mut self, id: ChannelGroupId) -> Result<ChannelGroup> {
+        if !self.channel_groups.contains(id) {
+            return Err(CoreError::InvalidHandle("channel group"));
+        }
+        self.publish()?;
+        Ok(self
+            .vacancies
+            .channel_groups
+            .remove(&mut self.channel_groups, id)
+            .expect("validated channel group"))
+    }
+
+    pub(super) fn validate_channel_group(&self, group: &ChannelGroup) -> Result<()> {
+        for (index, &track) in group.tracks().iter().enumerate() {
+            self.curve_track(track)?;
+            if group.tracks()[..index].contains(&track) {
+                return Err(CoreError::EditRejected("duplicate curve in channel group"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_track(&self, track: TrackId) -> Result<&TrackEntry> {
+        self.track(track).ok_or(CoreError::InvalidHandle("track"))
+    }
+
+    fn validate_parent(&self, parent: Option<TrackId>) -> Result<()> {
+        if let Some(track) = parent
+            && !matches!(self.require_track(track)?.kind(), TrackKind::Group)
+        {
+            return Err(CoreError::TrackKindMismatch { track });
+        }
+        Ok(())
+    }
+
+    fn siblings_mut(&mut self, parent: Option<TrackId>) -> &mut Vec<TrackId> {
+        if let Some(parent) = parent {
+            &mut self.changed_track(parent).children
+        } else {
+            &mut self.root_tracks
+        }
+    }
+
+    fn changed_track(&mut self, track: TrackId) -> &mut TrackEntry {
+        let entry = self.tracks.get_mut(track).expect("validated track");
+        entry.revision = self.publish_rev;
+        entry
+    }
+
+    fn require_clip(&self, id: ClipId) -> Result<&Clip> {
+        self.clip(id).ok_or(CoreError::InvalidHandle("clip"))
+    }
+
+    fn clip_on_track(&self, track: TrackId, id: ClipId) -> Result<&Clip> {
+        if !self.clip_track(track)?.clips.contains(&id) {
+            return Err(CoreError::InvalidHandle("clip on track"));
+        }
+        self.require_clip(id)
+    }
+
+    fn resolve_warp(&self, warp: ClipTimeWarp) -> Result<Option<&CurveTrack>> {
+        match warp {
+            ClipTimeWarp::Linear(_) => Ok(None),
+            ClipTimeWarp::Curve(reference) => self.curve_track(reference.track_id()).map(Some),
+        }
+    }
+
+    fn validate_link(&self, group: Option<LinkGroupId>) -> Result<()> {
+        if group.is_some_and(|id| !self.link_groups.contains(id)) {
+            return Err(CoreError::InvalidHandle("link group"));
+        }
+        Ok(())
+    }
+
+    fn update_clip_refs(&mut self, old: Option<&Clip>, new: Option<&Clip>) {
+        if let Some(clip) = old {
+            if let ClipTimeWarp::Curve(ScalarCurveRef(track)) = clip.time_warp {
+                let dependents = self
+                    .warp_dependents
+                    .get_mut(&track)
+                    .expect("registered warp dependency");
+                dependents.remove(&clip.id);
+                if dependents.is_empty() {
+                    self.warp_dependents.remove(&track);
+                }
+            }
+            if let Some(group) = clip.link_group {
+                self.link_groups
+                    .get_mut(group)
+                    .expect("live link group")
+                    .clips
+                    .retain(|&id| id != clip.id);
+            }
+        }
+        if let Some(clip) = new {
+            if let ClipTimeWarp::Curve(ScalarCurveRef(track)) = clip.time_warp {
+                self.warp_dependents
+                    .entry(track)
+                    .or_default()
+                    .insert(clip.id);
+            }
+            if let Some(group) = clip.link_group {
+                let members = &mut self
+                    .link_groups
+                    .get_mut(group)
+                    .expect("validated link group")
+                    .clips;
+                let index = members.partition_point(|&id| id < clip.id);
+                members.insert(index, clip.id);
+            }
+        }
+    }
+
+    fn plan_clip_index(
+        &self,
+        track: TrackId,
+        policy: ClipPlacementPolicy,
+        remove: Option<ClipId>,
+        add: Option<&Clip>,
+    ) -> Result<ClipIndexPlan> {
+        let existing = self.clip_track(track)?;
+        let mut intervals = Vec::with_capacity(existing.clips.len() + usize::from(add.is_some()));
+        for &id in &existing.clips {
+            if Some(id) != remove {
+                intervals.push((id, self.require_clip(id)?.range()?));
+            }
+        }
+        if let Some(clip) = add {
+            intervals.push((clip.id, clip.range()?));
+        }
+        let (index, pairs) = ClipTrack::rebuild(policy, intervals)?;
+        let removed: Vec<_> = self
+            .transitions_by_pair
+            .iter()
+            .filter_map(|(&(owner, left, right), &id)| {
+                (owner == track && pairs.binary_search(&(left, right)).is_err())
+                    .then_some(((owner, left, right), id))
+            })
+            .collect();
+        let added: Vec<_> = pairs
+            .into_iter()
+            .filter(|&(left, right)| !self.transitions_by_pair.contains_key(&(track, left, right)))
+            .collect();
+        let needed = added
+            .len()
+            .saturating_sub(removed.len() + self.vacancies.transitions.0.len());
+        if self.transitions.slot_count() as u64 + needed as u64 > u64::from(u32::MAX) + 1 {
+            return Err(CoreError::ArithmeticOverflow);
+        }
+        Ok(ClipIndexPlan {
+            index,
+            removed,
+            added,
+        })
+    }
+
+    fn publish_clip_index(&mut self, track: TrackId, plan: ClipIndexPlan) {
+        self.changed_track(track).kind = TrackKind::Clip(plan.index);
+        for (pair, id) in plan.removed {
+            self.transitions_by_pair.remove(&pair);
+            self.vacancies.transitions.remove(&mut self.transitions, id);
+        }
+        for (left_clip, right_clip) in plan.added {
+            let id = self
+                .vacancies
+                .transitions
+                .next(&self.transitions)
+                .expect("prevalidated transition capacity");
+            let edge = CrossfadeEdge {
+                id,
+                track,
+                left_clip,
+                right_clip,
+                curve: TransitionCurve::Linear,
+            };
+            self.vacancies
+                .transitions
+                .insert(&mut self.transitions, edge);
+            self.transitions_by_pair
+                .insert((track, left_clip, right_clip), id);
+        }
+    }
+
+    fn marker_ids(&self, track: TrackId) -> Result<&[MarkerId]> {
+        match self.require_track(track)?.kind() {
+            TrackKind::Marker(track) => Ok(&track.markers),
+            _ => Err(CoreError::TrackKindMismatch { track }),
+        }
+    }
+
+    fn require_marker_on_track(&self, track: TrackId, marker: MarkerId) -> Result<()> {
+        if self.marker_ids(track)?.contains(&marker) {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidHandle("marker on track"))
+        }
+    }
+
+    fn plan_markers(
+        &self,
+        track: TrackId,
+        id: MarkerId,
+        marker: Option<&Marker>,
+    ) -> Result<Vec<MarkerId>> {
+        let mut markers = self.marker_ids(track)?.to_vec();
+        markers.retain(|&key| key != id);
+        if let Some(marker) = marker {
+            TickRange::try_new(marker.range.start(), marker.range.duration())?;
+            let position = markers.partition_point(|&key| {
+                let existing = self.markers.get(key).expect("live marker");
+                (existing.range.start(), key) < (marker.range.start(), id)
+            });
+            markers.insert(position, id);
+        }
+        Ok(markers)
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        let head = self
+            .history_head
+            .0
+            .checked_add(1)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let revision = self
+            .publish_rev
+            .checked_add(1)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        self.invalidate_preview()?;
+        self.history_head = HistoryHeadId(head);
+        self.publish_rev = revision;
+        Ok(())
+    }
+
+    /// Invalidates the active lease and versioned preview caches.
+    pub fn invalidate_preview(&mut self) -> Result<()> {
+        let next = self
+            .preview_seq
+            .checked_add(1)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        #[cfg(feature = "edit")]
+        self.preview.invalidate();
+        self.preview_seq = next;
+        Ok(())
+    }
+}
+
+struct ClipIndexPlan {
+    index: ClipTrack,
+    removed: Vec<(TransitionPair, TransitionId)>,
+    added: Vec<(ClipId, ClipId)>,
+}
+
+pub(super) fn validate_timebase(timebase: &Timebase) -> Result<()> {
+    FrameRate::try_new(timebase.frame_rate.num(), timebase.frame_rate.den())?;
+    if timebase.ticks_per_second <= 0
+        || timebase.ticks_per_second != timebase.tempo_map.ticks_per_second()
+    {
+        return Err(CoreError::InvalidMusicalMap(
+            "inconsistent ticks per second",
+        ));
+    }
+    let points = timebase.tempo_map.points();
+    let signatures = timebase.time_sig_map.changes();
+    if points.is_empty()
+        || points.windows(2).any(|pair| pair[0].beat >= pair[1].beat)
+        || signatures.is_empty()
+        || signatures.windows(2).any(|pair| pair[0].bar >= pair[1].bar)
+        || signatures
+            .iter()
+            .any(|change| change.numerator == 0 || !change.denominator.is_power_of_two())
+    {
+        return Err(CoreError::InvalidMusicalMap(
+            "invalid tempo or meter order/domain",
+        ));
+    }
+    for point in points {
+        TempoPoint::try_new(point.beat, point.bpm, point.curve)?;
+    }
+    Ok(())
+}

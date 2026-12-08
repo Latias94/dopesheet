@@ -1,11 +1,54 @@
-//! Authoritative generational `SoA` document model, tracks, channel groups,
-//! document-owned `PreviewWorkspace`, and lazy 4-ary M4 envelope pyramid (Wave 1C).
+//! Canonical timeline state, stable handles, and document-owned edit previews.
 
-use crate::id::{DocId, HistoryHeadId};
+use crate::error::{CoreError, Result};
+use crate::time::Tick;
 
-/// Placeholder canonical document type (implemented in Wave 1C).
-#[derive(Clone, Debug, Default)]
-pub struct TimelineDoc {
-    pub doc_id: DocId,
-    pub history_head: HistoryHeadId,
+mod arena;
+pub mod clip_track;
+pub mod curve_track;
+pub mod discrete_track;
+pub mod doc;
+pub mod marker_track;
+pub mod quat_track;
+mod samples;
+mod scale;
+pub mod track;
+
+#[cfg(feature = "serde")]
+pub mod dto;
+#[cfg(feature = "edit")]
+pub mod envelope;
+#[cfg(feature = "edit")]
+pub mod preview;
+
+pub use clip_track::{
+    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, LinkGroup, TransitionCurve,
+};
+pub use curve_track::{CurveKey, CurveTrack};
+pub use discrete_track::DiscreteTrack;
+pub use doc::TimelineDoc;
+pub use marker_track::{Marker, MarkerTrack};
+pub use quat_track::QuatTrack;
+pub use samples::{CurveSamples, PreValues};
+pub use track::{
+    ChannelGroup, TargetBinding, TrackEntry, TrackFlags, TrackKind, TrackProperties, TrackTree,
+    UnitTag,
+};
+
+fn insertion_index(times: &[Tick], tick: Tick) -> Result<usize> {
+    match times.binary_search(&tick) {
+        Ok(_) => Err(CoreError::EditRejected("a key already occupies this tick")),
+        Err(index) => Ok(index),
+    }
 }
+
+fn update_index(times: &[Tick], old: usize, tick: Tick) -> Result<usize> {
+    if times[old] == tick {
+        return Ok(old);
+    }
+    let index = insertion_index(times, tick)?;
+    Ok(index - usize::from(index > old))
+}
+
+#[cfg(test)]
+mod tests;
