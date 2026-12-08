@@ -116,6 +116,7 @@ struct Staging {
     edited_warps: BTreeSet<TrackId>,
     related_clips: BTreeSet<ClipId>,
     transition_curves: Vec<(TransitionId, TransitionCurve)>,
+    crossfade_curves: Vec<(TrackId, ClipId, ClipId, TransitionCurve)>,
 }
 
 impl Staging {
@@ -141,6 +142,7 @@ impl Staging {
             edited_warps: BTreeSet::new(),
             related_clips: BTreeSet::new(),
             transition_curves: Vec::new(),
+            crossfade_curves: Vec::new(),
         }
     }
 
@@ -233,6 +235,12 @@ impl Staging {
                 self.dirty.insert(*track);
             }
             EditOp::SetTransitionCurve { id, curve } => self.transition_curves.push((*id, *curve)),
+            EditOp::SetCrossfadeCurve {
+                track,
+                left,
+                right,
+                curve,
+            } => self.crossfade_curves.push((*track, *left, *right, *curve)),
             EditOp::AddLinkGroup { clips } => {
                 self.doc.add_link_group(clips)?;
                 self.mark_links(clips.iter().copied());
@@ -511,6 +519,16 @@ impl Staging {
             self.doc.set_transition_curve(id, curve)?;
             self.dirty
                 .insert(self.doc.transition(id).expect("validated transition").track);
+            self.changes.transitions = true;
+        }
+        for (track, left, right, curve) in self.crossfade_curves {
+            let id = self
+                .doc
+                .crossfade(track, left, right)
+                .ok_or(CoreError::InvalidHandle("transition"))?
+                .id;
+            self.doc.set_transition_curve(id, curve)?;
+            self.dirty.insert(track);
             self.changes.transitions = true;
         }
         Ok(StatePatch::from_staged(self.doc, self.changes, self.dirty))

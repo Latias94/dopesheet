@@ -79,6 +79,19 @@ fn exact_span_endpoints_and_wide_linear_ratio() {
         0.0,
         1e-15,
     );
+    near(
+        eval_span_at_real(
+            Tick::MIN,
+            2.0_f64.powi(64),
+            &left,
+            Tick::MAX,
+            0.0,
+            &right,
+            Tick(i64::MAX - 1).into(),
+        ),
+        1.0,
+        1e-12,
+    );
     for interpolation in [
         Interpolation::Constant,
         Interpolation::Linear,

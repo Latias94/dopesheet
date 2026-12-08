@@ -100,3 +100,33 @@ fn warmed_clips_use_a_single_crossfade_and_the_canonical_source_map() {
     assert_eq!(allocation.count_total, 0);
     assert_eq!(allocation.bytes_total, 0);
 }
+
+#[test]
+fn nested_clip_crossfade_uses_true_overlap_intersection() {
+    let mut doc = TimelineDoc::new(DocId(11));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let outer = doc
+        .add_clip(
+            track,
+            Clip::new(range(0, 100), Tick::ZERO, FrameRate::FPS_24, PayloadId(1)).unwrap(),
+        )
+        .unwrap();
+    let inner = doc
+        .add_clip(
+            track,
+            Clip::new(range(20, 20), Tick::ZERO, FrameRate::FPS_24, PayloadId(2)).unwrap(),
+        )
+        .unwrap();
+    let mut hits = Vec::with_capacity(2);
+    sample_clips(&doc, track, t(39), &mut hits).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].clip_id, outer);
+    assert_eq!(hits[1].clip_id, inner);
+    assert!((hits[1].blend_weight - 19.0 / 20.0).abs() < 1e-12);
+    assert!((hits[0].blend_weight - 1.0 / 20.0).abs() < 1e-12);
+}

@@ -418,6 +418,49 @@ fn spanning_marker_policies_and_fixed_interval_edits() {
     );
 }
 
+#[test]
+fn split_outside_crossfade_preserves_smooth_step_through_undo_redo() {
+    use crate::model::TransitionCurve;
+
+    let mut doc = TimelineDoc::new(DocId(88));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let a = doc.add_clip(track, media(0, 100)).unwrap();
+    let b = doc.add_clip(track, media(80, 180)).unwrap();
+    let edge = doc.crossfade(track, a, b).unwrap().id;
+    doc.set_transition_curve(edge, TransitionCurve::SmoothStep)
+        .unwrap();
+
+    let mut history = HistoryStack::new(16);
+    let plan = plan_split(&doc, a, Tick(40)).unwrap();
+    assert_eq!(plan.splits.len(), 1);
+    let right_half = plan.splits[0].right;
+    let applied = apply_delta(&mut doc, &plan.delta).unwrap();
+    history.record(applied, "split");
+
+    let migrated = doc.crossfade(track, right_half, b).unwrap();
+    assert_eq!(migrated.curve, TransitionCurve::SmoothStep);
+    let mut hits = Vec::with_capacity(2);
+    crate::eval::sample_clips(&doc, track, Tick(85).into(), &mut hits).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!((hits[1].blend_weight - 0.15625).abs() < 1e-12);
+
+    history.undo(&mut doc).unwrap();
+    assert_eq!(
+        doc.crossfade(track, a, b).unwrap().curve,
+        TransitionCurve::SmoothStep
+    );
+    history.redo(&mut doc).unwrap();
+    assert_eq!(
+        doc.crossfade(track, right_half, b).unwrap().curve,
+        TransitionCurve::SmoothStep
+    );
+}
+
 #[cfg(feature = "serde")]
 fn clip_image(doc: &TimelineDoc) -> Vec<u8> {
     use crate::model::dto::TrackKindDto;

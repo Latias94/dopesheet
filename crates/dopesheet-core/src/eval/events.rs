@@ -343,11 +343,11 @@ impl<'a> EventTracks<'a> {
     fn next_tick(&self, range: DirectedRange) -> Option<Tick> {
         let mut next = None;
         let reverse = range.reverse();
-        let mut consider = |tick: Tick| {
+        let update = |best_slot: &mut Option<Tick>, tick: Tick| {
             if range.contains(tick.into())
-                && next.is_none_or(|best| if reverse { tick > best } else { tick < best })
+                && best_slot.is_none_or(|best| if reverse { tick > best } else { tick < best })
             {
-                next = Some(tick);
+                *best_slot = Some(tick);
             }
         };
         for &track in self.tracks {
@@ -361,18 +361,52 @@ impl<'a> EventTracks<'a> {
                         indices.next()
                     };
                     if let Some(index) = index {
-                        consider(times[index]);
+                        update(&mut next, times[index]);
                     }
                 }
                 TrackKind::Marker(track) => {
-                    for &id in track.markers() {
-                        let marker = self.doc.marker(id).expect("validated marker index");
-                        if TickReal::from_tick(marker.range.start()) > range.ascending().end {
-                            break;
+                    let markers = track.markers();
+                    let max_end = track.max_end();
+                    let bounds = range.ascending();
+                    let lo = max_end.partition_point(|&end| {
+                        let time = TickReal::from_tick(end);
+                        time < bounds.start || (!bounds.start_closed && time == bounds.start)
+                    });
+                    let hi = markers.partition_point(|&id| {
+                        let start = TickReal::from_tick(
+                            self.doc
+                                .marker(id)
+                                .expect("validated marker index")
+                                .range
+                                .start(),
+                        );
+                        start < bounds.end || (bounds.end_closed && start == bounds.end)
+                    });
+                    if reverse {
+                        for index in (lo..hi).rev() {
+                            if next.is_some_and(|best| max_end[index] <= best) {
+                                break;
+                            }
+                            let marker = self
+                                .doc
+                                .marker(markers[index])
+                                .expect("validated marker index");
+                            update(&mut next, marker.range.start());
+                            if !marker.range.is_empty() {
+                                update(&mut next, marker.range.end());
+                            }
                         }
-                        consider(marker.range.start());
-                        if !marker.range.is_empty() {
-                            consider(marker.range.end());
+                    } else {
+                        for &id in &markers[lo..hi] {
+                            let marker = self.doc.marker(id).expect("validated marker index");
+                            let start = marker.range.start();
+                            if next.is_some_and(|best| start >= best) {
+                                break;
+                            }
+                            update(&mut next, start);
+                            if !marker.range.is_empty() {
+                                update(&mut next, marker.range.end());
+                            }
                         }
                     }
                 }
@@ -389,31 +423,139 @@ impl<'a> EventTracks<'a> {
         mut time_at: impl FnMut(Tick) -> Result<TickReal>,
         visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
     ) -> VisitResult {
-        if let &[track_id] = self.tracks
-            && let TrackKind::Discrete(track) = self.kind(track_id)
-        {
-            let mut indices = range.indices(track.times());
-            let mut next = || {
-                if range.reverse() {
-                    indices.next_back()
-                } else {
-                    indices.next()
+        if let &[track_id] = self.tracks {
+            match self.kind(track_id) {
+                TrackKind::Discrete(track) => {
+                    let mut indices = range.indices(track.times());
+                    let mut next = || {
+                        if range.reverse() {
+                            indices.next_back()
+                        } else {
+                            indices.next()
+                        }
+                    };
+                    while let Some(index) = next() {
+                        let timeline_time = time_at(track.times()[index])?;
+                        if visit(EventHit {
+                            track_id,
+                            kind: discrete_hit(track, index),
+                            timeline_time,
+                            lap,
+                        })
+                        .is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    return Ok(ControlFlow::Continue(()));
                 }
-            };
-            while let Some(index) = next() {
-                let timeline_time = time_at(track.times()[index])?;
-                if visit(EventHit {
-                    track_id,
-                    kind: discrete_hit(track, index),
-                    timeline_time,
-                    lap,
-                })
-                .is_break()
-                {
-                    return Ok(ControlFlow::Break(()));
+                TrackKind::Marker(track) if !track.has_ranges() => {
+                    let markers = track.markers();
+                    let bounds = range.ascending();
+                    let lo = markers.partition_point(|&id| {
+                        let start = TickReal::from_tick(
+                            self.doc
+                                .marker(id)
+                                .expect("validated marker index")
+                                .range
+                                .start(),
+                        );
+                        start < bounds.start || (!bounds.start_closed && start == bounds.start)
+                    });
+                    let hi = markers.partition_point(|&id| {
+                        let start = TickReal::from_tick(
+                            self.doc
+                                .marker(id)
+                                .expect("validated marker index")
+                                .range
+                                .start(),
+                        );
+                        start < bounds.end || (bounds.end_closed && start == bounds.end)
+                    });
+                    if range.reverse() {
+                        let mut end = hi;
+                        while end > lo {
+                            let tick = self
+                                .doc
+                                .marker(markers[end - 1])
+                                .expect("validated marker index")
+                                .range
+                                .start();
+                            let mut start = end - 1;
+                            while start > lo
+                                && self
+                                    .doc
+                                    .marker(markers[start - 1])
+                                    .expect("validated marker index")
+                                    .range
+                                    .start()
+                                    == tick
+                            {
+                                start -= 1;
+                            }
+                            let timeline_time = time_at(tick)?;
+                            for &marker_id in &markers[start..end] {
+                                let payload = self
+                                    .doc
+                                    .marker(marker_id)
+                                    .expect("validated marker index")
+                                    .payload;
+                                if visit(EventHit {
+                                    track_id,
+                                    kind: EventHitKind::MarkerStart {
+                                        marker_id,
+                                        payload,
+                                        tick,
+                                    },
+                                    timeline_time,
+                                    lap,
+                                })
+                                .is_break()
+                                {
+                                    return Ok(ControlFlow::Break(()));
+                                }
+                            }
+                            end = start;
+                        }
+                    } else {
+                        let mut index = lo;
+                        while index < hi {
+                            let tick = self
+                                .doc
+                                .marker(markers[index])
+                                .expect("validated marker index")
+                                .range
+                                .start();
+                            let timeline_time = time_at(tick)?;
+                            while index < hi {
+                                let marker_id = markers[index];
+                                let marker =
+                                    self.doc.marker(marker_id).expect("validated marker index");
+                                if marker.range.start() != tick {
+                                    break;
+                                }
+                                if visit(EventHit {
+                                    track_id,
+                                    kind: EventHitKind::MarkerStart {
+                                        marker_id,
+                                        payload: marker.payload,
+                                        tick,
+                                    },
+                                    timeline_time,
+                                    lap,
+                                })
+                                .is_break()
+                                {
+                                    return Ok(ControlFlow::Break(()));
+                                }
+                                index += 1;
+                            }
+                        }
+                    }
+                    return Ok(ControlFlow::Continue(()));
                 }
+                _ => {}
             }
-            return Ok(ControlFlow::Continue(()));
         }
         while let Some(tick) = self.next_tick(range) {
             let timeline_time = time_at(tick)?;
@@ -449,7 +591,9 @@ impl<'a> EventTracks<'a> {
                     }
                 }
                 TrackKind::Marker(track) => {
-                    for &marker_id in track.markers() {
+                    let markers = track.markers();
+                    let lo = track.max_end().partition_point(|&end| end < tick);
+                    for &marker_id in &markers[lo..] {
                         let marker = self.doc.marker(marker_id).expect("validated marker index");
                         let payload = marker.payload;
                         if marker.range.start() > tick {

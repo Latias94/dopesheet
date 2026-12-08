@@ -251,9 +251,7 @@ impl<'a> HitTest<'a> {
                 .map(|key| self.key_target(track, key, geometry.x(key.tick), None))
         };
         let target = match entry.kind() {
-            TrackKind::Group if self.overlay.collapsed_tracks.contains(&track) => {
-                self.summary_key(track, min, max, distance)
-            }
+            TrackKind::Group => self.summary_key(track, min, max, distance),
             TrackKind::Clip(clips) => self.clip_hit(track, clips, x),
             TrackKind::Marker(markers) => self.marker_hit(track, markers.markers(), x, center_dy),
             _ => key_hit(),

@@ -363,7 +363,11 @@ impl TryFrom<TrackDto> for TrackEntry {
                 TrackKind::Clip(track)
             }
             TrackKindDto::Discrete(track) => TrackKind::Discrete(track.try_into()?),
-            TrackKindDto::Marker { markers } => TrackKind::Marker(MarkerTrack { markers }),
+            TrackKindDto::Marker { markers } => TrackKind::Marker(MarkerTrack {
+                markers,
+                max_end: Vec::new(),
+                has_ranges: false,
+            }),
         };
         Ok(Self {
             kind,
@@ -565,6 +569,10 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
             }
             TrackKind::Marker(track) => {
                 let mut previous = None;
+                let mut running_max = Tick::MIN;
+                track.max_end.clear();
+                track.max_end.reserve(track.markers.len());
+                track.has_ranges = false;
                 for &id in &track.markers {
                     let marker = doc
                         .markers
@@ -584,6 +592,9 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
                         "unordered marker handles",
                     )?;
                     previous = Some(key);
+                    track.has_ranges |= !marker.range.is_empty();
+                    running_max = running_max.max(marker.range.end());
+                    track.max_end.push(running_max);
                 }
             }
             _ => {}

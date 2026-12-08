@@ -510,3 +510,45 @@ fn warmed_shift_marquee_with_non_empty_baseline_allocates_zero_bytes() {
     assert_eq!(allocs.count_total, 0);
     assert_eq!(allocs.bytes_total, 0);
 }
+
+#[test]
+fn expanded_group_row_hits_visible_summary_key_and_falls_back_to_row() {
+    use crate::view::{TimelineViewSnapshot, build_view_snapshot};
+
+    let mut doc = TimelineDoc::new(DocId(42));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    add_curve(&mut doc, Some(group), [key(10, 5.0)]);
+    let view = session(2);
+    let mut snapshot = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &view.viewport,
+        &view.overlay_input(),
+        &mut snapshot,
+    )
+    .unwrap();
+    let marker = snapshot
+        .summary_keys
+        .iter()
+        .find(|m| m.group_track_id == group && m.tick == Tick(10))
+        .expect("expanded group row must emit summary key marker");
+
+    let tester = HitTest::new(
+        &doc,
+        &view.viewport,
+        ReadView::Committed,
+        view.overlay_input(),
+    );
+    assert_eq!(
+        tester.hit_test((marker.x_px, marker.row_y_px)),
+        HitTarget::SummaryKey {
+            group_track: group,
+            tick: Tick(10),
+        }
+    );
+    assert_eq!(
+        tester.hit_test((marker.x_px + 80.0, marker.row_y_px)),
+        HitTarget::TrackRow { track: group }
+    );
+}

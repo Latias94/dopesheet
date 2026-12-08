@@ -278,8 +278,23 @@ proptest! {
         evaluate_curves_batch(&doc, &[first], t(0), &[base], None, &mut fast).unwrap();
         evaluate_curves_batch(&doc, &[first, second], t(0), &[base], None, &mut general).unwrap();
         prop_assert_eq!(fast[0].to_bits(), general[0].to_bits());
-        prop_assert_eq!(fast[0].to_bits(), (base + (value - base)).to_bits());
+        prop_assert_eq!(fast[0].to_bits(), value.to_bits());
     }
+}
+
+#[test]
+fn full_override_does_not_cancel_against_large_base() {
+    let mut doc = TimelineDoc::new(DocId(1));
+    let track = constant(&mut doc, 1.0);
+    let zero = constant(&mut doc, 0.0);
+    let req = request(track, 0, 1.0, BlendMode::Override);
+    let nop = request(zero, 0, 1.0, BlendMode::Additive);
+    let mut single = [0.0];
+    let mut multi = [0.0];
+    evaluate_curves_batch(&doc, &[req], t(0), &[1.0e16], None, &mut single).unwrap();
+    evaluate_curves_batch(&doc, &[req, nop], t(0), &[1.0e16], None, &mut multi).unwrap();
+    assert_eq!(single[0], 1.0);
+    assert_eq!(multi[0], 1.0);
 }
 
 #[test]

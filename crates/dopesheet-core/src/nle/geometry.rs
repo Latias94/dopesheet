@@ -44,7 +44,7 @@ impl Motion {
         i128::from(self.clip.start.0) + i128::from(self.clip.duration.0)
     }
 
-    fn range_at(&self, delta: i64) -> GeometryResult<TickRange> {
+    pub(super) fn range_at(&self, delta: i64) -> GeometryResult<TickRange> {
         let floor = self.clip.start.0.min(0);
         let start =
             i128::from(self.clip.start.0) + i128::from(delta) * i128::from(self.moves_start());

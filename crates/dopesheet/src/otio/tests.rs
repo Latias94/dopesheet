@@ -207,3 +207,52 @@ fn otio_export_rejects_mismatched_metadata_doc_id() {
     let other_doc = TimelineDoc::new(DocId(200));
     assert!(export_otio_json_with_metadata(&other_doc, &report.metadata).is_err());
 }
+
+#[test]
+fn otio_round_trip_preserves_unit_speed_split_and_head_trim_source_start() {
+    let mut doc = TimelineDoc::new(DocId(55));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let frame = FLICKS_PER_SECOND / 24;
+    let source_in = Tick(100 * frame);
+    let clip = Clip::new(
+        TickRange::try_new(Tick::ZERO, Tick(100 * frame)).unwrap(),
+        source_in,
+        FrameRate::FPS_24,
+        PayloadId(1),
+    )
+    .unwrap();
+    let clip_id = doc.add_clip(track, clip).unwrap();
+
+    let split_plan = crate::nle::plan_split(&doc, clip_id, Tick(40 * frame)).unwrap();
+    crate::transaction::apply_delta(&mut doc, &split_plan.delta).unwrap();
+
+    let (exported, export_report) = export_otio_json(&doc).unwrap();
+    assert!(
+        export_report.diagnostics.is_empty(),
+        "1x split clips should export cleanly without unsupported effect diagnostics: {:?}",
+        export_report.diagnostics
+    );
+    let (reimported, _) = import_otio_json(&exported, DocId(56)).unwrap();
+    let clip_track = reimported
+        .tracks()
+        .find_map(|(_, entry)| match entry.kind() {
+            TrackKind::Clip(t) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(clip_track.clips().len(), 2);
+    let right_id = clip_track.clips()[1];
+    let right = reimported.clip(right_id).unwrap();
+    assert_eq!(right.start, Tick(40 * frame));
+    assert_eq!(
+        reimported
+            .clip_source_tick_at(right_id, crate::TickReal::ZERO)
+            .unwrap(),
+        crate::TickReal::from_tick(Tick(140 * frame))
+    );
+}

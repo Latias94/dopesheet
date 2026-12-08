@@ -119,6 +119,13 @@ pub enum EditOp {
         id: TransitionId,
         curve: TransitionCurve,
     },
+    /// Updates an edge in the final clip layout identified by its track and clip endpoints.
+    SetCrossfadeCurve {
+        track: TrackId,
+        left: ClipId,
+        right: ClipId,
+        curve: TransitionCurve,
+    },
     AddLinkGroup {
         clips: Vec<ClipId>,
     },

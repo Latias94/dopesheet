@@ -63,10 +63,18 @@ pub fn eval_span_at_real(
         return right_in_val;
     }
     let span = t1.diff_i128(t0) as f64;
-    let s = eval_t.diff_f64(start) / span;
+    let from_start = eval_t.diff_f64(start);
+    let to_end = end.diff_f64(eval_t);
+    let s = from_start / span;
     match left_tangent.interpolation {
         Interpolation::Constant => left_out_val,
-        Interpolation::Linear => lerp(left_out_val, right_in_val, s),
+        Interpolation::Linear => {
+            if from_start <= to_end {
+                lerp(left_out_val, right_in_val, from_start / span)
+            } else {
+                lerp(right_in_val, left_out_val, to_end / span)
+            }
+        }
         Interpolation::Easing(spec) => lerp(left_out_val, right_in_val, eval_easing(spec, s)),
         Interpolation::CubicBezier => {
             let (out, incoming) = span_handles(span, left_tangent, right_tangent);

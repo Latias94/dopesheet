@@ -5,8 +5,8 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, LinkGroupId, TrackId};
-use crate::model::doc::edit::{clip_id_at, link_id_at};
-use crate::model::{Clip, Marker, TimelineDoc, TrackFlags};
+use crate::model::doc::edit::{clip_id_at, clip_overlaps, link_id_at};
+use crate::model::{Clip, Marker, TimelineDoc, TrackFlags, TransitionCurve};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
 
@@ -208,6 +208,87 @@ impl<'a> Draft<'a> {
         }
         for clips in self.right_groups {
             ops.push(EditOp::AddLinkGroup { clips });
+        }
+        if !self.splits.is_empty() {
+            let mut origin = BTreeMap::new();
+            for split in &self.splits {
+                let root = origin
+                    .get(&split.original)
+                    .copied()
+                    .unwrap_or(split.original);
+                origin.insert(split.right, root);
+            }
+            for (&track, motion) in &self.tracks {
+                let mut intervals = Vec::with_capacity(motion.clips.len());
+                for (&id, candidate) in &motion.clips {
+                    intervals.push((id, candidate.range_at(delta)?));
+                }
+                let overlaps = clip_overlaps(motion.policy, intervals)?;
+                for (left, right) in overlaps {
+                    if self.doc.crossfade(track, left, right).is_some()
+                        || self.doc.crossfade(track, right, left).is_some()
+                    {
+                        continue;
+                    }
+                    let orig_left = origin.get(&left).copied().unwrap_or(left);
+                    let orig_right = origin.get(&right).copied().unwrap_or(right);
+                    if orig_left == orig_right {
+                        continue;
+                    }
+                    let Some(edge) = self
+                        .doc
+                        .crossfade(track, orig_left, orig_right)
+                        .or_else(|| self.doc.crossfade(track, orig_right, orig_left))
+                    else {
+                        continue;
+                    };
+                    if edge.curve == TransitionCurve::Linear {
+                        continue;
+                    }
+                    let old_left = self
+                        .doc
+                        .clip(edge.left_clip)
+                        .ok_or(CoreError::InvalidHandle("clip"))?
+                        .range()?;
+                    let old_right = self
+                        .doc
+                        .clip(edge.right_clip)
+                        .ok_or(CoreError::InvalidHandle("clip"))?
+                        .range()?;
+                    let Some(old_overlap) = old_left.intersection(old_right) else {
+                        continue;
+                    };
+                    let left_motion = &motion.clips[&left];
+                    let right_motion = &motion.clips[&right];
+                    let pre_overlap = left_motion.clip.range().ok().and_then(|a| {
+                        right_motion
+                            .clip
+                            .range()
+                            .ok()
+                            .and_then(|b| a.intersection(b))
+                    });
+                    let final_overlap = left_motion
+                        .range_at(delta)?
+                        .intersection(right_motion.range_at(delta)?);
+                    let expected_final = if delta != 0
+                        && left_motion.kind == MotionKind::Shift
+                        && right_motion.kind == MotionKind::Shift
+                    {
+                        old_overlap.checked_add(Tick(delta))
+                    } else {
+                        Some(old_overlap)
+                    };
+                    if pre_overlap == Some(old_overlap) && final_overlap == expected_final {
+                        ops.push(EditOp::SetCrossfadeCurve {
+                            track,
+                            left,
+                            right,
+                            curve: edge.curve,
+                        });
+                        affected.insert(track);
+                    }
+                }
+            }
         }
         for (track, edit) in self.markers {
             ops.push(match edit {

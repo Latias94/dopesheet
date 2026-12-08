@@ -34,7 +34,11 @@ pub fn sample_clips(
         return Ok(());
     };
     if let Some(right) = active.next().transpose()? {
-        let progress = time.ratio_in_span(right.start, left.range()?.end());
+        let overlap = left
+            .range()?
+            .intersection(right.range()?)
+            .ok_or(CoreError::InvariantViolation("active clips do not overlap"))?;
+        let progress = time.ratio_in_span(overlap.start(), overlap.end());
         let curve = doc
             .crossfade(track_id, left.id, right.id)
             .map(|edge| edge.curve);

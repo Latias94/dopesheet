@@ -315,12 +315,11 @@ fn evaluate_batch(
                 cursors.as_deref_mut().map(|cursors| &mut cursors[index]),
             )?;
             if writers[lane] == 1 && weight == 1.0 && blend == BlendMode::Override {
-                // Specialize the general expression without changing its rounding.
-                let base = base[slot];
-                out[lane] = base + (value - base);
+                out[lane] = value;
             } else {
                 let acc = &mut out[lane];
                 match blend {
+                    BlendMode::Override if weight == 1.0 => *acc = value,
                     BlendMode::Override => *acc += (value - *acc) * weight,
                     BlendMode::Additive => *acc += value * weight,
                 }

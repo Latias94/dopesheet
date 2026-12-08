@@ -429,10 +429,10 @@ impl TimelineDoc {
     pub fn add_marker(&mut self, track: TrackId, mut marker: Marker) -> Result<MarkerId> {
         let id = self.vacancies.markers.next(&self.markers)?;
         marker.id = id;
-        let ids = self.plan_markers(track, id, Some(&marker))?;
+        let planned = self.plan_markers(track, id, Some(&marker))?;
         self.publish()?;
         self.vacancies.markers.insert(&mut self.markers, marker);
-        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(id)
     }
 
@@ -444,18 +444,18 @@ impl TimelineDoc {
     ) -> Result<()> {
         self.require_marker_on_track(track, id)?;
         marker.id = id;
-        let ids = self.plan_markers(track, id, Some(&marker))?;
+        let planned = self.plan_markers(track, id, Some(&marker))?;
         self.publish()?;
         *self.markers.get_mut(id).expect("validated marker") = marker;
-        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(())
     }
 
     pub fn remove_marker(&mut self, track: TrackId, id: MarkerId) -> Result<Marker> {
         self.require_marker_on_track(track, id)?;
-        let ids = self.plan_markers(track, id, None)?;
+        let planned = self.plan_markers(track, id, None)?;
         self.publish()?;
-        self.changed_track(track).kind = TrackKind::Marker(super::MarkerTrack { markers: ids });
+        self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(self
             .vacancies
             .markers
@@ -738,7 +738,7 @@ impl TimelineDoc {
         track: TrackId,
         id: MarkerId,
         marker: Option<&Marker>,
-    ) -> Result<Vec<MarkerId>> {
+    ) -> Result<super::MarkerTrack> {
         let mut markers = self.marker_ids(track)?.to_vec();
         markers.retain(|&key| key != id);
         if let Some(marker) = marker {
@@ -749,7 +749,24 @@ impl TimelineDoc {
             });
             markers.insert(position, id);
         }
-        Ok(markers)
+        let mut max_end = Vec::with_capacity(markers.len());
+        let mut running = Tick::MIN;
+        let mut has_ranges = false;
+        for &key in &markers {
+            let range = if key == id {
+                marker.expect("inserted marker").range
+            } else {
+                self.markers.get(key).expect("live marker").range
+            };
+            has_ranges |= !range.is_empty();
+            running = running.max(range.end());
+            max_end.push(running);
+        }
+        Ok(super::MarkerTrack {
+            markers,
+            max_end,
+            has_ranges,
+        })
     }
 
     fn publish(&mut self) -> Result<()> {

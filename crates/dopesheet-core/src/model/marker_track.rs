@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::id::{MarkerId, PayloadId};
-use crate::time::TickRange;
+use crate::time::{Tick, TickRange};
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -31,11 +31,23 @@ impl Marker {
 #[derive(Clone, Debug, Default)]
 pub struct MarkerTrack {
     pub(super) markers: Vec<MarkerId>,
+    pub(super) max_end: Vec<Tick>,
+    pub(super) has_ranges: bool,
 }
 
 impl MarkerTrack {
     /// Marker handles in `(range.start(), id)` order.
     pub fn markers(&self) -> &[MarkerId] {
         &self.markers
+    }
+
+    /// Prefix maximum of each marker's `range.end()`, aligned with [`Self::markers`].
+    pub fn max_end(&self) -> &[Tick] {
+        &self.max_end
+    }
+
+    /// Returns `true` when at least one marker on this track has non-zero duration.
+    pub const fn has_ranges(&self) -> bool {
+        self.has_ranges
     }
 }

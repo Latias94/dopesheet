@@ -399,9 +399,8 @@ impl<'a> Exporter<'a> {
     fn clip(&mut self, plan: &ClipPlan<'_>, scopes: &mut ScopeMarkers<'_>) -> Result<Value> {
         let clip = plan.clip;
         let path = format!("clip {:?}", clip.id);
-        if !matches!(clip.time_warp, ClipTimeWarp::Linear(1.0))
-            || clip.warp_phase_offset != Tick::ZERO
-        {
+        let is_unit_linear = matches!(clip.time_warp, ClipTimeWarp::Linear(1.0));
+        if !is_unit_linear {
             self.warn(
                 DiagnosticKind::UnsupportedEffect,
                 &path,
@@ -415,8 +414,15 @@ impl<'a> Exporter<'a> {
                 "omitted clip link group",
             );
         }
-        let trim = sub(plan.cut_start, clip.start, &path)?;
-        let source = add(clip.source_in, trim, &path)?;
+        let phase = if is_unit_linear {
+            clip.warp_phase_offset
+        } else {
+            Tick::ZERO
+        };
+        let source_i128 = i128::from(clip.source_in.0)
+            + i128::from(phase.0)
+            + plan.cut_start.diff_i128(clip.start);
+        let source = super::narrow(source_i128, &path)?;
         let duration = sub(plan.cut_end, plan.cut_start, &path)?;
         let range = self.range(source, duration, clip.source_rate, &path);
         let media = self.metadata.and_then(|meta| meta.media.get(&clip.id));

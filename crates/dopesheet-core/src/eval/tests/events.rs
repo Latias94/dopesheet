@@ -413,3 +413,79 @@ fn linear_clip_uses_wide_source_and_timeline_origins() {
         TickReal(t(start + 2).0 + (1_i128 << 63))
     );
 }
+
+#[test]
+fn point_marker_advance_matches_oracle_forward_reverse_and_same_tick_zero_alloc() {
+    let mut doc = TimelineDoc::new(DocId(17));
+    let track = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let mut expected_ids = Vec::with_capacity(600);
+    for i in 0_i64..500 {
+        let tick = i * 2;
+        let id = doc
+            .add_marker(
+                track,
+                Marker::new(range(tick, 0), PayloadId(i as u64), "pt".into()),
+            )
+            .unwrap();
+        expected_ids.push((tick, id));
+        if i % 50 == 0 {
+            // Same-tick pair to verify ascending track order even during reverse traversal.
+            let dup = doc
+                .add_marker(
+                    track,
+                    Marker::new(range(tick, 0), PayloadId(10_000 + i as u64), "dup".into()),
+                )
+                .unwrap();
+            expected_ids.push((tick, dup));
+        }
+    }
+
+    let mut hits = Vec::with_capacity(expected_ids.len());
+    let forward = EvalInterval {
+        start: t(0),
+        delta: t(1000),
+        include_start_closed: true,
+        ..EvalInterval::default()
+    };
+    let reverse = EvalInterval {
+        start: t(1000),
+        delta: t(-1000),
+        include_start_closed: false,
+        ..EvalInterval::default()
+    };
+    sample_events_interval(&doc, &[track], forward, &mut hits).unwrap();
+    let actual_fwd: Vec<_> = hits
+        .iter()
+        .map(|h| match h.kind {
+            EventHitKind::MarkerStart {
+                marker_id, tick, ..
+            } => (tick.0, marker_id),
+            other => panic!("unexpected hit {other:?}"),
+        })
+        .collect();
+    assert_eq!(actual_fwd, expected_ids);
+
+    sample_events_interval(&doc, &[track], reverse, &mut hits).unwrap();
+    let mut expected_rev = expected_ids.clone();
+    // Reverse order of ticks, preserving ascending track order within identical ticks.
+    expected_rev.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let actual_rev: Vec<_> = hits
+        .iter()
+        .map(|h| match h.kind {
+            EventHitKind::MarkerStart {
+                marker_id, tick, ..
+            } => (tick.0, marker_id),
+            other => panic!("unexpected hit {other:?}"),
+        })
+        .collect();
+    assert_eq!(actual_rev, expected_rev);
+
+    let allocs = allocation_counter::measure(|| {
+        sample_events_interval(&doc, &[track], forward, &mut hits).unwrap();
+        sample_events_interval(&doc, &[track], reverse, &mut hits).unwrap();
+    });
+    assert_eq!(allocs.count_total, 0);
+    assert_eq!(allocs.bytes_total, 0);
+}
