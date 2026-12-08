@@ -1,0 +1,381 @@
+//! Generational handles, document/history identity types, and reusable `SlotArena`.
+
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+
+/// Unique logical identity of a [`crate::model::TimelineDoc`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DocId(pub u64);
+
+/// Monotonic, never-reused history head identifier for branch-safe Undo/Redo and delta replay.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HistoryHeadId(pub u64);
+
+/// Unique identity of an editor view session attached to a document.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionId(pub u64);
+
+/// Identity token for a document-owned preview edit lease (ADR-0003).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LeaseId {
+    pub doc_id: DocId,
+    pub owner: SessionId,
+    pub lease_seq: u64,
+    pub base_head: HistoryHeadId,
+}
+
+/// Raw generational slot key `(index, generation)` shared across typed handles.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RawSlotId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl RawSlotId {
+    #[inline]
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}
+
+impl fmt::Debug for RawSlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}v{}", self.index, self.generation)
+    }
+}
+
+macro_rules! define_slot_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        pub struct $name(pub RawSlotId);
+
+        impl $name {
+            #[inline]
+            pub const fn from_raw(index: u32, generation: u32) -> Self {
+                Self(RawSlotId::new(index, generation))
+            }
+
+            #[inline]
+            pub const fn index(self) -> u32 {
+                self.0.index
+            }
+
+            #[inline]
+            pub const fn generation(self) -> u32 {
+                self.0.generation
+            }
+
+            #[inline]
+            pub const fn raw(self) -> RawSlotId {
+                self.0
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({:?})", stringify!($name), self.0)
+            }
+        }
+    };
+}
+
+define_slot_id!(
+    /// Generational handle to a track or group in [`crate::model::TimelineDoc`].
+    TrackId
+);
+define_slot_id!(
+    /// Generational handle to a keyframe within a track (stable across time re-sorts).
+    KeyId
+);
+define_slot_id!(
+    /// Generational handle to a clip in [`crate::model::TimelineDoc`].
+    ClipId
+);
+define_slot_id!(
+    /// Generational handle to a marker in [`crate::model::TimelineDoc`].
+    MarkerId
+);
+define_slot_id!(
+    /// Generational handle to an explicit crossfade edge between two clips.
+    TransitionId
+);
+define_slot_id!(
+    /// Generational handle to a multi-track clip link group (e.g. synchronized A/V pair).
+    LinkGroupId
+);
+define_slot_id!(
+    /// Generational handle to a semantic channel group (`Vec3`, `Euler`, `ColorRgba`).
+    ChannelGroupId
+);
+
+/// Typed handle restricted to a scalar leaf `CurveTrack` (prevents recursive clip time-warp cycles).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScalarCurveRef(pub TrackId);
+
+impl ScalarCurveRef {
+    #[inline]
+    pub const fn track_id(self) -> TrackId {
+        self.0
+    }
+}
+
+/// Opaque multi-target binding slot (Blender 4.4 / UE Sequencer actor indirection).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BindingSlotId(pub u32);
+
+/// Opaque host channel path identifier within a [`BindingSlotId`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChannelPathId(pub u32);
+
+/// Opaque host payload identifier attached to clips, discrete keys, or markers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PayloadId(pub u64);
+
+/// Trait implemented by typed generational slot handles stored in [`SlotArena`].
+pub trait SlotKey: Copy + Eq {
+    fn from_raw_slot(raw: RawSlotId) -> Self;
+    fn into_raw_slot(self) -> RawSlotId;
+}
+
+macro_rules! impl_slot_key {
+    ($($name:ident),* $(,)?) => {
+        $(
+            impl SlotKey for $name {
+                #[inline]
+                fn from_raw_slot(raw: RawSlotId) -> Self {
+                    Self(raw)
+                }
+
+                #[inline]
+                fn into_raw_slot(self) -> RawSlotId {
+                    self.0
+                }
+            }
+        )*
+    };
+}
+
+impl_slot_key!(
+    TrackId,
+    KeyId,
+    ClipId,
+    MarkerId,
+    TransitionId,
+    LinkGroupId,
+    ChannelGroupId
+);
+
+#[derive(Clone, Debug)]
+struct ArenaSlot<T> {
+    generation: u32,
+    value: Option<T>,
+}
+
+/// Zero-`unsafe`, generational slot-map arena with deterministic ID reuse and explicit restore support.
+#[derive(Clone, Debug)]
+pub struct SlotArena<K: SlotKey, T> {
+    slots: Vec<ArenaSlot<T>>,
+    free: Vec<u32>,
+    len: usize,
+    _marker: PhantomData<fn() -> K>,
+}
+
+impl<K: SlotKey, T> Default for SlotArena<K, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: SlotKey, T> SlotArena<K, T> {
+    /// Creates an empty arena.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Creates an arena with pre-allocated slot capacity.
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(cap),
+            free: Vec::new(),
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Number of currently live entries.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if there are no live entries.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total backing slot count (including free slots).
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Inserts a value and returns its fresh generational key.
+    pub fn insert(&mut self, value: T) -> K {
+        self.len += 1;
+        if let Some(index) = self.free.pop() {
+            let slot = &mut self.slots[index as usize];
+            slot.value = Some(value);
+            K::from_raw_slot(RawSlotId::new(index, slot.generation))
+        } else {
+            let index = u32::try_from(self.slots.len()).expect("SlotArena exceeded u32::MAX slots");
+            self.slots.push(ArenaSlot {
+                generation: 1,
+                value: Some(value),
+            });
+            K::from_raw_slot(RawSlotId::new(index, 1))
+        }
+    }
+
+    /// Inserts or restores a value at an exact historical generational key (for deterministic Undo/Redo and deserialization).
+    ///
+    /// Returns `false` if the slot is currently occupied by a live entry.
+    pub fn insert_at(&mut self, key: K, value: T) -> bool {
+        let raw = key.into_raw_slot();
+        let idx = raw.index as usize;
+        if idx >= self.slots.len() {
+            let old_len = self.slots.len();
+            self.slots.resize_with(idx + 1, || ArenaSlot {
+                generation: 1,
+                value: None,
+            });
+            for gap in old_len..idx {
+                self.free.push(gap as u32);
+            }
+        } else {
+            if self.slots[idx].value.is_some() {
+                return false;
+            }
+            if let Some(pos) = self.free.iter().position(|&f| f == raw.index) {
+                self.free.swap_remove(pos);
+            }
+        }
+        self.slots[idx] = ArenaSlot {
+            generation: raw.generation.max(1),
+            value: Some(value),
+        };
+        self.len += 1;
+        true
+    }
+
+    /// Removes and returns the value at `key`, advancing the slot's generation counter.
+    pub fn remove(&mut self, key: K) -> Option<T> {
+        let raw = key.into_raw_slot();
+        let slot = self.slots.get_mut(raw.index as usize)?;
+        if slot.generation != raw.generation || slot.value.is_none() {
+            return None;
+        }
+        let val = slot.value.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free.push(raw.index);
+        self.len -= 1;
+        val
+    }
+
+    /// Returns `true` if `key` currently points to a live entry.
+    #[inline]
+    pub fn contains(&self, key: K) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Immutably borrows the entry for `key` if live and generation matches.
+    #[inline]
+    pub fn get(&self, key: K) -> Option<&T> {
+        let raw = key.into_raw_slot();
+        let slot = self.slots.get(raw.index as usize)?;
+        if slot.generation == raw.generation {
+            slot.value.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Mutably borrows the entry for `key` if live and generation matches.
+    #[inline]
+    pub fn get_mut(&mut self, key: K) -> Option<&mut T> {
+        let raw = key.into_raw_slot();
+        let slot = self.slots.get_mut(raw.index as usize)?;
+        if slot.generation == raw.generation {
+            slot.value.as_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Iterates over all live `(key, &value)` pairs in deterministic slot-index order.
+    pub fn iter(&self) -> impl Iterator<Item = (K, &T)> {
+        self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            slot.value.as_ref().map(|v| {
+                (
+                    K::from_raw_slot(RawSlotId::new(i as u32, slot.generation)),
+                    v,
+                )
+            })
+        })
+    }
+
+    /// Iterates mutably over all live `(key, &mut value)` pairs in deterministic slot-index order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut T)> {
+        self.slots.iter_mut().enumerate().filter_map(|(i, slot)| {
+            slot.value.as_mut().map(|v| {
+                (
+                    K::from_raw_slot(RawSlotId::new(i as u32, slot.generation)),
+                    v,
+                )
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_arena_generational_aba_and_restore() {
+        let mut arena: SlotArena<TrackId, u32> = SlotArena::new();
+        let k1 = arena.insert(10);
+        let k2 = arena.insert(20);
+        assert_eq!(arena.len(), 2);
+        assert_eq!(arena.get(k1), Some(&10));
+        assert_eq!(arena.remove(k1), Some(10));
+        assert_eq!(arena.get(k1), None);
+        let k1_reused = arena.insert(30);
+        assert_eq!(k1_reused.index(), k1.index());
+        assert_ne!(k1_reused.generation(), k1.generation());
+        assert_eq!(arena.get(k1), None);
+        assert_eq!(arena.get(k1_reused), Some(&30));
+        assert_eq!(arena.remove(k1_reused), Some(30));
+        assert!(arena.insert_at(k1, 99));
+        assert_eq!(arena.get(k1), Some(&99));
+        assert_eq!(arena.get(k2), Some(&20));
+    }
+}

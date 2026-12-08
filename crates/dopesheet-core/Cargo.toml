@@ -1,0 +1,30 @@
+[package]
+name = "dopesheet-core"
+description = "Zero-allocation, no_std + alloc headless sequencer, dope sheet, and F-Curve kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["edit", "std"]
+eval = []
+edit = ["eval"]
+std = []
+serde = ["dep:serde"]
+
+[dependencies]
+libm.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+allocation-counter.workspace = true
+proptest.workspace = true
+serde_json.workspace = true

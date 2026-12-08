@@ -1,0 +1,18 @@
+//! Ergonomic facade over [`dopesheet_core`], providing optional serialization,
+//! workspace helpers, and interchange adapters.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+
+pub use dopesheet_core::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facade_reexports_flicks_and_tick() {
+        assert_eq!(FLICKS_PER_SECOND, 705_600_000);
+        assert_eq!(Tick::ZERO.as_i64(), 0);
+    }
+}

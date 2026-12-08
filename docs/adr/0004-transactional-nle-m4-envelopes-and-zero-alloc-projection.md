@@ -1,0 +1,43 @@
+# ADR-0004: Transactional Two-Phase NLE Algebra, Event-Edge Traversal, M4 Envelopes, and Zero-Alloc Projection
+
+- **Status**: Accepted
+- **Date**: 2026-12-09
+
+## Context & Decision Drivers
+- Multi-track NLE edits (`Trim`, `Ripple`, `Roll`, `Slip`, `Slide`, `Split`, `Overwrite`, `Insert`) routinely corrupt production timelines when linked A/V clips clamp independently, spanning clips break sync, crossfades exhaust media handles or form 3-clip overlaps, or time-warped clips lose warp phase upon splitting.
+- Point-time evaluation drops events at `t = 0`, double-fires on direction reversal, misses whole-cycle wraps when `delta == k * period`, and breaks under non-linear Time Warp turning points.
+- Rendering 144k-key mocap tracks or extreme-zoom F-Curves at 240 Hz hits `3.53 × 10^8` anisotropic GPU AA cliffs, `f32` precision bars past 1 hour, panning bin shimmer, and per-point heap allocations in UI adapters (`dear-imgui-rs`'s `add_polyline`).
+
+## Decision Outcome
+1. **Flat-Arena `ClipTrack`, Prefix-Max Queries, and Single Crossfade Authority**:
+   - `ClipTrack` stores sorted clip intervals with **implicit gaps** (explicit OTIO `Gap`s exist only in optional OTIO JSON export).
+   - A maintained `max_end: Vec<Tick>` prefix-maximum array guarantees `O(log N + k)` active-clip queries even when short clips nest inside long spanning clips (`A=[0,100), B=[1,2), C=[3,4)`).
+   - `ClipPlacementPolicy::{StrictNonOverlapping, AllowCrossfadeOverlap}` enforces at most 2 overlapping clips at any tick (validated against sorted `(tick, End before Start)` half-open boundaries).
+   - Crossfade weight has **one single authoritative source**: overlapping spans `[B.start, A.end)` resolve via an explicit `CrossfadeEdge { left, right, curve }` (default linear ramp), while non-overlapping clip `fade_in` / `fade_out` apply exclusively outside crossfade overlaps (preventing double-fading).
+2. **Unified Clip Source Map `φ(u)` & Typed Acyclic Time Warp**:
+   - Every clip defines one authoritative source-time map `φ(u)` over clip-local `u ∈ [0, duration]` combining `source_in`, `source_rate`, `warp_phase_offset`, and `ClipTimeWarp::{Linear(f64), Curve(ScalarCurveRef)}`.
+   - `ScalarCurveRef` references only a generational scalar leaf `CurveTrack` (excluding recursion by type), registered in a reverse-dependency table so editing or deleting a warp curve re-validates dependent clips atomically in the same transaction.
+   - `available_range` validation verifies the **full image `φ([0, duration])`** (plus transition handle margins and interior curve extrema). `Split` and head `Trim` advance `warp_phase_offset` so right-half playback is bit-identical to the parent clip.
+3. **Two-Phase Structural NLE Solver**:
+   - Phase 1 computes `EditFeasibility` returning the **connected legal range containing `0`** (`contiguous_delta_range: (i64, i64)`) for continuous drags (preventing teleportation across 3-clip barriers), plus `plan_at_delta(delta) -> Result<EditPlan, ConstraintBlocker>` for jump/snap placement.
+   - `EditPlan` is an explicit, deterministic structural operation list recording `SplitMap { original, left, right }`, split `LinkGroupId` ownership (left fragments retain original link group; right fragments receive deterministic new link group; non-spanning linked peers follow explicit policy), deduplicated `ClipId` targets, `SpanningClipPolicy::{Block, ShiftDownstreamOnly, AutoSplit}`, and `MarkerRipplePolicy::{Fixed, RippleWithTrack, RippleAll}`.
+   - Ripple preview supports `RipplePreviewMode::{GhostOverlay, LiveReflow}` without altering transaction semantics.
+4. **Unfolded Event-Edge Traversal & Explicit Blend Semantics**:
+   - `sample_events_interval` accepts an **unfolded traversal** `(start: TickReal, delta: TickReal, loop_window: Option<TickRange>, mode: TraversalMode::{Advance, Seek})`.
+   - `CursorState::Unstarted` evaluates closed `[start, end]` (never skipping `Tick(0)`). Forward `Advance` evaluates `(a, b]`; reverse evaluates `[b, a)`; multi-lap loop traversals iterate exact wrap counts without folding away full-period steps. `Seek` evaluates continuous curves and latched `DiscreteTrack` states while suppressing one-shot `Marker` impulses.
+   - Non-linear Time Warp partitions `[t_a, t_b]` at key boundaries, discontinuities, plateaus, and sign-changing extrema into directed monotone sub-segments (with documented `JumpEventPolicy::{Seek, Cross}`).
+   - `evaluate_curves_batch` explicitly defines per-channel base value, weight, and `BlendMode::{Override, Additive}`; the single-writer fast path activates strictly when a single active writer has `weight == 1.0 && BlendMode::Override`.
+5. **Left-Key M4 Envelope Pyramid & Finite-`f64` Pixel-Space Projection (`edit` feature)**:
+   - `CurveEnvelopeTree` (4-ary pyramid, 64-key leaves, `~0.83%` overhead) assigns every span `[i, i+1]` to **left key `i`'s leaf** (eliminating inter-leaf crack misses) and includes closed-form quadratic derivative `y'(u) = 0` interior extrema.
+   - Viewport queries always include boundary spans intersecting `[view_min, view_max]` even when zero keys lie inside the viewport, computing exact clipped extrema on partial leaf/bucket overlaps.
+   - `TimelineViewSnapshot` subtracts `view_min` in `TickReal`/`f64`, performs De Casteljau viewport clipping and inflection splitting in **finite local `f64`** BEFORE projecting to isotropic pixel-space `f32` into reusable dynamic buffers (handling up to 3 disconnected visible cubic sub-arcs per span cleanly).
+   - Above `2 spans/px`, projection switches seamlessly to **octave-locked `Tick` bins** (`bin_ticks = 1 << floor(log2(ticks_per_half_px))` aligned to `Tick(0)`) emitting chronological M4 `(first, min, max, last)` strips with zero panning shimmer.
+   - `dopesheet-imgui` renders polylines/envelopes strictly via `DrawListMut::path_clear()` + `path_line_to()` + `path_stroke()` (bypassing `add_polyline`'s per-vertex `format!` allocation).
+
+## Consequences & Trade-offs
+- **Gains**: Eliminates every audited NLE, event-edge, mocap-rendering, and ImGui-allocation failure mode mechanically before Wave 1 begins.
+- **Costs**: Slightly richer `EditPlan` and `ClipTrack` prefix-max bookkeeping, repaid immediately by deterministic Undo/Replay and `O(log N + k)` clip sampling.
+
+## Considered Options
+- **Single `(min_delta, max_delta)` feasibility interval**: Rejected because max-2 overlap feasible sets can be disconnected (`[0..8] ∪ [16..∞)`), where taking `(min, max)` illegally admits blocked intermediate deltas.
+- **OTIO explicit `Gap` items**: Rejected to eliminate mixed-rate gap bugs and gap-coalescing churn inside the real-time editing core.
