@@ -1,0 +1,342 @@
+//! Shared 2D timeline viewport transform and read-only session overlay types
+//! bridging `interaction` and `view` without circular coupling.
+
+use crate::error::{CoreError, Result};
+use crate::id::{ClipId, KeyId, MarkerId, TrackId};
+use crate::time::ruler::RulerMode;
+use crate::time::{FLICKS_PER_SECOND, Tick, TickRange, TickReal};
+
+/// Active visual editing layout for a timeline view.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[non_exhaustive]
+pub enum ViewMode {
+    /// Discrete keyframe diamonds, collapsed summaries, clips, and markers.
+    #[default]
+    DopeSheet,
+    /// Continuous F-Curve editor with tangent handles and M4 envelopes.
+    GraphEditor { y_mode: YAxisMode },
+    /// Synchronized split view (`split_ratio` in `(0.1, 0.9)` is fraction allocated to `DopeSheet`).
+    Split { split_ratio: f32, y_mode: YAxisMode },
+}
+
+/// Vertical axis scaling mode in `GraphEditor` / `Split` views.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
+pub enum YAxisMode {
+    /// Raw channel values shared on one axis (`value_min..value_max`).
+    #[default]
+    Raw,
+    /// Every visible curve normalized into `[-1.0, 1.0]` over its visible/locked extremum.
+    Normalized,
+    /// Tracks sharing a [`crate::model::UnitTag`] share an axis; heterogeneous units auto-normalize.
+    GroupedByUnit,
+}
+
+/// Layout geometry parameters supplied by the UI adapter.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RowLayoutConfig {
+    pub row_height_px: f32,
+    pub ruler_height_px: f32,
+    pub header_width_px: f32,
+}
+
+impl Default for RowLayoutConfig {
+    fn default() -> Self {
+        Self {
+            row_height_px: 24.0,
+            ruler_height_px: 28.0,
+            header_width_px: 220.0,
+        }
+    }
+}
+
+/// 2D horizontal time + vertical value/scroll viewport mapping (ADR-0001 / ADR-0004).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Viewport2D {
+    pub time_min: TickReal,
+    /// Positive visible horizontal span in ticks across the timeline canvas width.
+    pub time_spanned: f64,
+    pub value_min: f64,
+    pub value_max: f64,
+    /// Timeline canvas width and height in logical pixels (excluding track header column).
+    pub canvas_px: (f32, f32),
+    pub scroll_y_px: f32,
+    pub mode: ViewMode,
+    pub ruler_mode: RulerMode,
+    pub layout: RowLayoutConfig,
+}
+
+impl Default for Viewport2D {
+    fn default() -> Self {
+        Self {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 5) as f64,
+            value_min: -1.5,
+            value_max: 1.5,
+            canvas_px: (960.0, 480.0),
+            scroll_y_px: 0.0,
+            mode: ViewMode::DopeSheet,
+            ruler_mode: RulerMode::Seconds,
+            layout: RowLayoutConfig::default(),
+        }
+    }
+}
+
+impl Viewport2D {
+    /// Validates finite positive canvas/time/value spans.
+    pub fn validate(&self) -> Result<()> {
+        if !self.time_spanned.is_finite()
+            || self.time_spanned <= 0.0
+            || !self.value_min.is_finite()
+            || !self.value_max.is_finite()
+            || self.value_max <= self.value_min
+            || !self.canvas_px.0.is_finite()
+            || !self.canvas_px.1.is_finite()
+            || self.canvas_px.0 <= 0.0
+            || self.canvas_px.1 <= 0.0
+            || !self.scroll_y_px.is_finite()
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("Viewport2D"));
+        }
+        Ok(())
+    }
+
+    /// Exclusive right time coordinate of the visible horizontal window.
+    pub fn time_max(&self) -> Result<TickReal> {
+        self.validate()?;
+        let delta = TickReal::try_from_f64(self.time_spanned)?;
+        self.time_min
+            .checked_add(delta)
+            .ok_or(CoreError::ArithmeticOverflow)
+    }
+
+    /// Logical pixels per canonical tick (`width_px / time_spanned`).
+    #[inline]
+    pub fn px_per_tick(&self) -> f64 {
+        f64::from(self.canvas_px.0) / self.time_spanned
+    }
+
+    /// Projects `t` to canvas-local horizontal pixel `x` in `f64` using origin-relative subtraction.
+    #[inline]
+    pub fn tick_to_x_f64(&self, t: TickReal) -> f64 {
+        t.diff_f64(self.time_min) * self.px_per_tick()
+    }
+
+    /// Maps canvas-local horizontal pixel `x_px` back to `TickReal`.
+    pub fn x_to_tick_real(&self, x_px: f64) -> Result<TickReal> {
+        self.validate()?;
+        if !x_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("x_px"));
+        }
+        let offset = (x_px / f64::from(self.canvas_px.0)) * self.time_spanned;
+        let delta = TickReal::try_from_f64(offset)?;
+        self.time_min
+            .checked_add(delta)
+            .ok_or(CoreError::ArithmeticOverflow)
+    }
+
+    /// Maps a scalar value to canvas-local vertical pixel `y` (`+y` down, `value_max` at top).
+    #[inline]
+    pub fn value_to_y_f64(&self, value: f64, graph_top_px: f64, graph_height_px: f64) -> f64 {
+        let norm = (value - self.value_min) / (self.value_max - self.value_min);
+        graph_top_px + (1.0 - norm) * graph_height_px
+    }
+
+    /// Inverse of [`Self::value_to_y_f64`].
+    #[inline]
+    pub fn y_to_value_f64(&self, y_px: f64, graph_top_px: f64, graph_height_px: f64) -> f64 {
+        let norm = 1.0 - ((y_px - graph_top_px) / graph_height_px);
+        self.value_min + norm * (self.value_max - self.value_min)
+    }
+
+    /// Cursor-anchored horizontal zoom keeping the timestamp under `anchor_x_px` stationary.
+    pub fn zoom_x_at(
+        &mut self,
+        anchor_x_px: f32,
+        zoom_factor: f64,
+        min_span_ticks: f64,
+        max_span_ticks: f64,
+    ) -> Result<()> {
+        self.validate()?;
+        if !anchor_x_px.is_finite()
+            || !zoom_factor.is_finite()
+            || zoom_factor <= 0.0
+            || !min_span_ticks.is_finite()
+            || !max_span_ticks.is_finite()
+            || min_span_ticks <= 0.0
+            || max_span_ticks < min_span_ticks
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("zoom_x_at"));
+        }
+        let frac = f64::from(anchor_x_px) / f64::from(self.canvas_px.0);
+        let new_span = (self.time_spanned / zoom_factor).clamp(min_span_ticks, max_span_ticks);
+        let shift = (self.time_spanned - new_span) * frac;
+        let shift_real = TickReal::try_from_f64(shift)?;
+        self.time_min = self
+            .time_min
+            .checked_add(shift_real)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        self.time_spanned = new_span;
+        Ok(())
+    }
+
+    /// Pans horizontally by `delta_px` (positive pans viewport right / content left).
+    pub fn pan_x(&mut self, delta_px: f32) -> Result<()> {
+        self.validate()?;
+        if !delta_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("pan_x"));
+        }
+        let delta_ticks = (f64::from(delta_px) / f64::from(self.canvas_px.0)) * self.time_spanned;
+        let shift = TickReal::try_from_f64(delta_ticks)?;
+        self.time_min = self
+            .time_min
+            .checked_add(shift)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
+    /// Cursor-anchored vertical zoom for `GraphEditor` raw value space.
+    pub fn zoom_y_at(
+        &mut self,
+        anchor_y_px: f32,
+        zoom_factor: f64,
+        graph_top_px: f32,
+        graph_height_px: f32,
+        min_value_span: f64,
+        max_value_span: f64,
+    ) -> Result<()> {
+        self.validate()?;
+        if !anchor_y_px.is_finite()
+            || !zoom_factor.is_finite()
+            || zoom_factor <= 0.0
+            || !graph_height_px.is_finite()
+            || graph_height_px <= 0.0
+            || min_value_span <= 0.0
+            || max_value_span < min_value_span
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("zoom_y_at"));
+        }
+        let anchor_val = self.y_to_value_f64(
+            f64::from(anchor_y_px),
+            f64::from(graph_top_px),
+            f64::from(graph_height_px),
+        );
+        let cur_span = self.value_max - self.value_min;
+        let new_span = (cur_span / zoom_factor).clamp(min_value_span, max_value_span);
+        let frac = (anchor_val - self.value_min) / cur_span;
+        self.value_min = anchor_val - frac * new_span;
+        self.value_max = self.value_min + new_span;
+        Ok(())
+    }
+
+    /// Pans vertically in raw value space (`delta_px > 0` moves viewport down).
+    pub fn pan_y(&mut self, delta_px: f32, graph_height_px: f32) -> Result<()> {
+        self.validate()?;
+        if !delta_px.is_finite() || !graph_height_px.is_finite() || graph_height_px <= 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("pan_y"));
+        }
+        let dv =
+            (f64::from(delta_px) / f64::from(graph_height_px)) * (self.value_max - self.value_min);
+        self.value_min -= dv;
+        self.value_max -= dv;
+        Ok(())
+    }
+
+    /// Computes vertical pixel extents inside the canvas below the ruler.
+    #[inline]
+    pub fn pane_y_ranges(&self) -> PaneYRanges {
+        let top = self.layout.ruler_height_px;
+        let bottom = self.canvas_px.1.max(top);
+        match self.mode {
+            ViewMode::DopeSheet => PaneYRanges {
+                dopesheet: Some((top, bottom)),
+                graph: None,
+            },
+            ViewMode::GraphEditor { .. } => PaneYRanges {
+                dopesheet: None,
+                graph: Some((top, bottom)),
+            },
+            ViewMode::Split { split_ratio, .. } => {
+                let ratio = split_ratio.clamp(0.1, 0.9);
+                let split_y = top + (bottom - top) * ratio;
+                PaneYRanges {
+                    dopesheet: Some((top, split_y)),
+                    graph: Some((split_y, bottom)),
+                }
+            }
+        }
+    }
+}
+
+/// Vertical pixel bounds `(top_px, bottom_px)` for the `DopeSheet` and `GraphEditor` panes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PaneYRanges {
+    pub dopesheet: Option<(f32, f32)>,
+    pub graph: Option<(f32, f32)>,
+}
+
+/// Source category for a magnetic snap guide line.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum SnapTargetKind {
+    Playhead,
+    FrameGrid,
+    MusicalGrid,
+    Marker,
+    ClipEdge,
+    Key,
+}
+
+/// Active magnetic snap guide emitted during dragging/scrubbing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SnapGuide {
+    pub tick: Tick,
+    pub kind: SnapTargetKind,
+}
+
+/// Active marquee/lasso rectangle in canvas-local pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SelectionRectPx {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+/// Bounding box for multi-keyframe retime/scale/skew transform cage.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RetimeCageBounds {
+    pub min_tick: Tick,
+    pub max_tick: Tick,
+    pub min_val: Option<f64>,
+    pub max_val: Option<f64>,
+    pub pivot_tick: Tick,
+}
+
+/// Non-mutating ghost preview bar for `RipplePreviewMode::GhostOverlay`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RippleGhostClip {
+    pub track_id: TrackId,
+    pub clip_id: ClipId,
+    pub range: TickRange,
+}
+
+/// Read-only borrowed overlay state supplied by a view session when building a snapshot (`0 B` borrow).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewOverlayInput<'a> {
+    pub collapsed_tracks: &'a [TrackId],
+    pub selected_tracks: &'a [TrackId],
+    pub selected_keys: &'a [(TrackId, KeyId)],
+    pub selected_clips: &'a [ClipId],
+    pub selected_markers: &'a [MarkerId],
+    pub hovered_key: Option<(TrackId, KeyId)>,
+    pub hovered_clip: Option<ClipId>,
+    pub playhead: TickReal,
+    pub loop_range: Option<TickRange>,
+    pub snap_guides: &'a [SnapGuide],
+    pub selection_rect: Option<SelectionRectPx>,
+    pub retime_cage: Option<RetimeCageBounds>,
+    pub ripple_ghosts: &'a [RippleGhostClip],
+    /// Locked vertical extremum `(min_v, max_v)` captured during an active Graph Editor handle drag.
+    pub extremum_lock: Option<(f64, f64)>,
+}
