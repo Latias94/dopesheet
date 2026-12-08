@@ -12,6 +12,12 @@ extern crate alloc;
 #[cfg(feature = "otio")]
 pub mod otio;
 
+#[cfg(feature = "edit")]
+pub mod workspace;
+
+#[cfg(feature = "edit")]
+pub use workspace::DopesheetWorkspace;
+
 #[cfg(test)]
 mod tests {
     use super::*;
