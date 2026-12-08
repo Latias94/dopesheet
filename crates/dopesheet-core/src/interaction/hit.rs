@@ -1,0 +1,563 @@
+//! Allocation-free hit-testing with a consistent priority across panes.
+
+use crate::curve::{Interpolation, correct_bezpart_span};
+use crate::id::{ClipId, KeyId, MarkerId, TrackId};
+use crate::model::preview::{ReadView, ResolvedCurveTrack};
+use crate::model::{TimelineDoc, TrackKind};
+use crate::time::Tick;
+use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
+
+use super::geometry::{Geometry, KeyPoint, Pane, Point, hidden, in_pane, project_y, tick_bounds};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitRadii {
+    pub key_px: f32,
+    pub handle_px: f32,
+    pub clip_edge_px: f32,
+    pub playhead_px: f32,
+    pub marker_px: f32,
+    pub cage_handle_px: f32,
+}
+
+impl Default for HitRadii {
+    fn default() -> Self {
+        Self {
+            key_px: 6.0,
+            handle_px: 5.0,
+            clip_edge_px: 5.0,
+            playhead_px: 4.0,
+            marker_px: 5.0,
+            cage_handle_px: 5.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandleSide {
+    In,
+    Out,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CageHandle {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Move,
+}
+
+/// Identifies the closest key and the other keys in its track at the same logical pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyHit {
+    pub primary: KeyId,
+    pub tick: Tick,
+    pub companion_count: usize,
+    pixel: (i64, Option<i64>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HitTarget {
+    Playhead,
+    RetimeCageHandle(CageHandle),
+    TangentHandle {
+        track: TrackId,
+        key: KeyId,
+        side: HandleSide,
+    },
+    Key {
+        track: TrackId,
+        keys: KeyHit,
+    },
+    SummaryKey {
+        group_track: TrackId,
+        tick: Tick,
+    },
+    ClipEdge {
+        track: TrackId,
+        clip: ClipId,
+        edge: ClipEdge,
+    },
+    ClipBody {
+        track: TrackId,
+        clip: ClipId,
+    },
+    Marker {
+        track: TrackId,
+        marker: MarkerId,
+    },
+    TrackRow {
+        track: TrackId,
+    },
+    Ruler,
+    Empty,
+}
+
+/// Borrows the same viewport, overlays, and read view supplied to rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct HitTest<'a> {
+    doc: &'a TimelineDoc,
+    viewport: &'a Viewport2D,
+    view: ReadView,
+    overlay: ViewOverlayInput<'a>,
+    pub radii: HitRadii,
+}
+
+impl<'a> HitTest<'a> {
+    pub fn new(
+        doc: &'a TimelineDoc,
+        viewport: &'a Viewport2D,
+        view: ReadView,
+        overlay: ViewOverlayInput<'a>,
+    ) -> Self {
+        Self {
+            doc,
+            viewport,
+            view,
+            overlay,
+            radii: HitRadii::default(),
+        }
+    }
+
+    pub fn hit_test(self, pointer_px: Point) -> HitTarget {
+        let (x, y) = pointer_px;
+        if self.viewport.validate().is_err()
+            || !(0.0..self.viewport.canvas_px.0).contains(&x)
+            || !(0.0..self.viewport.canvas_px.1).contains(&y)
+        {
+            return HitTarget::Empty;
+        }
+        let playhead_x = self.viewport.tick_to_x_f64(self.overlay.playhead);
+        if within((f64::from(x) - playhead_x).abs(), self.radii.playhead_px) {
+            return HitTarget::Playhead;
+        }
+        let panes = self.viewport.pane_y_ranges();
+        if let Some(bounds) = self.overlay.retime_cage
+            && let Some(handle) = self.cage_handle(pointer_px, bounds)
+        {
+            return HitTarget::RetimeCageHandle(handle);
+        }
+        if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
+            return self
+                .graph_tangent(pointer_px, pane)
+                .or_else(|| self.graph_key(pointer_px, pane))
+                .unwrap_or(HitTarget::Empty);
+        }
+        if let Some(pane) = panes.dopesheet.filter(|&pane| in_pane(y, pane)) {
+            return self.row_hit(pointer_px, pane);
+        }
+        if y < self.viewport.layout.ruler_height_px {
+            HitTarget::Ruler
+        } else {
+            HitTarget::Empty
+        }
+    }
+
+    /// Visits the primary key first, followed by every companion in the stack.
+    pub fn visit_key_stack(self, track: TrackId, hit: KeyHit, mut visit: impl FnMut(KeyId)) {
+        visit(hit.primary);
+        if hit.companion_count != 0 {
+            self.companions(track, hit).for_each(&mut visit);
+        }
+    }
+
+    /// Writes as much of the stack as fits and returns the number written.
+    pub fn write_key_stack(self, track: TrackId, hit: KeyHit, out: &mut [KeyId]) -> usize {
+        let Some((first, rest)) = out.split_first_mut() else {
+            return 0;
+        };
+        *first = hit.primary;
+        1 + self
+            .companions(track, hit)
+            .zip(rest)
+            .map(|(key, slot)| *slot = key)
+            .count()
+    }
+
+    fn geometry(self) -> Geometry<'a> {
+        Geometry {
+            doc: self.doc,
+            viewport: self.viewport,
+            view: self.view,
+            collapsed: self.overlay.collapsed_tracks,
+        }
+    }
+
+    fn companions(self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
+        let geometry = self.geometry();
+        let graph = hit.pixel.1.and(self.viewport.pane_y_ranges().graph);
+        let axis = graph.map(|_| geometry.axis(track, self.overlay.extremum_lock));
+        let (min, max) = tick_bounds(
+            self.viewport,
+            hit.pixel.0 as f64 - 0.5,
+            hit.pixel.0 as f64 + 0.5,
+        );
+        self.doc
+            .track(track)
+            .into_iter()
+            .flat_map(move |entry| geometry.keys(track, entry).within(min, max))
+            .filter_map(move |key| {
+                let x = pixel(geometry.x(key.tick));
+                let y = graph
+                    .zip(axis)
+                    .zip(key.value)
+                    .map(|((pane, axis), value)| pixel(geometry.y(value, axis, pane)));
+                (key.id != hit.primary && x == hit.pixel.0 && y == hit.pixel.1).then_some(key.id)
+            })
+    }
+
+    fn key_target(self, track: TrackId, key: KeyPoint, x: f64, y: Option<f64>) -> HitTarget {
+        let mut hit = KeyHit {
+            primary: key.id,
+            tick: key.tick,
+            companion_count: 0,
+            pixel: (pixel(x), y.map(pixel)),
+        };
+        hit.companion_count = self.companions(track, hit).count();
+        HitTarget::Key { track, keys: hit }
+    }
+
+    fn row_hit(self, pointer: Point, pane: Pane) -> HitTarget {
+        let y = f64::from(pointer.1);
+        let geometry = self.geometry();
+        let Some((index, (track, entry))) = geometry.rows().enumerate().find(|&(index, _)| {
+            let (top, bottom) = geometry.row(pane, index);
+            (top..bottom).contains(&y)
+        }) else {
+            return HitTarget::Empty;
+        };
+        let (top, bottom) = geometry.row(pane, index);
+        let x = f64::from(pointer.0);
+        let center_dy = y - f64::midpoint(top, bottom);
+        let radius = f64::from(self.radii.key_px);
+        let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
+        let distance = |tick| square_distance(geometry.x(tick) - x, center_dy);
+        let key_hit = || {
+            geometry
+                .keys(track, entry)
+                .within(min, max)
+                .filter(|key| in_radius(distance(key.tick), self.radii.key_px))
+                .min_by(|a, b| {
+                    distance(a.tick)
+                        .total_cmp(&distance(b.tick))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|key| self.key_target(track, key, geometry.x(key.tick), None))
+        };
+        let target = match entry.kind() {
+            TrackKind::Group if self.overlay.collapsed_tracks.contains(&track) => {
+                self.summary_key(track, min, max, distance)
+            }
+            TrackKind::Clip(clips) => self.clip_hit(track, clips, x),
+            TrackKind::Marker(markers) => self.marker_hit(track, markers.markers(), x, center_dy),
+            _ => key_hit(),
+        };
+        target.unwrap_or(HitTarget::TrackRow { track })
+    }
+
+    fn summary_key(
+        self,
+        group_track: TrackId,
+        min: Tick,
+        max: Tick,
+        distance: impl Fn(Tick) -> f64,
+    ) -> Option<HitTarget> {
+        let tick = self
+            .doc
+            .tracks()
+            .filter(|&(track, _)| {
+                self.doc
+                    .ancestors_of(track)
+                    .any(|parent| parent == group_track)
+                    && !hidden(self.doc, track)
+            })
+            .flat_map(|(track, entry)| self.geometry().keys(track, entry).within(min, max))
+            .map(|key| key.tick)
+            .filter(|&tick| in_radius(distance(tick), self.radii.key_px))
+            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)).then_with(|| a.cmp(b)))?;
+        Some(HitTarget::SummaryKey { group_track, tick })
+    }
+
+    fn clip_hit(
+        self,
+        track: TrackId,
+        clips: &crate::model::ClipTrack,
+        x: f64,
+    ) -> Option<HitTarget> {
+        let radius = f64::from(self.radii.clip_edge_px.max(0.0));
+        let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
+        let first = clips.max_end().partition_point(|&end| end < min);
+        let geometry = self.geometry();
+        let mut best_edge = None;
+        let mut body = None;
+        for &clip in &clips.clips()[first..] {
+            let Some(range) = self.doc.clip(clip).and_then(|data| data.range().ok()) else {
+                continue;
+            };
+            if range.start() > max {
+                break;
+            }
+            let (left, right) = (geometry.x(range.start()), geometry.x(range.end()));
+            if (left..right).contains(&x) {
+                body = Some(HitTarget::ClipBody { track, clip });
+            }
+            for (edge, edge_x) in [(ClipEdge::Start, left), (ClipEdge::End, right)] {
+                keep_nearest(
+                    &mut best_edge,
+                    (edge_x - x).abs(),
+                    self.radii.clip_edge_px,
+                    HitTarget::ClipEdge { track, clip, edge },
+                );
+            }
+        }
+        best_edge.map(|(_, target)| target).or(body)
+    }
+
+    fn marker_hit(
+        self,
+        track: TrackId,
+        markers: &[MarkerId],
+        x: f64,
+        dy: f64,
+    ) -> Option<HitTarget> {
+        let mut nearest = None;
+        let geometry = self.geometry();
+        for &id in markers {
+            let Some(marker) = self.doc.marker(id) else {
+                continue;
+            };
+            let left = geometry.x(marker.range.start());
+            let right = geometry.x(marker.range.end());
+            if left > x + f64::from(self.radii.marker_px) {
+                break;
+            }
+            let distance = libm::hypot(x - x.clamp(left, right), dy);
+            keep_nearest(
+                &mut nearest,
+                distance,
+                self.radii.marker_px,
+                HitTarget::Marker { track, marker: id },
+            );
+        }
+        nearest.map(|(_, target)| target)
+    }
+
+    fn graph_key(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+        let geometry = self.geometry();
+        let (x, y) = (f64::from(x), f64::from(y));
+        let radius = f64::from(self.radii.key_px);
+        let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
+        let mut closest = None;
+        for (track, entry) in geometry
+            .rows()
+            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
+        {
+            let axis = geometry.axis(track, self.overlay.extremum_lock);
+            for key in geometry.keys(track, entry).within(min, max) {
+                let Some(value) = key.value else { continue };
+                let point = (geometry.x(key.tick), geometry.y(value, axis, pane));
+                if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&point.1) {
+                    continue;
+                }
+                let distance = libm::hypot(point.0 - x, point.1 - y);
+                keep_nearest(
+                    &mut closest,
+                    distance,
+                    self.radii.key_px,
+                    (track, key, point),
+                );
+            }
+        }
+        closest.map(|(_, (track, key, (x, y)))| self.key_target(track, key, x, Some(y)))
+    }
+
+    fn graph_tangent(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+        let geometry = self.geometry();
+        let (x, y) = (f64::from(x), f64::from(y));
+        let mut closest = None;
+        let (min, max) = tick_bounds(self.viewport, 0.0, f64::from(self.viewport.canvas_px.0));
+        for (track, _) in geometry
+            .rows()
+            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
+        {
+            let hovered = self
+                .overlay
+                .hovered_key
+                .filter(|&(id, _)| id == track)
+                .map(|(_, key)| key);
+            let selected = self
+                .overlay
+                .selected_keys
+                .iter()
+                .filter_map(|&(id, key)| (id == track).then_some(key));
+            if hovered.is_none() && selected.clone().next().is_none() {
+                continue;
+            }
+            let Ok(curve) = self.doc.resolve_curve_track(track, self.view) else {
+                continue;
+            };
+            let index_of = |key| match curve {
+                ResolvedCurveTrack::Committed(curve) => curve.dense_index(key),
+                ResolvedCurveTrack::Preview(curve) => {
+                    let projected = curve.projected();
+                    let map = projected.survivor_map();
+                    let key = map
+                        .binary_search_by_key(&key, |&(id, _)| id)
+                        .ok()
+                        .map_or(key, |i| map[i].1);
+                    projected.dense_to_key().iter().position(|&id| id == key)
+                }
+            };
+            let samples = curve.samples();
+            let times = samples.times();
+            let tangents = samples.tangents();
+            let axis = geometry.axis(track, self.overlay.extremum_lock);
+            let ids = match curve {
+                ResolvedCurveTrack::Committed(curve) => curve.dense_to_key(),
+                ResolvedCurveTrack::Preview(curve) => curve.projected().dense_to_key(),
+            };
+            for index in selected.chain(hovered).filter_map(index_of) {
+                if !(min..=max).contains(&times[index]) {
+                    continue;
+                }
+                let time = geometry.x(times[index]);
+                if !(0.0..=f64::from(self.viewport.canvas_px.0)).contains(&time) {
+                    continue;
+                }
+                for (side, span, value) in [
+                    (
+                        HandleSide::In,
+                        index.checked_sub(1),
+                        samples.right_in_value(index),
+                    ),
+                    (
+                        HandleSide::Out,
+                        (index + 1 < times.len()).then_some(index),
+                        samples.exact_value(index),
+                    ),
+                ] {
+                    let (Some(left), Some(value)) = (span, value) else {
+                        continue;
+                    };
+                    let a = tangents[left];
+                    let b = tangents[left + 1];
+                    if a.interpolation != Interpolation::CubicBezier {
+                        continue;
+                    }
+                    let span = times[left + 1].diff_i128(times[left]) as f64;
+                    let (outgoing, incoming) =
+                        correct_bezpart_span(span, (a.out_dt, a.out_dv), (b.in_dt, b.in_dv));
+                    let (dt, dv) = match side {
+                        HandleSide::In => incoming,
+                        HandleSide::Out => outgoing,
+                    };
+                    let knot_y = geometry.y(value, axis, pane);
+                    if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&knot_y) {
+                        continue;
+                    }
+                    let hx = libm::fma(dt, self.viewport.px_per_tick(), time);
+                    let hy = geometry.y(value + dv, axis, pane);
+                    keep_nearest(
+                        &mut closest,
+                        libm::hypot(hx - x, hy - y),
+                        self.radii.handle_px,
+                        HitTarget::TangentHandle {
+                            track,
+                            key: ids[index],
+                            side,
+                        },
+                    );
+                }
+            }
+        }
+        closest.map(|(_, target)| target)
+    }
+
+    fn cage_handle(self, (x, y): Point, cage: RetimeCageBounds) -> Option<CageHandle> {
+        let geometry = self.geometry();
+        let panes = self.viewport.pane_y_ranges();
+        let (top, bottom, vertical) =
+            if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
+                let bounds = if geometry.normalized() {
+                    geometry.display_bounds()
+                } else {
+                    self.overlay
+                        .extremum_lock
+                        .unwrap_or_else(|| geometry.display_bounds())
+                };
+                (
+                    project_y(cage.max_val?, bounds, pane),
+                    project_y(cage.min_val?, bounds, pane),
+                    true,
+                )
+            } else {
+                let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
+                let mut rows = geometry.rows().enumerate().filter(|(_, (track, _))| {
+                    self.overlay
+                        .selected_keys
+                        .iter()
+                        .any(|&(selected, _)| selected == *track)
+                });
+                let top = rows
+                    .next()
+                    .map_or(f64::from(pane.0), |(i, _)| geometry.row(pane, i).0);
+                let bottom = rows.last().map_or(
+                    top + f64::from(self.viewport.layout.row_height_px),
+                    |(i, _)| geometry.row(pane, i).1,
+                );
+                (top, bottom, false)
+            };
+        let (x, y) = (f64::from(x), f64::from(y));
+        let (left, right) = (geometry.x(cage.min_tick), geometry.x(cage.max_tick));
+        let radius = f64::from(self.radii.cage_handle_px);
+        if !(left - radius..=right + radius).contains(&x)
+            || !(top - radius..=bottom + radius).contains(&y)
+        {
+            return None;
+        }
+        let mut nearest = None;
+        for (distance, edge) in [
+            ((x - left).abs(), CageHandle::Left),
+            ((x - right).abs(), CageHandle::Right),
+        ] {
+            keep_nearest(&mut nearest, distance, self.radii.cage_handle_px, edge);
+        }
+        if vertical {
+            for (distance, edge) in [
+                ((y - top).abs(), CageHandle::Top),
+                ((y - bottom).abs(), CageHandle::Bottom),
+            ] {
+                keep_nearest(&mut nearest, distance, self.radii.cage_handle_px, edge);
+            }
+        }
+        nearest.map(|(_, handle)| handle).or_else(|| {
+            ((left..=right).contains(&x) && (top..=bottom).contains(&y)).then_some(CageHandle::Move)
+        })
+    }
+}
+
+fn keep_nearest<T>(result: &mut Option<(f64, T)>, distance: f64, radius: f32, target: T) {
+    if within(distance, radius) && result.as_ref().is_none_or(|(best, _)| distance < *best) {
+        *result = Some((distance, target));
+    }
+}
+
+fn square_distance(dx: f64, dy: f64) -> f64 {
+    dx * dx + dy * dy
+}
+fn within(distance: f64, radius: f32) -> bool {
+    distance <= f64::from(radius)
+}
+fn in_radius(distance_squared: f64, radius: f32) -> bool {
+    radius >= 0.0 && distance_squared <= (f64::from(radius) * f64::from(radius))
+}
+
+fn pixel(value: f64) -> i64 {
+    libm::round(value) as i64
+}
