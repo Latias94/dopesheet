@@ -6,6 +6,12 @@
 
 pub use dopesheet_core::*;
 
+#[cfg(feature = "otio")]
+extern crate alloc;
+
+#[cfg(feature = "otio")]
+pub mod otio;
+
 #[cfg(test)]
 mod tests {
     use super::*;
