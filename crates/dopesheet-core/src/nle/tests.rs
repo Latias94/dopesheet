@@ -420,13 +420,28 @@ fn spanning_marker_policies_and_fixed_interval_edits() {
 
 #[cfg(feature = "serde")]
 fn clip_image(doc: &TimelineDoc) -> Vec<u8> {
+    use crate::model::dto::TrackKindDto;
+
     let mut dto = crate::model::dto::TimelineDocDto::from(doc);
-    // Publication identities intentionally move forward through exact canonical restores.
+    // Publication identities and vacant-slot high-water marks intentionally move forward
+    // monotonically through Undo/Redo to prevent cross-branch ABA handle reuse.
     dto.history_head = HistoryHeadId(0);
     dto.publish_rev = 0;
     dto.preview_seq = 0;
+    dto.tracks.vacant.clear();
+    dto.clips.vacant.clear();
+    dto.transitions.vacant.clear();
+    dto.markers.vacant.clear();
+    dto.link_groups.vacant.clear();
+    dto.channel_groups.vacant.clear();
     for (_, entry) in &mut dto.tracks.live {
         entry.revision = 0;
+        match &mut entry.kind {
+            TrackKindDto::Curve(track) => track.vacant_keys.clear(),
+            TrackKindDto::Quat(track) => track.vacant_keys.clear(),
+            TrackKindDto::Discrete(track) => track.vacant_keys.clear(),
+            _ => {}
+        }
     }
     serde_json::to_vec(&dto).unwrap()
 }

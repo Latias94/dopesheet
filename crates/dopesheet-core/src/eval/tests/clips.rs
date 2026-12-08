@@ -63,7 +63,7 @@ fn warmed_clips_use_a_single_crossfade_and_the_canonical_source_map() {
     let mut left = Clip::new(range(0, 20), Tick(120), FrameRate::FPS_24, PayloadId(1)).unwrap();
     left.fade_in = Tick(8);
     left.fade_out = Tick(18);
-    left.available_range = Some(range(70, 100));
+    left.available_range = Some(range(50, 100));
     left.warp_phase_offset = Tick(3);
     left.time_warp = ClipTimeWarp::Linear(-2.0);
     let mut right = Clip::new(range(10, 20), Tick(100), FrameRate::FPS_60, PayloadId(2)).unwrap();
@@ -87,7 +87,7 @@ fn warmed_clips_use_a_single_crossfade_and_the_canonical_source_map() {
             assert_eq!(hits[1].blend_weight, 0.15625);
             assert_eq!(hits[0].local_time, real(12.5));
             assert_eq!(hits[0].source_time, t(89));
-            assert_eq!(hits[0].source_uv, (0.19, 0.0));
+            assert_eq!(hits[0].source_uv, (0.39, 0.0));
             assert_eq!(hits[1].source_uv, (0.125, 0.0));
             sample_clips(&doc, track, t(2), &mut hits).unwrap();
             assert_eq!(hits.len(), 1);

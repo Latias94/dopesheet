@@ -179,6 +179,8 @@ impl_slot_key!(
 #[derive(Clone, Debug)]
 struct ArenaSlot<T> {
     generation: u32,
+    /// Monotonic high-water generation ever issued for this slot across all history branches.
+    max_generation: u32,
     value: Option<T>,
 }
 
@@ -238,17 +240,74 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         self.slots.len()
     }
 
+    /// Number of currently vacant reusable slots.
+    #[inline]
+    pub fn free_count(&self) -> usize {
+        self.free.len()
+    }
+
+    /// Predicts the exact generational key that the next [`Self::insert`] call will issue.
+    pub fn peek_next_key(&self) -> Option<K> {
+        self.peek_next_key_at(0)
+    }
+
+    /// Predicts the exact generational key that the `nth` subsequent [`Self::insert`] call
+    /// (0-indexed) will issue, honoring high-water marks across vacant slots.
+    pub fn peek_next_key_at(&self, nth: usize) -> Option<K> {
+        if nth < self.free.len() {
+            let index = self.free[self.free.len() - 1 - nth];
+            let slot = &self.slots[index as usize];
+            let next_gen = slot.max_generation.wrapping_add(1).max(1);
+            Some(K::from_raw_slot(RawSlotId::new(index, next_gen)))
+        } else {
+            self.slots
+                .len()
+                .checked_add(nth - self.free.len())
+                .and_then(|index| u32::try_from(index).ok())
+                .map(|index| K::from_raw_slot(RawSlotId::new(index, 1)))
+        }
+    }
+
+    /// Propagates high-water slot generations from `other` so future allocations on a
+    /// branched timeline never reissue a `(index, generation)` from an undone branch,
+    /// while preserving every currently live entry and its historical generation.
+    pub fn sync_high_water_from(&mut self, other: &Self) {
+        if self.slots.len() < other.slots.len() {
+            let old_len = self.slots.len();
+            self.slots.reserve(other.slots.len() - old_len);
+            for (idx, src) in other.slots.iter().enumerate().skip(old_len) {
+                let high = src.max_generation;
+                self.slots.push(ArenaSlot {
+                    generation: high.wrapping_add(1).max(1),
+                    max_generation: high,
+                    value: None,
+                });
+                self.free.push(idx as u32);
+            }
+        }
+        for (dst, src) in self.slots.iter_mut().zip(other.slots.iter()) {
+            let high = src.max_generation;
+            if high > dst.max_generation {
+                dst.max_generation = high;
+            }
+        }
+    }
+
     /// Inserts a value and returns its fresh generational key.
     pub fn insert(&mut self, value: T) -> K {
         self.len += 1;
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
+            let next_gen = slot.max_generation.wrapping_add(1).max(1);
+            slot.generation = next_gen;
+            slot.max_generation = next_gen;
             slot.value = Some(value);
-            K::from_raw_slot(RawSlotId::new(index, slot.generation))
+            K::from_raw_slot(RawSlotId::new(index, next_gen))
         } else {
             let index = u32::try_from(self.slots.len()).expect("SlotArena exceeded u32::MAX slots");
             self.slots.push(ArenaSlot {
                 generation: 1,
+                max_generation: 1,
                 value: Some(value),
             });
             K::from_raw_slot(RawSlotId::new(index, 1))
@@ -264,7 +323,8 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         if idx >= self.slots.len() {
             let old_len = self.slots.len();
             self.slots.resize_with(idx + 1, || ArenaSlot {
-                generation: 1,
+                generation: 0,
+                max_generation: 0,
                 value: None,
             });
             for gap in old_len..idx {
@@ -278,8 +338,11 @@ impl<K: SlotKey, T> SlotArena<K, T> {
                 self.free.swap_remove(pos);
             }
         }
+        let gen_val = raw.generation.max(1);
+        let prev_max = self.slots[idx].max_generation;
         self.slots[idx] = ArenaSlot {
-            generation: raw.generation.max(1),
+            generation: gen_val,
+            max_generation: prev_max.max(gen_val),
             value: Some(value),
         };
         self.len += 1;
@@ -294,7 +357,8 @@ impl<K: SlotKey, T> SlotArena<K, T> {
             return None;
         }
         let val = slot.value.take();
-        slot.generation = slot.generation.wrapping_add(1).max(1);
+        slot.max_generation = slot.max_generation.max(slot.generation);
+        slot.generation = slot.max_generation.wrapping_add(1).max(1);
         self.free.push(raw.index);
         self.len -= 1;
         val
@@ -328,6 +392,15 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         } else {
             None
         }
+    }
+
+    /// Iterates over all vacant slots in reuse order as `(index, high_water_generation)` keys
+    /// for lossless archive round-tripping.
+    pub fn vacant_keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.free.iter().map(|&index| {
+            let high = self.slots[index as usize].max_generation.max(1);
+            K::from_raw_slot(RawSlotId::new(index, high))
+        })
     }
 
     /// Iterates over all live `(key, &value)` pairs in deterministic slot-index order.

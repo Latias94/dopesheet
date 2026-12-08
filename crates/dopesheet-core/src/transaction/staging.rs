@@ -4,17 +4,16 @@ use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, RawSlotId, SlotArena, SlotKey, TrackId,
-    TransitionId,
+    ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, SlotArena, SlotKey, TrackId, TransitionId,
 };
 use crate::model::{
     Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, DiscreteTrack,
     QuatTrack, TrackKind, TransitionCurve,
 };
-use crate::time::{Tick, TickRange};
+use crate::time::TickRange;
 use crate::transaction::EditOp;
 
-use super::{TimelineDoc, Vacancies};
+use super::TimelineDoc;
 
 #[path = "restore.rs"]
 mod restore;
@@ -89,33 +88,17 @@ pub(crate) fn apply(
 }
 
 pub(crate) fn clip_id_at(doc: &TimelineDoc, index: usize) -> Result<ClipId> {
-    next_id(&doc.clips, &doc.vacancies.clips, index)
+    next_id(&doc.clips, index)
 }
 
 pub(crate) fn link_id_at(doc: &TimelineDoc, index: usize) -> Result<LinkGroupId> {
-    next_id(&doc.link_groups, &doc.vacancies.link_groups, index)
+    next_id(&doc.link_groups, index)
 }
 
-fn next_id<K: SlotKey, T>(
-    arena: &SlotArena<K, T>,
-    vacancies: &Vacancies<K>,
-    index: usize,
-) -> Result<K> {
-    if index == 0 {
-        return vacancies.next(arena);
-    }
-    let raw = if index < vacancies.0.len() {
-        let old = vacancies.0[vacancies.0.len() - 1 - index].into_raw_slot();
-        RawSlotId::new(old.index, old.generation.wrapping_add(1).max(1))
-    } else {
-        let slot = arena
-            .slot_count()
-            .checked_add(index - vacancies.0.len())
-            .and_then(|slot| u32::try_from(slot).ok())
-            .ok_or(CoreError::ArithmeticOverflow)?;
-        RawSlotId::new(slot, 1)
-    };
-    Ok(K::from_raw_slot(raw))
+fn next_id<K: SlotKey, T>(arena: &SlotArena<K, T>, index: usize) -> Result<K> {
+    arena
+        .peek_next_key_at(index)
+        .ok_or(CoreError::ArithmeticOverflow)
 }
 
 pub(crate) fn clip_overlaps(
@@ -572,21 +555,7 @@ fn validate_media(doc: &TimelineDoc, track: TrackId) -> Result<()> {
         }
         let left = doc.require_clip(left_id)?;
         let right = doc.require_clip(right_id)?;
-        let overlap = left
-            .range()?
-            .intersection(right.range()?)
-            .ok_or(CoreError::InvariantViolation("transition without overlap"))?
-            .duration();
-        let tail = left
-            .duration
-            .checked_add(overlap)
-            .ok_or(CoreError::ArithmeticOverflow)?;
-        left.validate_source_window(Tick::ZERO, tail, doc.resolve_warp(left.time_warp)?)?;
-        right.validate_source_window(
-            Tick(-overlap.0),
-            right.duration,
-            doc.resolve_warp(right.time_warp)?,
-        )?;
+        doc.validate_crossfade_pair(left, right, None)?;
     }
     Ok(())
 }

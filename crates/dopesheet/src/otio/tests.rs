@@ -77,7 +77,7 @@ fn sample_otio_json() -> String {
                             },
                             "source_range": {
                                 "OTIO_SCHEMA": "TimeRange.1",
-                                "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 12.0, "rate": 24.0 },
+                                "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 24.0, "rate": 24.0 },
                                 "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": 48.0, "rate": 24.0 }
                             }
                         }

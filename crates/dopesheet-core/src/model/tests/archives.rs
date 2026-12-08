@@ -182,3 +182,25 @@ fn archive_rejects_nonunit_quats_and_invalid_marker_ranges() {
     invalid_quat["tracks"]["live"][0][1]["kind"]["Quat"]["quats"][0][3] = Value::from(5);
     assert!(serde_json::from_value::<TimelineDoc>(invalid_quat).is_err());
 }
+
+#[test]
+fn archive_rejects_crossfades_without_media_handles() {
+    let mut doc = TimelineDoc::new(DocId(12));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    doc.add_clip(track, clip(0, 100)).unwrap();
+    doc.add_clip(track, clip(80, 180)).unwrap();
+    let mut dto = TimelineDocDto::from(&doc);
+    let tight = Some(TickRange::try_new(Tick::ZERO, Tick(100)).unwrap());
+    for (_, entry) in &mut dto.clips.live {
+        entry.available_range = tight;
+    }
+    assert!(
+        TimelineDoc::try_from(dto).is_err(),
+        "DTO restoration must enforce crossfade handle margins"
+    );
+}

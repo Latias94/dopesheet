@@ -459,3 +459,54 @@ proptest! {
         prop_assert_eq!(view.handle_input(&mut doc, escape()).unwrap().lease_event, Some(LeaseEvent::Cancelled(lease)));
     }
 }
+
+#[test]
+fn warmed_shift_marquee_with_non_empty_baseline_allocates_zero_bytes() {
+    let mut doc = setup(31);
+    let (track, [a, _b, _c]) = add_curve(
+        &mut doc,
+        None,
+        [key(100, 0.0), key(200, 1.0), key(300, 2.0)],
+    );
+    let mut view = session(1);
+    view.selection.keys.reserve(8);
+    view.selection.keys.push((track, a));
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (150.0, 32.0),
+            modifiers: shift,
+        },
+    )
+    .unwrap();
+    // Warm marquee past threshold and pre-size selection buffer.
+    for x in [160.0_f32, 260.0, 340.0] {
+        view.handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: (x, 48.0),
+                modifiers: shift,
+            },
+        )
+        .unwrap();
+    }
+    let allocs = allocation_counter::measure(|| {
+        for x in [310.0_f32, 240.0, 180.0, 250.0, 330.0] {
+            view.handle_input(
+                &mut doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (x, 48.0),
+                    modifiers: shift,
+                },
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(allocs.count_total, 0);
+    assert_eq!(allocs.bytes_total, 0);
+}

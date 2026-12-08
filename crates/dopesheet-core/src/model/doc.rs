@@ -10,7 +10,7 @@ use crate::id::{
     ChannelGroupId, ClipId, DocId, HistoryHeadId, LinkGroupId, MarkerId, ScalarCurveRef, SlotArena,
     TrackId, TransitionId,
 };
-use crate::time::{FrameRate, TempoPoint, TickRange, TickReal, Timebase};
+use crate::time::{FrameRate, TempoPoint, Tick, TickRange, TickReal, Timebase};
 
 #[cfg(feature = "edit")]
 use super::preview::PreviewWorkspace;
@@ -238,6 +238,15 @@ impl TimelineDoc {
             self.require_clip(dependent)?
                 .validate_clip_source_bounds(Some(&candidate))?;
         }
+        for &(_, left_id, right_id) in self.transitions_by_pair.keys() {
+            let left = self.require_clip(left_id)?;
+            let right = self.require_clip(right_id)?;
+            let touches = matches!(left.time_warp, ClipTimeWarp::Curve(ScalarCurveRef(id)) if id == track)
+                || matches!(right.time_warp, ClipTimeWarp::Curve(ScalarCurveRef(id)) if id == track);
+            if touches {
+                self.validate_crossfade_pair(left, right, Some((track, &candidate)))?;
+            }
+        }
         self.publish()?;
         self.changed_track(track).kind = TrackKind::Curve(candidate);
         Ok(result)
@@ -299,6 +308,42 @@ impl TimelineDoc {
 
     pub fn validate_clip_source_bounds(&self, clip: &Clip) -> Result<()> {
         clip.validate_clip_source_bounds(self.resolve_warp(clip.time_warp)?)
+    }
+
+    /// Validates that both clips in an overlapping crossfade have valid source handles across
+    /// the overlap handle margins (ADR-0004). Shared by direct edits, DTO restore, and transactions.
+    pub(crate) fn validate_crossfade_pair(
+        &self,
+        left: &Clip,
+        right: &Clip,
+        override_warp: Option<(TrackId, &CurveTrack)>,
+    ) -> Result<()> {
+        let overlap = left
+            .range()?
+            .intersection(right.range()?)
+            .ok_or(CoreError::InvariantViolation("transition without overlap"))?
+            .duration();
+        let tail = left
+            .duration
+            .checked_add(overlap)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let resolve = |warp: ClipTimeWarp| -> Result<Option<&CurveTrack>> {
+            match (warp, override_warp) {
+                (ClipTimeWarp::Curve(ScalarCurveRef(id)), Some((target, curve)))
+                    if id == target =>
+                {
+                    Ok(Some(curve))
+                }
+                _ => self.resolve_warp(warp),
+            }
+        };
+        left.validate_source_window(Tick::ZERO, tail, resolve(left.time_warp)?)?;
+        right.validate_source_window(
+            Tick(-overlap.0),
+            right.duration,
+            resolve(right.time_warp)?,
+        )?;
+        Ok(())
     }
 
     pub fn add_clip(&mut self, track: TrackId, mut clip: Clip) -> Result<ClipId> {
@@ -611,6 +656,16 @@ impl TimelineDoc {
             intervals.push((clip.id, clip.range()?));
         }
         let (index, pairs) = ClipTrack::rebuild(policy, intervals)?;
+        for &(left_id, right_id) in &pairs {
+            let resolve_clip = |id: ClipId| -> Result<&Clip> {
+                if let Some(clip) = add.filter(|clip| clip.id == id) {
+                    Ok(clip)
+                } else {
+                    self.require_clip(id)
+                }
+            };
+            self.validate_crossfade_pair(resolve_clip(left_id)?, resolve_clip(right_id)?, None)?;
+        }
         let removed: Vec<_> = self
             .transitions_by_pair
             .iter()
@@ -625,7 +680,7 @@ impl TimelineDoc {
             .collect();
         let needed = added
             .len()
-            .saturating_sub(removed.len() + self.vacancies.transitions.0.len());
+            .saturating_sub(removed.len() + self.transitions.free_count());
         if self.transitions.slot_count() as u64 + needed as u64 > u64::from(u32::MAX) + 1 {
             return Err(CoreError::ArithmeticOverflow);
         }

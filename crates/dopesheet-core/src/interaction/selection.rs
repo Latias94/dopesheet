@@ -6,12 +6,30 @@ use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::CommitProposal;
 use crate::model::{TimelineDoc, TrackKind};
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct SelectionSet {
     pub tracks: Vec<TrackId>,
     pub keys: Vec<(TrackId, KeyId)>,
     pub clips: Vec<ClipId>,
     pub markers: Vec<MarkerId>,
+}
+
+impl Clone for SelectionSet {
+    fn clone(&self) -> Self {
+        Self {
+            tracks: self.tracks.clone(),
+            keys: self.keys.clone(),
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.tracks.clone_from(&source.tracks);
+        self.keys.clone_from(&source.keys);
+        self.clips.clone_from(&source.clips);
+        self.markers.clone_from(&source.markers);
+    }
 }
 
 impl SelectionSet {

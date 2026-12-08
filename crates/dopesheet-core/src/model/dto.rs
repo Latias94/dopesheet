@@ -244,12 +244,12 @@ impl TryFrom<TimebaseDto> for Timebase {
 impl<K: SlotKey, T> ArenaDto<K, T> {
     fn capture<U>(
         arena: &SlotArena<K, U>,
-        vacancies: &Vacancies<K>,
+        _vacancies: &Vacancies<K>,
         mut value: impl FnMut(&U) -> T,
     ) -> Self {
         Self {
             live: arena.iter().map(|(id, entry)| (id, value(entry))).collect(),
-            vacant: vacancies.0.clone(),
+            vacant: arena.vacant_keys().collect(),
         }
     }
 
@@ -318,7 +318,7 @@ impl From<&TrackKind> for TrackKindDto {
                 tangents: track.tangents.clone(),
                 pre_values: track.pre_values.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
-                vacant_keys: track.keys.vacancies.0.clone(),
+                vacant_keys: track.keys.key_slots.vacant_keys().collect(),
                 default_value: track.default_value,
                 smooth_mode: track.smooth_mode,
                 cyclic_handles: track.cyclic_handles,
@@ -330,7 +330,7 @@ impl From<&TrackKind> for TrackKindDto {
                 quats: track.quats.clone(),
                 interps: track.interps.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
-                vacant_keys: track.keys.vacancies.0.clone(),
+                vacant_keys: track.keys.key_slots.vacant_keys().collect(),
             }),
             TrackKind::Clip(track) => Self::Clip {
                 policy: track.policy,
@@ -340,7 +340,7 @@ impl From<&TrackKind> for TrackKindDto {
                 times: track.times.clone(),
                 payloads: track.payloads.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
-                vacant_keys: track.keys.vacancies.0.clone(),
+                vacant_keys: track.keys.key_slots.vacant_keys().collect(),
             }),
             TrackKind::Marker(track) => Self::Marker {
                 markers: track.markers.clone(),
@@ -621,6 +621,20 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
                 "invalid clip link group reference",
             )?;
         }
+    }
+    for (_, edge) in doc.transitions.iter() {
+        let left = doc
+            .clips
+            .get(edge.left_clip)
+            .ok_or(CoreError::InvariantViolation("invalid transition clip"))?;
+        let right = doc
+            .clips
+            .get(edge.right_clip)
+            .ok_or(CoreError::InvariantViolation("invalid transition clip"))?;
+        validated(
+            doc.validate_crossfade_pair(left, right, None),
+            "invalid crossfade media handle range",
+        )?;
     }
     for (id, group) in doc.link_groups.iter() {
         ensure(

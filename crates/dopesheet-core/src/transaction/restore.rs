@@ -108,16 +108,16 @@ impl StatePatch {
                 for (id, entry) in arena.0.iter_mut() {
                     if let Some(current) = doc.tracks.get(id) {
                         entry.revision = current.revision;
+                        sync_track_key_high_water(entry, current);
                     }
                 }
                 swap_arena(arena, &mut doc.tracks, &mut doc.vacancies.tracks);
             }
             Tracks::Entries(entries) => {
                 for (id, entry) in entries {
-                    mem::swap(
-                        entry,
-                        doc.tracks.get_mut(*id).expect("validated restore track"),
-                    );
+                    let current = doc.tracks.get_mut(*id).expect("validated restore track");
+                    mem::swap(entry, current);
+                    sync_track_key_high_water(current, entry);
                 }
             }
         }
@@ -152,6 +152,32 @@ impl StatePatch {
     }
 }
 
+fn sync_track_key_high_water(dst: &mut TrackEntry, src: &TrackEntry) {
+    use crate::model::TrackKind;
+
+    match (&mut dst.kind, &src.kind) {
+        (TrackKind::Curve(dst_curve), TrackKind::Curve(src_curve)) => {
+            dst_curve
+                .keys
+                .key_slots
+                .sync_high_water_from(&src_curve.keys.key_slots);
+        }
+        (TrackKind::Quat(dst_quat), TrackKind::Quat(src_quat)) => {
+            dst_quat
+                .keys
+                .key_slots
+                .sync_high_water_from(&src_quat.keys.key_slots);
+        }
+        (TrackKind::Discrete(dst_disc), TrackKind::Discrete(src_disc)) => {
+            dst_disc
+                .keys
+                .key_slots
+                .sync_high_water_from(&src_disc.keys.key_slots);
+        }
+        _ => {}
+    }
+}
+
 fn swap_arena<K: SlotKey, T>(
     patch: &mut Arena<K, T>,
     arena: &mut SlotArena<K, T>,
@@ -159,4 +185,5 @@ fn swap_arena<K: SlotKey, T>(
 ) {
     mem::swap(&mut patch.0, arena);
     mem::swap(&mut patch.1, vacancies);
+    arena.sync_high_water_from(&patch.0);
 }

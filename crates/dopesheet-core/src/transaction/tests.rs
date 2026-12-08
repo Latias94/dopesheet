@@ -465,3 +465,92 @@ fn reordering_an_overlapping_pair_retains_its_transition_identity() {
     apply_delta(&mut doc, &inverse).unwrap();
     assert_eq!(doc.crossfade(track, a, b).unwrap().id, id);
 }
+
+#[test]
+fn undo_branch_never_reissues_key_track_or_clip_handles() {
+    let mut doc = TimelineDoc::new(DocId(99));
+    let curve = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let clips = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let mut history = HistoryStack::default();
+
+    // 1. KeyId branch ABA check (including restore -> remove -> new insert).
+    let d1 = EditDelta::new(
+        &doc,
+        vec![EditOp::InsertCurveKey {
+            track: curve,
+            key: CurveKey::new(Tick(10), 1.0, KeyTangent::default()),
+        }],
+    );
+    history.record(apply_delta(&mut doc, &d1).unwrap(), "Insert A");
+    let key_a = doc.curve_track(curve).unwrap().dense_to_key()[0];
+    history.undo(&mut doc).unwrap();
+    assert!(doc.curve_track(curve).unwrap().dense_index(key_a).is_none());
+
+    let d2 = EditDelta::new(
+        &doc,
+        vec![EditOp::InsertCurveKey {
+            track: curve,
+            key: CurveKey::new(Tick(20), 2.0, KeyTangent::default()),
+        }],
+    );
+    history.record(apply_delta(&mut doc, &d2).unwrap(), "Insert B");
+    let key_b = doc.curve_track(curve).unwrap().dense_to_key()[0];
+    assert_ne!(key_a, key_b);
+    assert!(doc.curve_track(curve).unwrap().dense_index(key_a).is_none());
+    assert_eq!(doc.curve_track(curve).unwrap().dense_index(key_b), Some(0));
+
+    // 2. TrackId branch ABA check.
+    let t_delta = EditDelta::new(
+        &doc,
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    history.record(apply_delta(&mut doc, &t_delta).unwrap(), "Add Track A");
+    let track_a = *doc.track_tree().roots().last().unwrap();
+    history.undo(&mut doc).unwrap();
+    assert!(doc.track(track_a).is_none());
+    let t_delta_b = EditDelta::new(
+        &doc,
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    history.record(apply_delta(&mut doc, &t_delta_b).unwrap(), "Add Track B");
+    let track_b = *doc.track_tree().roots().last().unwrap();
+    assert_ne!(track_a, track_b);
+    assert!(doc.track(track_a).is_none());
+
+    // 3. ClipId branch ABA check.
+    let c_delta = EditDelta::new(
+        &doc,
+        vec![EditOp::AddClip {
+            track: clips,
+            clip: clip(0, 10),
+        }],
+    );
+    history.record(apply_delta(&mut doc, &c_delta).unwrap(), "Add Clip A");
+    let clip_a = doc.clip_track(clips).unwrap().clips()[0];
+    history.undo(&mut doc).unwrap();
+    assert!(doc.clip(clip_a).is_none());
+    let c_delta_b = EditDelta::new(
+        &doc,
+        vec![EditOp::AddClip {
+            track: clips,
+            clip: clip(20, 30),
+        }],
+    );
+    history.record(apply_delta(&mut doc, &c_delta_b).unwrap(), "Add Clip B");
+    let clip_b = doc.clip_track(clips).unwrap().clips()[0];
+    assert_ne!(clip_a, clip_b);
+    assert!(doc.clip(clip_a).is_none());
+}

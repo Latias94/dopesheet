@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::error::{CoreError, Result};
-use crate::id::{KeyId, RawSlotId, SlotArena, SlotKey};
+use crate::id::{KeyId, SlotArena, SlotKey};
 
 /// Keep the generation and reuse order of vacant slots, which the arena's live iterator omits.
 #[derive(Clone, Debug)]
@@ -14,17 +14,9 @@ impl<K> Default for Vacancies<K> {
 }
 
 impl<K: SlotKey> Vacancies<K> {
+    #[allow(clippy::unused_self)]
     pub(super) fn next<T>(&self, arena: &SlotArena<K, T>) -> Result<K> {
-        let raw = if let Some(removed) = self.0.last() {
-            let raw = removed.into_raw_slot();
-            RawSlotId::new(raw.index, raw.generation.wrapping_add(1).max(1))
-        } else {
-            RawSlotId::new(
-                u32::try_from(arena.slot_count()).map_err(|_| CoreError::ArithmeticOverflow)?,
-                1,
-            )
-        };
-        Ok(K::from_raw_slot(raw))
+        arena.peek_next_key().ok_or(CoreError::ArithmeticOverflow)
     }
 
     pub(super) fn insert<T>(&mut self, arena: &mut SlotArena<K, T>, value: T) -> K {

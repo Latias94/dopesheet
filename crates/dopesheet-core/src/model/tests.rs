@@ -316,6 +316,26 @@ fn source_phase_preserves_samples_and_wide_linear_offsets() {
     );
 }
 
+#[test]
+fn direct_edits_reject_crossfades_without_media_handles() {
+    let mut doc = TimelineDoc::new(DocId(77));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let mut a = clip(0, 100);
+    a.available_range = Some(TickRange::try_new(Tick(0), Tick(100)).unwrap());
+    let mut b = clip(80, 180);
+    b.available_range = Some(TickRange::try_new(Tick(0), Tick(100)).unwrap());
+    doc.add_clip(track, a).unwrap();
+    assert!(
+        doc.add_clip(track, b).is_err(),
+        "direct add_clip must enforce crossfade handle margins"
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
