@@ -110,6 +110,28 @@ impl<'a> CurveSamples<'a> {
         self.span(left).value_at(time)
     }
 
+    /// Bounds over authored spans intersecting the closed window `[min, max]`, including
+    /// interior extrema and left-limit jumps at either window boundary.
+    ///
+    /// Matches `CurveEnvelopeTree::query_range` exactly so rendering and hit-testing
+    /// agree on dual-valued knots at window edges.
+    pub fn span_range_bounds(self, min: TickReal, max: TickReal) -> Option<SpanValueBounds> {
+        if min > max || self.times.len() < 2 {
+            return None;
+        }
+        let first = self
+            .times
+            .partition_point(|&tick| TickReal::from_tick(tick) < min)
+            .saturating_sub(1);
+        let end = self
+            .times
+            .partition_point(|&tick| TickReal::from_tick(tick) <= max)
+            .min(self.times.len() - 1);
+        (first..end)
+            .map(|index| self.span_bounds(index, min, max))
+            .reduce(union)
+    }
+
     /// Bounds of a held curve over a closed time window, including interior extrema and jumps.
     pub fn held_range_bounds(
         self,
@@ -124,19 +146,8 @@ impl<'a> CurveSamples<'a> {
             self.held_value_at(min, default_value),
             self.held_value_at(max, default_value),
         );
-        if min == max {
-            return Some(bounds);
-        }
-        let first = self
-            .times
-            .partition_point(|&tick| TickReal::from_tick(tick) <= min)
-            .saturating_sub(1);
-        let end = self
-            .times
-            .partition_point(|&tick| TickReal::from_tick(tick) < max)
-            .min(self.times.len().saturating_sub(1));
-        for index in first..end {
-            bounds = union(bounds, self.span_bounds(index, min, max));
+        if let Some(spans) = self.span_range_bounds(min, max) {
+            bounds = union(bounds, spans);
         }
         Some(bounds)
     }

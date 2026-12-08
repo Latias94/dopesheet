@@ -1,10 +1,10 @@
 //! Geometry shared by hit-testing, snapping, and session gestures.
 
-use crate::eval::evaluate_curve_at_view;
 use crate::id::{KeyId, TrackId};
 use crate::model::preview::{PreviewCurveTrack, ReadView, ResolvedCurveTrack};
 use crate::model::{CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
 use crate::time::{Tick, TickReal};
+use crate::view::curve_normalization_bounds;
 use crate::view::{SelectionRectPx, ViewMode, Viewport2D, YAxisMode};
 
 pub(super) type Point = (f32, f32);
@@ -103,16 +103,10 @@ impl<'a> Geometry<'a> {
             let min = self.viewport.time_min;
             let max = self.viewport.time_max().ok()?;
             let curve = self.doc.resolve_curve_track(id, self.view).ok()?;
-            let first = evaluate_curve_at_view(self.doc, id, self.view, min, None).ok()?;
-            let last = evaluate_curve_at_view(self.doc, id, self.view, max, None).ok()?;
-            let lo = first.min(last);
-            let hi = first.max(last);
-            let bounds = curve
-                .samples()
-                .held_range_bounds(min, max, curve.default_value());
-            Some(bounds.map_or((lo, hi), |bounds| {
-                (bounds.min_v.min(lo), bounds.max_v.max(hi))
-            }))
+            let authored = curve.samples().span_range_bounds(min, max);
+            let [lo, hi] =
+                curve_normalization_bounds(self.doc, id, self.view, min, max, authored).ok()?;
+            Some((lo, hi))
         });
         bounds.map_or(ValueAxis::Raw, |(min, max)| ValueAxis::Normalized {
             min,

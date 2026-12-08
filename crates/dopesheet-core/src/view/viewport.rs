@@ -337,6 +337,30 @@ pub struct ViewOverlayInput<'a> {
     pub selection_rect: Option<SelectionRectPx>,
     pub retime_cage: Option<RetimeCageBounds>,
     pub ripple_ghosts: &'a [RippleGhostClip],
+    /// Live-reflowed clip ranges (including planned `AutoSplit` fragments) for `RipplePreviewMode::LiveReflow`.
+    pub live_reflow_clips: &'a [RippleGhostClip],
+    /// Live-reflowed marker ranges for `RipplePreviewMode::LiveReflow`.
+    pub live_reflow_markers: &'a [(MarkerId, TickRange)],
     /// Locked vertical extremum `(min_v, max_v)` captured during an active Graph Editor handle drag.
     pub extremum_lock: Option<(f64, f64)>,
+    /// Per-track locked vertical extrema `(track_id, min_v, max_v)` sorted by `track_id` for
+    /// normalized multi-track Graph Editor drags (`0 B` borrowed slice).
+    pub track_extremum_locks: &'a [(TrackId, f64, f64)],
+}
+
+impl ViewOverlayInput<'_> {
+    /// Looks up a per-track vertical extremum lock for `track`, if present.
+    #[inline]
+    pub fn track_extremum_lock(&self, track: TrackId) -> Option<(f64, f64)> {
+        if let Ok(index) = self
+            .track_extremum_locks
+            .binary_search_by_key(&track, |&(id, _, _)| id)
+        {
+            let (_, min, max) = self.track_extremum_locks[index];
+            return Some((min, max));
+        }
+        self.track_extremum_locks
+            .iter()
+            .find_map(|&(id, min, max)| (id == track).then_some((min, max)))
+    }
 }

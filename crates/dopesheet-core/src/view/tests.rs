@@ -626,3 +626,87 @@ fn warmed_build_view_snapshot_allocates_zero_bytes_on_dense_split_view() {
         "steady-state snapshot allocated bytes"
     );
 }
+
+#[test]
+fn graph_projects_cyclic_cycle_with_offset_and_ping_pong_extrapolation_zero_alloc() {
+    use crate::curve::Extrapolation;
+
+    for (mode, window_min, window_span) in [
+        (Extrapolation::Cycle, 12_i64, 6.0_f64),
+        (Extrapolation::CycleWithOffset, 12_i64, 16.0_f64),
+        (Extrapolation::PingPong, 12_i64, 16.0_f64),
+        (Extrapolation::PingPong, -18_i64, 16.0_f64),
+    ] {
+        let mut doc = TimelineDoc::new(DocId(500));
+        let mut curve = CurveTrack::default();
+        curve.pre_extrapolation = mode;
+        curve.post_extrapolation = mode;
+        curve
+            .insert_key(CurveKey::new(
+                Tick(0),
+                0.0,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    out_dt: 3.0,
+                    out_dv: 0.4,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(
+                Tick(10),
+                1.0,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    in_dt: -3.0,
+                    in_dv: -0.4,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        let _track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick(window_min).into(),
+            time_spanned: window_span,
+            value_min: -3.0,
+            value_max: 4.0,
+            canvas_px: (600.0, 300.0),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Normalized,
+            },
+            ..Viewport2D::default()
+        };
+        let overlay = ViewOverlayInput::default();
+        let mut snapshot = TimelineViewSnapshot::default();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut snapshot,
+        )
+        .unwrap();
+        assert!(
+            !snapshot.curve_segments.is_empty(),
+            "mode {mode:?} in window [{window_min}, {}] must emit visible curve segments",
+            window_min as f64 + window_span
+        );
+
+        let allocs = allocation_counter::measure(|| {
+            for _ in 0..4 {
+                build_view_snapshot(
+                    &mut doc,
+                    ReadView::Committed,
+                    &viewport,
+                    &overlay,
+                    &mut snapshot,
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(allocs.count_total, 0);
+        assert_eq!(allocs.bytes_total, 0);
+    }
+}

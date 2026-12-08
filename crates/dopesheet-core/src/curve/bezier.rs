@@ -35,9 +35,43 @@ fn clamp_handle(span: f64, (dt, dv): (f64, f64), direction: f64) -> (f64, f64) {
     }
 }
 
+/// Resolves span handles while preserving any already-monotone cubic time curve
+/// (such as De Casteljau breakdown sub-segments of crossed-time cubics, where one
+/// normalized handle can legally reach up to `4/3`). Non-monotone handles fall back
+/// to independent [`correct_bezpart_span`] clamping.
+#[inline]
+pub(crate) fn monotone_span_handles(
+    span: f64,
+    left: &KeyTangent,
+    right: &KeyTangent,
+) -> ((f64, f64), (f64, f64)) {
+    let out = (left.out_dt, left.out_dv);
+    let incoming = (right.in_dt, right.in_dv);
+    if span > 0.0 && out.0 >= 0.0 && incoming.0 <= 0.0 {
+        let a = out.0 / span;
+        let b = -incoming.0 / span;
+        // Exact Bernstein monotonicity criterion for a >= 0, b >= 0:
+        // B_x'(u) >= 0 on [0, 1] iff a + b <= 1 + sqrt(a * b).
+        let bound = a + b - libm::sqrt(a * b);
+        if bound <= 1.0 {
+            return (out, incoming);
+        }
+        // Tiny floating-point rounding drift right on the monotonicity ellipse boundary:
+        // scale both handles back onto the exact boundary while preserving both slopes.
+        if bound <= 1.0 + 1e-10 {
+            let scale = 1.0 / bound;
+            return (
+                (out.0 * scale, out.1 * scale),
+                (incoming.0 * scale, incoming.1 * scale),
+            );
+        }
+    }
+    correct_bezpart_span(span, out, incoming)
+}
+
 #[inline]
 fn span_handles(span: f64, left: &KeyTangent, right: &KeyTangent) -> ((f64, f64), (f64, f64)) {
-    correct_bezpart_span(span, (left.out_dt, left.out_dv), (right.in_dt, right.in_dv))
+    monotone_span_handles(span, left, right)
 }
 
 /// Evaluates a span with explicit outgoing and incoming endpoint values.
@@ -184,9 +218,9 @@ fn time_derivative(a: f64, b: f64, u: f64) -> f64 {
 fn invert_time(a: f64, b: f64, target: SpanRatio) -> (f64, usize) {
     let mut lo: f64 = 0.0;
     let mut hi: f64 = 1.0;
-    if target.from_left < 1.0 / 64.0 {
-        // x(u) >= u³, so this root lies below 1/4. The other nonnegative
-        // Bernstein terms bound it by s/(1.5a) and sqrt(s/(2(1-b))).
+    if b <= 1.0 && target.from_left < 1.0 / 64.0 {
+        // When b <= 1 every Bernstein term is nonnegative, so x(u) >= u³ and the root lies
+        // below 1/4, further bounded by s/(1.5a) and sqrt(s/(2(1-b))).
         // Use a tight starting interval to also resolve a tiny relative span
         // when a breakdown is only a few ticks from a distant endpoint.
         let s = target.from_left;

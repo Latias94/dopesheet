@@ -288,6 +288,22 @@ fn breakdown_returns_unaltered_de_casteljau_handles_for_crossed_time_controls() 
             near(child_point[1], parent_point[1], 1e-10);
         }
     }
+
+    // Write both child segments back into evaluation spans and verify zero-shift replay.
+    // Note: t = 8 is a vertical-slope triple root (x'(u) = x''(u) = 0) of the right child,
+    // where f64 root conditioning is inherently O(eps^(1/3)) ~ 1e-6 (vs ~0.035 when clamped).
+    let [a, b, c] = keys_with_split(key, key, split);
+    for step in 0..=64 {
+        let sample = TickReal(TickReal::from_tick(Tick(0)).0 + (i128::from(step) << 62));
+        let expected = eval_span_at_real(Tick(0), 0.0, &key, Tick(16), 1.0, &key, sample);
+        let actual = if sample < Tick(7).into() {
+            eval_span_at_real(Tick(0), 0.0, &a, Tick(7), split.value, &b, sample)
+        } else {
+            eval_span_at_real(Tick(7), split.value, &b, Tick(16), 1.0, &c, sample)
+        };
+        let tol = if step == 32 { 5e-6 } else { 1e-9 };
+        near(actual, expected, tol);
+    }
 }
 
 const EASING_KINDS: [EasingKind; 10] = [
@@ -987,14 +1003,19 @@ fn euler_unroll_handles_multiple_turns_and_half_turn_ties() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
     #[test]
     fn clamped_bezier_time_is_monotone_for_random_handles(out in 0.0..4.0_f64, incoming in 0.0..4.0_f64) {
         let k = KeyTangent { out_dt: out * 64.0, in_dt: -incoming * 64.0, ..KeyTangent::default() };
+        let (eff_out, eff_in) = super::monotone_span_handles(64.0, &k, &k);
+        let a = eff_out.0 / 64.0;
+        let b = -eff_in.0 / 64.0;
         let mut last = 0.0;
         for t in 0..=64 {
             let u = bezier_parameter_at_real(Tick(0), &k, Tick(64), &k, Tick(t).into());
             let v = 1.0 - u;
-            let x = 3.0 * v * v * u * out.min(1.0) + 3.0 * v * u * u * (1.0 - incoming.min(1.0)) + u * u * u;
+            let x = 3.0 * v * v * u * a + 3.0 * v * u * u * (1.0 - b) + u * u * u;
             prop_assert!(u >= last && (0.0..=1.0).contains(&u));
             prop_assert!((x - (t as f64) / 64.0).abs() < 3e-12);
             last = u;

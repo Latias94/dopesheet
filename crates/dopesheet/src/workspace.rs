@@ -276,4 +276,174 @@ mod tests {
             committed_tick
         );
     }
+
+    #[test]
+    fn live_reflow_snapshot_projects_reflowed_clips_autosplit_fragments_and_markers_zero_alloc() {
+        use crate::PayloadId;
+        use crate::model::{Clip, ClipTrack, Marker, MarkerTrack};
+        use crate::nle::{MarkerRipplePolicy, RipplePreviewMode, SpanningClipPolicy};
+        use crate::time::{FrameRate, TickRange};
+
+        let mut doc = TimelineDoc::new(DocId(101));
+        let track_main = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let track_span = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let track_markers = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+
+        let lead = doc
+            .add_clip(
+                track_main,
+                Clip::new(
+                    TickRange::try_new(Tick(100), Tick(200)).unwrap(),
+                    Tick::ZERO,
+                    FrameRate::FPS_24,
+                    PayloadId(1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let downstream = doc
+            .add_clip(
+                track_main,
+                Clip::new(
+                    TickRange::try_new(Tick(400), Tick(200)).unwrap(),
+                    Tick::ZERO,
+                    FrameRate::FPS_24,
+                    PayloadId(2),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let spanning = doc
+            .add_clip(
+                track_span,
+                Clip::new(
+                    TickRange::try_new(Tick(0), Tick(600)).unwrap(),
+                    Tick::ZERO,
+                    FrameRate::FPS_24,
+                    PayloadId(3),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let marker = doc
+            .add_marker(
+                track_markers,
+                Marker::new(
+                    TickRange::try_new(Tick(450), Tick::ZERO).unwrap(),
+                    PayloadId(9),
+                    "cue".into(),
+                ),
+            )
+            .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 1000.0,
+            canvas_px: (1000.0, 300.0),
+            mode: ViewMode::DopeSheet,
+            ..Viewport2D::default()
+        };
+        let mut ws = DopesheetWorkspace::from_doc(doc, viewport);
+        ws.session_mut().snap_config.enabled_time = false;
+        ws.session_mut().ripple_options.preview = RipplePreviewMode::LiveReflow;
+        ws.session_mut().ripple_options.spanning = SpanningClipPolicy::AutoSplit;
+        ws.session_mut().ripple_options.markers = MarkerRipplePolicy::RippleAll;
+        ws.session_mut().ripple_tracks = alloc::vec![track_main, track_span];
+
+        ws.rebuild_snapshot().unwrap();
+        let lead_bar = ws
+            .snapshot()
+            .clips
+            .iter()
+            .find(|c| c.clip_id == lead)
+            .copied()
+            .expect("lead clip visible");
+        let start_px = (
+            f32::midpoint(lead_bar.x0, lead_bar.x1),
+            lead_bar.row_y + lead_bar.height * 0.5,
+        );
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        ws.handle_input(TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: start_px,
+            modifiers: alt,
+        })
+        .unwrap();
+        // Drag right by +100px => +100 ticks in LiveReflow mode before commit.
+        for dx in [20.0_f32, 60.0, 100.0] {
+            ws.handle_input(TimelineInput::PointerMove {
+                pointer_px: (start_px.0 + dx, start_px.1),
+                modifiers: alt,
+            })
+            .unwrap();
+            ws.rebuild_snapshot().unwrap();
+        }
+
+        // Committed doc is untouched, yet live snapshot reflects reflowed clips, AutoSplit fragment, and marker.
+        assert_eq!(ws.doc().clip(downstream).unwrap().start, Tick(400));
+        assert_eq!(ws.doc().marker(marker).unwrap().range.start(), Tick(450));
+        assert_eq!(ws.snapshot().ripple_ghosts_px.len(), 0);
+
+        let live_downstream = ws
+            .snapshot()
+            .clips
+            .iter()
+            .find(|c| c.clip_id == downstream)
+            .expect("downstream clip visible");
+        assert!(
+            (live_downstream.x0 - 500.0).abs() < 1.5,
+            "got {}",
+            live_downstream.x0
+        );
+
+        let span_bars: alloc::vec::Vec<_> = ws
+            .snapshot()
+            .clips
+            .iter()
+            .filter(|c| c.track_id == track_span)
+            .collect();
+        assert_eq!(
+            span_bars.len(),
+            2,
+            "AutoSplit in LiveReflow must show both left fragment and newly planned right fragment"
+        );
+        assert!(span_bars.iter().any(|c| c.clip_id == spanning));
+        assert!(span_bars.iter().any(|c| c.clip_id != spanning));
+
+        let live_marker = ws
+            .snapshot()
+            .markers
+            .iter()
+            .find(|m| m.marker_id == marker)
+            .expect("marker visible");
+        assert!(
+            (live_marker.x0 - 550.0).abs() < 1.5,
+            "got {}",
+            live_marker.x0
+        );
+
+        // Warmed LiveReflow updates + snapshot rebuilds allocate 0 bytes.
+        let allocs = allocation_counter::measure(|| {
+            for dx in [110.0_f32, 120.0, 90.0, 80.0] {
+                ws.handle_input(TimelineInput::PointerMove {
+                    pointer_px: (start_px.0 + dx, start_px.1),
+                    modifiers: alt,
+                })
+                .unwrap();
+                ws.rebuild_snapshot().unwrap();
+            }
+        });
+        assert_eq!(allocs.count_total, 0);
+        assert_eq!(allocs.bytes_total, 0);
+    }
 }

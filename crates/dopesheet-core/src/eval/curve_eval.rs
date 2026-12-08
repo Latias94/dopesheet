@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::curve::{
     Extrapolation, eval_span_at_real, extrapolation_endpoint_slope, map_extrapolation,
 };
@@ -185,6 +187,69 @@ pub struct CurveEvalRequest {
     pub blend: BlendMode,
 }
 
+const BATCH_BLOCK: usize = 1024;
+
+/// Reusable block-indexed execution plan for repeated [`evaluate_curves_batch_with_plan`] calls
+/// over large or unsorted request slices spanning multiple 1024-slot output blocks.
+///
+/// Building the plan runs a single `O(R + ceil(M / 1024))` counting pass that groups request
+/// indices by output block while strictly preserving request order within each slot.
+/// Evaluating with a built plan allocates `0 B` on the Rust heap and runs in `O(R + M)`.
+#[derive(Clone, Debug, Default)]
+pub struct CurveBatchPlan {
+    order: Vec<usize>,
+    block_ends: Vec<usize>,
+    request_count: usize,
+    output_len: usize,
+}
+
+impl CurveBatchPlan {
+    /// Creates an empty plan that can be populated and reused via [`Self::build`].
+    pub const fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            block_ends: Vec::new(),
+            request_count: 0,
+            output_len: 0,
+        }
+    }
+
+    /// Rebuilds the block index in place for `requests` targeting `output_len` output slots.
+    pub fn build(&mut self, requests: &[CurveEvalRequest], output_len: usize) -> Result<()> {
+        let blocks = output_len.div_ceil(BATCH_BLOCK);
+        self.block_ends.clear();
+        self.block_ends.resize(blocks, 0);
+        for request in requests {
+            if request.slot >= output_len {
+                return Err(CoreError::InvalidHandle("curve output slot"));
+            }
+            self.block_ends[request.slot / BATCH_BLOCK] += 1;
+        }
+        let mut prefix = 0;
+        for end in &mut self.block_ends {
+            let count = *end;
+            *end = prefix;
+            prefix += count;
+        }
+        self.order.resize(requests.len(), 0);
+        for (index, request) in requests.iter().enumerate() {
+            let block = request.slot / BATCH_BLOCK;
+            let cursor = &mut self.block_ends[block];
+            self.order[*cursor] = index;
+            *cursor += 1;
+        }
+        self.request_count = requests.len();
+        self.output_len = output_len;
+        Ok(())
+    }
+
+    fn block_indices(&self, block: usize) -> &[usize] {
+        let start = block.checked_sub(1).map_or(0, |prev| self.block_ends[prev]);
+        let end = self.block_ends[block];
+        &self.order[start..end]
+    }
+}
+
 /// Evaluates committed curves against fresh base values on every call.
 ///
 /// Base and output slices have the same length. Optional cursors are indexed by
@@ -201,6 +266,29 @@ pub fn evaluate_curves_batch(
     evaluate_batch(
         doc,
         requests,
+        None,
+        base_values,
+        cursors,
+        out_values,
+        |track, cursor| evaluate_curve_at(doc, track, time, cursor),
+    )
+}
+
+/// Evaluates committed curves using a pre-indexed [`CurveBatchPlan`], avoiding
+/// per-block full-request rescans when unsorted batches span multiple 1024-slot blocks.
+pub fn evaluate_curves_batch_with_plan(
+    doc: &TimelineDoc,
+    requests: &[CurveEvalRequest],
+    plan: &CurveBatchPlan,
+    time: TickReal,
+    base_values: &[f64],
+    cursors: Option<&mut [EvalCursor]>,
+    out_values: &mut [f64],
+) -> Result<()> {
+    evaluate_batch(
+        doc,
+        requests,
+        Some(plan),
         base_values,
         cursors,
         out_values,
@@ -225,6 +313,34 @@ pub fn evaluate_curves_batch_view(
     evaluate_batch(
         doc,
         requests,
+        None,
+        base_values,
+        cursors,
+        out_values,
+        |track, cursor| evaluate_curve_at_view(doc, track, view, time, cursor),
+    )
+}
+
+/// Evaluates a read-view batch using a pre-indexed [`CurveBatchPlan`].
+#[cfg(feature = "edit")]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_curves_batch_view_with_plan(
+    doc: &TimelineDoc,
+    requests: &[CurveEvalRequest],
+    plan: &CurveBatchPlan,
+    view: ReadView,
+    time: TickReal,
+    base_values: &[f64],
+    cursors: Option<&mut [EvalCursor]>,
+    out_values: &mut [f64],
+) -> Result<()> {
+    if let ReadView::Preview(lease) = view {
+        doc.validate_lease(lease)?;
+    }
+    evaluate_batch(
+        doc,
+        requests,
+        Some(plan),
         base_values,
         cursors,
         out_values,
@@ -236,15 +352,24 @@ pub fn evaluate_curves_batch_view(
 fn evaluate_batch(
     doc: &TimelineDoc,
     requests: &[CurveEvalRequest],
+    plan: Option<&CurveBatchPlan>,
     base: &[f64],
     mut cursors: Option<&mut [EvalCursor]>,
     out: &mut [f64],
     mut sample: impl FnMut(TrackId, Option<&mut EvalCursor>) -> Result<f64>,
 ) -> Result<()> {
-    const BLOCK: usize = 1024;
     if base.len() != out.len() {
         return Err(CoreError::InvariantViolation(
             "curve base and output lengths differ",
+        ));
+    }
+    if let Some(plan) = plan
+        && (plan.request_count != requests.len()
+            || plan.output_len != out.len()
+            || plan.block_ends.len() != out.len().div_ceil(BATCH_BLOCK))
+    {
+        return Err(CoreError::InvariantViolation(
+            "curve batch plan does not match request or output dimensions",
         ));
     }
     if let Some(cursors) = &cursors
@@ -272,58 +397,102 @@ fn evaluate_batch(
     out.copy_from_slice(base);
 
     // Count writers in bounded stack storage, including arbitrarily interleaved slots.
-    // Sorted requests can be narrowed to the current block without rescanning the batch.
-    let sorted = requests.is_sorted_by_key(|request| request.slot);
-    for (block, out) in out.chunks_mut(BLOCK).enumerate() {
-        let first = block * BLOCK;
+    // Planned or sorted requests narrow directly to the current block without rescanning.
+    let sorted = plan.is_none() && requests.is_sorted_by_key(|request| request.slot);
+    for (block, out) in out.chunks_mut(BATCH_BLOCK).enumerate() {
+        let first = block * BATCH_BLOCK;
         let slots = first..first + out.len();
-        let indices = if sorted {
-            requests.partition_point(|request| request.slot < slots.start)
-                ..requests.partition_point(|request| request.slot < slots.end)
-        } else {
-            0..requests.len()
+        let is_active = |index: usize| {
+            let request = &requests[index];
+            if !slots.contains(&request.slot) || request.weight == 0.0 {
+                return false;
+            }
+            let flags = doc
+                .track(request.track)
+                .expect("validated track")
+                .properties()
+                .flags;
+            !flags.contains(TrackFlags::MUTE) && (!solo || flags.contains(TrackFlags::SOLO))
         };
-        let active_requests = || {
-            indices.clone().filter(|&index| {
-                let request = &requests[index];
-                if !slots.contains(&request.slot) || request.weight == 0.0 {
-                    return false;
-                }
-                let flags = doc
-                    .track(request.track)
-                    .expect("validated track")
-                    .properties()
-                    .flags;
-                !flags.contains(TrackFlags::MUTE) && (!solo || flags.contains(TrackFlags::SOLO))
-            })
-        };
-        let mut writers = [0_u8; BLOCK];
-        for index in active_requests() {
+        let mut writers = [0_u8; BATCH_BLOCK];
+        let mut count_writer = |index: usize| {
             let count = &mut writers[requests[index].slot - first];
             *count = (*count + 1).min(2);
-        }
-        for index in active_requests() {
-            let CurveEvalRequest {
-                track,
-                slot,
-                weight,
-                blend,
-            } = requests[index];
-            let lane = slot - first;
-            let value = sample(
-                track,
-                cursors.as_deref_mut().map(|cursors| &mut cursors[index]),
-            )?;
-            if writers[lane] == 1 && weight == 1.0 && blend == BlendMode::Override {
-                out[lane] = value;
-            } else {
-                let acc = &mut out[lane];
-                match blend {
-                    BlendMode::Override if weight == 1.0 => *acc = value,
-                    BlendMode::Override => *acc += (value - *acc) * weight,
-                    BlendMode::Additive => *acc += value * weight,
+        };
+        if let Some(plan) = plan {
+            for &index in plan.block_indices(block) {
+                if is_active(index) {
+                    count_writer(index);
                 }
             }
+            for &index in plan.block_indices(block) {
+                if !is_active(index) {
+                    continue;
+                }
+                apply_request(
+                    requests[index],
+                    first,
+                    &writers,
+                    cursors.as_deref_mut().map(|cursors| &mut cursors[index]),
+                    out,
+                    &mut sample,
+                )?;
+            }
+        } else {
+            let indices = if sorted {
+                requests.partition_point(|request| request.slot < slots.start)
+                    ..requests.partition_point(|request| request.slot < slots.end)
+            } else {
+                0..requests.len()
+            };
+            for index in indices.clone() {
+                if is_active(index) {
+                    count_writer(index);
+                }
+            }
+            for index in indices {
+                if !is_active(index) {
+                    continue;
+                }
+                apply_request(
+                    requests[index],
+                    first,
+                    &writers,
+                    cursors.as_deref_mut().map(|cursors| &mut cursors[index]),
+                    out,
+                    &mut sample,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::float_cmp)]
+fn apply_request(
+    request: CurveEvalRequest,
+    first: usize,
+    writers: &[u8; BATCH_BLOCK],
+    cursor: Option<&mut EvalCursor>,
+    out: &mut [f64],
+    sample: &mut impl FnMut(TrackId, Option<&mut EvalCursor>) -> Result<f64>,
+) -> Result<()> {
+    let CurveEvalRequest {
+        track,
+        slot,
+        weight,
+        blend,
+    } = request;
+    let lane = slot - first;
+    let value = sample(track, cursor)?;
+    if writers[lane] == 1 && weight == 1.0 && blend == BlendMode::Override {
+        out[lane] = value;
+    } else {
+        let acc = &mut out[lane];
+        match blend {
+            BlendMode::Override if weight == 1.0 => *acc = value,
+            BlendMode::Override => *acc += (value - *acc) * weight,
+            BlendMode::Additive => *acc += value * weight,
         }
     }
     Ok(())

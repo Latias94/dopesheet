@@ -552,3 +552,175 @@ fn expanded_group_row_hits_visible_summary_key_and_falls_back_to_row() {
         HitTarget::TrackRow { track: group }
     );
 }
+
+#[test]
+fn left_boundary_dual_valued_knot_matches_normalized_render_and_hit_test() {
+    use crate::view::{TimelineViewSnapshot, build_view_snapshot};
+
+    let mut doc = TimelineDoc::new(DocId(43));
+    let mut k10 = key(10, 0.0);
+    k10.pre_value = Some(-100.0);
+    let (track, [_, key_at_10, _]) = add_curve(&mut doc, None, [key(0, 0.0), k10, key(20, 1.0)]);
+
+    let mut view = session(3);
+    view.viewport.time_min = Tick(10).into();
+    view.viewport.time_spanned = 10.0;
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Normalized,
+    };
+
+    let mut snapshot = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &view.viewport,
+        &view.overlay_input(),
+        &mut snapshot,
+    )
+    .unwrap();
+    let drawn = snapshot
+        .graph_keys
+        .iter()
+        .find(|k| k.track_id == track && k.key_id == key_at_10)
+        .expect("dual-valued left-boundary key must be drawn in graph snapshot");
+
+    let hit = view.hit_test(&doc, (drawn.position_px[0], drawn.position_px[1]));
+    match hit {
+        HitTarget::Key {
+            track: hit_track,
+            keys,
+        } => {
+            assert_eq!(hit_track, track);
+            assert_eq!(keys.primary, key_at_10);
+        }
+        other => panic!("expected hit on drawn key at left boundary, got {other:?}"),
+    }
+}
+
+#[test]
+fn multi_track_normalized_drag_locks_and_scales_each_track_independently_zero_alloc() {
+    use crate::eval::evaluate_curve_at_view;
+    use crate::view::{TimelineViewSnapshot, build_view_snapshot};
+
+    let mut doc = TimelineDoc::new(DocId(44));
+    let (track_a, [_, a_mid, _]) =
+        add_curve(&mut doc, None, [key(10, 0.0), key(50, 0.5), key(90, 1.0)]);
+    let (track_b, [_, b_mid, _]) = add_curve(
+        &mut doc,
+        None,
+        [key(10, 100.0), key(50, 150.0), key(90, 200.0)],
+    );
+
+    let mut view = session(4);
+    view.viewport.time_min = Tick::ZERO.into();
+    view.viewport.time_spanned = 100.0;
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Normalized,
+    };
+    view.snap_config.enabled_time = false;
+    view.snap_config.enabled_value = false;
+
+    let mut snapshot = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &view.viewport,
+        &view.overlay_input(),
+        &mut snapshot,
+    )
+    .unwrap();
+    let drawn_a = snapshot
+        .graph_keys
+        .iter()
+        .find(|k| k.track_id == track_a && k.key_id == a_mid)
+        .expect("track_a middle key")
+        .position_px;
+
+    // Select both middle keys, then start a vertical drag from track_a in the Graph Editor.
+    view.selection.keys.push((track_a, a_mid));
+    view.selection.keys.push((track_b, b_mid));
+    let (top, bottom) = view.viewport.pane_y_ranges().graph.unwrap();
+    let graph_height = bottom - top;
+
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (drawn_a[0], drawn_a[1]),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+
+    // Move upward by 25% of graph height (+0.5 normalized display units => +0.25 on [0,1], +25.0 on [100,200]).
+    let dy_px = graph_height * 0.25;
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: (drawn_a[0], drawn_a[1] - dy_px),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    build_view_snapshot(
+        &mut doc,
+        view.read_view(),
+        &view.viewport,
+        &view.overlay_input(),
+        &mut snapshot,
+    )
+    .unwrap();
+
+    let range_a = snapshot
+        .y_axis_info
+        .normalization_ranges
+        .iter()
+        .find(|r| r.track_id == track_a)
+        .unwrap();
+    let range_b = snapshot
+        .y_axis_info
+        .normalization_ranges
+        .iter()
+        .find(|r| r.track_id == track_b)
+        .unwrap();
+    assert!((range_a.min - 0.0).abs() < 1e-9 && (range_a.max - 1.0).abs() < 1e-9);
+    assert!((range_b.min - 100.0).abs() < 1e-9 && (range_b.max - 200.0).abs() < 1e-9);
+
+    let val_a =
+        evaluate_curve_at_view(&doc, track_a, view.read_view(), Tick(50).into(), None).unwrap();
+    let val_b =
+        evaluate_curve_at_view(&doc, track_b, view.read_view(), Tick(50).into(), None).unwrap();
+    assert!(
+        (val_a - 0.75).abs() < 1e-3,
+        "expected track_a ~ 0.75, got {val_a}"
+    );
+    assert!(
+        (val_b - 175.0).abs() < 1e-1,
+        "expected track_b ~ 175.0, got {val_b}"
+    );
+
+    // Warmed steady-state normalized drag + snapshot rebuild must allocate 0 bytes.
+    let allocs = allocation_counter::measure(|| {
+        for step in 1..=5 {
+            let y = drawn_a[1] - dy_px * (0.5 + 0.1 * step as f32);
+            view.handle_input(
+                &mut doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (drawn_a[0], y),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+            build_view_snapshot(
+                &mut doc,
+                view.read_view(),
+                &view.viewport,
+                &view.overlay_input(),
+                &mut snapshot,
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(allocs.count_total, 0);
+    assert_eq!(allocs.bytes_total, 0);
+}

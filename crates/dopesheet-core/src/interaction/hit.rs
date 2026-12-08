@@ -1,6 +1,6 @@
 //! Allocation-free hit-testing with a consistent priority across panes.
 
-use crate::curve::{Interpolation, correct_bezpart_span};
+use crate::curve::{Interpolation, monotone_span_handles};
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{TimelineDoc, TrackKind};
@@ -192,7 +192,14 @@ impl<'a> HitTest<'a> {
     fn companions(self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
         let geometry = self.geometry();
         let graph = hit.pixel.1.and(self.viewport.pane_y_ranges().graph);
-        let axis = graph.map(|_| geometry.axis(track, self.overlay.extremum_lock));
+        let axis = graph.map(|_| {
+            geometry.axis(
+                track,
+                self.overlay
+                    .track_extremum_lock(track)
+                    .or(self.overlay.extremum_lock),
+            )
+        });
         let (min, max) = tick_bounds(
             self.viewport,
             hit.pixel.0 as f64 - 0.5,
@@ -356,7 +363,12 @@ impl<'a> HitTest<'a> {
             .rows()
             .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
         {
-            let axis = geometry.axis(track, self.overlay.extremum_lock);
+            let axis = geometry.axis(
+                track,
+                self.overlay
+                    .track_extremum_lock(track)
+                    .or(self.overlay.extremum_lock),
+            );
             for key in geometry.keys(track, entry).within(min, max) {
                 let Some(value) = key.value else { continue };
                 let point = (geometry.x(key.tick), geometry.y(value, axis, pane));
@@ -415,7 +427,12 @@ impl<'a> HitTest<'a> {
             let samples = curve.samples();
             let times = samples.times();
             let tangents = samples.tangents();
-            let axis = geometry.axis(track, self.overlay.extremum_lock);
+            let axis = geometry.axis(
+                track,
+                self.overlay
+                    .track_extremum_lock(track)
+                    .or(self.overlay.extremum_lock),
+            );
             let ids = match curve {
                 ResolvedCurveTrack::Committed(curve) => curve.dense_to_key(),
                 ResolvedCurveTrack::Preview(curve) => curve.projected().dense_to_key(),
@@ -449,8 +466,7 @@ impl<'a> HitTest<'a> {
                         continue;
                     }
                     let span = times[left + 1].diff_i128(times[left]) as f64;
-                    let (outgoing, incoming) =
-                        correct_bezpart_span(span, (a.out_dt, a.out_dv), (b.in_dt, b.in_dv));
+                    let (outgoing, incoming) = monotone_span_handles(span, &a, &b);
                     let (dt, dv) = match side {
                         HandleSide::In => incoming,
                         HandleSide::Out => outgoing,

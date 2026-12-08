@@ -428,3 +428,73 @@ fn quaternion_sampling_preserves_keys_and_uses_nonuniform_squad_neighbors() {
         euler_to_quat([90.0, 20.0, -10.0], order, unit).map(f64::to_bits)
     );
 }
+
+#[test]
+fn planned_batch_matches_unsorted_multi_block_eval_and_allocates_zero_bytes() {
+    use super::super::{CurveBatchPlan, evaluate_curves_batch_with_plan};
+
+    let mut doc = TimelineDoc::new(DocId(99));
+    let tracks = [
+        add_curve(&mut doc, &[key(0, 1.0), key(10, 5.0)]),
+        add_curve(&mut doc, &[key(0, -2.0), key(10, 6.0)]),
+        add_curve(&mut doc, &[key(0, 10.0), key(10, 20.0)]),
+    ];
+    let slots = 3500;
+    let mut requests = Vec::with_capacity(256);
+    // Deliberately unsorted across all four 1024-slot blocks, with multiple writers per slot.
+    for i in 0..128 {
+        let slot = (i * 997) % slots;
+        requests.push(request(tracks[i % 3], slot, 0.5, BlendMode::Override));
+        requests.push(request(
+            tracks[(i + 1) % 3],
+            slot,
+            0.25,
+            BlendMode::Additive,
+        ));
+    }
+    let base: Vec<f64> = (0..slots).map(|i| (i as f64) * 0.1).collect();
+    let mut expected = vec![0.0; slots];
+    let mut actual = vec![0.0; slots];
+    let mut cursors_expected = vec![EvalCursor::new(); requests.len()];
+    let mut cursors_actual = vec![EvalCursor::new(); requests.len()];
+
+    let mut plan = CurveBatchPlan::new();
+    plan.build(&requests, slots).unwrap();
+    evaluate_curves_batch(
+        &doc,
+        &requests,
+        t(4),
+        &base,
+        Some(&mut cursors_expected),
+        &mut expected,
+    )
+    .unwrap();
+    evaluate_curves_batch_with_plan(
+        &doc,
+        &requests,
+        &plan,
+        t(4),
+        &base,
+        Some(&mut cursors_actual),
+        &mut actual,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+
+    let allocs = allocation_counter::measure(|| {
+        for tick in 0..10 {
+            evaluate_curves_batch_with_plan(
+                &doc,
+                &requests,
+                &plan,
+                t(tick),
+                &base,
+                Some(&mut cursors_actual),
+                &mut actual,
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(allocs.count_total, 0);
+    assert_eq!(allocs.bytes_total, 0);
+}

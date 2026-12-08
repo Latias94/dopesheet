@@ -86,17 +86,41 @@ pub(super) fn project(
             TrackKind::Group => project_group(doc, input, row, entry.children(), snapshot)?,
             TrackKind::Clip(track) => project_clips(doc, input, row, track, snapshot)?,
             TrackKind::Marker(track) => {
-                snapshot.markers.extend(
-                    track
-                        .markers()
-                        .iter()
-                        .map_while(|&id| {
+                let reflow = input.overlay.live_reflow_markers;
+                if reflow.is_empty() {
+                    snapshot.markers.extend(
+                        track
+                            .markers()
+                            .iter()
+                            .map_while(|&id| {
+                                let marker = doc.marker(id)?;
+                                (TickReal::from_tick(marker.range.start()) <= input.window.max)
+                                    .then_some(marker)
+                            })
+                            .filter_map(|marker| {
+                                let (x0, x1) = input.window.range_x(marker.range)?;
+                                Some(VisibleMarker {
+                                    marker_id: marker.id,
+                                    track_id: row.track_id,
+                                    x0,
+                                    x1,
+                                    row_y: row.row_y_px,
+                                    payload: marker.payload,
+                                    color_token: marker.color_token,
+                                    selected: input.overlay.selected_markers.contains(&marker.id),
+                                })
+                            }),
+                    );
+                } else {
+                    snapshot
+                        .markers
+                        .extend(track.markers().iter().filter_map(|&id| {
                             let marker = doc.marker(id)?;
-                            (TickReal::from_tick(marker.range.start()) <= input.window.max)
-                                .then_some(marker)
-                        })
-                        .filter_map(|marker| {
-                            let (x0, x1) = input.window.range_x(marker.range)?;
+                            let range = reflow
+                                .iter()
+                                .find_map(|&(mid, r)| (mid == id).then_some(r))
+                                .unwrap_or(marker.range);
+                            let (x0, x1) = input.window.range_x(range)?;
                             Some(VisibleMarker {
                                 marker_id: marker.id,
                                 track_id: row.track_id,
@@ -107,8 +131,8 @@ pub(super) fn project(
                                 color_token: marker.color_token,
                                 selected: input.overlay.selected_markers.contains(&marker.id),
                             })
-                        }),
-                );
+                        }));
+                }
             }
             kind => {
                 if let Some(keys) = key_series(
@@ -486,16 +510,29 @@ fn project_clips(
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let window = input.window;
-    let first = track
-        .max_end()
-        .partition_point(|&end| TickReal::from_tick(end) <= window.min);
+    let reflow = input.overlay.live_reflow_clips;
+    let has_track_reflow = reflow.iter().any(|ghost| ghost.track_id == row.track_id);
+    let first = if has_track_reflow {
+        0
+    } else {
+        track
+            .max_end()
+            .partition_point(|&end| TickReal::from_tick(end) <= window.min)
+    };
     let mut previous: Option<(&crate::model::Clip, TickRange)> = None;
     for &id in &track.clips()[first..] {
         let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
-        if TickReal::from_tick(clip.start) >= window.max {
+        let override_range = if has_track_reflow {
+            reflow.iter().find_map(|ghost| {
+                (ghost.track_id == row.track_id && ghost.clip_id == id).then_some(ghost.range)
+            })
+        } else {
+            None
+        };
+        if !has_track_reflow && TickReal::from_tick(clip.start) >= window.max {
             break;
         }
-        let range = clip.range()?;
+        let range = override_range.unwrap_or(clip.range()?);
         let Some((min, max)) = window.intersect(range) else {
             continue;
         };
@@ -504,9 +541,10 @@ fn project_clips(
             .map_or((clip.source_in, clip.duration), |r| {
                 (r.start(), r.duration())
             });
+        let clip_start = range.start();
         let source_u = |at: TickReal| -> Result<f32> {
             let local = at
-                .checked_sub(clip.start.into())
+                .checked_sub(clip_start.into())
                 .ok_or(CoreError::ArithmeticOverflow)?;
             let offset = if let ClipTimeWarp::Curve(curve) = clip.time_warp
                 && let ResolvedCurveTrack::Preview(preview) =
@@ -554,6 +592,28 @@ fn project_clips(
         }
         if previous.is_none_or(|(_, left_range)| range.end() >= left_range.end()) {
             previous = Some((clip, range));
+        }
+    }
+    if has_track_reflow {
+        for ghost in reflow {
+            if ghost.track_id != row.track_id || doc.clip(ghost.clip_id).is_some() {
+                continue;
+            }
+            let Some((min, max)) = window.intersect(ghost.range) else {
+                continue;
+            };
+            snapshot.clips.push(VisibleClip {
+                clip_id: ghost.clip_id,
+                track_id: row.track_id,
+                x0: window.visible_x(min),
+                x1: window.visible_x(max),
+                row_y: row.row_y_px,
+                height: row.height_px,
+                selected: input.overlay.selected_clips.contains(&ghost.clip_id),
+                hovered: input.overlay.hovered_clip == Some(ghost.clip_id),
+                has_warp: false,
+                source_uv: (0.0, 1.0),
+            });
         }
     }
     Ok(())

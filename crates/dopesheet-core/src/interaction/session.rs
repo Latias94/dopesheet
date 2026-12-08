@@ -115,12 +115,31 @@ impl TimelineSession {
     }
 
     pub fn overlay_input(&self) -> ViewOverlayInput<'_> {
-        let (ripple_ghosts, extremum_lock) = match &self.gesture {
-            Some(Gesture::Curve(drag)) => (&[][..], drag.extremum_lock),
+        let (
+            ripple_ghosts,
+            live_reflow_clips,
+            live_reflow_markers,
+            extremum_lock,
+            track_extremum_locks,
+        ) = match &self.gesture {
+            Some(Gesture::Curve(drag)) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                drag.extremum_lock,
+                drag.track_extremum_locks.as_slice(),
+            ),
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => {
-                (drag.placements.as_slice(), None)
+                (drag.placements.as_slice(), &[][..], &[][..], None, &[][..])
             }
-            _ => (&[][..], None),
+            Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::LiveReflow => (
+                &[][..],
+                drag.placements.as_slice(),
+                drag.marker_placements.as_slice(),
+                None,
+                &[][..],
+            ),
+            _ => (&[][..], &[][..], &[][..], None, &[][..]),
         };
         ViewOverlayInput {
             collapsed_tracks: &self.collapsed_tracks,
@@ -136,7 +155,10 @@ impl TimelineSession {
             selection_rect: self.selection_rect,
             retime_cage: self.cage,
             ripple_ghosts,
+            live_reflow_clips,
+            live_reflow_markers,
             extremum_lock,
+            track_extremum_locks,
         }
     }
 
@@ -889,7 +911,7 @@ impl TimelineSession {
 
     fn cage_bounds(&self, doc: &TimelineDoc) -> Option<RetimeCageBounds> {
         let geometry = self.geometry(doc);
-        let lock = self.overlay_input().extremum_lock;
+        let overlay = self.overlay_input();
         let (mut min_tick, mut max_tick, mut min_val, mut max_val) =
             (Tick::MAX, Tick::MIN, f64::INFINITY, f64::NEG_INFINITY);
         let mut count = 0;
@@ -899,6 +921,7 @@ impl TimelineSession {
             if !self.selection.keys.iter().any(|&(id, _)| id == track) {
                 continue;
             }
+            let lock = overlay.track_extremum_lock(track).or(overlay.extremum_lock);
             let axis = geometry.axis(track, lock);
             for key in geometry
                 .keys(track, entry)

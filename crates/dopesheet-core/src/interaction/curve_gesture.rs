@@ -41,6 +41,7 @@ pub(super) struct CurveStart<'a> {
 pub(super) struct CurveDrag {
     pub lease: LeaseId,
     pub extremum_lock: Option<(f64, f64)>,
+    pub track_extremum_locks: Vec<(TrackId, f64, f64)>,
     pub action: CurveAction,
     origin: Point,
     viewport: Viewport2D,
@@ -129,6 +130,7 @@ impl CurveDrag {
             display_span: prepared.display_span,
             focus_axis: prepared.focus_axis,
             extremum_lock: prepared.extremum_lock,
+            track_extremum_locks: prepared.track_extremum_locks,
             keys: prepared.keys,
             tracks: prepared.tracks,
             last: Transform::Identity,
@@ -319,6 +321,7 @@ pub(super) struct PreparedCurveDrag {
     display_span: f64,
     focus_axis: ValueAxis,
     extremum_lock: Option<(f64, f64)>,
+    track_extremum_locks: Vec<(TrackId, f64, f64)>,
     keys: Vec<(TrackId, KeyId)>,
     tracks: Vec<CurveMotion>,
 }
@@ -421,15 +424,21 @@ impl PreparedCurveDrag {
             tracks.push(CurveMotion {
                 id,
                 keys: members,
-                axis: if graph.is_some() {
-                    focus_axis
-                } else {
-                    axis(id)
-                },
+                axis: axis(id),
                 row_fraction,
                 all_keys: ordered.len() == curve.times().len(),
                 tangent,
             });
+        }
+        let mut track_extremum_locks = Vec::new();
+        if graph.is_some() && geometry.normalized() {
+            for (track_id, entry) in geometry.rows() {
+                if matches!(entry.kind(), crate::model::TrackKind::Curve(_)) {
+                    let (lo, hi) = axis(track_id).bounds(&viewport);
+                    track_extremum_locks.push((track_id, lo, hi));
+                }
+            }
+            track_extremum_locks.sort_unstable_by_key(|&(id, _, _)| id);
         }
         Ok(Self {
             action,
@@ -439,6 +448,7 @@ impl PreparedCurveDrag {
             display_span,
             focus_axis,
             extremum_lock: graph.map(|_| focus_axis.bounds(&viewport)),
+            track_extremum_locks,
             keys,
             tracks,
         })
