@@ -1,0 +1,700 @@
+//! Curve gestures are recomputed from the document's immutable Begin keys.
+
+use alloc::vec::Vec;
+
+use crate::curve::{EasingDir, Interpolation, KeyTangent, TangentMode};
+use crate::error::{CoreError, Result};
+use crate::id::{KeyId, LeaseId, SessionId, TrackId};
+use crate::model::preview::{KeyCollisionPolicy, ReadView};
+use crate::model::{CurveKey, TimelineDoc};
+use crate::time::{Tick, TickReal};
+use crate::view::{RetimeCageBounds, SnapGuide, Viewport2D};
+
+use super::geometry::{Geometry, Pane, Point, ValueAxis, in_pane, rounded_delta, shifted_time};
+use super::hit::{CageHandle, HandleSide};
+use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CurveAction {
+    Move {
+        anchor: Tick,
+        value: Option<f64>,
+    },
+    Tangent {
+        side: HandleSide,
+    },
+    Cage {
+        handle: CageHandle,
+        bounds: RetimeCageBounds,
+        skew: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CurveStart<'a> {
+    pub origin: Point,
+    pub geometry: Geometry<'a>,
+    pub focus: TrackId,
+}
+
+#[derive(Debug)]
+pub(super) struct CurveDrag {
+    pub lease: LeaseId,
+    pub extremum_lock: Option<(f64, f64)>,
+    pub action: CurveAction,
+    origin: Point,
+    viewport: Viewport2D,
+    graph: Option<Pane>,
+    display_span: f64,
+    focus_axis: ValueAxis,
+    keys: Vec<(TrackId, KeyId)>,
+    tracks: Vec<CurveMotion>,
+    last: Transform,
+}
+
+#[derive(Debug)]
+struct CurveMotion {
+    id: TrackId,
+    keys: Vec<Member>,
+    axis: ValueAxis,
+    row_fraction: f64,
+    all_keys: bool,
+    tangent: Option<TangentSpans>,
+}
+
+#[derive(Debug)]
+struct Member {
+    id: KeyId,
+    previous: Option<CurveKey>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TangentSpans {
+    // Each pair is the signed offset from this key to the adjacent knot.
+    before: Option<(f64, f64)>,
+    after: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Transform {
+    #[default]
+    Identity,
+    Translate {
+        ticks: i128,
+        value: f64,
+    },
+    Tangent {
+        side: HandleSide,
+        dt: f64,
+        dv: f64,
+    },
+    ScaleTime {
+        pivot: Tick,
+        factor: f64,
+    },
+    ScaleValue {
+        pivot: f64,
+        factor: f64,
+    },
+    SkewTime {
+        ticks: i128,
+        values: Option<(f64, f64)>,
+    },
+    SkewValue {
+        min: Tick,
+        max: Tick,
+        value: f64,
+    },
+}
+
+impl CurveDrag {
+    pub fn changed(&self) -> bool {
+        self.last != Transform::Identity
+    }
+
+    pub fn begin(
+        doc: &mut TimelineDoc,
+        owner: SessionId,
+        policy: KeyCollisionPolicy,
+        prepared: PreparedCurveDrag,
+    ) -> Result<Self> {
+        let tracks: Vec<_> = prepared.tracks.iter().map(|motion| motion.id).collect();
+        let lease = doc.begin_lease(owner, &tracks, policy)?;
+        Ok(Self {
+            lease,
+            action: prepared.action,
+            origin: prepared.origin,
+            viewport: prepared.viewport,
+            graph: prepared.graph,
+            display_span: prepared.display_span,
+            focus_axis: prepared.focus_axis,
+            extremum_lock: prepared.extremum_lock,
+            keys: prepared.keys,
+            tracks: prepared.tracks,
+            last: Transform::Identity,
+        })
+    }
+
+    pub fn update(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        snap: &mut SnapEngine,
+        config: &SnapConfig,
+        playhead: TickReal,
+    ) -> Result<Option<SnapGuide>> {
+        let dx = f64::from(pointer.0) - f64::from(self.origin.0);
+        let dy = self.graph.map_or(0.0, |(top, bottom)| {
+            let span = self.display_span;
+            ((f64::from(self.origin.1) - f64::from(pointer.1))
+                / (f64::from(bottom) - f64::from(top)))
+                * span
+        });
+        let mut guide = None;
+        let translate_time =
+            |anchor: Tick, snap: &mut SnapEngine, guide: &mut Option<SnapGuide>| {
+                if dx == 0.0 {
+                    snap.release_time();
+                    return 0;
+                }
+                let candidate = shifted_time(&self.viewport, anchor.into(), dx);
+                let result = snap.snap_time(
+                    config,
+                    candidate,
+                    SnapContext {
+                        doc,
+                        viewport: &self.viewport,
+                        read_view: ReadView::Committed,
+                        playhead,
+                        exclusions: SnapExclusions {
+                            keys: &self.keys,
+                            ..SnapExclusions::default()
+                        },
+                    },
+                );
+                *guide = result.guide;
+                if result.guide.is_some() {
+                    result.tick.diff_i128(anchor)
+                } else {
+                    rounded_delta(candidate, anchor.into())
+                }
+            };
+        let transform = match self.action {
+            _ if dx == 0.0 && dy == 0.0 => {
+                snap.reset();
+                Transform::Identity
+            }
+            CurveAction::Move { anchor, value } => {
+                let display_delta = value.filter(|_| dy != 0.0).map_or(0.0, |raw| {
+                    let desired = self.focus_axis.display(raw) + dy;
+                    let desired_raw = self.focus_axis.raw(desired);
+                    let pixels = self
+                        .graph
+                        .map_or(0.0, |(top, bottom)| f64::from(bottom) - f64::from(top));
+                    let raw_span = self.focus_axis.raw_delta(self.display_span);
+                    if config.enabled_value {
+                        self.focus_axis.display(snap.snap_value(
+                            config,
+                            desired_raw,
+                            pixels / raw_span,
+                        )) - self.focus_axis.display(raw)
+                    } else {
+                        dy
+                    }
+                });
+                Transform::Translate {
+                    ticks: translate_time(anchor, snap, &mut guide),
+                    value: display_delta,
+                }
+            }
+            CurveAction::Tangent { side } => Transform::Tangent {
+                side,
+                dt: dx / self.viewport.px_per_tick(),
+                dv: dy,
+            },
+            CurveAction::Cage {
+                handle,
+                bounds,
+                skew,
+            } => match handle {
+                CageHandle::Move => Transform::Translate {
+                    ticks: translate_time(bounds.pivot_tick, snap, &mut guide),
+                    value: dy,
+                },
+                CageHandle::Left | CageHandle::Right => {
+                    let (anchor, pivot) = if handle == CageHandle::Left {
+                        (bounds.min_tick, bounds.max_tick)
+                    } else {
+                        (bounds.max_tick, bounds.min_tick)
+                    };
+                    let ticks = translate_time(anchor, snap, &mut guide);
+                    let span = anchor.diff_i128(pivot);
+                    if skew {
+                        Transform::SkewTime {
+                            ticks,
+                            values: self.graph.and(bounds.min_val.zip(bounds.max_val)),
+                        }
+                    } else if span == 0 {
+                        Transform::Translate { ticks, value: 0.0 }
+                    } else {
+                        Transform::ScaleTime {
+                            pivot,
+                            factor: (span + ticks) as f64 / span as f64,
+                        }
+                    }
+                }
+                CageHandle::Top | CageHandle::Bottom if skew => Transform::SkewValue {
+                    min: bounds.min_tick,
+                    max: bounds.max_tick,
+                    value: dy,
+                },
+                CageHandle::Top | CageHandle::Bottom => {
+                    let (Some(min), Some(max)) = (bounds.min_val, bounds.max_val) else {
+                        return Ok(None);
+                    };
+                    let (anchor, pivot) = if handle == CageHandle::Top {
+                        (max, min)
+                    } else {
+                        (min, max)
+                    };
+                    let span = anchor - pivot;
+                    if span == 0.0 {
+                        Transform::Translate {
+                            ticks: 0,
+                            value: dy,
+                        }
+                    } else {
+                        Transform::ScaleValue {
+                            pivot,
+                            factor: (span + dy) / span,
+                        }
+                    }
+                }
+            },
+        };
+        let transform = transform.without_identity();
+        if transform != self.last {
+            for (index, track) in self.tracks.iter().enumerate() {
+                if let Err(error) = track.apply(doc, self.lease, transform) {
+                    // Each track stages its own update. Restore the other tracks from the last
+                    // accepted transform if a member rejects the new multi-track placement.
+                    for track in &self.tracks[..index] {
+                        track.apply(doc, self.lease, self.last)?;
+                    }
+                    snap.reset();
+                    if error == CoreError::EditRejected("preview contains coincident keys") {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            }
+            self.last = transform;
+        }
+        Ok(guide)
+    }
+}
+
+impl Transform {
+    fn without_identity(self) -> Self {
+        match self {
+            Self::Translate {
+                ticks: 0,
+                value: 0.0,
+            }
+            | Self::ScaleTime { factor: 1.0, .. }
+            | Self::ScaleValue { factor: 1.0, .. }
+            | Self::SkewTime { ticks: 0, .. }
+            | Self::SkewValue { value: 0.0, .. } => Self::Identity,
+            _ => self,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PreparedCurveDrag {
+    action: CurveAction,
+    origin: Point,
+    viewport: Viewport2D,
+    graph: Option<Pane>,
+    display_span: f64,
+    focus_axis: ValueAxis,
+    extremum_lock: Option<(f64, f64)>,
+    keys: Vec<(TrackId, KeyId)>,
+    tracks: Vec<CurveMotion>,
+}
+
+impl PreparedCurveDrag {
+    pub fn new(
+        start: CurveStart<'_>,
+        action: CurveAction,
+        mut keys: Vec<(TrackId, KeyId)>,
+    ) -> Result<Self> {
+        let CurveStart {
+            origin,
+            geometry,
+            focus,
+            ..
+        } = start;
+        keys.sort_unstable();
+        keys.dedup();
+        let viewport = *geometry.viewport;
+        let graph = viewport
+            .pane_y_ranges()
+            .graph
+            .filter(|&pane| in_pane(origin.1, pane));
+        let axis = |id| graph.map_or(ValueAxis::Raw, |_| geometry.axis(id, None));
+        let focus_axis = axis(focus);
+        let (min, max) = geometry.display_bounds();
+        let display_span = max - min;
+        let mut tracks = Vec::new();
+        let rows: Vec<_> =
+            if graph.is_none() && matches!(action, CurveAction::Cage { skew: true, .. }) {
+                geometry
+                    .rows()
+                    .enumerate()
+                    .filter_map(|(index, (id, _))| {
+                        keys.binary_search_by_key(&id, |&(track, _)| track)
+                            .is_ok()
+                            .then_some((id, index))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        for selected in keys.chunk_by(|a, b| a.0 == b.0) {
+            let id = selected[0].0;
+            let curve = geometry.doc.curve_track(id)?;
+            let mut ordered: Vec<_> = selected
+                .iter()
+                .map(|&(_, key)| {
+                    curve
+                        .dense_index(key)
+                        .map(|index| (index, key))
+                        .ok_or(CoreError::InvalidHandle("curve key"))
+                })
+                .collect::<Result<_>>()?;
+            ordered.sort_unstable();
+            let mut previous = None;
+            let members = ordered
+                .iter()
+                .map(|&(_, key)| {
+                    let member = Member { id: key, previous };
+                    previous = curve.key(key);
+                    member
+                })
+                .collect::<Vec<_>>();
+            let tangent = if matches!(action, CurveAction::Tangent { .. }) {
+                let index = ordered[0].0;
+                let key = curve
+                    .key(ordered[0].1)
+                    .ok_or(CoreError::InvalidHandle("tangent key"))?;
+                let incoming = key.pre_value.unwrap_or(key.value);
+                let at = |i| curve.dense_to_key().get(i).and_then(|&id| curve.key(id));
+                Some(TangentSpans {
+                    before: index
+                        .checked_sub(1)
+                        .and_then(at)
+                        .map(|prev| (prev.tick.diff_i128(key.tick) as f64, prev.value - incoming)),
+                    after: at(index + 1).map(|next| {
+                        (
+                            next.tick.diff_i128(key.tick) as f64,
+                            next.pre_value.unwrap_or(next.value) - key.value,
+                        )
+                    }),
+                })
+            } else {
+                None
+            };
+            let row_fraction = rows
+                .iter()
+                .find(|&&(track, _)| track == id)
+                .zip(rows.first().zip(rows.last()))
+                .map_or(1.0, |(&(_, row), (&(_, first), &(_, last)))| {
+                    if first == last {
+                        1.0
+                    } else {
+                        (row - first) as f64 / (last - first) as f64
+                    }
+                });
+            let mut members = members;
+            members.sort_unstable_by_key(|member| member.id);
+            tracks.push(CurveMotion {
+                id,
+                keys: members,
+                axis: if graph.is_some() {
+                    focus_axis
+                } else {
+                    axis(id)
+                },
+                row_fraction,
+                all_keys: ordered.len() == curve.times().len(),
+                tangent,
+            });
+        }
+        Ok(Self {
+            action,
+            origin,
+            viewport,
+            graph,
+            display_span,
+            focus_axis,
+            extremum_lock: graph.map(|_| focus_axis.bounds(&viewport)),
+            keys,
+            tracks,
+        })
+    }
+}
+
+impl CurveMotion {
+    fn apply(&self, doc: &mut TimelineDoc, lease: LeaseId, transform: Transform) -> Result<()> {
+        if self.all_keys
+            && let Transform::ScaleTime { pivot, factor } = transform
+        {
+            return doc.scale_lease_curve(lease, self.id, pivot, factor);
+        }
+        doc.update_lease_curve(lease, self.id, |key| {
+            let Ok(index) = self.keys.binary_search_by_key(&key.id, |member| member.id) else {
+                return Ok(key.begin);
+            };
+            self.transform(key.begin, &self.keys[index], transform)
+        })
+    }
+
+    fn transform(
+        &self,
+        mut key: CurveKey,
+        member: &Member,
+        transform: Transform,
+    ) -> Result<CurveKey> {
+        match transform {
+            Transform::Identity => {}
+            Transform::Translate { ticks, value } => {
+                key.tick = offset_tick(key.tick, ticks)?;
+                offset_value(&mut key, self.axis.raw_delta(value));
+            }
+            Transform::Tangent { side, dt, dv } => {
+                edit_tangent(
+                    &mut key,
+                    side,
+                    dt,
+                    self.axis.raw_delta(dv),
+                    self.tangent.unwrap_or_default(),
+                );
+            }
+            Transform::ScaleTime { pivot, factor } => {
+                key.tick = offset_tick(pivot, scale_ticks(key.tick.diff_i128(pivot), factor)?)?;
+                if factor < 0.0 {
+                    reflect(&mut key, member.previous);
+                    key.tangent.in_dt *= -factor;
+                    key.tangent.out_dt *= -factor;
+                } else {
+                    key.tangent.in_dt *= factor;
+                    key.tangent.out_dt *= factor;
+                }
+            }
+            Transform::ScaleValue { pivot, factor } => {
+                let pivot = self.axis.raw(pivot);
+                key.value = libm::fma(key.value - pivot, factor, pivot);
+                key.pre_value = key
+                    .pre_value
+                    .map(|value| libm::fma(value - pivot, factor, pivot));
+                key.tangent.in_dv *= factor;
+                key.tangent.out_dv *= factor;
+            }
+            Transform::SkewTime { ticks, values } => {
+                let (min, max) = values.unwrap_or((0.0, 0.0));
+                let weight = if min < max {
+                    (self.axis.display(key.value) - min) / (max - min)
+                } else {
+                    self.row_fraction
+                };
+                key.tick = offset_tick(key.tick, scale_ticks(ticks, weight)?)?;
+                if min < max {
+                    let span = self.axis.raw_delta(max - min);
+                    key.tangent.in_dt =
+                        libm::fma(ticks as f64, key.tangent.in_dv / span, key.tangent.in_dt)
+                            .min(0.0);
+                    key.tangent.out_dt =
+                        libm::fma(ticks as f64, key.tangent.out_dv / span, key.tangent.out_dt)
+                            .max(0.0);
+                }
+            }
+            Transform::SkewValue { min, max, value } => {
+                let span = max.diff_i128(min) as f64;
+                let value = self.axis.raw_delta(value);
+                if span > 0.0 {
+                    let fraction = key.tick.diff_i128(min) as f64 / span;
+                    offset_value(&mut key, value * fraction);
+                    key.tangent.in_dv =
+                        libm::fma(value, key.tangent.in_dt / span, key.tangent.in_dv);
+                    key.tangent.out_dv =
+                        libm::fma(value, key.tangent.out_dt / span, key.tangent.out_dv);
+                }
+            }
+        }
+        Ok(key)
+    }
+}
+
+fn offset_tick(tick: Tick, delta: i128) -> Result<Tick> {
+    i128::from(tick.0)
+        .checked_add(delta)
+        .and_then(|sum| i64::try_from(sum).ok())
+        .map(Tick)
+        .ok_or(CoreError::ArithmeticOverflow)
+}
+
+fn offset_value(key: &mut CurveKey, delta: f64) {
+    if delta != 0.0 {
+        key.value += delta;
+        key.pre_value = key.pre_value.map(|value| value + delta);
+    }
+}
+
+// A gesture tick offset fits in 65 bits, so its product with a binary64 significand
+// fits in u128. Round the exact local product once, with ties away from zero.
+fn scale_ticks(offset: i128, factor: f64) -> Result<i128> {
+    if !factor.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain("gesture scale"));
+    }
+    let bits = factor.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let significand = if exp == 0 {
+        fraction
+    } else {
+        fraction | (1 << 52)
+    };
+    let product = offset
+        .unsigned_abs()
+        .checked_mul(u128::from(significand))
+        .ok_or(CoreError::ArithmeticOverflow)?;
+    if product == 0 {
+        return Ok(0);
+    }
+    let shift = exp.max(1) - 1075;
+    let magnitude = if shift >= 0 {
+        let shift = shift as u32;
+        if shift > product.leading_zeros() {
+            return Err(CoreError::ArithmeticOverflow);
+        }
+        product << shift
+    } else {
+        let right = shift.unsigned_abs();
+        if right > 128 {
+            0
+        } else {
+            product.checked_shr(right).unwrap_or(0) + ((product >> (right - 1)) & 1)
+        }
+    };
+    let value = i128::try_from(magnitude).map_err(|_| CoreError::ArithmeticOverflow)?;
+    Ok(if offset.is_negative() ^ factor.is_sign_negative() {
+        -value
+    } else {
+        value
+    })
+}
+
+fn reflect(key: &mut CurveKey, previous: Option<CurveKey>) {
+    let tangent = key.tangent;
+    let value = key.value;
+    key.value = previous
+        .filter(|prev| prev.tangent.interpolation == Interpolation::Constant)
+        .map_or(key.pre_value.unwrap_or(value), |prev| prev.value);
+    key.pre_value = Some(value);
+    let mut interpolation =
+        previous.map_or(tangent.interpolation, |prev| prev.tangent.interpolation);
+    if let Interpolation::Easing(easing) = &mut interpolation {
+        easing.dir = match easing.dir {
+            EasingDir::In => EasingDir::Out,
+            EasingDir::Out => EasingDir::In,
+            EasingDir::InOut => EasingDir::InOut,
+        };
+    }
+    key.tangent = KeyTangent {
+        in_dt: -tangent.out_dt,
+        in_dv: tangent.out_dv,
+        out_dt: -tangent.in_dt,
+        out_dv: tangent.in_dv,
+        interpolation,
+        ..tangent
+    };
+}
+
+fn edit_tangent(key: &mut CurveKey, side: HandleSide, dt: f64, dv: f64, spans: TangentSpans) {
+    let tangent = &mut key.tangent;
+    let (selected_t, selected_v, opposite_t, opposite_v, adjacent) = match side {
+        HandleSide::In => (
+            &mut tangent.in_dt,
+            &mut tangent.in_dv,
+            &mut tangent.out_dt,
+            &mut tangent.out_dv,
+            spans.before,
+        ),
+        HandleSide::Out => (
+            &mut tangent.out_dt,
+            &mut tangent.out_dv,
+            &mut tangent.in_dt,
+            &mut tangent.in_dv,
+            spans.after,
+        ),
+    };
+    let sign = if side == HandleSide::In { -1.0 } else { 1.0 };
+    *selected_t = sign * (sign * (*selected_t + dt)).max(0.0);
+    *selected_v += dv;
+    match tangent.tangent_mode {
+        TangentMode::Free => {}
+        TangentMode::Vector => {
+            if let Some((ticks, value)) = adjacent {
+                *selected_t = sign * selected_t.abs().min(ticks.abs());
+                *selected_v = (*selected_t / ticks) * value;
+            }
+        }
+        TangentMode::Aligned | TangentMode::Auto => {
+            if *selected_t != 0.0 {
+                *opposite_v = (*opposite_t / *selected_t) * *selected_v;
+            } else if *selected_v != 0.0 {
+                *opposite_t = 0.0;
+                *opposite_v = opposite_v.abs().copysign(-*selected_v);
+            }
+        }
+        TangentMode::AutoClamped => {
+            let allowed_slope = |span: Option<(f64, f64)>, handle_dt: f64| {
+                span.map(|(ticks, value)| {
+                    (
+                        value / ticks,
+                        if handle_dt == 0.0 {
+                            f64::INFINITY
+                        } else {
+                            (value / handle_dt).abs()
+                        },
+                    )
+                })
+            };
+            let before = allowed_slope(spans.before, tangent.in_dt);
+            let after = allowed_slope(spans.after, tangent.out_dt);
+            let (left, right) = (before.or(after), after.or(before));
+            if let (Some((a, a_limit)), Some((b, b_limit))) = (left, right) {
+                let (chosen_t, chosen_v) = match side {
+                    HandleSide::In => (tangent.in_dt, tangent.in_dv),
+                    HandleSide::Out => (tangent.out_dt, tangent.out_dv),
+                };
+                let wanted = if chosen_t == 0.0 {
+                    0.0
+                } else {
+                    chosen_v / chosen_t
+                };
+                let limit = a_limit.min(b_limit).min(3.0 * a.abs().min(b.abs()));
+                let slope = if a > 0.0 && b > 0.0 {
+                    wanted.clamp(0.0, limit)
+                } else if a < 0.0 && b < 0.0 {
+                    wanted.clamp(-limit, 0.0)
+                } else {
+                    0.0
+                };
+                tangent.in_dv = tangent.in_dt * slope;
+                tangent.out_dv = tangent.out_dt * slope;
+            }
+        }
+    }
+}
