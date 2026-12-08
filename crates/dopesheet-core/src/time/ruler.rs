@@ -223,26 +223,48 @@ fn solve_linear(
         ..
     } = output.viewport;
     let tps = timebase.ticks_per_second;
-    let (base_numerator, denominator, radix) = if matches!(labels, LinearLabels::Seconds) {
-        (i128::from(tps), 10_i128.pow(tps.ilog10()), 10)
+    let (base_numerator, denominator, is_seconds) = if matches!(labels, LinearLabels::Seconds) {
+        (i128::from(tps), 10_i128.pow(tps.ilog10()), true)
     } else {
         let (numerator, denominator) = timebase.frame_rate.tick_ratio(tps)?;
-        (numerator, denominator, 2)
+        (numerator, denominator, false)
     };
     let min_spacing = output.viewport.tick_spacing();
     let mut numerator = base_numerator;
+    let mut step_index = 0_usize;
+    let mut finer_ratio = if is_seconds { 5_i128 } else { 2_i128 };
     let spacing = loop {
         let spacing = numerator as f64 / denominator as f64 * px_per_tick;
         if spacing >= min_spacing {
             break spacing;
         }
-        let Some(next) = numerator.checked_mul(radix) else {
+        let factor = if is_seconds {
+            if step_index.is_multiple_of(2) {
+                5_i128
+            } else {
+                2_i128
+            }
+        } else {
+            2_i128
+        };
+        let Some(next) = numerator.checked_mul(factor) else {
             break spacing;
         };
         numerator = next;
+        finer_ratio = factor;
+        step_index += 1;
     };
     let frame_stride = numerator / base_numerator;
-    let fade = Fade::new(spacing, min_spacing, radix, [radix; 3]);
+    let ratios = if is_seconds {
+        if step_index.is_multiple_of(2) {
+            [5, 2, 5]
+        } else {
+            [2, 5, 2]
+        }
+    } else {
+        [2, 2, 2]
+    };
+    let fade = Fade::new(spacing, min_spacing, finer_ratio, ratios);
     let first = (i128::from(start.floor_tick().0) * denominator).div_euclid(numerator);
     let last = (i128::from(end.floor_tick().0) * denominator).div_euclid(numerator) + 1;
     for index in first..=last {

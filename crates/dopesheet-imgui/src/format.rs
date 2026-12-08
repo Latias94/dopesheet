@@ -1,0 +1,322 @@
+use core::fmt::{self, Write as _};
+
+use dopesheet::model::UnitTag;
+use dopesheet::time::ruler::{RulerLabel, RulerMode};
+use dopesheet::time::{SmpteTimecode, Tick, TickReal, Timebase};
+
+/// Fixed-capacity UTF-8 label. Each write either fits in full or returns [`fmt::Error`].
+#[derive(Clone, Debug)]
+pub struct StackLabel<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackLabel<N> {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only `write_str` extends the occupied prefix, using complete UTF-8 strings.
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl<const N: usize> Default for StackLabel<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> fmt::Write for StackLabel<N> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl<const N: usize> AsRef<str> for StackLabel<N> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Formats a ruler position, using one-based bars and denominator-note beats in musical mode.
+/// Displays `--` for an invalid position or unsupported timecode rate.
+pub fn format_ruler_tick<const N: usize>(
+    timebase: &Timebase,
+    mode: RulerMode,
+    tick: Tick,
+    buf: &mut StackLabel<N>,
+) {
+    format_position(timebase, mode, tick.into(), false, buf);
+}
+
+/// Formats the transport readout. Seconds use `HH:MM:SS.mmm`.
+pub fn format_playhead_readout<const N: usize>(
+    timebase: &Timebase,
+    mode: RulerMode,
+    tick: TickReal,
+    buf: &mut StackLabel<N>,
+) {
+    format_position(timebase, mode, tick, true, buf);
+}
+
+fn format_position<const N: usize>(
+    timebase: &Timebase,
+    mode: RulerMode,
+    position: TickReal,
+    readout: bool,
+    buf: &mut StackLabel<N>,
+) {
+    buf.clear();
+    let tick = position
+        .round_tick()
+        .unwrap_or_else(|| position.floor_tick());
+    let rate = timebase.ticks_per_second;
+    let label = match mode {
+        RulerMode::Seconds if readout && rate > 0 => {
+            let whole = position.raw_q64_64().unsigned_abs() >> TickReal::FRAC_BITS;
+            let fraction = position.raw_q64_64().unsigned_abs() as u64;
+            let millis = (whole * 1000 + ((u128::from(fraction) * 1000) >> TickReal::FRAC_BITS))
+                / rate as u128;
+            let sign = if position < TickReal::ZERO { "-" } else { "" };
+            let _ = write!(
+                buf,
+                "{sign}{:02}:{:02}:{:02}.{:03}",
+                millis / 3_600_000,
+                millis / 60_000 % 60,
+                millis / 1000 % 60,
+                millis % 1000
+            );
+            return;
+        }
+        RulerMode::Seconds if rate > 0 => Some(RulerLabel::Seconds {
+            seconds: tick.0.div_euclid(rate),
+            subsecond_ticks: tick.0.rem_euclid(rate),
+        }),
+        RulerMode::Frames => timebase
+            .frame_rate
+            .tick_to_frame_nearest(tick, rate)
+            .ok()
+            .map(RulerLabel::Frames),
+        RulerMode::Smpte { drop_frame } => timebase
+            .frame_rate
+            .tick_to_frame_nearest(tick, rate)
+            .and_then(|frame| timebase.frame_rate.to_smpte(frame, drop_frame))
+            .ok()
+            .map(RulerLabel::Smpte),
+        RulerMode::Musical => {
+            // A ruler mark rounded to Tick may sit just before the authored meter boundary.
+            let position = if readout {
+                position
+            } else {
+                position
+                    .checked_add(TickReal(1_i128 << 63))
+                    .unwrap_or(position)
+            };
+            timebase
+                .tempo_map
+                .tick_real_to_beat(position)
+                .and_then(|beat| timebase.time_sig_map.beat_to_bar_beat(beat))
+                .ok()
+                .map(|(bar, beat)| RulerLabel::Musical { bar, beat })
+        }
+        RulerMode::Seconds => None,
+    };
+    if let Some(label) = label {
+        format_grid_label(timebase, label, buf);
+    } else {
+        let _ = buf.write_str("--");
+    }
+}
+
+pub(crate) fn format_grid_label<const N: usize>(
+    timebase: &Timebase,
+    label: RulerLabel,
+    buf: &mut StackLabel<N>,
+) {
+    buf.clear();
+    let _ = match label {
+        RulerLabel::Seconds {
+            seconds,
+            subsecond_ticks,
+        } => {
+            let rate = i128::from(timebase.ticks_per_second);
+            if rate <= 0 {
+                return;
+            }
+            let ticks = i128::from(seconds) * rate + i128::from(subsecond_ticks);
+            let sign = if ticks < 0 { "-" } else { "" };
+            let ticks = ticks.abs();
+            let mut whole = ticks / rate;
+            let mut fraction = ((ticks % rate) * 1_000_000_000 + rate / 2) / rate;
+            if fraction == 1_000_000_000 {
+                whole += 1;
+                fraction = 0;
+            }
+            if fraction == 0 {
+                write!(buf, "{sign}{whole}s")
+            } else {
+                let mut digits = 9;
+                while fraction % 10 == 0 {
+                    fraction /= 10;
+                    digits -= 1;
+                }
+                write!(buf, "{sign}{whole}.{fraction:0digits$}s")
+            }
+        }
+        RulerLabel::Frames(frame) => write!(buf, "{frame}"),
+        RulerLabel::Smpte(SmpteTimecode {
+            negative,
+            hours,
+            minutes,
+            seconds,
+            frames,
+            drop_frame,
+        }) => {
+            let sign = if negative { "-" } else { "" };
+            let sep = if drop_frame { ';' } else { ':' };
+            write!(
+                buf,
+                "{sign}{hours:02}:{minutes:02}:{seconds:02}{sep}{frames:02}"
+            )
+        }
+        RulerLabel::Musical { bar, beat } => {
+            let changes = timebase.time_sig_map.changes();
+            let meter = &changes[changes
+                .partition_point(|change| change.bar <= bar)
+                .saturating_sub(1)];
+            let subdivisions = 960_u64;
+            let sub =
+                (beat * (f64::from(meter.denominator) / 4.0) * subdivisions as f64).round() as u64;
+            let bar_len = u64::from(meter.numerator) * subdivisions;
+            let bar = i128::from(bar) + i128::from(sub >= bar_len);
+            let display_bar = if bar < 0 { bar } else { bar + 1 };
+            let sub = sub % bar_len;
+            let beat = sub / subdivisions + 1;
+            let remainder = sub % subdivisions;
+            if remainder == 0 {
+                write!(buf, "{display_bar}:{beat}")
+            } else {
+                write!(buf, "{display_bar}:{beat}.{remainder:03}")
+            }
+        }
+    };
+}
+
+/// Formats a numeric axis value with an optional unit suffix.
+pub fn format_axis_value<const N: usize>(val: f64, unit: Option<UnitTag>, buf: &mut StackLabel<N>) {
+    buf.clear();
+    let magnitude = val.abs();
+    let _ = if !val.is_finite() {
+        buf.write_str("--")
+    } else if magnitude == 0.0 {
+        buf.write_str("0")
+    } else if !(0.001..100_000.0).contains(&magnitude) {
+        write!(buf, "{val:.2e}")
+    } else {
+        let _ = write!(buf, "{val:.3}");
+        while buf.as_str().ends_with('0') {
+            buf.len -= 1;
+        }
+        if buf.as_str().ends_with('.') {
+            buf.len -= 1;
+        }
+        Ok(())
+    };
+    if let Some(unit) = unit.filter(|unit| *unit != UnitTag::Unitless) {
+        let _ = buf.write_char(' ');
+        append_unit(unit, buf);
+    }
+}
+
+pub(crate) fn append_unit<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>) {
+    let _ = match unit {
+        UnitTag::Unitless => Ok(()),
+        UnitTag::Meters => buf.write_str("m"),
+        UnitTag::Degrees => buf.write_str("deg"),
+        UnitTag::Radians => buf.write_str("rad"),
+        UnitTag::Normalized01 => buf.write_str("0..1"),
+        UnitTag::Seconds => buf.write_str("s"),
+        UnitTag::Pixels => buf.write_str("px"),
+        UnitTag::Custom(id) => write!(buf, "#{id}"),
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dopesheet::time::{FrameRate, TimeSigChange, TimeSigMap};
+
+    #[test]
+    fn ruler_and_transport_labels_allocate_nothing() {
+        let mut timebase = Timebase {
+            frame_rate: FrameRate::NTSC_29_97,
+            ..Timebase::default()
+        };
+        timebase.time_sig_map = TimeSigMap::try_new(vec![
+            TimeSigChange {
+                bar: 0,
+                numerator: 4,
+                denominator: 4,
+                beat_grouping: None,
+            },
+            TimeSigChange {
+                bar: 1,
+                numerator: 7,
+                denominator: 8,
+                beat_grouping: None,
+            },
+        ])
+        .unwrap();
+        let rate = timebase.ticks_per_second;
+        let frame = timebase.frame_rate.frame_to_tick(1800, rate).unwrap();
+        let mut buf = StackLabel::<64>::new();
+        let allocations = allocation_counter::measure(|| {
+            for (mode, tick, expected) in [
+                (RulerMode::Seconds, Tick(-rate / 4), "-0.25s"),
+                (RulerMode::Frames, frame, "1800"),
+                (RulerMode::Smpte { drop_frame: true }, frame, "00:01:00;02"),
+                (RulerMode::Musical, Tick(2 * rate), "2:1"),
+                (RulerMode::Musical, Tick(19 * rate / 8), "2:2.480"),
+            ] {
+                format_ruler_tick(&timebase, mode, tick, &mut buf);
+                assert_eq!(buf.as_str(), expected);
+            }
+            format_playhead_readout(
+                &timebase,
+                RulerMode::Seconds,
+                Tick(rate * 5 / 4).into(),
+                &mut buf,
+            );
+            assert_eq!(buf.as_str(), "00:00:01.250");
+            format_axis_value(-1.25, Some(UnitTag::Meters), &mut buf);
+            assert_eq!(buf.as_str(), "-1.25 m");
+        });
+        assert_eq!(allocations.count_total, 0);
+        assert_eq!(allocations.bytes_total, 0);
+    }
+
+    #[test]
+    fn small_label_preserves_utf8_on_overflow() {
+        let mut label = StackLabel::<3>::new();
+        label.write_str("é").unwrap();
+        assert!(label.write_str("é").is_err());
+        assert_eq!(label.as_str(), "é");
+        label.clear();
+        assert_eq!(label.as_str(), "");
+    }
+}

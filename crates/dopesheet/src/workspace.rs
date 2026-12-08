@@ -6,7 +6,7 @@ use crate::id::{DocId, SessionId};
 use crate::interaction::{InputOutcome, TimelineInput, TimelineSession};
 use crate::model::TimelineDoc;
 use crate::nle::PlanResult;
-use crate::transaction::{ApplyReceipt, HistoryStack};
+use crate::transaction::{ApplyReceipt, EditDelta, HistoryStack, apply_delta};
 use crate::view::{TimelineViewSnapshot, Viewport2D, build_view_snapshot};
 
 /// Uncontrolled single-view authoring workspace bundling canonical document state,
@@ -86,6 +86,13 @@ impl DopesheetWorkspace {
     pub fn handle_input(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
         self.session
             .handle_input_uncontrolled(&mut self.doc, &mut self.history, input)
+    }
+
+    /// Publishes a host edit into the same history as interactive gestures.
+    pub fn apply_edit(&mut self, delta: &EditDelta, label: &str) -> Result<()> {
+        let applied = apply_delta(&mut self.doc, delta)?;
+        self.history.record(applied, label);
+        self.sync_session()
     }
 
     /// Commits any active interactive gesture into canonical document history.
