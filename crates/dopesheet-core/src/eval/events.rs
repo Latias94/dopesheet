@@ -1,0 +1,486 @@
+use alloc::vec::Vec;
+use core::{ops::ControlFlow, ops::Range};
+
+use crate::error::{CoreError, Result};
+use crate::id::{KeyId, MarkerId, PayloadId, TrackId};
+use crate::model::{DiscreteTrack, TimelineDoc, TrackKind};
+use crate::time::{Tick, TickRange, TickReal};
+
+mod warp;
+pub use warp::sample_warped_clip_events;
+
+/// An advance traverses edges. A seek samples the discrete state at the destination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TraversalMode {
+    #[default]
+    Advance,
+    Seek,
+}
+
+/// How an advance handles a source-time discontinuity in a clip warp.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JumpEventPolicy {
+    /// Sample the latched discrete state at the landing time.
+    #[default]
+    Seek,
+    /// Traverse the skipped source edges in the direction of the jump.
+    Cross,
+}
+
+/// An unfolded playback step. Loop positions are measured relative to the loop start.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvalInterval {
+    pub start: TickReal,
+    pub delta: TickReal,
+    pub loop_window: Option<TickRange>,
+    pub mode: TraversalMode,
+    pub jump_policy: JumpEventPolicy,
+    /// Include the starting edge on a cold advance, even for a zero-length step.
+    pub include_start_closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventHitKind {
+    Discrete {
+        key_id: KeyId,
+        payload: PayloadId,
+        tick: Tick,
+    },
+    MarkerStart {
+        marker_id: MarkerId,
+        payload: PayloadId,
+        tick: Tick,
+    },
+    MarkerEnd {
+        marker_id: MarkerId,
+        payload: PayloadId,
+        tick: Tick,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventHit {
+    pub track_id: TrackId,
+    pub kind: EventHitKind,
+    /// Unfolded timeline coordinate of the crossing or seek destination.
+    pub timeline_time: TickReal,
+    /// Signed lap relative to the loop start. Zero when looping is disabled.
+    pub lap: i64,
+}
+
+/// Replaces the output with the events visited by [`visit_events_interval`].
+pub fn sample_events_interval(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    interval: EvalInterval,
+    out: &mut Vec<EventHit>,
+) -> Result<()> {
+    out.clear();
+    visit_events_interval(doc, tracks, interval, |hit| {
+        out.push(hit);
+        ControlFlow::Continue(())
+    })
+    .map(|_| ())
+}
+
+/// Visits event edges in travel order without allocating. Return `Break(())` to stop.
+///
+/// Advance closes the destination and opens the departure unless the step is cold.
+/// The loop's exclusive end never produces an edge. Simultaneous edges follow the
+/// caller's track order and marker index order. A point marker has a single start
+/// edge. Seek emits the latest discrete key at or before the folded destination.
+pub fn visit_events_interval(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    interval: EvalInterval,
+    mut visit: impl FnMut(EventHit) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>> {
+    let traversal = Traversal::new(interval)?;
+    let events = EventTracks::new(doc, tracks)?;
+    if interval.mode == TraversalMode::Seek {
+        return Ok(events.seek(
+            traversal.end.time,
+            traversal.unfolded_end,
+            traversal.end.lap,
+            &mut visit,
+        ));
+    }
+    if let Some(window) = traversal.window
+        && events.next_tick(DirectedRange::half_open(window)).is_none()
+    {
+        return Ok(ControlFlow::Continue(()));
+    }
+    for part in traversal.parts() {
+        let time_at = |tick| shift_time(TickReal::from_tick(tick), traversal.lap_offset(part.lap));
+        if events
+            .advance(part.range, part.lap, time_at, &mut visit)?
+            .is_break()
+        {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+type VisitResult = Result<ControlFlow<()>>;
+
+#[derive(Clone, Copy)]
+struct DirectedRange {
+    start: TickReal,
+    end: TickReal,
+    start_closed: bool,
+    end_closed: bool,
+}
+
+impl DirectedRange {
+    fn half_open(range: TickRange) -> Self {
+        Self {
+            start: range.start().into(),
+            end: range.end().into(),
+            start_closed: true,
+            end_closed: false,
+        }
+    }
+
+    fn reverse(self) -> bool {
+        self.end < self.start
+    }
+
+    fn ascending(self) -> Self {
+        if self.reverse() {
+            Self {
+                start: self.end,
+                end: self.start,
+                start_closed: self.end_closed,
+                end_closed: self.start_closed,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn contains(self, time: TickReal) -> bool {
+        let bounds = self.ascending();
+        (time > bounds.start || (bounds.start_closed && time == bounds.start))
+            && (time < bounds.end || (bounds.end_closed && time == bounds.end))
+    }
+
+    fn indices(self, times: &[Tick]) -> Range<usize> {
+        let bounds = self.ascending();
+        let lo = times.partition_point(|&tick| {
+            let time = TickReal::from_tick(tick);
+            time < bounds.start || (!bounds.start_closed && time == bounds.start)
+        });
+        let hi = times.partition_point(|&tick| {
+            let time = TickReal::from_tick(tick);
+            time < bounds.end || (bounds.end_closed && time == bounds.end)
+        });
+        lo..hi
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    time: TickReal,
+    lap: i64,
+}
+
+#[derive(Clone, Copy)]
+struct Traversal {
+    start: Position,
+    end: Position,
+    unfolded_end: TickReal,
+    window: Option<TickRange>,
+    reverse: bool,
+    start_closed: bool,
+}
+
+impl Traversal {
+    fn new(interval: EvalInterval) -> Result<Self> {
+        let unfolded_end = interval
+            .start
+            .checked_add(interval.delta)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let position = |time: TickReal| {
+            let Some(window) = interval.loop_window else {
+                return Ok(Position { time, lap: 0 });
+            };
+            if window.is_empty() {
+                return Err(CoreError::InvalidTickRange {
+                    start: window.start().0,
+                    duration: 0,
+                });
+            }
+            let origin = TickReal::from_tick(window.start());
+            let period = TickReal::from_tick(window.duration()).0 as u128;
+            let (lap, offset) = time
+                .div_rem_euclid(origin, period)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            Ok(Position {
+                time: TickReal(origin.0 + offset as i128),
+                lap: i64::try_from(lap).map_err(|_| CoreError::ArithmeticOverflow)?,
+            })
+        };
+        Ok(Self {
+            start: position(interval.start)?,
+            end: position(unfolded_end)?,
+            unfolded_end,
+            window: interval.loop_window,
+            reverse: interval.delta < TickReal::ZERO,
+            start_closed: interval.include_start_closed,
+        })
+    }
+
+    fn lap_offset(self, lap: i64) -> i128 {
+        self.window.map_or(0, |window| {
+            i128::from(lap) * i128::from(window.duration().0)
+        })
+    }
+
+    fn parts(self) -> impl Iterator<Item = TraversalPart> {
+        let mut next_lap = Some(self.start.lap);
+        core::iter::from_fn(move || {
+            let lap = next_lap?;
+            let first = lap == self.start.lap;
+            let last = lap == self.end.lap;
+            next_lap = (!last).then(|| if self.reverse { lap - 1 } else { lap + 1 });
+            let (departure, arrival) =
+                self.window
+                    .map_or((self.start.time, self.end.time), |window| {
+                        if self.reverse {
+                            (window.end().into(), window.start().into())
+                        } else {
+                            (window.start().into(), window.end().into())
+                        }
+                    });
+            Some(TraversalPart {
+                lap,
+                range: DirectedRange {
+                    start: if first { self.start.time } else { departure },
+                    end: if last { self.end.time } else { arrival },
+                    start_closed: if first {
+                        self.start_closed
+                    } else {
+                        !self.reverse
+                    },
+                    end_closed: last || self.reverse,
+                },
+                from_exclusive_loop_end: !first && self.reverse,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TraversalPart {
+    lap: i64,
+    range: DirectedRange,
+    from_exclusive_loop_end: bool,
+}
+
+/// Shifts an unfolded position without narrowing the intermediate tick difference.
+fn shift_time(time: TickReal, ticks: i128) -> Result<TickReal> {
+    let whole = i64::try_from(i128::from(time.floor_tick().0) + ticks)
+        .map_err(|_| CoreError::ArithmeticOverflow)?;
+    Ok(TickReal(
+        TickReal::from_tick(Tick(whole)).0 | i128::from(time.0 as u64),
+    ))
+}
+
+struct EventTracks<'a> {
+    doc: &'a TimelineDoc,
+    tracks: &'a [TrackId],
+}
+
+impl<'a> EventTracks<'a> {
+    fn new(doc: &'a TimelineDoc, tracks: &'a [TrackId]) -> Result<Self> {
+        for &track in tracks {
+            let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+            if !matches!(entry.kind(), TrackKind::Discrete(_) | TrackKind::Marker(_)) {
+                return Err(CoreError::TrackKindMismatch { track });
+            }
+        }
+        Ok(Self { doc, tracks })
+    }
+
+    fn kind(&self, track: TrackId) -> &TrackKind {
+        self.doc.track(track).expect("validated event track").kind()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tracks.iter().all(|&track| match self.kind(track) {
+            TrackKind::Discrete(track) => track.times().is_empty(),
+            TrackKind::Marker(track) => track.markers().is_empty(),
+            _ => unreachable!("validated event track kind"),
+        })
+    }
+
+    fn seek(
+        &self,
+        target: TickReal,
+        timeline_time: TickReal,
+        lap: i64,
+        visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for &track_id in self.tracks {
+            if let TrackKind::Discrete(track) = self.kind(track_id) {
+                let upper = track
+                    .times()
+                    .partition_point(|&tick| TickReal::from_tick(tick) <= target);
+                if let Some(index) = upper.checked_sub(1) {
+                    visit(EventHit {
+                        track_id,
+                        kind: discrete_hit(track, index),
+                        timeline_time,
+                        lap,
+                    })?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn next_tick(&self, range: DirectedRange) -> Option<Tick> {
+        let mut next = None;
+        let reverse = range.reverse();
+        let mut consider = |tick: Tick| {
+            if range.contains(tick.into())
+                && next.is_none_or(|best| if reverse { tick > best } else { tick < best })
+            {
+                next = Some(tick);
+            }
+        };
+        for &track in self.tracks {
+            match self.kind(track) {
+                TrackKind::Discrete(track) => {
+                    let times = track.times();
+                    let mut indices = range.indices(times);
+                    let index = if reverse {
+                        indices.next_back()
+                    } else {
+                        indices.next()
+                    };
+                    if let Some(index) = index {
+                        consider(times[index]);
+                    }
+                }
+                TrackKind::Marker(track) => {
+                    for &id in track.markers() {
+                        let marker = self.doc.marker(id).expect("validated marker index");
+                        if TickReal::from_tick(marker.range.start()) > range.ascending().end {
+                            break;
+                        }
+                        consider(marker.range.start());
+                        if !marker.range.is_empty() {
+                            consider(marker.range.end());
+                        }
+                    }
+                }
+                _ => unreachable!("validated event track kind"),
+            }
+        }
+        next
+    }
+
+    fn advance(
+        &self,
+        mut range: DirectedRange,
+        lap: i64,
+        mut time_at: impl FnMut(Tick) -> Result<TickReal>,
+        visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
+    ) -> VisitResult {
+        if let &[track_id] = self.tracks
+            && let TrackKind::Discrete(track) = self.kind(track_id)
+        {
+            let mut indices = range.indices(track.times());
+            let mut next = || {
+                if range.reverse() {
+                    indices.next_back()
+                } else {
+                    indices.next()
+                }
+            };
+            while let Some(index) = next() {
+                let timeline_time = time_at(track.times()[index])?;
+                if visit(EventHit {
+                    track_id,
+                    kind: discrete_hit(track, index),
+                    timeline_time,
+                    lap,
+                })
+                .is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+        while let Some(tick) = self.next_tick(range) {
+            let timeline_time = time_at(tick)?;
+            if self.at_tick(tick, timeline_time, lap, visit).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+            range.start = tick.into();
+            range.start_closed = false;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn at_tick(
+        &self,
+        tick: Tick,
+        timeline_time: TickReal,
+        lap: i64,
+        visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for &track_id in self.tracks {
+            let mut emit = |kind| {
+                visit(EventHit {
+                    track_id,
+                    kind,
+                    timeline_time,
+                    lap,
+                })
+            };
+            match self.kind(track_id) {
+                TrackKind::Discrete(track) => {
+                    if let Ok(index) = track.times().binary_search(&tick) {
+                        emit(discrete_hit(track, index))?;
+                    }
+                }
+                TrackKind::Marker(track) => {
+                    for &marker_id in track.markers() {
+                        let marker = self.doc.marker(marker_id).expect("validated marker index");
+                        let payload = marker.payload;
+                        if marker.range.start() > tick {
+                            break;
+                        }
+                        if marker.range.start() == tick {
+                            emit(EventHitKind::MarkerStart {
+                                marker_id,
+                                payload,
+                                tick,
+                            })?;
+                        } else if marker.range.end() == tick {
+                            emit(EventHitKind::MarkerEnd {
+                                marker_id,
+                                payload,
+                                tick,
+                            })?;
+                        }
+                    }
+                }
+                _ => unreachable!("validated event track kind"),
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn discrete_hit(track: &DiscreteTrack, index: usize) -> EventHitKind {
+    EventHitKind::Discrete {
+        key_id: track.dense_to_key()[index],
+        payload: track.payloads()[index],
+        tick: track.times()[index],
+    }
+}
