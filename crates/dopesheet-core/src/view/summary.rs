@@ -1,0 +1,560 @@
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use crate::curve::{Interpolation, QuatInterp};
+use crate::error::{CoreError, Result};
+use crate::id::{KeyId, TrackId};
+use crate::model::{
+    ClipTimeWarp, ClipTrack, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, TrackFlags,
+    TrackKind, TrackTree,
+    preview::{PreviewKey, ResolvedCurveTrack},
+};
+use crate::time::{Tick, TickRange, TickReal};
+
+use super::snapshot::{ProjectionInput, TimeWindow, finite_pixel};
+use super::{
+    DensitySpan, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleCrossfade,
+    VisibleKeyMarker, VisibleMarker, VisibleTrackKind, VisibleTrackRow,
+};
+
+const MIN_KEY_GAP_PX: f64 = 3.0;
+
+pub(super) fn project(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    viewport: &Viewport2D,
+    (top, bottom): (f32, f32),
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let tree = doc.track_tree();
+    let height = viewport.layout.row_height_px;
+    let mut y = f64::from(top) - f64::from(viewport.scroll_y_px);
+    push_tracks(&mut snapshot.scratch_tracks, tree.roots(), 0);
+    while let Some((track_id, depth)) = snapshot.scratch_tracks.pop() {
+        if y >= f64::from(bottom) {
+            break;
+        }
+        let entry = tree
+            .get(track_id)
+            .ok_or(CoreError::InvalidHandle("track"))?;
+        let properties = entry.properties();
+        let flags = properties.flags;
+        if flags.contains(TrackFlags::HIDDEN) {
+            continue;
+        }
+        let kind = match entry.kind() {
+            TrackKind::Group => VisibleTrackKind::Group,
+            TrackKind::Curve(_) => VisibleTrackKind::Curve,
+            TrackKind::Quat(_) => VisibleTrackKind::Quat,
+            TrackKind::Clip(_) => VisibleTrackKind::Clip,
+            TrackKind::Discrete(_) => VisibleTrackKind::Discrete,
+            TrackKind::Marker(_) => VisibleTrackKind::Marker,
+        };
+        let collapsed =
+            kind == VisibleTrackKind::Group && input.overlay.collapsed_tracks.contains(&track_id);
+        if !collapsed {
+            push_tracks(&mut snapshot.scratch_tracks, entry.children(), depth + 1);
+        }
+        let end_y = y + f64::from(height);
+        if end_y > f64::from(top) {
+            snapshot.visible_rows.push(VisibleTrackRow {
+                track_id,
+                track_rev: entry.revision(),
+                depth,
+                row_y_px: y as f32,
+                height_px: height,
+                kind,
+                collapsed,
+                muted: flags.contains(TrackFlags::MUTE),
+                solo: flags.contains(TrackFlags::SOLO),
+                locked: flags.contains(TrackFlags::LOCKED),
+                selected: input.overlay.selected_tracks.contains(&track_id),
+                unit: properties.unit,
+                color_token: track_id.index(),
+            });
+        }
+        y = end_y;
+    }
+    snapshot.scratch_tracks.clear();
+
+    for index in 0..snapshot.visible_rows.len() {
+        let row = snapshot.visible_rows[index];
+        let entry = tree
+            .get(row.track_id)
+            .ok_or(CoreError::InvalidHandle("track"))?;
+        match entry.kind() {
+            TrackKind::Group => project_group(doc, input, row, entry.children(), snapshot)?,
+            TrackKind::Clip(track) => project_clips(doc, input, row, track, snapshot)?,
+            TrackKind::Marker(track) => {
+                snapshot.markers.extend(
+                    track
+                        .markers()
+                        .iter()
+                        .map_while(|&id| {
+                            let marker = doc.marker(id)?;
+                            (TickReal::from_tick(marker.range.start()) <= input.window.max)
+                                .then_some(marker)
+                        })
+                        .filter_map(|marker| {
+                            let (x0, x1) = input.window.range_x(marker.range)?;
+                            Some(VisibleMarker {
+                                marker_id: marker.id,
+                                track_id: row.track_id,
+                                x0,
+                                x1,
+                                row_y: row.row_y_px,
+                                payload: marker.payload,
+                                color_token: marker.color_token,
+                                selected: input.overlay.selected_markers.contains(&marker.id),
+                            })
+                        }),
+                );
+            }
+            kind => {
+                if let Some(keys) = key_series(
+                    doc,
+                    input,
+                    row.track_id,
+                    kind,
+                    &mut snapshot.scratch_key_order,
+                )? {
+                    project_leaf(
+                        input,
+                        row,
+                        keys,
+                        &mut snapshot.dopesheet_keys,
+                        &mut snapshot.density_spans,
+                        &mut snapshot.scratch_buckets,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn push_tracks(stack: &mut Vec<(TrackId, usize)>, tracks: &[TrackId], depth: usize) {
+    stack.extend(tracks.iter().rev().map(|&id| (id, depth)));
+}
+
+#[derive(Clone, Copy)]
+enum KeySeries<'a> {
+    Curve(&'a CurveTrack),
+    Gesture(&'a [PreviewKey], &'a [usize]),
+    Quat(&'a QuatTrack),
+    Discrete(&'a DiscreteTrack),
+}
+
+#[derive(Clone, Copy)]
+struct KeyDetails {
+    id: KeyId,
+    interpolation: Interpolation,
+    has_dual_value: bool,
+}
+
+impl KeySeries<'_> {
+    fn gesture_at(keys: &[PreviewKey], order: &[usize], index: usize) -> PreviewKey {
+        keys[order.get(index).copied().unwrap_or(index)]
+    }
+
+    fn tick(self, index: usize) -> Tick {
+        match self {
+            Self::Curve(track) => track.times()[index],
+            Self::Gesture(keys, order) => Self::gesture_at(keys, order, index).current.tick,
+            Self::Quat(track) => track.times()[index],
+            Self::Discrete(track) => track.times()[index],
+        }
+    }
+
+    fn id(self, index: usize) -> KeyId {
+        match self {
+            Self::Curve(track) => track.dense_to_key()[index],
+            Self::Gesture(keys, order) => Self::gesture_at(keys, order, index).id,
+            Self::Quat(track) => track.dense_to_key()[index],
+            Self::Discrete(track) => track.dense_to_key()[index],
+        }
+    }
+
+    fn details(self, index: usize) -> KeyDetails {
+        let id = self.id(index);
+        let (interpolation, has_dual_value) = match self {
+            Self::Curve(track) => (
+                track.tangents()[index].interpolation,
+                track.pre_value_by_key(id).is_some(),
+            ),
+            Self::Gesture(keys, order) => {
+                let key = Self::gesture_at(keys, order, index).current;
+                (key.tangent.interpolation, key.pre_value.is_some())
+            }
+            Self::Quat(track) => (
+                match track.interps()[index] {
+                    QuatInterp::Constant => Interpolation::Constant,
+                    QuatInterp::Slerp => Interpolation::Linear,
+                    QuatInterp::Squad => Interpolation::CubicBezier,
+                },
+                false,
+            ),
+            Self::Discrete(_) => (Interpolation::Constant, false),
+        };
+        KeyDetails {
+            id,
+            interpolation,
+            has_dual_value,
+        }
+    }
+
+    fn in_window(self, window: TimeWindow) -> Range<usize> {
+        match self {
+            Self::Curve(track) => window.key_indices(track.times()),
+            Self::Quat(track) => window.key_indices(track.times()),
+            Self::Discrete(track) => window.key_indices(track.times()),
+            Self::Gesture(keys, _) => {
+                let first = partition(0..keys.len(), |i| {
+                    TickReal::from_tick(self.tick(i)) < window.min
+                });
+                first..partition(first..keys.len(), |i| {
+                    TickReal::from_tick(self.tick(i)) <= window.max
+                })
+            }
+        }
+    }
+}
+
+fn key_series<'a>(
+    doc: &'a TimelineDoc,
+    input: ProjectionInput<'_>,
+    id: TrackId,
+    kind: &'a TrackKind,
+    order: &'a mut Vec<usize>,
+) -> Result<Option<KeySeries<'a>>> {
+    Ok(Some(match kind {
+        TrackKind::Curve(_) => match doc.resolve_curve_track(id, input.read_view)? {
+            ResolvedCurveTrack::Committed(track) => KeySeries::Curve(track),
+            ResolvedCurveTrack::Preview(track) => {
+                let keys = track.gesture_keys();
+                order.clear();
+                if !keys.is_sorted_by_key(|key| key.current.tick) {
+                    order.extend(0..keys.len());
+                    order.sort_unstable_by_key(|&i| (keys[i].current.tick, keys[i].begin_order));
+                }
+                KeySeries::Gesture(keys, order)
+            }
+        },
+        TrackKind::Quat(track) => KeySeries::Quat(track),
+        TrackKind::Discrete(track) => KeySeries::Discrete(track),
+        _ => return Ok(None),
+    }))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DensityBucket {
+    pixel: f64,
+    first: Tick,
+    last: Tick,
+    count: usize,
+    selected: usize,
+}
+
+pub(super) type SummaryTick = DensityBucket;
+
+fn project_leaf(
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    keys: KeySeries<'_>,
+    markers: &mut Vec<VisibleKeyMarker>,
+    density: &mut Vec<DensitySpan>,
+    scratch: &mut Vec<DensityBucket>,
+) {
+    let indices = keys.in_window(input.window);
+    let count = if matches!(keys, KeySeries::Gesture(..)) {
+        indices
+            .clone()
+            .map(|i| keys.tick(i))
+            .fold((None, 0), |(prev, count), tick| {
+                (Some(tick), count + usize::from(prev != Some(tick)))
+            })
+            .1
+    } else {
+        indices.len()
+    };
+    let row_y_px = center(row);
+    if count > 1
+        && (crowded(
+            input.window,
+            keys.tick(indices.start),
+            keys.tick(indices.end - 1),
+            count,
+        ) || (indices.start + 1..indices.end)
+            .any(|i| separated_by_less_than_key_gap(input.window, keys.tick(i - 1), keys.tick(i))))
+    {
+        scratch.clear();
+        collect_buckets(input, row.track_id, keys, indices, scratch, false);
+        emit_density(input.window, row.track_id, row_y_px, scratch, density);
+        return;
+    }
+    markers.extend(indices.map(|index| {
+        let key = keys.details(index);
+        let tick = keys.tick(index);
+        VisibleKeyMarker {
+            track_id: row.track_id,
+            key_id: key.id,
+            tick,
+            x_px: input.window.visible_x(tick.into()),
+            row_y_px,
+            selected: input.key_selected(row.track_id, key.id),
+            hovered: input.overlay.hovered_key == Some((row.track_id, key.id)),
+            interpolation: key.interpolation,
+            has_dual_value: key.has_dual_value,
+        }
+    }));
+}
+
+fn project_group(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    children: &[TrackId],
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    snapshot.scratch_ticks.clear();
+    let tree: TrackTree<'_> = doc.track_tree();
+    push_tracks(&mut snapshot.scratch_tracks, children, 0);
+    while let Some((id, _)) = snapshot.scratch_tracks.pop() {
+        let entry = tree.get(id).ok_or(CoreError::InvalidHandle("track"))?;
+        if entry.properties().flags.contains(TrackFlags::HIDDEN) {
+            continue;
+        }
+        push_tracks(&mut snapshot.scratch_tracks, entry.children(), 0);
+        if let Some(keys) = key_series(
+            doc,
+            input,
+            id,
+            entry.kind(),
+            &mut snapshot.scratch_key_order,
+        )? {
+            collect_buckets(
+                input,
+                id,
+                keys,
+                keys.in_window(input.window),
+                &mut snapshot.scratch_ticks,
+                true,
+            );
+        }
+    }
+    snapshot
+        .scratch_ticks
+        .sort_unstable_by_key(|bucket| bucket.first);
+    snapshot.scratch_buckets.clear();
+    for &bucket in &snapshot.scratch_ticks {
+        if let Some(previous) = snapshot
+            .scratch_buckets
+            .last_mut()
+            .filter(|p| p.pixel >= bucket.pixel)
+        {
+            previous.last = previous.last.max(bucket.last);
+            previous.count += bucket.count;
+            previous.selected += bucket.selected;
+        } else {
+            snapshot.scratch_buckets.push(bucket);
+        }
+    }
+    let buckets = &snapshot.scratch_buckets;
+    let Some((first, last)) = buckets.first().zip(buckets.last()) else {
+        return Ok(());
+    };
+    let y = center(row);
+    if crowded(input.window, first.first, last.last, buckets.len())
+        || buckets.iter().any(|b| b.first != b.last)
+        || buckets
+            .windows(2)
+            .any(|pair| separated_by_less_than_key_gap(input.window, pair[0].last, pair[1].first))
+    {
+        emit_density(
+            input.window,
+            row.track_id,
+            y,
+            buckets,
+            &mut snapshot.density_spans,
+        );
+    } else {
+        snapshot
+            .summary_keys
+            .extend(buckets.iter().map(|b| SummaryKeyMarker {
+                group_track_id: row.track_id,
+                tick: b.first,
+                x_px: input.window.visible_x(b.first.into()),
+                row_y_px: y,
+                key_count: b.count,
+                all_selected: b.selected == b.count,
+                any_selected: b.selected > 0,
+            }));
+    }
+    Ok(())
+}
+
+fn center(row: VisibleTrackRow) -> f32 {
+    finite_pixel(f64::from(row.row_y_px) + f64::from(row.height_px) / 2.0)
+}
+
+fn crowded(window: TimeWindow, first: Tick, last: Tick, count: usize) -> bool {
+    last.diff_i128(first) as f64 * window.px_per_tick
+        < count.saturating_sub(1) as f64 * MIN_KEY_GAP_PX
+}
+
+fn separated_by_less_than_key_gap(window: TimeWindow, first: Tick, last: Tick) -> bool {
+    first != last && last.diff_i128(first) as f64 * window.px_per_tick < MIN_KEY_GAP_PX
+}
+
+/// Groups visible keys by pixel, skipping dense runs by binary search.
+fn collect_buckets(
+    input: ProjectionInput<'_>,
+    track: TrackId,
+    keys: KeySeries<'_>,
+    indices: Range<usize>,
+    out: &mut Vec<DensityBucket>,
+    count_selected: bool,
+) {
+    let window = input.window;
+    let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width));
+    let count_selected = count_selected && !input.selected_keys(track).is_empty();
+    let mut index = indices.start;
+    while index < indices.end {
+        let first = keys.tick(index);
+        let px = pixel(first);
+        let next = index + 1;
+        let end = if next == indices.end || pixel(keys.tick(next)) > px {
+            next
+        } else {
+            partition(next..indices.end, |i| pixel(keys.tick(i)) <= px)
+        };
+        let selected = if count_selected {
+            (index..end)
+                .filter(|&i| input.key_selected(track, keys.id(i)))
+                .count()
+        } else {
+            0
+        };
+        out.push(DensityBucket {
+            pixel: px,
+            first,
+            last: keys.tick(end - 1),
+            count: end - index,
+            selected,
+        });
+        index = end;
+    }
+}
+
+fn partition(range: Range<usize>, mut before: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (range.start, range.end);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn emit_density(
+    window: TimeWindow,
+    track_id: TrackId,
+    row_y_px: f32,
+    buckets: &[DensityBucket],
+    out: &mut Vec<DensitySpan>,
+) {
+    let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1) as f32;
+    out.extend(buckets.iter().map(|b| DensitySpan {
+        track_id,
+        row_y_px,
+        min_x_px: window.visible_x(b.first.into()),
+        max_x_px: window.visible_x(b.last.into()),
+        key_count: b.count,
+        normalized_density: b.count as f32 / max_count,
+    }));
+}
+
+#[allow(clippy::float_cmp)]
+fn project_clips(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    track: &ClipTrack,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let window = input.window;
+    let first = track
+        .max_end()
+        .partition_point(|&end| TickReal::from_tick(end) <= window.min);
+    let mut previous: Option<(&crate::model::Clip, TickRange)> = None;
+    for &id in &track.clips()[first..] {
+        let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+        if TickReal::from_tick(clip.start) >= window.max {
+            break;
+        }
+        let range = clip.range()?;
+        let Some((min, max)) = window.intersect(range) else {
+            continue;
+        };
+        let (origin, duration) = clip
+            .available_range
+            .map_or((clip.source_in, clip.duration), |r| {
+                (r.start(), r.duration())
+            });
+        let source_u = |at: TickReal| -> Result<f32> {
+            let local = at
+                .checked_sub(clip.start.into())
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            let offset = if let ClipTimeWarp::Curve(curve) = clip.time_warp
+                && let ResolvedCurveTrack::Preview(preview) =
+                    doc.resolve_curve_track(curve.track_id(), input.read_view)?
+            {
+                let phase = TickReal::from_tick(clip.warp_phase_offset)
+                    .checked_add(local)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                let value = preview
+                    .projected()
+                    .samples()
+                    .held_value_at(phase, preview.default_value());
+                clip.source_in.diff_i128(origin) as f64 + value
+            } else {
+                doc.clip_source_tick_at(id, local)?.diff_f64(origin.into())
+            };
+            Ok((offset / duration.0 as f64).clamp(0.0, 1.0) as f32)
+        };
+        snapshot.clips.push(VisibleClip {
+            clip_id: id,
+            track_id: row.track_id,
+            x0: window.visible_x(min),
+            x1: window.visible_x(max),
+            row_y: row.row_y_px,
+            height: row.height_px,
+            selected: input.overlay.selected_clips.contains(&id),
+            hovered: input.overlay.hovered_clip == Some(id),
+            has_warp: !matches!(clip.time_warp, ClipTimeWarp::Linear(rate) if rate == 1.0),
+            source_uv: (source_u(min)?, source_u(max)?),
+        });
+        if let Some((left, left_range)) = previous
+            && let Some(overlap) = range.intersection(left_range)
+            && let Some((x0, x1)) = window.range_x(overlap)
+            && let Some(edge) = doc.crossfade(row.track_id, left.id, clip.id)
+        {
+            snapshot.crossfades.push(VisibleCrossfade {
+                transition_id: edge.id,
+                track_id: row.track_id,
+                x0,
+                x1,
+                row_y: row.row_y_px,
+                height: row.height_px,
+                curve: edge.curve,
+            });
+        }
+        if previous.is_none_or(|(_, left_range)| range.end() >= left_range.end()) {
+            previous = Some((clip, range));
+        }
+    }
+    Ok(())
+}

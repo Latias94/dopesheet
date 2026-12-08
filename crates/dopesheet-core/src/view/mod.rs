@@ -3,7 +3,23 @@
 
 pub mod viewport;
 
+mod bezier_clip;
+mod graph;
+mod m4;
+mod snapshot;
+mod summary;
+
+pub use m4::DENSE_SPANS_PER_PX;
+pub use snapshot::{
+    DensitySpan, SnapshotIdentity, SummaryKeyMarker, TangentSide, TimelineViewSnapshot,
+    TrackNormalizationRange, VisibleClip, VisibleCrossfade, VisibleCurveSegment, VisibleKeyMarker,
+    VisibleM4Strip, VisibleMarker, VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide,
+    VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow, YAxisInfo, build_view_snapshot,
+};
 pub use viewport::{
     PaneYRanges, RetimeCageBounds, RippleGhostClip, RowLayoutConfig, SelectionRectPx, SnapGuide,
     SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
 };
+
+#[cfg(test)]
+mod tests;

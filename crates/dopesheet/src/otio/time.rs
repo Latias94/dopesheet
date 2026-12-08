@@ -1,0 +1,180 @@
+use alloc::string::ToString;
+
+use serde_json::{Number, Value, json};
+
+use crate::{FLICKS_PER_SECOND, FrameRate, Tick, TickRange};
+
+use super::{Diagnostic, DiagnosticKind, Result, core_error, diagnostic, invalid, schema};
+
+#[derive(Clone, Copy)]
+struct Ratio(i128, i128);
+
+impl Ratio {
+    fn reduced(num: i128, den: i128) -> Self {
+        let divisor = gcd(num.unsigned_abs(), den as u128) as i128;
+        Self(num / divisor, den / divisor)
+    }
+
+    fn multiply(self, rhs: Self) -> Option<Self> {
+        let a = Self::reduced(self.0, rhs.1);
+        let b = Self::reduced(rhs.0, self.1);
+        Some(Self(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?))
+    }
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Reads the decimal lexeme to preserve integer values and half-tick ties.
+fn decimal(number: &Number) -> Option<Ratio> {
+    if let Some(value) = number.as_i64() {
+        return Some(Ratio(i128::from(value), 1));
+    }
+    let text = number.to_string();
+    let (mantissa, exponent) = if let Some((m, e)) = text.split_once(['e', 'E']) {
+        (m, e.parse::<i32>().ok()?)
+    } else {
+        (text.as_str(), 0)
+    };
+    let negative = mantissa.starts_with('-');
+    let mantissa = mantissa.trim_start_matches('-');
+    let (integral, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let mut coefficient = 0_i128;
+    for digit in integral.bytes().chain(fraction.bytes()) {
+        coefficient = coefficient
+            .checked_mul(10)?
+            .checked_add(i128::from(digit - b'0'))?;
+    }
+    if coefficient == 0 {
+        return Some(Ratio(0, 1));
+    }
+    if negative {
+        coefficient = -coefficient;
+    }
+    let scale = exponent.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    if scale >= 0 {
+        Some(Ratio(
+            coefficient.checked_mul(10_i128.checked_pow(scale as u32)?)?,
+            1,
+        ))
+    } else {
+        Some(Ratio::reduced(
+            coefficient,
+            10_i128.checked_pow(scale.unsigned_abs())?,
+        ))
+    }
+}
+
+fn read_rate(number: &Number) -> Option<Ratio> {
+    // OTIO writes the canonical NTSC rates as double literals. Recognize only
+    // their nearest binary64 values, retaining short decimal rates as written.
+    let real = number.as_f64()?;
+    for num in [24_000, 30_000, 48_000, 60_000, 120_000] {
+        let canonical = f64::from(num) / 1001.0;
+        if real.to_bits().abs_diff(canonical.to_bits()) <= 1 {
+            return Some(Ratio(i128::from(num), 1001));
+        }
+    }
+    decimal(number).filter(|r| r.0 > 0)
+}
+
+fn parts<'a>(value: &'a Value, path: &str) -> Result<(&'a Number, &'a Number)> {
+    if schema(value) != "RationalTime" {
+        return Err(invalid(path, "expected RationalTime"));
+    }
+    let frames = value["value"]
+        .as_number()
+        .ok_or_else(|| invalid(path, "invalid RationalTime value"))?;
+    let rate = value["rate"]
+        .as_number()
+        .ok_or_else(|| invalid(path, "invalid RationalTime rate"))?;
+    Ok((frames, rate))
+}
+
+pub(super) fn source_rate(value: &Value, path: &str) -> Result<FrameRate> {
+    let (_, rate) = parts(value, path)?;
+    let Ratio(num, den) =
+        read_rate(rate).ok_or_else(|| invalid(path, "invalid RationalTime rate"))?;
+    let num =
+        u32::try_from(num).map_err(|_| invalid(path, "source rate exceeds FrameRate numerator"))?;
+    let den = u32::try_from(den)
+        .map_err(|_| invalid(path, "source rate exceeds FrameRate denominator"))?;
+    FrameRate::try_new(num, den).map_err(|error| core_error(path, error))
+}
+
+fn scaled_time(value: &Value, tick_rate: i64, path: &str) -> Result<(Tick, bool)> {
+    let (frames, rate) = parts(value, path)?;
+    let frames = decimal(frames)
+        .ok_or_else(|| invalid(path, "RationalTime value exceeds checked decimal range"))?;
+    let Ratio(rate_num, rate_den) =
+        read_rate(rate).ok_or_else(|| invalid(path, "invalid RationalTime rate"))?;
+    let Ratio(num, den) = Ratio(i128::from(tick_rate), 1)
+        .multiply(Ratio(rate_den, rate_num))
+        .and_then(|scale| scale.multiply(frames))
+        .ok_or_else(|| invalid(path, "RationalTime conversion overflow"))?;
+    let remainder = num % den;
+    let rounding = if remainder.unsigned_abs() >= (den as u128).div_ceil(2) {
+        num.signum()
+    } else {
+        0
+    };
+    let tick = i64::try_from(num / den + rounding)
+        .map_err(|_| invalid(path, "RationalTime exceeds the canonical tick range"))?;
+    Ok((Tick(tick), remainder != 0))
+}
+
+pub(super) fn read(value: &Value, path: &str, diagnostics: &mut Vec<Diagnostic>) -> Result<Tick> {
+    let (tick, rounded) = scaled_time(value, FLICKS_PER_SECOND, path)?;
+    if rounded {
+        diagnostic(
+            diagnostics,
+            DiagnosticKind::RoundedTime,
+            path,
+            "rounded to the nearest Flick",
+        );
+    }
+    Ok(tick)
+}
+
+pub(super) fn range(
+    value: &Value,
+    path: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<TickRange> {
+    if schema(value) != "TimeRange" {
+        return Err(invalid(path, "expected TimeRange"));
+    }
+    let start = read(&value["start_time"], path, diagnostics)?;
+    let duration = read(&value["duration"], path, diagnostics)?;
+    TickRange::try_new(start, duration).map_err(|error| core_error(path, error))
+}
+
+pub(super) fn write(tick: Tick, tick_rate: i64, rate: FrameRate) -> Value {
+    let num = i128::from(tick.0) * i128::from(rate.num());
+    let den = i128::from(tick_rate) * i128::from(rate.den());
+    let real_rate = f64::from(rate.num()) / f64::from(rate.den());
+    let preferred = if num % den == 0 {
+        if let Ok(frames) = i64::try_from(num / den) {
+            json!(frames)
+        } else {
+            json!(num as f64 / den as f64)
+        }
+    } else {
+        json!(num as f64 / den as f64)
+    };
+    let value = json!({"OTIO_SCHEMA": "RationalTime.1", "value": preferred, "rate": real_rate});
+    // Large times or rates that cannot round-trip as binary64 use integer ticks
+    // and a canonical rate. Clips carry their native rate in OTIO metadata.
+    if scaled_time(&value, tick_rate, "")
+        .is_ok_and(|(decoded, rounded)| decoded == tick && !rounded)
+    {
+        value
+    } else {
+        json!({"OTIO_SCHEMA": "RationalTime.1", "value": tick.0, "rate": tick_rate})
+    }
+}

@@ -115,6 +115,7 @@ dependencies = [
  "dopesheet-core",
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

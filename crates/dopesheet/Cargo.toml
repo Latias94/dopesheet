@@ -19,10 +19,12 @@ eval = ["dopesheet-core/eval"]
 edit = ["eval", "dopesheet-core/edit"]
 std = ["dopesheet-core/std"]
 serde = ["dopesheet-core/serde", "dep:serde"]
+otio = ["edit", "serde", "dep:serde_json"]
 
 [dependencies]
 dopesheet-core.workspace = true
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["arbitrary_precision"] }
 
 [dev-dependencies]
 allocation-counter.workspace = true
