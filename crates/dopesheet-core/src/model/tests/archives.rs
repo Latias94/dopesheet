@@ -148,8 +148,9 @@ fn archive_validates_tangent_domains_frame_rates_and_references() {
     archives[2]["root_tracks"][0]["generation"] = json!(2);
     archives[3]["tracks"]["live"][0][1]["kind"]["Curve"]["dense_to_key"][0]["index"] =
         json!(u32::MAX);
-    for archive in archives {
-        let dto = serde_json::from_value::<TimelineDocDto>(archive).unwrap();
+    assert!(serde_json::from_value::<TimelineDoc>(archives[0].clone()).is_err());
+    for archive in &archives[1..] {
+        let dto = serde_json::from_value::<TimelineDocDto>(archive.clone()).unwrap();
         assert!(matches!(
             TimelineDoc::try_from(dto),
             Err(CoreError::InvariantViolation(_))

@@ -1,6 +1,6 @@
 use crate::curve::{
-    Interpolation, KeyTangent, SpanValueBounds, correct_bezpart_span, eval_span_at_real,
-    span_value_bounds,
+    Interpolation, KeyTangent, SpanValueBounds, bezier_parameter_at_real, eval_span_at_real,
+    span_value_bounds_subinterval,
 };
 use crate::id::KeyId;
 use crate::time::{Tick, TickReal};
@@ -194,135 +194,64 @@ struct Span<'a> {
 
 impl Span<'_> {
     fn value_at(&self, time: TickReal) -> f64 {
-        match self.left_tangent.interpolation {
-            Interpolation::Constant => self.left,
-            Interpolation::Linear => lerp(self.left, self.right, self.ratio(time)),
-            Interpolation::CubicBezier => {
-                let (x, y) = self.bezier();
-                cubic(y, parameter_at(x, self.ratio(time)))
-            }
-            Interpolation::Easing(_) => eval_span_at_real(
-                self.left_tick,
-                self.left,
-                self.left_tangent,
-                self.right_tick,
-                self.right,
-                self.right_tangent,
-                time,
-            ),
-        }
+        eval_span_at_real(
+            self.left_tick,
+            self.left,
+            self.left_tangent,
+            self.right_tick,
+            self.right,
+            self.right_tangent,
+            time,
+        )
     }
 
     fn clipped_bounds(&self, min: TickReal, max: TickReal) -> SpanValueBounds {
         match self.left_tangent.interpolation {
             Interpolation::Constant => bounds_of(self.left, self.left),
-            Interpolation::Linear => bounds_of(self.value_at(min), self.value_at(max)),
             Interpolation::CubicBezier => {
-                let (x, y) = self.bezier();
-                let lo = parameter_at(x, self.ratio(min));
-                let hi = parameter_at(x, self.ratio(max));
-                let mut bounds = bounds_of(cubic(y, lo), cubic(y, hi));
-                for root in extrema(y).into_iter().flatten() {
-                    if root > lo && root < hi {
-                        let value = cubic(y, root);
-                        bounds = union(bounds, bounds_of(value, value));
-                    }
-                }
-                bounds
-            }
-            Interpolation::Easing(_) => {
-                // The public curve API provides whole-span easing bounds.
-                span_value_bounds(
+                let lo = bezier_parameter_at_real(
+                    self.left_tick,
+                    self.left_tangent,
+                    self.right_tick,
+                    self.right_tangent,
+                    min,
+                );
+                let hi = bezier_parameter_at_real(
+                    self.left_tick,
+                    self.left_tangent,
+                    self.right_tick,
+                    self.right_tangent,
+                    max,
+                );
+                span_value_bounds_subinterval(
                     self.left_tick,
                     self.left,
                     self.left_tangent,
                     self.right_tick,
                     self.right,
                     self.right_tangent,
+                    lo,
+                    hi,
+                )
+            }
+            Interpolation::Linear | Interpolation::Easing(_) => {
+                let lo = min
+                    .ratio_in_span(self.left_tick, self.right_tick)
+                    .clamp(0.0, 1.0);
+                let hi = max
+                    .ratio_in_span(self.left_tick, self.right_tick)
+                    .clamp(0.0, 1.0);
+                span_value_bounds_subinterval(
+                    self.left_tick,
+                    self.left,
+                    self.left_tangent,
+                    self.right_tick,
+                    self.right,
+                    self.right_tangent,
+                    lo,
+                    hi,
                 )
             }
         }
-    }
-
-    fn ratio(&self, time: TickReal) -> f64 {
-        let duration = self.right_tick.diff_i128(self.left_tick) as f64;
-        (time.diff_f64(TickReal::from_tick(self.left_tick)) / duration).clamp(0.0, 1.0)
-    }
-
-    fn bezier(&self) -> ([f64; 4], [f64; 4]) {
-        let duration = self.right_tick.diff_i128(self.left_tick) as f64;
-        let (out, incoming) = correct_bezpart_span(
-            duration,
-            (self.left_tangent.out_dt, self.left_tangent.out_dv),
-            (self.right_tangent.in_dt, self.right_tangent.in_dv),
-        );
-        (
-            [0.0, out.0 / duration, 1.0 + incoming.0 / duration, 1.0],
-            [
-                self.left,
-                self.left + out.1,
-                self.right + incoming.1,
-                self.right,
-            ],
-        )
-    }
-}
-
-fn lerp(start: f64, end: f64, u: f64) -> f64 {
-    if start.to_bits() == end.to_bits() {
-        start
-    } else {
-        start * (1.0 - u) + end * u
-    }
-}
-
-fn cubic([p0, p1, p2, p3]: [f64; 4], u: f64) -> f64 {
-    let ab = lerp(p0, p1, u);
-    let bc = lerp(p1, p2, u);
-    let cd = lerp(p2, p3, u);
-    lerp(lerp(ab, bc, u), lerp(bc, cd, u), u)
-}
-
-fn parameter_at(x: [f64; 4], target: f64) -> f64 {
-    if target <= 0.0 {
-        return 0.0;
-    }
-    if target >= 1.0 {
-        return 1.0;
-    }
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..42 {
-        let mid = f64::midpoint(lo, hi);
-        if cubic(x, mid) < target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    f64::midpoint(lo, hi)
-}
-
-/// Roots of the derivative, with normalization before differencing.
-fn extrema(y: [f64; 4]) -> [Option<f64>; 2] {
-    let scale = y.iter().map(|value| value.abs()).fold(0.0, f64::max);
-    if scale == 0.0 {
-        return [None, None];
-    }
-    let [p0, p1, p2, p3] = y.map(|value| value / scale);
-    let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-    let a = d0 - 2.0 * d1 + d2;
-    let b = 2.0 * (d1 - d0);
-    if a == 0.0 {
-        return [(b != 0.0).then(|| -d0 / b), None];
-    }
-    let discriminant = b * b - 4.0 * a * d0;
-    if discriminant < 0.0 {
-        return [None, None];
-    }
-    let q = -0.5 * (b + libm::sqrt(discriminant).copysign(b));
-    if q == 0.0 {
-        [Some(-b / (2.0 * a)), None]
-    } else {
-        [Some(q / a), Some(d0 / q)]
     }
 }

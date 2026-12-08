@@ -65,7 +65,7 @@ fn scalar_dual_valued_knot_keeps_the_incoming_endpoint_and_exact_value() {
     assert_eq!(replacement.index(), right.index());
     assert_ne!(replacement.generation(), right.generation());
     assert_eq!(curve.dense_index(right), None);
-    assert!(curve.pre_values().entries().is_empty());
+    assert_eq!(curve.pre_values().entries(), []);
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn hierarchy_rejects_cycles_and_non_group_parents_without_publishing() {
     assert_eq!(doc.history_head(), head);
     doc.reparent_track(leaf, None).unwrap();
     assert_eq!(doc.root_tracks(), [root, leaf]);
-    assert!(doc.children_of(group).unwrap().is_empty());
+    assert_eq!(doc.children_of(group).unwrap(), []);
     doc.remove_track(group).unwrap();
     let other = doc.add_track(Some(root), TrackKind::Group).unwrap();
     assert_eq!(other.index(), group.index());

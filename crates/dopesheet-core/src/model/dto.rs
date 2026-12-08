@@ -10,7 +10,9 @@ use crate::id::{
     ChannelGroupId, ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, MarkerId, PayloadId,
     SlotArena, SlotKey, TrackId, TransitionId,
 };
-use crate::time::{FrameRate, TempoPoint, Tick, TickRange, TimeSigChange, Timebase};
+use crate::time::{
+    FrameRate, TempoMap, TempoPoint, Tick, TickRange, TimeSigChange, TimeSigMap, Timebase,
+};
 
 use super::{
     ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
@@ -220,18 +222,20 @@ impl TryFrom<TimebaseDto> for Timebase {
     type Error = CoreError;
 
     fn try_from(dto: TimebaseDto) -> Result<Self> {
-        let mut timebase = Self::default();
-        // The current musical maps can only be constructed through their defaults.
-        ensure(
-            timebase.tempo_map.points() == dto.tempo_points,
-            "unsupported tempo map",
+        let tempo_map = validated(
+            TempoMap::try_new(dto.ticks_per_second, dto.tempo_points),
+            "invalid tempo map",
         )?;
-        ensure(
-            timebase.time_sig_map.changes() == dto.time_signatures,
-            "unsupported time signature map",
+        let time_sig_map = validated(
+            TimeSigMap::try_new(dto.time_signatures),
+            "invalid time signature map",
         )?;
-        timebase.ticks_per_second = dto.ticks_per_second;
-        timebase.frame_rate = dto.frame_rate;
+        let timebase = Self {
+            ticks_per_second: dto.ticks_per_second,
+            frame_rate: dto.frame_rate,
+            tempo_map,
+            time_sig_map,
+        };
         validated(validate_timebase(&timebase), "invalid timebase")?;
         Ok(timebase)
     }
