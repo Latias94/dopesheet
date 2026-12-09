@@ -125,6 +125,7 @@ impl Staging {
             doc: TimelineDoc {
                 timebase: doc.timebase.clone(),
                 tracks: doc.tracks.clone(),
+                solo_track_count: doc.solo_track_count,
                 root_tracks: doc.root_tracks.clone(),
                 clips: doc.clips.clone(),
                 transitions: doc.transitions.clone(),

@@ -7,7 +7,7 @@ use core::mem;
 use crate::id::{
     ChannelGroupId, ClipId, LinkGroupId, MarkerId, SlotArena, SlotKey, TrackId, TransitionId,
 };
-use crate::model::{ChannelGroup, Clip, CrossfadeEdge, LinkGroup, Marker, TrackEntry};
+use crate::model::{ChannelGroup, Clip, CrossfadeEdge, LinkGroup, Marker, TrackEntry, TrackFlags};
 use crate::time::Timebase;
 
 use super::super::{TimelineDoc, TransitionPair, Vacancies};
@@ -112,12 +112,22 @@ impl StatePatch {
                     }
                 }
                 swap_arena(arena, &mut doc.tracks, &mut doc.vacancies.tracks);
+                doc.recompute_solo_track_count();
             }
             Tracks::Entries(entries) => {
                 for (id, entry) in entries {
                     let current = doc.tracks.get_mut(*id).expect("validated restore track");
+                    let old_solo = current.properties.flags.contains(TrackFlags::SOLO);
+                    let new_solo = entry.properties.flags.contains(TrackFlags::SOLO);
                     mem::swap(entry, current);
                     sync_track_key_high_water(current, entry);
+                    match (old_solo, new_solo) {
+                        (false, true) => doc.solo_track_count += 1,
+                        (true, false) => {
+                            doc.solo_track_count = doc.solo_track_count.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

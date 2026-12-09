@@ -7,9 +7,9 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use dopesheet::curve::{Extrapolation, KeyTangent};
 use dopesheet::eval::{
-    CurveBatchPlan, EvalCursor, EvalInterval, evaluate_curve_at, evaluate_curves_batch,
-    evaluate_curves_batch_with_plan, evaluate_euler_group_to_quat, evaluate_quat_at, sample_clips,
-    sample_events_interval, sample_warped_clip_events,
+    CompiledCurveBatch, CurveBatchPlan, EvalCursor, EvalInterval, evaluate_curve_at,
+    evaluate_curves_batch, evaluate_curves_batch_with_plan, evaluate_euler_group_to_quat,
+    evaluate_quat_at, sample_clips, sample_events_interval, sample_warped_clip_events,
 };
 use dopesheet::model::{
     Clip, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, TimelineDoc, TrackKind,
@@ -130,6 +130,57 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
             },
         );
 
+        let mut compiled_shared = CompiledCurveBatch::new();
+        compiled_shared
+            .compile(&doc_sorted, &req_sorted, slots)
+            .unwrap();
+        group.bench_with_input(
+            BenchmarkId::new("compiled_shared_64_tracks", slots),
+            &slots,
+            |b, _| {
+                let mut tick = 0_i64;
+                b.iter(|| {
+                    tick = (tick + SEC / 60) % (7 * SEC);
+                    compiled_shared
+                        .evaluate(
+                            &doc_sorted,
+                            TickReal::from_tick(Tick(tick)),
+                            &base,
+                            &mut out,
+                        )
+                        .unwrap();
+                    black_box(out[slots / 2])
+                });
+            },
+        );
+
+        // 1b. Distinct 1:1 tracks (one unique curve per output channel — skeletal rig workload)
+        let (doc_unique, req_unique, base_unique) =
+            build_batch_eval_scene(slots, slots, 32, false, false);
+        let mut compiled_unique = CompiledCurveBatch::new();
+        compiled_unique
+            .compile(&doc_unique, &req_unique, slots)
+            .unwrap();
+        group.bench_with_input(
+            BenchmarkId::new("compiled_unique_1to1", slots),
+            &slots,
+            |b, _| {
+                let mut tick = 0_i64;
+                b.iter(|| {
+                    tick = (tick + SEC / 60) % (7 * SEC);
+                    compiled_unique
+                        .evaluate(
+                            &doc_unique,
+                            TickReal::from_tick(Tick(tick)),
+                            &base_unique,
+                            &mut out,
+                        )
+                        .unwrap();
+                    black_box(out[slots / 2])
+                });
+            },
+        );
+
         // 2. Unsorted multi-writer (Override + Additive) WITHOUT vs WITH CurveBatchPlan
         let (doc_unsorted, req_unsorted, base_u) =
             build_batch_eval_scene(64, slots, 32, true, true);
@@ -191,6 +242,47 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
                 b.iter(|| {
                     scratch_plan.build(&req_unsorted, slots).unwrap();
                     black_box(&scratch_plan);
+                });
+            },
+        );
+
+        let mut compiled_multi = CompiledCurveBatch::new();
+        compiled_multi
+            .compile(&doc_unsorted, &req_unsorted, slots)
+            .unwrap();
+        group.bench_with_input(
+            BenchmarkId::new("compiled_unsorted_multi_writer", slots),
+            &slots,
+            |b, _| {
+                let mut tick = 0_i64;
+                b.iter(|| {
+                    tick = (tick + SEC / 60) % (7 * SEC);
+                    compiled_multi
+                        .evaluate(
+                            &doc_unsorted,
+                            TickReal::from_tick(Tick(tick)),
+                            &base_u,
+                            &mut out,
+                        )
+                        .unwrap();
+                    black_box(out[slots / 2])
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("compiled_warm_recompile", slots),
+            &slots,
+            |b, _| {
+                let mut scratch_compiled = CompiledCurveBatch::new();
+                scratch_compiled
+                    .compile(&doc_unsorted, &req_unsorted, slots)
+                    .unwrap();
+                b.iter(|| {
+                    scratch_compiled
+                        .compile(&doc_unsorted, &req_unsorted, slots)
+                        .unwrap();
+                    black_box(&scratch_compiled);
                 });
             },
         );

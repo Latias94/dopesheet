@@ -33,7 +33,7 @@ impl Default for EvalCursor {
 }
 
 impl EvalCursor {
-    const NO_SPAN: u32 = u32::MAX;
+    pub(super) const NO_SPAN: u32 = u32::MAX;
 
     pub const fn new() -> Self {
         Self {
@@ -69,6 +69,65 @@ impl EvalCursor {
     }
 }
 
+/// Finds the owning span for `times[0] <= floor < times[last]` using a compact 4-byte
+/// caller-owned span index cache. Leaves `*seg_idx` untouched on a same-span hit to avoid
+/// redundant store traffic in tight batch loops.
+#[inline]
+pub(super) fn find_span_cached(times: &[Tick], floor: Tick, seg_idx: &mut u32) -> usize {
+    let last_span = times.len() - 2;
+    let raw = *seg_idx;
+    if raw != EvalCursor::NO_SPAN {
+        let cached = raw as usize;
+        if cached <= last_span {
+            if times[cached] <= floor {
+                if floor < times[cached + 1] {
+                    return cached;
+                }
+                let next = cached + 1;
+                if next <= last_span {
+                    if floor < times[next + 1] {
+                        *seg_idx = u32::try_from(next).unwrap_or(EvalCursor::NO_SPAN);
+                        return next;
+                    }
+                    if next < last_span {
+                        // Forward exponential gallop: handles multi-span steps (e.g. 60 Hz
+                        // playback over 100 Hz / 1 kHz mocap) in L1 cache without a full binary search.
+                        let mut lo = cached + 2;
+                        let mut step = 1_usize;
+                        while lo + step <= last_span && times[lo + step] <= floor {
+                            lo += step;
+                            step <<= 1;
+                        }
+                        let hi = (lo + step).min(last_span + 1);
+                        let found = lo + times[lo..hi].partition_point(|&tick| tick <= floor) - 1;
+                        *seg_idx = u32::try_from(found).unwrap_or(EvalCursor::NO_SPAN);
+                        return found;
+                    }
+                }
+            } else if cached > 0 {
+                let prev = cached - 1;
+                if times[prev] <= floor {
+                    *seg_idx = u32::try_from(prev).unwrap_or(EvalCursor::NO_SPAN);
+                    return prev;
+                }
+                let mut hi = prev;
+                let mut step = 1_usize;
+                while step <= hi && floor < times[hi - step] {
+                    hi -= step;
+                    step <<= 1;
+                }
+                let lo = hi.saturating_sub(step);
+                let found = lo + times[lo..=hi].partition_point(|&tick| tick <= floor) - 1;
+                *seg_idx = u32::try_from(found).unwrap_or(EvalCursor::NO_SPAN);
+                return found;
+            }
+        }
+    }
+    let found = times.partition_point(|&tick| tick <= floor) - 1;
+    *seg_idx = u32::try_from(found).unwrap_or(EvalCursor::NO_SPAN);
+    found
+}
+
 /// Finds the owning span for `times[0] <= mapped < times[last]`.
 #[inline]
 pub(super) fn find_span(
@@ -81,51 +140,15 @@ pub(super) fn find_span(
     // `TickReal::from_tick(t) <= mapped` iff `t <= mapped.floor_tick()`, and
     // `mapped < TickReal::from_tick(t)` iff `mapped.floor_tick() < t`.
     let floor = mapped.floor_tick();
-    let search = || times.partition_point(|&tick| tick <= floor) - 1;
     let Some(cursor) = cursor else {
-        return search();
+        return times.partition_point(|&tick| tick <= floor) - 1;
     };
-    let last_span = times.len() - 2;
-    let in_span =
-        |index: usize| index <= last_span && times[index] <= floor && floor < times[index + 1];
-    let index = if cursor.binding == binding && cursor.seg_idx != EvalCursor::NO_SPAN {
-        let cached = cursor.seg_idx as usize;
-        if in_span(cached) {
-            cached
-        } else if in_span(cached + 1) {
-            cached + 1
-        } else if cached + 2 <= last_span && times[cached + 2] <= floor {
-            // Forward exponential gallop: handles multi-span steps (e.g. 60 Hz playback over
-            // 100 Hz / 1 kHz mocap) in L1 cache without a full-array binary search.
-            let mut lo = cached + 2;
-            let mut step = 1_usize;
-            while lo + step <= last_span && times[lo + step] <= floor {
-                lo += step;
-                step <<= 1;
-            }
-            let hi = (lo + step).min(last_span + 1);
-            lo + times[lo..hi].partition_point(|&tick| tick <= floor) - 1
-        } else if cached > 0 && floor < times[cached] {
-            if in_span(cached - 1) {
-                cached - 1
-            } else {
-                let mut hi = cached - 1;
-                let mut step = 1_usize;
-                while step <= hi && floor < times[hi - step] {
-                    hi -= step;
-                    step <<= 1;
-                }
-                let lo = hi.saturating_sub(step);
-                lo + times[lo..=hi].partition_point(|&tick| tick <= floor) - 1
-            }
-        } else {
-            search()
-        }
-    } else {
-        search()
-    };
-    cursor.binding = binding;
     cursor.state = CursorState::At(time);
+    if cursor.binding == binding {
+        return find_span_cached(times, floor, &mut cursor.seg_idx);
+    }
+    let index = times.partition_point(|&tick| tick <= floor) - 1;
+    cursor.binding = binding;
     cursor.seg_idx = u32::try_from(index).unwrap_or(EvalCursor::NO_SPAN);
     index
 }

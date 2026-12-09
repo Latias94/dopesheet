@@ -19,8 +19,8 @@ use super::preview::PreviewWorkspace;
 pub(crate) mod edit;
 use super::{
     ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
-    DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackKind, TrackProperties, TrackTree,
-    TransitionCurve, arena::Vacancies,
+    DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackFlags, TrackKind,
+    TrackProperties, TrackTree, TransitionCurve, arena::Vacancies,
 };
 
 pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
@@ -37,6 +37,7 @@ pub struct TimelineDoc {
     pub(super) preview_seq: u64,
     pub(super) timebase: Timebase,
     pub(super) tracks: SlotArena<TrackId, TrackEntry>,
+    pub(super) solo_track_count: u32,
     pub(super) root_tracks: Vec<TrackId>,
     pub(super) clips: SlotArena<ClipId, Clip>,
     pub(super) transitions: SlotArena<TransitionId, CrossfadeEdge>,
@@ -73,6 +74,7 @@ impl TimelineDoc {
             preview_seq: 0,
             timebase: Timebase::default(),
             tracks: SlotArena::new(),
+            solo_track_count: 0,
             root_tracks: Vec::new(),
             clips: SlotArena::new(),
             transitions: SlotArena::new(),
@@ -125,6 +127,31 @@ impl TimelineDoc {
         self.tracks.get(id)
     }
 
+    #[inline]
+    pub(crate) const fn has_solo_track(&self) -> bool {
+        self.solo_track_count != 0
+    }
+
+    #[inline]
+    pub(crate) fn track_slot_count(&self) -> usize {
+        self.tracks.slot_count()
+    }
+
+    #[inline]
+    pub(crate) fn track_by_slot(&self, slot_index: usize) -> Option<&TrackEntry> {
+        self.tracks.get_slot_value(slot_index)
+    }
+
+    #[cfg(any(feature = "edit", feature = "serde"))]
+    pub(crate) fn recompute_solo_track_count(&mut self) {
+        let count = self
+            .tracks
+            .iter()
+            .filter(|(_, entry)| entry.properties.flags.contains(TrackFlags::SOLO))
+            .count();
+        self.solo_track_count = u32::try_from(count).expect("track count fits in u32");
+    }
+
     pub fn tracks(&self) -> impl Iterator<Item = (TrackId, &TrackEntry)> {
         self.tracks.iter()
     }
@@ -168,6 +195,7 @@ impl TimelineDoc {
     pub fn remove_track(&mut self, id: TrackId) -> Result<TrackEntry> {
         let entry = self.require_track(id)?;
         let parent = entry.parent;
+        let was_solo = entry.properties.flags.contains(TrackFlags::SOLO);
         if !entry.children.is_empty()
             || self.warp_dependents.contains_key(&id)
             || self
@@ -183,6 +211,9 @@ impl TimelineDoc {
         }
         self.publish()?;
         self.siblings_mut(parent).retain(|&child| child != id);
+        if was_solo {
+            self.solo_track_count = self.solo_track_count.saturating_sub(1);
+        }
         Ok(self
             .vacancies
             .tracks
@@ -213,9 +244,19 @@ impl TimelineDoc {
         track: TrackId,
         properties: TrackProperties,
     ) -> Result<()> {
-        self.require_track(track)?;
+        let old_solo = self
+            .require_track(track)?
+            .properties
+            .flags
+            .contains(TrackFlags::SOLO);
+        let new_solo = properties.flags.contains(TrackFlags::SOLO);
         self.publish()?;
         self.changed_track(track).properties = properties;
+        match (old_solo, new_solo) {
+            (false, true) => self.solo_track_count += 1,
+            (true, false) => self.solo_track_count = self.solo_track_count.saturating_sub(1),
+            _ => {}
+        }
         Ok(())
     }
 

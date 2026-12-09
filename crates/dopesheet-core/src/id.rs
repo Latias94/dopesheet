@@ -382,6 +382,15 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         }
     }
 
+    /// Immutably borrows the live entry at `slot_index` without checking its generation.
+    ///
+    /// Callers must validate the owning document's `(doc_id, history_head, publish_rev)`
+    /// before indexing pre-validated slot indices.
+    #[inline]
+    pub(crate) fn get_slot_value(&self, slot_index: usize) -> Option<&T> {
+        self.slots.get(slot_index)?.value.as_ref()
+    }
+
     /// Mutably borrows the entry for `key` if live and generation matches.
     #[inline]
     pub fn get_mut(&mut self, key: K) -> Option<&mut T> {

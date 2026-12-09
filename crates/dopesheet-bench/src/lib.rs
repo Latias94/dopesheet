@@ -617,8 +617,8 @@ pub fn build_studio_scene(mocap_keys: usize) -> StudioBenchScene {
 mod tests {
     use dopesheet::SessionId;
     use dopesheet::eval::{
-        CurveBatchPlan, EvalCursor, EvalInterval, evaluate_curves_batch_with_plan, sample_clips,
-        sample_events_interval,
+        CompiledCurveBatch, CurveBatchPlan, EvalCursor, EvalInterval,
+        evaluate_curves_batch_with_plan, sample_clips, sample_events_interval,
     };
     use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
     use dopesheet::time::ruler::{RulerMode, RulerSolver};
@@ -699,6 +699,23 @@ mod tests {
             .unwrap();
         });
         assert_eq!(alloc.bytes_total, 0, "CurveBatchPlan eval allocated");
+
+        // 2b. CompiledCurveBatch evaluate + warm recompile (4,096 unsorted multi-writer slots)
+        let mut compiled = CompiledCurveBatch::new();
+        compiled.compile(&batch_doc, &requests, base.len()).unwrap();
+        compiled
+            .evaluate(&batch_doc, Tick(SEC).into(), &base, &mut out)
+            .unwrap();
+        let alloc = allocation_counter::measure(|| {
+            compiled
+                .evaluate(&batch_doc, Tick(SEC + SEC / 60).into(), &base, &mut out)
+                .unwrap();
+            compiled.compile(&batch_doc, &requests, base.len()).unwrap();
+            compiled
+                .evaluate(&batch_doc, Tick(SEC + SEC / 30).into(), &base, &mut out)
+                .unwrap();
+        });
+        assert_eq!(alloc.bytes_total, 0, "CompiledCurveBatch allocated");
 
         // 3. sample_clips & sample_events_interval
         let (clip_doc, c_track, _, _) = build_clip_scene(200, true, true);

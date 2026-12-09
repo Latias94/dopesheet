@@ -498,3 +498,305 @@ fn planned_batch_matches_unsorted_multi_block_eval_and_allocates_zero_bytes() {
     assert_eq!(allocs.count_total, 0);
     assert_eq!(allocs.bytes_total, 0);
 }
+
+#[test]
+fn compiled_batch_matches_all_modes_flags_extrapolation_and_allocates_zero_bytes() {
+    use crate::error::CoreError;
+    use crate::eval::CompiledCurveBatch;
+
+    let mut doc = TimelineDoc::new(DocId(101));
+    let other_doc = TimelineDoc::new(DocId(202));
+
+    // Mode A: 1:1 unique-track full override in permuted slot order (tests bucket-sorted direct identity path).
+    let slot_count = 64;
+    let unique_tracks: Vec<TrackId> = (0..slot_count)
+        .map(|i| {
+            let mut curve = CurveTrack::default();
+            curve.pre_extrapolation = match i % 5 {
+                0 => Extrapolation::Hold,
+                1 => Extrapolation::Linear,
+                2 => Extrapolation::Cycle,
+                3 => Extrapolation::CycleWithOffset,
+                _ => Extrapolation::PingPong,
+            };
+            curve.post_extrapolation = curve.pre_extrapolation;
+            let mut k0 = key(0, i as f64);
+            if i % 4 == 0 {
+                k0.pre_value = Some(-(i as f64) - 1.0);
+            }
+            let mut k1 = key(10, (i as f64) * 2.5 + 1.0);
+            if i % 3 == 0 {
+                k1.pre_value = Some((i as f64) * 1.5);
+            }
+            curve.insert_key(k0).unwrap();
+            curve.insert_key(k1).unwrap();
+            curve.insert_key(key(20, (i as f64) * 0.5 - 3.0)).unwrap();
+            doc.add_track(None, TrackKind::Curve(curve)).unwrap()
+        })
+        .collect();
+
+    let permuted_requests: Vec<CurveEvalRequest> = (0..slot_count)
+        .map(|i| {
+            let slot = (i * 19) % slot_count;
+            request(unique_tracks[i], slot, 1.0, BlendMode::Override)
+        })
+        .collect();
+    let base: Vec<f64> = (0..slot_count).map(|i| 100.0 + i as f64).collect();
+    let mut expected = vec![f64::NAN; slot_count];
+    let mut actual = vec![f64::NAN; slot_count];
+
+    let mut compiled = CompiledCurveBatch::new();
+    assert!(!compiled.is_valid_for(&doc));
+    assert!(matches!(
+        compiled.evaluate(&doc, t(5), &base, &mut actual),
+        Err(CoreError::InvariantViolation(_))
+    ));
+
+    compiled
+        .compile(&doc, &permuted_requests, slot_count)
+        .unwrap();
+    assert!(compiled.is_valid_for(&doc));
+    assert_eq!(compiled.output_len(), slot_count);
+    assert_eq!(compiled.unique_track_count(), slot_count);
+    assert_eq!(compiled.active_write_count(), slot_count);
+    assert!(matches!(
+        compiled.evaluate(&other_doc, t(5), &base, &mut actual),
+        Err(CoreError::DocumentMismatch { .. })
+    ));
+
+    for tick in [-5, 0, 3, 10, 14, 20, 27] {
+        evaluate_curves_batch(
+            &doc,
+            &permuted_requests,
+            t(tick),
+            &base,
+            None,
+            &mut expected,
+        )
+        .unwrap();
+        compiled
+            .evaluate(&doc, t(tick), &base, &mut actual)
+            .unwrap();
+        assert_eq!(
+            actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Mode A mismatch at tick {tick}"
+        );
+    }
+
+    // Mode A steady-state 0 B allocation check
+    let alloc_a = allocation_counter::measure(|| {
+        for tick in 1..20 {
+            compiled
+                .evaluate(&doc, t(tick), &base, &mut actual)
+                .unwrap();
+        }
+    });
+    assert_eq!(alloc_a.bytes_total, 0);
+
+    // Mode B: sparse direct override (subset of slots overridden, remaining keep base).
+    let sparse_requests = [
+        request(unique_tracks[2], 15, 1.0, BlendMode::Override),
+        request(unique_tracks[5], 3, 1.0, BlendMode::Override),
+        request(unique_tracks[9], 60, 1.0, BlendMode::Override),
+    ];
+    compiled
+        .compile(&doc, &sparse_requests, slot_count)
+        .unwrap();
+    evaluate_curves_batch(&doc, &sparse_requests, t(7), &base, None, &mut expected).unwrap();
+    compiled.evaluate(&doc, t(7), &base, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+
+    // Mode C: shared tracks + unsorted multi-block + multi-writer + MUTE + SOLO + zero-weight.
+    let big_slots = 2500;
+    let big_base: Vec<f64> = (0..big_slots).map(|i| (i as f64) * 0.25).collect();
+    let mut big_expected = vec![0.0; big_slots];
+    let mut big_actual = vec![0.0; big_slots];
+    let muted = unique_tracks[0];
+    let soloed = unique_tracks[1];
+    doc.set_track_properties(
+        muted,
+        TrackProperties {
+            flags: TrackFlags::MUTE | TrackFlags::SOLO,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+    // Stale check after doc edit
+    assert!(!compiled.is_valid_for(&doc));
+    assert!(matches!(
+        compiled.evaluate(&doc, t(7), &base, &mut actual),
+        Err(CoreError::HistoryHeadMismatch { .. })
+    ));
+
+    let mut multi_requests = Vec::with_capacity(600);
+    for i in 0..200 {
+        let slot = (i * 997) % big_slots;
+        multi_requests.push(request(
+            unique_tracks[i % 8],
+            slot,
+            0.5,
+            BlendMode::Override,
+        ));
+        multi_requests.push(request(
+            unique_tracks[(i + 1) % 8],
+            slot,
+            0.25,
+            BlendMode::Additive,
+        ));
+        multi_requests.push(request(
+            unique_tracks[(i + 2) % 8],
+            slot,
+            if i % 5 == 0 { 0.0 } else { 1.0 },
+            BlendMode::Override,
+        ));
+    }
+    compiled.compile(&doc, &multi_requests, big_slots).unwrap();
+    // Unique active tracks <= 7 (track 0 is muted).
+    assert!(compiled.unique_track_count() <= 7);
+
+    evaluate_curves_batch(
+        &doc,
+        &multi_requests,
+        t(6),
+        &big_base,
+        None,
+        &mut big_expected,
+    )
+    .unwrap();
+    compiled
+        .evaluate(&doc, t(6), &big_base, &mut big_actual)
+        .unwrap();
+    assert_eq!(big_actual, big_expected);
+
+    // Warm steady-state evaluate + warm recompile must both allocate 0 B.
+    let alloc_c = allocation_counter::measure(|| {
+        for tick in 0..10 {
+            compiled
+                .evaluate(&doc, t(tick), &big_base, &mut big_actual)
+                .unwrap();
+        }
+        compiled.compile(&doc, &multi_requests, big_slots).unwrap();
+        compiled
+            .evaluate(&doc, t(4), &big_base, &mut big_actual)
+            .unwrap();
+    });
+    assert_eq!(alloc_c.bytes_total, 0);
+
+    // Enable SOLO on an active track: evaluate_sync auto-rebinds and matches evaluate_curves_batch.
+    doc.set_track_properties(
+        soloed,
+        TrackProperties {
+            flags: TrackFlags::SOLO,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+    assert!(!compiled.is_valid_for(&doc));
+    evaluate_curves_batch(
+        &doc,
+        &multi_requests,
+        t(8),
+        &big_base,
+        None,
+        &mut big_expected,
+    )
+    .unwrap();
+    compiled
+        .evaluate_sync(&doc, &multi_requests, t(8), &big_base, &mut big_actual)
+        .unwrap();
+    assert_eq!(compiled.unique_track_count(), 1);
+    assert_eq!(big_actual, big_expected);
+}
+
+#[cfg(feature = "edit")]
+#[test]
+fn solo_tracking_and_compiled_batch_stay_consistent_across_undo_redo() {
+    use crate::eval::CompiledCurveBatch;
+    use crate::transaction::{EditDelta, EditOp, HistoryStack, apply_delta};
+
+    let mut doc = TimelineDoc::new(DocId(303));
+    let a = constant(&mut doc, 10.0);
+    let b = constant(&mut doc, 20.0);
+    let requests = [
+        request(a, 0, 1.0, BlendMode::Override),
+        request(b, 1, 1.0, BlendMode::Override),
+    ];
+    let base = [1.0, 2.0];
+    let mut out = [0.0; 2];
+    let mut batch = CompiledCurveBatch::new();
+    batch.compile(&doc, &requests, 2).unwrap();
+    batch.evaluate(&doc, t(0), &base, &mut out).unwrap();
+    assert_eq!(out, [10.0, 20.0]);
+
+    let mut history = HistoryStack::new(16);
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::SetTrackProperties {
+            track: a,
+            properties: TrackProperties {
+                flags: TrackFlags::SOLO,
+                ..TrackProperties::default()
+            },
+        }],
+    );
+    let applied = apply_delta(&mut doc, &delta).unwrap();
+    history.record(applied, "solo track a");
+    assert!(!batch.is_valid_for(&doc));
+    batch
+        .evaluate_sync(&doc, &requests, t(0), &base, &mut out)
+        .unwrap();
+    assert_eq!(out, [10.0, 2.0]);
+
+    // Undo clears SOLO and invalidates batch
+    history.undo(&mut doc).unwrap();
+    assert!(!batch.is_valid_for(&doc));
+    batch
+        .evaluate_sync(&doc, &requests, t(0), &base, &mut out)
+        .unwrap();
+    assert_eq!(out, [10.0, 20.0]);
+
+    // Redo restores SOLO and matches evaluate_curves_batch
+    history.redo(&mut doc).unwrap();
+    let mut expected = [0.0; 2];
+    evaluate_curves_batch(&doc, &requests, t(0), &base, None, &mut expected).unwrap();
+    batch
+        .evaluate_sync(&doc, &requests, t(0), &base, &mut out)
+        .unwrap();
+    assert_eq!(out, expected);
+    assert_eq!(out, [10.0, 2.0]);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn dto_roundtrip_restores_solo_tracking_for_batch_evaluation() {
+    use crate::eval::CompiledCurveBatch;
+    use crate::model::dto::TimelineDocDto;
+
+    let mut doc = TimelineDoc::new(DocId(404));
+    let a = constant(&mut doc, 7.0);
+    let b = constant(&mut doc, 9.0);
+    doc.set_track_properties(
+        a,
+        TrackProperties {
+            flags: TrackFlags::SOLO,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+    let restored = TimelineDoc::try_from(TimelineDocDto::from(&doc)).unwrap();
+    let requests = [
+        request(a, 0, 1.0, BlendMode::Override),
+        request(b, 1, 1.0, BlendMode::Override),
+    ];
+    let base = [1.0, 2.0];
+    let mut direct = [0.0; 2];
+    let mut compiled_out = [0.0; 2];
+    evaluate_curves_batch(&restored, &requests, t(0), &base, None, &mut direct).unwrap();
+    let mut batch = CompiledCurveBatch::new();
+    batch
+        .evaluate_sync(&restored, &requests, t(0), &base, &mut compiled_out)
+        .unwrap();
+    assert_eq!(direct, [7.0, 2.0]);
+    assert_eq!(compiled_out, [7.0, 2.0]);
+}

@@ -214,6 +214,7 @@ impl TryFrom<TimelineDocDto> for TimelineDoc {
             .restore(|| ChannelGroup::Vec2([TrackId::from_raw(0, 0); 2]))?;
         validate_hierarchy(&doc)?;
         rebuild_document_indices(&mut doc)?;
+        doc.recompute_solo_track_count();
         Ok(doc)
     }
 }
