@@ -1,0 +1,876 @@
+use dear_imgui_rs::{Color, Condition, Context, DrawListMut, Key, MouseButton, Ui, WindowFlags};
+use dopesheet::curve::{Interpolation, KeyTangent, TangentMode};
+use dopesheet::error::CoreError;
+use dopesheet::interaction::{HitTarget, PlayState};
+use dopesheet::model::{
+    Clip, ClipLoopMode, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, TimelineDoc, TrackFlags,
+    TrackKind, TrackProperties,
+};
+use dopesheet::nle::{RipplePreviewMode, SpanningClipPolicy};
+use dopesheet::time::{FLICKS_PER_SECOND, FrameRate, Tick, TickRange, TickReal};
+use dopesheet::view::{Viewport2D, VisibleClip, VisibleClipMediaSegment};
+use dopesheet::{
+    ClipId, DocId, DopesheetWorkspace, KeyId, MultiViewHost, PayloadId, ScalarCurveRef, TrackId,
+};
+
+use crate::{
+    ClipContentPainter, ClipFieldEdit, ContextMenuAction, ContextMenuState, KeyFieldEdit,
+    TimelineHistoryPanel, TimelineInspector, TimelineWidget, TimelineWidgetConfig,
+    apply_clip_field_edit, apply_key_field_edit, render_snapshot_to_draw_list_with_painter,
+};
+
+struct Headless {
+    context: Context,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Headless {
+    const SIZE: [f32; 2] = [1060.0, 660.0];
+
+    fn new() -> Self {
+        let guard = super::IMGUI_CONTEXT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut context = Context::create();
+        context.set_ini_filename(None::<String>).unwrap();
+        let io = context.io_mut();
+        io.set_display_size(Self::SIZE);
+        io.set_delta_time(1.0 / 60.0);
+        context
+            .font_atlas()
+            .try_claim_legacy_renderer()
+            .unwrap()
+            .build();
+        Self {
+            context,
+            _guard: guard,
+        }
+    }
+
+    fn frame(&mut self, draw: impl FnOnce(&Ui)) {
+        let ui = self.context.frame();
+        ui.window("Headless Studio")
+            .position([0.0, 0.0], Condition::Always)
+            .size(Self::SIZE, Condition::Always)
+            .flags(WindowFlags::NO_DECORATION | WindowFlags::NO_SCROLLBAR)
+            .build(|| draw(ui));
+        assert!(self.context.render_legacy().draw_data().total_vtx_count() > 0);
+    }
+
+    fn mouse(&mut self, point: [f32; 2]) {
+        self.context.io_mut().add_mouse_pos_event(point);
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool) {
+        self.context.io_mut().add_mouse_button_event(button, down);
+    }
+}
+
+fn authored_keys() -> (DopesheetWorkspace, TrackId, TrackId, KeyId, KeyId) {
+    let mut doc = TimelineDoc::new(DocId(21));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut curve = CurveTrack::default();
+    let tangent = KeyTangent {
+        interpolation: Interpolation::Linear,
+        tangent_mode: TangentMode::Free,
+        in_dt: -0.5,
+        out_dt: 1.25,
+        in_dv: -0.125,
+        out_dv: 0.25,
+    };
+    let a = curve
+        .insert_key(CurveKey {
+            pre_value: Some(-0.125),
+            ..CurveKey::new(Tick(1), 1.0, tangent)
+        })
+        .unwrap();
+    let b = curve
+        .insert_key(CurveKey::new(Tick(190), 2.0, tangent))
+        .unwrap();
+    let track = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
+    let viewport = Viewport2D {
+        time_min: Tick(-100).into(),
+        time_spanned: 600.0,
+        ..Viewport2D::default()
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport);
+    ws.session_mut().selection.keys.push((track, a));
+    ws.session_mut().retime_cage_enabled = false;
+    (ws, group, track, a, b)
+}
+
+fn key(ws: &DopesheetWorkspace, track: TrackId, key: KeyId) -> CurveKey {
+    ws.doc().curve_track(track).unwrap().key(key).unwrap()
+}
+
+fn local_key(ws: &DopesheetWorkspace, key_id: KeyId) -> (f32, f32) {
+    let key = ws
+        .snapshot()
+        .dopesheet_keys
+        .iter()
+        .find(|key| key.key_id == key_id)
+        .unwrap();
+    (key.x_px, key.row_y_px)
+}
+
+fn outliner_origin(ui: &Ui, viewport: &Viewport2D) -> [f32; 2] {
+    let [x, bottom] = ui.item_rect_min();
+    [x, bottom - viewport.canvas_px.1]
+}
+
+#[test]
+fn context_menu_locks_the_hit_key_and_rejects_an_old_head_or_locked_ancestor() {
+    let (mut ws, group, track, a, b) = authored_keys();
+    ws.rebuild_snapshot().unwrap();
+    let mut menu = ContextMenuState::default();
+    let original_a = key(&ws, track, a);
+    let point = local_key(&ws, b);
+    assert!(menu.open(ws.doc(), ws.session(), point).unwrap());
+    assert!(
+        matches!(menu.target(), Some(HitTarget::Key { track: hit, keys }) if hit == track && keys.primary == b)
+    );
+    assert!(
+        menu.dispatch(
+            &mut ws,
+            ContextMenuAction::Interpolation(Interpolation::Constant)
+        )
+        .unwrap()
+    );
+    assert_eq!(key(&ws, track, a), original_a);
+    assert_eq!(
+        key(&ws, track, b).tangent.interpolation,
+        Interpolation::Constant
+    );
+    assert_eq!(ws.session().selection.keys, [(track, a)]);
+    assert_eq!(ws.history().current_position(), 1);
+
+    let current = ws.doc().history_head();
+    assert!(
+        matches!(menu.dispatch(&mut ws, ContextMenuAction::Copy), Err(CoreError::HistoryHeadMismatch { expected, .. }) if expected == current)
+    );
+    assert_eq!(ws.doc().history_head(), current);
+    let mut other = DopesheetWorkspace::new(DocId(22), ws.session().viewport);
+    assert!(matches!(
+        menu.dispatch(&mut other, ContextMenuAction::Select),
+        Err(CoreError::DocumentMismatch { .. })
+    ));
+
+    ws.doc_mut()
+        .set_track_properties(
+            group,
+            TrackProperties {
+                flags: TrackFlags::LOCKED,
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+    ws.rebuild_snapshot().unwrap();
+    assert!(
+        menu.open(ws.doc(), ws.session(), local_key(&ws, b))
+            .unwrap()
+    );
+    let locked_head = ws.doc().history_head();
+    let locked_key = key(&ws, track, b);
+    for action in [
+        ContextMenuAction::Copy,
+        ContextMenuAction::MirrorValue,
+        ContextMenuAction::Select,
+    ] {
+        assert!(matches!(
+            menu.dispatch(&mut ws, action),
+            Err(CoreError::EditRejected(_))
+        ));
+    }
+    assert_eq!(ws.doc().history_head(), locked_head);
+    assert_eq!(key(&ws, track, b), locked_key);
+}
+
+#[test]
+fn right_mouse_menu_edits_the_hit_key_without_replacing_selection() {
+    let (mut ws, _, track, a, b) = authored_keys();
+    let mut imgui = Headless::new();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut point = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        let viewport = &ws.session().viewport;
+        let [x, y] = outliner_origin(ui, viewport);
+        let (px, py) = local_key(&ws, b);
+        point = [x + viewport.layout.header_width_px + px, y + py];
+    });
+    imgui.mouse(point);
+    imgui.button(MouseButton::Right, true);
+    let mut mirror_item = [0.0; 2];
+    imgui.frame(|ui| {
+        let output = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        assert!(output.canvas_hovered);
+        let _id = ui.push_id("timeline");
+        assert!(ui.is_popup_open("##timeline-context"));
+        // Eight menu rows and two separators precede Mirror Value.
+        mirror_item = [
+            point[0] + 38.0,
+            point[1] + 18.0 + 8.0 * ui.text_line_height_with_spacing(),
+        ];
+    });
+    assert_eq!(ws.session().selection.keys, [(track, a)]);
+    assert_eq!(ws.history().current_position(), 0);
+    imgui.button(MouseButton::Right, false);
+    imgui.mouse(mirror_item);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    for down in [true, false] {
+        imgui.button(MouseButton::Left, down);
+        imgui.frame(|ui| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        });
+    }
+    assert_eq!(key(&ws, track, a).value.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(key(&ws, track, b).value.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(ws.history().current_position(), 1);
+}
+
+#[test]
+fn context_menu_uses_the_key_selection_when_the_hit_key_is_selected() {
+    let (mut ws, _, track, a, b) = authored_keys();
+    ws.session_mut().selection.keys.push((track, b));
+    ws.rebuild_snapshot().unwrap();
+    let mut menu = ContextMenuState::default();
+    assert!(
+        menu.open(ws.doc(), ws.session(), local_key(&ws, b))
+            .unwrap()
+    );
+    assert!(
+        menu.dispatch(&mut ws, ContextMenuAction::MirrorValue)
+            .unwrap()
+    );
+    assert_eq!(key(&ws, track, a).value.to_bits(), (-1.0_f64).to_bits());
+    assert_eq!(key(&ws, track, b).value.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(ws.history().current_position(), 1);
+}
+
+#[test]
+fn clip_context_selects_the_hit_clip() {
+    let (mut ws, first, second, _) = ripple_workspace();
+    ws.session_mut().selection.clips.push(first);
+    ws.rebuild_snapshot().unwrap();
+    let hit = ws
+        .snapshot()
+        .clips
+        .iter()
+        .find(|clip| clip.clip_id == second)
+        .unwrap();
+    let point = (hit.x0.midpoint(hit.x1), hit.row_y + hit.height * 0.5);
+    let mut menu = ContextMenuState::default();
+    assert!(menu.open(ws.doc(), ws.session(), point).unwrap());
+    assert!(matches!(menu.target(), Some(HitTarget::ClipBody { clip, .. }) if clip == second));
+    assert!(menu.dispatch(&mut ws, ContextMenuAction::Select).unwrap());
+    assert_eq!(ws.session().selection.clips, [second]);
+}
+
+#[test]
+fn inspector_field_edits_preserve_raw_ticks_tangents_and_curve_warp() {
+    let (mut ws, _, track, a, _) = authored_keys();
+    let original = key(&ws, track, a);
+    assert!(apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(3.75)).unwrap());
+    assert_eq!(
+        key(&ws, track, a),
+        CurveKey {
+            value: 3.75,
+            ..original
+        }
+    );
+    assert_eq!(key(&ws, track, a).tick, Tick(1));
+    ws.undo().unwrap().unwrap();
+    assert_eq!(key(&ws, track, a), original);
+    assert!(!apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(original.value)).unwrap());
+    ws.redo().unwrap().unwrap();
+    assert_eq!(key(&ws, track, a).tick, Tick(1));
+
+    let clip_track = ws
+        .doc_mut()
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut raw = clip(301, 139, 13, 7);
+    let curve_warp = ClipTimeWarp::Curve(ScalarCurveRef(track));
+    raw.time_warp = curve_warp;
+    raw.warp_phase_offset = Tick(11);
+    let id = ws.doc_mut().add_clip(clip_track, raw).unwrap();
+    assert!(apply_clip_field_edit(&mut ws, id, ClipFieldEdit::FadeOut(Tick(17))).unwrap());
+    let head = ws.doc().history_head();
+    assert!(matches!(
+        apply_clip_field_edit(&mut ws, id, ClipFieldEdit::LinearSpeed(2.0)),
+        Err(CoreError::EditRejected(_))
+    ));
+    assert_eq!(ws.doc().history_head(), head);
+    assert_eq!(ws.doc().clip(id).unwrap().time_warp, curve_warp);
+    assert!(apply_clip_field_edit(&mut ws, id, ClipFieldEdit::ConvertToLinear).unwrap());
+    let converted = ws.doc().clip(id).unwrap();
+    assert_eq!(converted.time_warp, ClipTimeWarp::Linear(1.0));
+    assert_eq!(
+        (
+            converted.start,
+            converted.duration,
+            converted.source_in,
+            converted.warp_phase_offset,
+            converted.fade_out
+        ),
+        (Tick(301), Tick(139), Tick(13), Tick(11), Tick(17))
+    );
+    ws.undo().unwrap().unwrap();
+    assert_eq!(ws.doc().clip(id).unwrap().time_warp, curve_warp);
+    ws.redo().unwrap().unwrap();
+    assert_eq!(
+        ws.doc().clip(id).unwrap().time_warp,
+        ClipTimeWarp::Linear(1.0)
+    );
+}
+
+#[test]
+fn inspector_numeric_drag_commits_once_and_discards_a_stale_draft() {
+    let (mut ws, _, track, a, b) = authored_keys();
+    let mut imgui = Headless::new();
+    let mut inspector = TimelineInspector::new();
+    let mut point = [0.0; 2];
+    let before = key(&ws, track, a);
+    imgui.frame(|ui| {
+        let [x, y] = ui.cursor_screen_pos();
+        point = [
+            x + 44.0,
+            y + ui.text_line_height_with_spacing()
+                + ui.frame_height_with_spacing()
+                + ui.frame_height() * 0.5,
+        ];
+        assert!(!inspector.show(ui, "inspector", &mut ws).unwrap());
+    });
+    imgui.mouse(point);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| assert!(!inspector.show(ui, "inspector", &mut ws).unwrap()));
+    for dx in [20.0_f32, 45.0, 70.0] {
+        imgui.mouse([point[0] + dx, point[1]]);
+        imgui.frame(|ui| assert!(!inspector.show(ui, "inspector", &mut ws).unwrap()));
+        assert_eq!(key(&ws, track, a), before);
+        assert_eq!(ws.history().current_position(), 0);
+    }
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| assert!(inspector.show(ui, "inspector", &mut ws).unwrap()));
+    let after = key(&ws, track, a);
+    assert!(after.value > before.value);
+    assert_eq!(
+        after,
+        CurveKey {
+            value: after.value,
+            ..before
+        }
+    );
+    assert_eq!(ws.history().current_position(), 1);
+    ws.undo().unwrap().unwrap();
+    assert_eq!(key(&ws, track, a), before);
+
+    imgui.mouse(point);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| assert!(!inspector.show(ui, "inspector", &mut ws).unwrap()));
+    imgui.mouse([point[0] + 80.0, point[1]]);
+    imgui.frame(|ui| assert!(!inspector.show(ui, "inspector", &mut ws).unwrap()));
+    apply_key_field_edit(&mut ws, track, b, KeyFieldEdit::Value(4.0)).unwrap();
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| assert!(!inspector.show(ui, "inspector", &mut ws).unwrap()));
+    assert_eq!(key(&ws, track, a), before);
+    assert_eq!(key(&ws, track, b).value.to_bits(), 4.0_f64.to_bits());
+    assert_eq!(ws.history().current_position(), 1);
+}
+
+#[test]
+fn outliner_move_buttons_and_drag_reorder_siblings_with_undo_redo() {
+    let (mut ws, group, a, _, _) = authored_keys();
+    let b = ws
+        .doc_mut()
+        .add_track(Some(group), TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let c = ws
+        .doc_mut()
+        .add_track(Some(group), TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let mut imgui = Headless::new();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut origin = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        origin = outliner_origin(ui, &ws.session().viewport);
+    });
+    let y = |ws: &DopesheetWorkspace, track: TrackId| {
+        let row = ws
+            .snapshot()
+            .visible_rows
+            .iter()
+            .find(|row| row.track_id == track)
+            .unwrap();
+        origin[1] + row.row_y_px + row.height_px * 0.5
+    };
+    let proj_order = |ws: &mut DopesheetWorkspace| {
+        ws.rebuild_snapshot()
+            .unwrap()
+            .visible_rows
+            .iter()
+            .map(|row| row.track_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(proj_order(&mut ws), [group, a, b, c]);
+    let move_down = config.track_header_width - 101.0 + 4.0 * 19.0 + 8.5;
+    imgui.mouse([origin[0] + move_down, y(&ws, a)]);
+    for down in [true, false] {
+        imgui.button(MouseButton::Left, down);
+        imgui.frame(|ui| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        });
+    }
+    assert_eq!(ws.doc().children_of(group).unwrap(), [b, a, c]);
+    assert_eq!(proj_order(&mut ws), [group, b, a, c]);
+    assert_eq!(ws.undo_label(), Some("Move track"));
+
+    let drag_x = origin[0] + 61.0;
+    imgui.mouse([drag_x, y(&ws, b)]);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.mouse([drag_x, y(&ws, c) + 4.0]);
+    for _ in 0..2 {
+        imgui.frame(|ui| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        });
+    }
+    assert_eq!(ws.doc().children_of(group).unwrap(), [b, a, c]);
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    assert_eq!(ws.doc().children_of(group).unwrap(), [a, c, b]);
+    assert_eq!(proj_order(&mut ws), [group, a, c, b]);
+    assert_eq!(ws.history().current_position(), 2);
+    ws.undo().unwrap().unwrap();
+    assert_eq!(proj_order(&mut ws), [group, b, a, c]);
+    ws.undo().unwrap().unwrap();
+    assert_eq!(proj_order(&mut ws), [group, a, b, c]);
+    ws.redo().unwrap().unwrap();
+    ws.redo().unwrap().unwrap();
+    assert_eq!(proj_order(&mut ws), [group, a, c, b]);
+}
+
+#[test]
+fn outliner_filter_controls_drive_the_same_rows_as_the_canvas() {
+    let (mut ws, group, track, a, _) = authored_keys();
+    let mut sibling = CurveTrack::default();
+    sibling.insert_key(key(&ws, track, a)).unwrap();
+    let animated = ws
+        .doc_mut()
+        .add_track(Some(group), TrackKind::Curve(sibling))
+        .unwrap();
+    let empty = ws
+        .doc_mut()
+        .add_track(Some(group), TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    for (id, name) in [
+        (track, "Pose.X"),
+        (animated, "Pose.Y"),
+        (empty, "Pose Guide"),
+    ] {
+        ws.doc_mut()
+            .set_track_properties(
+                id,
+                TrackProperties {
+                    name: name.into(),
+                    ..TrackProperties::default()
+                },
+            )
+            .unwrap();
+    }
+    let outside = ws.doc_mut().add_track(None, TrackKind::Group).unwrap();
+    let mut imgui = Headless::new();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut bar = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        let [x, y] = outliner_origin(ui, &ws.session().viewport);
+        bar = [
+            x,
+            y - ui.frame_height_with_spacing() + ui.frame_height() * 0.5,
+        ];
+    });
+    let rows = |ws: &DopesheetWorkspace| {
+        ws.snapshot()
+            .visible_rows
+            .iter()
+            .map(|row| row.track_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&ws), [group, track, animated, empty, outside]);
+    let click =
+        |imgui: &mut Headless, widget: &mut TimelineWidget, ws: &mut DopesheetWorkspace, x| {
+            imgui.mouse([bar[0] + x, bar[1]]);
+            for down in [true, false] {
+                imgui.button(MouseButton::Left, down);
+                imgui.frame(|ui| {
+                    widget.show(ui, "timeline", ws, &config).unwrap();
+                });
+            }
+        };
+    click(&mut imgui, &mut widget, &mut ws, 48.0);
+    for character in "pose".chars() {
+        imgui.context.io_mut().add_input_character(character);
+    }
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    assert_eq!(ws.session().track_filter.name_query, "pose");
+    assert_eq!(rows(&ws), [group, track, animated, empty]);
+    click(&mut imgui, &mut widget, &mut ws, 211.0);
+    assert!(ws.session().track_filter.animated_only);
+    assert_eq!(rows(&ws), [group, track, animated]);
+    click(&mut imgui, &mut widget, &mut ws, 260.0);
+    assert!(ws.session().track_filter.selected_only);
+    assert_eq!(rows(&ws), [group, track]);
+    assert!(
+        ws.snapshot()
+            .dopesheet_keys
+            .iter()
+            .all(|marker| marker.track_id == track)
+    );
+}
+
+#[test]
+fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
+    let (mut ws, _, track, a, _) = authored_keys();
+    for value in [3.0, 4.0, 5.0] {
+        assert!(apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(value)).unwrap());
+    }
+    let rendered_head = ws.doc().history_head();
+    let mut imgui = Headless::new();
+    let panel = TimelineHistoryPanel;
+    let mut point = [0.0; 2];
+    imgui.frame(|ui| {
+        assert!(!panel.show(ui, "history", &mut ws).unwrap());
+        let [x, y] = ui.item_rect_min();
+        point = [
+            x + 36.0,
+            y - 2.0 * ui.text_line_height_with_spacing() + ui.text_line_height() * 0.5,
+        ];
+    });
+    imgui.mouse(point);
+    for down in [true, false] {
+        imgui.button(MouseButton::Left, down);
+        imgui.frame(|ui| assert_eq!(panel.show(ui, "history", &mut ws).unwrap(), !down));
+    }
+    assert_eq!(ws.history().current_position(), 1);
+    assert_eq!(key(&ws, track, a).value.to_bits(), 3.0_f64.to_bits());
+    let current = ws.doc().history_head();
+    assert!(
+        matches!(TimelineHistoryPanel::jump_to(&mut ws, rendered_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual }) if expected == current && actual == rendered_head)
+    );
+    assert_eq!(ws.history().current_position(), 1);
+    assert!(TimelineHistoryPanel::jump_to(&mut ws, current, 2).unwrap());
+    assert_eq!(ws.history().current_position(), 2);
+    assert_eq!(key(&ws, track, a).value.to_bits(), 4.0_f64.to_bits());
+
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| assert!(!panel.show(ui, "history", &mut ws).unwrap()));
+    apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(7.0)).unwrap();
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| assert!(!panel.show(ui, "history", &mut ws).unwrap()));
+    assert_eq!(ws.history().current_position(), 3);
+    assert_eq!(key(&ws, track, a).value.to_bits(), 7.0_f64.to_bits());
+}
+
+fn clip(start: i64, duration: i64, source: i64, payload: u64) -> Clip {
+    Clip::new(
+        TickRange::try_new(Tick(start), Tick(duration)).unwrap(),
+        Tick(source),
+        FrameRate::FPS_24,
+        PayloadId(payload),
+    )
+    .unwrap()
+}
+
+fn ripple_workspace() -> (DopesheetWorkspace, ClipId, ClipId, ClipId) {
+    let mut doc = TimelineDoc::new(DocId(23));
+    let clips = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let loop_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let lead = doc.add_clip(clips, clip(100, 200, 0, 1)).unwrap();
+    let downstream = doc.add_clip(clips, clip(400, 200, 0, 2)).unwrap();
+    let mut spanning = clip(0, 600, 1040, 3);
+    spanning.available_range = Some(TickRange::try_new(Tick(1000), Tick(200)).unwrap());
+    spanning.warp_phase_offset = Tick(10);
+    spanning.loop_mode = ClipLoopMode::PingPong;
+    let spanning = doc.add_clip(loop_track, spanning).unwrap();
+    let repeats = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut repeated = clip(25, 400, 25, 4);
+    repeated.available_range = Some(TickRange::try_new(Tick::ZERO, Tick(125)).unwrap());
+    repeated.loop_mode = ClipLoopMode::Loop;
+    doc.add_clip(repeats, repeated).unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            time_spanned: 1000.0,
+            ..Viewport2D::default()
+        },
+    );
+    let session = ws.session_mut();
+    session.snap_config.enabled_time = false;
+    session.ripple_options.preview = RipplePreviewMode::LiveReflow;
+    session.ripple_options.spanning = SpanningClipPolicy::AutoSplit;
+    session.ripple_tracks = vec![clips, loop_track];
+    (ws, lead, downstream, spanning)
+}
+
+#[derive(Debug, PartialEq)]
+struct PaintedClip {
+    clip: VisibleClip,
+    media: Vec<VisibleClipMediaSegment>,
+}
+
+#[derive(Default)]
+struct PaintRecorder(Vec<PaintedClip>);
+
+impl ClipContentPainter for PaintRecorder {
+    fn paint_clip_content(
+        &mut self,
+        draw: &DrawListMut<'_>,
+        clip: &VisibleClip,
+        segments: &[VisibleClipMediaSegment],
+        min: [f32; 2],
+        max: [f32; 2],
+    ) {
+        for axis in 0..2 {
+            assert!(max[axis] > min[axis]);
+            assert!(draw.clip_rect_min()[axis] >= min[axis]);
+            assert!(draw.clip_rect_max()[axis] <= max[axis]);
+        }
+        draw.add_line(min, max, Color::WHITE).build();
+        self.0.push(PaintedClip {
+            clip: *clip,
+            media: segments.to_vec(),
+        });
+    }
+}
+
+fn check_spans(painted: &PaintedClip, expected: &[(i64, i64, i64, i64, i64)]) {
+    assert_eq!(painted.media.len(), expected.len());
+    for (span, &(x0, x1, source_start, source_end, lap)) in painted.media.iter().zip(expected) {
+        assert!((span.x0 - x0 as f32).abs() < 0.001, "{span:?}");
+        assert!((span.x1 - x1 as f32).abs() < 0.001, "{span:?}");
+        assert_eq!(span.source_start_tick, Tick(source_start).into());
+        assert_eq!(span.source_end_tick, Tick(source_end).into());
+        assert_eq!(span.lap, lap);
+        assert_eq!(span.reversed, source_start > source_end);
+    }
+}
+
+#[test]
+fn both_painter_paths_receive_exact_media_through_live_autosplit_and_commit() {
+    let (mut ws, lead, downstream, spanning) = ripple_workspace();
+    let mut imgui = Headless::new();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut origin = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        let viewport = &ws.session().viewport;
+        origin = outliner_origin(ui, viewport);
+        origin[0] += viewport.layout.header_width_px;
+    });
+    // One pixel per tick makes exact media boundaries straightforward to check.
+    let viewport = &mut ws.session_mut().viewport;
+    viewport.time_spanned = f64::from(viewport.canvas_px.0);
+    let mut render = |imgui: &mut Headless, ws: &mut DopesheetWorkspace| {
+        let mut from_widget = PaintRecorder::default();
+        let mut from_draw = PaintRecorder::default();
+        imgui.frame(|ui| {
+            widget
+                .show_with_painter(ui, "timeline", ws, &config, Some(&mut from_widget))
+                .unwrap();
+            let draw = ui.get_window_draw_list();
+            let previous_clip = (draw.clip_rect_min(), draw.clip_rect_max());
+            render_snapshot_to_draw_list_with_painter(
+                ui,
+                &draw,
+                origin,
+                &ws.session().viewport,
+                ws.doc(),
+                ws.snapshot(),
+                &config.theme,
+                Some(&mut from_draw),
+            );
+            assert_eq!((draw.clip_rect_min(), draw.clip_rect_max()), previous_clip);
+        });
+        assert_eq!(from_widget.0, from_draw.0);
+        from_widget.0
+    };
+    let before = render(&mut imgui, &mut ws);
+    let before_loop = before
+        .iter()
+        .find(|item| item.clip.clip_id == spanning)
+        .unwrap();
+    assert_eq!(before_loop.clip.loop_mode, ClipLoopMode::PingPong);
+    check_spans(
+        before_loop,
+        &[
+            (0, 150, 1050, 1200, 0),
+            (150, 350, 1200, 1000, 1),
+            (350, 550, 1000, 1200, 2),
+            (550, 600, 1200, 1150, 3),
+        ],
+    );
+    let repeated = before
+        .iter()
+        .find(|item| item.clip.loop_mode == ClipLoopMode::Loop)
+        .unwrap();
+    check_spans(
+        repeated,
+        &[
+            (25, 125, 25, 125, 0),
+            (125, 250, 0, 125, 1),
+            (250, 375, 0, 125, 2),
+            (375, 425, 0, 50, 3),
+        ],
+    );
+    let lead_bar = before
+        .iter()
+        .find(|item| item.clip.clip_id == lead)
+        .unwrap()
+        .clip;
+    check_spans(
+        before
+            .iter()
+            .find(|item| item.clip.clip_id == lead)
+            .unwrap(),
+        &[(100, 300, 0, 200, 0)],
+    );
+
+    let point = [
+        origin[0] + lead_bar.x0.midpoint(lead_bar.x1),
+        origin[1] + lead_bar.row_y + lead_bar.height * 0.5,
+    ];
+    imgui.context.io_mut().add_key_event(Key::ModAlt, true);
+    imgui.mouse(point);
+    let _ = render(&mut imgui, &mut ws);
+    imgui.button(MouseButton::Left, true);
+    let _ = render(&mut imgui, &mut ws);
+    assert_eq!(ws.session().selection.clips, [lead]);
+    imgui.mouse([point[0] + 100.0, point[1]]);
+    let live = render(&mut imgui, &mut ws);
+    assert_eq!(ws.doc().clip(downstream).unwrap().start, Tick(400));
+    let left = live
+        .iter()
+        .find(|item| item.clip.clip_id == spanning)
+        .unwrap();
+    let right = live
+        .iter()
+        .find(|item| item.clip.payload == before_loop.clip.payload && item.clip.clip_id != spanning)
+        .expect("AutoSplit right fragment painted during the drag");
+    check_spans(left, &[(0, 100, 1050, 1150, 0)]);
+    check_spans(
+        right,
+        &[
+            (200, 250, 1150, 1200, 0),
+            (250, 450, 1200, 1000, 1),
+            (450, 650, 1000, 1200, 2),
+            (650, 700, 1200, 1150, 3),
+        ],
+    );
+    assert!(ws.doc().clip(right.clip.clip_id).is_none());
+    let allocs = allocation_counter::measure(|| {
+        ws.rebuild_snapshot().unwrap();
+    });
+    assert_eq!(allocs.bytes_total, 0);
+    assert_eq!(allocs.count_total, 0);
+
+    imgui.button(MouseButton::Left, false);
+    let committed = render(&mut imgui, &mut ws);
+    assert_eq!(ws.doc().clip(downstream).unwrap().start, Tick(500));
+    assert_eq!(
+        ws.doc().clip(right.clip.clip_id).unwrap().warp_phase_offset,
+        Tick(110)
+    );
+    for fragment in [left, right] {
+        let post = committed
+            .iter()
+            .find(|item| item.clip.clip_id == fragment.clip.clip_id)
+            .unwrap();
+        assert_eq!(post.media, fragment.media);
+    }
+    assert_eq!(ws.history().current_position(), 1);
+}
+
+#[test]
+fn controlled_panes_share_one_host_step_and_paint_clip_content() {
+    let mut host = MultiViewHost::new(DocId(24));
+    let clips = host
+        .doc_mut()
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let clip_id = host
+        .doc_mut()
+        .add_clip(clips, clip(0, FLICKS_PER_SECOND, 0, 7))
+        .unwrap();
+    let mut a = host.create_pane(Viewport2D::default());
+    let mut b = host.create_pane(Viewport2D::default());
+    let mut widget_a = TimelineWidget::new();
+    let mut widget_b = TimelineWidget::new();
+    host.playback.state = PlayState::Playing;
+    let expected = TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2));
+    assert_eq!(host.step_playback(0.5).unwrap().delta, expected);
+    let mut imgui = Headless::new();
+    let mut recorder = PaintRecorder::default();
+    imgui.frame(|ui| {
+        ui.child_window("first").size([0.0, 260.0]).build(ui, || {
+            let output = widget_a
+                .show_pane_with_painter(
+                    ui,
+                    "timeline",
+                    &mut host,
+                    &mut a,
+                    &TimelineWidgetConfig::default(),
+                    Some(&mut recorder),
+                )
+                .unwrap();
+            assert!(output.needs_tick);
+            assert!(output.playback_interval.is_none());
+        });
+        ui.child_window("second").size([0.0, 260.0]).build(ui, || {
+            let output = widget_b
+                .show_pane(
+                    ui,
+                    "timeline",
+                    &mut host,
+                    &mut b,
+                    &TimelineWidgetConfig::default(),
+                )
+                .unwrap();
+            assert!(output.needs_tick);
+            assert!(output.playback_interval.is_none());
+        });
+    });
+    assert_eq!(host.playback.playhead, expected);
+    for pane in [&a, &b] {
+        assert_eq!(pane.session().playback.playhead, expected);
+        assert!(
+            (pane.snapshot().playhead_x_px - pane.session().viewport.canvas_px.0 * 0.1).abs()
+                < 0.001
+        );
+    }
+    assert_eq!(recorder.0.len(), 1);
+    assert_eq!(recorder.0[0].clip.clip_id, clip_id);
+    assert_eq!(
+        recorder.0[0].media[0].source_end_tick,
+        Tick(FLICKS_PER_SECOND).into()
+    );
+}

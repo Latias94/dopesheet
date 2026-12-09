@@ -7,11 +7,11 @@ use dopesheet::nle::PlanResult;
 use dopesheet::time::TickReal;
 
 use crate::TimelineWidgetOutput;
+use crate::view_access::ViewAccess;
 
-const BUTTONS: [(MouseButton, PointerButton); 3] = [
+const BUTTONS: [(MouseButton, PointerButton); 2] = [
     (MouseButton::Left, PointerButton::Primary),
     (MouseButton::Middle, PointerButton::Middle),
-    (MouseButton::Right, PointerButton::Secondary),
 ];
 
 #[derive(Debug, Default)]
@@ -22,9 +22,13 @@ pub(crate) struct CanvasInput {
 }
 
 impl CanvasInput {
+    pub(crate) fn has_capture(&self) -> bool {
+        self.grabbed.is_some()
+    }
+
     pub(crate) fn cancel(
         &mut self,
-        ws: &mut DopesheetWorkspace,
+        ws: &mut ViewAccess<'_>,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         self.grabbed = None;
@@ -37,7 +41,7 @@ impl CanvasInput {
     pub(crate) fn update(
         &mut self,
         ui: &Ui,
-        ws: &mut DopesheetWorkspace,
+        ws: &mut ViewAccess<'_>,
         origin: [f32; 2],
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
@@ -122,7 +126,10 @@ impl CanvasInput {
                 modifiers,
             })?);
         }
-        if (hovered || self.keyboard) && !io.want_text_input() {
+        if (hovered || self.keyboard)
+            && !io.want_text_input()
+            && (self.has_capture() || !ui.is_any_item_active())
+        {
             self.shortcuts(ui, ws, modifiers, out)?;
         }
         Ok(())
@@ -131,16 +138,16 @@ impl CanvasInput {
     fn shortcuts(
         &mut self,
         ui: &Ui,
-        ws: &mut DopesheetWorkspace,
+        ws: &mut ViewAccess<'_>,
         modifiers: Modifiers,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let pressed = |key| ui.is_key_pressed_with_repeat(key, false);
         if (modifiers.ctrl || modifiers.command) && self.grabbed.is_none() {
             if pressed(Key::Y) || (modifiers.shift && pressed(Key::Z)) {
-                out.needs_redraw |= ws.redo()?.is_some();
+                out.needs_redraw |= ws.redo()?;
             } else if pressed(Key::Z) {
-                out.needs_redraw |= ws.undo()?.is_some();
+                out.needs_redraw |= ws.undo()?;
             }
         }
         for (key, mapped) in [

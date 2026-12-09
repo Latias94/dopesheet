@@ -4,7 +4,7 @@
 //! `cargo run -p dopesheet-imgui --example studio`
 //!
 //! Capture a deterministic GPU-rendered offscreen screenshot:
-//! `cargo run -p dopesheet-imgui --example studio -- --screenshot studio.png --mode split --ruler musical`
+//! `cargo run -p dopesheet-imgui --example studio -- --screenshot studio.png --mode split --ruler musical --context-menu`
 
 #![forbid(unsafe_code)]
 
@@ -15,29 +15,34 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dear_app::{AppConfig, Theme, wgpu};
-use dear_imgui_rs::{Condition, Context, StyleVar, Ui, WindowFlags};
+use dear_imgui_rs::{
+    Color, Condition, Context, DrawListMut, MouseButton, StyleColor, StyleVar, Ui, WindowFlags,
+};
 use dear_imgui_wgpu::{FramebufferExtent, GammaMode, WgpuInitInfo, WgpuRenderer};
 use dopesheet::curve::{
     CurveSmoothMode, EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode,
 };
-use dopesheet::interaction::LoopMode;
+use dopesheet::interaction::{LoopMode, PlayState};
 use dopesheet::model::{
-    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker, MarkerTrack,
-    TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
+    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
+    MarkerTrack, TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
 };
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::time::{
     FLICKS_PER_SECOND, FrameRate, SmallGrouping, TempoCurve, TempoMap, TempoPoint, Tick, TickRange,
     TickReal, TimeSigChange, TimeSigMap, Timebase,
 };
-use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
-use dopesheet::{DocId, DopesheetWorkspace, PayloadId};
+use dopesheet::transaction::{EditDelta, EditOp};
+use dopesheet::view::{ViewMode, Viewport2D, VisibleClip, VisibleClipMediaSegment, YAxisMode};
+use dopesheet::{DocId, MultiViewHost, PayloadId, TimelinePaneView};
 use dopesheet_imgui::{
-    CurveField, CurveFieldConfig, CurvePreset, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
+    ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, TimelineHistoryPanel,
+    TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
 };
 
 struct CliOptions {
     screenshot: Option<PathBuf>,
+    context_menu: bool,
     mode: ViewMode,
     ruler: RulerMode,
     width: u32,
@@ -48,6 +53,7 @@ impl Default for CliOptions {
     fn default() -> Self {
         Self {
             screenshot: None,
+            context_menu: false,
             mode: ViewMode::Split {
                 split_ratio: 0.48,
                 y_mode: YAxisMode::GroupedByUnit,
@@ -69,6 +75,7 @@ fn parse_args() -> CliOptions {
                     opts.screenshot = Some(PathBuf::from(path));
                 }
             }
+            "--context-menu" => opts.context_menu = true,
             "--mode" => {
                 if let Some(mode) = args.next() {
                     opts.mode = match mode.as_str() {
@@ -113,7 +120,7 @@ fn payload_label(payload: PayloadId) -> Option<&'static str> {
     match payload.0 {
         101 => Some("Shot 01 - Establishing"),
         102 => Some("Shot 02 - Hero Action"),
-        103 => Some("Shot 03 - 1.5x Warp"),
+        103 => Some("Shot 03 - Ping-Pong"),
         201 => Some("Intro"),
         202 => Some("Tempo Ramp"),
         203 => Some("Impact Peak"),
@@ -122,9 +129,56 @@ fn payload_label(payload: PayloadId) -> Option<&'static str> {
     }
 }
 
+struct Waveform;
+
+impl ClipContentPainter for Waveform {
+    fn paint_clip_content(
+        &mut self,
+        draw: &DrawListMut<'_>,
+        clip: &VisibleClip,
+        segments: &[VisibleClipMediaSegment],
+        [left, top]: [f32; 2],
+        [right, bottom]: [f32; 2],
+    ) {
+        let to_screen_x =
+            |x: f32| ((x - clip.x0) / (clip.x1 - clip.x0)).mul_add(right - left, left);
+        let center = top.midpoint(bottom);
+        let half_height = (bottom - top) * 0.44;
+        let waveform = Color::new(0.50, 0.82, 1.0, 0.56);
+        let seam = Color::new(0.67, 0.87, 1.0, 0.32);
+        let phase = clip.payload.0 as f64 * 0.71;
+        let ticks_per_second = FLICKS_PER_SECOND as f64;
+        for (index, segment) in segments.iter().enumerate() {
+            let x0 = to_screen_x(segment.x0);
+            let x1 = to_screen_x(segment.x1);
+            let start = segment.source_start_tick.diff_f64(TickReal::ZERO) / ticks_per_second;
+            let duration =
+                segment.source_end_tick.diff_f64(segment.source_start_tick) / ticks_per_second;
+            if index != 0 {
+                draw.add_line([x0, top], [x0, bottom], seam).build();
+            }
+            let count = ((x1 - x0) / 2.0).ceil().max(1.0) as u32;
+            for sample in 0..count {
+                let u = (f64::from(sample) + 0.5) / f64::from(count);
+                let x = (x1 - x0).mul_add(u as f32, x0);
+                let t = duration.mul_add(u, start);
+                let beat = 0.24 + 0.76 * (t.mul_add(9.5, phase).sin().abs()).powi(3);
+                let signal = t.mul_add(83.0, phase).sin() * 0.55 + (t * 143.0).sin() * 0.45;
+                let height = half_height * (beat * (0.16 + 0.84 * signal.abs())) as f32;
+                draw.add_line([x, center - height], [x, center + height], waveform)
+                    .build();
+            }
+        }
+    }
+}
+
 struct StudioState {
-    workspace: DopesheetWorkspace,
+    host: MultiViewHost,
+    pane: TimelinePaneView,
     timeline: TimelineWidget,
+    inspector: TimelineInspector,
+    history: TimelineHistoryPanel,
+    waveform: Waveform,
     config: TimelineWidgetConfig,
     bloom_curve: CurveField,
     shake_curve: CurveField,
@@ -133,6 +187,8 @@ struct StudioState {
     snapshot_allocs_last: u64,
     snapshot_us_last: f64,
     warmup_frames: u32,
+    context_key_px: Option<[f32; 2]>,
+    status: Option<String>,
 }
 
 impl StudioState {
@@ -398,7 +454,9 @@ impl StudioState {
         )
         .unwrap();
         c3.time_warp = ClipTimeWarp::Linear(1.5);
-        doc.add_clip(clip_track, c3).unwrap();
+        c3.available_range = Some(TickRange::try_new(Tick::ZERO, sec(1.45)).unwrap());
+        c3.loop_mode = ClipLoopMode::PingPong;
+        let loop_clip = doc.add_clip(clip_track, c3).unwrap();
 
         // 4. Story Cues MarkerTrack.
         let marker_track = doc
@@ -428,7 +486,7 @@ impl StudioState {
         }
 
         let selected_key = doc.curve_track(pos_track).unwrap().dense_to_key()[1];
-        let viewport = Viewport2D {
+        let mut viewport = Viewport2D {
             time_min: TickReal::ZERO,
             time_spanned: 10.0 * sf,
             value_min: -2.0,
@@ -438,28 +496,48 @@ impl StudioState {
             ruler_mode: ruler,
             ..Viewport2D::default()
         };
-        let mut workspace = DopesheetWorkspace::from_doc(doc, viewport);
-        workspace.session_mut().playback.playhead = TickReal::from_tick(sec(3.4));
-        workspace.session_mut().playback.loop_mode =
-            LoopMode::Range(TickRange::try_new(sec(1.0), sec(7.0)).unwrap());
-        workspace
-            .session_mut()
-            .selection
-            .keys
-            .push((pos_track, selected_key));
-        workspace.session_mut().selection.tracks.push(pos_track);
-        workspace.session_mut().retime_cage_enabled = false;
+        viewport.layout.row_height_px = 33.0;
+        let mut host = MultiViewHost::from_doc(doc);
+        host.playback.playhead = TickReal::from_tick(sec(3.4));
+        host.playback.loop_mode = LoopMode::Range(TickRange::try_new(sec(1.0), sec(7.0)).unwrap());
+        let mut pane = host.create_pane(viewport);
+        let session = pane.session_mut();
+        session.selection.keys.push((pos_track, selected_key));
+        session.selection.tracks.push(pos_track);
+        session.selection.clips.push(loop_clip);
+        session.retime_cage_enabled = false;
+        host.move_track(marker_track, None, Some(clip_track))
+            .unwrap();
+        let mut clip = host.doc().clip(loop_clip).unwrap().clone();
+        clip.fade_in = sec(0.12);
+        clip.fade_out = sec(0.20);
+        host.apply_edit(
+            &EditDelta::new(
+                host.doc(),
+                vec![EditOp::ReplaceClip {
+                    track: clip_track,
+                    id: loop_clip,
+                    clip,
+                }],
+            ),
+            "Set loop fades",
+        )
+        .unwrap();
 
         let config = TimelineWidgetConfig {
             theme: TimelineTheme::dark_studio(),
-            track_header_width: 224.0,
+            track_header_width: 245.0,
             loop_range: Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()),
             payload_label: Some(payload_label),
         };
 
         Self {
-            workspace,
+            host,
+            pane,
             timeline: TimelineWidget::new(),
+            inspector: TimelineInspector::new(),
+            history: TimelineHistoryPanel,
+            waveform: Waveform,
             config,
             bloom_curve: CurveField::new(DocId(2), CurvePreset::EaseInOut).unwrap(),
             shake_curve: CurveField::new(DocId(3), CurvePreset::Overshoot).unwrap(),
@@ -468,13 +546,21 @@ impl StudioState {
             snapshot_allocs_last: 0,
             snapshot_us_last: 0.0,
             warmup_frames: 0,
+            context_key_px: None,
+            status: None,
         }
     }
 
     fn draw_ui(&mut self, ui: &Ui) {
+        if self.host.playback.state == PlayState::Playing
+            && let Err(error) = self.host.step_playback(f64::from(ui.io().delta_time()))
+        {
+            self.status = Some(error.to_string());
+        }
         let display = ui.io().display_size();
         let _pad = ui.push_style_var(StyleVar::WindowPadding([10.0, 10.0]));
         let _rounding = ui.push_style_var(StyleVar::WindowRounding(0.0));
+        let _popup = ui.push_style_color(StyleColor::PopupBg, [0.08, 0.10, 0.14, 1.0]);
         ui.window("##DopesheetStudioRoot")
             .position([0.0, 0.0], Condition::Always)
             .size(display, Condition::Always)
@@ -493,12 +579,36 @@ impl StudioState {
                 ui.child_window("##TimelinePane")
                     .size([timeline_w, avail[1]])
                     .build(ui, || {
-                        let _ = self.timeline.show(
+                        let result = self.timeline.show_pane_with_painter(
                             ui,
                             "main_timeline",
-                            &mut self.workspace,
+                            &mut self.host,
+                            &mut self.pane,
                             &self.config,
+                            Some(&mut self.waveform),
                         );
+                        if let Err(error) = result {
+                            self.status = Some(error.to_string());
+                        }
+                        // The final layout item in this pane is at the bottom of the outliner.
+                        let [left, bottom] = ui.item_rect_min();
+                        let viewport = &self.pane.session().viewport;
+                        self.context_key_px = self
+                            .pane
+                            .snapshot()
+                            .dopesheet_keys
+                            .iter()
+                            .filter(|key| {
+                                key.x_px > viewport.canvas_px.0 * 0.45
+                                    && key.x_px < viewport.canvas_px.0 * 0.70
+                            })
+                            .min_by(|a, b| a.row_y_px.total_cmp(&b.row_y_px))
+                            .map(|key| {
+                                [
+                                    left + viewport.layout.header_width_px + key.x_px,
+                                    bottom - viewport.canvas_px.1 + key.row_y_px,
+                                ]
+                            });
                     });
 
                 // Measure warm steady-state snapshot rebuild after first two layout frames.
@@ -506,7 +616,9 @@ impl StudioState {
                 if self.warmup_frames >= 3 {
                     let t0 = Instant::now();
                     let allocs = allocation_counter::measure(|| {
-                        let _ = self.workspace.rebuild_snapshot();
+                        self.pane
+                            .rebuild_snapshot(&mut self.host)
+                            .expect("valid studio snapshot");
                     });
                     self.snapshot_us_last = t0.elapsed().as_secs_f64() * 1_000_000.0;
                     self.snapshot_bytes_last = allocs.bytes_total;
@@ -540,8 +652,27 @@ impl StudioState {
             1.0,
         ];
 
-        ui.text_colored(accent, "DOPESHEET STUDIO");
-        ui.text_colored(muted, "no_std Core + Dear ImGui WGPU");
+        ui.text_colored(accent, "DOPESHEET STUDIO PRO");
+        ui.text_colored(muted, "Right-click a key for actions");
+        ui.separator();
+
+        if let Err(error) =
+            self.inspector
+                .show_pane(ui, "selection", &mut self.host, &mut self.pane)
+        {
+            self.status = Some(error.to_string());
+        }
+        ui.spacing();
+        ui.child_window("##History")
+            .size([0.0, 94.0])
+            .build(ui, || {
+                if let Err(error) = self.history.show_host(ui, "edits", &mut self.host) {
+                    self.status = Some(error.to_string());
+                }
+            });
+        if let Some(status) = &self.status {
+            ui.text_wrapped(status);
+        }
         ui.separator();
 
         ui.text("Hot-Path Telemetry");
@@ -557,50 +688,14 @@ impl StudioState {
             muted,
             format!("Rebuild Time:   {:.0} us", self.snapshot_us_last),
         );
-        let snap = self.workspace.snapshot();
-        ui.text_colored(
-            muted,
-            format!(
-                "Primitives:     {} segs, {} M4 strips",
-                snap.curve_segments.len(),
-                snap.m4_strips.len()
-            ),
-        );
-        ui.text_colored(
-            muted,
-            format!(
-                "Clips / Xfades: {} / {}  (Markers: {})",
-                snap.clips.len(),
-                snap.crossfades.len(),
-                snap.markers.len()
-            ),
-        );
         ui.separator();
 
-        ui.text("Scene Overview");
         ui.text_colored(
             muted,
             format!("Dense Mocap:    {} keys", self.mocap_key_count),
         );
-        ui.text_colored(muted, "TempoMap:       120 -> 148 BPM ramp");
-        ui.text_colored(muted, "TimeSigMap:     4/4 -> 7/8 @ Bar 3");
-        ui.text_colored(muted, "Timebase:       705.6M Flicks/s");
-        ui.text_colored(
-            muted,
-            format!(
-                "Selected Keys:  {}  (Undo: {})",
-                self.workspace.session().selection.keys.len(),
-                if self.workspace.can_undo() {
-                    "yes"
-                } else {
-                    "no"
-                }
-            ),
-        );
-        ui.separator();
 
-        ui.text("Inline CurveField Widgets");
-        ui.text_colored(muted, "Click preview to open curve popup:");
+        ui.text("Curve Previews");
         let field_cfg = CurveFieldConfig {
             preview_size: [inner_w.max(120.0), 68.0],
             editor_size: [420.0, 240.0],
@@ -668,7 +763,18 @@ fn render_offscreen_screenshot(
     let mut state = StudioState::new(opts.mode, opts.ruler);
 
     // Run 4 frames so layout, lazy M4 envelope caches, and steady-state 0-B telemetry stabilize.
-    for _ in 0..4 {
+    for index in 0..5 {
+        if opts.context_menu
+            && let Some(point) = state.context_key_px
+        {
+            let io = context.io_mut();
+            if index == 2 {
+                io.add_mouse_pos_event(point);
+                io.add_mouse_button_event(MouseButton::Right, true);
+            } else if index == 3 {
+                io.add_mouse_button_event(MouseButton::Right, false);
+            }
+        }
         let ui = context.frame();
         state.draw_ui(ui);
 
@@ -794,7 +900,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let config = AppConfig {
-        window_title: "Dopesheet Studio - Pure-Rust Timeline Engine".to_owned(),
+        window_title: "Dopesheet Studio Pro".to_owned(),
         window_size: (f64::from(opts.width), f64::from(opts.height)),
         clear_color: [0.086, 0.094, 0.114, 1.0],
         theme: Some(Theme::Dark),

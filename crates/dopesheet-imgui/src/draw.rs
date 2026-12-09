@@ -5,13 +5,32 @@ use dopesheet::PayloadId;
 use dopesheet::curve::Interpolation;
 use dopesheet::model::TimelineDoc;
 use dopesheet::time::ruler::TickTier;
-use dopesheet::view::{TimelineViewSnapshot, Viewport2D, VisibleCurveSegment, YAxisMode};
+use dopesheet::view::{
+    TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipMediaSegment, VisibleCurveSegment,
+    YAxisMode,
+};
 
 use crate::format::{append_unit, format_axis_value, format_grid_label};
 use crate::theme::alpha;
 use crate::{StackLabel, TimelineTheme};
 
 pub(crate) type PayloadLabel = fn(PayloadId) -> Option<&'static str>;
+
+/// Host-drawn clip contents such as waveforms or thumbnails.
+pub trait ClipContentPainter {
+    /// Draws inside the clipped, screen-space rectangle. Segment X coordinates are relative to
+    /// the snapshot canvas. Map the clip's visible `x0..x1` to `rect_min[0]..rect_max[0]` to
+    /// position content across the interior. Each segment supplies its own source endpoints.
+    /// The slice has the projection limit documented by [`TimelineViewSnapshot::clip_media_segments`].
+    fn paint_clip_content(
+        &mut self,
+        draw_list: &DrawListMut<'_>,
+        clip: &VisibleClip,
+        segments: &[VisibleClipMediaSegment],
+        rect_min: [f32; 2],
+        rect_max: [f32; 2],
+    );
+}
 
 /// Draws an already projected snapshot into a Dear `ImGui` draw list.
 /// `canvas_origin` is the screen position corresponding to snapshot pixel `(0, 0)`.
@@ -25,12 +44,39 @@ pub fn render_snapshot_to_draw_list(
     snapshot: &TimelineViewSnapshot,
     theme: &TimelineTheme,
 ) {
+    render_snapshot_to_draw_list_with_painter(
+        ui,
+        draw_list,
+        canvas_origin,
+        viewport,
+        doc,
+        snapshot,
+        theme,
+        None,
+    );
+}
+
+/// Draws a prebuilt snapshot with optional host-drawn clip contents.
+///
+/// The viewport and document must match the snapshot. `canvas_origin` is the screen position of
+/// snapshot pixel `(0, 0)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_snapshot_to_draw_list_with_painter(
+    ui: &Ui,
+    draw_list: &DrawListMut<'_>,
+    canvas_origin: [f32; 2],
+    viewport: &Viewport2D,
+    doc: &TimelineDoc,
+    snapshot: &TimelineViewSnapshot,
+    theme: &TimelineTheme,
+    painter: Option<&mut dyn ClipContentPainter>,
+) {
     Canvas {
         draw: draw_list,
         origin: canvas_origin,
         theme,
     }
-    .render(ui, viewport, doc, snapshot, None);
+    .render(ui, viewport, doc, snapshot, None, painter);
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +124,7 @@ impl Canvas<'_, '_> {
         doc: &TimelineDoc,
         snapshot: &TimelineViewSnapshot,
         payload_label: Option<PayloadLabel>,
+        painter: Option<&mut dyn ClipContentPainter>,
     ) {
         let (w, h) = viewport.canvas_px;
         if viewport.validate().is_err() || !self.origin.into_iter().all(f32::is_finite) {
@@ -131,6 +178,7 @@ impl Canvas<'_, '_> {
                 snapshot,
                 viewport.layout.row_height_px,
                 payload_label,
+                painter,
             );
         }
         if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
@@ -234,6 +282,7 @@ impl Canvas<'_, '_> {
         snapshot: &TimelineViewSnapshot,
         row_height: f32,
         payload_label: Option<PayloadLabel>,
+        mut painter: Option<&mut dyn ClipContentPainter>,
     ) {
         let theme = self.theme;
         for span in &snapshot.density_spans {
@@ -307,6 +356,22 @@ impl Canvas<'_, '_> {
                 alpha(theme.clip, 0.82)
             };
             self.fill(min, max, alpha(theme.clip, 0.29), 4.0);
+            if let Some(painter) = painter.as_deref_mut()
+                && max[0] > min[0]
+            {
+                let inset_x = ((max[0] - min[0]) * 0.25).min(1.0);
+                let inset_y = ((max[1] - min[1]) * 0.25).min(1.0);
+                let rect_min = self.point([min[0] + inset_x, min[1] + inset_y]);
+                let rect_max = self.point([max[0] - inset_x, max[1] - inset_y]);
+                let _clip = self.draw.push_clip_rect(rect_min, rect_max, true);
+                painter.paint_clip_content(
+                    self.draw,
+                    clip,
+                    snapshot.clip_media_segments(clip),
+                    rect_min,
+                    rect_max,
+                );
+            }
             self.outline(min, max, edge, 4.0);
             let width = (max[0] - min[0] - 8.0).max(0.0);
             if width > 10.0 {
