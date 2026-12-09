@@ -75,8 +75,24 @@ fn contain<T>(on_error: impl FnOnce(DsStatus) -> T, work: impl FnOnce() -> T) ->
     match catch_unwind(AssertUnwindSafe(work)) {
         Ok(value) => value,
         Err(payload) => {
-            // A custom panic payload's destructor can panic again.
-            std::mem::forget(payload);
+            // Reclaim standard `&'static str` / `String` panic payloads (infallible Drop);
+            // only forget unknown custom payloads whose Drop could unwind across `extern "C"`.
+            let payload = match payload.downcast::<&'static str>() {
+                Ok(text) => {
+                    drop(text);
+                    None
+                }
+                Err(payload) => match payload.downcast::<String>() {
+                    Ok(text) => {
+                        drop(text);
+                        None
+                    }
+                    Err(other) => Some(other),
+                },
+            };
+            if let Some(other) = payload {
+                std::mem::forget(other);
+            }
             set_message(Cow::Borrowed(PANIC_MESSAGE));
             on_error(DS_STATUS_INTERNAL_PANIC)
         }

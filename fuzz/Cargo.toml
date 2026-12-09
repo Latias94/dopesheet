@@ -1,0 +1,48 @@
+[package]
+name = "dopesheet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+dopesheet = { path = "../crates/dopesheet", features = ["edit", "std", "serde", "binary", "gltf", "otio"] }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "dsbin_decode"
+path = "fuzz_targets/dsbin_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gltf_import"
+path = "fuzz_targets/gltf_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otio_import"
+path = "fuzz_targets/otio_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "curve_simplify"
+path = "fuzz_targets/curve_simplify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nle_ops"
+path = "fuzz_targets/nle_ops.rs"
+test = false
+doc = false
+bench = false
