@@ -1,6 +1,6 @@
 use crate::curve::{
     Interpolation, KeyTangent, SpanValueBounds, bezier_parameter_at_real, eval_span_at_real,
-    span_value_bounds_subinterval,
+    span_value_bounds, span_value_bounds_subinterval,
 };
 use crate::id::KeyId;
 use crate::time::{Tick, TickReal};
@@ -129,9 +129,17 @@ impl<'a> CurveSamples<'a> {
             .times
             .partition_point(|&tick| TickReal::from_tick(tick) <= max)
             .min(self.times.len() - 1);
-        (first..end)
-            .map(|index| self.span_bounds(index, min, max))
-            .reduce(union)
+        if first >= end {
+            return None;
+        }
+        let mut bounds = self.span_bounds(first, min, max);
+        if end > first + 2 {
+            bounds = union(bounds, self.unclipped_range_bounds(first + 1, end - 1));
+        }
+        if end > first + 1 {
+            bounds = union(bounds, self.span_bounds(end - 1, min, max));
+        }
+        Some(bounds)
     }
 
     /// Bounds of a held curve over a closed time window, including interior extrema and jumps.
@@ -164,6 +172,49 @@ impl<'a> CurveSamples<'a> {
             );
         }
         bounds
+    }
+
+    /// Computes exact unclipped bounds across `[start, end)` spans without per-span
+    /// parameter clipping, matching `span_bounds(i, times[i], times[i + 1])` bit-for-bit.
+    #[inline]
+    pub(super) fn unclipped_range_bounds(self, start: usize, end: usize) -> SpanValueBounds {
+        let times = self.times;
+        let values = self.values;
+        let tangents = self.tangents;
+        let has_pre = !self.pre_values.entries().is_empty();
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for i in start..end {
+            let right = i + 1;
+            let v0 = values[i];
+            let v1_out = values[right];
+            let left_tan = &tangents[i];
+            let b = if left_tan.interpolation == Interpolation::Constant {
+                bounds_of(v0, v1_out)
+            } else {
+                let v1_in = if has_pre {
+                    self.pre_values.at(right).unwrap_or(v1_out)
+                } else {
+                    v1_out
+                };
+                let mut b = span_value_bounds(
+                    times[i],
+                    v0,
+                    left_tan,
+                    times[right],
+                    v1_in,
+                    &tangents[right],
+                );
+                if has_pre {
+                    b.min_v = b.min_v.min(v1_out);
+                    b.max_v = b.max_v.max(v1_out);
+                }
+                b
+            };
+            min_v = min_v.min(b.min_v);
+            max_v = max_v.max(b.max_v);
+        }
+        SpanValueBounds { min_v, max_v }
     }
 
     fn incoming(self, index: usize) -> f64 {

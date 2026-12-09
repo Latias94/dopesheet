@@ -242,23 +242,15 @@ impl CurveEnvelopeTree {
         let bounds = if level == 0 {
             let start = index * LEAF_SPAN_COUNT;
             let end = (start + LEAF_SPAN_COUNT).min(self.span_count);
-            (start..end)
-                .map(|i| {
-                    samples.span_bounds(
-                        i,
-                        TickReal::from_tick(samples.times()[i]),
-                        TickReal::from_tick(samples.times()[i + 1]),
-                    )
-                })
-                .reduce(union)
+            samples.unclipped_range_bounds(start, end)
         } else {
             let children =
                 index * ARITY..(index * ARITY + ARITY).min(self.levels[level - 1].bounds.len());
             children
                 .map(|child| self.rebuild_node(level - 1, child, samples))
                 .reduce(union)
-        }
-        .expect("nonempty envelope node");
+                .expect("nonempty envelope node")
+        };
         self.levels[level].bounds[index] = Some(bounds);
         bounds
     }

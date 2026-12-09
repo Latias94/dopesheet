@@ -530,6 +530,7 @@ impl SpanValueBounds {
 }
 
 /// Computes the exact vertical bounds of a span, including any interior extrema.
+#[inline]
 pub fn span_value_bounds(
     t0: Tick,
     left_out_val: f64,
@@ -538,16 +539,47 @@ pub fn span_value_bounds(
     right_in_val: f64,
     right_tangent: &KeyTangent,
 ) -> SpanValueBounds {
-    span_value_bounds_subinterval(
-        t0,
-        left_out_val,
-        left_tangent,
-        t1,
-        right_in_val,
-        right_tangent,
-        0.0,
-        1.0,
-    )
+    match left_tangent.interpolation {
+        Interpolation::Constant | Interpolation::Linear => {
+            SpanValueBounds::from_values(left_out_val, right_in_val)
+        }
+        Interpolation::CubicBezier => {
+            let min_v = left_out_val.min(right_in_val);
+            let max_v = left_out_val.max(right_in_val);
+            let p1 = left_out_val + left_tangent.out_dv;
+            let p2 = right_in_val + right_tangent.in_dv;
+            // Bernstein convex-hull + handle-contraction fast path: monotone handle
+            // clamping only contracts control points toward their knots, so raw control
+            // points within [min_v, max_v] guarantee exact bounds with zero root solving.
+            if p1 >= min_v && p1 <= max_v && p2 >= min_v && p2 <= max_v {
+                return SpanValueBounds { min_v, max_v };
+            }
+            let span =
+                t1.0.checked_sub(t0.0)
+                    .map_or_else(|| t1.diff_i128(t0) as f64, |d| d as f64);
+            let (out, incoming) = span_handles(span, left_tangent, right_tangent);
+            let c1 = left_out_val + out.1;
+            let c2 = right_in_val + incoming.1;
+            if c1 >= min_v && c1 <= max_v && c2 >= min_v && c2 <= max_v {
+                return SpanValueBounds { min_v, max_v };
+            }
+            let curve = CubicValue::new(left_out_val, right_in_val, out.1, incoming.1);
+            let mut bounds = SpanValueBounds { min_v, max_v };
+            for u in curve.extrema().into_iter().flatten() {
+                if 0.0 < u && u < 1.0 {
+                    bounds.include(curve.at(u));
+                }
+            }
+            bounds
+        }
+        Interpolation::Easing(spec) => {
+            let range = easing_bounds(spec, 0.0, 1.0);
+            SpanValueBounds::from_values(
+                lerp(left_out_val, right_in_val, range.min_v),
+                lerp(left_out_val, right_in_val, range.max_v),
+            )
+        }
+    }
 }
 
 /// Computes vertical bounds on a closed parameter interval within a span.
