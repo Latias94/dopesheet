@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Dopesheet Studio</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main class="studio">
+    <header class="masthead">
+      <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio</span></h1>
+      <fieldset id="file-controls" class="control-group" disabled aria-label="Project files">
+        <button id="import" type="button">Import <span class="extension">.dsbin</span></button>
+        <button id="export" type="button">Export <span class="extension">.dsbin</span></button>
+        <input id="file-input" type="file" accept=".dsbin" hidden>
+      </fieldset>
+    </header>
+
+    <fieldset id="toolbar" class="toolbar" disabled aria-label="Timeline controls">
+      <div class="control-group transport">
+        <button id="play" class="play" type="button" title="Play or pause (Space)" aria-pressed="false">
+          <span class="play-icon" aria-hidden="true"></span><span id="play-label">Play</span>
+        </button>
+        <button id="stop" type="button" title="Stop playback"><span class="stop-icon" aria-hidden="true"></span>Stop</button>
+        <button id="loop" type="button" title="Loop playback" aria-pressed="true">Loop</button>
+      </div>
+      <div class="clock">
+        <span>Playhead</span>
+        <output id="playhead" aria-label="Playhead position" aria-live="off">—</output>
+      </div>
+      <div class="control-group history">
+        <button id="undo" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
+        <button id="redo" type="button" title="Redo (Ctrl+Y)" disabled>Redo</button>
+      </div>
+      <div class="control-group view-controls">
+        <div id="view-modes" class="segmented" role="group" aria-label="Editor view">
+          <button type="button" data-mode="0" aria-pressed="false">Dope Sheet</button>
+          <button type="button" data-mode="1" aria-pressed="false">Graph</button>
+          <button type="button" data-mode="2" aria-pressed="true">Split</button>
+        </div>
+        <select id="ruler-mode" aria-label="Ruler format">
+          <option value="0">Seconds</option>
+          <option value="1">Frames</option>
+          <option value="2">SMPTE</option>
+          <option value="3" selected>Musical</option>
+        </select>
+        <button id="fit" type="button" title="Fit the document (F)">Fit All</button>
+      </div>
+      <div class="control-group curve-controls">
+        <button id="simplify" type="button" title="Simplify the selected curve with 0.01 value tolerance">Simplify</button>
+        <button id="bake" type="button" title="Bake the selected curve at the document frame rate">Bake</button>
+        <select id="modifiers" aria-label="Pos.X curve modifiers" title="Pos.X curve modifiers">
+          <option value="0">Pos.X modifiers</option>
+          <option value="1">Stepped</option>
+          <option value="2">Wave</option>
+          <option value="3">Stepped + Wave</option>
+        </select>
+      </div>
+    </fieldset>
+
+    <section class="editor" aria-label="Timeline editor">
+      <aside class="outliner" aria-label="Track outliner">
+        <fieldset id="track-controls" class="track-controls" disabled aria-label="Track filters">
+          <label class="search"><input id="track-search" type="search" placeholder="Find tracks…" aria-label="Find tracks" autocomplete="off"></label>
+          <select id="track-filter" aria-label="Track visibility">
+            <option value="all">All</option>
+            <option value="animated">Animated</option>
+            <option value="selected">Selected</option>
+            <option value="both">Both</option>
+          </select>
+        </fieldset>
+        <div id="track-rows" class="track-rows"></div>
+        <p id="empty-tracks" class="empty-tracks" hidden>No matching tracks</p>
+      </aside>
+
+      <div class="canvas-panel">
+        <canvas id="timeline" tabindex="0" aria-label="Timeline canvas. Drag to edit or scrub, Alt-drag to pan, and use the wheel to zoom."></canvas>
+        <p id="loading" class="loading" role="status">Loading timeline…</p>
+      </div>
+    </section>
+
+    <footer class="studio-footer">
+      <div class="telemetry" aria-label="Performance telemetry">
+        <span id="key-count" class="key-count">— keys</span>
+        <span id="m4-count" hidden></span>
+        <span id="rebuild-time">Rebuild: — ms</span>
+        <span id="fps">— FPS</span>
+      </div>
+      <p id="status" class="status" role="status" hidden></p>
+      <div class="shortcuts" aria-label="Canvas shortcuts">
+        <span><kbd>Wheel</kbd> Zoom</span>
+        <span><kbd>Shift</kbd> + wheel Value zoom</span>
+        <span><kbd>Alt</kbd> + drag Pan</span>
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

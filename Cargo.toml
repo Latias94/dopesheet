@@ -6,6 +6,7 @@ members = [
     "crates/dopesheet-imgui",
     "crates/dopesheet-egui",
     "crates/dopesheet-ffi",
+    "crates/dopesheet-wasm",
     "crates/dopesheet-bench",
 ]
 exclude = [

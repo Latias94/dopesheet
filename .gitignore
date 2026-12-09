@@ -1,5 +1,6 @@
 /target
 /repo-ref
+/examples/web-playground/pkg
 **/*.rs.bk
 *.pdb
 .DS_Store
