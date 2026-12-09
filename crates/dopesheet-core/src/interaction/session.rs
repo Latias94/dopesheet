@@ -16,8 +16,11 @@ use crate::transaction::{
     delta_from_commit_proposal,
 };
 use crate::view::{
-    RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, ViewOverlayInput, Viewport2D,
+    RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility,
+    ViewOverlayInput, Viewport2D,
 };
+
+pub use crate::view::TrackFilter;
 
 use super::clip_gesture::{ClipAction, ClipDrag, MoveClips};
 use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
@@ -42,6 +45,7 @@ pub struct TimelineSession {
     pub playback: PlaybackController,
     pub selection: SelectionSet,
     pub collapsed_tracks: Vec<TrackId>,
+    pub track_filter: TrackFilter,
     pub snap_config: SnapConfig,
     pub hit_radii: HitRadii,
     pub ripple_options: RippleOptions,
@@ -87,6 +91,7 @@ impl TimelineSession {
             playback: PlaybackController::default(),
             selection: SelectionSet::default(),
             collapsed_tracks: Vec::new(),
+            track_filter: TrackFilter::default(),
             snap_config: SnapConfig::default(),
             hit_radii: HitRadii::default(),
             ripple_options: RippleOptions::default(),
@@ -211,6 +216,7 @@ impl TimelineSession {
         let (
             ripple_ghosts,
             live_reflow_clips,
+            live_reflow_clip_data,
             live_reflow_markers,
             extremum_lock,
             track_extremum_locks,
@@ -219,23 +225,37 @@ impl TimelineSession {
                 &[][..],
                 &[][..],
                 &[][..],
+                &[][..],
                 drag.extremum_lock,
                 drag.track_extremum_locks.as_slice(),
             ),
-            Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => {
-                (drag.placements.as_slice(), &[][..], &[][..], None, &[][..])
-            }
+            Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => (
+                drag.placements.as_slice(),
+                &[][..],
+                &[][..],
+                &[][..],
+                None,
+                &[][..],
+            ),
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::LiveReflow => (
                 &[][..],
                 drag.placements.as_slice(),
+                drag.clip_data.as_slice(),
                 drag.marker_placements.as_slice(),
                 None,
                 &[][..],
             ),
-            _ => (&[][..], &[][..], &[][..], None, &[][..]),
+            _ => (&[][..], &[][..], &[][..], &[][..], None, &[][..]),
         };
         ViewOverlayInput {
             collapsed_tracks: &self.collapsed_tracks,
+            track_filter: Some(&self.track_filter),
+            track_filter_selection: match &self.gesture {
+                Some(Gesture::Marquee(marquee)) if self.track_filter.selected_only => {
+                    Some(&marquee.baseline)
+                }
+                _ => None,
+            },
             selected_tracks: &self.selection.tracks,
             selected_keys: &self.selection.keys,
             selected_clips: &self.selection.clips,
@@ -249,6 +269,7 @@ impl TimelineSession {
             retime_cage: self.cage,
             ripple_ghosts,
             live_reflow_clips,
+            live_reflow_clip_data,
             live_reflow_markers,
             extremum_lock,
             track_extremum_locks,
@@ -289,6 +310,18 @@ impl TimelineSession {
         self.oracle(doc).hit_test(pointer_px)
     }
 
+    /// Resolves a canvas-local point using this pane's current projection and hit radii.
+    /// Synchronize the session with the document after external edits before calling this method.
+    pub fn hit_test_point(&self, doc: &TimelineDoc, point_px: (f32, f32)) -> Result<HitTarget> {
+        self.check_document(doc)?;
+        self.viewport.time_max()?;
+        self.viewport.validate_layout()?;
+        if let ReadView::Preview(lease) = self.read_view() {
+            doc.validate_lease(lease)?;
+        }
+        Ok(self.hit_test(doc, point_px))
+    }
+
     fn oracle<'a>(&'a self, doc: &'a TimelineDoc) -> HitTest<'a> {
         let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), self.overlay_input());
         oracle.radii = self.hit_radii;
@@ -300,7 +333,7 @@ impl TimelineSession {
             doc,
             viewport: &self.viewport,
             view: self.read_view(),
-            collapsed: &self.collapsed_tracks,
+            visibility: self.overlay_input().track_visibility(),
         }
     }
 
@@ -444,7 +477,7 @@ impl TimelineSession {
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
         let mut outcome = self.handle_input(doc, input)?;
-        let _ = self.apply_outcome(doc, history, &mut outcome)?;
+        let _ = self.apply_input_outcome(doc, history, &mut outcome)?;
         Ok(outcome)
     }
 
@@ -457,7 +490,7 @@ impl TimelineSession {
         self.sync_document(doc)?;
         let mut outcome = InputOutcome::default();
         self.finish(doc, &mut outcome)?;
-        self.apply_outcome(doc, history, &mut outcome)
+        self.apply_input_outcome(doc, history, &mut outcome)
             .map_err(Into::into)
     }
 
@@ -483,19 +516,24 @@ impl TimelineSession {
         Ok(())
     }
 
-    fn apply_outcome(
+    /// Publishes a controlled input outcome, records it, and remaps this session's selection.
+    /// A rejected proposal or plan remains in the outcome for the caller to inspect.
+    pub fn apply_input_outcome(
         &mut self,
         doc: &mut TimelineDoc,
         history: &mut HistoryStack,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
-        let (applied, label) = if let Some(proposal) = outcome.commit_proposal.take() {
-            let delta = delta_from_commit_proposal(doc, &proposal)?;
+        self.check_document(doc)?;
+        let (applied, label) = if let Some(proposal) = &outcome.commit_proposal {
+            let delta = delta_from_commit_proposal(doc, proposal)?;
             let applied = apply_delta(doc, &delta)?;
-            self.accept_commit(doc, &proposal, &applied.receipt)?;
+            self.accept_commit(doc, proposal, &applied.receipt)?;
+            outcome.commit_proposal = None;
             (applied, "Edit keys")
-        } else if let Some(plan) = outcome.nle_plan.take() {
-            let applied = crate::nle::apply_plan(doc, &plan)?;
+        } else if let Some(plan) = &outcome.nle_plan {
+            let applied = crate::nle::apply_plan(doc, plan)?;
+            outcome.nle_plan = None;
             (applied, "Edit timeline")
         } else {
             return Ok(None);
@@ -617,12 +655,11 @@ impl TimelineSession {
             }
             HitTarget::SummaryKey { group_track, tick } => {
                 let geometry = self.geometry(doc);
-                let picked: Vec<_> = doc
-                    .tracks()
-                    .filter(|&(track, _)| {
-                        editable(doc, track)
-                            && doc.ancestors_of(track).any(|parent| parent == group_track)
-                    })
+                let picked: Vec<_> = geometry
+                    .visibility
+                    .summary_rows(doc, group_track)
+                    .map(|row| (row.id, row.entry))
+                    .filter(|&(track, _)| editable(doc, track))
                     .flat_map(|(track, entry)| {
                         geometry
                             .keys(track, entry)
@@ -735,19 +772,9 @@ impl TimelineSession {
         modifiers: Modifiers,
     ) {
         self.selection_rect = Some(selection_rect(pointer, pointer));
-        let geometry = Geometry {
-            doc,
-            viewport: &self.viewport,
-            view: self.read_view(),
-            collapsed: &self.collapsed_tracks,
-        };
-        self.gesture = Some(Gesture::Marquee(Marquee::new(
-            geometry,
-            &mut self.selection,
-            pointer,
-            row,
-            modifiers,
-        )));
+        let marquee = Marquee::new(self.geometry(doc), &self.selection, pointer, row, modifiers);
+        marquee.reserve_selection(&mut self.selection);
+        self.gesture = Some(Gesture::Marquee(marquee));
     }
 
     fn start_clip(&mut self, doc: &TimelineDoc, start: ClipStart) -> PlanResult<()> {
@@ -853,7 +880,11 @@ impl TimelineSession {
                     doc,
                     viewport: &self.viewport,
                     view,
-                    collapsed: &self.collapsed_tracks,
+                    visibility: TrackVisibility {
+                        collapsed: &self.collapsed_tracks,
+                        filter: Some(&self.track_filter).filter(|filter| filter.is_active()),
+                        ..TrackVisibility::default()
+                    },
                 };
                 self.selection_rect = Some(marquee.update(geometry, &mut self.selection, pointer));
                 self.selection.keys.retain(|&(_, key)| key != EPHEMERAL_KEY);

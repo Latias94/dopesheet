@@ -18,16 +18,7 @@ impl InstanceId {
     /// Issues a fresh identity. The counter never wraps and reissues an identity.
     pub fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut current = NEXT.load(Ordering::Relaxed);
-        loop {
-            let next = current
-                .checked_add(1)
-                .expect("document instance identities exhausted");
-            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(id) => return Self(id),
-                Err(actual) => current = actual,
-            }
-        }
+        Self(next_identity(&NEXT).expect("document instance identities exhausted"))
     }
 
     pub(crate) const fn as_u64(self) -> u64 {
@@ -44,6 +35,26 @@ pub struct HistoryHeadId(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionId(pub u64);
+
+#[cfg(feature = "edit")]
+impl SessionId {
+    /// Issues a process-unique identity for a managed editor pane.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(2);
+        Self(next_identity(&NEXT).expect("view session identities exhausted"))
+    }
+}
+
+fn next_identity(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(id) => return Some(id),
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 /// Identity token for a document-owned preview edit lease (ADR-0003).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

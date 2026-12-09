@@ -1,23 +1,26 @@
-//! Ergonomic single-view workspace facade combining [`TimelineDoc`], [`TimelineSession`],
-//! [`HistoryStack`], and a reusable [`TimelineViewSnapshot`].
+//! Single-view and controlled multi-view authoring workspaces.
+
+use alloc::{vec, vec::Vec};
 
 use crate::curve::{
     BakeOptions, Interpolation, SimplifyOptions, SmoothOptions, TangentMode, plan_bake_curve,
     plan_clean_redundant_keys, plan_resample_curve, plan_simplify_curve, plan_smooth_curve,
 };
 use crate::error::Result;
-use crate::id::{DocId, KeyId, SessionId, TrackId};
+use crate::eval::EvalInterval;
+use crate::id::{DocId, HistoryHeadId, KeyId, SessionId, TrackId};
 use crate::interaction::{
-    InputOutcome, KeyClipboard, MirrorAxis, PasteOptions, QuantizeGrid, TimelineInput,
-    TimelineSession, plan_breakdown_tween, plan_copy_keys, plan_duplicate_keys, plan_mirror_keys,
-    plan_paste_keys, plan_quantize_keys, plan_set_key_tangents,
+    HitTarget, InputOutcome, KeyClipboard, MirrorAxis, PasteOptions, PlayState, PlaybackController,
+    QuantizeGrid, SelectionSet, TimelineInput, TimelineSession, plan_breakdown_tween,
+    plan_copy_keys, plan_duplicate_keys, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
+    plan_set_key_tangents,
 };
 use crate::model::TimelineDoc;
 use crate::model::preview::{KeyCollisionPolicy, ReadView};
 use crate::nle::PlanResult;
-use crate::time::Tick;
-use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack, apply_delta};
-use crate::view::{TimelineViewSnapshot, Viewport2D, build_view_snapshot};
+use crate::time::{Tick, TickReal};
+use crate::transaction::{ApplyReceipt, EditDelta, EditOp, EditOutcome, HistoryStack, apply_delta};
+use crate::view::{TimelineViewSnapshot, TrackFilter, Viewport2D, build_view_snapshot};
 
 /// Uncontrolled single-view authoring workspace bundling canonical document state,
 /// interaction session state, undo/redo history, and a reusable view snapshot.
@@ -74,6 +77,10 @@ impl DopesheetWorkspace {
         &mut self.session
     }
 
+    pub fn set_track_filter(&mut self, filter: TrackFilter) {
+        self.session.track_filter = filter;
+    }
+
     /// Returns a shared reference to the undo/redo history stack.
     #[must_use]
     pub const fn history(&self) -> &HistoryStack {
@@ -120,6 +127,19 @@ impl DopesheetWorkspace {
         };
         self.apply_edit(&delta, label)?;
         Ok(true)
+    }
+
+    /// Records a sibling-anchored move, with `None` appending to the destination siblings.
+    pub fn move_track(
+        &mut self,
+        track: TrackId,
+        parent: Option<TrackId>,
+        insert_before: Option<TrackId>,
+    ) -> Result<()> {
+        self.apply_edit(
+            &track_move(&self.doc, track, parent, insert_before),
+            "Move track",
+        )
     }
 
     /// Copies the currently selected keys into a value-owned [`KeyClipboard`].
@@ -294,6 +314,19 @@ impl DopesheetWorkspace {
         Ok(receipt)
     }
 
+    /// Jumps to a retained history position and synchronizes the session after publication.
+    pub fn jump_history(
+        &mut self,
+        expected_head: HistoryHeadId,
+        target_position: usize,
+    ) -> Result<Vec<ApplyReceipt>> {
+        let receipts = self
+            .history
+            .jump_to(&mut self.doc, expected_head, target_position)?;
+        self.sync_session()?;
+        Ok(receipts)
+    }
+
     /// Synchronizes session state and rebuilds the reusable [`TimelineViewSnapshot`] in place.
     ///
     /// Once warmed for the active working set, steady-state panning and live key drags
@@ -307,6 +340,327 @@ impl DopesheetWorkspace {
             read_view,
             &self.session.viewport,
             &overlay,
+            &mut self.snapshot,
+        )?;
+        Ok(&self.snapshot)
+    }
+}
+
+fn track_move(
+    doc: &TimelineDoc,
+    track: TrackId,
+    parent: Option<TrackId>,
+    insert_before: Option<TrackId>,
+) -> EditDelta {
+    EditDelta::new(
+        doc,
+        vec![EditOp::MoveTrack {
+            track,
+            parent,
+            insert_before,
+        }],
+    )
+}
+
+/// Canonical document, history, and transport shared by independent timeline panes.
+#[derive(Debug)]
+pub struct MultiViewHost {
+    doc: TimelineDoc,
+    history: HistoryStack,
+    pub playback: PlaybackController,
+}
+
+impl MultiViewHost {
+    pub fn new(doc_id: DocId) -> Self {
+        Self::from_doc(TimelineDoc::new(doc_id))
+    }
+
+    pub fn from_doc(doc: TimelineDoc) -> Self {
+        Self {
+            doc,
+            history: HistoryStack::default(),
+            playback: PlaybackController::default(),
+        }
+    }
+
+    pub const fn doc(&self) -> &TimelineDoc {
+        &self.doc
+    }
+
+    /// Direct document edits start a new history chain when the next edit is recorded.
+    pub fn doc_mut(&mut self) -> &mut TimelineDoc {
+        &mut self.doc
+    }
+
+    pub const fn history(&self) -> &HistoryStack {
+        &self.history
+    }
+
+    pub fn create_pane(&self, viewport: Viewport2D) -> TimelinePaneView {
+        let mut pane = TimelinePaneView::new(viewport);
+        pane.session.playback = self.playback;
+        pane
+    }
+
+    /// Advances the shared transport. Call once per frame, then refresh the panes.
+    pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
+        let dt_ticks =
+            TickReal::try_from_f64(dt_secs * self.doc.timebase().ticks_per_second as f64)?;
+        Ok(self.playback.step(dt_ticks))
+    }
+
+    pub fn apply_edit(&mut self, delta: &EditDelta, label: &str) -> Result<ApplyReceipt> {
+        let applied = apply_delta(&mut self.doc, delta)?;
+        let receipt = applied.receipt.clone();
+        self.history.record(applied, label);
+        Ok(receipt)
+    }
+
+    pub fn apply_outcome(&mut self, outcome: EditOutcome, label: &str) -> Result<bool> {
+        let Some(delta) = outcome.into_delta() else {
+            return Ok(false);
+        };
+        self.apply_edit(&delta, label)?;
+        Ok(true)
+    }
+
+    /// Accepts the proposal or NLE plan returned by a pane and synchronizes the originating pane.
+    /// Other panes observe the new publication the next time they synchronize.
+    pub fn apply_input_outcome(
+        &mut self,
+        pane: &mut TimelinePaneView,
+        outcome: &mut InputOutcome,
+    ) -> Result<Option<ApplyReceipt>> {
+        let receipt =
+            pane.session
+                .apply_input_outcome(&mut self.doc, &mut self.history, outcome)?;
+        pane.session.playback = self.playback;
+        Ok(receipt)
+    }
+
+    pub fn undo(&mut self) -> Result<Option<ApplyReceipt>> {
+        self.history.undo(&mut self.doc)
+    }
+
+    pub fn redo(&mut self) -> Result<Option<ApplyReceipt>> {
+        self.history.redo(&mut self.doc)
+    }
+
+    pub fn jump_history(
+        &mut self,
+        expected_head: HistoryHeadId,
+        target_position: usize,
+    ) -> Result<Vec<ApplyReceipt>> {
+        self.history
+            .jump_to(&mut self.doc, expected_head, target_position)
+    }
+
+    pub fn move_track(
+        &mut self,
+        track: TrackId,
+        parent: Option<TrackId>,
+        insert_before: Option<TrackId>,
+    ) -> Result<ApplyReceipt> {
+        self.apply_edit(
+            &track_move(&self.doc, track, parent, insert_before),
+            "Move track",
+        )
+    }
+
+    pub fn copy_selection(&self, selection: &SelectionSet) -> Result<KeyClipboard> {
+        plan_copy_keys(&self.doc, selection)
+    }
+
+    pub fn paste_keys(
+        &mut self,
+        clipboard: &KeyClipboard,
+        options: PasteOptions<'_>,
+    ) -> Result<bool> {
+        let outcome = plan_paste_keys(&self.doc, clipboard, options)?;
+        self.apply_outcome(outcome, "Paste keys")
+    }
+
+    pub fn duplicate_selection(
+        &mut self,
+        selection: &SelectionSet,
+        offset: Tick,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<bool> {
+        let outcome = plan_duplicate_keys(&self.doc, selection, offset, collision_policy)?;
+        self.apply_outcome(outcome, "Duplicate keys")
+    }
+
+    pub fn mirror_selection(&mut self, selection: &SelectionSet, axis: MirrorAxis) -> Result<bool> {
+        let outcome = plan_mirror_keys(&self.doc, selection, axis)?;
+        self.apply_outcome(outcome, "Mirror keys")
+    }
+
+    pub fn quantize_selection(
+        &mut self,
+        selection: &SelectionSet,
+        grid: QuantizeGrid,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<bool> {
+        let outcome = plan_quantize_keys(&self.doc, selection, grid, collision_policy)?;
+        self.apply_outcome(outcome, "Quantize keys")
+    }
+
+    pub fn set_selection_tangents(
+        &mut self,
+        selection: &SelectionSet,
+        interp: Option<Interpolation>,
+        tangent_mode: Option<TangentMode>,
+        recalc_neighbors: bool,
+    ) -> Result<bool> {
+        let outcome =
+            plan_set_key_tangents(&self.doc, selection, interp, tangent_mode, recalc_neighbors)?;
+        self.apply_outcome(outcome, "Set key tangents")
+    }
+
+    pub fn breakdown_tween(
+        &mut self,
+        tracks: &[TrackId],
+        at_tick: Tick,
+        factor: f64,
+        tangent_mode: Option<TangentMode>,
+    ) -> Result<bool> {
+        let outcome = plan_breakdown_tween(&self.doc, tracks, at_tick, factor, tangent_mode)?;
+        self.apply_outcome(outcome, "Breakdown tween")
+    }
+
+    pub fn bake_curve(
+        &mut self,
+        track: TrackId,
+        view: ReadView,
+        options: BakeOptions,
+    ) -> Result<bool> {
+        let outcome = plan_bake_curve(&self.doc, track, view, options)?;
+        self.apply_outcome(outcome, "Bake curve")
+    }
+
+    pub fn resample_curve(
+        &mut self,
+        track: TrackId,
+        view: ReadView,
+        options: BakeOptions,
+    ) -> Result<bool> {
+        let outcome = plan_resample_curve(&self.doc, track, view, options)?;
+        self.apply_outcome(outcome, "Resample curve")
+    }
+
+    pub fn simplify_curve(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        pinned: &[KeyId],
+        options: SimplifyOptions,
+    ) -> Result<bool> {
+        let outcome = plan_simplify_curve(&self.doc, track, bounds, pinned, options)?;
+        self.apply_outcome(outcome, "Simplify curve")
+    }
+
+    pub fn smooth_curve(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        options: SmoothOptions,
+    ) -> Result<bool> {
+        let outcome = plan_smooth_curve(&self.doc, track, bounds, options)?;
+        self.apply_outcome(outcome, "Smooth curve")
+    }
+
+    pub fn clean_redundant_keys(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        epsilon: f64,
+    ) -> Result<bool> {
+        let outcome = plan_clean_redundant_keys(&self.doc, track, bounds, epsilon)?;
+        self.apply_outcome(outcome, "Clean redundant keys")
+    }
+}
+
+/// Independent session and reusable snapshot for one pane of a [`MultiViewHost`].
+#[derive(Debug)]
+pub struct TimelinePaneView {
+    session: TimelineSession,
+    snapshot: TimelineViewSnapshot,
+}
+
+impl TimelinePaneView {
+    pub fn new(viewport: Viewport2D) -> Self {
+        let mut session = TimelineSession::new(SessionId::next(), viewport);
+        session.follow_active_preview = true;
+        Self {
+            session,
+            snapshot: TimelineViewSnapshot::default(),
+        }
+    }
+
+    pub const fn session(&self) -> &TimelineSession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut TimelineSession {
+        &mut self.session
+    }
+
+    pub const fn snapshot(&self) -> &TimelineViewSnapshot {
+        &self.snapshot
+    }
+
+    pub fn set_track_filter(&mut self, filter: TrackFilter) {
+        self.session.track_filter = filter;
+    }
+
+    pub fn sync_session(&mut self, host: &mut MultiViewHost) -> Result<()> {
+        self.session.sync_document(&mut host.doc)?;
+        self.session.playback = host.playback;
+        Ok(())
+    }
+
+    /// Processes pane input and forwards transport changes such as seeks to the host.
+    /// The host publishes any proposed edit with [`MultiViewHost::apply_input_outcome`].
+    /// `TickDt` synchronizes the view without advancing its transport.
+    pub fn handle_input(
+        &mut self,
+        host: &mut MultiViewHost,
+        input: TimelineInput,
+    ) -> PlanResult<InputOutcome> {
+        self.session.playback = host.playback;
+        if matches!(input, TimelineInput::TickDt(_)) {
+            let lease_event = self.session.sync_document(&mut host.doc)?;
+            let playing = host.playback.state == PlayState::Playing;
+            return Ok(InputOutcome {
+                needs_tick: playing,
+                needs_redraw: playing || lease_event.is_some(),
+                lease_event,
+                ..InputOutcome::default()
+            });
+        }
+        let outcome = self.session.handle_input(&mut host.doc, input)?;
+        host.playback = self.session.playback;
+        Ok(outcome)
+    }
+
+    /// Hit-tests against the current document and shared transport.
+    pub fn hit_test_point(
+        &mut self,
+        host: &mut MultiViewHost,
+        point_px: (f32, f32),
+    ) -> Result<HitTarget> {
+        self.sync_session(host)?;
+        self.session.hit_test_point(&host.doc, point_px)
+    }
+
+    /// Synchronizes with the host and rebuilds the pane's reusable projection.
+    pub fn rebuild_snapshot(&mut self, host: &mut MultiViewHost) -> Result<&TimelineViewSnapshot> {
+        self.sync_session(host)?;
+        build_view_snapshot(
+            &mut host.doc,
+            self.session.read_view(),
+            &self.session.viewport,
+            &self.session.overlay_input(),
             &mut self.snapshot,
         )?;
         Ok(&self.snapshot)
@@ -353,6 +707,114 @@ mod tests {
         ws.session_mut().snap_config.enabled_time = false;
         ws.session_mut().snap_config.enabled_value = false;
         (ws, track)
+    }
+
+    #[test]
+    fn controlled_panes_share_one_playback_and_follow_live_curve_commits() {
+        use crate::interaction::{PlayState, TimelineKey};
+
+        let (ws, track) = make_workspace();
+        let viewport = ws.session.viewport;
+        let mut host = MultiViewHost::from_doc(ws.doc);
+        let mut first = host.create_pane(viewport);
+        let mut second = host.create_pane(viewport);
+        assert_ne!(first.session().id(), second.session().id());
+        for pane in [&mut first, &mut second] {
+            pane.session_mut().snap_config.enabled_time = false;
+            pane.session_mut().snap_config.enabled_value = false;
+        }
+
+        let modifiers = Modifiers::default();
+        first
+            .handle_input(
+                &mut host,
+                TimelineInput::KeyDown {
+                    key: TimelineKey::Space,
+                    modifiers,
+                },
+            )
+            .unwrap();
+        assert_eq!(host.playback.state, PlayState::Playing);
+        let dt = TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2));
+        let interval = host.step_playback(0.5).unwrap();
+        assert_eq!((interval.start, interval.delta), (TickReal::ZERO, dt));
+        for pane in [&mut first, &mut second] {
+            let outcome = pane
+                .handle_input(&mut host, TimelineInput::TickDt(dt))
+                .unwrap();
+            assert!(outcome.playback_interval.is_none());
+            assert_eq!(pane.session().playback.playhead, dt);
+            let snapshot = pane.rebuild_snapshot(&mut host).unwrap();
+            assert!((snapshot.playhead_x_px - 100.0).abs() < 0.001);
+        }
+        assert_eq!(host.playback.playhead, dt);
+
+        let start = first.snapshot().dopesheet_keys[0];
+        let pointer_px = (start.x_px + 100.0, start.row_y_px);
+        first
+            .handle_input(
+                &mut host,
+                TimelineInput::PointerDown {
+                    button: PointerButton::Primary,
+                    pointer_px: (start.x_px, start.row_y_px),
+                    modifiers,
+                },
+            )
+            .unwrap();
+        first
+            .handle_input(
+                &mut host,
+                TimelineInput::PointerMove {
+                    pointer_px,
+                    modifiers,
+                },
+            )
+            .unwrap();
+        let a = first.rebuild_snapshot(&mut host).unwrap();
+        let b = second.rebuild_snapshot(&mut host).unwrap();
+        assert_eq!(a.identity, b.identity);
+        let preview_tick = a.dopesheet_keys[0].tick;
+        assert_eq!(preview_tick, Tick(FLICKS_PER_SECOND * 3 / 2));
+        assert_eq!(b.dopesheet_keys[0].tick, preview_tick);
+        assert!(a.dopesheet_keys[0].selected);
+        assert!(!b.dopesheet_keys[0].selected);
+        assert_eq!(
+            host.doc().curve_track(track).unwrap().times()[0],
+            start.tick
+        );
+
+        let mut outcome = first
+            .handle_input(
+                &mut host,
+                TimelineInput::PointerUp {
+                    button: PointerButton::Primary,
+                    pointer_px,
+                    modifiers,
+                },
+            )
+            .unwrap();
+        assert!(outcome.commit_proposal.is_some());
+        assert_eq!(host.history().current_position(), 0);
+        let receipt = host
+            .apply_input_outcome(&mut first, &mut outcome)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.history().current_position(), 1);
+        assert_eq!(
+            host.doc().curve_track(track).unwrap().times()[0],
+            preview_tick
+        );
+        let b = second.rebuild_snapshot(&mut host).unwrap();
+        let identity = b.identity.unwrap();
+        assert_eq!(identity.history_head, receipt.new_head);
+        assert_eq!(identity.read_view, ReadView::Committed);
+        assert_eq!(b.dopesheet_keys[0].tick, preview_tick);
+        assert_eq!(host.playback.playhead, dt);
+        host.jump_history(receipt.new_head, 0).unwrap();
+        assert_eq!(
+            second.rebuild_snapshot(&mut host).unwrap().dopesheet_keys[0].tick,
+            start.tick
+        );
     }
 
     #[test]
@@ -435,7 +897,7 @@ mod tests {
     #[test]
     fn live_reflow_snapshot_projects_reflowed_clips_autosplit_fragments_and_markers_zero_alloc() {
         use crate::PayloadId;
-        use crate::model::{Clip, ClipTrack, Marker, MarkerTrack};
+        use crate::model::{Clip, ClipLoopMode, ClipTrack, Marker, MarkerTrack};
         use crate::nle::{MarkerRipplePolicy, RipplePreviewMode, SpanningClipPolicy};
         use crate::time::{FrameRate, TickRange};
 
@@ -474,18 +936,17 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let spanning = doc
-            .add_clip(
-                track_span,
-                Clip::new(
-                    TickRange::try_new(Tick(0), Tick(600)).unwrap(),
-                    Tick::ZERO,
-                    FrameRate::FPS_24,
-                    PayloadId(3),
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        let mut spanning_clip = Clip::new(
+            TickRange::try_new(Tick(0), Tick(600)).unwrap(),
+            Tick(1040),
+            FrameRate::FPS_24,
+            PayloadId(3),
+        )
+        .unwrap();
+        spanning_clip.available_range = Some(TickRange::try_new(Tick(1000), Tick(200)).unwrap());
+        spanning_clip.warp_phase_offset = Tick(10);
+        spanning_clip.loop_mode = ClipLoopMode::PingPong;
+        let spanning = doc.add_clip(track_span, spanning_clip).unwrap();
         let marker = doc
             .add_marker(
                 track_markers,
@@ -512,6 +973,13 @@ mod tests {
         ws.session_mut().ripple_tracks = alloc::vec![track_main, track_span];
 
         ws.rebuild_snapshot().unwrap();
+        let original = ws
+            .snapshot()
+            .clips
+            .iter()
+            .find(|c| c.clip_id == spanning)
+            .unwrap();
+        let source_before = ws.snapshot().clip_media_segments(original).to_vec();
         let lead_bar = ws
             .snapshot()
             .clips
@@ -574,6 +1042,36 @@ mod tests {
         );
         assert!(span_bars.iter().any(|c| c.clip_id == spanning));
         assert!(span_bars.iter().any(|c| c.clip_id != spanning));
+        let right = *span_bars.iter().find(|c| c.clip_id != spanning).unwrap();
+        let right_id = right.clip_id;
+        assert!(ws.doc().clip(right_id).is_none());
+        let point = (
+            f32::midpoint(right.x0, right.x1),
+            right.row_y + right.height * 0.5,
+        );
+        assert_eq!(
+            ws.session().hit_test_point(ws.doc(), point).unwrap(),
+            HitTarget::ClipBody {
+                track: track_span,
+                clip: right_id
+            }
+        );
+        assert_eq!(
+            (right.payload, right.loop_mode),
+            (PayloadId(3), ClipLoopMode::PingPong)
+        );
+        let live_media = ws.snapshot().clip_media_segments(right).to_vec();
+        let left = span_bars.iter().find(|c| c.clip_id == spanning).unwrap();
+        let left_media = ws.snapshot().clip_media_segments(left);
+        assert_eq!(left_media[0].source_end_tick, Tick(1150).into());
+        let mut expected = source_before;
+        expected[0].x0 = 100.0;
+        expected[0].source_start_tick = Tick(1150).into();
+        for segment in &mut expected {
+            segment.x0 += 100.0;
+            segment.x1 += 100.0;
+        }
+        assert_eq!(live_media, expected);
 
         let live_marker = ws
             .snapshot()
@@ -600,6 +1098,25 @@ mod tests {
         });
         assert_eq!(allocs.count_total, 0);
         assert_eq!(allocs.bytes_total, 0);
+
+        ws.handle_input(TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (start_px.0 + 100.0, start_px.1),
+            modifiers: alt,
+        })
+        .unwrap();
+        assert_eq!(
+            ws.doc().clip(right_id).unwrap().warp_phase_offset,
+            Tick(110)
+        );
+        ws.rebuild_snapshot().unwrap();
+        let right = ws
+            .snapshot()
+            .clips
+            .iter()
+            .find(|c| c.clip_id == right_id)
+            .unwrap();
+        assert_eq!(ws.snapshot().clip_media_segments(right), live_media);
     }
 
     #[test]

@@ -149,7 +149,7 @@ pub(super) struct Marquee {
 impl Marquee {
     pub fn new(
         geometry: Geometry<'_>,
-        selection: &mut SelectionSet,
+        selection: &SelectionSet,
         origin: Point,
         row: Option<TrackId>,
         modifiers: Modifiers,
@@ -164,11 +164,8 @@ impl Marquee {
                 clips += index.clips().len();
             }
         }
-        let baseline = selection.clone();
-        selection.keys.reserve(keys);
-        selection.clips.reserve(clips);
         Self {
-            baseline,
+            baseline: selection.clone(),
             origin,
             row,
             moved: false,
@@ -179,6 +176,11 @@ impl Marquee {
                 ..SelectionSet::default()
             },
         }
+    }
+
+    pub fn reserve_selection(&self, selection: &mut SelectionSet) {
+        selection.keys.reserve(self.hits.keys.capacity());
+        selection.clips.reserve(self.hits.clips.capacity());
     }
 
     pub fn update(
@@ -195,6 +197,10 @@ impl Marquee {
         if !self.moved {
             return rect;
         }
+        let geometry = Geometry {
+            visibility: geometry.visibility.with_selection(&self.baseline),
+            ..geometry
+        };
         self.hits.clear();
         let panes = geometry.viewport.pane_y_ranges();
         let (min, max) = tick_bounds(

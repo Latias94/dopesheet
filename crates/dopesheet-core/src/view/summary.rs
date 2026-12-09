@@ -1,23 +1,26 @@
 use alloc::vec::Vec;
-use core::ops::Range;
+use core::ops::{ControlFlow, Range};
 
 use crate::curve::{Interpolation, QuatInterp};
 use crate::error::{CoreError, Result};
-use crate::id::{KeyId, TrackId};
+use crate::eval::events::visit_clip_media_spans;
+use crate::id::{ClipId, KeyId, TrackId};
 use crate::model::{
-    ClipTimeWarp, ClipTrack, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, TrackFlags,
-    TrackKind, TrackTree,
+    Clip, ClipTimeWarp, ClipTrack, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, TrackFlags,
+    TrackKind,
     preview::{PreviewKey, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickRange, TickReal};
 
 use super::snapshot::{ProjectionInput, TimeWindow, finite_pixel};
 use super::{
-    DensitySpan, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleCrossfade,
-    VisibleKeyMarker, VisibleMarker, VisibleTrackKind, VisibleTrackRow,
+    DensitySpan, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip,
+    VisibleClipMediaSegment, VisibleCrossfade, VisibleKeyMarker, VisibleMarker, VisibleTrackKind,
+    VisibleTrackRow, row_bounds,
 };
 
 const MIN_KEY_GAP_PX: f64 = 3.0;
+const MAX_CLIP_MEDIA_SEGMENTS: usize = 64;
 
 pub(super) fn project(
     doc: &TimelineDoc,
@@ -28,20 +31,15 @@ pub(super) fn project(
 ) -> Result<()> {
     let tree = doc.track_tree();
     let height = viewport.layout.row_height_px;
-    let mut y = f64::from(top) - f64::from(viewport.scroll_y_px);
-    push_tracks(&mut snapshot.scratch_tracks, tree.roots(), 0);
-    while let Some((track_id, depth)) = snapshot.scratch_tracks.pop() {
+    for (index, track) in input.overlay.track_visibility().rows(doc).enumerate() {
+        let (y, end_y) = row_bounds(viewport, top, index);
         if y >= f64::from(bottom) {
             break;
         }
-        let entry = tree
-            .get(track_id)
-            .ok_or(CoreError::InvalidHandle("track"))?;
+        let track_id = track.id;
+        let entry = track.entry;
         let properties = entry.properties();
         let flags = properties.flags;
-        if flags.contains(TrackFlags::HIDDEN) {
-            continue;
-        }
         let kind = match entry.kind() {
             TrackKind::Group => VisibleTrackKind::Group,
             TrackKind::Curve(_) => VisibleTrackKind::Curve,
@@ -52,15 +50,11 @@ pub(super) fn project(
         };
         let collapsed =
             kind == VisibleTrackKind::Group && input.overlay.collapsed_tracks.contains(&track_id);
-        if !collapsed {
-            push_tracks(&mut snapshot.scratch_tracks, entry.children(), depth + 1);
-        }
-        let end_y = y + f64::from(height);
         if end_y > f64::from(top) {
             snapshot.visible_rows.push(VisibleTrackRow {
                 track_id,
                 track_rev: entry.revision(),
-                depth,
+                depth: track.depth,
                 row_y_px: y as f32,
                 height_px: height,
                 kind,
@@ -73,9 +67,7 @@ pub(super) fn project(
                 color_token: track_id.index(),
             });
         }
-        y = end_y;
     }
-    snapshot.scratch_tracks.clear();
 
     for index in 0..snapshot.visible_rows.len() {
         let row = snapshot.visible_rows[index];
@@ -83,7 +75,7 @@ pub(super) fn project(
             .get(row.track_id)
             .ok_or(CoreError::InvalidHandle("track"))?;
         match entry.kind() {
-            TrackKind::Group => project_group(doc, input, row, entry.children(), snapshot)?,
+            TrackKind::Group => project_group(doc, input, row, snapshot)?,
             TrackKind::Clip(track) => project_clips(doc, input, row, track, snapshot)?,
             TrackKind::Marker(track) => {
                 let reflow = input.overlay.live_reflow_markers;
@@ -155,10 +147,6 @@ pub(super) fn project(
         }
     }
     Ok(())
-}
-
-pub(super) fn push_tracks(stack: &mut Vec<(TrackId, usize)>, tracks: &[TrackId], depth: usize) {
-    stack.extend(tracks.iter().rev().map(|&id| (id, depth)));
 }
 
 #[derive(Clone, Copy)]
@@ -337,28 +325,24 @@ fn project_group(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
     row: VisibleTrackRow,
-    children: &[TrackId],
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     snapshot.scratch_ticks.clear();
-    let tree: TrackTree<'_> = doc.track_tree();
-    push_tracks(&mut snapshot.scratch_tracks, children, 0);
-    while let Some((id, _)) = snapshot.scratch_tracks.pop() {
-        let entry = tree.get(id).ok_or(CoreError::InvalidHandle("track"))?;
-        if entry.properties().flags.contains(TrackFlags::HIDDEN) {
-            continue;
-        }
-        push_tracks(&mut snapshot.scratch_tracks, entry.children(), 0);
+    for track in input
+        .overlay
+        .track_visibility()
+        .summary_rows(doc, row.track_id)
+    {
         if let Some(keys) = key_series(
             doc,
             input,
-            id,
-            entry.kind(),
+            track.id,
+            track.entry.kind(),
             &mut snapshot.scratch_key_order,
         )? {
             collect_buckets(
                 input,
-                id,
+                track.id,
                 keys,
                 keys.in_window(input.window),
                 &mut snapshot.scratch_ticks,
@@ -520,7 +504,6 @@ fn emit_density(
     }));
 }
 
-#[allow(clippy::float_cmp)]
 fn project_clips(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
@@ -530,6 +513,13 @@ fn project_clips(
 ) -> Result<()> {
     let window = input.window;
     let reflow = input.overlay.live_reflow_clips;
+    let reflow_data = |id| {
+        input
+            .overlay
+            .live_reflow_clip_data
+            .iter()
+            .find(|clip| clip.id == id)
+    };
     let has_track_reflow = reflow.iter().any(|ghost| ghost.track_id == row.track_id);
     let first = if has_track_reflow {
         0
@@ -538,7 +528,7 @@ fn project_clips(
             .max_end()
             .partition_point(|&end| TickReal::from_tick(end) <= window.min)
     };
-    let mut previous: Option<(&crate::model::Clip, TickRange)> = None;
+    let mut previous: Option<(ClipId, TickRange)> = None;
     for &id in &track.clips()[first..] {
         let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
         let override_range = if has_track_reflow {
@@ -551,53 +541,23 @@ fn project_clips(
         if !has_track_reflow && TickReal::from_tick(clip.start) >= window.max {
             break;
         }
-        let range = override_range.unwrap_or(clip.range()?);
-        let Some((min, max)) = window.intersect(range) else {
-            continue;
-        };
-        let (origin, duration) = clip
-            .available_range
-            .map_or((clip.source_in, clip.duration), |r| {
-                (r.start(), r.duration())
-            });
-        let clip_start = range.start();
-        let source_u = |at: TickReal| -> Result<f32> {
-            let local = at
-                .checked_sub(clip_start.into())
-                .ok_or(CoreError::ArithmeticOverflow)?;
-            let offset = if let ClipTimeWarp::Curve(curve) = clip.time_warp
-                && let ResolvedCurveTrack::Preview(preview) =
-                    doc.resolve_curve_track(curve.track_id(), input.read_view)?
-            {
-                let phase = TickReal::from_tick(clip.warp_phase_offset)
-                    .checked_add(local)
-                    .ok_or(CoreError::ArithmeticOverflow)?;
-                let value = preview
-                    .projected()
-                    .samples()
-                    .held_value_at(phase, preview.default_value());
-                clip.source_in.diff_i128(origin) as f64 + value
-            } else {
-                doc.clip_source_tick_at(id, local)?.diff_f64(origin.into())
-            };
-            Ok((offset / duration.0 as f64).clamp(0.0, 1.0) as f32)
-        };
-        snapshot.clips.push(VisibleClip {
-            clip_id: id,
-            track_id: row.track_id,
-            x0: window.visible_x(min),
-            x1: window.visible_x(max),
-            row_y: row.row_y_px,
-            height: row.height_px,
-            selected: input.overlay.selected_clips.contains(&id),
-            hovered: input.overlay.hovered_clip == Some(id),
-            has_warp: !matches!(clip.time_warp, ClipTimeWarp::Linear(rate) if rate == 1.0),
-            source_uv: (source_u(min)?, source_u(max)?),
+        let preview = override_range.map(|range| {
+            let clip = reflow_data(id).unwrap_or(clip);
+            Clip {
+                start: range.start(),
+                duration: range.duration(),
+                ..clip.clone()
+            }
         });
+        let clip = preview.as_ref().unwrap_or(clip);
+        let range = clip.range()?;
+        if !project_clip(doc, input, row, clip, range, snapshot)? {
+            continue;
+        }
         if let Some((left, left_range)) = previous
             && let Some(overlap) = range.intersection(left_range)
             && let Some((x0, x1)) = window.range_x(overlap)
-            && let Some(edge) = doc.crossfade(row.track_id, left.id, clip.id)
+            && let Some(edge) = doc.crossfade(row.track_id, left, id)
         {
             snapshot.crossfades.push(VisibleCrossfade {
                 transition_id: edge.id,
@@ -610,30 +570,102 @@ fn project_clips(
             });
         }
         if previous.is_none_or(|(_, left_range)| range.end() >= left_range.end()) {
-            previous = Some((clip, range));
+            previous = Some((id, range));
         }
     }
     if has_track_reflow {
         for ghost in reflow {
-            if ghost.track_id != row.track_id || doc.clip(ghost.clip_id).is_some() {
-                continue;
+            if ghost.track_id == row.track_id
+                && doc.clip(ghost.clip_id).is_none()
+                && let Some(clip) = reflow_data(ghost.clip_id)
+            {
+                let clip = Clip {
+                    start: ghost.range.start(),
+                    duration: ghost.range.duration(),
+                    ..clip.clone()
+                };
+                project_clip(doc, input, row, &clip, ghost.range, snapshot)?;
             }
-            let Some((min, max)) = window.intersect(ghost.range) else {
-                continue;
-            };
-            snapshot.clips.push(VisibleClip {
-                clip_id: ghost.clip_id,
-                track_id: row.track_id,
-                x0: window.visible_x(min),
-                x1: window.visible_x(max),
-                row_y: row.row_y_px,
-                height: row.height_px,
-                selected: input.overlay.selected_clips.contains(&ghost.clip_id),
-                hovered: input.overlay.hovered_clip == Some(ghost.clip_id),
-                has_warp: false,
-                source_uv: (0.0, 1.0),
-            });
         }
     }
     Ok(())
+}
+
+#[allow(clippy::float_cmp)]
+fn project_clip(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    clip: &Clip,
+    range: TickRange,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<bool> {
+    let window = input.window;
+    let Some((min, max)) = window.intersect(range) else {
+        return Ok(false);
+    };
+    let warp = match clip.time_warp {
+        ClipTimeWarp::Linear(_) => None,
+        ClipTimeWarp::Curve(reference) => {
+            let track = doc.resolve_curve_track(reference.track_id(), input.read_view)?;
+            Some((track.samples(), track.default_value()))
+        }
+    };
+    let (origin, duration) = clip
+        .available_range
+        .map_or((clip.source_in, clip.duration), |r| {
+            (r.start(), r.duration())
+        });
+    let local = |at: TickReal| {
+        at.checked_sub(clip.start.into())
+            .ok_or(CoreError::ArithmeticOverflow)
+    };
+    let local_window = [local(min)?, local(max)?];
+    let source_u = |at| -> Result<f32> {
+        let offset = clip
+            .source_tick_at_samples(at, warp)?
+            .diff_f64(origin.into());
+        Ok((offset / duration.0 as f64).clamp(0.0, 1.0) as f32)
+    };
+    let source_uv = (source_u(local_window[0])?, source_u(local_window[1])?);
+
+    let segments = &mut snapshot.clip_media_segments;
+    let media_segment_start = segments.len();
+    visit_clip_media_spans(
+        clip,
+        warp,
+        local_window,
+        |[start, end], [source_start_tick, source_end_tick], lap| {
+            segments.push(VisibleClipMediaSegment {
+                x0: window.visible_x(start),
+                x1: window.visible_x(end),
+                source_start_tick,
+                source_end_tick,
+                lap,
+                reversed: source_end_tick < source_start_tick,
+            });
+            if segments.len() - media_segment_start == MAX_CLIP_MEDIA_SEGMENTS {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )?;
+    snapshot.clips.push(VisibleClip {
+        clip_id: clip.id,
+        track_id: row.track_id,
+        payload: clip.payload,
+        loop_mode: clip.loop_mode,
+        x0: window.visible_x(min),
+        x1: window.visible_x(max),
+        row_y: row.row_y_px,
+        height: row.height_px,
+        selected: input.overlay.selected_clips.contains(&clip.id),
+        hovered: input.overlay.hovered_clip == Some(clip.id),
+        has_warp: !matches!(clip.time_warp, ClipTimeWarp::Linear(rate) if rate == 1.0),
+        source_uv,
+        media_segment_start,
+        media_segment_len: segments.len() - media_segment_start,
+    });
+    Ok(true)
 }

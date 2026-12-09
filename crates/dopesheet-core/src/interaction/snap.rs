@@ -241,7 +241,7 @@ impl Search {
             doc,
             viewport: context.viewport,
             view: context.read_view,
-            collapsed: &[],
+            visibility: crate::view::TrackVisibility::default(),
         };
         let exclusions = context.exclusions;
         let spread = libm::ceil(self.sticky_radius / self.px_per_tick);

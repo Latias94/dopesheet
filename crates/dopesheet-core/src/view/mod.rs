@@ -6,17 +6,20 @@ pub mod viewport;
 mod bezier_clip;
 mod graph;
 mod m4;
+mod rows;
 mod snapshot;
 mod summary;
 
 pub(crate) use graph::curve_normalization_bounds;
 pub use m4::DENSE_SPANS_PER_PX;
+pub use rows::TrackFilter;
+pub(crate) use rows::{TrackVisibility, row_bounds};
 pub use snapshot::{
     DensitySpan, SnapshotIdentity, SummaryKeyMarker, TangentSide, TimelineViewSnapshot,
-    TrackNormalizationRange, VisibleClip, VisibleCrossfade, VisibleCurveSegment, VisibleGraphKey,
-    VisibleKeyMarker, VisibleM4Strip, VisibleMarker, VisibleRetimeCage, VisibleRippleGhost,
-    VisibleSnapGuide, VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow, YAxisInfo,
-    build_view_snapshot,
+    TrackNormalizationRange, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade,
+    VisibleCurveSegment, VisibleGraphKey, VisibleKeyMarker, VisibleM4Strip, VisibleMarker,
+    VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle,
+    VisibleTrackKind, VisibleTrackRow, YAxisInfo, build_view_snapshot,
 };
 pub use viewport::{
     PaneYRanges, RetimeCageBounds, RippleGhostClip, RowLayoutConfig, SelectionRectPx, SnapGuide,

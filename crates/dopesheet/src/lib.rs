@@ -6,7 +6,7 @@
 
 pub use dopesheet_core::*;
 
-#[cfg(any(feature = "otio", feature = "gltf"))]
+#[cfg(any(feature = "edit", feature = "gltf"))]
 extern crate alloc;
 
 #[cfg(feature = "gltf")]
@@ -16,10 +16,13 @@ pub mod gltf;
 pub mod otio;
 
 #[cfg(feature = "edit")]
+pub mod format;
+
+#[cfg(feature = "edit")]
 pub mod workspace;
 
 #[cfg(feature = "edit")]
-pub use workspace::DopesheetWorkspace;
+pub use workspace::{DopesheetWorkspace, MultiViewHost, TimelinePaneView};
 
 #[cfg(test)]
 mod tests {

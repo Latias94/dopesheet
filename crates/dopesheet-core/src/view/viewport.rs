@@ -3,8 +3,12 @@
 
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
+use crate::interaction::SelectionSet;
+use crate::model::Clip;
 use crate::time::ruler::RulerMode;
 use crate::time::{FLICKS_PER_SECOND, Tick, TickRange, TickReal};
+
+use super::{TrackFilter, TrackVisibility};
 
 /// Active visual editing layout for a timeline view.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -108,6 +112,18 @@ impl Viewport2D {
         self.time_min
             .checked_add(delta)
             .ok_or(CoreError::ArithmeticOverflow)
+    }
+
+    pub(crate) fn validate_layout(&self) -> Result<()> {
+        if !self.layout.row_height_px.is_finite()
+            || self.layout.row_height_px <= 0.0
+            || !self.layout.ruler_height_px.is_finite()
+            || self.layout.ruler_height_px < 0.0
+            || matches!(self.mode, ViewMode::Split { split_ratio, .. } if !split_ratio.is_finite())
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("view layout"));
+        }
+        Ok(())
     }
 
     /// Logical pixels per canonical tick (`width_px / time_spanned`).
@@ -325,6 +341,9 @@ pub struct RippleGhostClip {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewOverlayInput<'a> {
     pub collapsed_tracks: &'a [TrackId],
+    pub track_filter: Option<&'a TrackFilter>,
+    /// Optionally freezes the selection used by `selected_only` during a marquee gesture.
+    pub track_filter_selection: Option<&'a SelectionSet>,
     pub selected_tracks: &'a [TrackId],
     pub selected_keys: &'a [(TrackId, KeyId)],
     pub selected_clips: &'a [ClipId],
@@ -339,6 +358,8 @@ pub struct ViewOverlayInput<'a> {
     pub ripple_ghosts: &'a [RippleGhostClip],
     /// Live-reflowed clip ranges (including planned `AutoSplit` fragments) for `RipplePreviewMode::LiveReflow`.
     pub live_reflow_clips: &'a [RippleGhostClip],
+    /// Source maps for the live reflow placements, including fragments absent from the document.
+    pub live_reflow_clip_data: &'a [Clip],
     /// Live-reflowed marker ranges for `RipplePreviewMode::LiveReflow`.
     pub live_reflow_markers: &'a [(MarkerId, TickRange)],
     /// Locked vertical extremum `(min_v, max_v)` captured during an active Graph Editor handle drag.
@@ -348,7 +369,20 @@ pub struct ViewOverlayInput<'a> {
     pub track_extremum_locks: &'a [(TrackId, f64, f64)],
 }
 
-impl ViewOverlayInput<'_> {
+impl<'a> ViewOverlayInput<'a> {
+    pub(crate) fn track_visibility(self) -> TrackVisibility<'a> {
+        let visibility = TrackVisibility {
+            collapsed: self.collapsed_tracks,
+            filter: self.track_filter.filter(|filter| filter.is_active()),
+            selected_tracks: self.selected_tracks,
+            selected_keys: self.selected_keys,
+            selected_clips: self.selected_clips,
+            selected_markers: self.selected_markers,
+        };
+        self.track_filter_selection
+            .map_or(visibility, |selection| visibility.with_selection(selection))
+    }
+
     /// Looks up a per-track vertical extremum lock for `track`, if present.
     #[inline]
     pub fn track_extremum_lock(&self, track: TrackId) -> Option<(f64, f64)> {

@@ -43,6 +43,169 @@ fn groups(doc: &mut TimelineDoc) -> (TrackId, TrackId) {
 }
 
 #[test]
+fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
+    let mut doc = TimelineDoc::new(DocId(100));
+    let left = doc.add_track(None, TrackKind::Group).unwrap();
+    let right = doc.add_track(None, TrackKind::Group).unwrap();
+    let [first_left, second_left, moved] =
+        [(); 3].map(|()| doc.add_track(Some(left), TrackKind::Group).unwrap());
+    let [first_right, anchor_right] =
+        [(); 2].map(|()| doc.add_track(Some(right), TrackKind::Group).unwrap());
+
+    let initial_head = doc.history_head();
+    doc.move_track(second_left, Some(left), Some(moved))
+        .unwrap();
+    doc.move_track(moved, Some(left), None).unwrap();
+    assert_eq!(doc.history_head(), initial_head);
+
+    for (track, parent, anchor) in [
+        (left, Some(first_left), None),
+        (first_left, Some(left), Some(first_left)),
+        (first_left, Some(right), Some(second_left)),
+        (first_left, Some(first_left), None),
+    ] {
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::MoveTrack {
+                track,
+                parent,
+                insert_before: anchor,
+            }],
+        );
+        assert!(matches!(
+            apply_delta(&mut doc, &delta),
+            Err(CoreError::EditRejected(_))
+        ));
+        assert_eq!(doc.history_head(), initial_head);
+    }
+
+    let mut history = HistoryStack::default();
+    for (track, parent, insert_before) in [
+        (moved, Some(left), Some(first_left)),
+        (moved, Some(right), Some(anchor_right)),
+        (first_right, Some(right), None),
+        (right, None, Some(left)),
+    ] {
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::MoveTrack {
+                track,
+                parent,
+                insert_before,
+            }],
+        );
+        history.record(apply_delta(&mut doc, &delta).unwrap(), "Move track");
+    }
+    assert_eq!(doc.root_tracks(), &[right, left]);
+    assert_eq!(doc.children_of(left).unwrap(), &[first_left, second_left]);
+    assert_eq!(
+        doc.children_of(right).unwrap(),
+        &[moved, anchor_right, first_right]
+    );
+    assert_eq!(doc.track(moved).unwrap().parent(), Some(right));
+
+    history.jump_to(&mut doc, initial_head, 0).unwrap_err();
+    let head = doc.history_head();
+    assert_eq!(history.jump_to(&mut doc, head, 1).unwrap().len(), 3);
+    assert_eq!(doc.root_tracks(), &[left, right]);
+    assert_eq!(
+        doc.children_of(left).unwrap(),
+        &[moved, first_left, second_left]
+    );
+    assert_eq!(
+        doc.children_of(right).unwrap(),
+        &[first_right, anchor_right]
+    );
+    assert_eq!(doc.track(moved).unwrap().parent(), Some(left));
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(
+        doc.children_of(left).unwrap(),
+        &[first_left, second_left, moved]
+    );
+    let head = doc.history_head();
+    assert_eq!(history.jump_to(&mut doc, head, 4).unwrap().len(), 4);
+    assert_eq!(doc.root_tracks(), &[right, left]);
+    assert_eq!(doc.children_of(left).unwrap(), &[first_left, second_left]);
+    assert_eq!(
+        doc.children_of(right).unwrap(),
+        &[moved, anchor_right, first_right]
+    );
+    assert_eq!(doc.track(moved).unwrap().parent(), Some(right));
+}
+
+#[test]
+fn history_entries_and_jumps_use_the_current_publication_head() {
+    let mut doc = TimelineDoc::new(DocId(101));
+    let mut history = HistoryStack::new(3);
+    assert_eq!(history.current_head(), None);
+    assert_eq!(history.entries(), []);
+    for label in ["evicted", "first", "second", "third"] {
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::AddTrack {
+                parent: None,
+                kind: TrackKind::Group,
+            }],
+        );
+        history.record(apply_delta(&mut doc, &delta).unwrap(), label);
+    }
+    let head = doc.history_head();
+    let receipts = history.jump_to(&mut doc, head, 1).unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].old_head, head);
+    assert_eq!(receipts[0].new_head, receipts[1].old_head);
+    let head = doc.history_head();
+    assert_eq!(history.current_head(), Some((doc.doc_id(), head)));
+    assert_eq!(
+        (
+            history.current_position(),
+            history.undo_len(),
+            history.redo_len()
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        history.entries(),
+        [
+            HistoryEntrySummary {
+                position: 1,
+                label: "first",
+                applied: true
+            },
+            HistoryEntrySummary {
+                position: 2,
+                label: "second",
+                applied: false
+            },
+            HistoryEntrySummary {
+                position: 3,
+                label: "third",
+                applied: false
+            },
+        ]
+    );
+    assert_eq!(history.jump_to(&mut doc, head, 1).unwrap(), []);
+    assert!(matches!(
+        history.jump_to(&mut doc, head, 4),
+        Err(CoreError::EditRejected(_))
+    ));
+    assert_eq!(history.jump_to(&mut doc, head, 3).unwrap().len(), 2);
+    assert_eq!(doc.root_tracks().len(), 4);
+    let clicked_head = doc.history_head();
+    doc.add_track(None, TrackKind::Group).unwrap();
+    let actual = doc.history_head();
+    assert!(
+        matches!(history.jump_to(&mut doc, clicked_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual: found }) if expected == actual && found == clicked_head)
+    );
+    assert!(matches!(
+        history.jump_to(&mut doc, actual, 0),
+        Err(CoreError::HistoryHeadMismatch { .. })
+    ));
+    assert_eq!(history.current_position(), 3);
+    assert_eq!(doc.root_tracks().len(), 5);
+}
+
+#[test]
 fn fresh_heads_reject_foreign_and_branched_edits() {
     let mut doc = TimelineDoc::new(DocId(7));
     let track = curve(&mut doc);

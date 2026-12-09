@@ -7,6 +7,8 @@ use crate::model::{DiscreteTrack, TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange, TickReal};
 
 mod warp;
+#[cfg(feature = "edit")]
+pub(crate) use warp::visit_clip_media_spans;
 pub(super) use warp::{ClipSourceMap, SourceTime};
 pub use warp::{sample_warped_clip_events, visit_warped_clip_events};
 
