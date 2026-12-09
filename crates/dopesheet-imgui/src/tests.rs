@@ -17,6 +17,10 @@ use crate::{
     format_axis_value, format_playhead_readout, format_ruler_tick,
 };
 
+mod pro;
+
+static IMGUI_CONTEXT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn demo_timebase() -> Timebase {
     let tempo_map = TempoMap::try_new(
         FLICKS_PER_SECOND,
@@ -235,6 +239,9 @@ fn headless_imgui_context_renders_timeline_widget_and_curve_field() {
     let mut widget = TimelineWidget::new();
     let mut curve_field = CurveField::new(DocId(8), CurvePreset::EaseInOut).unwrap();
 
+    let _context = IMGUI_CONTEXT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut ctx = Context::create();
     ctx.set_ini_filename(None::<String>).unwrap();
     {

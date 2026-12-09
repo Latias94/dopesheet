@@ -11,6 +11,7 @@ use dopesheet::view::{
 use dopesheet::{DocId, DopesheetWorkspace, TrackId};
 
 use crate::draw::Canvas;
+use crate::view_access::ViewAccess;
 use crate::{TimelineTheme, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
 
 const START: Tick = Tick::ZERO;
@@ -217,9 +218,10 @@ impl CurveField {
             };
             self.editor.show_canvas(
                 ui,
-                &mut self.ws,
+                &mut ViewAccess::Workspace(&mut self.ws),
                 config.editor_size,
                 &theme,
+                None,
                 &mut TimelineWidgetOutput::default(),
             )?;
             true

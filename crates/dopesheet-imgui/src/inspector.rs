@@ -1,0 +1,410 @@
+use dear_imgui_rs::{DragFlags, Id, NumericFormat, Ui};
+use dopesheet::curve::{Interpolation, TangentMode};
+use dopesheet::error::{CoreError, Result};
+use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc, TrackKind};
+use dopesheet::time::Tick;
+use dopesheet::transaction::{EditDelta, EditOp};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, TimelinePaneView, TrackId};
+
+use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
+use crate::view_access::{DocumentStamp, ViewAccess, unlocked_track};
+
+/// One authored field of a scalar key. Horizontal handles are expressed in ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyFieldEdit {
+    Tick(Tick),
+    Value(f64),
+    InDt(f64),
+    InDv(f64),
+    OutDt(f64),
+    OutDv(f64),
+    PreValue(Option<f64>),
+    Interpolation(Interpolation),
+    TangentMode(TangentMode),
+}
+
+/// One authored field of a clip. Use `ConvertToLinear` to replace a curve warp explicitly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipFieldEdit {
+    Start(Tick),
+    Duration(Tick),
+    SourceIn(Tick),
+    LoopMode(ClipLoopMode),
+    FadeIn(Tick),
+    FadeOut(Tick),
+    LinearSpeed(f64),
+    ConvertToLinear,
+}
+
+/// Reads the canonical key, replaces one field and records one undo entry if it changed.
+pub fn apply_key_field_edit(
+    ws: &mut DopesheetWorkspace,
+    track: TrackId,
+    id: KeyId,
+    edit: KeyFieldEdit,
+) -> Result<bool> {
+    apply_key(&mut ViewAccess::Workspace(ws), track, id, edit)
+}
+
+/// Reads the canonical clip, replaces one field and records one undo entry if it changed.
+pub fn apply_clip_field_edit(
+    ws: &mut DopesheetWorkspace,
+    id: ClipId,
+    edit: ClipFieldEdit,
+) -> Result<bool> {
+    apply_clip(&mut ViewAccess::Workspace(ws), id, edit)
+}
+
+fn apply_key(
+    view: &mut ViewAccess<'_>,
+    track: TrackId,
+    id: KeyId,
+    edit: KeyFieldEdit,
+) -> Result<bool> {
+    let doc = view.doc();
+    unlocked_track(doc, track)?;
+    let original = doc
+        .curve_track(track)?
+        .key(id)
+        .ok_or(CoreError::InvalidHandle("inspector key"))?;
+    let mut key = original;
+    match edit {
+        KeyFieldEdit::Tick(value) => key.tick = value,
+        KeyFieldEdit::Value(value) => key.value = value,
+        KeyFieldEdit::InDt(value) => key.tangent.in_dt = value,
+        KeyFieldEdit::InDv(value) => key.tangent.in_dv = value,
+        KeyFieldEdit::OutDt(value) => key.tangent.out_dt = value,
+        KeyFieldEdit::OutDv(value) => key.tangent.out_dv = value,
+        KeyFieldEdit::PreValue(value) => key.pre_value = value,
+        KeyFieldEdit::Interpolation(value) => key.tangent.interpolation = value,
+        KeyFieldEdit::TangentMode(value) => key.tangent.tangent_mode = value,
+    }
+    if key == original {
+        return Ok(false);
+    }
+    let delta = EditDelta::new(doc, vec![EditOp::UpdateCurveKey { track, id, key }]);
+    view.apply_edit(&delta, "Edit key field")?;
+    Ok(true)
+}
+
+fn apply_clip(view: &mut ViewAccess<'_>, id: ClipId, edit: ClipFieldEdit) -> Result<bool> {
+    let doc = view.doc();
+    let track = clip_track(doc, id).ok_or(CoreError::InvalidHandle("inspector clip track"))?;
+    unlocked_track(doc, track)?;
+    let mut clip = doc
+        .clip(id)
+        .ok_or(CoreError::InvalidHandle("inspector clip"))?
+        .clone();
+    let changed = match edit {
+        ClipFieldEdit::Start(value) => replace_field(&mut clip.start, value),
+        ClipFieldEdit::Duration(value) => replace_field(&mut clip.duration, value),
+        ClipFieldEdit::SourceIn(value) => replace_field(&mut clip.source_in, value),
+        ClipFieldEdit::LoopMode(value) => replace_field(&mut clip.loop_mode, value),
+        ClipFieldEdit::FadeIn(value) => replace_field(&mut clip.fade_in, value),
+        ClipFieldEdit::FadeOut(value) => replace_field(&mut clip.fade_out, value),
+        ClipFieldEdit::LinearSpeed(speed) => {
+            let ClipTimeWarp::Linear(value) = &mut clip.time_warp else {
+                return Err(CoreError::EditRejected(
+                    "convert the curve warp before editing speed",
+                ));
+            };
+            replace_field(value, speed)
+        }
+        ClipFieldEdit::ConvertToLinear => {
+            if !matches!(clip.time_warp, ClipTimeWarp::Curve(_)) {
+                return Ok(false);
+            }
+            replace_field(&mut clip.time_warp, ClipTimeWarp::Linear(1.0))
+        }
+    };
+    if !changed {
+        return Ok(false);
+    }
+    let delta = EditDelta::new(doc, vec![EditOp::ReplaceClip { track, id, clip }]);
+    view.apply_edit(&delta, "Edit clip field")?;
+    Ok(true)
+}
+
+fn clip_track(doc: &TimelineDoc, clip: ClipId) -> Option<TrackId> {
+    doc.tracks().find_map(|(track, entry)| match entry.kind() {
+        TrackKind::Clip(clips) if clips.clips().contains(&clip) => Some(track),
+        _ => None,
+    })
+}
+
+fn replace_field<T: PartialEq>(field: &mut T, value: T) -> bool {
+    let changed = *field != value;
+    *field = value;
+    changed
+}
+
+/// Shows authored fields for the first selected scalar key and first selected clip.
+/// Keep an instance per view so an active numeric input can retain its draft across frames.
+#[derive(Debug, Default)]
+pub struct TimelineInspector {
+    pending: Option<NumericDraft>,
+}
+
+impl TimelineInspector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Renders the inspector and returns whether a field committed into workspace history.
+    pub fn show(&mut self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
+        self.show_view(ui, id, &mut ViewAccess::Workspace(ws))
+    }
+
+    /// Renders the inspector for a pane selection and commits through the shared host history.
+    pub fn show_pane(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        host: &mut MultiViewHost,
+        pane: &mut TimelinePaneView,
+    ) -> Result<bool> {
+        self.show_view(ui, id, &mut ViewAccess::Pane(host, pane))
+    }
+
+    fn show_view(&mut self, ui: &Ui, id: &str, view: &mut ViewAccess<'_>) -> Result<bool> {
+        let _scope = ui.push_id(id);
+        let _width = ui.push_item_width((ui.content_region_avail()[0] * 0.56).max(1.0));
+        let doc = view.doc();
+        let stamp = DocumentStamp::new(doc);
+        let selection = &view.session().selection;
+        let key = selection
+            .keys
+            .iter()
+            .find_map(|&(track, id)| Some((track, id, doc.curve_track(track).ok()?.key(id)?)));
+        let clip = selection
+            .clips
+            .iter()
+            .find_map(|&id| Some((clip_track(doc, id)?, doc.clip(id)?)));
+        let mut fields = NumericFields {
+            ui,
+            stamp,
+            previous: self.pending.take().filter(|draft| draft.stamp == stamp),
+            next: None,
+        };
+        let key_edit = key.and_then(|(track, id, key)| {
+            let _track_slot = ui.push_id(track.index() as i32);
+            let _track_generation = ui.push_id(track.generation() as i32);
+            let _key_slot = ui.push_id(id.index() as i32);
+            let _key_generation = ui.push_id(id.generation() as i32);
+            ui.text("Curve Key");
+            let _disabled = ui.begin_disabled_with_cond(unlocked_track(doc, track).is_err());
+            draw_key_fields(&mut fields, key).map(|edit| (track, id, edit))
+        });
+        let clip_edit = clip.and_then(|(track, clip)| {
+            let _clip = ui.push_id("clip");
+            let _slot = ui.push_id(clip.id.index() as i32);
+            let _generation = ui.push_id(clip.id.generation() as i32);
+            ui.text("Clip");
+            let _disabled = ui.begin_disabled_with_cond(unlocked_track(doc, track).is_err());
+            draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
+        });
+        if key.is_none() && clip.is_none() {
+            ui.text_disabled("Select a curve key or clip.");
+        }
+
+        let mut changed = false;
+        if let Some((track, id, edit)) = key_edit {
+            changed |= apply_key(view, track, id, edit)?;
+        }
+        if let Some((id, edit)) = clip_edit {
+            changed |= apply_clip(view, id, edit)?;
+        }
+        // A new field can gain focus in the same frame an earlier field commits.
+        self.pending = fields.next.map(|draft| NumericDraft {
+            stamp: DocumentStamp::new(view.doc()),
+            ..draft
+        });
+        Ok(changed)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NumericDraft {
+    id: Id,
+    stamp: DocumentStamp,
+    value: Number,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Number {
+    Integer(i64),
+    Float(f64),
+}
+
+struct NumericFields<'a> {
+    ui: &'a Ui,
+    stamp: DocumentStamp,
+    previous: Option<NumericDraft>,
+    next: Option<NumericDraft>,
+}
+
+impl NumericFields<'_> {
+    fn tick(&mut self, label: &str, value: Tick) -> Option<Tick> {
+        match self.number(label, Number::Integer(value.0), 0.0)? {
+            Number::Integer(value) => Some(Tick(value)),
+            Number::Float(_) => None,
+        }
+    }
+
+    fn float(&mut self, label: &str, value: f64, speed: f32) -> Option<f64> {
+        match self.number(label, Number::Float(value), speed)? {
+            Number::Float(value) => Some(value),
+            Number::Integer(_) => None,
+        }
+    }
+
+    fn number(&mut self, label: &str, canonical: Number, speed: f32) -> Option<Number> {
+        let ui = self.ui;
+        let id = ui.get_id(label);
+        let previous = self.previous.filter(|draft| draft.id == id);
+        let mut value = previous.map_or(canonical, |draft| draft.value);
+        match &mut value {
+            Number::Integer(value) => ui.input_scalar(label, value).build(),
+            Number::Float(value) => {
+                let drag = ui
+                    .drag_config(label)
+                    .speed(speed)
+                    .flags(DragFlags::NO_ROUND_TO_FORMAT);
+                match NumericFormat::new("%.9g") {
+                    Ok(format) => drag.display_format(format).build(ui, value),
+                    Err(_) => drag.build(ui, value),
+                }
+            }
+        };
+        let began = ui.is_item_activated();
+        if began || previous.is_some() {
+            if ui.is_item_deactivated_after_edit() {
+                return Some(value);
+            }
+            if ui.is_item_active() {
+                self.next = Some(NumericDraft {
+                    id,
+                    stamp: self.stamp,
+                    value,
+                });
+            }
+        }
+        None
+    }
+}
+
+fn draw_key_fields(fields: &mut NumericFields<'_>, key: CurveKey) -> Option<KeyFieldEdit> {
+    use KeyFieldEdit as Edit;
+    let ui = fields.ui;
+    let mut edit = fields.tick("Tick", key.tick).map(Edit::Tick);
+    for (label, value, speed, field) in [
+        ("Value", key.value, 0.01, Edit::Value as fn(f64) -> Edit),
+        ("In dt (ticks)", key.tangent.in_dt, 1_000_000.0, Edit::InDt),
+        ("In dv", key.tangent.in_dv, 0.01, Edit::InDv),
+        (
+            "Out dt (ticks)",
+            key.tangent.out_dt,
+            1_000_000.0,
+            Edit::OutDt,
+        ),
+        ("Out dv", key.tangent.out_dv, 0.01, Edit::OutDv),
+    ] {
+        edit = fields.float(label, value, speed).map(field).or(edit);
+    }
+    if let Some(value) = key.pre_value {
+        edit = fields
+            .float("Pre-value", value, 0.01)
+            .map(|value| Edit::PreValue(Some(value)))
+            .or(edit);
+    }
+    let mut has_pre_value = key.pre_value.is_some();
+    if ui.checkbox("Separate incoming value", &mut has_pre_value) {
+        edit = Some(Edit::PreValue(has_pre_value.then_some(key.value)));
+    }
+    let interp = key.tangent.interpolation;
+    let custom;
+    let fallback = if let Interpolation::Easing(spec) = interp {
+        custom = format!("{:?} {:?}", spec.kind, spec.dir);
+        &custom
+    } else {
+        ""
+    };
+    edit = choice(ui, "Interpolation", interp, &INTERPOLATIONS, fallback)
+        .map(Edit::Interpolation)
+        .or(edit);
+    choice(ui, "Tangent", key.tangent.tangent_mode, &TANGENT_MODES, "")
+        .map(Edit::TangentMode)
+        .or(edit)
+}
+
+fn draw_clip_fields(
+    fields: &mut NumericFields<'_>,
+    doc: &TimelineDoc,
+    clip: &Clip,
+) -> Option<ClipFieldEdit> {
+    use ClipFieldEdit as Edit;
+    let ui = fields.ui;
+    let mut edit = None;
+    for (label, value, field) in [
+        ("Start (ticks)", clip.start, Edit::Start as fn(Tick) -> Edit),
+        ("Duration", clip.duration, Edit::Duration),
+        ("Source in", clip.source_in, Edit::SourceIn),
+        ("Fade in", clip.fade_in, Edit::FadeIn),
+        ("Fade out", clip.fade_out, Edit::FadeOut),
+    ] {
+        edit = fields.tick(label, value).map(field).or(edit);
+    }
+    edit = choice(
+        ui,
+        "Loop mode",
+        clip.loop_mode,
+        &[
+            ("Clamp", ClipLoopMode::Clamp),
+            ("Loop", ClipLoopMode::Loop),
+            ("Ping-Pong", ClipLoopMode::PingPong),
+        ],
+        "",
+    )
+    .map(Edit::LoopMode)
+    .or(edit);
+    match clip.time_warp {
+        ClipTimeWarp::Linear(speed) => fields
+            .float("Speed (x)", speed, 0.01)
+            .map(Edit::LinearSpeed)
+            .or(edit),
+        ClipTimeWarp::Curve(reference) => {
+            let track = reference.track_id();
+            let name = doc
+                .track(track)
+                .map_or("", |entry| entry.properties().name.as_str());
+            ui.text_wrapped(format!("Warp curve  {name} [{track:?}]"));
+            if ui.button("Convert to Linear (1.0x)") {
+                edit = Some(Edit::ConvertToLinear);
+            }
+            edit
+        }
+    }
+}
+
+fn choice<T: Copy + PartialEq>(
+    ui: &Ui,
+    label: &str,
+    current: T,
+    options: &[(&str, T)],
+    fallback: &str,
+) -> Option<T> {
+    let preview = options
+        .iter()
+        .find_map(|&(name, value)| (value == current).then_some(name));
+    let _combo = ui.begin_combo(label, preview.unwrap_or(fallback))?;
+    for &(name, value) in options {
+        if ui
+            .selectable_config(name)
+            .selected(value == current)
+            .build()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
