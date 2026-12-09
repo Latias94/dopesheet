@@ -29,10 +29,12 @@ std = ["dopesheet-core/std"]
 serde = ["dopesheet-core/serde", "dep:serde"]
 gltf = ["eval", "serde", "dep:serde_json"]
 otio = ["edit", "serde", "dep:serde_json"]
+parallel = ["eval", "std", "dep:rayon"]
 
 [dependencies]
 dopesheet-core.workspace = true
 libm = { workspace = true, optional = true }
+rayon = { version = "1.10", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["arbitrary_precision"] }
 
