@@ -6,8 +6,11 @@
 
 pub use dopesheet_core::*;
 
-#[cfg(feature = "otio")]
+#[cfg(any(feature = "otio", feature = "gltf"))]
 extern crate alloc;
+
+#[cfg(feature = "gltf")]
+pub mod gltf;
 
 #[cfg(feature = "otio")]
 pub mod otio;
