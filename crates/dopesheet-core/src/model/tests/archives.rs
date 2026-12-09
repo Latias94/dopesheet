@@ -296,6 +296,7 @@ fn v02_archive_roundtrip_preserves_modifier_loop_and_hermite_schema() {
         .add_track(None, TrackKind::Clip(ClipTrack::default()))
         .unwrap();
     let mut repeating = clip(0, 10);
+    repeating.available_range = Some(TickRange::try_new(Tick::ZERO, Tick(10)).unwrap());
     repeating.loop_mode = ClipLoopMode::PingPong;
     let repeating = doc.add_clip(clips, repeating).unwrap();
 
