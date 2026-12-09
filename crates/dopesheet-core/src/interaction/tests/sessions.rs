@@ -23,6 +23,73 @@ fn lock(doc: &mut TimelineDoc, track: TrackId) {
 }
 
 #[test]
+fn filtered_snapshot_hit_and_marquee_share_the_same_rows_without_allocating() {
+    use crate::view::{TimelineViewSnapshot, TrackFilter, build_view_snapshot};
+
+    let mut doc = setup(80);
+    let [_, (second, _), _, (fourth, [fourth_key])] = ["Other A", "SHOW B", "Other C", "Show D"]
+        .map(|name| {
+            let (track, ids) = add_curve(&mut doc, None, [key(100, 1.0)]);
+            doc.set_track_properties(
+                track,
+                TrackProperties {
+                    name: name.into(),
+                    ..TrackProperties::default()
+                },
+            )
+            .unwrap();
+            (track, ids)
+        });
+    let mut view = session(1);
+    view.track_filter = TrackFilter {
+        name_query: "sHoW".into(),
+        animated_only: true,
+        selected_only: true,
+    };
+    view.selection.tracks.extend([second, fourth]);
+    let mut snapshot = TimelineViewSnapshot::default();
+    let rebuild =
+        |doc: &mut TimelineDoc, view: &TimelineSession, snapshot: &mut TimelineViewSnapshot| {
+            build_view_snapshot(
+                doc,
+                view.read_view(),
+                &view.viewport,
+                &view.overlay_input(),
+                snapshot,
+            )
+            .unwrap();
+        };
+    rebuild(&mut doc, &view, &mut snapshot);
+    let allocs = allocation_counter::measure(|| {
+        for _ in 0..8 {
+            rebuild(&mut doc, &view, &mut snapshot);
+        }
+    });
+    assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+    assert_eq!(
+        snapshot
+            .visible_rows
+            .iter()
+            .map(|row| row.track_id)
+            .collect::<Vec<_>>(),
+        [second, fourth]
+    );
+    let marker = snapshot.dopesheet_keys[1];
+    let y = marker.row_y_px;
+    assert!(
+        matches!(view.hit_test_point(&doc, (marker.x_px, y)).unwrap(), HitTarget::Key { track, keys } if track == fourth && keys.primary == fourth_key)
+    );
+    view.handle_input(&mut doc, down((80.0, y - 4.0), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((120.0, y + 4.0)))
+        .unwrap();
+    rebuild(&mut doc, &view, &mut snapshot);
+    assert_eq!(snapshot.visible_rows[1].track_id, fourth);
+    view.handle_input(&mut doc, up((125.0, y + 4.0))).unwrap();
+    assert_eq!(view.selection.keys, [(fourth, fourth_key)]);
+}
+
+#[test]
 fn cancel_leaves_committed_bytes_and_history_unchanged() {
     let mut doc = setup(10);
     let original = key(100, 1.0);

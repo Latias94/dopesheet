@@ -255,20 +255,55 @@ impl TimelineDoc {
     }
 
     pub fn reparent_track(&mut self, id: TrackId, parent: Option<TrackId>) -> Result<()> {
-        let old_parent = self.require_track(id)?.parent;
-        self.validate_parent(parent)?;
-        if let Some(parent) = parent
-            && (parent == id || self.ancestors_of(parent).any(|ancestor| ancestor == id))
+        if self.require_track(id)?.parent == parent {
+            return Ok(());
+        }
+        self.move_track(id, parent, None)
+    }
+
+    /// Moves a track before a sibling of `new_parent`, or appends it when `insert_before` is `None`.
+    /// Passing `None` as the parent moves the track among the document's roots.
+    pub fn move_track(
+        &mut self,
+        track: TrackId,
+        new_parent: Option<TrackId>,
+        insert_before: Option<TrackId>,
+    ) -> Result<()> {
+        let old_parent = self.require_track(track)?.parent;
+        self.validate_parent(new_parent)?;
+        if let Some(parent) = new_parent
+            && (parent == track || self.ancestors_of(parent).any(|ancestor| ancestor == track))
         {
             return Err(CoreError::EditRejected("track hierarchy cycle"));
         }
-        if old_parent == parent {
+        if let Some(anchor) = insert_before
+            && (anchor == track || self.require_track(anchor)?.parent != new_parent)
+        {
+            return Err(CoreError::EditRejected("invalid track insertion anchor"));
+        }
+        let old_index = self
+            .siblings(old_parent)
+            .iter()
+            .position(|&id| id == track)
+            .expect("validated track hierarchy");
+        let siblings = self.siblings(new_parent);
+        let mut new_index = insert_before.map_or(siblings.len(), |anchor| {
+            siblings
+                .iter()
+                .position(|&id| id == anchor)
+                .expect("validated sibling anchor")
+        });
+        let same_parent = old_parent == new_parent;
+        if same_parent && old_index < new_index {
+            new_index -= 1;
+        }
+        if same_parent && old_index == new_index {
             return Ok(());
         }
         self.publish()?;
-        self.siblings_mut(old_parent).retain(|&child| child != id);
-        self.siblings_mut(parent).push(id);
-        self.changed_track(id).parent = parent;
+        self.siblings_mut(old_parent).remove(old_index);
+        self.siblings_mut(new_parent).insert(new_index, track);
+        self.changed_track(track).parent = new_parent;
         Ok(())
     }
 
@@ -632,6 +667,13 @@ impl TimelineDoc {
             return Err(CoreError::TrackKindMismatch { track });
         }
         Ok(())
+    }
+
+    fn siblings(&self, parent: Option<TrackId>) -> &[TrackId] {
+        parent.map_or_else(
+            || self.root_tracks(),
+            |id| self.children_of(id).expect("validated track parent"),
+        )
     }
 
     fn siblings_mut(&mut self, parent: Option<TrackId>) -> &mut Vec<TrackId> {

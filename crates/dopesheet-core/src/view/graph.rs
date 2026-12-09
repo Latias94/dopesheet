@@ -9,7 +9,7 @@ use crate::error::{CoreError, Result};
 use crate::eval::evaluate_curve_at_view;
 use crate::id::{KeyId, TrackId};
 use crate::model::{
-    CurveSamples, TimelineDoc, TrackFlags, TrackKind, UnitTag,
+    CurveSamples, TimelineDoc, TrackKind, UnitTag,
     preview::{ReadView, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickReal};
@@ -62,24 +62,17 @@ pub(super) fn project(
     (top, bottom): (f32, f32),
     out: &mut TimelineViewSnapshot,
 ) -> Result<YProjection> {
-    let tree = doc.track_tree();
-    super::summary::push_tracks(&mut out.scratch_tracks, tree.roots(), 0);
-    while let Some((id, _)) = out.scratch_tracks.pop() {
-        let entry = tree.get(id).ok_or(CoreError::InvalidHandle("track"))?;
-        if entry.properties().flags.contains(TrackFlags::HIDDEN) {
-            continue;
-        }
-        match entry.kind() {
-            TrackKind::Group if !input.overlay.collapsed_tracks.contains(&id) => {
-                super::summary::push_tracks(&mut out.scratch_tracks, entry.children(), 0);
-            }
-            TrackKind::Curve(_) => out.scratch_curve_ranges.push(CurveRange {
-                track: id,
-                unit: entry.properties().unit,
+    out.scratch_curve_ranges.extend(
+        input
+            .overlay
+            .track_visibility()
+            .rows(doc)
+            .filter(|row| matches!(row.entry.kind(), TrackKind::Curve(_)))
+            .map(|row| CurveRange {
+                track: row.id,
+                unit: row.entry.properties().unit,
             }),
-            _ => {}
-        }
-    }
+    );
     let unit = out.scratch_curve_ranges.first().map(|curve| curve.unit);
     let mixed = out
         .scratch_curve_ranges

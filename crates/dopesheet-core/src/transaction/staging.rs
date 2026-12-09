@@ -410,7 +410,8 @@ impl Staging {
             match op {
                 EditOp::AddTrack { .. }
                 | EditOp::RemoveTrack { .. }
-                | EditOp::ReparentTrack { .. } => {
+                | EditOp::ReparentTrack { .. }
+                | EditOp::MoveTrack { .. } => {
                     needs_full_track_arena = true;
                     needs_channels = true;
                 }
@@ -709,6 +710,16 @@ impl Staging {
             EditOp::ReparentTrack { track, parent } => {
                 let old = self.doc.require_track(*track)?.parent();
                 self.doc.reparent_track(*track, *parent)?;
+                self.mark_hierarchy(*track, old, false);
+                self.mark_hierarchy(*track, *parent, false);
+            }
+            EditOp::MoveTrack {
+                track,
+                parent,
+                insert_before,
+            } => {
+                let old = self.doc.require_track(*track)?.parent();
+                self.doc.move_track(*track, *parent, *insert_before)?;
                 self.mark_hierarchy(*track, old, false);
                 self.mark_hierarchy(*track, *parent, false);
             }

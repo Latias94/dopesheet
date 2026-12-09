@@ -6,7 +6,7 @@ use crate::error::{CoreError, Result};
 use crate::id::{
     ClipId, DocId, HistoryHeadId, InstanceId, KeyId, MarkerId, PayloadId, TrackId, TransitionId,
 };
-use crate::model::{TimelineDoc, TransitionCurve, UnitTag, preview::ReadView};
+use crate::model::{ClipLoopMode, TimelineDoc, TransitionCurve, UnitTag, preview::ReadView};
 use crate::time::{
     Tick, TickRange, TickReal,
     ruler::{RulerSolver, RulerTick},
@@ -172,6 +172,8 @@ pub struct VisibleGraphKey {
 pub struct VisibleClip {
     pub clip_id: ClipId,
     pub track_id: TrackId,
+    pub payload: PayloadId,
+    pub loop_mode: ClipLoopMode,
     pub x0: f32,
     pub x1: f32,
     pub row_y: f32,
@@ -179,8 +181,23 @@ pub struct VisibleClip {
     pub selected: bool,
     pub hovered: bool,
     pub has_warp: bool,
-    /// Normalized source positions at the visible left and right edges.
+    /// Normalized unfolded source positions at the visible left and right edges.
     pub source_uv: (f32, f32),
+    pub media_segment_start: usize,
+    pub media_segment_len: usize,
+}
+
+/// One continuous span of the visible media map. Each seam contributes its own one-sided endpoints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleClipMediaSegment {
+    pub x0: f32,
+    pub x1: f32,
+    pub source_start_tick: TickReal,
+    pub source_end_tick: TickReal,
+    /// Signed media lap, saturated to `i64`. Clamp clips report zero.
+    pub lap: i64,
+    /// The source runs backward as the timeline moves from `x0` to `x1`.
+    pub reversed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,6 +283,7 @@ pub struct TimelineViewSnapshot {
     pub graph_keys: Vec<VisibleGraphKey>,
     pub tangent_handles: Vec<VisibleTangentHandle>,
     pub clips: Vec<VisibleClip>,
+    pub clip_media_segments: Vec<VisibleClipMediaSegment>,
     pub crossfades: Vec<VisibleCrossfade>,
     pub markers: Vec<VisibleMarker>,
     pub y_axis_info: YAxisInfo,
@@ -279,11 +297,18 @@ pub struct TimelineViewSnapshot {
     pub(super) scratch_buckets: Vec<DensityBucket>,
     pub(super) scratch_key_order: Vec<usize>,
     pub(super) scratch_curve_ranges: Vec<CurveRange>,
-    pub(super) scratch_tracks: Vec<(TrackId, usize)>,
     scratch_selected_keys: Vec<(TrackId, KeyId)>,
 }
 
 impl TimelineViewSnapshot {
+    /// Returns the media spans of a clip in this snapshot, ordered from left to right.
+    /// Projection retains the first 64 spans when more fit inside the visible clip.
+    pub fn clip_media_segments(&self, clip: &VisibleClip) -> &[VisibleClipMediaSegment] {
+        let start = clip.media_segment_start;
+        let end = start.saturating_add(clip.media_segment_len);
+        self.clip_media_segments.get(start..end).unwrap_or_default()
+    }
+
     /// Discards projected contents and retains every allocation for reuse.
     pub fn clear(&mut self) {
         self.identity = None;
@@ -299,6 +324,7 @@ impl TimelineViewSnapshot {
         self.graph_keys.clear();
         self.tangent_handles.clear();
         self.clips.clear();
+        self.clip_media_segments.clear();
         self.crossfades.clear();
         self.markers.clear();
         self.y_axis_info.effective_mode = YAxisMode::Raw;
@@ -316,7 +342,6 @@ impl TimelineViewSnapshot {
         self.scratch_buckets.clear();
         self.scratch_key_order.clear();
         self.scratch_curve_ranges.clear();
-        self.scratch_tracks.clear();
         self.scratch_selected_keys.clear();
     }
 }
@@ -359,14 +384,7 @@ fn build(
             .map_or(ReadView::Committed, ReadView::Preview),
     };
     let window = TimeWindow::new(viewport)?;
-    if !viewport.layout.row_height_px.is_finite()
-        || viewport.layout.row_height_px <= 0.0
-        || !viewport.layout.ruler_height_px.is_finite()
-        || viewport.layout.ruler_height_px < 0.0
-        || matches!(viewport.mode, ViewMode::Split { split_ratio, .. } if !split_ratio.is_finite())
-    {
-        return Err(CoreError::NonFiniteOrOutOfDomain("view layout"));
-    }
+    viewport.validate_layout()?;
     RulerSolver.solve(
         doc.timebase(),
         viewport.ruler_mode,

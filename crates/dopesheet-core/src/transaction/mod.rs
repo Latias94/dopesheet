@@ -18,7 +18,7 @@ use crate::time::{Tick, Timebase};
 
 mod history;
 pub use edit::RestoreEdit;
-pub use history::HistoryStack;
+pub use history::{HistoryEntrySummary, HistoryStack};
 
 /// Canonical mutations. Inserts allocate the same handles as the corresponding document APIs.
 #[derive(Clone, Debug)]
@@ -190,6 +190,12 @@ pub enum EditOp {
     ReparentTrack {
         track: TrackId,
         parent: Option<TrackId>,
+    },
+    /// Moves a track among the roots or a group's children at a sibling anchor.
+    MoveTrack {
+        track: TrackId,
+        parent: Option<TrackId>,
+        insert_before: Option<TrackId>,
     },
     SetTrackProperties {
         track: TrackId,

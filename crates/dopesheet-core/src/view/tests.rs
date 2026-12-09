@@ -46,6 +46,268 @@ fn step_tangent() -> KeyTangent {
     }
 }
 
+#[test]
+fn track_filter_preserves_ancestors_of_visible_matches_and_direct_group_matches() {
+    use crate::view::TrackFilter;
+
+    let mut doc = TimelineDoc::new(DocId(74));
+    let root = doc.add_track(None, TrackKind::Group).unwrap();
+    let folder = doc.add_track(Some(root), TrackKind::Group).unwrap();
+    let direct = doc.add_track(None, TrackKind::Group).unwrap();
+    let clip_track = doc
+        .add_track(Some(folder), TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let marker_track = doc
+        .add_track(Some(folder), TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let empty = doc
+        .add_track(Some(folder), TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    for track in [direct, clip_track, marker_track, empty] {
+        doc.set_track_properties(
+            track,
+            TrackProperties {
+                name: "BÉAT".into(),
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+    }
+    let range = TickRange::try_new(Tick(10), Tick(5)).unwrap();
+    let clip = doc
+        .add_clip(
+            clip_track,
+            Clip::new(range, Tick::ZERO, FrameRate::FPS_24, PayloadId(1)).unwrap(),
+        )
+        .unwrap();
+    let marker = doc
+        .add_marker(marker_track, Marker::new(range, PayloadId(2), "cue".into()))
+        .unwrap();
+    let mut filter = TrackFilter {
+        name_query: "bÉat".into(),
+        animated_only: true,
+        selected_only: true,
+    };
+    let viewport = Viewport2D::default();
+    let mut snapshot = TimelineViewSnapshot::default();
+    let mut rebuild = |filter: &TrackFilter, collapsed_tracks: &[TrackId]| {
+        let overlay = ViewOverlayInput {
+            track_filter: Some(filter),
+            collapsed_tracks,
+            selected_tracks: &[empty],
+            selected_clips: &[clip],
+            selected_markers: &[marker],
+            ..ViewOverlayInput::default()
+        };
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut snapshot,
+        )
+        .unwrap();
+        snapshot
+            .visible_rows
+            .iter()
+            .map(|row| (row.track_id, row.depth))
+            .collect::<alloc::vec::Vec<_>>()
+    };
+    let collapsed = [folder];
+    assert_eq!(
+        rebuild(&filter, &[]),
+        [(root, 0), (folder, 1), (clip_track, 2), (marker_track, 2)]
+    );
+    assert_eq!(rebuild(&filter, &collapsed), []);
+    let name_only = TrackFilter {
+        animated_only: false,
+        selected_only: false,
+        ..filter.clone()
+    };
+    assert_eq!(rebuild(&name_only, &collapsed), [(direct, 0)]);
+    filter.name_query = "béat".into();
+    assert_eq!(rebuild(&filter, &[]), []);
+}
+
+#[test]
+fn visible_media_segments_own_the_correct_side_of_loop_seams() {
+    use crate::model::ClipLoopMode;
+    use crate::view::VisibleClipMediaSegment;
+
+    let mut doc = TimelineDoc::new(DocId(75));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(
+        TickRange::try_new(Tick(20), Tick(500)).unwrap(),
+        Tick(1000),
+        FrameRate::FPS_24,
+        PayloadId(5),
+    )
+    .unwrap();
+    clip.available_range = Some(TickRange::try_new(Tick(1000), Tick(100)).unwrap());
+    let viewport = Viewport2D {
+        time_min: TickReal::try_from_f64(69.5).unwrap(),
+        time_spanned: 451.0,
+        canvas_px: (451.0, 200.0),
+        ..Viewport2D::default()
+    };
+    let mut snapshot = TimelineViewSnapshot::default();
+    let segment = |(x0, x1), (start, end), lap, reversed| VisibleClipMediaSegment {
+        x0,
+        x1,
+        source_start_tick: TickReal::try_from_f64(start).unwrap(),
+        source_end_tick: TickReal::try_from_f64(end).unwrap(),
+        lap,
+        reversed,
+    };
+    for (mode, duration, expected) in [
+        (
+            ClipLoopMode::Loop,
+            250,
+            vec![
+                segment((0.0, 50.5), (1049.5, 1100.0), 0, false),
+                segment((50.5, 150.5), (1000.0, 1100.0), 1, false),
+                segment((150.5, 200.5), (1000.0, 1050.0), 2, false),
+            ],
+        ),
+        (
+            ClipLoopMode::PingPong,
+            500,
+            vec![
+                segment((0.0, 50.5), (1049.5, 1100.0), 0, false),
+                segment((50.5, 150.5), (1100.0, 1000.0), 1, true),
+                segment((150.5, 250.5), (1000.0, 1100.0), 2, false),
+                segment((250.5, 350.5), (1100.0, 1000.0), 3, true),
+                segment((350.5, 450.5), (1000.0, 1100.0), 4, false),
+            ],
+        ),
+    ] {
+        clip.loop_mode = mode;
+        clip.duration = Tick(duration);
+        let id = doc.add_clip(track, clip.clone()).unwrap();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &ViewOverlayInput::default(),
+            &mut snapshot,
+        )
+        .unwrap();
+        let bar = snapshot.clips[0];
+        assert_eq!(
+            (bar.clip_id, bar.payload, bar.loop_mode),
+            (id, PayloadId(5), mode)
+        );
+        assert_eq!(snapshot.clip_media_segments(&bar), expected);
+        doc.remove_clip(track, id).unwrap();
+    }
+
+    clip.loop_mode = ClipLoopMode::Loop;
+    clip.available_range = Some(TickRange::try_new(Tick(1000), Tick(1)).unwrap());
+    doc.add_clip(track, clip).unwrap();
+    let overlay = ViewOverlayInput::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &viewport,
+        &overlay,
+        &mut snapshot,
+    )
+    .unwrap();
+    let allocations = allocation_counter::measure(|| {
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut snapshot,
+        )
+        .unwrap();
+    });
+    assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+    let segments = snapshot.clip_media_segments(&snapshot.clips[0]);
+    assert_eq!(segments.len(), 64);
+    assert_eq!(
+        segments[0],
+        segment((0.0, 0.5), (1000.5, 1001.0), 49, false)
+    );
+    assert_eq!(
+        segments[63],
+        segment((62.5, 63.5), (1000.0, 1001.0), 112, false)
+    );
+}
+
+#[test]
+fn visible_media_map_handles_held_warp_and_reverse_seams() {
+    use crate::ScalarCurveRef;
+    use crate::model::{ClipLoopMode, ClipTimeWarp};
+
+    let mut doc = TimelineDoc::new(DocId(76));
+    let mut warp = CurveTrack::default();
+    for (time, value, tangent) in [
+        (10, 0.0, step_tangent()),
+        (30, 200.0, linear_tangent()),
+        (70, 0.0, linear_tangent()),
+    ] {
+        warp.insert_key(CurveKey::new(Tick(time), value, tangent))
+            .unwrap();
+    }
+    let warp = doc.add_track(None, TrackKind::Curve(warp)).unwrap();
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(
+        TickRange::try_new(Tick::ZERO, Tick(80)).unwrap(),
+        Tick(1000),
+        FrameRate::FPS_24,
+        PayloadId(7),
+    )
+    .unwrap();
+    clip.available_range = Some(TickRange::try_new(Tick(1000), Tick(100)).unwrap());
+    clip.loop_mode = ClipLoopMode::Loop;
+    clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    doc.add_clip(track, clip).unwrap();
+    let viewport = Viewport2D {
+        time_spanned: 80.0,
+        canvas_px: (80.0, 200.0),
+        ..Viewport2D::default()
+    };
+    let mut snapshot = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &viewport,
+        &ViewOverlayInput::default(),
+        &mut snapshot,
+    )
+    .unwrap();
+    let media = snapshot.clip_media_segments(&snapshot.clips[0]);
+    let spans: alloc::vec::Vec<_> = media
+        .iter()
+        .map(|segment| {
+            (
+                segment.x0,
+                segment.x1,
+                segment.source_start_tick.floor_tick().0,
+                segment.source_end_tick.floor_tick().0,
+                segment.lap,
+                segment.reversed,
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (0.0, 10.0, 1000, 1000, 0, false),
+            (10.0, 30.0, 1000, 1000, 0, false),
+            (30.0, 50.0, 1100, 1000, 1, true),
+            (50.0, 70.0, 1100, 1000, 0, true),
+            (70.0, 80.0, 1000, 1000, 0, false),
+        ]
+    );
+}
+
 fn make_rich_scene() -> (TimelineDoc, TrackId, TrackId, TrackId, TrackId, TrackId) {
     let mut doc = TimelineDoc::new(DocId(42));
     let group = doc.add_track(None, TrackKind::Group).unwrap();

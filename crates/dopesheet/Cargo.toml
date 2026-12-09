@@ -23,7 +23,7 @@ workspace = true
 [features]
 default = ["edit", "std"]
 eval = ["dopesheet-core/eval"]
-edit = ["eval", "dopesheet-core/edit"]
+edit = ["eval", "dopesheet-core/edit", "dep:libm"]
 binary = ["eval", "dopesheet-core/binary"]
 std = ["dopesheet-core/std"]
 serde = ["dopesheet-core/serde", "dep:serde"]
@@ -32,6 +32,7 @@ otio = ["edit", "serde", "dep:serde_json"]
 
 [dependencies]
 dopesheet-core.workspace = true
+libm = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["arbitrary_precision"] }
 

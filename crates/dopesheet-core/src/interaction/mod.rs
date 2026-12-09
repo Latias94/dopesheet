@@ -25,7 +25,7 @@ pub use ops::{
 };
 pub use playback::{LoopMode, PlayState, PlaybackController};
 pub use selection::SelectionSet;
-pub use session::TimelineSession;
+pub use session::{TimelineSession, TrackFilter};
 pub use snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions, SnapResult};
 pub use soft_select::{FalloffCurve, SoftSelectionConfig, SoftSelectionScope};
 

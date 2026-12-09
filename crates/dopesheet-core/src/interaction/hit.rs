@@ -4,10 +4,10 @@ use crate::curve::{Interpolation, monotone_span_handles};
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{TimelineDoc, TrackKind};
-use crate::time::Tick;
+use crate::time::{Tick, TickRange};
 use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
 
-use super::geometry::{Geometry, KeyPoint, Pane, Point, hidden, in_pane, project_y, tick_bounds};
+use super::geometry::{Geometry, KeyPoint, Pane, Point, in_pane, project_y, tick_bounds};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRadii {
@@ -185,7 +185,7 @@ impl<'a> HitTest<'a> {
             doc: self.doc,
             viewport: self.viewport,
             view: self.view,
-            collapsed: self.overlay.collapsed_tracks,
+            visibility: self.overlay.track_visibility(),
         }
     }
 
@@ -273,16 +273,11 @@ impl<'a> HitTest<'a> {
         max: Tick,
         distance: impl Fn(Tick) -> f64,
     ) -> Option<HitTarget> {
-        let tick = self
-            .doc
-            .tracks()
-            .filter(|&(track, _)| {
-                self.doc
-                    .ancestors_of(track)
-                    .any(|parent| parent == group_track)
-                    && !hidden(self.doc, track)
-            })
-            .flat_map(|(track, entry)| self.geometry().keys(track, entry).within(min, max))
+        let geometry = self.geometry();
+        let tick = geometry
+            .visibility
+            .summary_rows(self.doc, group_track)
+            .flat_map(|row| geometry.keys(row.id, row.entry).within(min, max))
             .map(|key| key.tick)
             .filter(|&tick| in_radius(distance(tick), self.radii.key_px))
             .min_by(|a, b| distance(*a).total_cmp(&distance(*b)).then_with(|| a.cmp(b)))?;
@@ -297,17 +292,17 @@ impl<'a> HitTest<'a> {
     ) -> Option<HitTarget> {
         let radius = f64::from(self.radii.clip_edge_px.max(0.0));
         let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
-        let first = clips.max_end().partition_point(|&end| end < min);
+        let reflow = self.overlay.live_reflow_clips;
+        let moved = reflow.iter().any(|placement| placement.track_id == track);
+        let first = if moved {
+            0
+        } else {
+            clips.max_end().partition_point(|&end| end < min)
+        };
         let geometry = self.geometry();
         let mut best_edge = None;
         let mut body = None;
-        for &clip in &clips.clips()[first..] {
-            let Some(range) = self.doc.clip(clip).and_then(|data| data.range().ok()) else {
-                continue;
-            };
-            if range.start() > max {
-                break;
-            }
+        let mut consider = |clip, range: TickRange| {
             let (left, right) = (geometry.x(range.start()), geometry.x(range.end()));
             if (left..right).contains(&x) {
                 body = Some(HitTarget::ClipBody { track, clip });
@@ -319,6 +314,33 @@ impl<'a> HitTest<'a> {
                     self.radii.clip_edge_px,
                     HitTarget::ClipEdge { track, clip, edge },
                 );
+            }
+        };
+        for &clip in &clips.clips()[first..] {
+            let placement = reflow
+                .iter()
+                .find(|placement| placement.track_id == track && placement.clip_id == clip);
+            let range = placement
+                .map(|placement| placement.range)
+                .or_else(|| self.doc.clip(clip).and_then(|data| data.range().ok()));
+            let Some(range) = range else { continue };
+            if !moved && range.start() > max {
+                break;
+            }
+            consider(clip, range);
+        }
+        if moved {
+            for placement in reflow.iter().filter(|placement| {
+                placement.track_id == track && self.doc.clip(placement.clip_id).is_none()
+            }) {
+                if self
+                    .overlay
+                    .live_reflow_clip_data
+                    .iter()
+                    .any(|clip| clip.id == placement.clip_id)
+                {
+                    consider(placement.clip_id, placement.range);
+                }
             }
         }
         best_edge.map(|(_, target)| target).or(body)
@@ -333,14 +355,22 @@ impl<'a> HitTest<'a> {
     ) -> Option<HitTarget> {
         let mut nearest = None;
         let geometry = self.geometry();
+        let reflow = self.overlay.live_reflow_markers;
         for &id in markers {
             let Some(marker) = self.doc.marker(id) else {
                 continue;
             };
-            let left = geometry.x(marker.range.start());
-            let right = geometry.x(marker.range.end());
+            let range = reflow
+                .iter()
+                .find_map(|&(marker, range)| (marker == id).then_some(range))
+                .unwrap_or(marker.range);
+            let left = geometry.x(range.start());
+            let right = geometry.x(range.end());
             if left > x + f64::from(self.radii.marker_px) {
-                break;
+                if reflow.is_empty() {
+                    break;
+                }
+                continue;
             }
             let distance = libm::hypot(x - x.clamp(left, right), dy);
             keep_nearest(

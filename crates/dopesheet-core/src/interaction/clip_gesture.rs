@@ -106,13 +106,14 @@ pub(super) struct ClipDrag {
     motions: Vec<PlacementMotion>,
     marker_origins: Vec<(MarkerId, TickRange)>,
     pub placements: Vec<RippleGhostClip>,
+    pub clip_data: Vec<Clip>,
     pub marker_placements: Vec<(MarkerId, TickRange)>,
 }
 
 #[derive(Debug)]
 struct PlacementMotion {
     track: TrackId,
-    clip: ClipId,
+    clip: Clip,
     range: TickRange,
     moves: (bool, bool),
 }
@@ -141,6 +142,7 @@ impl ClipDrag {
             motions: Vec::new(),
             marker_origins: Vec::new(),
             placements: Vec::new(),
+            clip_data: Vec::new(),
             marker_placements: Vec::new(),
         };
         if sample != 0 {
@@ -150,9 +152,23 @@ impl ClipDrag {
                     EditOp::AddClip { track, clip } | EditOp::ReplaceClip { track, clip, .. } => {
                         let moves = drag.action.edges(clip.id, &plan);
                         let range = shift_edges(clip.range()?, moves, -sample)?;
+                        let mut base_clip = clip.clone();
+                        if moves == (true, false) {
+                            // Reverse the sample head trim so each update starts at the same phase.
+                            base_clip.warp_phase_offset = clip
+                                .warp_phase_offset
+                                .checked_sub(Tick(sample))
+                                .ok_or(CoreError::ArithmeticOverflow)?;
+                        }
+                        if moves.0 != moves.1
+                            && let Some(original) = doc.clip(clip.id)
+                        {
+                            base_clip.fade_in = original.fade_in;
+                            base_clip.fade_out = original.fade_out;
+                        }
                         drag.motions.push(PlacementMotion {
                             track: *track,
-                            clip: clip.id,
+                            clip: base_clip,
                             range,
                             moves,
                         });
@@ -170,6 +186,9 @@ impl ClipDrag {
                 }
             }
             drag.placements.reserve(drag.motions.len());
+            if mode == RipplePreviewMode::LiveReflow {
+                drag.clip_data.reserve(drag.motions.len());
+            }
             drag.marker_placements.reserve(drag.marker_origins.len());
         }
         Ok(drag)
@@ -200,15 +219,30 @@ impl ClipDrag {
             return Ok(snap_is_legal);
         }
         self.placements.clear();
+        self.clip_data.clear();
         self.marker_placements.clear();
         if delta != 0 {
             for motion in &self.motions {
                 let range = shift_edges(motion.range, motion.moves, delta)?;
                 self.placements.push(RippleGhostClip {
                     track_id: motion.track,
-                    clip_id: motion.clip,
+                    clip_id: motion.clip.id,
                     range,
                 });
+                if self.mode == RipplePreviewMode::LiveReflow {
+                    let mut clip = motion.clip.clone();
+                    clip.start = range.start();
+                    clip.duration = range.duration();
+                    clip.fade_in = clip.fade_in.min(clip.duration);
+                    clip.fade_out = clip.fade_out.min(clip.duration);
+                    if motion.moves == (true, false) {
+                        clip.warp_phase_offset = clip
+                            .warp_phase_offset
+                            .checked_add(Tick(delta))
+                            .ok_or(CoreError::ArithmeticOverflow)?;
+                    }
+                    self.clip_data.push(clip);
+                }
             }
             for &(id, origin) in &self.marker_origins {
                 let range = origin

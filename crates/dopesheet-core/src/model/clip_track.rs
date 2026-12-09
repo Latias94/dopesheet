@@ -7,7 +7,7 @@ use crate::id::{ClipId, LinkGroupId, PayloadId, ScalarCurveRef, TrackId, Transit
 use crate::time::{FrameRate, Tick, TickRange, TickReal};
 
 use super::{
-    CurveTrack,
+    CurveSamples, CurveTrack,
     scale::{scale_offset, scale_sum},
 };
 
@@ -152,6 +152,17 @@ impl Clip {
     ///
     /// A curve warp holds its raw boundary values and requires the resolved scalar track.
     pub fn source_tick_at(&self, u: TickReal, warp_curve: Option<&CurveTrack>) -> Result<TickReal> {
+        self.source_tick_at_samples(
+            u,
+            warp_curve.map(|curve| (curve.samples(), curve.default_value())),
+        )
+    }
+
+    pub(crate) fn source_tick_at_samples(
+        &self,
+        u: TickReal,
+        warp: Option<(CurveSamples<'_>, f64)>,
+    ) -> Result<TickReal> {
         let origin = TickReal::from_tick(self.source_in).raw_q64_64();
         let phase = TickReal::from_tick(self.warp_phase_offset).raw_q64_64();
         let local = u.raw_q64_64();
@@ -163,10 +174,8 @@ impl Clip {
                         .checked_add(local)
                         .ok_or(CoreError::ArithmeticOverflow)?,
                 );
-                let curve = warp_curve.ok_or(CoreError::InvalidHandle("clip warp curve"))?;
-                let offset = curve
-                    .samples()
-                    .held_value_at(position, curve.default_value());
+                let (samples, default) = warp.ok_or(CoreError::InvalidHandle("clip warp curve"))?;
+                let offset = samples.held_value_at(position, default);
                 scale_offset(origin, TickReal::from_tick(Tick(1)).raw_q64_64(), offset)?
             }
         };

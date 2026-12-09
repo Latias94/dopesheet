@@ -5,7 +5,7 @@ use crate::model::preview::{PreviewCurveTrack, ReadView, ResolvedCurveTrack};
 use crate::model::{CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
 use crate::time::{Tick, TickReal};
 use crate::view::curve_normalization_bounds;
-use crate::view::{SelectionRectPx, ViewMode, Viewport2D, YAxisMode};
+use crate::view::{SelectionRectPx, TrackVisibility, ViewMode, Viewport2D, YAxisMode, row_bounds};
 
 pub(super) type Point = (f32, f32);
 pub(super) type Pane = (f32, f32);
@@ -15,37 +15,14 @@ pub(super) struct Geometry<'a> {
     pub doc: &'a TimelineDoc,
     pub viewport: &'a Viewport2D,
     pub view: ReadView,
-    pub collapsed: &'a [TrackId],
+    pub visibility: TrackVisibility<'a>,
 }
 
 impl<'a> Geometry<'a> {
     pub fn rows(self) -> impl Iterator<Item = (TrackId, &'a TrackEntry)> + 'a {
-        core::iter::successors(self.doc.root_tracks().first().copied(), move |&id| {
-            let entry = self.doc.track(id)?;
-            if !self.collapsed.contains(&id)
-                && !entry.properties().flags.contains(TrackFlags::HIDDEN)
-                && let Some(&child) = entry.children().first()
-            {
-                return Some(child);
-            }
-            let mut sibling = id;
-            loop {
-                let parent = self.doc.track(sibling)?.parent();
-                let siblings = parent.map_or_else(
-                    || self.doc.root_tracks(),
-                    |parent| self.doc.children_of(parent).unwrap_or_default(),
-                );
-                let index = siblings.iter().position(|&item| item == sibling)?;
-                if let Some(&next) = siblings.get(index + 1) {
-                    return Some(next);
-                }
-                sibling = parent?;
-            }
-        })
-        .filter_map(move |id| {
-            let entry = self.doc.track(id)?;
-            (!entry.properties().flags.contains(TrackFlags::HIDDEN)).then_some((id, entry))
-        })
+        self.visibility
+            .rows(self.doc)
+            .map(|row| (row.id, row.entry))
     }
 
     pub fn keys(self, id: TrackId, entry: &'a TrackEntry) -> TrackKeys<'a> {
@@ -66,9 +43,7 @@ impl<'a> Geometry<'a> {
     }
 
     pub fn row(self, pane: Pane, index: usize) -> (f64, f64) {
-        let height = f64::from(self.viewport.layout.row_height_px);
-        let top = f64::from(pane.0) + index as f64 * height - f64::from(self.viewport.scroll_y_px);
-        (top, top + height)
+        row_bounds(self.viewport, pane.0, index)
     }
 
     pub fn normalized(self) -> bool {
@@ -255,13 +230,6 @@ pub(super) fn editable(doc: &TimelineDoc, track: TrackId) -> bool {
             let flags = entry.properties().flags;
             !flags.contains(TrackFlags::LOCKED) && !flags.contains(TrackFlags::HIDDEN)
         })
-    })
-}
-
-pub(super) fn hidden(doc: &TimelineDoc, track: TrackId) -> bool {
-    track_and_ancestors(doc, track).any(|id| {
-        doc.track(id)
-            .is_none_or(|entry| entry.properties().flags.contains(TrackFlags::HIDDEN))
     })
 }
 

@@ -8,8 +8,7 @@ use crate::curve::{
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, TrackId};
 use crate::model::{
-    Clip, ClipLoopMode, ClipTimeWarp, CurveSamples, CurveTrack, FoldedMediaSample, TimelineDoc,
-    fold_media_tick,
+    Clip, ClipLoopMode, ClipTimeWarp, CurveSamples, FoldedMediaSample, TimelineDoc, fold_media_tick,
 };
 use crate::time::{Tick, TickRange, TickReal};
 
@@ -123,11 +122,13 @@ pub(in crate::eval) struct SourcePiece {
     pub lap: Option<i128>,
     pub mode: TraversalMode,
     pub from_exclusive_end: bool,
+    #[cfg(feature = "edit")]
+    held_timeline_end: Option<TickReal>,
 }
 
 pub(in crate::eval) struct ClipSourceMap<'a> {
     clip: &'a Clip,
-    warp_curve: Option<&'a CurveTrack>,
+    warp: Option<(CurveSamples<'a>, f64)>,
     samples: Option<CurveSamples<'a>>,
     phase: i128,
     media: Option<MediaLoop>,
@@ -168,7 +169,8 @@ struct SourceProjection<'a, 'visitor> {
     exclusive_departure: Option<TickReal>,
     budget: &'a mut LapBudget,
     visit: &'a mut SourceVisitor<'visitor>,
-    jump_policy: JumpEventPolicy,
+    // Drawing needs held spans and the two continuous sides of a discontinuity.
+    jump_policy: Option<JumpEventPolicy>,
 }
 
 impl SourceProjection<'_, '_> {
@@ -180,7 +182,12 @@ impl SourceProjection<'_, '_> {
         Ok(())
     }
 
-    fn seek(&mut self, mut source: TickReal, timeline: TickReal) -> VisitResult {
+    fn point(
+        &mut self,
+        mut source: TickReal,
+        timeline: [TickReal; 2],
+        mode: TraversalMode,
+    ) -> VisitResult {
         let mut lap = None;
         if let Some(media) = self.media {
             let sample = media.fold(source)?;
@@ -192,10 +199,12 @@ impl SourceProjection<'_, '_> {
             SourcePiece {
                 range: DirectedRange::point(source),
                 lap,
-                mode: TraversalMode::Seek,
+                mode,
                 from_exclusive_end: false,
+                #[cfg(feature = "edit")]
+                held_timeline_end: (timeline[0] != timeline[1]).then_some(timeline[1]),
             },
-            &mut |_| Ok(timeline),
+            &mut |_| Ok(timeline[0]),
             self.budget,
         )
     }
@@ -213,6 +222,8 @@ impl SourceProjection<'_, '_> {
                     lap: None,
                     mode: TraversalMode::Advance,
                     from_exclusive_end,
+                    #[cfg(feature = "edit")]
+                    held_timeline_end: None,
                 },
                 &mut time_at,
                 self.budget,
@@ -250,6 +261,8 @@ impl SourceProjection<'_, '_> {
                     lap: Some(lap),
                     mode: TraversalMode::Advance,
                     from_exclusive_end,
+                    #[cfg(feature = "edit")]
+                    held_timeline_end: None,
                 };
                 let mut unfolded_time_at = |target| time_at(media.unfold(target, lap)?);
                 if (self.visit)(piece, &mut unfolded_time_at, self.budget)?.is_break() {
@@ -266,12 +279,19 @@ impl SourceProjection<'_, '_> {
 
 impl<'a> ClipSourceMap<'a> {
     pub(in crate::eval) fn new(doc: &'a TimelineDoc, clip: &'a Clip) -> Result<Self> {
-        let warp_curve = match clip.time_warp {
+        let warp = match clip.time_warp {
             ClipTimeWarp::Linear(_) => None,
-            ClipTimeWarp::Curve(curve) => Some(doc.curve_track(curve.track_id())?),
+            ClipTimeWarp::Curve(curve) => {
+                let track = doc.curve_track(curve.track_id())?;
+                Some((track.samples(), track.default_value()))
+            }
         };
-        let samples = warp_curve
-            .map(CurveTrack::samples)
+        Self::from_samples(clip, warp)
+    }
+
+    fn from_samples(clip: &'a Clip, warp: Option<(CurveSamples<'a>, f64)>) -> Result<Self> {
+        let samples = warp
+            .map(|(samples, _)| samples)
             .filter(|samples| samples.times().len() > 1);
         // Only keyed curve spans need phase coordinates for traversal.
         let phase = samples.map_or(0, |_| i128::from(clip.warp_phase_offset.0));
@@ -281,7 +301,7 @@ impl<'a> ClipSourceMap<'a> {
         });
         Ok(Self {
             clip,
-            warp_curve,
+            warp,
             samples,
             phase,
             media,
@@ -302,19 +322,21 @@ impl<'a> ClipSourceMap<'a> {
             exclusive_departure: None,
             budget,
             visit,
-            jump_policy,
+            jump_policy: Some(jump_policy),
         };
         if mode == TraversalMode::Seek {
-            let source = self.clip.source_tick_at(part.range.end, self.warp_curve)?;
+            let source = self
+                .clip
+                .source_tick_at_samples(part.range.end, self.warp)?;
             let timeline = shift_time(part.range.end, i128::from(self.clip.start.0))?;
-            return projection.seek(source, timeline);
+            return projection.point(source, [timeline; 2], TraversalMode::Seek);
         }
         self.advance(part, &mut projection)
     }
 
     fn source_at(&self, time: TickReal) -> Result<TickReal> {
         let local = shift_time(time, -self.phase)?;
-        self.clip.source_tick_at(local, self.warp_curve)
+        self.clip.source_tick_at_samples(local, self.warp)
     }
 
     fn timeline_at(&self, time: TickReal) -> Result<TickReal> {
@@ -456,6 +478,8 @@ impl<'a> ClipSourceMap<'a> {
                 {
                     return Ok(ControlFlow::Break(()));
                 }
+            } else if self.hold(from, to, start, projection)?.is_break() {
+                return Ok(ControlFlow::Break(()));
             }
             if end_closed {
                 exact = self.source_at(to)?;
@@ -493,13 +517,15 @@ impl<'a> ClipSourceMap<'a> {
         end: TickReal,
         projection: &mut SourceProjection<'_, '_>,
     ) -> VisitResult {
-        if start == end {
+        if start == end || projection.jump_policy.is_none() {
             return Ok(ControlFlow::Continue(()));
         }
         let timeline = self.timeline_at(time)?;
         match projection.jump_policy {
-            JumpEventPolicy::Seek => projection.seek(end, timeline),
-            JumpEventPolicy::Cross => {
+            Some(JumpEventPolicy::Seek) => {
+                projection.point(end, [timeline; 2], TraversalMode::Seek)
+            }
+            Some(JumpEventPolicy::Cross) => {
                 let range = DirectedRange {
                     start,
                     end,
@@ -508,6 +534,25 @@ impl<'a> ClipSourceMap<'a> {
                 };
                 projection.advance(range, false, |_| Ok(timeline))
             }
+            None => Ok(ControlFlow::Continue(())),
+        }
+    }
+
+    fn hold(
+        &self,
+        start: TickReal,
+        end: TickReal,
+        source: TickReal,
+        projection: &mut SourceProjection<'_, '_>,
+    ) -> VisitResult {
+        if start != end && projection.jump_policy.is_none() {
+            projection.point(
+                source,
+                [self.timeline_at(start)?, self.timeline_at(end)?],
+                TraversalMode::Advance,
+            )
+        } else {
+            Ok(ControlFlow::Continue(()))
         }
     }
 
@@ -523,7 +568,7 @@ impl<'a> ClipSourceMap<'a> {
         projection: &mut SourceProjection<'_, '_>,
     ) -> VisitResult {
         if source_start == source_end {
-            return Ok(ControlFlow::Continue(()));
+            return self.hold(start, end, source_start, projection);
         }
         let range = DirectedRange {
             start: source_start,
@@ -634,7 +679,7 @@ impl<'a> ClipSourceMap<'a> {
         projection: &mut SourceProjection<'_, '_>,
     ) -> VisitResult {
         if source_start == source_end {
-            return Ok(ControlFlow::Continue(()));
+            return self.hold(start, end, source_start, projection);
         }
         let range = DirectedRange {
             start: source_start,
@@ -744,6 +789,51 @@ impl<'a> ClipSourceMap<'a> {
             time_at,
         )
     }
+}
+
+/// Visits visible continuous spans in timeline order, with media seams and warp turns resolved
+/// by the same source traversal used for playback events.
+#[cfg(feature = "edit")]
+pub(crate) fn visit_clip_media_spans(
+    clip: &Clip,
+    warp: Option<(CurveSamples<'_>, f64)>,
+    [start, end]: [TickReal; 2],
+    mut visit: impl FnMut([TickReal; 2], [TickReal; 2], i64) -> ControlFlow<()>,
+) -> Result<()> {
+    let map = ClipSourceMap::from_samples(clip, warp)?;
+    let mut budget = LapBudget::new(usize::MAX);
+    let mut emit = |piece: SourcePiece, time_at: &mut SourceTime<'_>, _: &mut LapBudget| {
+        let source = [piece.range.start, piece.range.end];
+        let start = time_at(source[0])?;
+        let end = match piece.held_timeline_end {
+            Some(end) => end,
+            None => time_at(source[1])?,
+        };
+        Ok(if start < end {
+            visit([start, end], source, piece.lap.map_or(0, saturating_lap))
+        } else {
+            ControlFlow::Continue(())
+        })
+    };
+    let mut projection = SourceProjection {
+        media: map.media,
+        last_lap: None,
+        exclusive_departure: None,
+        budget: &mut budget,
+        visit: &mut emit,
+        jump_policy: None,
+    };
+    let part = TraversalPart {
+        range: DirectedRange {
+            start,
+            end,
+            start_closed: false,
+            end_closed: false,
+        },
+        lap: 0,
+        from_exclusive_end: false,
+    };
+    map.advance(part, &mut projection).map(|_| ())
 }
 
 /// Safeguarded 1D Newton-Bisection for `cubic.at(u) = target` on a monotone `[lo, hi]`.
