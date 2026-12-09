@@ -512,6 +512,24 @@ impl TimelineDoc {
         Ok(curve.query_range_bounds(min, max))
     }
 
+    /// Read-only range bounds query that reuses already-populated `CurveEnvelopeTree` nodes
+    /// (zero mutation, zero allocations), matching [`Self::query_curve_range_bounds`] bit-for-bit.
+    pub fn query_curve_range_bounds_cached(
+        &self,
+        track: TrackId,
+        view: ReadView,
+        min: TickReal,
+        max: TickReal,
+    ) -> Result<Option<SpanValueBounds>> {
+        match self.resolve_curve_track(track, view)? {
+            ResolvedCurveTrack::Preview(preview) => Ok(preview
+                .projected
+                .envelope
+                .query_range_bounds_cached(preview.projected.samples(), min, max)),
+            ResolvedCurveTrack::Committed(curve) => Ok(curve.query_range_bounds_cached(min, max)),
+        }
+    }
+
     fn update_preview(
         &mut self,
         lease: LeaseId,

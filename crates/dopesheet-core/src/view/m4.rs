@@ -201,6 +201,7 @@ fn includes_extremum(bounds: SpanValueBounds, target: f64, minimum: bool) -> boo
     }
 }
 
+#[allow(clippy::float_cmp)] // Exact endpoint & convex-hull bound comparisons.
 fn span_extrema(
     span: CurveSpan,
     window: TimeWindow,
@@ -211,29 +212,35 @@ fn span_extrema(
     let [t0, t1] = span.times;
     let [left, right] = span.values;
     let [left_tangent, right_tangent] = span.tangents;
-    let lo = min.max(t0.into());
-    let hi = max.min(t1.into());
+    let t0_real = TickReal::from_tick(t0);
+    let t1_real = TickReal::from_tick(t1);
+    let lo = min.max(t0_real);
+    let hi = max.min(t1_real);
     let position = |time| window.x(time);
-    let evaluate = |time| {
-        if left_tangent.interpolation == Interpolation::Constant {
+    let evaluate = |time: TickReal| {
+        if time == t0_real || left_tangent.interpolation == Interpolation::Constant {
             left
+        } else if time == t1_real {
+            right
         } else {
             eval_span_at_real(t0, left, &left_tangent, t1, right, &right_tangent, time)
         }
     };
+    let lo_x = position(lo);
+    let hi_x = position(hi);
     out.include(Sample {
-        x: position(lo),
+        x: lo_x,
         value: evaluate(lo),
-        outgoing: lo < t1.into(),
+        outgoing: lo < t1_real,
     });
     out.include(Sample {
-        x: position(hi),
+        x: hi_x,
         value: evaluate(hi),
-        outgoing: hi < t1.into(),
+        outgoing: hi < t1_real,
     });
-    if hi == t1.into() {
+    if hi == t1_real {
         out.include(Sample {
-            x: position(hi),
+            x: hi_x,
             value: span.exact_right,
             outgoing: true,
         });
@@ -241,15 +248,35 @@ fn span_extrema(
     if lo >= hi {
         return;
     }
-    let bounds = |a, b| {
-        span_value_bounds_subinterval(t0, left, &left_tangent, t1, right, &right_tangent, a, b)
-    };
-    let x0 = position(t0.into());
-    let x1 = position(t1.into());
     match left_tangent.interpolation {
         Interpolation::CubicBezier => {
-            let u0 = bezier_parameter_at_real(t0, &left_tangent, t1, &right_tangent, lo);
-            let u1 = bezier_parameter_at_real(t0, &left_tangent, t1, &right_tangent, hi);
+            // Convex-hull rejection: monotone handle clamping only scales (out_dv, in_dv)
+            // within [0, 1], so the unclamped control hull always encloses the true cubic.
+            // Whenever the hull cannot improve out.min or out.max (including all monotone
+            // AutoClamped spans), skip RTSAFE inversion and turning-point solves entirely.
+            let c1 = left + left_tangent.out_dv;
+            let c2 = right + right_tangent.in_dv;
+            let hull_min = left.min(right).min(c1).min(c2);
+            let hull_max = left.max(right).max(c1).max(c2);
+            let min_settled = hull_min > out.min.value
+                || (hull_min == out.min.value
+                    && (out.min.x < lo_x || (hull_min == left.min(right) && left != right)));
+            let max_settled = hull_max < out.max.value
+                || (hull_max == out.max.value
+                    && (out.max.x < lo_x || (hull_max == left.max(right) && left != right)));
+            if min_settled && max_settled {
+                return;
+            }
+            let u0 = if lo == t0_real {
+                0.0
+            } else {
+                bezier_parameter_at_real(t0, &left_tangent, t1, &right_tangent, lo)
+            };
+            let u1 = if hi == t1_real {
+                1.0
+            } else {
+                bezier_parameter_at_real(t0, &left_tangent, t1, &right_tangent, hi)
+            };
             let ((dt0, dv0), (dt1, dv1)) = span.corrected_handles();
             let ys = [
                 left * 0.5,
@@ -257,10 +284,12 @@ fn span_extrema(
                 right * 0.5 + dv1 * 0.5,
                 right * 0.5,
             ];
+            let x0 = position(t0_real);
+            let x1 = position(t1_real);
             let xs = [
                 x0,
-                (TickReal::from_tick(t0).diff_f64(window.min) + dt0) * window.px_per_tick,
-                (TickReal::from_tick(t1).diff_f64(window.min) + dt1) * window.px_per_tick,
+                (t0_real.diff_f64(window.min) + dt0) * window.px_per_tick,
+                (t1_real.diff_f64(window.min) + dt1) * window.px_per_tick,
                 x1,
             ];
             for u in cubic_turns(ys)
@@ -268,14 +297,27 @@ fn span_extrema(
                 .flatten()
                 .filter(|&u| u0 < u && u < u1)
             {
+                let value = cubic_at(ys, u) * 2.0;
                 out.include(Sample {
-                    x: cubic_at(xs, u).clamp(position(lo), position(hi)),
-                    value: bounds(u, u).min_v,
+                    x: cubic_at(xs, u).clamp(lo_x, hi_x),
+                    value,
                     outgoing: true,
                 });
             }
         }
         Interpolation::Easing(_) => {
+            let bounds = |a, b| {
+                span_value_bounds_subinterval(
+                    t0,
+                    left,
+                    &left_tangent,
+                    t1,
+                    right,
+                    &right_tangent,
+                    a,
+                    b,
+                )
+            };
             let start = lo.ratio_in_span(t0, t1);
             let end = hi.ratio_in_span(t0, t1);
             let range = bounds(start, end);
@@ -287,7 +329,7 @@ fn span_extrema(
                     } else {
                         0.0
                     };
-                    let x = position(lo) + (position(hi) - position(lo)) * fraction;
+                    let x = lo_x + (hi_x - lo_x) * fraction;
                     out.include(Sample {
                         x,
                         value,

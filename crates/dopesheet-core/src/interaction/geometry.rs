@@ -102,8 +102,10 @@ impl<'a> Geometry<'a> {
         let bounds = lock.or_else(|| {
             let min = self.viewport.time_min;
             let max = self.viewport.time_max().ok()?;
-            let curve = self.doc.resolve_curve_track(id, self.view).ok()?;
-            let authored = curve.samples().span_range_bounds(min, max);
+            let authored = self
+                .doc
+                .query_curve_range_bounds_cached(id, self.view, min, max)
+                .ok()?;
             let [lo, hi] =
                 curve_normalization_bounds(self.doc, id, self.view, min, max, authored).ok()?;
             Some((lo, hi))

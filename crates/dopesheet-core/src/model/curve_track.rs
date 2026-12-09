@@ -226,6 +226,16 @@ impl CurveTrack {
         self.keys.remap_from(0);
     }
 
+    #[cfg(feature = "edit")]
+    pub(crate) fn query_range_bounds_cached(
+        &self,
+        min: crate::time::TickReal,
+        max: crate::time::TickReal,
+    ) -> Option<crate::curve::SpanValueBounds> {
+        self.envelope
+            .query_range_bounds_cached(self.samples(), min, max)
+    }
+
     fn write_pre_value(&mut self, key: KeyId, value: Option<f64>) {
         match (
             self.pre_values.binary_search_by_key(&key, |&(id, _)| id),

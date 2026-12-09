@@ -99,6 +99,80 @@ impl CurveEnvelopeTree {
         self.query_node(top, 0, LEAF_SPAN_COUNT * ARITY.pow(top as u32), query)
     }
 
+    /// Read-only query matching [`Self::query_range_bounds`] bit-for-bit while reusing
+    /// any already-populated cached pyramid nodes (falling back to span scans only for
+    /// uncached leaves or an uninitialized cache).
+    pub fn query_range_bounds_cached(
+        &self,
+        samples: CurveSamples<'_>,
+        min: TickReal,
+        max: TickReal,
+    ) -> Option<SpanValueBounds> {
+        let times = samples.times();
+        let first = TickReal::from_tick(*times.first()?);
+        let last = TickReal::from_tick(*times.last()?);
+        if min > max || min > last || max < first {
+            return None;
+        }
+        if times.len() == 1 {
+            let v = samples.values()[0];
+            return Some(bounds_of(v, v));
+        }
+        let spans = times.len() - 1;
+        if self.span_count != spans || self.levels.is_empty() {
+            return samples.span_range_bounds(min, max);
+        }
+        let Some(top) = self
+            .levels
+            .iter()
+            .rposition(|level| !level.bounds.is_empty())
+        else {
+            return samples.span_range_bounds(min, max);
+        };
+        if self.levels[top].bounds.len() != 1 {
+            return samples.span_range_bounds(min, max);
+        }
+        let query = Query { samples, min, max };
+        self.query_node_cached(top, 0, LEAF_SPAN_COUNT * ARITY.pow(top as u32), query)
+    }
+
+    fn query_node_cached(
+        &self,
+        level: usize,
+        index: usize,
+        width: usize,
+        query: Query<'_>,
+    ) -> Option<SpanValueBounds> {
+        let start = index * width;
+        let end = (start + width).min(self.span_count);
+        let times = query.samples.times();
+        let left = TickReal::from_tick(times[start]);
+        let right = TickReal::from_tick(times[end]);
+        if right < query.min || left > query.max {
+            return None;
+        }
+        if query.min <= left
+            && right <= query.max
+            && let Some(cached) = self.levels[level].bounds[index]
+        {
+            return Some(cached);
+        }
+        if level == 0 {
+            return (start..end)
+                .filter(|&i| {
+                    TickReal::from_tick(times[i]) <= query.max
+                        && TickReal::from_tick(times[i + 1]) >= query.min
+                })
+                .map(|i| query.samples.span_bounds(i, query.min, query.max))
+                .reduce(union);
+        }
+        let children =
+            index * ARITY..(index * ARITY + ARITY).min(self.levels[level - 1].bounds.len());
+        children
+            .filter_map(|child| self.query_node_cached(level - 1, child, width / ARITY, query))
+            .reduce(union)
+    }
+
     fn resize(&mut self, spans: usize) -> usize {
         let mut leaves = spans.div_ceil(LEAF_SPAN_COUNT);
         let mut top = 0;
