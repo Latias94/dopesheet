@@ -35,7 +35,7 @@
    - `dopesheet-imgui` renders polylines/envelopes strictly via `DrawListMut::path_clear()` + `path_line_to()` + `path_stroke()` (bypassing `add_polyline`'s per-vertex `format!` allocation).
 
 ## Consequences & Trade-offs
-- **Gains**: Eliminates every audited NLE, event-edge, mocap-rendering, and ImGui-allocation failure mode mechanically before Wave 1 begins.
+- **Gains**: Eliminates NLE feasibility, event-edge, mocap-rendering, and ImGui-allocation failure modes mechanically by design.
 - **Costs**: Slightly richer `EditPlan` and `ClipTrack` prefix-max bookkeeping, repaid immediately by deterministic Undo/Replay and `O(log N + k)` clip sampling.
 
 ## Considered Options

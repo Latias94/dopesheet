@@ -1239,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn all_v02_hot_paths_allocate_zero_bytes_in_steady_state() {
+    fn all_composition_and_parallel_hot_paths_allocate_zero_bytes_in_steady_state() {
         check_compiled_rotations_and_groups();
         check_animated_layers_and_compiled_preview();
         check_soft_selection_drag();

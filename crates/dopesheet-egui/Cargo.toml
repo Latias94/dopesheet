@@ -11,6 +11,11 @@ documentation = "https://docs.rs/dopesheet-egui"
 readme = "README.md"
 keywords = ["animation", "timeline", "dopesheet", "egui", "fcurve"]
 categories = ["gui", "game-development", "multimedia"]
+exclude = ["proptest-regressions/**"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

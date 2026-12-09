@@ -1,4 +1,4 @@
-//! Criterion benchmarks for v0.2 interchange, linked panes, and native WASM snapshot packing.
+//! Criterion benchmarks for interchange (glTF/OTIO), linked multi-view panes, and native WASM snapshot packing.
 
 use std::hint::black_box;
 
@@ -117,7 +117,7 @@ fn bench_gltf(c: &mut Criterion) {
         assert_eq!(manifest["accessors"][input]["count"], JOINT_KEYS);
     }
 
-    let mut group = c.benchmark_group("v02/interop_gltf");
+    let mut group = c.benchmark_group("interop_gltf");
     group.throughput(Throughput::Elements((JOINT_COUNT * 3 * JOINT_KEYS) as u64));
     group.bench_function("gltf_export_64_joints_cubicspline", |b| {
         b.iter(|| black_box(export_gltf_json(black_box(&doc), &metadata).unwrap()));
@@ -215,7 +215,7 @@ fn bench_otio(c: &mut Criterion) {
         assert!(encoded.contains(required), "missing OTIO effect {required}");
     }
 
-    let mut group = c.benchmark_group("v02/interop_otio");
+    let mut group = c.benchmark_group("interop_otio");
     group.throughput(Throughput::Bytes(encoded.len() as u64));
     group.bench_function("otio_bundle_export_nested", |b| {
         b.iter(|| black_box(export_otio_bundle(black_box(&bundle)).unwrap()));
@@ -241,7 +241,7 @@ fn bench_multiview(c: &mut Criterion) {
         graph.rebuild_snapshot(&mut host).unwrap().m4_strips.len(),
         1
     );
-    let mut group = c.benchmark_group("v02/multiview_and_filter");
+    let mut group = c.benchmark_group("multiview_and_filter");
     group.throughput(Throughput::Elements(2));
     group.bench_function("multiview_2pane_filtered_snapshot_100k", |b| {
         b.iter(|| {
@@ -255,7 +255,7 @@ fn bench_multiview(c: &mut Criterion) {
 fn bench_wasm_bridge(c: &mut Criterion) {
     let mut studio = build_warm_wasm_studio();
 
-    let mut group = c.benchmark_group("v02/wasm_bridge");
+    let mut group = c.benchmark_group("wasm_bridge");
     group.bench_function("wasm_studio_100k_rebuild_snapshot_native", |b| {
         // This entry point also packs the reusable buffers exposed to JavaScript.
         b.iter(|| black_box(studio.rebuild_snapshot().expect("native studio snapshot")));

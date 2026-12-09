@@ -417,6 +417,6 @@ proptest! {
 
 #[cfg(feature = "serde")]
 mod archives;
+mod composition_schema;
 #[cfg(feature = "edit")]
 mod editing;
-mod wave_b0;

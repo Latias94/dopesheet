@@ -1,11 +1,59 @@
-//! Pure-Rust (`no_std + alloc`, `#![forbid(unsafe_code)]`) headless nonlinear sequencer,
-//! dope sheet, and F-Curve evaluation & authoring kernel.
+//! Pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`) headless nonlinear timeline
+//! sequencer, dope sheet, and F-Curve evaluation and authoring kernel.
 //!
 //! # Feature Profiles
-//! - `--no-default-features --features eval`: Slim shipping game runtime (`time`, `id`, `model`,
-//!   `curve`, `eval`).
-//! - `edit` (default): Full authoring suite adding `time::ruler`, `model::envelope`, `nle`,
-//!   `transaction`, `interaction`, and `view`.
+//!
+//! - `eval`: Slim shipping runtime (`time`, `id`, `model`, `curve`, `eval`) with compiled
+//!   scalar/quaternion/group batches, non-destructive [`curve::CurveModifier`] stacks, clip
+//!   loops/warps, and [`SubSequenceResolver`] composition.
+//! - `binary`: Zero-dependency `.dsbin` v1 binary archive codec (`binary`) with CRC-32 framing
+//!   and bounded [`binary::DecodeLimits`].
+//! - `edit` *(default)*: Full authoring kernel adding `time::ruler`, `curve::process`,
+//!   `model::envelope` (4-ary M4 pyramid), `nle`, `transaction`, `interaction`, and `view`.
+//! - `std` *(default)*: Enables `std::error::Error` and standard-library conveniences.
+//! - `serde`: Validated `Serialize` / `Deserialize` DTO adapters preserving sparse generation
+//!   high-water marks.
+//!
+//! # Quick Start (`eval` profile)
+//!
+//! ```
+//! use dopesheet_core::curve::{Interpolation, KeyTangent};
+//! use dopesheet_core::eval::{BlendMode, CompiledCurveBatch, CurveEvalRequest};
+//! use dopesheet_core::model::{CurveKey, CurveTrack, TimelineDoc, TrackKind};
+//! use dopesheet_core::{DocId, FLICKS_PER_SECOND, Tick, TickReal};
+//!
+//! let mut doc = TimelineDoc::new(DocId(1));
+//! let mut curve = CurveTrack::default();
+//! let linear = KeyTangent {
+//!     interpolation: Interpolation::Linear,
+//!     ..KeyTangent::default()
+//! };
+//! curve.insert_key(CurveKey::new(Tick(0), 0.0, linear)).unwrap();
+//! curve
+//!     .insert_key(CurveKey::new(Tick(FLICKS_PER_SECOND), 10.0, linear))
+//!     .unwrap();
+//! let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+//!
+//! let requests = [CurveEvalRequest {
+//!     track,
+//!     slot: 0,
+//!     weight: 1.0,
+//!     blend: BlendMode::Override,
+//! }];
+//! let mut batch = CompiledCurveBatch::new();
+//! batch.compile(&doc, &requests, 1).unwrap();
+//!
+//! let mut out = [0.0];
+//! batch
+//!     .evaluate(
+//!         &doc,
+//!         TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2)),
+//!         &[0.0],
+//!         &mut out,
+//!     )
+//!     .unwrap();
+//! assert!((out[0] - 5.0).abs() < 1e-12);
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]

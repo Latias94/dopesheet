@@ -1,15 +1,39 @@
 # Dopesheet
 
-A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown`) headless nonlinear timeline sequencer, dope sheet, and F-Curve curve-editor engine built for 240 Hz multi-view authoring, zero-allocation game-engine runtime playback, interchange (`.dsbin` / glTF 2.0 / OTIO), C99 FFI embedding, and zero-bundler WebAssembly studio visualization.
+**A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown`) headless nonlinear timeline sequencer, dope sheet, and F-Curve curve-editor engine** built for 240 Hz multi-view authoring and zero-allocation game-engine runtime playback.
 
-## Why Dopesheet?
+- **Renderer-agnostic kernel** (`dopesheet-core`): zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
+- **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event sampling, adaptive rulers, live drag previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
+- **Verified for production**: 357+ tests across 7 crates, 161 Criterion benchmarks, 1M-key & 10k-step soak suites, **4.67M** ASan `cargo-fuzz` executions across 5 targets, and Miri Tree-Borrows verification on the C99 FFI boundary.
 
-- **Zero-Allocation Hot Paths**: Pre-warmed scalar/rotation/group compiled batches (`CompiledCurveBatch`, `CompiledQuatBatch`, `CompiledGroupBatch`), `ShardedCurveBatch` / `ShardedQuatBatch` (on a warmed Rayon pool), `CurveBatchPlan`, clip sampling, event-edge traversal, `RulerSolver`, live `PreviewWorkspace` key & soft-selection drags, `LiveReflow` NLE previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap (enforced by automated `allocation-counter` tests).
-- **Exact Canonical Time**: Persisted timestamps use integer Flicks (`Tick(i64)`, default `705_600_000` ticks/s, dividing 24–240 Hz, audio 44.1–192 kHz, and NTSC 23.976/29.97/59.94 fps exactly); viewport/playback coordinates use limb-safe `TickReal` (`Q64.64`) with wide `i128` ratios, segmented variable-BPM `TempoMap` ramps, and rational `TimeSigMap` meters.
-- **Production F-Curve, Modifiers & Rotation Math**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` / `AutoSmoothC2` tangent solvers, Blender-compatible easing families, offline curve processing (`bake`, `resample`, closed-form & weighted Bezier `simplify`, `smooth`, `clean`), non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 bounds, and `Quat` Slerp / Squad / native lazy `CubicHermite` + Euler unrolling.
-- **Transactional NLE, Loops & Sub-Sequences**: Connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete` with single-authority crossfades, `ClipLoopMode` (`Loop` / `PingPong`), hierarchical `SubSequenceResolver` with exact rational timebase conversion, and anti-ABA branch-safe `HistoryStack` Undo/Redo (`jump_to`).
-- **Interchange, Multi-View Studio UI & Cross-Language ABIs**: Zero-dep `#![no_std]` `.dsbin` v1 binary archive (CRC-32 + `DecodeLimits` peak-RAM/work budgets), zero-new-dep glTF 2.0 `CUBICSPLINE` round-trip, OpenTimelineIO JSON (including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1`), multi-view `dopesheet-imgui` and `dopesheet-egui` studio adapters, strict C99 ABI (`dopesheet-ffi`), and a 100k-key HTML5 Canvas2D WASM playground (`dopesheet-wasm`).
-- **Zero-Coupling Core**: `dopesheet-core` has zero UI, GPU, threading, async, clock, math-framework, or copyleft dependencies (verified in CI by `scripts/check_core_dependencies.py`).
+---
+
+## Core Capabilities
+
+- **Exact Canonical Time & Musical Maps**: Integer Flicks (`Tick(i64)`, default `705_600_000` ticks/s dividing 24–240 Hz, 44.1–192 kHz audio, and NTSC 23.976/29.97/59.94 fps exactly), limb-safe `TickReal` (`Q64.64`) with wide `i128` ratios, segmented variable-BPM `TempoMap` ramps, rational `TimeSigMap` meters, drop-frame SMPTE timecode, and a 3-tier `C0`-continuous `RulerSolver`.
+- **Production F-Curves, Processing & Modifiers**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` & `AutoSmoothC2` tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation, offline curve processing (`bake`, `resample`, closed-form & weighted Bezier `simplify`, `smooth`, `clean`), bulk authoring ops (`KeyClipboard`, `Mirror`, `Quantize`, `Breakdown`, `SoftSelection`), non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 bounds, and `Quat` Slerp / Squad / native lazy `CubicHermite` + Euler unrolling.
+- **Transactional NLE, Loops & Sub-Sequences**: Two-phase connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete`, single-authority crossfades, half-open `ClipLoopMode` (`Clamp`, `Loop`, `PingPong`), hierarchical `SubSequenceResolver` with exact rational `i128` timebase conversion and cycle detection, document-owned `PreviewWorkspace` leases, and anti-ABA branch-safe `HistoryStack` Undo/Redo (`jump_to`).
+- **Compiled & Parallel Runtime Evaluation**: Ownership-first `CompiledCurveBatch` (64 B cache-line `CachedSpan` + L1-tiled blending + animated `LayerCurveRequest` + live `ReadView`), `CompiledQuatBatch`, `CompiledGroupBatch` (shared-axis deduplication), and opt-in Rayon `ShardedCurveBatch` / `ShardedQuatBatch` with bitwise parity across shard counts.
+- **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v1 binary archive (CRC-32 framing, sparse generation high-water marks, `DecodeLimits` peak-memory and validation-work budgets), zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`), and OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
+- **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) with synchronized `MultiViewHost` panes, Inspector, History panel, Outliner filtering/reordering, and `ClipContentPainter` hooks; strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`) and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm`) powering a zero-bundler 100k-key HTML5 Canvas2D playground (`examples/web-playground/`).
+
+---
+
+## Workspace Crates
+
+| Crate | Purpose | Features | `no_std` | WASM | MSRV |
+|---|---|---|:-:|:-:|:-:|
+| [`dopesheet-core`](crates/dopesheet-core) | Headless runtime & authoring kernel | `eval`, `binary`, `edit` *(default)*, `std` *(default)*, `serde` | Yes (`+ alloc`) | Yes | `1.88` |
+| [`dopesheet`](crates/dopesheet) | Ergonomic facade, workspaces, glTF 2.0, OTIO, Rayon shards | `eval`, `binary`, `edit` *(default)*, `std` *(default)*, `serde`, `gltf`, `otio`, `parallel` | Yes (no `std`) | Yes (no `parallel`) | `1.88` |
+| [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget suite (`dear-imgui-rs 0.23`) & WGPU studio | `dear-imgui-rs` | No | — | `1.95` |
+| [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.31` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.88` |
+| [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `eval`, `binary` | No | — | `1.88` |
+| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned typed-array WASM bridge for `examples/web-playground` | `wasm-bindgen`, `js-sys` | No | Yes | `1.88` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 7-suite Criterion harness (161 cases), `0 B` gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
+
+Standalone companions (excluded from the main workspace): [`examples/web-playground/`](examples/web-playground/README.md) (100k-key zero-bundler Canvas2D app) and [`fuzz/`](fuzz/README.md) (5 `cargo-fuzz` libFuzzer targets).
+
+---
 
 ## Architecture
 
@@ -17,17 +41,17 @@ A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-
 flowchart TB
     subgraph Core["dopesheet-core (#![no_std] + alloc, #![forbid(unsafe_code)], wasm32)"]
         direction TB
-        subgraph Eval["feature = eval + binary (Slim Game Runtime, MSRV 1.88)"]
+        subgraph Eval["eval + binary (Slim Game Runtime, MSRV 1.88)"]
             Time["time: Tick(i64), TickReal(Q64.64), FrameRate, TempoMap, TimeSigMap"]
-            Id["id: Anti-ABA Generational SlotArena + Runtime InstanceId"]
+            Id["id: Generational SlotArena + Runtime InstanceId"]
             Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker, Modifiers, Loops"]
             Curve["curve: Monotonic Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad/Hermite"]
-            Runtime["eval: CompiledCurve/Quat/GroupBatch, Layers, SubSequences, sample_clips, Events"]
-            Binary["binary: Zero-dep .dsbin v1 (CRC-32, max_generation, DecodeLimits)"]
+            Runtime["eval: CompiledCurve/Quat/GroupBatch, Layers, SubSequences, Clips, Events"]
+            Binary["binary: Zero-dep .dsbin v1 (CRC-32, high-water marks, DecodeLimits)"]
         end
-        subgraph Edit["feature = edit (Default Authoring Kernel, MSRV 1.88)"]
+        subgraph Edit["edit (Default Authoring Kernel, MSRV 1.88)"]
             Process["curve::process & interaction::ops (Bake, Simplify, Smooth, SoftSelect, Clipboard)"]
-            Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Tree)"]
+            Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Pyramid)"]
             NLE["nle & transaction (Two-Phase NLE Solvers, Branch-Safe EditDelta & History)"]
             Interact["interaction & view (MultiViewHost, TrackFilter, PreviewWorkspace, 0-B Snapshot)"]
         end
@@ -35,14 +59,14 @@ flowchart TB
     end
 
     subgraph Facade["dopesheet (Facade Crate, MSRV 1.88)"]
-        WS["DopesheetWorkspace & format"]
-        IO["gltf (glTF 2.0) & otio (OTIO + Stack.1)"]
+        WS["DopesheetWorkspace, MultiViewHost & format"]
+        IO["gltf (glTF 2.0 CUBICSPLINE) & otio (OTIO + Stack.1)"]
         Par["parallel (ShardedCurveBatch / ShardedQuatBatch via Rayon)"]
     end
 
-    subgraph UI["Thin Renderer Adapters & ABIs"]
+    subgraph Adapters["Renderer Adapters & Cross-Language ABIs"]
         ImGui["dopesheet-imgui (dear-imgui-rs 0.23 WGPU Studio)"]
-        Egui["dopesheet-egui (egui 0.31 Pro Studio, MSRV 1.88)"]
+        Egui["dopesheet-egui (egui 0.31 Pure-Rust Studio)"]
         FFI["dopesheet-ffi (C99 ABI, include/dopesheet.h)"]
         WASM["dopesheet-wasm + examples/web-playground (100k-key Canvas2D)"]
     end
@@ -54,21 +78,16 @@ flowchart TB
     WASM --> Facade
 ```
 
-## Workspace Crates & Feature Matrix
-
-| Crate | Purpose | Key Features | `no_std` | WASM | MSRV |
-|---|---|---|---|---|---|
-| [`dopesheet-core`](crates/dopesheet-core) | Headless kernel (`eval` runtime + `binary` `.dsbin` + `edit` authoring) | `eval`, `binary`, `edit` (default), `std` (default), `serde` | Yes (`+ alloc`) | Yes (`eval`, `eval,binary`, `edit,binary`) | `1.88` |
-| [`dopesheet`](crates/dopesheet) | Ergonomic facade, `DopesheetWorkspace`, glTF 2.0, OTIO, Rayon shards | `eval`, `binary`, `edit` (default), `std` (default), `serde`, `gltf`, `otio`, `parallel` | Yes (without `std`) | Yes (without `parallel`) | `1.88` |
-| [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget (`TimelineWidget`, `CurveField`, Inspector, History) | `dear-imgui-rs = "0.23.0"` | No (`std`) | — | `1.95` |
-| [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust egui Pro Studio (`TimelineWidget`, `CurveField`, multi-view) | `egui = "0.31.1"` (`#![forbid(unsafe_code)]`) | No (`std`) | Yes | `1.88` |
-| [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `dopesheet-core` (`eval,binary`) | No (`std`) | — | `1.88` |
-| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned typed-array WASM bridge powering `examples/web-playground` | `wasm-bindgen = "=0.2.130"`, `js-sys` | No (`std`) | Yes (`wasm32`) | `1.88` |
-| [`dopesheet-bench`](crates/dopesheet-bench) | 7-suite Criterion benchmark (161 cases), `0 B` allocation gates & industrial stress suite (`publish = false`) | `criterion = "0.5"`, `allocation-counter` | No | — | `1.88` |
+---
 
 ## Quick Start
 
-### 1. Slim Game Runtime Evaluation (`--no-default-features --features eval`)
+### 1. Slim Runtime Evaluation (`dopesheet-core`, `no_std + alloc`)
+
+```toml
+[dependencies]
+dopesheet-core = { version = "0.1", default-features = false, features = ["eval", "binary"] }
+```
 
 ```rust
 use dopesheet_core::curve::{Interpolation, KeyTangent};
@@ -78,9 +97,14 @@ use dopesheet_core::{DocId, FLICKS_PER_SECOND, Tick, TickReal};
 
 let mut doc = TimelineDoc::new(DocId(1));
 let mut curve = CurveTrack::default();
-let linear = KeyTangent { interpolation: Interpolation::Linear, ..KeyTangent::default() };
+let linear = KeyTangent {
+    interpolation: Interpolation::Linear,
+    ..KeyTangent::default()
+};
 curve.insert_key(CurveKey::new(Tick(0), 0.0, linear)).unwrap();
-curve.insert_key(CurveKey::new(Tick(FLICKS_PER_SECOND), 10.0, linear)).unwrap();
+curve
+    .insert_key(CurveKey::new(Tick(FLICKS_PER_SECOND), 10.0, linear))
+    .unwrap();
 let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
 
 let requests = [CurveEvalRequest {
@@ -91,10 +115,8 @@ let requests = [CurveEvalRequest {
 }];
 let mut batch = CompiledCurveBatch::new();
 batch.compile(&doc, &requests, 1).unwrap();
-let mut out = [0.0];
 
-// Steady-state evaluation verifies (InstanceId, doc_id, history_head, publish_rev)
-// in O(1) and allocates 0 B on the Rust heap.
+let mut out = [0.0];
 batch
     .evaluate(
         &doc,
@@ -106,79 +128,83 @@ batch
 assert!((out[0] - 5.0).abs() < 1e-12);
 ```
 
-### 2. Authoring Workspace, `.dsbin` Binary Archive & OTIO/glTF Interchange
+### 2. Authoring Workspace, `.dsbin` Archive & OTIO/glTF Interchange
+
+```toml
+[dependencies]
+dopesheet = { version = "0.1", features = ["edit", "binary", "gltf", "otio", "parallel"] }
+```
 
 ```rust
 use dopesheet::binary::{decode_doc, encode_doc};
 use dopesheet::otio::export_otio_json;
-use dopesheet::{DocId, DopesheetWorkspace, Viewport2D};
+use dopesheet::view::Viewport2D;
+use dopesheet::{DocId, DopesheetWorkspace};
 
 let mut ws = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
 let _snapshot = ws.rebuild_snapshot().unwrap();
-let bytes = encode_doc(ws.doc()).unwrap();
-let _restored = decode_doc(&bytes).unwrap();
+let archive = encode_doc(ws.doc()).unwrap();
+let _restored = decode_doc(&archive).unwrap();
 let (_otio_json, _report) = export_otio_json(ws.doc()).unwrap();
 ```
 
-### 3. Run the Interactive Studios & Web Playground
+### 3. Run the Interactive Studios, Web Playground & C99 Smoke Test
 
 ```sh
 # Dear ImGui WGPU Studio (interactive or deterministic 1440x900 offscreen screenshot)
 cargo run -p dopesheet-imgui --example studio --release
 cargo run -p dopesheet-imgui --example studio --release -- --mode split --ruler musical --screenshot studio.png
 
-# Pure-Rust egui Studio (offscreen PNG preview)
+# Pure-Rust egui Studio (offscreen software-rasterized preview)
 cargo run -p dopesheet-egui --example egui_studio --release
 
 # Zero-bundler 100k-key HTML5 Canvas2D WASM Playground
 cargo build -p dopesheet-wasm --target wasm32-unknown-unknown --release
 wasm-bindgen --target web --out-dir examples/web-playground/pkg target/wasm32-unknown-unknown/release/dopesheet_wasm.wasm
 python3 -m http.server 8080 --directory examples/web-playground
+
+# Strict C99 FFI smoke test (Linux example; see crates/dopesheet-ffi/README.md for Windows)
+cargo build -p dopesheet-ffi
+gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
+  -I crates/dopesheet-ffi/include crates/dopesheet-ffi/tests/c99_smoke.c \
+  -L target/debug -ldopesheet_ffi -lm -Wl,-rpath,'$ORIGIN' -o target/debug/c99_smoke
+./target/debug/c99_smoke
 ```
 
-## Performance Benchmarks & Stress Verification
+---
 
-Full 161-case Criterion results, industrial soak stress telemetry (1M keys, 65k tracks, 10k-step state machine, 8-thread C99 FFI), **4.67M** ASan `cargo-fuzz` executions across 5 targets ([`fuzz/`](fuzz/README.md)), and Miri Tree-Borrows verification (`dopesheet-ffi`: 7/7 pass, 0 UB, 0 leaks) are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected release medians on a desktop x86_64 CPU:
+## Performance & Verification
 
-| Workload | Median Latency | Throughput / Notes | Heap Alloc |
+Selected `v0.1.0` release medians on a desktop x86_64 CPU (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all **161 Criterion cases**, soak telemetry, fuzzing stats, and Miri reports):
+
+| Workload | Median | Throughput / Notes | Heap Alloc |
 |---|---:|---|---:|
-| `TickReal::ratio_in_span` (`Tick::MIN..Tick::MAX`) | **5.0 ns** | Limb-safe `Q64.64` / wide `i128` | `0 B` |
 | `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **3.9 ns / 6.9 ns / 63.5 ns** | Exact monotonic Bezier (`1e-12` IVT) | `0 B` |
-| `quat_slerp` / `Euler <-> Quat` round-trip (`f64`, `#![no_std]`) | **19.2 ns / 33.7 ns** | Closed-form 6-order fixed-axis, `0` unsafe | `0 B` |
-| `TempoMap` 1,000-seg ramp / `TimeSigMap` 512-change round-trip | **68.4 ns / 75.5 ns** | Analytic log/exp + dyadic prefixes | `0 B` |
-| `RulerSolver` 1440 px (`Seconds` / `SMPTE DF` / `Musical` 100-seg) | **6.0 µs / 7.4 µs / 13.4 µs** | 3-tier `C0`-continuous ladder | `0 B` |
-| `recalc_tangents` (`LocalAuto` / `C²` open, 100,000 keys) | **0.76–1.51 ms / 2.11–5.26 ms** | Up to **132 M keys/s** in-place | `0 B` |
-| `simplify_curve_bezier` (`StandardThird`, 100,000 keys) | **60.2 ms** | **1.66 M keys/s**, closed-form 2×2 fit | — |
-| `CompiledCurveBatch` 16,384 shared-track channels (64 curves) | **6.99 µs** | **2.34 G channels/s** (`0.43 ns/ch`) | `0 B` |
-| `CompiledCurveBatch` 16,384 **distinct** 1:1 cubic tracks | **161.1 µs** | **101.7 M channels/s** (64 B `CachedSpan`) | `0 B` |
-| `ShardedCurveBatch` 65,536 **distinct** tracks (16 Rayon shards) | **1.05 ms** | **62.2 M channels/s** (**`5.55×`** vs `5.86 ms` 1T) | `0 B` (warm pool) |
-| `ShardedQuatBatch` 16,384 **distinct** Squad tracks (16 shards) | **274.6 µs** | **59.7 M quats/s** (**`4.09×`** vs `1.12 ms` 1T) | `0 B` (warm pool) |
-| `CompiledQuatBatch` 1,024 distinct tracks (`CubicHermite` / `Squad`) | **10.1 µs / 72.8 µs** | **101.4 / 14.1 M quats/s** (**`2.28×`** vs cursors) | `0 B` |
+| `CompiledCurveBatch` 16,384 shared / distinct tracks | **6.99 µs / 161.1 µs** | **2.34 G / 101.7 M ch/s** (64 B `CachedSpan`) | `0 B` |
+| `ShardedCurveBatch` 65,536 distinct tracks (16 shards) | **1.05 ms** | **62.2 M ch/s** (`5.55×` vs `5.86 ms` 1T) | `0 B` (warm pool) |
+| `CompiledQuatBatch` 1,024 distinct (`CubicHermite` / `Squad`) | **10.1 µs / 72.8 µs** | **101.4 / 14.1 M quats/s** (`2.28×` vs cursors) | `0 B` |
+| `ShardedQuatBatch` 16,384 distinct Squad tracks (16 shards) | **274.6 µs** | **59.7 M quats/s** (`4.09×` vs `1.12 ms` 1T) | `0 B` (warm pool) |
 | `CompiledGroupBatch` 1,024 `Euler -> Quat` (64 shared / 3,072 indep.) | **11.3 µs / 32.6 µs** | **91.0 / 31.4 M groups/s** (`2.89×` axis dedup) | `0 B` |
 | `LayerCurveRequest` (4,096 anim weights) / `evaluate_view` (Live) | **29.8 µs / 9.1 µs** | **137 M / 451 M ch/s** | `0 B` |
-| `SubSequenceResolver` 4-level nested crossfade + events | **9.1 µs** | Exact rational `i128` timebase + ancestor cycle check | — |
-| `dopesheet-ffi` C99 16,384-ch batch / 8-thread concurrent FFI | **181.8 µs / 1.24 M fps** | **`1.12×`** vs pure Rust (`162.3 µs`), Miri 7/7 clean | `0 B` |
-| `.dsbin` v1 encode / validated decode (100,000 keys, `#![no_std]`) | **10.7 ms / 12.1 ms** | **`4.05×` smaller** (`5.8 MB` vs `23.5 MB` JSON), **`2.3×` faster** | — |
-| `gltf` 64-joint `CUBICSPLINE` export / import (`dopesheet::gltf`) | **3.92 ms / 11.35 ms** | **5.87 M / 2.03 M elems/s**, zero new deps | — |
-| `sample_clips` on 1,000 crossfaded + curve-warped clips | **76.1 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
-| `sample_events_interval` across 10,000 point markers | **33.7 µs** | **297 M events/s**, $O(\log M + N)$ | `0 B` |
-| `CurveEnvelopeTree` cold build / warm 10% query on 100,000 keys | **594 µs / 7.6 µs** | **168 M keys/s** cold, **13.1 Gkeys/s** warm | `0 B` |
-| `build_view_snapshot` Split view on 100,000-key M4 mocap (10 s) | **1.34–3.63 ms** | **`644 µs`** native WGPU / **`1.20 ms`** WASM Canvas2D | `0 B` |
-| `HitTest` Split view on 10,000-key normalized mocap | **2.3 µs** | Reuses cached 4-ary M4 pyramid | `0 B` |
-| `apply_delta` + `Undo` + `Redo` on 100k-key Studio document | **2.23 µs** | `O(dirty)` lazy CoW staging | — |
-| `ripple_feasibility` (`AutoSplit` + linked A/V + markers, 1,000 clips) | **192 µs** | $O(N \log N)$ depth-band solver (**5.2 M clips/s**) | — |
-| `export_otio_json` on 250 crossfaded clips | **997 µs** | Zero-DOM typed serialization (**251k clips/s**) | — |
+| `SubSequenceResolver` 4-level nested crossfade + events | **9.1 µs** | Exact rational `i128` timebase + cycle guard | — |
+| `CurveEnvelopeTree` cold build / warm query (100k keys) | **594 µs / 7.6 µs** | **168 M keys/s** cold (`6.65 ms` on 1M keys) | `0 B` |
+| `build_view_snapshot` Split view on 100k-key M4 mocap | **1.34–3.63 ms** | **`644 µs`** native WGPU / **`1.20 ms`** WASM | `0 B` |
+| `simplify_curve_bezier` (`StandardThird`, 100,000 keys) | **60.2 ms** | **1.66 M keys/s**, closed-form 2×2 fit | — |
+| `.dsbin` v1 encode / validated decode (100,000 keys) | **10.7 ms / 12.1 ms** | **`4.05×` smaller** (`5.8 MB` vs `23.5 MB` JSON) | — |
+| `dopesheet::gltf` 64-joint `CUBICSPLINE` export / import | **3.92 ms / 11.35 ms** | **5.87 M / 2.03 M elems/s**, zero new deps | — |
+| `dopesheet-ffi` 16,384-ch C99 batch / 8-thread concurrent | **181.8 µs / 1.24 M fps** | **`1.12×`** vs pure Rust (`162.3 µs`) | `0 B` |
 
-Run the entire suite locally:
+**Hardening & Verification**:
+- **Industrial Soak Suite** (`--release -- --ignored`): 1,000,000-key end-to-end pipeline (`bit_exact`, `0 B` snapshot), 65,536-track × 20 hot recompiles, 10,000-step randomized edit/undo/preview state machine (`172k steps/s`, `bit_exact`), 10,000 adversarial parser bombs (`0` panics), and 8-thread × 50,000-frame C99 FFI concurrency (`bit_exact`).
+- **ASan Fuzzing** ([`fuzz/`](fuzz/README.md)): **4,668,586** coverage-guided libFuzzer + ASan executions across `dsbin_decode`, `gltf_import`, `otio_import`, `curve_simplify`, and `nle_ops` with **0 crashes and 0 invariant violations**.
+- **Miri**: All **7/7** `dopesheet-ffi` unit and multithreaded/aliasing/lifecycle stress tests pass under `-Zmiri-strict-provenance -Zmiri-tree-borrows` with **0 UB, 0 data races, and 0 memory leaks**.
 
-```sh
-cargo bench -p dopesheet-bench
-```
+---
 
-## Documentation & Architecture Decisions
+## Documentation & Architecture Decision Records
 
 - System overview: [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- Benchmark suite, 161-case baseline & stress/fuzz/Miri report: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+- Benchmark suite & verification report: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md)
 - Architecture Decision Records:
   - [`ADR-0001`](docs/adr/0001-integer-flicks-tickreal-and-segmented-tempomap.md): Integer Flicks, `TickReal`, and Segmented `TempoMap`

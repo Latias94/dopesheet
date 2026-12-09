@@ -25,7 +25,7 @@ Every `.dsbin` file begins with a fixed 16-byte little-endian header:
 
 `inspect_header` validates all framing fields and the CRC-32 checksum with `0 B` heap allocation before decoding begins.
 
-### 2. SoA-First Canonical Little-Endian Payload (Unified Runtime + Editable Scope, T2-A)
+### 2. SoA-First Canonical Little-Endian Payload (Unified Runtime + Editable Scope)
 
 - The payload encodes the exact canonical `TimelineDocDto` fields (including all `CurveModifier` stacks, `ClipLoopMode`, lazy `QuatInterp::CubicHermite` derivatives, `TrackProperties`, `Timebase` maps, and sparse `high_water` / `key_high_water` generation records from ADR-0006) as raw little-endian integers and IEEE-754 `f64` bit patterns — zero field names, zero ASCII formatting, and zero external crate dependencies.
 - `CurveTrack`, `QuatTrack`, and `DiscreteTrack` stream dense Structure-of-Arrays vectors directly. When a `QuatTrack` has no `CubicHermite` keys, a single `0u8` flag omits tangent streams completely (`0 B` on wire and in memory).

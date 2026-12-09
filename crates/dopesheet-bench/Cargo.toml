@@ -46,9 +46,9 @@ name = "view_and_interaction"
 harness = false
 
 [[bench]]
-name = "v02_features"
+name = "composition_and_parallel"
 harness = false
 
 [[bench]]
-name = "v02_interop_and_abi"
+name = "interop_and_abi"
 harness = false

@@ -1,4 +1,4 @@
-//! Criterion benchmarks for Dopesheet v0.2 curve authoring, runtime evaluation,
+//! Criterion benchmarks for curve authoring, runtime evaluation,
 //! timeline composition, storage, and sharded playback.
 
 use std::collections::BTreeMap;
@@ -41,7 +41,7 @@ use dopesheet_bench::{
 };
 
 fn bench_curve_process(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/curve_process");
+    let mut group = c.benchmark_group("curve_process");
     let dense = build_dense_curve_track(100_000, 100, Extrapolation::Hold);
     let keys: Vec<CurveKey> = dense
         .times()
@@ -175,7 +175,7 @@ fn bench_curve_process(c: &mut Criterion) {
 }
 
 fn bench_compiled_quat_batch(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/eval_rotation");
+    let mut group = c.benchmark_group("eval_rotation");
     let count = 1_024_usize;
     group.throughput(Throughput::Elements(count as u64));
 
@@ -222,7 +222,7 @@ fn bench_compiled_quat_batch(c: &mut Criterion) {
 }
 
 fn bench_compiled_group_batch(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/eval_group");
+    let mut group = c.benchmark_group("eval_group");
     let group_count = 1_024_usize;
     group.throughput(Throughput::Elements(group_count as u64));
 
@@ -251,7 +251,7 @@ fn bench_compiled_group_batch(c: &mut Criterion) {
 }
 
 fn bench_modifiers_and_envelopes(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/modifiers_and_envelopes");
+    let mut group = c.benchmark_group("modifiers_and_envelopes");
     let mut doc = TimelineDoc::new(DocId(14));
     let track = doc
         .add_track(None, TrackKind::Curve(build_modified_curve_track(10_000)))
@@ -307,7 +307,7 @@ fn bench_modifiers_and_envelopes(c: &mut Criterion) {
 }
 
 fn bench_layers_loops_subseq(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/layers_loops_subseq");
+    let mut group = c.benchmark_group("layers_loops_subseq");
     let slot_count = 4096;
     let (doc, layers, base) = build_layer_eval_scene(slot_count);
     let mut compiled = CompiledCurveBatch::compile_layers(&doc, &layers).unwrap();
@@ -527,7 +527,7 @@ fn bench_nested_subsequences(group: &mut BenchmarkGroup<'_, WallTime>) {
 }
 
 fn bench_dsbin_vs_json(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/binary_dsbin");
+    let mut group = c.benchmark_group("binary_dsbin");
 
     for key_count in [10_000_usize, 100_000] {
         let mut doc = TimelineDoc::new(DocId(30));
@@ -591,7 +591,7 @@ fn bench_dsbin_vs_json(c: &mut Criterion) {
 }
 
 fn bench_sharded_parallel(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v02/parallel_sharded");
+    let mut group = c.benchmark_group("parallel_sharded");
     let track_count = 65_536_usize;
     group.throughput(Throughput::Elements(track_count as u64));
 

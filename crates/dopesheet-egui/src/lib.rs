@@ -1,7 +1,20 @@
-//! egui timeline and curve controls backed by [`dopesheet`].
+//! Pure-Rust (`#![forbid(unsafe_code)]`) `egui` timeline, dope sheet, and F-Curve widget suite
+//! backed by [`dopesheet`].
 //!
-//! Keep a [`TimelineWidget`] per view. Single-view workspaces own their transport,
-//! while a [`dopesheet::MultiViewHost`] advances shared playback once per frame.
+//! Keep a [`TimelineWidget`] per view. Single-view workspaces own their transport, while a
+//! [`dopesheet::MultiViewHost`] advances shared playback once per frame across linked panes.
+//!
+//! ```no_run
+//! use dopesheet::view::Viewport2D;
+//! use dopesheet::{DocId, DopesheetWorkspace};
+//! use dopesheet_egui::TimelineWidget;
+//!
+//! let mut workspace = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
+//! let mut widget = TimelineWidget::new();
+//! // Inside your egui frame:
+//! // let output = widget.show(ui, &mut workspace)?;
+//! # let _ = (&mut workspace, &mut widget);
+//! ```
 
 #![forbid(unsafe_code)]
 

@@ -1,10 +1,10 @@
 # dopesheet-imgui
 
-Flagship Dear ImGui adapter and interactive timeline/F-Curve widget for [`dopesheet`](https://crates.io/crates/dopesheet), built on [`dear-imgui-rs`](https://crates.io/crates/dear-imgui-rs).
+Dear ImGui adapter and interactive timeline/F-Curve widget suite for [`dopesheet`](https://crates.io/crates/dopesheet), built on [`dear-imgui-rs`](https://crates.io/crates/dear-imgui-rs).
 
 ## Highlights
 
-- **Zero-Allocation Draw Path**: Renders curves, M4 envelopes, and grid lines strictly via `DrawListMut::path_clear` / `path_line_to` / `path_stroke` (avoiding per-vertex `add_polyline` allocations) with stack-formatted ruler and timecode labels.
-- **Full Authoring Widget (`TimelineWidget`)**: DopeSheet, GraphEditor (`Raw` / `Normalized` / `GroupedByUnit`), synchronized `Split` view, variable-tempo musical & SMPTE rulers, NLE crossfade visualization, and live `0 B` steady-state drag previews.
+- **Zero-Allocation Draw Path**: Renders curves, M4 envelopes, and grid lines strictly via `DrawListMut::path_clear` / `path_line_to` / `path_stroke` with stack-formatted ruler and timecode labels.
+- **Complete Authoring Studio (`TimelineWidget`)**: DopeSheet, GraphEditor (`Raw` / `Normalized` / `GroupedByUnit`), synchronized `Split` view, variable-tempo musical & drop-frame SMPTE rulers, hit-locked context menu, field-diff `TimelineInspector`, filterable/reorderable Track Outliner, `TimelineHistoryPanel`, `ClipContentPainter` waveform/thumbnail hooks, and linked multi-pane `MultiViewHost` support (`show_pane`).
 - **Inline `CurveField`**: Compact inspector curve preview with click-to-edit popup curve editor.
-- **WGPU Studio Showcase**: Run `cargo run -p dopesheet-imgui --example studio --release` (supports interactive window mode or offscreen `--screenshot <path.png>` capture).
+- **WGPU Studio Example**: Run `cargo run -p dopesheet-imgui --example studio --release` (supports interactive window mode or offscreen `--screenshot <path.png>` capture).

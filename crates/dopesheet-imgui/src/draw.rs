@@ -10,9 +10,9 @@ use dopesheet::view::{
     YAxisMode,
 };
 
-use crate::format::{append_unit, format_axis_value, format_grid_label};
 use crate::theme::alpha;
 use crate::{StackLabel, TimelineTheme};
+use dopesheet::format::{format_axis_value, format_grid_label, format_unit_suffix as append_unit};
 
 pub(crate) type PayloadLabel = fn(PayloadId) -> Option<&'static str>;
 

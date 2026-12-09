@@ -1120,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn wave_a_workspace_helpers_round_trip_and_preserve_redo_on_no_change() {
+    fn workspace_authoring_helpers_round_trip_and_preserve_redo_on_no_change() {
         use crate::curve::{BakeOptions, BakeStep, SimplifyOptions};
         use crate::interaction::{MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid};
         use crate::model::preview::{KeyCollisionPolicy, ReadView};

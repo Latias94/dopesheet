@@ -7,10 +7,10 @@ use dopesheet::view::{VisibleCurveSegment, VisibleTrackKind, VisibleTrackRow};
 
 use crate::StackLabel;
 use crate::draw::Canvas;
-use crate::format::append_unit;
 use crate::theme::alpha;
 use crate::view_access::{DocumentStamp, ViewAccess, unlocked_track};
 use crate::widget::tooltip;
+use dopesheet::format::format_unit_suffix as append_unit;
 
 const TRACK_PAYLOAD: &str = "dopesheet-track";
 
