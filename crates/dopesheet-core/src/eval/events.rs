@@ -7,7 +7,8 @@ use crate::model::{DiscreteTrack, TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange, TickReal};
 
 mod warp;
-pub use warp::sample_warped_clip_events;
+pub(super) use warp::{ClipSourceMap, SourceTime};
+pub use warp::{sample_warped_clip_events, visit_warped_clip_events};
 
 /// An advance traverses edges. A seek samples the discrete state at the destination.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -64,7 +65,8 @@ pub struct EventHit {
     pub kind: EventHitKind,
     /// Unfolded timeline coordinate of the crossing or seek destination.
     pub timeline_time: TickReal,
-    /// Signed lap relative to the loop start. Zero when looping is disabled.
+    /// Signed lap relative to the loop start. A repeating clip reports its media lap.
+    /// Zero when looping is disabled.
     pub lap: i64,
 }
 
@@ -122,17 +124,53 @@ pub fn visit_events_interval(
     Ok(ControlFlow::Continue(()))
 }
 
-type VisitResult = Result<ControlFlow<()>>;
+pub(super) type VisitResult = Result<ControlFlow<()>>;
+
+pub(super) const DEFAULT_MAX_EVENT_LAPS: usize = 4_096;
+
+pub(super) struct LapBudget {
+    limit: usize,
+    remaining: usize,
+}
+
+impl LapBudget {
+    pub(super) const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+        }
+    }
+
+    pub(super) fn enter_lap(&mut self) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(CoreError::CapacityExceeded {
+                required: self.limit.saturating_add(1),
+                available: self.limit,
+            })?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
-struct DirectedRange {
-    start: TickReal,
-    end: TickReal,
-    start_closed: bool,
-    end_closed: bool,
+pub(super) struct DirectedRange {
+    pub start: TickReal,
+    pub end: TickReal,
+    pub start_closed: bool,
+    pub end_closed: bool,
 }
 
 impl DirectedRange {
+    pub(super) const fn point(time: TickReal) -> Self {
+        Self {
+            start: time,
+            end: time,
+            start_closed: true,
+            end_closed: true,
+        }
+    }
+
     fn half_open(range: TickRange) -> Self {
         Self {
             start: range.start().into(),
@@ -142,21 +180,44 @@ impl DirectedRange {
         }
     }
 
-    fn reverse(self) -> bool {
+    pub(super) fn reverse(self) -> bool {
         self.end < self.start
     }
 
-    fn ascending(self) -> Self {
-        if self.reverse() {
-            Self {
-                start: self.end,
-                end: self.start,
-                start_closed: self.end_closed,
-                end_closed: self.start_closed,
-            }
-        } else {
-            self
+    pub(super) fn is_empty(self) -> bool {
+        self.start == self.end && !(self.start_closed && self.end_closed)
+    }
+
+    pub(super) fn ascending(self) -> Self {
+        if self.reverse() { self.flipped() } else { self }
+    }
+
+    fn flipped(self) -> Self {
+        Self {
+            start: self.end,
+            end: self.start,
+            start_closed: self.end_closed,
+            end_closed: self.start_closed,
         }
+    }
+
+    pub(super) fn intersect_half_open(self, range: TickRange) -> Option<Self> {
+        let bounds = self.ascending();
+        let start = bounds.start.max(range.start().into());
+        let end = bounds.end.min(range.end().into());
+        let clipped = Self {
+            start,
+            end,
+            start_closed: start > bounds.start || bounds.start_closed,
+            end_closed: end < range.end().into() && (end < bounds.end || bounds.end_closed),
+        };
+        (start <= end && !clipped.is_empty()).then(|| {
+            if self.reverse() {
+                clipped.flipped()
+            } else {
+                clipped
+            }
+        })
     }
 
     fn contains(self, time: TickReal) -> bool {
@@ -180,23 +241,23 @@ impl DirectedRange {
 }
 
 #[derive(Clone, Copy)]
-struct Position {
-    time: TickReal,
-    lap: i64,
+pub(super) struct Position {
+    pub time: TickReal,
+    pub lap: i64,
 }
 
 #[derive(Clone, Copy)]
-struct Traversal {
-    start: Position,
-    end: Position,
-    unfolded_end: TickReal,
-    window: Option<TickRange>,
-    reverse: bool,
+pub(super) struct Traversal {
+    pub start: Position,
+    pub end: Position,
+    pub unfolded_end: TickReal,
+    pub window: Option<TickRange>,
+    pub reverse: bool,
     start_closed: bool,
 }
 
 impl Traversal {
-    fn new(interval: EvalInterval) -> Result<Self> {
+    pub(super) fn new(interval: EvalInterval) -> Result<Self> {
         let unfolded_end = interval
             .start
             .checked_add(interval.delta)
@@ -231,13 +292,21 @@ impl Traversal {
         })
     }
 
-    fn lap_offset(self, lap: i64) -> i128 {
+    pub(super) fn lap_offset(self, lap: i64) -> i128 {
         self.window.map_or(0, |window| {
             i128::from(lap) * i128::from(window.duration().0)
         })
     }
 
-    fn parts(self) -> impl Iterator<Item = TraversalPart> {
+    pub(super) const fn seek_part(self) -> TraversalPart {
+        TraversalPart {
+            lap: self.end.lap,
+            range: DirectedRange::point(self.end.time),
+            from_exclusive_end: false,
+        }
+    }
+
+    pub(super) fn parts(self) -> impl Iterator<Item = TraversalPart> {
         let mut next_lap = Some(self.start.lap);
         core::iter::from_fn(move || {
             let lap = next_lap?;
@@ -265,21 +334,21 @@ impl Traversal {
                     },
                     end_closed: last || self.reverse,
                 },
-                from_exclusive_loop_end: !first && self.reverse,
+                from_exclusive_end: !first && self.reverse,
             })
         })
     }
 }
 
 #[derive(Clone, Copy)]
-struct TraversalPart {
-    lap: i64,
-    range: DirectedRange,
-    from_exclusive_loop_end: bool,
+pub(super) struct TraversalPart {
+    pub lap: i64,
+    pub range: DirectedRange,
+    pub from_exclusive_end: bool,
 }
 
 /// Shifts an unfolded position without narrowing the intermediate tick difference.
-fn shift_time(time: TickReal, ticks: i128) -> Result<TickReal> {
+pub(super) fn shift_time(time: TickReal, ticks: i128) -> Result<TickReal> {
     let whole = i64::try_from(i128::from(time.floor_tick().0) + ticks)
         .map_err(|_| CoreError::ArithmeticOverflow)?;
     Ok(TickReal(
@@ -287,13 +356,13 @@ fn shift_time(time: TickReal, ticks: i128) -> Result<TickReal> {
     ))
 }
 
-struct EventTracks<'a> {
+pub(super) struct EventTracks<'a> {
     doc: &'a TimelineDoc,
     tracks: &'a [TrackId],
 }
 
 impl<'a> EventTracks<'a> {
-    fn new(doc: &'a TimelineDoc, tracks: &'a [TrackId]) -> Result<Self> {
+    pub(super) fn new(doc: &'a TimelineDoc, tracks: &'a [TrackId]) -> Result<Self> {
         for &track in tracks {
             let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
             if !matches!(entry.kind(), TrackKind::Discrete(_) | TrackKind::Marker(_)) {
@@ -315,7 +384,7 @@ impl<'a> EventTracks<'a> {
         })
     }
 
-    fn seek(
+    pub(super) fn seek(
         &self,
         target: TickReal,
         timeline_time: TickReal,
@@ -416,13 +485,16 @@ impl<'a> EventTracks<'a> {
         next
     }
 
-    fn advance(
+    pub(super) fn advance(
         &self,
         mut range: DirectedRange,
         lap: i64,
         mut time_at: impl FnMut(Tick) -> Result<TickReal>,
         visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
     ) -> VisitResult {
+        if range.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
         if let &[track_id] = self.tracks {
             match self.kind(track_id) {
                 TrackKind::Discrete(track) => {

@@ -1,6 +1,7 @@
 use core::f64::consts::{PI, TAU};
 
 use crate::error::{CoreError, Result};
+use crate::eval::rotation_eval::PreparedQuatEdge;
 use crate::time::{Tick, TickReal};
 
 use super::bezier::lerp;
@@ -228,25 +229,15 @@ pub(crate) fn eval_quat_hermite_span(
     in_t1: [f64; 4],
     time: TickReal,
 ) -> [f64; 4] {
-    let from_time = TickReal::from_tick(start.0);
-    let to_time = TickReal::from_tick(end.0);
-    if time <= from_time {
-        return start.1;
-    }
-    if time >= to_time {
-        return end.1;
-    }
-    let dt = tick_diff_f64(end.0, start.0);
-    let from_start = time.diff_f64(from_time);
-    let to_end = to_time.diff_f64(time);
-    let uv = if from_start <= to_end {
-        let u = from_start / dt;
-        [u, 1.0 - u]
-    } else {
-        let v = to_end / dt;
-        [1.0 - v, v]
-    };
-    eval_quat_hermite_parameter(start.1, out_t0, end.1, in_t1, dt, uv)
+    PreparedQuatEdge::prepare(
+        None,
+        start,
+        end,
+        None,
+        QuatInterp::CubicHermite,
+        [out_t0, in_t1],
+    )
+    .sample(time)
 }
 
 fn eval_quat_hermite_parameter(
@@ -293,6 +284,7 @@ fn eval_quat_hermite_parameter(
 /// Evaluates an edge of a quaternion track with unit inputs and ordered ticks.
 /// `previous` and `next` supply adjacent samples for Squad. Omit a neighbor at an
 /// open endpoint, or pass its time in the neighboring cycle for a cyclic edge.
+/// Hermite edges use zero derivatives here. Track evaluation uses the authored derivatives.
 pub fn eval_quat_edge(
     previous: Option<(Tick, [f64; 4])>,
     start: (Tick, [f64; 4]),
@@ -301,78 +293,151 @@ pub fn eval_quat_edge(
     time: TickReal,
     interpolation: QuatInterp,
 ) -> [f64; 4] {
-    let from_time = TickReal::from_tick(start.0);
-    let to_time = TickReal::from_tick(end.0);
     if interpolation == QuatInterp::CubicHermite {
-        // The standalone edge API has no derivative inputs. Track evaluation
-        // supplies authored derivatives to the Hermite span evaluator.
         return eval_quat_hermite_span(start, [0.0; 4], end, [0.0; 4], time);
     }
-    if time <= from_time {
-        return start.1;
+    PreparedQuatEdge::prepare(previous, start, end, next, interpolation, [[0.0; 4]; 2]).sample(time)
+}
+
+impl PreparedQuatEdge {
+    pub(crate) fn prepare(
+        previous: Option<(Tick, [f64; 4])>,
+        start: (Tick, [f64; 4]),
+        end: (Tick, [f64; 4]),
+        next: Option<(Tick, [f64; 4])>,
+        interpolation: QuatInterp,
+        [out_t0, in_t1]: [[f64; 4]; 2],
+    ) -> Self {
+        let dt_ticks = tick_diff_f64(end.0, start.0);
+        // Multiplication by a power of two preserves the division's rounding.
+        // Other reciprocals round before the multiply, which can change the sample.
+        let inv_span =
+            if dt_ticks > 0.0 && dt_ticks.to_bits().trailing_zeros() >= f64::MANTISSA_DIGITS - 1 {
+                1.0 / dt_ticks
+            } else {
+                0.0
+            };
+        let mut edge = Self {
+            t0: start.0,
+            t1: end.0,
+            inv_span,
+            dt_ticks,
+            q0: start.1,
+            q1: end.1,
+            c0: out_t0,
+            c1: in_t1,
+            edge_dot: 0.0,
+            control_dot: 0.0,
+            interpolation,
+        };
+        if interpolation != QuatInterp::CubicHermite {
+            (edge.q1, edge.edge_dot) = align_hemisphere_with_dot(edge.q0, edge.q1);
+        }
+        if interpolation == QuatInterp::Squad {
+            (edge.c0, edge.c1) = squad_controls(previous, start, (end.0, edge.q1), next, dt_ticks);
+            edge.control_dot = quat_dot(edge.c0, edge.c1);
+        }
+        edge
     }
-    let (to, edge_dot) = align_hemisphere_with_dot(start.1, end.1);
-    if time >= to_time {
-        return to;
+
+    #[inline]
+    pub(crate) fn sample(&self, time: TickReal) -> [f64; 4] {
+        let from_time = TickReal::from_tick(self.t0);
+        if time <= from_time {
+            return self.q0;
+        }
+        let to_time = TickReal::from_tick(self.t1);
+        if time >= to_time {
+            return self.q1;
+        }
+        if self.interpolation == QuatInterp::Constant {
+            return self.q0;
+        }
+        let from_start = time.diff_f64(from_time);
+        if self.interpolation == QuatInterp::CubicHermite {
+            let to_end = to_time.diff_f64(time);
+            let uv = if from_start <= to_end {
+                let u = self.ratio(from_start);
+                [u, 1.0 - u]
+            } else {
+                let v = self.ratio(to_end);
+                [1.0 - v, v]
+            };
+            return eval_quat_hermite_parameter(
+                self.q0,
+                self.c0,
+                self.q1,
+                self.c1,
+                self.dt_ticks,
+                uv,
+            );
+        }
+        let u = self.ratio(from_start);
+        let edge = slerp_lifted_with_dot(self.q0, self.q1, self.edge_dot, u);
+        if self.interpolation != QuatInterp::Squad {
+            return edge;
+        }
+        // Keep the controls in the lift selected by the key edge. Flipping a
+        // control independently can change the derivative at a knot.
+        let control = if self.control_dot < -SLERP_LINEAR_DOT {
+            let midpoint = slerp_lifted_with_dot(self.q0, self.q1, self.edge_dot, 0.5);
+            if u < 0.5 {
+                slerp_lifted(self.c0, midpoint, 2.0 * u)
+            } else {
+                slerp_lifted(midpoint, self.c1, 2.0 * u - 1.0)
+            }
+        } else {
+            slerp_lifted_with_dot(self.c0, self.c1, self.control_dot, u)
+        };
+        slerp_lifted(edge, control, 2.0 * u * (1.0 - u))
     }
-    if interpolation == QuatInterp::Constant {
-        return start.1;
+
+    #[inline]
+    fn ratio(&self, distance: f64) -> f64 {
+        if self.inv_span > 0.0 {
+            distance * self.inv_span
+        } else {
+            distance / self.dt_ticks
+        }
     }
-    let dt = tick_diff_f64(end.0, start.0);
-    let u = time.diff_f64(from_time) / dt;
-    let edge = slerp_lifted_with_dot(start.1, to, edge_dot, u);
-    if interpolation != QuatInterp::Squad {
-        return edge;
-    }
+}
+
+fn squad_controls(
+    previous: Option<(Tick, [f64; 4])>,
+    start: (Tick, [f64; 4]),
+    (end_time, to): (Tick, [f64; 4]),
+    next: Option<(Tick, [f64; 4])>,
+    dt: f64,
+) -> ([f64; 4], [f64; 4]) {
     // Share the interior edge logarithm between both endpoint Squad tangents:
     // since `to` is hemisphere-aligned to `start`, `log(to^-1 * start) == -log(start^-1 * to)`.
-    let need_from = previous.is_some_and(|(t, _)| tick_diff_f64(start.0, t) > 0.0);
-    let need_to = next.is_some_and(|(t, _)| tick_diff_f64(t, end.0) > 0.0);
-    let edge_log = if need_from || need_to {
+    let previous = previous
+        .map(|(tick, quat)| (tick_diff_f64(start.0, tick), quat))
+        .filter(|&(duration, _)| duration > 0.0);
+    let next = next
+        .map(|(tick, quat)| (tick_diff_f64(tick, end_time), quat))
+        .filter(|&(duration, _)| duration > 0.0);
+    if dt <= 0.0 {
+        return (start.1, to);
+    }
+    let edge_log = if previous.is_some() || next.is_some() {
         quat_log(quat_mul(quat_conj(start.1), to))
     } else {
         [0.0; 3]
     };
-    let from_control = match previous {
-        Some((t, q)) => {
-            let dt_prev = tick_diff_f64(start.0, t);
-            if dt_prev > 0.0 && dt > 0.0 {
-                let left_log = quat_log(quat_mul(quat_conj(start.1), align_hemisphere(start.1, q)));
-                squad_tangent_from_logs(start.1, left_log, edge_log, dt_prev, dt)
-            } else {
-                start.1
-            }
-        }
-        None => start.1,
-    };
-    let to_control = match next {
-        Some((t, q)) => {
-            let dt_next = tick_diff_f64(t, end.0);
-            if dt > 0.0 && dt_next > 0.0 {
-                let left_log = [-edge_log[0], -edge_log[1], -edge_log[2]];
-                let right_log = quat_log(quat_mul(quat_conj(to), align_hemisphere(to, q)));
-                squad_tangent_from_logs(to, left_log, right_log, dt, dt_next)
-            } else {
-                to
-            }
-        }
-        None => to,
-    };
-    // Keep the controls in the lift selected by the key edge. Independently flipping
-    // a control can introduce a sign jump in the blend and change a knot derivative.
-    let control_dot = quat_dot(from_control, to_control);
-    let control = if control_dot < -SLERP_LINEAR_DOT {
-        // At nearly antipodal controls, route the control arc via the key midpoint.
-        let midpoint = slerp_lifted_with_dot(start.1, to, edge_dot, 0.5);
-        if u < 0.5 {
-            slerp_lifted(from_control, midpoint, 2.0 * u)
-        } else {
-            slerp_lifted(midpoint, to_control, 2.0 * u - 1.0)
-        }
-    } else {
-        slerp_lifted_with_dot(from_control, to_control, control_dot, u)
-    };
-    slerp_lifted(edge, control, 2.0 * u * (1.0 - u))
+    let from_control = previous.map_or(start.1, |(dt_prev, quat)| {
+        let left_log = quat_log(quat_mul(
+            quat_conj(start.1),
+            align_hemisphere(start.1, quat),
+        ));
+        squad_tangent_from_logs(start.1, left_log, edge_log, dt_prev, dt)
+    });
+    let to_control = next.map_or(to, |(dt_next, quat)| {
+        let left_log = [-edge_log[0], -edge_log[1], -edge_log[2]];
+        let right_log = quat_log(quat_mul(quat_conj(to), align_hemisphere(to, quat)));
+        squad_tangent_from_logs(to, left_log, right_log, dt, dt_next)
+    });
+    (from_control, to_control)
 }
 
 impl EulerOrder {
