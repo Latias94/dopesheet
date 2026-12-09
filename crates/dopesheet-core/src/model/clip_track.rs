@@ -194,8 +194,21 @@ impl Clip {
         self.validate_source_window(Tick::ZERO, self.duration, warp_curve)
     }
 
+    pub(crate) fn loop_range(&self) -> Result<Option<TickRange>> {
+        if self.loop_mode == ClipLoopMode::Clamp {
+            return Ok(None);
+        }
+        self.available_range
+            .filter(|range| !range.is_empty())
+            .map(Some)
+            .ok_or(CoreError::EditRejected(
+                "repeating clip requires a nonempty media range",
+            ))
+    }
+
     /// Validates a clip-local source window, including windows extended for transition handles.
-    /// Source boundaries permit equality at the exclusive media endpoint.
+    /// Clamp checks media containment and permits equality at the exclusive media endpoint.
+    /// Repeating clips can traverse any representable unfolded source window.
     pub fn validate_source_window(
         &self,
         min: Tick,
@@ -205,7 +218,27 @@ impl Clip {
         if min > max {
             return Err(CoreError::EditRejected("reversed clip source window"));
         }
-        let (lo, hi) = match self.time_warp {
+        let (lo, hi) = self.unfolded_source_bounds(min, max, warp_curve)?;
+        if self.loop_range()?.is_none()
+            && let Some(available) = self.available_range
+            && (available.is_empty()
+                || lo < available.start().into()
+                || hi > available.end().into())
+        {
+            return Err(CoreError::EditRejected(
+                "clip source window exceeds available media",
+            ));
+        }
+        Ok(())
+    }
+
+    fn unfolded_source_bounds(
+        &self,
+        min: Tick,
+        max: Tick,
+        warp_curve: Option<&CurveTrack>,
+    ) -> Result<(TickReal, TickReal)> {
+        Ok(match self.time_warp {
             ClipTimeWarp::Linear(_) => {
                 let a = self.source_tick_at(min.into(), None)?;
                 let b = self.source_tick_at(max.into(), None)?;
@@ -232,17 +265,7 @@ impl Clip {
                     TickReal(scale_offset(origin, unit, bounds.max_v)?),
                 )
             }
-        };
-        if let Some(available) = self.available_range {
-            let available = TickRange::try_new(available.start(), available.duration())?;
-            if available.is_empty() || lo < available.start().into() || hi > available.end().into()
-            {
-                return Err(CoreError::EditRejected(
-                    "clip source window exceeds available media",
-                ));
-            }
-        }
-        Ok(())
+        })
     }
 }
 
@@ -335,6 +358,19 @@ impl ClipTrack {
             .checked_sub(1)
             .filter(|&index| index > first && TickReal::from_tick(self.ends[index]) > tick);
         [earliest, latest].into_iter().flatten()
+    }
+
+    /// Candidates intersecting a closed query window, in placement start order.
+    pub(crate) fn intersecting_indices(
+        &self,
+        lo: TickReal,
+        hi: TickReal,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let upper = self
+            .starts
+            .partition_point(|&start| TickReal::from_tick(start) <= hi);
+        let first = self.max_end[..upper].partition_point(|&end| TickReal::from_tick(end) <= lo);
+        (first..upper).filter(move |&index| TickReal::from_tick(self.ends[index]) > lo)
     }
 
     pub(super) fn rebuild(

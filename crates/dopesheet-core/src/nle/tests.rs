@@ -3,10 +3,11 @@ use alloc::vec::Vec;
 use proptest::prelude::*;
 
 use crate::curve::{Interpolation, KeyTangent};
+use crate::eval::sample_clips;
 use crate::id::{PayloadId, ScalarCurveRef};
 use crate::model::{
-    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker, MarkerTrack,
-    TrackFlags, TrackKind, TrackProperties,
+    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
+    MarkerTrack, TrackFlags, TrackKind, TrackProperties,
 };
 use crate::time::{FLICKS_PER_SECOND, FrameRate, TickRange, TickReal};
 use crate::transaction::HistoryStack;
@@ -239,6 +240,103 @@ fn slip_and_trim_use_interior_warp_extrema_and_reverse_media_handles() {
     apply_plan(&mut doc, &moved).unwrap();
     assert_eq!(doc.clip(reverse).unwrap().range().unwrap(), range(22, 28));
     assert_eq!(doc.clip(reverse).unwrap().source_in, Tick(14));
+}
+
+#[test]
+fn repeating_warps_trim_past_three_laps_and_keep_phase_through_split() {
+    for loop_mode in [ClipLoopMode::Loop, ClipLoopMode::PingPong] {
+        let mut doc = TimelineDoc::new(DocId(3));
+        let timeline = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+        let mut curve = CurveTrack::default();
+        let linear = KeyTangent {
+            interpolation: Interpolation::Linear,
+            ..KeyTangent::default()
+        };
+        curve
+            .insert_key(CurveKey::new(Tick(0), 0.0, linear))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(Tick(64), 64.0, linear))
+            .unwrap();
+        let warp = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let mut clip = media(100, 106);
+        clip.source_in = Tick(5);
+        clip.available_range = Some(range(5, 15));
+        clip.warp_phase_offset = Tick(2);
+        clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+        clip.loop_mode = loop_mode;
+        let id = doc.add_clip(timeline, clip).unwrap();
+        let plan = plan_trim(&doc, id, TrimEdge::Tail, 34).unwrap();
+        apply_plan(&mut doc, &plan).unwrap();
+        assert_eq!(doc.clip(id).unwrap().range().unwrap(), range(100, 140));
+
+        let mut samples = Vec::with_capacity(2);
+        let times = [137.5, 138.0, 138.5].map(|time| TickReal::try_from_f64(time).unwrap());
+        let before = times.map(|time| {
+            sample_clips(&doc, timeline, time, &mut samples).unwrap();
+            samples[0]
+        });
+        let ping = loop_mode == ClipLoopMode::PingPong;
+        assert_eq!(before[0].cycle_index, 3);
+        assert_eq!(before[0].reversed_cycle, ping);
+        assert_eq!(
+            before[0].source_time,
+            TickReal::try_from_f64(if ping { 5.5 } else { 14.5 }).unwrap()
+        );
+        assert_eq!(before[1].cycle_index, 4);
+        assert_eq!(before[1].source_time, Tick(5).into());
+        assert!(!before[1].reversed_cycle);
+
+        let plan = plan_split(&doc, id, Tick(138)).unwrap();
+        let right_id = plan.splits[0].right;
+        apply_plan(&mut doc, &plan).unwrap();
+        let right = doc.clip(right_id).unwrap();
+        assert_eq!(right.source_in, Tick(5));
+        assert_eq!(right.warp_phase_offset, Tick(40));
+        assert_eq!(right.loop_mode, loop_mode);
+        for (time, expected) in times.into_iter().zip(before) {
+            sample_clips(&doc, timeline, time, &mut samples).unwrap();
+            let sample = samples[0];
+            assert_eq!(sample.source_time, expected.source_time);
+            assert_eq!(sample.cycle_index, expected.cycle_index);
+            assert_eq!(sample.reversed_cycle, expected.reversed_cycle);
+        }
+    }
+}
+
+#[test]
+fn loop_left_never_waives_clamp_right_transition_handles() {
+    let mut doc = TimelineDoc::new(DocId(4));
+    let timeline = track(&mut doc, ClipPlacementPolicy::AllowCrossfadeOverlap);
+    let mut a = media(0, 12);
+    a.loop_mode = ClipLoopMode::Loop;
+    a.available_range = Some(range(0, 3));
+    let left = doc.add_clip(timeline, a).unwrap();
+    let mut b = media(10, 24);
+    b.source_in = Tick(2);
+    b.available_range = Some(range(1, 24));
+    assert!(matches!(
+        doc.add_clip(timeline, b.clone()),
+        Err(crate::CoreError::EditRejected(_))
+    ));
+    b.available_range = Some(range(0, 24));
+    let right = doc.add_clip(timeline, b).unwrap();
+    assert!(doc.crossfade(timeline, left, right).is_some());
+
+    let blocker = ConstraintBlocker::MediaHandleExhausted(right);
+    assert_eq!(
+        roll_feasibility(&doc, left, right).unwrap().min_blocker,
+        Some(blocker)
+    );
+    assert!(
+        matches!(plan_roll(&doc, left, right, -1), Err(PlanError::Blocked(reason)) if reason == blocker)
+    );
+    assert!(
+        matches!(plan_trim(&doc, left, TrimEdge::Tail, 1), Err(PlanError::Blocked(reason)) if reason == blocker)
+    );
+    let plan = plan_roll(&doc, left, right, 8).unwrap();
+    apply_plan(&mut doc, &plan).unwrap();
+    assert_eq!(doc.clip(left).unwrap().duration, Tick(20));
 }
 
 #[test]

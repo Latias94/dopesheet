@@ -21,6 +21,7 @@ pub fn trim_feasibility(
 }
 
 /// Moves the selected edge by `delta` timeline ticks. A head trim preserves surviving source phase.
+/// Repeating clips can extend past the original media span as long as their source map fits.
 pub fn plan_trim(
     doc: &TimelineDoc,
     clip: ClipId,
@@ -63,6 +64,7 @@ pub fn roll_feasibility(
 }
 
 /// Moves an adjacent edit point or crossfade, preserving its overlap and the outer endpoints.
+/// Each clip's loop mode governs its own media handles.
 pub fn plan_roll(
     doc: &TimelineDoc,
     left: ClipId,

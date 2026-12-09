@@ -2,14 +2,141 @@
 
 use alloc::vec::Vec;
 
+use crate::curve::KeyTangent;
 use crate::eval::sample_clips;
-use crate::id::{DocId, PayloadId};
+use crate::id::{DocId, PayloadId, ScalarCurveRef};
 use crate::model::{
-    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, TimelineDoc, TrackKind, TransitionCurve,
+    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack,
+    TimelineDoc, TrackKind, TransitionCurve,
 };
 use crate::time::{FrameRate, Tick};
 
 use super::{range, real, t};
+
+#[test]
+fn repeating_clips_sample_folded_media_and_signed_cycles_without_allocating() {
+    for mode in [ClipLoopMode::Loop, ClipLoopMode::PingPong] {
+        let mut doc = TimelineDoc::new(DocId(1));
+        let track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let mut clip =
+            Clip::new(range(100, 50), Tick(-12), FrameRate::FPS_24, PayloadId(0)).unwrap();
+        clip.available_range = Some(range(0, 10));
+        clip.loop_mode = mode;
+        doc.add_clip(track, clip).unwrap();
+
+        let ping = mode == ClipLoopMode::PingPong;
+        let mut hits = Vec::with_capacity(2);
+        let allocation = allocation_counter::measure(|| {
+            for (time, folded, lap, reversed) in [
+                (100.0, 8.0, -2, false),
+                (102.0, if ping { 10.0 } else { 0.0 }, -1, ping),
+                (111.5, if ping { 0.5 } else { 9.5 }, -1, ping),
+                (112.0, 0.0, 0, false),
+                (145.0, if ping { 7.0 } else { 3.0 }, 3, ping),
+            ] {
+                sample_clips(&doc, track, real(time), &mut hits).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].source_time, real(folded));
+                assert_eq!(hits[0].cycle_index, lap);
+                assert_eq!(hits[0].reversed_cycle, reversed);
+                assert_eq!(hits[0].source_uv, ((folded / 10.0) as f32, 0.0));
+            }
+        });
+        assert_eq!(allocation.bytes_total, 0);
+    }
+}
+
+#[test]
+fn repeating_clips_require_media_and_representable_unfolded_time() {
+    let mut doc = TimelineDoc::new(DocId(1));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(range(0, 1), Tick::MAX, FrameRate::FPS_24, PayloadId(0)).unwrap();
+    clip.loop_mode = ClipLoopMode::Loop;
+    clip.time_warp = ClipTimeWarp::Linear(0.0);
+    assert!(doc.add_clip(track, clip.clone()).is_err());
+    clip.available_range = Some(range(0, 0));
+    assert!(doc.add_clip(track, clip.clone()).is_err());
+    clip.available_range = Some(range(0, 1));
+    clip.time_warp = ClipTimeWarp::Linear(1.0);
+    assert!(doc.add_clip(track, clip.clone()).is_err());
+    clip.time_warp = ClipTimeWarp::Linear(0.0);
+    let id = doc.add_clip(track, clip).unwrap();
+    let mut hits = Vec::new();
+    sample_clips(&doc, track, t(0), &mut hits).unwrap();
+    assert_eq!(hits[0].clip_id, id);
+    assert_eq!(hits[0].source_time, t(0));
+    assert_eq!(hits[0].cycle_index, i64::MAX);
+}
+
+#[test]
+fn repeating_clip_validation_checks_unfolded_interior_extrema() {
+    let mut doc = TimelineDoc::new(DocId(1));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut curve = CurveTrack::default();
+    for (tick, out_dv, in_dv) in [(0, 16.0, 0.0), (12, 0.0, 16.0)] {
+        curve
+            .insert_key(CurveKey::new(
+                Tick(tick),
+                0.0,
+                KeyTangent {
+                    out_dt: 4.0,
+                    in_dt: -4.0,
+                    out_dv,
+                    in_dv,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+    }
+    let warp = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let mut clip = Clip::new(
+        range(0, 12),
+        Tick(i64::MAX - 5),
+        FrameRate::FPS_24,
+        PayloadId(0),
+    )
+    .unwrap();
+    clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    clip.available_range = Some(range(0, 10));
+    clip.loop_mode = ClipLoopMode::PingPong;
+    assert_eq!(
+        doc.add_clip(track, clip),
+        Err(crate::CoreError::ArithmeticOverflow)
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn repeating_media_archive_roundtrips_and_revalidates_the_loop_range() {
+    use crate::model::dto::TimelineDocDto;
+
+    let mut doc = TimelineDoc::new(DocId(1));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(range(0, 40), Tick::ZERO, FrameRate::FPS_24, PayloadId(0)).unwrap();
+    clip.available_range = Some(range(0, 10));
+    clip.loop_mode = ClipLoopMode::PingPong;
+    let id = doc.add_clip(track, clip).unwrap();
+    let archive = serde_json::to_string(&doc).unwrap();
+    let restored: TimelineDoc = serde_json::from_str(&archive).unwrap();
+    let mut hits = Vec::with_capacity(2);
+    sample_clips(&restored, track, t(33), &mut hits).unwrap();
+    assert_eq!(hits[0].clip_id, id);
+    assert_eq!(hits[0].cycle_index, 3);
+    assert!(hits[0].reversed_cycle);
+    assert_eq!(hits[0].source_time, t(7));
+
+    let mut dto = TimelineDocDto::from(&restored);
+    dto.clips.live[0].1.available_range = None;
+    assert!(TimelineDoc::try_from(dto).is_err());
+}
 
 #[test]
 fn prefix_index_finds_a_long_clip_around_and_between_nested_clips() {

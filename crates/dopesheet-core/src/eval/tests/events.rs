@@ -242,6 +242,164 @@ fn add_warped_clip(
 }
 
 #[test]
+fn looping_warp_visits_every_lap_in_both_directions() {
+    use crate::model::ClipLoopMode;
+
+    for (mode, forward) in [
+        (
+            ClipLoopMode::Loop,
+            [(5, 0, 103), (0, 1, 108), (5, 1, 113), (0, 2, 118)],
+        ),
+        (
+            ClipLoopMode::PingPong,
+            [(5, 0, 103), (10, 1, 108), (5, 1, 113), (0, 2, 118)],
+        ),
+    ] {
+        let mut doc = TimelineDoc::new(DocId(1));
+        let id = add_warped_clip(
+            &mut doc,
+            &[
+                CurveKey::new(Tick(0), 2.0, linear()),
+                CurveKey::new(Tick(20), 22.0, linear()),
+            ],
+            100,
+            20,
+            0,
+        );
+        let owner = doc
+            .tracks()
+            .find_map(|(id, entry)| matches!(entry.kind(), TrackKind::Clip(_)).then_some(id))
+            .unwrap();
+        let mut clip = doc.clip(id).unwrap().clone();
+        clip.available_range = Some(range(0, 10));
+        clip.loop_mode = mode;
+        doc.replace_clip(owner, id, clip).unwrap();
+        let states = discrete(&mut doc, [0, 5, 10]);
+        let mut hits = Vec::with_capacity(4);
+        let allocation = allocation_counter::measure(|| {
+            for (step, expected) in [
+                (advance(0, 20), forward),
+                (
+                    advance(20, -20),
+                    [forward[3], forward[2], forward[1], forward[0]],
+                ),
+            ] {
+                sample_warped_clip_events(&doc, id, step, &[states], &mut hits).unwrap();
+                assert!(
+                    hits.iter()
+                        .map(|hit| (edge_tick(hit), hit.lap))
+                        .eq(expected.map(|(tick, lap, _)| (tick, lap)))
+                );
+                for (hit, (_, _, tick)) in hits.iter().zip(expected) {
+                    assert!(hit.timeline_time.diff_f64(t(tick)).abs() < 1e-10);
+                }
+            }
+        });
+        assert_eq!(allocation.bytes_total, 0);
+    }
+}
+
+#[test]
+fn warped_visitor_limits_lap_work_and_can_stop_early() {
+    use crate::CoreError;
+    use crate::eval::visit_warped_clip_events;
+    use crate::model::ClipLoopMode;
+
+    let mut doc = TimelineDoc::new(DocId(1));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(range(0, 1), Tick::ZERO, FrameRate::FPS_24, PayloadId(1)).unwrap();
+    clip.available_range = Some(range(0, 10));
+    clip.loop_mode = ClipLoopMode::Loop;
+    clip.time_warp = ClipTimeWarp::Linear(-1e18);
+    let clip = doc.add_clip(track, clip).unwrap();
+    let states = discrete(&mut doc, [0, 5]);
+    let mut visited = 0;
+    let step = advance(0, 1);
+    let result = visit_warped_clip_events(&doc, clip, step, &[states], 2, |hit| {
+        visited += 1;
+        assert_eq!(
+            (edge_tick(&hit), hit.lap),
+            (if visited % 2 == 0 { 0 } else { 5 }, -((visited + 1) / 2))
+        );
+        ControlFlow::Continue(())
+    });
+    assert_eq!(
+        result,
+        Err(CoreError::CapacityExceeded {
+            required: 3,
+            available: 2
+        })
+    );
+    assert_eq!(visited, 4);
+    let stop = visit_warped_clip_events(&doc, clip, step, &[states], 1, |hit| {
+        assert_eq!((edge_tick(&hit), hit.lap), (5, -1));
+        ControlFlow::Break(())
+    });
+    assert_eq!(stop, Ok(ControlFlow::Break(())));
+}
+
+#[test]
+fn looped_jumps_cross_each_lap_or_seek_to_the_folded_landing() {
+    use crate::model::ClipLoopMode;
+
+    let mut doc = TimelineDoc::new(DocId(1));
+    let id = add_warped_clip(
+        &mut doc,
+        &[
+            CurveKey::new(
+                Tick(0),
+                2.0,
+                KeyTangent {
+                    interpolation: Interpolation::Constant,
+                    ..KeyTangent::default()
+                },
+            ),
+            CurveKey::new(Tick(5), 22.0, linear()),
+        ],
+        100,
+        10,
+        0,
+    );
+    let owner = doc
+        .tracks()
+        .find_map(|(id, entry)| matches!(entry.kind(), TrackKind::Clip(_)).then_some(id))
+        .unwrap();
+    let mut clip = doc.clip(id).unwrap().clone();
+    clip.available_range = Some(range(0, 10));
+    clip.loop_mode = ClipLoopMode::PingPong;
+    doc.replace_clip(owner, id, clip).unwrap();
+    let states = discrete(&mut doc, [0, 5, 10]);
+    let mut hits = Vec::new();
+    let step = advance(0, 10);
+    sample_warped_clip_events(
+        &doc,
+        id,
+        EvalInterval {
+            jump_policy: JumpEventPolicy::Cross,
+            ..step
+        },
+        &[states],
+        &mut hits,
+    )
+    .unwrap();
+    assert!(
+        hits.iter()
+            .map(|hit| (edge_tick(hit), hit.lap))
+            .eq([(5, 0), (10, 1), (5, 1), (0, 2)])
+    );
+    assert!(hits.iter().all(|hit| hit.timeline_time == t(105)));
+    sample_warped_clip_events(&doc, id, step, &[states], &mut hits).unwrap();
+    assert!(
+        hits.iter()
+            .map(|hit| (edge_tick(hit), hit.lap))
+            .eq([(0, 2)])
+    );
+    assert_eq!(hits[0].timeline_time, t(105));
+}
+
+#[test]
 fn cubic_warp_visits_both_sides_and_owns_the_turn_once() {
     let mut doc = TimelineDoc::new(DocId(1));
     let keys = [

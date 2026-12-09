@@ -121,6 +121,7 @@ pub fn check_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResul
 
 /// Splits linked members spanning `cut_tick`. Members outside the cut stay in the old group.
 /// Each left fragment keeps its original handle. All right fragments of a group share one new ID.
+/// Fragments preserve the unfolded source map, including the loop lap and direction at the cut.
 pub fn plan_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResult<EditPlan> {
     split(doc, clip, cut_tick)?.plan(0)
 }
