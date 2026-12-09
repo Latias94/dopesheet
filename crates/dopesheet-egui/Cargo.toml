@@ -1,0 +1,24 @@
+[package]
+name = "dopesheet-egui"
+description = "egui painter and interactive timeline, dope sheet, and F-Curve widgets for dopesheet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/dopesheet-egui"
+readme = "README.md"
+keywords = ["animation", "timeline", "dopesheet", "egui", "fcurve"]
+categories = ["gui", "game-development", "multimedia"]
+
+[lints]
+workspace = true
+
+[dependencies]
+dopesheet = { version = "0.1.0", path = "../dopesheet", features = ["edit", "std"] }
+egui = "0.31"
+
+[dev-dependencies]
+allocation-counter.workspace = true
+png = "0.17"
