@@ -4,7 +4,7 @@ A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-
 
 ## Why Dopesheet?
 
-- **Zero-Allocation Hot Paths**: Pre-warmed curve evaluation, `CurveBatchPlan` multi-channel blending, clip sampling, event-edge traversal, `RulerSolver`, live `PreviewWorkspace` key drags, `LiveReflow` NLE previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap (enforced by automated `allocation-counter` tests).
+- **Zero-Allocation Hot Paths**: Pre-warmed curve evaluation, ownership-first `CompiledCurveBatch` (`CachedSpan` + L1-tiled blending), `CurveBatchPlan`, clip sampling, event-edge traversal, `RulerSolver`, live `PreviewWorkspace` key drags, `LiveReflow` NLE previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap (enforced by automated `allocation-counter` tests).
 - **Exact Canonical Time**: Persisted timestamps use integer Flicks (`Tick(i64)`, default `705_600_000` ticks/s, dividing 24–240 Hz, audio 44.1–192 kHz, and NTSC 23.976/29.97/59.94 fps exactly); viewport/playback coordinates use limb-safe `TickReal` (`Q64.64`) with wide `i128` ratios, segmented variable-BPM `TempoMap` ramps, and rational `TimeSigMap` meters.
 - **Production F-Curve & Rotation Math**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation for De Casteljau breakdown sub-segments, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` and `AutoSmoothC2` (`ContinuousAccel`) tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation (`Hold`, `Linear`, `Cycle`, `CycleWithOffset`, `PingPong`), and `Quat` Slerp/Squad + Euler unrolling.
 - **Transactional Two-Phase NLE**: Connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete` with single-authority crossfades, unified clip source-map handle validation, and anti-ABA branch-safe `HistoryStack` Undo/Redo.
@@ -22,7 +22,7 @@ flowchart TB
             Id["id: Anti-ABA Generational SlotArena"]
             Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker Tracks, serde DTOs"]
             Curve["curve: Monotonic Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad"]
-            Runtime["eval: EvalCursor, CurveBatchPlan, sample_clips, Unfolded Events"]
+            Runtime["eval: EvalCursor, CompiledCurveBatch, CurveBatchPlan, sample_clips, Events"]
         end
         subgraph Edit["feature = edit (Default Authoring Kernel, MSRV 1.88)"]
             Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Tree)"]
@@ -63,9 +63,7 @@ flowchart TB
 
 ```rust
 use dopesheet_core::curve::{Interpolation, KeyTangent};
-use dopesheet_core::eval::{
-    BlendMode, CurveBatchPlan, CurveEvalRequest, EvalCursor, evaluate_curves_batch_with_plan,
-};
+use dopesheet_core::eval::{BlendMode, CompiledCurveBatch, CurveEvalRequest};
 use dopesheet_core::model::{CurveKey, CurveTrack, TimelineDoc, TrackKind};
 use dopesheet_core::{DocId, FLICKS_PER_SECOND, Tick, TickReal};
 
@@ -82,22 +80,20 @@ let requests = [CurveEvalRequest {
     weight: 1.0,
     blend: BlendMode::Override,
 }];
-let mut plan = CurveBatchPlan::new();
-plan.build(&requests, 1).unwrap();
-let mut cursors = [EvalCursor::new()];
+let mut batch = CompiledCurveBatch::new();
+batch.compile(&doc, &requests, 1).unwrap();
 let mut out = [0.0];
 
-// Steady-state evaluation allocates 0 B on the Rust heap.
-evaluate_curves_batch_with_plan(
-    &doc,
-    &requests,
-    &plan,
-    TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2)),
-    &[0.0],
-    Some(&mut cursors),
-    &mut out,
-)
-.unwrap();
+// Steady-state evaluation verifies (doc_id, history_head, publish_rev) in O(1)
+// and allocates 0 B on the Rust heap.
+batch
+    .evaluate(
+        &doc,
+        TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2)),
+        &[0.0],
+        &mut out,
+    )
+    .unwrap();
 assert!((out[0] - 5.0).abs() < 1e-12);
 ```
 
@@ -126,18 +122,21 @@ cargo run -p dopesheet-imgui --example studio --release -- --mode split --ruler 
 
 ## Performance Benchmarks
 
-Full 104-case Criterion results and methodology are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected single-threaded release medians on a desktop x86_64 CPU:
+Full 116-case Criterion results and methodology are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected single-threaded release medians on a desktop x86_64 CPU:
 
 | Workload | Median Latency | Throughput / Notes | Heap Alloc |
 |---|---:|---|---:|
 | `TickReal::ratio_in_span` (`Tick::MIN..Tick::MAX`) | **5.0 ns** | Limb-safe `Q64.64` / wide `i128` | `0 B` |
-| `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **10.7 ns / 21.6 ns / 109 ns** | Exact monotonic Bezier | `0 B` |
+| `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **3.9 ns / 6.9 ns / 63.5 ns** | Exact monotonic Bezier (`1e-12` IVT) | `0 B` |
+| `quat_slerp` / `Euler <-> Quat` round-trip (`f64`, `#![no_std]`) | **19.2 ns / 33.7 ns** | Closed-form 6-order fixed-axis, `0` unsafe | `0 B` |
 | `TempoMap` 1,000-segment linear BPM ramp round-trip | **68.4 ns** | Analytic log/exp integral | `0 B` |
 | `RulerSolver` 1440 px (`Seconds` / `SMPTE DF` / `Musical` 100-seg) | **6.0 µs / 7.4 µs / 27.7 µs** | 3-tier `C0`-continuous ladder | `0 B` |
 | `recalc_tangents` (`LocalAuto` / `C²` open, 100,000 keys) | **0.76–1.51 ms / 2.11–5.26 ms** | Up to **132 M keys/s** in-place | `0 B` |
-| `evaluate_curve_at` on 100,000 keys (galloping cursor) | **39.4 ns** | ~25.4 M evals/s | `0 B` |
-| `evaluate_curves_batch` 16,384 sorted channels | **444 µs** | **36.9 M channels/s** | `0 B` |
-| `evaluate_curves_batch` 16,384 unsorted multi-writer (32,768 reqs) | **846 µs–1.02 ms** | **32–39 M reqs/s** (`O(R)` + `CurveBatchPlan`) | `0 B` |
+| `evaluate_curve_at` on 100 / 100,000 keys (galloping cursor) | **12.8 ns / 21.9 ns** | 45.7–78.1 M evals/s | `0 B` |
+| `CompiledCurveBatch` 16,384 shared-track channels (64 curves) | **6.99 µs** | **2.34 G channels/s** (`0.43 ns/ch`) | `0 B` |
+| `CompiledCurveBatch` 16,384 **distinct** 1:1 cubic tracks | **161.1 µs** | **101.7 M channels/s** (64 B `CachedSpan`) | `0 B` |
+| `CompiledCurveBatch` 16,384 unsorted multi-writer (32,768 reqs) | **17.7 µs** | **1.85 G reqs/s** (16 B L1-tiled scatter) | `0 B` |
+| `evaluate_curves_batch` 16,384 sorted channels (uncompiled) | **191.5 µs** | **85.6 M channels/s** | `0 B` |
 | `sample_clips` on 1,000 crossfaded + curve-warped clips | **76.1 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
 | `sample_events_interval` across 10,000 point markers | **33.7 µs** | **297 M events/s**, $O(\log M + N)$ | `0 B` |
 | `sample_warped_clip_events` (turning-point cubic, 200 markers) | **48–81 µs** | Direct 1D Newton-Bisection in `u` | `0 B` |
@@ -157,7 +156,7 @@ cargo bench -p dopesheet-bench
 ## Documentation & Architecture Decisions
 
 - System overview: [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- Benchmark suite & full 104-case baseline: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+- Benchmark suite & full 116-case baseline: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md)
 - Architecture Decision Records:
   - [`ADR-0001`](docs/adr/0001-integer-flicks-tickreal-and-segmented-tempomap.md): Integer Flicks, `TickReal`, and Segmented `TempoMap`

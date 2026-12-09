@@ -1,6 +1,6 @@
 # Dopesheet Benchmark Suite (`dopesheet-bench`)
 
-`crates/dopesheet-bench` is a non-published workspace crate housing 5 Criterion benchmark suites (104 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
+`crates/dopesheet-bench` is a non-published workspace crate housing 5 Criterion benchmark suites (116 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
 
 ## Reproducing Benchmarks
 
@@ -17,7 +17,7 @@ cargo nextest run -p dopesheet-bench
 
 ## Reference Baseline (`v0.1.0`, post-refactor)
 
-Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`, 30 samples, 1 s warmup / 2 s measurement per case) on a desktop hybrid x86_64 Windows workstation. All numbers in the tables below come from a single full 104-case run (`criterion-results-v2`), with P-core isolated medians noted in parentheses for hybrid-scheduler transparency.
+Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`, 1 s warmup / 2 s measurement per case) on a desktop hybrid x86_64 Windows workstation. P-core isolated medians are noted in parentheses where hybrid scheduling introduces variance.
 
 ### Optimization Summary (Before → After First-Principles Refactors)
 
@@ -32,7 +32,13 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `interaction/live_and_hit_test/hit_test_split_view_10k_mocap` | `1.78 ms` | **`2.33 µs`** | **762×** | Read-only cached 4-ary M4 envelope pyramid query + `monotone_span_handles` fast path |
 | `curve/recalc_tangents/auto_clamped_local/100000` | `13.01 ms` | **`0.76–1.51 ms`** | **8.6–17.2×** | Streaming in-place `LocalAuto` pass (eliminates 8.8 MB `Knot` scratch buffer) |
 | `curve/recalc_tangents/auto_smooth_c2_open/100000` | `21.00 ms` | **`2.11–5.26 ms`** | **4.0–10.0×** | 64 B `Knot` + decoupled L1 open-chain decomposition + fused 16 B division-free Thomas back-sub |
-| `eval/batch_curves/unsorted_multi_writer_with_plan/16384` (32,768 reqs) | `7.73 ms` | **`1.02 ms`** | **7.6×** | Removed dead writer-counting pass + single `doc.track` lookup direct to `ScalarRead` (`unplanned`: `15.14 ms -> 846 µs`, **17.9×**) |
+| `curve/eval_span_at_real/cubic_standard_third` | `21.59 ns` | **`6.91 ns`** | **3.1×** | Exact `2^-64` `TickReal` mul, division-free standard-1/3 handle check, single endpoint-anchored division, outlined general solver |
+| `curve/rotation_manifolds/euler_quat_roundtrip_zyx` | `51.77 ns` | **`33.68 ns`** | **1.54×** | Closed-form 6-order fixed-axis `euler_to_quat`, 1-div `normalize_quat`, `sqrt` replacing `hypot` (`quat_slerp`: `28.65 ns -> 20.83 ns`) |
+| `eval/single_curve/sequential_with_cursor/100000` | `107.0 ns` | **`21.86 ns`** | **4.9×** | Galloping cursor skipping unchanged 36 B binding/index stores + outlined extrapolation + fast `eval_span_at_real` (`100 keys`: `12.80 ns`) |
+| `eval/batch_curves/sorted_single_writer/16384` (uncompiled) | `443.6 µs` | **`191.5 µs`** | **2.3×** | Incremental `solo_track_count` enables single-pass validation + 1× arena lookup (`85.6 Melem/s`, `0 B` alloc) |
+| `eval/batch_curves/compiled_shared_64_tracks/16384` | `443.6 µs` | **`6.99 µs`** | **63.4×** | Ownership-first `CompiledCurveBatch`: unique-track dedup, 64 B cache-line `CachedSpan`, 16 B L1-tiled writes, skip-`base` copy (`2.34 Gelem/s`, `0 B`) |
+| `eval/batch_curves/compiled_unsorted_multi_writer/16384` (32,768 reqs) | `7.73 ms` | **`17.73 µs`** | **436×** | `CompiledCurveBatch` dedup + 16 B L1-tiled blend scatter (`1.85 Gelem/s`, `0 B` alloc; uncompiled `evaluate_curves_batch`: `15.14 ms -> 454 µs`) |
+| `eval/batch_curves/compiled_unique_1to1/16384` (16,384 distinct tracks) | `1.26 ms` | **`161.1 µs`** | **7.8×** | 64 B `CachedSpan` eliminates 4-level pointer chase across 36 MB track arenas (`101.7 Melem/s`, `9.8 ns/ch`, `0 ULP` exact, `0 B`) |
 
 ### 1. Time, Musical Maps & Adaptive Ruler (`time_and_ruler`)
 
@@ -59,13 +65,13 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 
 | Benchmark | Median | Throughput |
 |---|---:|---:|
-| `curve/eval_span_at_real/linear` | `10.68 ns` | — |
-| `curve/eval_span_at_real/linear_extreme_i64_span` | `10.24 ns` | — |
-| `curve/eval_span_at_real/cubic_standard_third` | `21.59 ns` | — |
-| `curve/eval_span_at_real/cubic_asymmetric_rtsafe` | `108.79 ns` | — |
-| `curve/eval_span_at_real/cubic_triple_root_crossed` | `93.58 ns` | — |
-| `curve/eval_span_at_real/easing_bounce_out` | `12.24 ns` | — |
-| `curve/eval_span_at_real/easing_elastic_inout` | `36.75 ns` | — |
+| `curve/eval_span_at_real/linear` | `3.94 ns` | — |
+| `curve/eval_span_at_real/linear_extreme_i64_span` | `8.53 ns` | — |
+| `curve/eval_span_at_real/cubic_standard_third` | `6.91 ns` | — |
+| `curve/eval_span_at_real/cubic_asymmetric_rtsafe` | `63.5–84.7 ns` | `1e-12` IVT-certified Newton-Bisection |
+| `curve/eval_span_at_real/cubic_triple_root_crossed` | `60.73 ns` | — |
+| `curve/eval_span_at_real/easing_bounce_out` | `6.19 ns` | — |
+| `curve/eval_span_at_real/easing_elastic_inout` | `14.10 ns` | — |
 | `curve/recalc_tangents/auto_clamped_local/100` | `861.9 ns` | `116.0 Melem/s` |
 | `curve/recalc_tangents/auto_smooth_c2_open/100` | `2.37 µs` | `42.2 Melem/s` |
 | `curve/recalc_tangents/auto_clamped_local/1000` | `8.29 µs` | `120.7 Melem/s` |
@@ -77,29 +83,40 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `curve/subdivision_and_bounds/insert_breakdown_crossed_cubic` | `70.97 ns` | — |
 | `curve/subdivision_and_bounds/span_value_bounds_cubic` | `34.70 ns` | — |
 | `curve/subdivision_and_bounds/cubic_inflections_and_split` | `29.17 ns` | — |
-| `curve/rotation_manifolds/quat_slerp` | `28.65 ns` | — |
-| `curve/rotation_manifolds/quat_squad_edge` | `373.89 ns` | — |
-| `curve/rotation_manifolds/euler_quat_roundtrip_zyx` | `51.77 ns` | — |
-| `curve/rotation_manifolds/euler_unroll_1000_keys` | `2.69 µs` | `372.0 Melem/s` |
+| `curve/rotation_manifolds/quat_slerp` | `20.83 ns` | — |
+| `curve/rotation_manifolds/quat_squad_edge` | `337.25 ns` | — |
+| `curve/rotation_manifolds/euler_quat_roundtrip_zyx` | `33.68 ns` | — |
+| `curve/rotation_manifolds/euler_unroll_1000_keys` | `1.93 µs` | `519.1 Melem/s` |
 
-### 3. Runtime Evaluation & `CurveBatchPlan` (`eval_runtime`)
+### 3. Runtime Evaluation, `CurveBatchPlan` & `CompiledCurveBatch` (`eval_runtime`)
 
 | Benchmark | Median | Throughput |
 |---|---:|---:|
-| `eval/single_curve/sequential_with_cursor/100` | `35.09 ns` | (`26.1 ns` P-core, vs `73.4 ns` stateless) |
-| `eval/single_curve/sequential_with_cursor/10000` | `48.97 ns` | (`30.6 ns` P-core, vs `58.0 ns` stateless) |
-| `eval/single_curve/sequential_with_cursor/100000` | `39.42 ns` | (beats stateless `51.4 ns`) |
-| `eval/single_curve/ping_pong_extrapolated_cursor` | `127.6 ns` | (`36.6 ns` P-core) |
-| `eval/batch_curves/sorted_single_writer/1024` | `63.70 µs` | `16.08 Melem/s` (`32.3 µs` P-core) |
-| `eval/batch_curves/unsorted_multi_writer_unplanned/1024` | `137.72 µs` | `14.87 Melem/s` (`64.5 µs` P-core) |
-| `eval/batch_curves/unsorted_multi_writer_with_plan/1024` | `159.95 µs` | `12.80 Melem/s` (`55.4 µs` P-core) |
-| `eval/batch_curves/sorted_single_writer/4096` | `138.71 µs` | `29.53 Melem/s` (`108.3 µs` P-core) |
-| `eval/batch_curves/unsorted_multi_writer_unplanned/4096` | `231.82 µs` | `35.34 Melem/s` |
-| `eval/batch_curves/unsorted_multi_writer_with_plan/4096` | `493.08 µs` | `16.61 Melem/s` (`224.0 µs` P-core) |
-| `eval/batch_curves/sorted_single_writer/16384` | `443.57 µs` | `36.94 Melem/s` |
-| `eval/batch_curves/unsorted_multi_writer_unplanned/16384` | `846.43 µs` | `38.71 Melem/s` |
-| `eval/batch_curves/unsorted_multi_writer_with_plan/16384` | `1.02 ms` | `32.18 Melem/s` |
-| `eval/batch_curves/plan_build_warm_capacity/16384` | `66.71 µs` | `491.2 Melem/s` |
+| `eval/single_curve/sequential_with_cursor/100` | `12.80 ns` | (vs `21.89 ns` stateless) |
+| `eval/single_curve/sequential_with_cursor/10000` | `13.44 ns` | (vs `31.89 ns` stateless) |
+| `eval/single_curve/sequential_with_cursor/100000` | `21.86 ns` | (vs `42.34 ns` stateless) |
+| `eval/single_curve/ping_pong_extrapolated_cursor` | `29.27 ns` | — |
+| `eval/batch_curves/sorted_single_writer/1024` | `12.69 µs` | `80.68 Melem/s` |
+| `eval/batch_curves/compiled_shared_64_tracks/1024` | `784.3 ns` | **`1.31 Gelem/s`** (`0 B` alloc) |
+| `eval/batch_curves/compiled_unique_1to1/1024` | `6.45 µs` | **`158.8 Melem/s`** (`6.3 ns/ch`, 1,024 distinct tracks) |
+| `eval/batch_curves/unsorted_multi_writer_unplanned/1024` | `24.74 µs` | `82.77 Melem/s` |
+| `eval/batch_curves/unsorted_multi_writer_with_plan/1024` | `27.12 µs` | `75.51 Melem/s` |
+| `eval/batch_curves/compiled_unsorted_multi_writer/1024` | `1.64 µs` | **`1.25 Gelem/s`** (2,048 reqs, `0 B` alloc) |
+| `eval/batch_curves/compiled_warm_recompile/1024` | `6.52 µs` | `314.3 Melem/s` (`0 B` warm recompile) |
+| `eval/batch_curves/sorted_single_writer/4096` | `49.51 µs` | `82.74 Melem/s` |
+| `eval/batch_curves/compiled_shared_64_tracks/4096` | `2.01 µs` | **`2.04 Gelem/s`** (`0 B` alloc) |
+| `eval/batch_curves/compiled_unique_1to1/4096` | `29.90 µs` | **`137.0 Melem/s`** (`7.3 ns/ch`, 4,096 distinct tracks) |
+| `eval/batch_curves/unsorted_multi_writer_unplanned/4096` | `103.64 µs` | `79.04 Melem/s` |
+| `eval/batch_curves/unsorted_multi_writer_with_plan/4096` | `123.97 µs` | `66.08 Melem/s` |
+| `eval/batch_curves/compiled_unsorted_multi_writer/4096` | `15.09 µs` | `542.7 Melem/s` (8,192 reqs, `0 B` alloc) |
+| `eval/batch_curves/sorted_single_writer/16384` | `191.51 µs` | `85.55 Melem/s` |
+| `eval/batch_curves/compiled_shared_64_tracks/16384` | `6.99 µs` | **`2.34 Gelem/s`** (`0.43 ns/ch`, `0 B` alloc) |
+| `eval/batch_curves/compiled_unique_1to1/16384` | `161.10 µs` | **`101.7 Melem/s`** (`9.8 ns/ch`, 16,384 distinct tracks) |
+| `eval/batch_curves/unsorted_multi_writer_unplanned/16384` | `453.84 µs` | `72.20 Melem/s` |
+| `eval/batch_curves/unsorted_multi_writer_with_plan/16384` | `640.09 µs` | `51.19 Melem/s` |
+| `eval/batch_curves/plan_build_warm_capacity/16384` | `51.60 µs` | `635.1 Melem/s` |
+| `eval/batch_curves/compiled_unsorted_multi_writer/16384` | `17.73 µs` | **`1.85 Gelem/s`** (32,768 reqs, `0 B` alloc) |
+| `eval/batch_curves/compiled_warm_recompile/16384` | `198.27 µs` | `165.3 Melem/s` (`0 B` warm recompile) |
 | `eval/sample_clips/crossfade_and_curve_warp/100` | `63.90 ns` | — |
 | `eval/sample_clips/crossfade_and_curve_warp/1000` | `76.06 ns` | — |
 | `eval/events/point_markers_full_advance_fwd/100` | `340.1 ns` | `294.1 Melem/s` |
@@ -108,8 +125,8 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `eval/events/point_markers_full_advance_rev/10000` | `45.51 µs` | `219.7 Melem/s` |
 | `eval/events/discrete_and_markers_5_laps` | `385.44 µs` | `12.97 Melem/s` |
 | `eval/events/warped_clip_turning_point_200_markers` | `80.98 µs` | `123.5 Melem/s` (`47.9 µs` P-core, **247–418×** faster) |
-| `eval/rotation/quat_squad_1000_keys_cursor` | `477.1 ns` | — |
-| `eval/rotation/euler_group_to_quat_1000_keys_cursor` | `149.4 ns` | — |
+| `eval/rotation/quat_squad_1000_keys_cursor` | `217.9 ns` | — |
+| `eval/rotation/euler_group_to_quat_1000_keys_cursor` | `41.38 ns` | — |
 
 ### 4. NLE Solvers, Atomic History & Persistence (`nle_and_storage`)
 
