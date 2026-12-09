@@ -1,16 +1,21 @@
 //! Stages canonical changes with the model's private indices and publishes one revision.
 
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Arc,
+    vec::Vec,
+};
 
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, SlotArena, SlotKey, TrackId, TransitionId,
+    ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, ScalarCurveRef, SlotArena, SlotKey, TrackId,
+    TransitionId,
 };
 use crate::model::{
     Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, DiscreteTrack,
-    QuatTrack, TrackKind, TransitionCurve,
+    QuatTrack, TrackEntry, TrackKind, TransitionCurve,
 };
-use crate::time::TickRange;
+use crate::time::{TickRange, Timebase};
 use crate::transaction::EditOp;
 
 use super::TimelineDoc;
@@ -51,8 +56,10 @@ pub(crate) fn apply(
         ((*restore.patch).clone(), Some(restore.to))
     } else if ops.is_empty() {
         (StatePatch::empty(), Some(from))
+    } else if let Some(result) = try_apply_track_local(doc, ops) {
+        (result?, None)
     } else {
-        let mut staged = Staging::new(doc);
+        let mut staged = Staging::new(doc, ops);
         for op in ops {
             staged.run(op)?;
         }
@@ -119,19 +126,322 @@ struct Staging {
     crossfade_curves: Vec<(TrackId, ClipId, ClipId, TransitionCurve)>,
 }
 
+fn overlay_track_mut<'a>(
+    doc: &TimelineDoc,
+    overlay: &'a mut BTreeMap<TrackId, TrackEntry>,
+    track: TrackId,
+) -> Result<&'a mut TrackEntry> {
+    match overlay.entry(track) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(slot) => {
+            let entry = doc
+                .tracks
+                .get(track)
+                .ok_or(CoreError::InvalidHandle("track"))?
+                .clone();
+            Ok(slot.insert(entry))
+        }
+    }
+}
+
+/// Fast `O(dirty)` copy-on-write path for transactions that only mutate track-local keys,
+/// curve settings, or track properties without touching clip warp dependents or document arenas.
+///
+/// Avoids cloning untouched tracks (e.g., dense 100k-key mocap curves) and all secondary arenas.
+fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<StatePatch>> {
+    for op in ops {
+        match op {
+            EditOp::InsertCurveKey { track, .. }
+            | EditOp::UpdateCurveKey { track, .. }
+            | EditOp::RemoveCurveKey { track, .. }
+            | EditOp::SetCurveTrackKeys { track, .. }
+            | EditOp::SetCurveSettings { track, .. }
+            | EditOp::SetCurveDefaultValue { track, .. } => {
+                // Warp curves with dependent clips require full crossfade/source-handle checks.
+                if doc.warp_dependents.contains_key(track) {
+                    return None;
+                }
+            }
+            EditOp::InsertQuatKey { .. }
+            | EditOp::UpdateQuatKey { .. }
+            | EditOp::RemoveQuatKey { .. }
+            | EditOp::InsertDiscreteKey { .. }
+            | EditOp::UpdateDiscreteKey { .. }
+            | EditOp::RemoveDiscreteKey { .. }
+            | EditOp::SetTrackProperties { .. } => {}
+            _ => return None,
+        }
+    }
+
+    let mut overlay: BTreeMap<TrackId, TrackEntry> = BTreeMap::new();
+
+    let result: Result<()> = (|| {
+        for op in ops {
+            match op {
+                EditOp::InsertCurveKey { track, key } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.insert_key(*key)?;
+                }
+                EditOp::UpdateCurveKey { track, id, key } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.update_key(*id, *key)?;
+                }
+                EditOp::RemoveCurveKey { track, id } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.remove_key(*id)?;
+                }
+                EditOp::SetCurveTrackKeys { track, keys } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    set_curve_keys(curve, keys)?;
+                }
+                EditOp::SetCurveSettings {
+                    track,
+                    smooth_mode,
+                    pre_extrapolation,
+                    post_extrapolation,
+                    cyclic_handles,
+                } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.smooth_mode = *smooth_mode;
+                    curve.pre_extrapolation = *pre_extrapolation;
+                    curve.post_extrapolation = *post_extrapolation;
+                    curve.cyclic_handles = *cyclic_handles;
+                }
+                EditOp::SetCurveDefaultValue { track, value } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.set_default_value(*value)?;
+                }
+                EditOp::InsertQuatKey {
+                    track,
+                    tick,
+                    quat,
+                    interp,
+                } => {
+                    let TrackKind::Quat(quats) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    quats.insert_key(*tick, *quat, *interp)?;
+                }
+                EditOp::UpdateQuatKey {
+                    track,
+                    id,
+                    tick,
+                    quat,
+                    interp,
+                } => {
+                    let TrackKind::Quat(quats) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    quats.update_key(*id, *tick, *quat, *interp)?;
+                }
+                EditOp::RemoveQuatKey { track, id } => {
+                    let TrackKind::Quat(quats) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    quats.remove_key(*id)?;
+                }
+                EditOp::InsertDiscreteKey {
+                    track,
+                    tick,
+                    payload,
+                } => {
+                    let TrackKind::Discrete(keys) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    keys.insert_key(*tick, *payload)?;
+                }
+                EditOp::UpdateDiscreteKey {
+                    track,
+                    id,
+                    tick,
+                    payload,
+                } => {
+                    let TrackKind::Discrete(keys) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    keys.update_key(*id, *tick, *payload)?;
+                }
+                EditOp::RemoveDiscreteKey { track, id } => {
+                    let TrackKind::Discrete(keys) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    keys.remove_key(*id)?;
+                }
+                EditOp::SetTrackProperties { track, properties } => {
+                    overlay_track_mut(doc, &mut overlay, *track)?.properties = properties.clone();
+                }
+                _ => unreachable!("filtered track-local ops"),
+            }
+        }
+        Ok(())
+    })();
+
+    Some(result.map(|()| {
+        let dirty: BTreeSet<TrackId> = overlay.keys().copied().collect();
+        StatePatch::from_track_entries(dirty, overlay.into_iter().collect())
+    }))
+}
+
 impl Staging {
-    fn new(doc: &TimelineDoc) -> Self {
+    fn new(doc: &TimelineDoc, ops: &[EditOp]) -> Self {
+        let mut needs_full_track_arena = false;
+        let mut needs_markers = false;
+        let mut needs_channels = false;
+        let mut needs_timebase = false;
+        let mut needed_key_tracks = BTreeSet::new();
+
+        for op in ops {
+            match op {
+                EditOp::AddTrack { .. }
+                | EditOp::RemoveTrack { .. }
+                | EditOp::ReparentTrack { .. } => {
+                    needs_full_track_arena = true;
+                    needs_channels = true;
+                }
+                EditOp::SetTimebase { .. } => {
+                    needs_full_track_arena = true;
+                    needs_timebase = true;
+                }
+                EditOp::AddChannelGroup { group } => {
+                    needs_channels = true;
+                    needed_key_tracks.extend(group.tracks().iter().copied());
+                }
+                EditOp::RemoveChannelGroup { id } => {
+                    needs_channels = true;
+                    if let Some(group) = doc.channel_group(*id) {
+                        needed_key_tracks.extend(group.tracks().iter().copied());
+                    }
+                }
+                EditOp::AddMarker { .. }
+                | EditOp::ReplaceMarker { .. }
+                | EditOp::RemoveMarker { .. } => {
+                    needs_markers = true;
+                }
+                EditOp::InsertCurveKey { track, .. }
+                | EditOp::UpdateCurveKey { track, .. }
+                | EditOp::RemoveCurveKey { track, .. }
+                | EditOp::SetCurveTrackKeys { track, .. }
+                | EditOp::SetCurveSettings { track, .. }
+                | EditOp::SetCurveDefaultValue { track, .. }
+                | EditOp::InsertQuatKey { track, .. }
+                | EditOp::UpdateQuatKey { track, .. }
+                | EditOp::RemoveQuatKey { track, .. }
+                | EditOp::InsertDiscreteKey { track, .. }
+                | EditOp::UpdateDiscreteKey { track, .. }
+                | EditOp::RemoveDiscreteKey { track, .. }
+                | EditOp::SetTrackProperties { track, .. } => {
+                    needed_key_tracks.insert(*track);
+                }
+                EditOp::AddClip { clip, .. } | EditOp::ReplaceClip { clip, .. } => {
+                    if let ClipTimeWarp::Curve(ScalarCurveRef(warp)) = clip.time_warp {
+                        needed_key_tracks.insert(warp);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let tracks = if needs_full_track_arena {
+            doc.tracks.clone()
+        } else {
+            // Elide cloning untouched heavy key tracks (e.g., 100k-key mocap curves) that are
+            // neither mutated nor referenced by any clip time warp. Because `changes.track_arena`
+            // remains `false`, `StatePatch::from_staged` only extracts `dirty` tracks and discards
+            // all untouched placeholders.
+            doc.tracks.clone_with(|id, entry| match &entry.kind {
+                TrackKind::Curve(_)
+                    if !needed_key_tracks.contains(&id)
+                        && !doc.warp_dependents.contains_key(&id) =>
+                {
+                    TrackEntry {
+                        kind: TrackKind::Curve(CurveTrack::default()),
+                        properties: entry.properties.clone(),
+                        revision: entry.revision,
+                        parent: entry.parent,
+                        children: Vec::new(),
+                    }
+                }
+                TrackKind::Quat(_) if !needed_key_tracks.contains(&id) => TrackEntry {
+                    kind: TrackKind::Quat(QuatTrack::default()),
+                    properties: entry.properties.clone(),
+                    revision: entry.revision,
+                    parent: entry.parent,
+                    children: Vec::new(),
+                },
+                TrackKind::Discrete(_) if !needed_key_tracks.contains(&id) => TrackEntry {
+                    kind: TrackKind::Discrete(DiscreteTrack::default()),
+                    properties: entry.properties.clone(),
+                    revision: entry.revision,
+                    parent: entry.parent,
+                    children: Vec::new(),
+                },
+                _ => entry.clone(),
+            })
+        };
+
         Self {
             doc: TimelineDoc {
-                timebase: doc.timebase.clone(),
-                tracks: doc.tracks.clone(),
+                timebase: if needs_timebase {
+                    doc.timebase.clone()
+                } else {
+                    Timebase::default()
+                },
+                tracks,
                 solo_track_count: doc.solo_track_count,
-                root_tracks: doc.root_tracks.clone(),
+                root_tracks: if needs_full_track_arena {
+                    doc.root_tracks.clone()
+                } else {
+                    Vec::new()
+                },
                 clips: doc.clips.clone(),
                 transitions: doc.transitions.clone(),
-                markers: doc.markers.clone(),
+                markers: if needs_markers {
+                    doc.markers.clone()
+                } else {
+                    SlotArena::new()
+                },
                 link_groups: doc.link_groups.clone(),
-                channel_groups: doc.channel_groups.clone(),
+                channel_groups: if needs_channels {
+                    doc.channel_groups.clone()
+                } else {
+                    SlotArena::new()
+                },
                 warp_dependents: doc.warp_dependents.clone(),
                 transitions_by_pair: doc.transitions_by_pair.clone(),
                 vacancies: doc.vacancies.clone(),

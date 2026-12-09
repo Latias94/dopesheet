@@ -14,7 +14,9 @@ use dopesheet::nle::{
 use dopesheet::otio::{export_otio_json, import_otio_json};
 use dopesheet::time::Tick;
 use dopesheet::transaction::{EditDelta, EditOp, HistoryStack, apply_delta};
-use dopesheet_bench::{SEC, build_clip_scene, build_dense_curve_track, build_nle_ripple_scene};
+use dopesheet_bench::{
+    SEC, build_clip_scene, build_dense_curve_track, build_nle_ripple_scene, build_studio_scene,
+};
 
 fn bench_nle_solvers(c: &mut Criterion) {
     let mut group = c.benchmark_group("nle/solvers");
@@ -117,6 +119,37 @@ fn bench_transactions_and_history(c: &mut Criterion) {
             history.undo(&mut doc).unwrap();
             history.redo(&mut doc).unwrap();
             black_box(doc.history_head())
+        });
+    });
+
+    // Realistic heavy Studio document (100k-key mocap track + F-Curves + crossfaded clips + markers):
+    // editing a single key on the hero curve must stay O(dirty) without cloning the 100k mocap track.
+    let mut studio = build_studio_scene(100_000);
+    let mut studio_history = HistoryStack::new(64);
+    let mut studio_toggle = false;
+    group.bench_function("single_key_apply_undo_redo_on_100k_studio_doc", |b| {
+        b.iter(|| {
+            studio_toggle = !studio_toggle;
+            let mut updated = studio
+                .doc
+                .curve_track(studio.hero_curve)
+                .unwrap()
+                .key(studio.hero_key)
+                .unwrap();
+            updated.value = if studio_toggle { 0.75 } else { -0.75 };
+            let delta = EditDelta::new(
+                &studio.doc,
+                vec![EditOp::UpdateCurveKey {
+                    track: studio.hero_curve,
+                    id: studio.hero_key,
+                    key: updated,
+                }],
+            );
+            let applied = apply_delta(&mut studio.doc, &delta).unwrap();
+            studio_history.record(applied, "hero nudge");
+            studio_history.undo(&mut studio.doc).unwrap();
+            studio_history.redo(&mut studio.doc).unwrap();
+            black_box(studio.doc.history_head())
         });
     });
 

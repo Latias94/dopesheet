@@ -67,6 +67,23 @@ impl StatePatch {
         }
     }
 
+    pub fn from_track_entries(
+        dirty: BTreeSet<TrackId>,
+        entries: Vec<(TrackId, TrackEntry)>,
+    ) -> Self {
+        Self {
+            dirty,
+            tracks: Tracks::Entries(entries),
+            roots: None,
+            clips: None,
+            markers: None,
+            transitions: None,
+            links: None,
+            channels: None,
+            timebase: None,
+        }
+    }
+
     pub fn from_staged(mut doc: TimelineDoc, changes: Changes, dirty: BTreeSet<TrackId>) -> Self {
         let tracks = if changes.track_arena {
             Tracks::Arena((doc.tracks, doc.vacancies.tracks))

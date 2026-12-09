@@ -403,6 +403,33 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         }
     }
 
+    /// Clones the arena structure and generation counters while allowing the caller to
+    /// transform or elide individual live payloads (e.g., lazy copy-on-write staging).
+    #[cfg(feature = "edit")]
+    pub(crate) fn clone_with(&self, mut map: impl FnMut(K, &T) -> T) -> Self {
+        let slots = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| ArenaSlot {
+                generation: slot.generation,
+                max_generation: slot.max_generation,
+                value: slot.value.as_ref().map(|v| {
+                    map(
+                        K::from_raw_slot(RawSlotId::new(i as u32, slot.generation)),
+                        v,
+                    )
+                }),
+            })
+            .collect();
+        Self {
+            slots,
+            free: self.free.clone(),
+            len: self.len,
+            _marker: PhantomData,
+        }
+    }
+
     /// Iterates over all vacant slots in reuse order as `(index, high_water_generation)` keys
     /// for lossless archive round-tripping.
     pub fn vacant_keys(&self) -> impl Iterator<Item = K> + '_ {
