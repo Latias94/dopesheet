@@ -1,5 +1,5 @@
 //! Ergonomic facade over [`dopesheet_core`], providing optional serialization,
-//! workspace helpers, and interchange adapters.
+//! workspace helpers, interchange adapters, and parallel evaluation.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -14,6 +14,9 @@ pub mod gltf;
 
 #[cfg(feature = "otio")]
 pub mod otio;
+
+#[cfg(feature = "parallel")]
+pub mod parallel;
 
 #[cfg(feature = "edit")]
 pub mod format;
