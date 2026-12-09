@@ -219,6 +219,22 @@ impl Clip {
             return Err(CoreError::EditRejected("reversed clip source window"));
         }
         let (lo, hi) = self.unfolded_source_bounds(min, max, warp_curve)?;
+        self.validate_unfolded_range(lo, hi)
+    }
+
+    /// Validates precomputed curve-warp offset bounds for this clip without rescanning the warp curve.
+    pub(crate) fn validate_precomputed_curve_bounds(
+        &self,
+        bounds: crate::curve::SpanValueBounds,
+    ) -> Result<()> {
+        let origin = TickReal::from_tick(self.source_in).raw_q64_64();
+        let unit = TickReal::from_tick(Tick(1)).raw_q64_64();
+        let lo = TickReal(scale_offset(origin, unit, bounds.min_v)?);
+        let hi = TickReal(scale_offset(origin, unit, bounds.max_v)?);
+        self.validate_unfolded_range(lo, hi)
+    }
+
+    fn validate_unfolded_range(&self, lo: TickReal, hi: TickReal) -> Result<()> {
         if self.loop_range()?.is_none()
             && let Some(available) = self.available_range
             && (available.is_empty()

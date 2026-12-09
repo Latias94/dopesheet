@@ -97,6 +97,11 @@ def main() -> int:
     rc |= check_profile(
         repo_root, ["--no-default-features", "--features", "eval"], "eval-only"
     )
+    rc |= check_profile(
+        repo_root,
+        ["--no-default-features", "--features", "eval,binary"],
+        "eval+binary",
+    )
     rc |= check_profile(repo_root, ["--all-features"], "all-features")
     return rc
 

@@ -24,6 +24,7 @@ workspace = true
 default = ["edit", "std"]
 eval = []
 edit = ["eval"]
+binary = ["eval"]
 std = []
 serde = ["dep:serde"]
 
