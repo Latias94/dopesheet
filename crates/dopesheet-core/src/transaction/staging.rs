@@ -155,6 +155,7 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
             | EditOp::UpdateCurveKey { track, .. }
             | EditOp::RemoveCurveKey { track, .. }
             | EditOp::SetCurveTrackKeys { track, .. }
+            | EditOp::ReplaceCurveRange { track, .. }
             | EditOp::SetCurveSettings { track, .. }
             | EditOp::SetCurveDefaultValue { track, .. } => {
                 // Warp curves with dependent clips require full crossfade/source-handle checks.
@@ -209,6 +210,19 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                         return Err(CoreError::TrackKindMismatch { track: *track });
                     };
                     set_curve_keys(curve, keys)?;
+                }
+                EditOp::ReplaceCurveRange {
+                    track,
+                    min_tick,
+                    max_tick,
+                    keys,
+                } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    curve.replace_range(*min_tick, *max_tick, keys)?;
                 }
                 EditOp::SetCurveSettings {
                     track,
@@ -357,6 +371,7 @@ impl Staging {
                 | EditOp::UpdateCurveKey { track, .. }
                 | EditOp::RemoveCurveKey { track, .. }
                 | EditOp::SetCurveTrackKeys { track, .. }
+                | EditOp::ReplaceCurveRange { track, .. }
                 | EditOp::SetCurveSettings { track, .. }
                 | EditOp::SetCurveDefaultValue { track, .. }
                 | EditOp::InsertQuatKey { track, .. }
@@ -469,6 +484,15 @@ impl Staging {
                 self.curve(*track)?.remove_key(*id)?;
             }
             EditOp::SetCurveTrackKeys { track, keys } => set_curve_keys(self.curve(*track)?, keys)?,
+            EditOp::ReplaceCurveRange {
+                track,
+                min_tick,
+                max_tick,
+                keys,
+            } => {
+                self.curve(*track)?
+                    .replace_range(*min_tick, *max_tick, keys)?;
+            }
             EditOp::SetCurveSettings {
                 track,
                 smooth_mode,

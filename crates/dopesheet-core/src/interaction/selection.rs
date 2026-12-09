@@ -55,9 +55,21 @@ impl SelectionSet {
     }
 
     /// Applies an unscoped map. Use this for selections whose keys belong to the scope of the
-    /// map, or use [`Self::apply_commit`] when multiple tracks are involved.
+    /// map, or use [`Self::apply_track_survivor_map`] / [`Self::apply_commit`] when multiple
+    /// tracks are involved.
     pub fn apply_survivor_map(&mut self, survivors: &[(KeyId, KeyId)]) {
         self.remap(|_, key| survivor(survivors, key));
+    }
+
+    /// Applies a track-qualified survivor map `(track, source_key, survivor_key)` so collisions
+    /// on one track never alias identical raw key IDs on another track.
+    pub fn apply_track_survivor_map(&mut self, survivors: &[(TrackId, KeyId, KeyId)]) {
+        self.remap(|track, key| {
+            survivors
+                .iter()
+                .find_map(|&(t, old, new)| (t == track && old == key).then_some(new))
+                .unwrap_or(key)
+        });
     }
 
     /// Applies a host-accepted proposal in track scope. Key IDs are local to their tracks.

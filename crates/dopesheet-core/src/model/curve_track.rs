@@ -222,6 +222,107 @@ impl CurveTrack {
         Ok(())
     }
 
+    /// Atomically replaces every key in the inclusive tick interval `[min_tick, max_tick]` with
+    /// `replacement` (in strictly increasing tick order), preserving all keys outside
+    /// `[min_tick, max_tick]` and preserving `KeyId`s for entries carrying `Some(id)` (which must
+    /// currently reside inside `[min_tick, max_tick]` and appear at most once). Entries carrying
+    /// `None` allocate fresh `KeyId`s.
+    pub fn replace_range(
+        &mut self,
+        min_tick: Tick,
+        max_tick: Tick,
+        replacement: &[(Option<KeyId>, CurveKey)],
+    ) -> Result<Vec<KeyId>> {
+        if min_tick > max_tick {
+            return Err(CoreError::EditRejected(
+                "replace range min_tick must be <= max_tick",
+            ));
+        }
+        for (i, &(_, sample)) in replacement.iter().enumerate() {
+            sample.validate()?;
+            if sample.tick < min_tick || sample.tick > max_tick {
+                return Err(CoreError::EditRejected(
+                    "replacement key lies outside [min_tick, max_tick]",
+                ));
+            }
+            if i > 0 && replacement[i - 1].1.tick >= sample.tick {
+                return Err(CoreError::EditRejected(
+                    "replacement keys must be strictly sorted by tick",
+                ));
+            }
+        }
+        let lo = self.times.partition_point(|&t| t < min_tick);
+        let hi = self.times.partition_point(|&t| t <= max_tick);
+        let range_len = hi - lo;
+        let mut preserved = alloc::vec![false; range_len];
+        let mut new_count = 0_usize;
+        for &(id_opt, _) in replacement {
+            if let Some(id) = id_opt {
+                let idx = self.keys.require(id)?;
+                if idx < lo || idx >= hi {
+                    return Err(CoreError::EditRejected(
+                        "preserved key lies outside replaced range",
+                    ));
+                }
+                if core::mem::replace(&mut preserved[idx - lo], true) {
+                    return Err(CoreError::EditRejected(
+                        "duplicate preserved key in replace_range",
+                    ));
+                }
+            } else {
+                new_count += 1;
+            }
+        }
+        let removed_count = preserved.iter().filter(|&&keep| !keep).count();
+        let free_after_removals = self.keys.key_slots.free_count() + removed_count;
+        if new_count > free_after_removals {
+            let extra_needed = new_count - free_after_removals;
+            let last_new_index = self
+                .keys
+                .key_slots
+                .slot_count()
+                .checked_add(extra_needed - 1)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            u32::try_from(last_new_index).map_err(|_| CoreError::ArithmeticOverflow)?;
+        }
+
+        // Remove unpreserved keys in ascending dense order so slot recycling is deterministic.
+        for offset in 0..range_len {
+            if !preserved[offset] {
+                let id = self.keys.dense_to_key[lo + offset];
+                self.keys.vacancies.remove(&mut self.keys.key_slots, id);
+                self.write_pre_value(id, None);
+            }
+        }
+
+        let mut new_ids = Vec::with_capacity(replacement.len());
+        let mut new_times = Vec::with_capacity(replacement.len());
+        let mut new_values = Vec::with_capacity(replacement.len());
+        let mut new_tangents = Vec::with_capacity(replacement.len());
+        for &(id_opt, sample) in replacement {
+            let id = match id_opt {
+                Some(id) => id,
+                None => self.keys.vacancies.insert(&mut self.keys.key_slots, 0),
+            };
+            new_ids.push(id);
+            new_times.push(sample.tick);
+            new_values.push(sample.value);
+            new_tangents.push(sample.tangent);
+            self.write_pre_value(id, sample.pre_value);
+        }
+
+        self.keys
+            .dense_to_key
+            .splice(lo..hi, new_ids.iter().copied());
+        self.times.splice(lo..hi, new_times);
+        self.values.splice(lo..hi, new_values);
+        self.tangents.splice(lo..hi, new_tangents);
+        self.keys.remap_from(lo);
+        #[cfg(feature = "edit")]
+        self.envelope.invalidate_from(lo.saturating_sub(1));
+        Ok(new_ids)
+    }
+
     pub(super) fn rebuild_key_slots(&mut self) {
         self.keys.remap_from(0);
     }

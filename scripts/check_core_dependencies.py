@@ -23,6 +23,7 @@ FORBIDDEN_PREFIXES = (
     "time",
     "jiff",
     "serde_json",
+    "rayon",
     "tokio",
     "async-std",
 )

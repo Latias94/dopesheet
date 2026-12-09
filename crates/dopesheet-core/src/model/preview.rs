@@ -325,6 +325,8 @@ impl<'a> ResolvedCurveTrack<'a> {
 pub struct ProposedCurveEdit {
     pub track: TrackId,
     pub keys: Vec<(KeyId, CurveKey)>,
+    /// Newly created keys (e.g. from blank-tick live Breakdown/Tween) to insert atomically on commit.
+    pub inserted_keys: Vec<CurveKey>,
     pub survivor_map: Vec<(KeyId, KeyId)>,
 }
 
@@ -457,6 +459,7 @@ impl TimelineDoc {
                 ProposedCurveEdit {
                     track: preview.track.expect("active preview track"),
                     keys,
+                    inserted_keys: Vec::new(),
                     survivor_map: projected.survivor_map.clone(),
                 }
             })

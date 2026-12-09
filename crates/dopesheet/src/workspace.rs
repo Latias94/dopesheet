@@ -6,7 +6,7 @@ use crate::id::{DocId, SessionId};
 use crate::interaction::{InputOutcome, TimelineInput, TimelineSession};
 use crate::model::TimelineDoc;
 use crate::nle::PlanResult;
-use crate::transaction::{ApplyReceipt, EditDelta, HistoryStack, apply_delta};
+use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack, apply_delta};
 use crate::view::{TimelineViewSnapshot, Viewport2D, build_view_snapshot};
 
 /// Uncontrolled single-view authoring workspace bundling canonical document state,
@@ -91,8 +91,25 @@ impl DopesheetWorkspace {
     /// Publishes a host edit into the same history as interactive gestures.
     pub fn apply_edit(&mut self, delta: &EditDelta, label: &str) -> Result<()> {
         let applied = apply_delta(&mut self.doc, delta)?;
+        if !applied.receipt.track_survivor_map.is_empty() {
+            self.session
+                .selection
+                .apply_track_survivor_map(&applied.receipt.track_survivor_map);
+        }
         self.history.record(applied, label);
         self.sync_session()
+    }
+
+    /// Applies an [`EditOutcome`] only when it produced a real document change.
+    ///
+    /// Returns `Ok(false)` on [`EditOutcome::NoChange`] without publishing a new head, clearing
+    /// the Redo stack, or invalidating active leases.
+    pub fn apply_outcome(&mut self, outcome: EditOutcome, label: &str) -> Result<bool> {
+        let Some(delta) = outcome.into_delta() else {
+            return Ok(false);
+        };
+        self.apply_edit(&delta, label)?;
+        Ok(true)
     }
 
     /// Commits any active interactive gesture into canonical document history.
