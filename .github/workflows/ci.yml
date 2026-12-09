@@ -92,7 +92,7 @@ jobs:
         run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit
 
   msrv:
-    name: MSRV 1.88 (dopesheet-core & dopesheet)
+    name: MSRV 1.88 (core, facade & egui)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -112,3 +112,6 @@ jobs:
 
       - name: Check dopesheet facade (all-features) on Rust 1.88
         run: cargo check -p dopesheet --all-features
+
+      - name: Check dopesheet-egui (all targets) on Rust 1.88
+        run: cargo check -p dopesheet-egui --all-targets
