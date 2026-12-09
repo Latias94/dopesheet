@@ -17,11 +17,13 @@ workspace = true
 
 [dependencies]
 dopesheet = { path = "../dopesheet", features = ["edit", "std", "serde", "binary", "gltf", "otio", "parallel"] }
+dopesheet-wasm = { path = "../dopesheet-wasm" }
 serde_json.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true
 criterion.workspace = true
+rayon = "1.10"
 
 [[bench]]
 name = "time_and_ruler"
@@ -45,4 +47,8 @@ harness = false
 
 [[bench]]
 name = "v02_features"
+harness = false
+
+[[bench]]
+name = "v02_interop_and_abi"
 harness = false
