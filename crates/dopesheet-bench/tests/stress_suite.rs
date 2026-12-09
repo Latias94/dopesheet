@@ -997,7 +997,16 @@ fn state_machine(steps: usize, checkpoint_interval: usize) {
         let lease = scene.doc.preview().active_lease();
         scene.step(mutation, &mut rng, step);
         let new_head = scene.doc.history_head();
-        if old_head != new_head {
+        if old_head == new_head {
+            assert_eq!(
+                scene.doc.publish_rev(),
+                old_rev,
+                "preview or no-op published at step {step}"
+            );
+            if matches!(mutation, Mutation::Live) {
+                coverage[mutation as usize] += 1;
+            }
+        } else {
             assert!(
                 new_head.0 > old_head.0 && scene.doc.publish_rev() > old_rev,
                 "seed={STATE_SEED:#x} step={step} op={mutation:?}"
@@ -1010,15 +1019,6 @@ fn state_machine(steps: usize, checkpoint_interval: usize) {
             if let Some(lease) = lease {
                 check_expired_preview(&mut scene.doc, scene.preview_curve, lease);
                 invalidations += 1;
-            }
-        } else {
-            assert_eq!(
-                scene.doc.publish_rev(),
-                old_rev,
-                "preview or no-op published at step {step}"
-            );
-            if matches!(mutation, Mutation::Live) {
-                coverage[mutation as usize] += 1;
             }
         }
         let curve = scene.doc.curve_track(scene.curve).unwrap();
@@ -1169,7 +1169,7 @@ fn check_deep_crossfade() {
     )
     .unwrap();
     assert_eq!(clips.len(), 2 * DEPTH);
-    for (branch, elapsed_seconds) in clips.chunks_exact(DEPTH).zip([3, 1]) {
+    for (branch, elapsed_seconds) in clips.as_chunks::<DEPTH>().0.iter().zip([3, 1]) {
         for (index, sample) in branch.iter().enumerate() {
             let child = &chain.0[index + 1];
             assert_eq!(sample.depth, index + 1);
@@ -1353,7 +1353,9 @@ fn assert_rejected<T, E>(
     match catch_unwind(parse) {
         Ok(Err(error)) => error,
         Ok(Ok(_)) => panic!("{parser} accepted malformed input {case}, seed={PARSER_SEED:#x}"),
-        Err(_) => panic!("{parser} panicked on input {case}, seed={PARSER_SEED:#x}"),
+        Err(payload) => {
+            panic!("{parser} panicked on input {case}, seed={PARSER_SEED:#x}: {payload:?}")
+        }
     }
 }
 
@@ -1517,7 +1519,7 @@ const GLTF_DATA_URI: &str = "data:application/octet-stream;base64,";
 fn gltf_uri(bytes: &[u8; 48]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut uri = String::from(GLTF_DATA_URI);
-    for triple in bytes.chunks_exact(3) {
+    for triple in bytes.as_chunks::<3>().0 {
         let bits = u32::from_be_bytes([0, triple[0], triple[1], triple[2]]);
         for shift in [18, 12, 6, 0] {
             uri.push(char::from(DIGITS[((bits >> shift) & 63) as usize]));
@@ -1535,7 +1537,9 @@ fn gltf_corpus(cases: usize, rng: &mut Xorshift64) {
     let mut bytes = [0; 48];
     // Two timestamps, two VEC3 samples, and packed sparse index/value views.
     for (out, value) in bytes
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .zip([0.0_f32, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0])
     {
         out.copy_from_slice(&value.to_le_bytes());
@@ -1611,19 +1615,19 @@ fn gltf_corpus(cases: usize, rng: &mut Xorshift64) {
                 "glTF case {case}: {reason:?}, expected {expected:?}"
             ),
             GltfError::LimitExceeded { resource, .. } => {
-                assert_eq!(resource, expected, "glTF case {case}")
+                assert_eq!(resource, expected, "glTF case {case}");
             }
             other => panic!("glTF case {case}: unexpected {other:?}"),
         }
     }
 }
 
-fn otio_stack(item: Value) -> Value {
+fn otio_stack(item: &Value) -> Value {
     json!({"OTIO_SCHEMA": "Stack.1", "children": [item]})
 }
 
-fn otio_timeline(item: Value) -> Value {
-    json!({"OTIO_SCHEMA": "Timeline.1", "tracks": otio_stack(json!({"OTIO_SCHEMA": "Track.1", "kind": "Video", "children": [item]}))})
+fn otio_timeline(item: &Value) -> Value {
+    json!({"OTIO_SCHEMA": "Timeline.1", "tracks": otio_stack(&json!({"OTIO_SCHEMA": "Track.1", "kind": "Video", "children": [item]}))})
 }
 
 fn otio_corpus(cases: usize, rng: &mut Xorshift64) {
@@ -1634,7 +1638,7 @@ fn otio_corpus(cases: usize, rng: &mut Xorshift64) {
             "duration": {"OTIO_SCHEMA": "RationalTime.1", "value": 24, "rate": 24},
         },
     });
-    let seed = otio_timeline(clip.clone());
+    let seed = otio_timeline(&clip);
     import_otio_bundle(&seed.to_string()).unwrap();
     for case in 0..cases {
         let mut mutated = clip.clone();
@@ -1642,14 +1646,14 @@ fn otio_corpus(cases: usize, rng: &mut Xorshift64) {
             0 => {
                 // JSON can represent repeated nested stacks, with no object references.
                 for _ in 0..17 + rng.below(8) {
-                    mutated = otio_stack(mutated);
+                    mutated = otio_stack(&mutated);
                 }
-                (otio_timeline(mutated), "nesting exceeds 16")
+                (otio_timeline(&mutated), "nesting exceeds 16")
             }
             1 => {
                 mutated["source_range"]["duration"]["rate"] =
                     serde_json::from_str(&format!("1e{}", 100 + rng.below(200))).unwrap();
-                (otio_timeline(mutated), "RationalTime rate")
+                (otio_timeline(&mutated), "RationalTime rate")
             }
             2 => {
                 let scalar: Value = if rng.below(2) == 0 {
@@ -1659,11 +1663,11 @@ fn otio_corpus(cases: usize, rng: &mut Xorshift64) {
                 };
                 mutated["effects"] =
                     json!([{"OTIO_SCHEMA": "LinearTimeWarp.1", "time_scalar": scalar}]);
-                (otio_timeline(mutated), "finite time_scalar")
+                (otio_timeline(&mutated), "finite time_scalar")
             }
             _ => {
                 mutated["source_range"]["duration"]["OTIO_SCHEMA"] = json!("Track.1");
-                (otio_timeline(mutated), "expected RationalTime")
+                (otio_timeline(&mutated), "expected RationalTime")
             }
         };
         timeline["name"] = json!(format!("case {case}"));
@@ -1676,7 +1680,8 @@ fn otio_corpus(cases: usize, rng: &mut Xorshift64) {
     }
 
     // Resolved bundles can express an identity cycle. Exercise that rejection explicitly.
-    let (mut bundle, _) = import_otio_bundle(&otio_timeline(otio_stack(clip)).to_string()).unwrap();
+    let (mut bundle, _) =
+        import_otio_bundle(&otio_timeline(&otio_stack(&clip)).to_string()).unwrap();
     let root = &bundle.root;
     let clip_id = root.clip_track(root.root_tracks()[0]).unwrap().clips()[0];
     let reference = SubSequenceRef {

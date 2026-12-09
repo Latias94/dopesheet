@@ -1,18 +1,22 @@
 # Dopesheet Benchmark Suite (`dopesheet-bench`)
 
-`crates/dopesheet-bench` is a non-published workspace crate housing 6 Criterion benchmark suites (137 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
+`crates/dopesheet-bench` is a non-published workspace crate housing 7 Criterion benchmark suites (161 measured cases), two centralized `allocation-counter` steady-state `0 B` regression gates (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state` + `all_v02_hot_paths_allocate_zero_bytes_in_steady_state`), and an industrial stress/soak suite (`tests/stress_suite.rs`).
 
-## Reproducing Benchmarks
+## Reproducing Benchmarks & Stress Soaks
 
 ```sh
-# Run all 6 Criterion suites
+# Run all 7 Criterion suites
 cargo bench -p dopesheet-bench
 
 # Run a single suite with quick sampling
 cargo bench -p dopesheet-bench --bench eval_runtime -- --warm-up-time 1 --measurement-time 2 --sample-size 30
 
-# Verify all steady-state hot-path benchmark fixtures allocate 0 B
-cargo nextest run -p dopesheet-bench
+# Verify all centralized 0 B steady-state allocation gates & default stress tests
+cargo nextest run -p dopesheet-bench -p dopesheet-ffi
+
+# Run heavy release industrial soak tests (1M keys, 65k tracks, 10k state-machine steps, 10k parser bombs, 8-thread FFI)
+cargo test --release -p dopesheet-bench --test stress_suite -- --ignored --nocapture --test-threads=1
+cargo test --release -p dopesheet-ffi --test ffi_stress -- --ignored --nocapture --test-threads=1
 ```
 
 ## Reference Baseline (`v0.1.0`, post-refactor)
@@ -174,23 +178,73 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `interaction/live_and_hit_test/hit_test_split_view_10k_mocap` | `2.33 µs` | **762×** faster (`1.78 ms -> 2.33 µs`) via read-only M4 cache query |
 | `interaction/live_and_hit_test/workspace_live_reflow_100_clips_move_plus_snapshot` | `13.50 µs` | (`7.70 µs` P-core), `0 B` steady-state `LiveReflow` |
 
-### 6. v0.2 Curve Processing, Compiled Rotation/Group Batches, `.dsbin` & Parallel Shards (`v02_features`)
+### 6. v0.2 Curve Processing, Modifiers, Composition, `.dsbin`, Parallel Shards & Interop (`v02_features`, `v02_interop_and_abi`)
 
-Measured under `--profile bench` (`opt-level = 3`, 1 s warmup / 2 s measurement, 20 samples) on the same desktop hybrid x86_64 Windows workstation:
+Measured under `--profile bench` (`opt-level = 3`, 1 s warmup / 1–2 s measurement, 15–20 samples) on the same desktop hybrid x86_64 Windows workstation:
 
 | Benchmark | Median | Throughput / Comparison |
 |---|---:|---|
 | `v02/curve_process/simplify_bezier_standard_third_100k` | `60.23 ms` | `1.66 Melem/s` (closed-form 2×2 Bezier fit + recursive error split) |
 | `v02/curve_process/simplify_bezier_free_weighted_100k` | `4.42 s` | `22.6 Kelem/s` (2D weighted cubic fit + RTSAFE verification) |
-| `v02/eval_rotation/compiled_quat_batch/squad_1024` | `72.83 µs` | **`14.06 Melem/s`** (`2.28×` faster vs `166.05 µs` uncompiled cursors, `0 B` alloc) |
-| `v02/eval_rotation/compiled_quat_batch/cubic_hermite_1024` | `10.10 µs` | **`101.4 Melem/s`** (`2.29×` faster vs `23.16 µs` uncompiled cursors, `0 B` alloc) |
+| `v02/curve_process/bake_curve_100k_60fps` | `331.7 µs` | `18.10 Melem/s` (6,000 baked samples across 100k-key curve) |
+| `v02/curve_process/resample_curve_10k_to_24fps` | `13.13 µs` | `18.35 Melem/s` |
+| `v02/curve_process/smooth_curve_c2_chain_10k` | `3.64 ms` | `2.75 Melem/s` (full C² chain tangent solve) |
+| `v02/curve_process/clean_redundant_keys_100k` | `3.83 ms` | `26.12 Melem/s` |
+| `v02/curve_process/soft_selection_live_drag_10k_keys` | `1.00 ms` | `9.98 Melem/s` (`0 B` steady-state `PreviewWorkspace` drag) |
+| `v02/curve_process/bulk_ops_mirror_quantize_breakdown_10k` | `2.07 ms` | `4.82 Melem/s` |
+| `v02/modifiers_and_envelopes/eval_curve_with_modifier_stack_10k` | `2.44 ms` | `4.10 Melem/s` (`Wave` + `Noise` + `Stepped` + `Limits`) |
+| `v02/modifiers_and_envelopes/m4_envelope_cold_build_with_modifiers_100k` | `513.1 µs` | **`194.9 Melem/s`** (conservative analytic modifier bounds) |
+| `v02/modifiers_and_envelopes/build_view_snapshot_with_modifiers_100k` | `578.3 µs` | **`172.9 Melem/s`** (`0 B` steady-state) |
+| `v02/layers_loops_subseq/compiled_layer_curve_batch_4096_animated_weights` | `29.84 µs` | **`137.3 Melem/s`** (`0 B` steady-state) |
+| `v02/layers_loops_subseq/compiled_curve_batch_evaluate_view_live_preview_4096` | `9.07 µs` | **`451.4 Melem/s`** (`ReadView::Preview`, `0 B` steady-state) |
+| `v02/layers_loops_subseq/sample_clips_pingpong_loop_1000` | `177.4 µs` | `5.64 Melem/s` (`ClipLoopMode::PingPong` + `ClipTimeWarp`, `0 B`) |
+| `v02/layers_loops_subseq/sample_events_unfolded_pingpong_loop_50_cycles` | `192.2 µs` | `260.2 Kelem/s` (unfolded loop + warp turning-point events, `0 B`) |
+| `v02/layers_loops_subseq/subsequence_resolver_4_level_nested_crossfade_and_events` | `9.10 µs` | `109.9 Kelem/s` (4-level rational timebase + crossfade + events) |
+| `v02/eval_rotation/compiled_quat_batch/squad_1024` | `72.83 µs` | **`14.06 Melem/s`** (`2.28×` faster vs `166.05 µs` uncompiled cursors, `0 B`) |
+| `v02/eval_rotation/compiled_quat_batch/cubic_hermite_1024` | `10.10 µs` | **`101.4 Melem/s`** (`2.29×` faster vs `23.16 µs` uncompiled cursors, `0 B`) |
 | `v02/eval_group/compiled_1024_euler_independent_3072_axes` | `32.59 µs` | `31.42 Melem/s` (`31.8 ns/group`, `0 B` alloc) |
-| `v02/eval_group/compiled_1024_euler_shared_64_axes` | `11.26 µs` | **`90.95 Melem/s`** (`2.89×` faster via shared-axis deduplication, `0 B` alloc) |
-| `v02/binary_dsbin/dsbin_encode_reuse/10000` | `976.4 µs` | `566.8 MiB/s` (`580 KB` vs `2.28 MB` JSON — **`3.93×` smaller**, **`2.48×` faster** vs `2.42 ms`) |
+| `v02/eval_group/compiled_1024_euler_shared_64_axes` | `11.26 µs` | **`90.95 Melem/s`** (`2.89×` faster via shared-axis dedup, `0 B`) |
+| `v02/binary_dsbin/dsbin_encode_reuse/10000` | `976.4 µs` | `566.8 MiB/s` (`580 KB` vs `2.28 MB` JSON — **`3.93×` smaller**, **`2.48×` faster**) |
 | `v02/binary_dsbin/dsbin_decode_validated/10000` | `1.08 ms` | `511.3 MiB/s` (**`2.46×` faster** vs `2.66 ms` validated `serde_json` decode) |
-| `v02/binary_dsbin/dsbin_encode_reuse/100000` | `10.66 ms` | `518.7 MiB/s` (`5.80 MB` vs `23.51 MB` JSON — **`4.05×` smaller**, **`2.18×` faster** vs `23.22 ms`) |
+| `v02/binary_dsbin/dsbin_encode_reuse/100000` | `10.66 ms` | `518.7 MiB/s` (`5.80 MB` vs `23.51 MB` JSON — **`4.05×` smaller**, **`2.18×` faster**) |
 | `v02/binary_dsbin/dsbin_decode_validated/100000` | `12.14 ms` | `455.6 MiB/s` (**`2.34×` faster** vs `28.38 ms` validated `serde_json` decode) |
 | `v02/parallel_sharded/serial_compiled_65536_distinct` | `5.86 ms` | `11.19 Melem/s` (single-threaded `CompiledCurveBatch`, 65,536 distinct tracks) |
 | `v02/parallel_sharded/sharded_65536_distinct/4` | `1.92 ms` | `34.10 Melem/s` (**`3.05×` speedup**, `0 B` on warmed pool) |
 | `v02/parallel_sharded/sharded_65536_distinct/8` | `1.58 ms` | `41.45 Melem/s` (**`3.70×` speedup**, `0 B` on warmed pool) |
 | `v02/parallel_sharded/sharded_65536_distinct/16` | `1.05 ms` | **`62.15 Melem/s`** (**`5.55×` speedup**, `0 B` on warmed pool) |
+| `v02/parallel_sharded/serial_compiled_quat_16384_distinct` | `1.12 ms` | `14.58 Melem/s` (single-threaded `CompiledQuatBatch` Squad, 16,384 tracks) |
+| `v02/parallel_sharded/sharded_quat_16384_distinct/4` | `666.5 µs` | `24.58 Melem/s` (**`1.69×` speedup**, `0 B` on warmed pool) |
+| `v02/parallel_sharded/sharded_quat_16384_distinct/8` | `406.1 µs` | `40.34 Melem/s` (**`2.77×` speedup**, `0 B` on warmed pool) |
+| `v02/parallel_sharded/sharded_quat_16384_distinct/16` | `274.6 µs` | **`59.67 Melem/s`** (**`4.09×` speedup**, `0 B` on warmed pool) |
+| `v02/interop_gltf/gltf_export_64_joints_cubicspline` | `3.92 ms` | `5.87 Melem/s` (64 joints × TRS × 120 `CUBICSPLINE` keys) |
+| `v02/interop_gltf/gltf_import_64_joints_cubicspline` | `11.35 ms` | `2.03 Melem/s` (full glTF 2.0 base64 + accessor + `CubicHermite` import) |
+| `v02/interop_otio/otio_bundle_export_nested` | `28.63 µs` | `594.7 MiB/s` (3-level nested `Stack.1` + `LinearTimeWarp.1` + `FreezeFrame.1`) |
+| `v02/interop_otio/otio_bundle_import_nested` | `133.4 µs` | `29.0 MiB/s` |
+| `v02/multiview_and_filter/multiview_2pane_filtered_snapshot_100k` | `3.01 ms` | `664.4 snaps/s` (2 linked panes + active `TrackFilter`, `0 B` steady-state) |
+| `v02/wasm_bridge/wasm_studio_100k_rebuild_snapshot_native` | `1.72 ms` | 100k-key `WasmStudio` snapshot rebuild + typed-array pack (`0 B` steady-state) |
+
+### 7. Industrial Stress Soaks, ASan Fuzzing & Miri Verification
+
+#### Heavy Release Soak Telemetry (`--release -- --ignored --nocapture --test-threads=1`)
+
+| Soak Test | Scale | Measured Result |
+|---|---|---|
+| `soak_1m_keys_end_to_end_pipeline` | **1,000,000 keys** single curve | Insert `80.7 ms`, `recalc_tangents` `41.3 ms`, M4 cold build **`6.65 ms`**, 50k evals `23.6 ms` (`2.12 M/s`), snapshot **`0 B` alloc**, 58 MB `.dsbin` encode `140.8 ms` / decode `150.6 ms`, `bit_exact` |
+| `soak_65k_tracks_sharded_and_hot_recompile` | **65,536 distinct tracks**, 200 frames, 20 hot recompiles | Verified across `1/4/8/16` shards (`161 -> 216 fps` with serial parity verification), `bit_exact` |
+| `soak_10k_step_randomized_state_machine` | **10,000 mixed steps**, 500 live lease invalidations, 20 `.dsbin` + JSON checkpoints | **`57.98 ms`** (`172,479 steps/s`), `final_head = 14456`, `bit_exact` (caught & fixed a real IEEE-754 `-0.0` inversion bug in `bezier.rs`) |
+| `soak_10k_adversarial_parser_bombs` | **5,000 `.dsbin` + 2,500 glTF + 2,500 OTIO** malformed/bomb inputs | `326.6 ms` (`30,617 cases/s`), **`0` panics**, 100% cleanly rejected under tight limits |
+| `soak_ffi_8_threads_50k_evals_and_overhead_report` | **8 threads × 50,000 frames** (400k evals) + 5k `.dsbin` cycles + 16,384-ch overhead | `322.6 ms` (**`1.24 M frames/s`**, `bit_exact`), `.dsbin` `53,292 cycles/s`, C99 FFI vs pure Rust **`181.8 µs` vs `162.3 µs` (`1.12×`)** |
+
+#### Coverage-Guided ASan `cargo-fuzz` Runs (`fuzz/`, x86_64-unknown-linux-gnu)
+
+| Fuzz Target | ASan Executions | Coverage (`cov` / `ft`) | Exec/s | Crashes / Violations |
+|---|---:|---:|---:|---:|
+| `dsbin_decode` (raw framing + CRC-32 framed inner decoder) | **2,587,027** | `2,204` / `4,031` | `30.5k–85.4k` | **0** |
+| `gltf_import` (JSON + base64 + sparse/strided + round-trip) | **820,302** | `1,567` / `3,774` | `39.1k` | **0** |
+| `otio_import` (`import_otio_json` + `import_otio_bundle`) | **750,618** | `1,037` / `3,308` | `35.7k` | **0** |
+| `curve_simplify` (monotonicity + pin survival + `max_error` oracle) | **330,556** | `694` / `2,839` | `15.7k` | **0** |
+| `nle_ops` (`Trim`/`Slip`/`Roll`/`Slide`/`Split`/`Ripple` + Undo/Redo) | **180,583** | `3,218` / `14,951` | `6.9k` | **0** |
+
+#### Miri Verification (`dopesheet-ffi`, `-Zmiri-strict-provenance -Zmiri-tree-borrows`)
+
+- All **7/7** `dopesheet-ffi` unit + multithreaded shared-`DsDoc*` / in-place aliasing / partial-overlap / `.dsbin` lifecycle stress tests pass under Miri Strict Provenance + Tree Borrows + Leak Detection with **0 UB, 0 data races, and 0 memory leaks**.

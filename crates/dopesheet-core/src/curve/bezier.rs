@@ -189,8 +189,8 @@ fn eval_general_cubic_bezier(
     }
     let inv_span = 1.0 / span;
     let u = parameter_with_ratios(
-        out.0 * inv_span,
-        -incoming.0 * inv_span,
+        0.0 + out.0 * inv_span,
+        0.0 - incoming.0 * inv_span,
         start,
         end,
         inv_span,
@@ -223,8 +223,8 @@ pub fn bezier_parameter_at_real(
             .map_or_else(|| t1.diff_i128(t0) as f64, |d| d as f64);
     let (out, incoming) = span_handles(span, left, right);
     parameter(
-        out.0 / span,
-        -incoming.0 / span,
+        0.0 + out.0 / span,
+        0.0 - incoming.0 / span,
         start,
         end,
         time,
@@ -307,14 +307,16 @@ fn invert_time_bounded(a: f64, b: f64, target: SpanRatio, mut hi: f64) -> (f64, 
     if b <= 1.0 && target.from_left < 1.0 / 64.0 {
         // When b <= 1 every Bernstein term is nonnegative, so x(u) >= u³ and the root lies
         // below 1/4, further bounded by s/(1.5a) and sqrt(s/(2(1-b))).
-        // Use a tight starting interval to also resolve a tiny relative span
-        // when a breakdown is only a few ticks from a distant endpoint.
+        // Guard both divisors explicitly so a == -0.0 or b == 1.0 can never produce -inf/NaN.
         let s = target.from_left;
-        let bound = libm::cbrt(s)
-            .min(s / (1.5 * a))
-            .min(libm::sqrt(s / (2.0 * (1.0 - b))))
-            * (1.0 + 4.0 * f64::EPSILON);
-        hi = hi.min(bound);
+        let mut bound = libm::cbrt(s);
+        if a > 0.0 {
+            bound = bound.min(s / (1.5 * a));
+        }
+        if b < 1.0 {
+            bound = bound.min(libm::sqrt(s / (2.0 * (1.0 - b))));
+        }
+        hi = hi.min(bound * (1.0 + 4.0 * f64::EPSILON));
     }
 
     // Hoist loop-invariant Bernstein derivative and centered-cubic coefficients.
@@ -700,8 +702,8 @@ pub fn insert_breakdown_span(
     let start = TickReal::from_tick(t0);
     let end = TickReal::from_tick(t1);
     let time = TickReal::from_tick(at);
-    let a = out.0 / span;
-    let b = -incoming.0 / span;
+    let a = 0.0 + out.0 / span;
+    let b = 0.0 - incoming.0 / span;
     let [u, v] = parameter(a, b, start, end, time, time.diff_f64(start) / span);
     let curve = CubicValue::new(left_out_val, right_in_val, out.1, incoming.1);
     // In the final De Casteljau step F = (1-u)D + uE, so the new offsets
@@ -752,6 +754,44 @@ mod tests {
                 assert!(iterations <= 54);
             }
         }
+    }
+
+    #[test]
+    fn zero_incoming_handle_near_right_endpoint_avoids_negative_zero_infinity() {
+        let left = KeyTangent {
+            in_dt: 0.0,
+            in_dv: 0.0,
+            out_dt: 32.0,
+            out_dv: -1.342_600_472_169_202_2,
+            interpolation: Interpolation::CubicBezier,
+            tangent_mode: super::super::TangentMode::Free,
+        };
+        let right = KeyTangent {
+            in_dt: 0.0,
+            in_dv: 0.0,
+            out_dt: 0.0,
+            out_dv: 0.0,
+            interpolation: Interpolation::Linear,
+            tangent_mode: super::super::TangentMode::AutoClamped,
+        };
+        let eval_t = TickReal::from_tick(Tick(90));
+        let value = eval_span_at_real(Tick(0), 6.0507, &left, Tick(91), 12.75, &right, eval_t);
+        assert!(value.is_finite(), "evaluated non-finite value {value}");
+        assert!(
+            (6.0..=13.0).contains(&value),
+            "unexpected cubic value {value} near right endpoint"
+        );
+        let u = bezier_parameter_at_real(Tick(0), &left, Tick(91), &right, eval_t);
+        assert!(u.is_finite() && (0.0..=1.0).contains(&u), "invalid u={u}");
+        let (inv_u, iterations) = invert_time(-0.0, 32.0 / 91.0, ratio(1.0 / 91.0));
+        assert!(
+            inv_u.is_finite() && (0.0..=1.0).contains(&inv_u) && iterations <= 54,
+            "negative zero handle poisoned inversion: u={inv_u}, iters={iterations}"
+        );
+        let split =
+            insert_breakdown_span(Tick(0), 6.0507, &left, Tick(91), 12.75, &right, Tick(90))
+                .expect("insert_breakdown_span near right endpoint");
+        assert!(split.value.is_finite());
     }
 
     proptest! {

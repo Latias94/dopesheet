@@ -677,6 +677,8 @@ dependencies = [
  "allocation-counter",
  "criterion",
  "dopesheet",
+ "dopesheet-wasm",
+ "rayon",
  "serde_json",
 ]
 

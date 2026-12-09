@@ -682,27 +682,21 @@ fn bench_sharded_quat(group: &mut BenchmarkGroup<'_, WallTime>) {
     });
 
     for shards in [4, 8, 16] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(shards)
-            .build()
-            .unwrap();
         let mut sharded = ShardedQuatBatch::compile(&doc, &requests, shards).unwrap();
+        // Warm Rayon global thread pool & span caches before timing.
+        sharded
+            .evaluate(&doc, Tick(SEC / 2).into(), &base, &mut out)
+            .unwrap();
         group.bench_function(
             BenchmarkId::new("sharded_quat_16384_distinct", shards),
             |b| {
-                // Enter the pool once so timing covers the same path used by warmed playback.
-                pool.install(|| {
-                    let mut tick = SEC / 2;
+                let mut tick = 0;
+                b.iter(|| {
+                    tick = (tick + SEC / 60) % (7 * SEC);
                     sharded
                         .evaluate(&doc, Tick(tick).into(), &base, &mut out)
                         .unwrap();
-                    b.iter(|| {
-                        tick = (tick + SEC / 60) % (7 * SEC);
-                        sharded
-                            .evaluate(&doc, Tick(tick).into(), &base, &mut out)
-                            .unwrap();
-                        black_box(&out);
-                    });
+                    black_box(&out);
                 });
             },
         );

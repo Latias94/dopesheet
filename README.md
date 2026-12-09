@@ -64,7 +64,7 @@ flowchart TB
 | [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust egui Pro Studio (`TimelineWidget`, `CurveField`, multi-view) | `egui = "0.31.1"` (`#![forbid(unsafe_code)]`) | No (`std`) | Yes | `1.88` |
 | [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `dopesheet-core` (`eval,binary`) | No (`std`) | — | `1.88` |
 | [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned typed-array WASM bridge powering `examples/web-playground` | `wasm-bindgen = "=0.2.130"`, `js-sys` | No (`std`) | Yes (`wasm32`) | `1.88` |
-| [`dopesheet-bench`](crates/dopesheet-bench) | 6-suite Criterion benchmark & `0 B` allocation gate (`publish = false`) | `criterion = "0.5"`, `allocation-counter` | No | — | `1.88` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 7-suite Criterion benchmark (161 cases), `0 B` allocation gates & industrial stress suite (`publish = false`) | `criterion = "0.5"`, `allocation-counter` | No | — | `1.88` |
 
 ## Quick Start
 
@@ -136,9 +136,9 @@ wasm-bindgen --target web --out-dir examples/web-playground/pkg target/wasm32-un
 python3 -m http.server 8080 --directory examples/web-playground
 ```
 
-## Performance Benchmarks
+## Performance Benchmarks & Stress Verification
 
-Full 137-case Criterion results and methodology are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected release medians on a desktop x86_64 CPU:
+Full 161-case Criterion results, industrial soak stress telemetry (1M keys, 65k tracks, 10k-step state machine, 8-thread C99 FFI), **4.67M** ASan `cargo-fuzz` executions across 5 targets ([`fuzz/`](fuzz/README.md)), and Miri Tree-Borrows verification (`dopesheet-ffi`: 7/7 pass, 0 UB, 0 leaks) are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected release medians on a desktop x86_64 CPU:
 
 | Workload | Median Latency | Throughput / Notes | Heap Alloc |
 |---|---:|---|---:|
@@ -152,9 +152,14 @@ Full 137-case Criterion results and methodology are documented in [`docs/BENCHMA
 | `CompiledCurveBatch` 16,384 shared-track channels (64 curves) | **6.99 µs** | **2.34 G channels/s** (`0.43 ns/ch`) | `0 B` |
 | `CompiledCurveBatch` 16,384 **distinct** 1:1 cubic tracks | **161.1 µs** | **101.7 M channels/s** (64 B `CachedSpan`) | `0 B` |
 | `ShardedCurveBatch` 65,536 **distinct** tracks (16 Rayon shards) | **1.05 ms** | **62.2 M channels/s** (**`5.55×`** vs `5.86 ms` 1T) | `0 B` (warm pool) |
+| `ShardedQuatBatch` 16,384 **distinct** Squad tracks (16 shards) | **274.6 µs** | **59.7 M quats/s** (**`4.09×`** vs `1.12 ms` 1T) | `0 B` (warm pool) |
 | `CompiledQuatBatch` 1,024 distinct tracks (`CubicHermite` / `Squad`) | **10.1 µs / 72.8 µs** | **101.4 / 14.1 M quats/s** (**`2.28×`** vs cursors) | `0 B` |
 | `CompiledGroupBatch` 1,024 `Euler -> Quat` (64 shared / 3,072 indep.) | **11.3 µs / 32.6 µs** | **91.0 / 31.4 M groups/s** (`2.89×` axis dedup) | `0 B` |
+| `LayerCurveRequest` (4,096 anim weights) / `evaluate_view` (Live) | **29.8 µs / 9.1 µs** | **137 M / 451 M ch/s** | `0 B` |
+| `SubSequenceResolver` 4-level nested crossfade + events | **9.1 µs** | Exact rational `i128` timebase + ancestor cycle check | — |
+| `dopesheet-ffi` C99 16,384-ch batch / 8-thread concurrent FFI | **181.8 µs / 1.24 M fps** | **`1.12×`** vs pure Rust (`162.3 µs`), Miri 7/7 clean | `0 B` |
 | `.dsbin` v1 encode / validated decode (100,000 keys, `#![no_std]`) | **10.7 ms / 12.1 ms** | **`4.05×` smaller** (`5.8 MB` vs `23.5 MB` JSON), **`2.3×` faster** | — |
+| `gltf` 64-joint `CUBICSPLINE` export / import (`dopesheet::gltf`) | **3.92 ms / 11.35 ms** | **5.87 M / 2.03 M elems/s**, zero new deps | — |
 | `sample_clips` on 1,000 crossfaded + curve-warped clips | **76.1 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
 | `sample_events_interval` across 10,000 point markers | **33.7 µs** | **297 M events/s**, $O(\log M + N)$ | `0 B` |
 | `CurveEnvelopeTree` cold build / warm 10% query on 100,000 keys | **594 µs / 7.6 µs** | **168 M keys/s** cold, **13.1 Gkeys/s** warm | `0 B` |
@@ -173,7 +178,7 @@ cargo bench -p dopesheet-bench
 ## Documentation & Architecture Decisions
 
 - System overview: [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- Benchmark suite & full 137-case baseline: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+- Benchmark suite, 161-case baseline & stress/fuzz/Miri report: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md)
 - Architecture Decision Records:
   - [`ADR-0001`](docs/adr/0001-integer-flicks-tickreal-and-segmented-tempomap.md): Integer Flicks, `TickReal`, and Segmented `TempoMap`

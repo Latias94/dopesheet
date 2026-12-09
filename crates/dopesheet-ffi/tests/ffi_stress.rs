@@ -32,8 +32,19 @@ const QUAT_SLERP_INTERP: u8 = 1;
 const QUAT_OVERRIDE: u8 = 0;
 const QUAT_SLERP_BLEND: u8 = 1;
 
+#[cfg(miri)]
+const THREADS: usize = 4;
+#[cfg(not(miri))]
 const THREADS: usize = 8;
+
+#[cfg(miri)]
+const CURVES: usize = 8;
+#[cfg(not(miri))]
 const CURVES: usize = 256;
+
+#[cfg(miri)]
+const QUATS: usize = 4;
+#[cfg(not(miri))]
 const QUATS: usize = 64;
 const FIRST_TICK: i64 = -9_007_199_254_740_993;
 const KEY_SPACING: i64 = 128;
@@ -331,7 +342,7 @@ fn rust_curve_requests(requests: &[DsCurveEvalRequest]) -> Vec<CurveEvalRequest>
 
 fn sample_index(frame: usize) -> usize {
     // Alternate runs of adjacent ticks and jumps across several key spans.
-    let stride = if (frame / 64) % 2 == 0 { 1 } else { 227 };
+    let stride = if (frame / 64) & 1 == 0 { 1 } else { 227 };
     (frame * stride) % SAMPLE_TICKS
 }
 
@@ -482,7 +493,11 @@ fn archive_cycles(doc: &Doc, cycles: usize) -> (Duration, usize) {
 fn check_corrupt_archives(doc: &Doc) {
     let bytes = doc.encode();
     let mut limits = archive_limits(bytes.len);
-    for case in 0..500 {
+    #[cfg(miri)]
+    const CORRUPT_CASES: usize = 25;
+    #[cfg(not(miri))]
+    const CORRUPT_CASES: usize = 500;
+    for case in 0..CORRUPT_CASES {
         let mut corrupt = bytes.as_slice().to_vec();
         let mask = 1 << (case % 8);
         match case % 5 {
@@ -749,13 +764,21 @@ fn report_curve_overhead() {
 
 #[test]
 fn ffi_multithreaded_shared_doc_per_thread_batches_stress() {
-    threaded_evaluations(2_000);
+    #[cfg(miri)]
+    const FRAMES: usize = 16;
+    #[cfg(not(miri))]
+    const FRAMES: usize = 2_000;
+    threaded_evaluations(FRAMES);
 }
 
 #[test]
 fn ffi_dsbin_encode_decode_lifecycle_and_adversarial_stress() {
+    #[cfg(miri)]
+    const CYCLES: usize = 8;
+    #[cfg(not(miri))]
+    const CYCLES: usize = 500;
     let mut scene = make_scene(4, 2);
-    archive_cycles(&scene.doc, 500);
+    archive_cycles(&scene.doc, CYCLES);
     check_corrupt_archives(&scene.doc);
     check_invalid_calls(&mut scene);
 }
