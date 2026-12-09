@@ -1,9 +1,9 @@
-use alloc::string::ToString;
+use alloc::{string::ToString, vec::Vec};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 
-use crate::{FLICKS_PER_SECOND, FrameRate, Tick, TickRange};
+use crate::{CoreError, FLICKS_PER_SECOND, FrameRate, Tick, TickRange};
 
 use super::{Diagnostic, DiagnosticKind, Result, core_error, diagnostic, invalid, schema};
 
@@ -147,12 +147,39 @@ pub(super) fn range(
     path: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<TickRange> {
+    let (start, duration) = range_parts(value, path, diagnostics)?;
+    TickRange::try_new(start, duration).map_err(|error| core_error(path, error))
+}
+
+pub(super) fn range_parts(
+    value: &Value,
+    path: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Tick, Tick)> {
     if schema(value) != "TimeRange" {
         return Err(invalid(path, "expected TimeRange"));
     }
     let start = read(&value["start_time"], path, diagnostics)?;
     let duration = read(&value["duration"], path, diagnostics)?;
-    TickRange::try_new(start, duration).map_err(|error| core_error(path, error))
+    if duration < Tick::ZERO {
+        return Err(core_error(
+            path,
+            CoreError::InvalidTickRange {
+                start: start.0,
+                duration: duration.0,
+            },
+        ));
+    }
+    Ok((start, duration))
+}
+
+/// Recovers the exact affine source map after an edit moves the cut off the integer tick grid.
+/// The phase is relative to the OTIO body start, before any incoming handle is restored.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct WarpAnchor {
+    pub source_in: Tick,
+    pub cut_phase: i128,
+    pub time_scalar: f64,
 }
 
 /// Compact typed JSON number avoiding `serde_json::Number`'s `arbitrary_precision` heap `String`

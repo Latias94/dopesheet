@@ -1,17 +1,21 @@
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
 
-use serde::Serialize;
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeSeq, SerializeStruct},
+};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ClipId, FrameRate, Tick, TrackId,
+    ClipId, DocId, FLICKS_PER_SECOND, FrameRate, SubSequenceRef, SubSequenceResolver, Tick,
+    TickReal, TrackId,
     model::{Clip, ClipTimeWarp, ClipTrack, TimelineDoc, TrackKind, TransitionCurve},
 };
 
 use super::{
-    COLORS, DiagnosticKind, ExportReport, MarkerScope, Offsets, OtioMetadata, Result, core_error,
-    diagnostic, invalid, sub,
-    time::{self, RationalTimeJson},
+    COLORS, ClipProperties, DiagnosticKind, ExportReport, MAX_SUBSEQUENCE_DEPTH, MarkerScope,
+    Offsets, OtioBundle, OtioMetadata, Result, core_error, diagnostic, invalid, sub,
+    time::{self, RationalTimeJson, WarpAnchor},
 };
 
 #[derive(Serialize)]
@@ -68,8 +72,29 @@ struct ClipDopesheetMeta {
 }
 
 #[derive(Serialize)]
-struct ClipMetadataJson {
+struct CanonicalClipMetadata {
     dopesheet: ClipDopesheetMeta,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ClipMetadataJson {
+    Empty(EmptyObj),
+    Canonical(CanonicalClipMetadata),
+    Extended {
+        dopesheet: Box<ExtendedClipDopesheetMeta>,
+    },
+    Preserved(Map<String, Value>),
+}
+
+#[derive(Serialize)]
+struct ExtendedClipDopesheetMeta {
+    #[serde(flatten)]
+    clip: ClipDopesheetMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warp_anchor: Option<WarpAnchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<RationalTimeJson>,
 }
 
 #[derive(Serialize)]
@@ -93,13 +118,19 @@ struct MarkerJson<'a> {
     metadata: MarkerMetadataJson,
 }
 
-#[derive(Serialize)]
 struct MissingReferenceJson {
-    #[serde(rename = "OTIO_SCHEMA")]
-    schema: &'static str,
-    name: &'static str,
-    metadata: EmptyObj,
     available_range: Option<TimeRangeJson>,
+}
+
+impl Serialize for MissingReferenceJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut reference = serializer.serialize_struct("MissingReference", 4)?;
+        reference.serialize_field("OTIO_SCHEMA", "MissingReference.1")?;
+        reference.serialize_field("name", "")?;
+        reference.serialize_field("metadata", &EmptyObj {})?;
+        reference.serialize_field("available_range", &self.available_range)?;
+        reference.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -134,17 +165,89 @@ struct TransitionJson {
     metadata: TransitionMetadataJson,
 }
 
+struct EffectsJson<'a> {
+    speed: f64,
+    properties: Option<&'a ClipProperties>,
+}
+
 #[derive(Serialize)]
-struct ClipJson<'a> {
+struct TimeWarpJson<'a> {
+    #[serde(rename = "OTIO_SCHEMA")]
+    schema: &'static str,
+    name: &'a str,
+    effect_name: &'a str,
+    enabled: bool,
+    time_scalar: f64,
+    metadata: EffectMetadataJson<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EffectMetadataJson<'a> {
+    Empty(EmptyObj),
+    Preserved(&'a Value),
+}
+
+impl Serialize for EffectsJson<'_> {
+    #[allow(clippy::float_cmp)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        if self.speed == 1.0 && self.properties.is_none() {
+            let empty: [(); 0] = [];
+            return empty.serialize(serializer);
+        }
+        let (original, warp_index) = self.properties.map_or((&[][..], None), |properties| {
+            (properties.effects.as_slice(), properties.warp_index)
+        });
+        let mut warp = (self.speed != 1.0).then(|| {
+            let saved = warp_index.and_then(|index| original.get(index));
+            let (schema, effect_name) = if self.speed == 0.0 {
+                ("FreezeFrame.1", "FreezeFrame")
+            } else {
+                ("LinearTimeWarp.1", "LinearTimeWarp")
+            };
+            TimeWarpJson {
+                schema,
+                name: saved.map_or("", super::name),
+                effect_name: saved
+                    .and_then(|effect| effect["effect_name"].as_str())
+                    .unwrap_or(effect_name),
+                enabled: true,
+                time_scalar: self.speed,
+                metadata: saved.and_then(|effect| effect.get("metadata")).map_or(
+                    EffectMetadataJson::Empty(EmptyObj {}),
+                    EffectMetadataJson::Preserved,
+                ),
+            }
+        });
+        let len = original.len() - usize::from(warp_index.is_some()) + usize::from(warp.is_some());
+        let mut sequence = serializer.serialize_seq(Some(len))?;
+        for (index, effect) in original.iter().enumerate() {
+            if warp_index == Some(index) {
+                if let Some(warp) = warp.take() {
+                    sequence.serialize_element(&warp)?;
+                }
+            } else {
+                sequence.serialize_element(effect)?;
+            }
+        }
+        if let Some(warp) = warp {
+            sequence.serialize_element(&warp)?;
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ClipJson<'a, Effects, Metadata> {
     #[serde(rename = "OTIO_SCHEMA")]
     schema: &'static str,
     name: &'a str,
     source_range: TimeRangeJson,
-    effects: [(); 0],
+    effects: Effects,
     media_references: MediaReferencesJson,
     active_media_reference_key: &'a str,
     markers: Vec<MarkerJson<'a>>,
-    metadata: ClipMetadataJson,
+    metadata: Metadata,
 }
 
 #[derive(Serialize)]
@@ -152,7 +255,9 @@ struct ClipJson<'a> {
 enum TrackItemJson<'a> {
     Gap(GapJson),
     Transition(TransitionJson),
-    Clip(ClipJson<'a>),
+    PlainClip(ClipJson<'a, [(); 0], CanonicalClipMetadata>),
+    Clip(Box<ClipJson<'a, EffectsJson<'a>, ClipMetadataJson>>),
+    Stack(Box<StackJson<'a>>),
 }
 
 #[derive(Serialize)]
@@ -172,12 +277,18 @@ struct TrackJson<'a> {
 struct StackJson<'a> {
     #[serde(rename = "OTIO_SCHEMA")]
     schema: &'static str,
-    name: &'static str,
+    name: &'a str,
     children: Vec<TrackJson<'a>>,
-    source_range: Option<()>,
-    effects: [(); 0],
+    source_range: Option<TimeRangeJson>,
+    effects: EffectsJson<'a>,
     markers: Vec<MarkerJson<'a>>,
-    metadata: EmptyObj,
+    metadata: ClipMetadataJson,
+}
+
+struct StackContents<'a> {
+    children: Vec<TrackJson<'a>>,
+    markers: Vec<MarkerJson<'a>>,
+    origin: Option<RationalTimeJson>,
 }
 
 #[derive(Serialize)]
@@ -193,111 +304,22 @@ struct TimelineJson<'a> {
 pub(super) fn timeline(
     doc: &TimelineDoc,
     metadata: Option<&OtioMetadata>,
+    bundle: Option<&OtioBundle>,
 ) -> Result<(String, ExportReport)> {
-    let mut exporter = Exporter {
-        doc,
-        metadata,
-        report: ExportReport::default(),
-        tick_rate: doc.timebase().ticks_per_second,
-        display_rate: doc.timebase().frame_rate,
-    };
-    let mut plans = Vec::new();
-    let mut marker_tracks = Vec::new();
-    let tree = doc.track_tree();
-    let mut stack: Vec<_> = tree.roots().iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
-        let entry = tree
-            .get(id)
-            .ok_or_else(|| invalid("$", "missing document track"))?;
-        match entry.kind() {
-            TrackKind::Clip(track) => plans.push(exporter.plan_track(id, track)?),
-            TrackKind::Marker(_) => marker_tracks.push(id),
-            TrackKind::Group => {
-                let path = format!("track {id:?}");
-                exporter.warn(
-                    DiagnosticKind::UnsupportedProperty,
-                    &path,
-                    "flattened track group",
-                );
-                stack.extend(entry.children().iter().rev().copied());
-            }
-            TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_) => {
-                let path = format!("track {id:?}");
-                exporter.warn(
-                    DiagnosticKind::UnsupportedItem,
-                    &path,
-                    "omitted animated key track",
-                );
-            }
-        }
-        if entry.properties().flags.bits() != 0 || entry.properties().binding.is_some() {
-            let path = format!("track {id:?}");
-            exporter.warn(
-                DiagnosticKind::UnsupportedProperty,
-                &path,
-                "omitted document track flags or binding",
-            );
-        }
-    }
-
-    let origin = plans
-        .iter()
-        .filter_map(|plan| plan.clips.first().map(|clip| clip.cut_start))
-        .fold(
-            metadata.map_or(Tick::ZERO, |metadata| metadata.origin),
-            Tick::min,
-        );
-    let mut tracks = Vec::with_capacity(plans.len() + marker_tracks.len());
-    let mut scopes = ScopeMarkers::new(marker_tracks, metadata);
-    for plan in plans {
-        tracks.push(exporter.track(plan, origin, &mut scopes)?);
-    }
-    let mut stack_markers = exporter.markers(scopes.take_stack(), i128::from(origin.0))?;
-    let timeline_markers = exporter.markers(scopes.take_timeline(), i128::from(origin.0))?;
-    if !timeline_markers.is_empty() {
-        exporter.warn(
-            DiagnosticKind::MarkerScopeChanged,
-            "$.tracks",
-            "moved timeline-level markers to the root stack",
-        );
-        stack_markers.extend(timeline_markers);
-    }
-    for (id, was_scoped) in scopes.into_remaining() {
-        if was_scoped {
-            let path = format!("track {id:?}");
-            exporter.warn(
-                DiagnosticKind::MarkerScopeChanged,
-                &path,
-                "marker owner was removed; exported a marker track",
-            );
-        }
-        let entry = doc
-            .track(id)
-            .ok_or_else(|| invalid("$", "missing marker track"))?;
-        tracks.push(TrackJson {
-            schema: "Track.1",
-            name: entry.properties().name.as_str(),
-            kind: "Video",
-            children: Vec::new(),
-            source_range: None,
-            effects: [],
-            markers: exporter.markers([id], i128::from(origin.0))?,
-            metadata: TrackMetadataJson::MarkerTrack {
-                dopesheet: MarkerTrackDopesheetMeta { marker_track: true },
-            },
-        });
-    }
-    let origin_metadata = if origin == Tick::ZERO {
-        OriginMetadataJson::Empty(EmptyObj {})
+    let mut report = ExportReport::default();
+    let mut ancestors = if bundle.is_some() {
+        vec![doc.doc_id()]
     } else {
-        OriginMetadataJson::WithOrigin {
-            dopesheet: OriginDopesheetMeta {
-                origin: exporter.time(origin, exporter.display_rate, || {
-                    String::from("$.metadata.dopesheet.origin")
-                }),
-            },
-        }
+        Vec::new()
     };
+    let stack = Exporter::new(doc, metadata, bundle, &mut report).stack(&mut ancestors)?;
+    let origin_metadata = stack
+        .origin
+        .map_or(OriginMetadataJson::Empty(EmptyObj {}), |origin| {
+            OriginMetadataJson::WithOrigin {
+                dopesheet: OriginDopesheetMeta { origin },
+            }
+        });
     let timeline = TimelineJson {
         schema: "Timeline.1",
         name: metadata.map_or("", |meta| meta.timeline_name.as_str()),
@@ -306,25 +328,147 @@ pub(super) fn timeline(
         tracks: StackJson {
             schema: "Stack.1",
             name: "tracks",
-            children: tracks,
+            children: stack.children,
             source_range: None,
-            effects: [],
-            markers: stack_markers,
-            metadata: EmptyObj {},
+            effects: EffectsJson {
+                speed: 1.0,
+                properties: None,
+            },
+            markers: stack.markers,
+            metadata: ClipMetadataJson::Empty(EmptyObj {}),
         },
     };
     Ok((
         serde_json::to_string_pretty(&timeline).map_err(super::OtioError::Json)?,
-        exporter.report,
+        report,
     ))
 }
 
-struct Exporter<'a> {
+struct Exporter<'a, 'report> {
     doc: &'a TimelineDoc,
     metadata: Option<&'a OtioMetadata>,
-    report: ExportReport,
+    bundle: Option<&'a OtioBundle>,
+    report: &'report mut ExportReport,
     tick_rate: i64,
     display_rate: FrameRate,
+}
+
+impl<'a, 'report> Exporter<'a, 'report> {
+    fn new(
+        doc: &'a TimelineDoc,
+        metadata: Option<&'a OtioMetadata>,
+        bundle: Option<&'a OtioBundle>,
+        report: &'report mut ExportReport,
+    ) -> Self {
+        Self {
+            doc,
+            metadata,
+            bundle,
+            report,
+            tick_rate: doc.timebase().ticks_per_second,
+            display_rate: doc.timebase().frame_rate,
+        }
+    }
+
+    fn stack(&mut self, ancestors: &mut Vec<DocId>) -> Result<StackContents<'a>> {
+        let mut plans = Vec::new();
+        let mut marker_tracks = Vec::new();
+        let tree = self.doc.track_tree();
+        let mut stack: Vec<_> = tree.roots().iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            let entry = tree
+                .get(id)
+                .ok_or_else(|| invalid("$", "missing document track"))?;
+            match entry.kind() {
+                TrackKind::Clip(track) => plans.push(self.plan_track(id, track)?),
+                TrackKind::Marker(_) => marker_tracks.push(id),
+                TrackKind::Group => {
+                    let path = format!("track {id:?}");
+                    self.warn(
+                        DiagnosticKind::UnsupportedProperty,
+                        &path,
+                        "flattened track group",
+                    );
+                    stack.extend(entry.children().iter().rev().copied());
+                }
+                TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_) => {
+                    let path = format!("track {id:?}");
+                    self.warn(
+                        DiagnosticKind::UnsupportedItem,
+                        &path,
+                        "omitted animated key track",
+                    );
+                }
+            }
+            if entry.properties().flags.bits() != 0 || entry.properties().binding.is_some() {
+                let path = format!("track {id:?}");
+                self.warn(
+                    DiagnosticKind::UnsupportedProperty,
+                    &path,
+                    "omitted document track flags or binding",
+                );
+            }
+        }
+
+        let origin = plans
+            .iter()
+            .filter_map(|plan| plan.clips.first().map(|clip| clip.cut_start))
+            .fold(
+                self.metadata.map_or(Tick::ZERO, |metadata| metadata.origin),
+                Tick::min,
+            );
+        let mut tracks = Vec::with_capacity(plans.len() + marker_tracks.len());
+        let mut scopes = ScopeMarkers::new(marker_tracks, self.metadata);
+        for plan in plans {
+            tracks.push(self.track(plan, origin, &mut scopes, ancestors)?);
+        }
+        let mut markers = self.markers(scopes.take_stack(), i128::from(origin.0))?;
+        let timeline_markers = self.markers(scopes.take_timeline(), i128::from(origin.0))?;
+        if !timeline_markers.is_empty() {
+            self.warn(
+                DiagnosticKind::MarkerScopeChanged,
+                "$.tracks",
+                "moved timeline-level markers to the root stack",
+            );
+            markers.extend(timeline_markers);
+        }
+        for (id, was_scoped) in scopes.into_remaining() {
+            if was_scoped {
+                let path = format!("track {id:?}");
+                self.warn(
+                    DiagnosticKind::MarkerScopeChanged,
+                    &path,
+                    "marker owner was removed; exported a marker track",
+                );
+            }
+            let entry = self
+                .doc
+                .track(id)
+                .ok_or_else(|| invalid("$", "missing marker track"))?;
+            tracks.push(TrackJson {
+                schema: "Track.1",
+                name: entry.properties().name.as_str(),
+                kind: "Video",
+                children: Vec::new(),
+                source_range: None,
+                effects: [],
+                markers: self.markers([id], i128::from(origin.0))?,
+                metadata: TrackMetadataJson::MarkerTrack {
+                    dopesheet: MarkerTrackDopesheetMeta { marker_track: true },
+                },
+            });
+        }
+        let origin = (origin != Tick::ZERO).then(|| {
+            self.time(origin, self.display_rate, || {
+                String::from("$.metadata.dopesheet.origin")
+            })
+        });
+        Ok(StackContents {
+            children: tracks,
+            markers,
+            origin,
+        })
+    }
 }
 
 struct TrackPlan<'a> {
@@ -429,7 +573,7 @@ impl ScopeMarkers {
     }
 }
 
-impl<'a> Exporter<'a> {
+impl<'a> Exporter<'a, '_> {
     fn plan_track(&mut self, id: TrackId, track: &ClipTrack) -> Result<TrackPlan<'a>> {
         let mut clips = Vec::with_capacity(track.clips().len());
         for &clip_id in track.clips() {
@@ -439,15 +583,14 @@ impl<'a> Exporter<'a> {
                 .ok_or_else(|| invalid(&format!("track {id:?}"), "missing document clip"))?;
             clips.push(clip);
         }
-        let mut overlaps = Vec::with_capacity(clips.len());
-        overlaps.push(None);
-        for pair in clips.windows(2) {
-            overlaps.push(self.overlap(id, pair[0], pair[1])?);
-        }
         let mut plans = Vec::with_capacity(clips.len());
+        let mut previous = None;
         for (index, &clip) in clips.iter().enumerate() {
-            let previous = overlaps[index];
-            let next = overlaps.get(index + 1).copied().flatten();
+            let next = clips
+                .get(index + 1)
+                .map(|right| self.overlap(id, clip, right))
+                .transpose()?
+                .flatten();
             let fade_in = self.fade(clip, previous.is_some(), true);
             let mut fade_out = self.fade(clip, next.is_some(), false);
             if fade_in.is_some()
@@ -499,6 +642,7 @@ impl<'a> Exporter<'a> {
                 crossfade: previous.is_some(),
                 fade_out,
             });
+            previous = next;
         }
         Ok(TrackPlan { id, clips: plans })
     }
@@ -533,7 +677,7 @@ impl<'a> Exporter<'a> {
         let duration = sub(left_end, right.start, &format!("track {track:?}"))?;
         let offsets = self
             .metadata
-            .and_then(|meta| meta.crossfades.get(&edge.id).copied())
+            .and_then(|meta| meta.crossfades.get(&left.id)?.get(&right.id).copied())
             .filter(|offsets| {
                 offsets
                     .before
@@ -618,6 +762,7 @@ impl<'a> Exporter<'a> {
         plan: TrackPlan<'a>,
         origin: Tick,
         scopes: &mut ScopeMarkers,
+        ancestors: &mut Vec<DocId>,
     ) -> Result<TrackJson<'a>> {
         let id = plan.id;
         let entry = self
@@ -652,7 +797,7 @@ impl<'a> Exporter<'a> {
                     self.transition(transition, || format!("track {id:?}")),
                 ));
             }
-            children.push(TrackItemJson::Clip(self.clip(&clip, scopes)?));
+            children.push(self.clip(&clip, scopes, ancestors)?);
             cursor = clip.cut_end;
             if let Some(transition) = clip.fade_out {
                 children.push(TrackItemJson::Transition(
@@ -691,51 +836,77 @@ impl<'a> Exporter<'a> {
         })
     }
 
-    #[allow(clippy::float_cmp)]
-    fn clip(&mut self, plan: &ClipPlan<'a>, scopes: &mut ScopeMarkers) -> Result<ClipJson<'a>> {
+    fn clip(
+        &mut self,
+        plan: &ClipPlan<'a>,
+        scopes: &mut ScopeMarkers,
+        ancestors: &mut Vec<DocId>,
+    ) -> Result<TrackItemJson<'a>> {
         let clip = plan.clip;
         let clip_id = clip.id;
-        let is_unit_linear = matches!(clip.time_warp, ClipTimeWarp::Linear(1.0));
-        if !is_unit_linear {
-            let path = format!("clip {clip_id:?}");
-            self.warn(
-                DiagnosticKind::UnsupportedEffect,
-                &path,
-                "omitted clip time warp or phase offset",
-            );
-        }
+        let path = || format!("clip {clip_id:?}");
         if clip.link_group.is_some() {
-            let path = format!("clip {clip_id:?}");
             self.warn(
                 DiagnosticKind::UnsupportedProperty,
-                &path,
+                &path(),
                 "omitted clip link group",
             );
         }
-        let phase = if is_unit_linear {
-            clip.warp_phase_offset
-        } else {
-            Tick::ZERO
-        };
-        let source_i128 = i128::from(clip.source_in.0)
-            + i128::from(phase.0)
-            + plan.cut_start.diff_i128(clip.start);
-        let source = i64::try_from(source_i128).map(Tick).map_err(|_| {
-            core_error(
-                &format!("clip {clip_id:?}"),
-                crate::CoreError::ArithmeticOverflow,
-            )
-        })?;
+        let lead = plan.before.map_or(Tick::ZERO, |t| t.offsets.before);
+        // OTIO time effects keep the edited duration and transition offsets in timeline
+        // time. The effect maps that duration and its handles into the media source.
         let Some(duration) = plan.cut_end.checked_sub(plan.cut_start) else {
-            return Err(core_error(
-                &format!("clip {clip_id:?}"),
-                crate::CoreError::ArithmeticOverflow,
-            ));
+            return Err(core_error(&path(), crate::CoreError::ArithmeticOverflow));
         };
-        let range = self.range(source, duration, clip.source_rate, || {
-            format!("clip {clip_id:?}")
-        });
+        if self.metadata.is_none()
+            && self.bundle.is_none()
+            && matches!(clip.time_warp, ClipTimeWarp::Linear(1.0))
+        {
+            let source = unit_source(clip, lead, path)?;
+            return Ok(TrackItemJson::PlainClip(ClipJson {
+                schema: "Clip.2",
+                name: "",
+                source_range: self.range(source, duration, clip.source_rate, path),
+                effects: [],
+                media_references: self.missing_reference(clip, path),
+                active_media_reference_key: "DEFAULT_MEDIA",
+                markers: Vec::new(),
+                metadata: CanonicalClipMetadata {
+                    dopesheet: ClipDopesheetMeta {
+                        source_rate: clip.source_rate,
+                        payload: clip.payload.0,
+                    },
+                },
+            }));
+        }
+        let (source, speed, anchor) = self.clip_source(clip, lead, path)?;
+        let range = self.range(source, duration, clip.source_rate, path);
         let media = self.metadata.and_then(|meta| meta.media.get(&clip_id));
+        let properties = self
+            .metadata
+            .and_then(|meta| meta.clip_properties.get(&clip_id));
+        let name = media.map_or("", |media| media.name.as_str());
+        let effects = EffectsJson { speed, properties };
+        let mut markers = if let Some(ids) = scopes.take_clip(clip_id) {
+            self.markers(ids, plan.cut_start.diff_i128(source))?
+        } else {
+            Vec::new()
+        };
+        if let Some(bundle) = self.bundle
+            && let Some(content) = self.child_stack(bundle, clip, ancestors, path)?
+        {
+            markers.extend(content.markers);
+            return Ok(TrackItemJson::Stack(Box::new(StackJson {
+                schema: "Stack.1",
+                name,
+                children: content.children,
+                source_range: Some(range),
+                effects,
+                markers,
+                metadata: clip_metadata(clip, properties, anchor, content.origin)?,
+            })));
+        }
+
         let active = media
             .and_then(|media| media.active_media_reference_key.as_deref())
             .unwrap_or("DEFAULT_MEDIA");
@@ -763,56 +934,121 @@ impl<'a> Exporter<'a> {
             });
             if let Some(available) = clip.available_range
                 && let Some(reference) = reference.as_object_mut()
+                && reference
+                    .get("available_range")
+                    .and_then(|range| time::range(range, "", &mut Vec::new()).ok())
+                    != Some(available)
             {
                 let avail_val = self.range_value(
                     available.start(),
                     available.duration(),
                     clip.source_rate,
-                    || format!("clip {clip_id:?}"),
+                    path,
                 );
                 reference.insert(String::from("available_range"), avail_val);
             }
             MediaReferencesJson::Custom(references)
         } else {
-            let available_range = clip.available_range.map(|available| {
-                self.range(
-                    available.start(),
-                    available.duration(),
-                    clip.source_rate,
-                    || format!("clip {clip_id:?}"),
-                )
-            });
-            MediaReferencesJson::DefaultMissing {
-                default_media: MissingReferenceJson {
-                    schema: "MissingReference.1",
-                    name: "",
-                    metadata: EmptyObj {},
-                    available_range,
-                },
-            }
+            self.missing_reference(clip, path)
         };
 
-        let markers = if let Some(ids) = scopes.take_clip(clip_id) {
-            let marker_base = plan.cut_start.diff_i128(source);
-            self.markers(ids, marker_base)?
-        } else {
-            Vec::new()
-        };
-        Ok(ClipJson {
+        Ok(TrackItemJson::Clip(Box::new(ClipJson {
             schema: "Clip.2",
-            name: media.map_or("", |media| media.name.as_str()),
+            name,
             source_range: range,
-            effects: [],
+            effects,
             media_references,
             active_media_reference_key: active,
             markers,
-            metadata: ClipMetadataJson {
-                dopesheet: ClipDopesheetMeta {
-                    source_rate: clip.source_rate,
-                    payload: clip.payload.0,
-                },
-            },
-        })
+            metadata: clip_metadata(clip, properties, anchor, None)?,
+        })))
+    }
+
+    fn missing_reference(&mut self, clip: &Clip, path: impl Fn() -> String) -> MediaReferencesJson {
+        let available_range = clip.available_range.map(|available| {
+            self.range(
+                available.start(),
+                available.duration(),
+                clip.source_rate,
+                path,
+            )
+        });
+        MediaReferencesJson::DefaultMissing {
+            default_media: MissingReferenceJson { available_range },
+        }
+    }
+
+    #[allow(clippy::float_cmp)]
+    fn clip_source(
+        &mut self,
+        clip: &Clip,
+        lead: Tick,
+        path: impl Fn() -> String,
+    ) -> Result<(Tick, f64, Option<WarpAnchor>)> {
+        let overflow = || core_error(&path(), crate::CoreError::ArithmeticOverflow);
+        if let ClipTimeWarp::Linear(1.0) = clip.time_warp {
+            return Ok((unit_source(clip, lead, path)?, 1.0, None));
+        }
+
+        let (mapped_start, speed) = match clip.time_warp {
+            ClipTimeWarp::Linear(speed) => (clip.source_tick_at(lead.into(), None), speed),
+            ClipTimeWarp::Curve(_) => {
+                self.warn(
+                    DiagnosticKind::UnsupportedEffect,
+                    &path(),
+                    "exported a curve time warp at unit speed from the mapped cut",
+                );
+                (self.doc.clip_source_tick_at(clip.id, lead.into()), 1.0)
+            }
+        };
+        let mapped_start = mapped_start.map_err(|error| core_error(&path(), error))?;
+        let source = mapped_start.round_tick().ok_or_else(overflow)?;
+        if mapped_start != TickReal::from_tick(source) {
+            self.warn(
+                DiagnosticKind::RoundedTime,
+                &path(),
+                "rounded the mapped source start to the nearest tick",
+            );
+        }
+        let cut_phase = i128::from(clip.warp_phase_offset.0) + i128::from(lead.0);
+        let anchor =
+            (cut_phase != 0 && speed != 0.0 && speed != 1.0 && self.tick_rate == FLICKS_PER_SECOND)
+                .then_some(WarpAnchor {
+                    source_in: clip.source_in,
+                    cut_phase,
+                    time_scalar: speed,
+                });
+        Ok((source, speed, anchor))
+    }
+
+    fn child_stack(
+        &mut self,
+        bundle: &'a OtioBundle,
+        clip: &Clip,
+        ancestors: &mut Vec<DocId>,
+        path: impl Fn() -> String,
+    ) -> Result<Option<StackContents<'a>>> {
+        let reference = SubSequenceRef {
+            scope_doc_id: self.doc.doc_id(),
+            target_key: clip.payload,
+        };
+        let Some(child) = bundle.resolve(reference) else {
+            return Ok(None);
+        };
+        if ancestors.contains(&child.doc_id()) {
+            return Err(core_error(&path(), crate::CoreError::CycleDetected));
+        }
+        if ancestors.len() > MAX_SUBSEQUENCE_DEPTH {
+            return Err(invalid(
+                &path(),
+                "OTIO sub-sequence nesting exceeds 16 child edges",
+            ));
+        }
+        ancestors.push(child.doc_id());
+        let metadata = bundle.metadata.for_document(child.doc_id());
+        let result = Exporter::new(child, metadata, Some(bundle), self.report).stack(ancestors);
+        ancestors.pop();
+        result.map(Some)
     }
 
     fn gap(&mut self, duration: Tick, path: impl Fn() -> String) -> GapJson {
@@ -965,4 +1201,62 @@ impl<'a> Exporter<'a> {
     fn warn(&mut self, kind: DiagnosticKind, path: &str, message: impl Into<String>) {
         diagnostic(&mut self.report.diagnostics, kind, path, message);
     }
+}
+
+fn unit_source(clip: &Clip, lead: Tick, path: impl Fn() -> String) -> Result<Tick> {
+    // Unit speed can fold its phase into the source origin with integer arithmetic.
+    let source =
+        i128::from(clip.source_in.0) + i128::from(clip.warp_phase_offset.0) + i128::from(lead.0);
+    i64::try_from(source)
+        .map(Tick)
+        .map_err(|_| core_error(&path(), crate::CoreError::ArithmeticOverflow))
+}
+
+fn clip_metadata(
+    clip: &Clip,
+    properties: Option<&ClipProperties>,
+    anchor: Option<WarpAnchor>,
+    origin: Option<RationalTimeJson>,
+) -> Result<ClipMetadataJson> {
+    let saved = properties
+        .and_then(|properties| properties.metadata.as_ref())
+        .and_then(Value::as_object);
+    if saved.is_none_or(Map::is_empty) {
+        let base = ClipDopesheetMeta {
+            source_rate: clip.source_rate,
+            payload: clip.payload.0,
+        };
+        return Ok(if anchor.is_some() || origin.is_some() {
+            ClipMetadataJson::Extended {
+                dopesheet: Box::new(ExtendedClipDopesheetMeta {
+                    clip: base,
+                    warp_anchor: anchor,
+                    origin,
+                }),
+            }
+        } else {
+            ClipMetadataJson::Canonical(CanonicalClipMetadata { dopesheet: base })
+        });
+    }
+    let mut metadata = saved.cloned().unwrap_or_default();
+    let mut extension = match metadata.remove("dopesheet") {
+        Some(Value::Object(extension)) => extension,
+        _ => Map::new(),
+    };
+    let rate = serde_json::to_value(clip.source_rate).map_err(super::OtioError::Json)?;
+    extension.insert("source_rate".into(), rate);
+    extension.insert("payload".into(), Value::from(clip.payload.0));
+    extension.remove("warp_anchor");
+    if let Some(anchor) = anchor {
+        let value = serde_json::to_value(anchor).map_err(super::OtioError::Json)?;
+        extension.insert("warp_anchor".into(), value);
+    }
+    if let Some(origin) = origin {
+        let value = serde_json::to_value(origin).map_err(super::OtioError::Json)?;
+        extension.insert("origin".into(), value);
+    } else {
+        extension.remove("origin");
+    }
+    metadata.insert("dopesheet".into(), Value::Object(extension));
+    Ok(ClipMetadataJson::Preserved(metadata))
 }

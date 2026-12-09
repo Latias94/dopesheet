@@ -1,21 +1,50 @@
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 use crate::{
-    DocId, FrameRate, PayloadId, Tick, TickRange, TrackId,
+    DocId, FrameRate, PayloadId, SubSequenceRef, Tick, TickRange, TrackId,
     model::{
-        Clip, ClipPlacementPolicy, ClipTrack, Marker, MarkerTrack, TimelineDoc, TrackKind,
-        TrackProperties, TransitionCurve,
+        Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, Marker, MarkerTrack, TimelineDoc,
+        TrackKind, TrackProperties, TransitionCurve,
     },
 };
 
 use super::{
-    Diagnostic, DiagnosticKind, ImportReport, MarkerScope, Offsets, OtioClipMetadata, Result, add,
-    core_error, diagnostic, extension, invalid, name, schema, sub, time,
+    ClipProperties, DiagnosticKind, ImportReport, MAX_SUBSEQUENCE_DEPTH, MarkerScope, Offsets,
+    OtioBundle, OtioClipMetadata, OtioMetadata, OtioReport, Result, add, core_error, diagnostic,
+    extension, invalid, name, schema, sub, time,
 };
 
 pub(super) fn timeline(value: &Value, doc_id: DocId) -> Result<(TimelineDoc, ImportReport)> {
+    import_timeline(value, doc_id, None)
+}
+
+pub(super) fn bundle(value: &Value) -> Result<(OtioBundle, OtioReport)> {
+    let mut bundle = BundleImport {
+        children: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    let (root, mut report) = import_timeline(value, next_doc_id("$")?, Some(&mut bundle))?;
+    report.metadata.child_documents = bundle.metadata;
+    Ok((
+        OtioBundle {
+            root,
+            children: bundle.children,
+            metadata: report.metadata,
+        },
+        OtioReport {
+            diagnostics: report.diagnostics,
+        },
+    ))
+}
+
+fn import_timeline(
+    value: &Value,
+    doc_id: DocId,
+    bundle: Option<&mut BundleImport>,
+) -> Result<(TimelineDoc, ImportReport)> {
     if schema(value) != "Timeline" {
         return Err(invalid("$", "expected an OTIO Timeline"));
     }
@@ -23,74 +52,71 @@ pub(super) fn timeline(value: &Value, doc_id: DocId) -> Result<(TimelineDoc, Imp
     if schema(stack) != "Stack" {
         return Err(invalid("$.tracks", "expected an OTIO Stack"));
     }
-    let mut report = ImportReport::default();
-    report.metadata.doc_id = Some(doc_id);
-    report.metadata.timeline_name = name(value).into();
+    let mut importer = Importer::new(stack, doc_id, bundle, 0);
+    importer.report.metadata.timeline_name = name(value).into();
     let global_start = &value["global_start_time"];
     if !global_start.is_null() {
-        time::read(global_start, "$.global_start_time", &mut report.diagnostics)?;
-        report.metadata.global_start_time = Some(global_start.clone());
-    }
-    let origin = if extension(value)["origin"].is_null() {
-        Tick::ZERO
-    } else {
         time::read(
-            &extension(value)["origin"],
-            "$.metadata.dopesheet.origin",
-            &mut report.diagnostics,
-        )?
-    };
-    report.metadata.origin = origin;
-    let mut importer = Importer {
-        doc: TimelineDoc::new(doc_id),
-        report,
-        origin,
-        next_payload: 1,
-    };
+            global_start,
+            "$.global_start_time",
+            &mut importer.report.diagnostics,
+        )?;
+        importer.report.metadata.global_start_time = Some(global_start.clone());
+    }
+    importer.read_origin(value, "$")?;
+    let origin = i128::from(importer.origin().0);
     importer.inspect(value, "$");
     importer.inspect(stack, "$.tracks");
     importer.trim_diagnostic(stack, "$.tracks");
-    for (i, track) in children(stack, "$.tracks")?.iter().enumerate() {
-        let path = format!("$.tracks.children[{i}]");
-        if schema(track) == "Track" {
-            importer.track(track, &path)?;
-        } else {
-            importer.unsupported(
-                &path,
-                format!("omitted {} in the timeline stack", schema(track)),
-            );
-            importer.inspect(track, &path);
-        }
-    }
+    importer.tracks(stack, "$.tracks")?;
     importer.markers(
         value,
         "$",
-        i128::from(origin.0),
+        origin,
         MarkerScope::Timeline,
         "Timeline markers",
     )?;
     importer.markers(
         stack,
         "$.tracks",
-        i128::from(origin.0),
+        origin,
         MarkerScope::Stack,
         "Stack markers",
     )?;
     Ok((importer.doc, importer.report))
 }
 
-struct Importer {
+struct BundleImport {
+    children: BTreeMap<SubSequenceRef, TimelineDoc>,
+    metadata: BTreeMap<DocId, OtioMetadata>,
+}
+
+struct Importer<'a> {
     doc: TimelineDoc,
     report: ImportReport,
-    origin: Tick,
+    bundle: Option<&'a mut BundleImport>,
+    depth: usize,
     next_payload: u64,
+    // Explicit keys are reserved before allocating implicit ones within this document.
+    // A key is claimed if it belongs to regular media or is already used by a stack.
+    reserved_payloads: BTreeMap<PayloadId, bool>,
 }
 
 #[derive(Clone, Copy)]
 enum Item<'a> {
-    Clip(&'a Value, TickRange),
+    Clip(ClipItem<'a>),
     Gap(Tick),
     Transition(Offsets, TransitionCurve),
+}
+
+#[derive(Clone, Copy)]
+struct ClipItem<'a> {
+    value: &'a Value,
+    source_start: Tick,
+    duration: Tick,
+    nested_payload: Option<PayloadId>,
+    speed: f64,
+    warp_index: Option<usize>,
 }
 
 struct TrackItem<'a> {
@@ -108,7 +134,96 @@ impl Item<'_> {
     }
 }
 
-impl Importer {
+impl<'a> Importer<'a> {
+    fn new(
+        stack: &Value,
+        doc_id: DocId,
+        bundle: Option<&'a mut BundleImport>,
+        depth: usize,
+    ) -> Self {
+        let mut report = ImportReport::default();
+        report.metadata.doc_id = Some(doc_id);
+        let mut reserved_payloads = BTreeMap::new();
+        if bundle.is_some() {
+            for layer in stack["children"].as_array().into_iter().flatten() {
+                let items = if schema(layer) == "Track" {
+                    layer["children"].as_array().map_or(&[][..], Vec::as_slice)
+                } else if depth > 0 {
+                    core::slice::from_ref(layer)
+                } else {
+                    &[]
+                };
+                for item in items {
+                    match (schema(item), explicit_payload(item)) {
+                        ("Clip", Some(key)) => {
+                            reserved_payloads.insert(key, true);
+                        }
+                        ("Stack", Some(key)) => {
+                            reserved_payloads.entry(key).or_insert(false);
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+        Self {
+            doc: TimelineDoc::new(doc_id),
+            report,
+            bundle,
+            depth,
+            next_payload: 1,
+            reserved_payloads,
+        }
+    }
+
+    fn origin(&self) -> Tick {
+        self.report.metadata.origin
+    }
+
+    fn read_origin(&mut self, value: &Value, path: &str) -> Result<()> {
+        if let Some(origin) = non_null(&extension(value)["origin"]) {
+            self.report.metadata.origin = time::read(
+                origin,
+                &format!("{path}.metadata.dopesheet.origin"),
+                &mut self.report.diagnostics,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn tracks(&mut self, stack: &Value, path: &str) -> Result<()> {
+        for (i, track) in children(stack, path)?.iter().enumerate() {
+            let path = format!("{path}.children[{i}]");
+            match schema(track) {
+                "Track" => self.track(track, &path)?,
+                kind @ ("Clip" | "Stack" | "Gap") if self.depth > 0 => {
+                    // Each direct layer in a stack has its own clock, like a single-item track.
+                    let id = self.clip_track("", &path)?;
+                    let item = if kind == "Gap" {
+                        self.inspect(track, &path);
+                        self.omitted_markers(track, &path);
+                        Item::Gap(
+                            time::range(
+                                &track["source_range"],
+                                &path,
+                                &mut self.report.diagnostics,
+                            )?
+                            .duration(),
+                        )
+                    } else {
+                        self.clip_item(track, &path, kind == "Stack")?
+                    };
+                    self.place_items(id, &[TrackItem { path, item }])?;
+                }
+                other => {
+                    self.unsupported(&path, format!("omitted {other} in the timeline stack"));
+                    self.inspect(track, &path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn track(&mut self, value: &Value, path: &str) -> Result<()> {
         self.inspect(value, path);
         self.trim_diagnostic(value, path);
@@ -117,31 +232,32 @@ impl Importer {
         {
             let id =
                 self.named_track(TrackKind::Marker(MarkerTrack::default()), name(value), path)?;
-            return self.add_markers(value, path, i128::from(self.origin.0), id);
+            return self.add_markers(value, path, i128::from(self.origin().0), id);
         }
-        let id = self.named_track(
-            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
-            name(value),
-            path,
-        )?;
+        let id = self.clip_track(name(value), path)?;
         if let Some(kind) = value["kind"].as_str() {
             self.report.metadata.track_kinds.insert(id, kind.into());
         }
         self.markers(
             value,
             path,
-            i128::from(self.origin.0),
+            i128::from(self.origin().0),
             MarkerScope::Track(id),
             name(value),
         )?;
         let items = self.track_items(value, path)?;
-        let mut cursor = self.origin;
+        self.place_items(id, &items)
+    }
+
+    fn place_items(&mut self, id: TrackId, items: &[TrackItem<'_>]) -> Result<()> {
+        let mut cursor = self.origin();
         let mut previous_clip = None;
         let mut media_end = Tick::MIN;
         for (index, element) in items.iter().enumerate() {
             let path = &element.path;
             match element.item {
-                Item::Clip(clip, range) => {
+                Item::Clip(item) => {
+                    let clip = item.value;
                     let previous = index.checked_sub(1_usize).and_then(|i| items.get(i));
                     let next = items.get(index + 1);
                     let incoming = previous.and_then(|v| v.item.transition());
@@ -155,13 +271,16 @@ impl Importer {
                         .is_some_and(|v| matches!(v.item, Item::Clip(..)));
                     let lead = incoming.map_or(Tick::ZERO, |(offsets, _)| offsets.before);
                     let tail = outgoing.map_or(Tick::ZERO, |(offsets, _)| offsets.after);
-                    let placement = placed_range(cursor, range.duration(), lead, tail, path)?;
+                    let placement = placed_range(cursor, item.duration, lead, tail, path)?;
                     if placement.start() < media_end && !incoming_clip {
                         return Err(invalid(path, "transitions on either side of a gap overlap"));
                     }
                     media_end = media_end.max(placement.end());
-                    let source_in = sub(range.start(), lead, path)?;
-                    let mut clip_item = self.clip(clip, path, placement, source_in)?;
+                    let handles = Offsets {
+                        before: overlap_duration(incoming.filter(|_| incoming_clip), path)?,
+                        after: overlap_duration(outgoing.filter(|_| outgoing_clip), path)?,
+                    };
+                    let mut clip_item = self.clip(item, path, placement, lead, handles)?;
                     if let Some((offsets, _)) = incoming.filter(|_| !incoming_clip) {
                         clip_item.fade_in = offsets.duration(path)?;
                     }
@@ -177,7 +296,12 @@ impl Importer {
                             let edge = self.doc.crossfade(id, left, clip_id).ok_or_else(|| {
                                 invalid(path, "transition does not form a clip overlap")
                             })?;
-                            self.report.metadata.crossfades.insert(edge.id, offsets);
+                            self.report
+                                .metadata
+                                .crossfades
+                                .entry(left)
+                                .or_default()
+                                .insert(clip_id, offsets);
                             self.doc
                                 .set_transition_curve(edge.id, curve)
                                 .map_err(|error| core_error(path, error))?;
@@ -199,15 +323,29 @@ impl Importer {
                             .map(String::from),
                     };
                     self.report.metadata.media.insert(clip_id, media);
-                    self.markers(
-                        clip,
-                        path,
-                        cursor.diff_i128(range.start()),
-                        MarkerScope::Clip(clip_id),
-                        name(clip),
-                    )?;
+                    let metadata = non_null(&clip["metadata"]).cloned();
+                    let effects = clip["effects"].as_array().cloned().unwrap_or_default();
+                    if metadata.is_some() || !effects.is_empty() {
+                        self.report.metadata.clip_properties.insert(
+                            clip_id,
+                            ClipProperties {
+                                metadata,
+                                effects,
+                                warp_index: item.warp_index,
+                            },
+                        );
+                    }
+                    if item.nested_payload.is_none() {
+                        self.markers(
+                            clip,
+                            path,
+                            cursor.diff_i128(item.source_start),
+                            MarkerScope::Clip(clip_id),
+                            name(clip),
+                        )?;
+                    }
                     previous_clip = Some(clip_id);
-                    cursor = add(cursor, range.duration(), path)?;
+                    cursor = add(cursor, item.duration, path)?;
                 }
                 Item::Gap(duration) => {
                     cursor = add(cursor, duration, path)?;
@@ -236,25 +374,24 @@ impl Importer {
         Ok(())
     }
 
-    fn track_items<'a>(&mut self, track: &'a Value, path: &str) -> Result<Vec<TrackItem<'a>>> {
+    fn track_items<'json>(
+        &mut self,
+        track: &'json Value,
+        path: &str,
+    ) -> Result<Vec<TrackItem<'json>>> {
         let children = children(track, path)?;
         let mut items: Vec<TrackItem<'_>> = Vec::with_capacity(children.len());
         for (i, value) in children.iter().enumerate() {
             let path = format!("{path}.children[{i}]");
+            let kind = schema(value);
+            let nested = kind == "Stack" && self.bundle.is_some();
+            if kind == "Clip" || nested {
+                let item = self.clip_item(value, &path, nested)?;
+                items.push(TrackItem { path, item });
+                continue;
+            }
             self.inspect(value, &path);
-            let item = match schema(value) {
-                "Clip" => {
-                    let range = source_range(value, &path, &mut self.report.diagnostics)?;
-                    if range.is_empty() {
-                        self.unsupported(
-                            &path,
-                            "zero-duration clip treated as a transparent transition separator",
-                        );
-                        Item::Gap(Tick::ZERO)
-                    } else {
-                        Item::Clip(value, range)
-                    }
-                }
+            let item = match kind {
                 "Gap" => {
                     self.omitted_markers(value, &path);
                     Item::Gap(
@@ -330,31 +467,165 @@ impl Importer {
         Ok(items)
     }
 
-    fn clip(
+    fn clip_item<'json>(
+        &mut self,
+        value: &'json Value,
+        path: &str,
+        nested: bool,
+    ) -> Result<Item<'json>> {
+        self.inspect_enabled(value, path);
+        let (speed, warp_index) = self.clip_effects(value, path)?;
+        let range_path = format!("{path}.source_range");
+        let range = source_range(value)
+            .map(|range| time::range_parts(range, &range_path, &mut self.report.diagnostics))
+            .transpose()?;
+        let ((source_start, duration), nested_payload) = if nested {
+            self.nested_stack(value, path, range)?
+        } else {
+            (
+                range.ok_or_else(|| invalid(&range_path, "expected TimeRange"))?,
+                None,
+            )
+        };
+        if duration == Tick::ZERO {
+            self.unsupported(
+                path,
+                "zero-duration clip treated as a transparent transition separator",
+            );
+            self.omitted_markers(value, path);
+            return Ok(Item::Gap(Tick::ZERO));
+        }
+        Ok(Item::Clip(ClipItem {
+            value,
+            source_start,
+            duration,
+            nested_payload,
+            speed,
+            warp_index,
+        }))
+    }
+
+    fn nested_stack(
         &mut self,
         value: &Value,
         path: &str,
+        range: Option<(Tick, Tick)>,
+    ) -> Result<((Tick, Tick), Option<PayloadId>)> {
+        if self.depth == MAX_SUBSEQUENCE_DEPTH {
+            return Err(invalid(
+                path,
+                "OTIO sub-sequence nesting exceeds 16 child edges",
+            ));
+        }
+        if let Some(range @ (_, Tick::ZERO)) = range {
+            // Empty placements become gaps. Skip the subtree so no unreachable documents
+            // are added to the bundle.
+            return Ok((range, None));
+        }
+        let key = if let Some(key) = explicit_payload(value) {
+            if let Some(claimed @ false) = self.reserved_payloads.get_mut(&key) {
+                *claimed = true;
+                key
+            } else {
+                diagnostic(
+                    &mut self.report.diagnostics,
+                    DiagnosticKind::UnsupportedProperty,
+                    path,
+                    "assigned a distinct payload to a nested stack with a shared payload key",
+                );
+                self.allocate_payload(path)?
+            }
+        } else {
+            self.allocate_payload(path)?
+        };
+        let bundle = self
+            .bundle
+            .as_deref_mut()
+            .ok_or_else(|| invalid(path, "nested stack requires a bundle"))?;
+        let child_id = next_doc_id(path)?;
+        let mut child = Importer::new(value, child_id, Some(bundle), self.depth + 1);
+        child.read_origin(value, path)?;
+        child.tracks(value, path)?;
+        let origin = child.origin();
+        child.markers(
+            value,
+            path,
+            i128::from(origin.0),
+            MarkerScope::Stack,
+            "Stack markers",
+        )?;
+        let Importer { doc, report, .. } = child;
+        let range = if let Some(range) = range {
+            range
+        } else {
+            let end = report
+                .metadata
+                .track_ends
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(origin);
+            (origin, sub(end, origin, path)?)
+        };
+        if range.1 > Tick::ZERO {
+            let reference = SubSequenceRef {
+                scope_doc_id: self.doc.doc_id(),
+                target_key: key,
+            };
+            bundle.children.insert(reference, doc);
+            bundle.metadata.insert(child_id, report.metadata);
+        }
+        self.report.diagnostics.extend(report.diagnostics);
+        Ok((range, Some(key)))
+    }
+
+    #[allow(clippy::float_cmp)]
+    fn clip(
+        &mut self,
+        item: ClipItem<'_>,
+        path: &str,
         placement: TickRange,
-        source_in: Tick,
+        lead: Tick,
+        handles: Offsets,
     ) -> Result<Clip> {
-        let source =
-            non_null(&media_reference(value)["available_range"]).unwrap_or(&value["source_range"]);
+        let value = item.value;
+        let available = non_null(&media_reference(value)["available_range"]);
         let frame_rate = if let Some(rate) = non_null(&extension(value)["source_rate"]) {
             serde_json::from_value::<FrameRate>(rate.clone())
                 .map_err(|_| invalid(path, "invalid dopesheet source_rate metadata"))?
-        } else {
+        } else if let Some(source) = available.or_else(|| source_range(value)) {
             time::source_rate(&source["start_time"], path)?
+        } else {
+            self.doc.timebase().frame_rate
         };
-        let payload = self.payload(value, path)?;
+        let payload = if let Some(key) = item.nested_payload {
+            key
+        } else {
+            self.payload(value, path)?
+        };
+        let source_in = if item.speed == 1.0 {
+            sub(item.source_start, lead, path)?
+        } else {
+            item.source_start
+        };
         let mut clip = Clip::new(placement, source_in, frame_rate, payload)
             .map_err(|error| core_error(path, error))?;
-        if let Some(available) = non_null(&media_reference(value)["available_range"]) {
+        clip.time_warp = ClipTimeWarp::Linear(item.speed);
+        if item.speed != 0.0 && item.speed != 1.0 {
+            // Place the declared source start at the cut. Mapping the incoming handle with
+            // this negative phase also works for reverse and sub-tick source offsets.
+            clip.warp_phase_offset = Tick(-lead.0);
+            restore_warp_anchor(&mut clip, item, lead);
+        }
+        if let Some(available) = available {
             clip.available_range = Some(time::range(
                 available,
                 &format!("{path}.available_range"),
                 &mut self.report.diagnostics,
             )?);
-            if self.doc.validate_clip_source_bounds(&clip).is_err() {
+            let min = Tick(-handles.before.0);
+            let max = add(clip.duration, handles.after, path)?;
+            if clip.validate_source_window(min, max, None).is_err() {
                 clip.available_range = None;
                 diagnostic(
                     &mut self.report.diagnostics,
@@ -382,6 +653,14 @@ impl Importer {
             )
             .map_err(|error| core_error(path, error))?;
         Ok(track)
+    }
+
+    fn clip_track(&mut self, name: &str, path: &str) -> Result<TrackId> {
+        self.named_track(
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+            name,
+            path,
+        )
     }
 
     fn markers(
@@ -445,27 +724,69 @@ impl Importer {
     }
 
     fn payload(&mut self, value: &Value, path: &str) -> Result<PayloadId> {
-        if let Some(id) = extension(value)["payload"].as_u64() {
-            return Ok(PayloadId(id));
+        explicit_payload(value).map_or_else(|| self.allocate_payload(path), Ok)
+    }
+
+    fn allocate_payload(&mut self, path: &str) -> Result<PayloadId> {
+        loop {
+            let id = self.next_payload;
+            self.next_payload = id
+                .checked_add(1)
+                .ok_or_else(|| invalid(path, "ran out of payload IDs"))?;
+            if !self.reserved_payloads.contains_key(&PayloadId(id)) {
+                return Ok(PayloadId(id));
+            }
         }
-        let id = self.next_payload;
-        self.next_payload = id
-            .checked_add(1)
-            .ok_or_else(|| invalid(path, "ran out of payload IDs"))?;
-        Ok(PayloadId(id))
+    }
+
+    fn clip_effects(&mut self, value: &Value, path: &str) -> Result<(f64, Option<usize>)> {
+        let mut warp = (1.0, None);
+        if let Some(effects) = value["effects"].as_array() {
+            for (index, effect) in effects.iter().enumerate() {
+                let path = format!("{path}.effects[{index}]");
+                let speed = if effect["enabled"].as_bool() == Some(false) {
+                    None
+                } else {
+                    match effect["OTIO_SCHEMA"].as_str() {
+                        Some("FreezeFrame.1") => Some(0.0),
+                        Some("LinearTimeWarp.1") => Some(
+                            effect["time_scalar"]
+                                .as_f64()
+                                .filter(|scalar| scalar.is_finite())
+                                .ok_or_else(|| invalid(&path, "expected a finite time_scalar"))?,
+                        ),
+                        _ => None,
+                    }
+                };
+                if let Some(speed) = speed {
+                    if warp.1.is_some() {
+                        return Err(invalid(&path, "multiple time warp effects on one item"));
+                    }
+                    warp = (speed, Some(index));
+                } else {
+                    diagnostic(
+                        &mut self.report.diagnostics,
+                        DiagnosticKind::UnsupportedEffect,
+                        &path,
+                        format!(
+                            "preserved effect {} without evaluating it",
+                            effect_name(effect)
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(warp)
     }
 
     fn inspect(&mut self, value: &Value, path: &str) {
         if let Some(effects) = value["effects"].as_array() {
             for (index, effect) in effects.iter().enumerate() {
-                let effect_name = effect["effect_name"]
-                    .as_str()
-                    .unwrap_or_else(|| schema(effect));
                 diagnostic(
                     &mut self.report.diagnostics,
                     DiagnosticKind::UnsupportedEffect,
                     &format!("{path}.effects[{index}]"),
-                    format!("omitted effect {effect_name}"),
+                    format!("omitted effect {}", effect_name(effect)),
                 );
             }
         }
@@ -480,6 +801,10 @@ impl Importer {
                 "omitted custom OTIO metadata",
             );
         }
+        self.inspect_enabled(value, path);
+    }
+
+    fn inspect_enabled(&mut self, value: &Value, path: &str) {
         if value["enabled"].as_bool() == Some(false) {
             diagnostic(
                 &mut self.report.diagnostics,
@@ -540,6 +865,30 @@ fn non_null(value: &Value) -> Option<&Value> {
     (!value.is_null()).then_some(value)
 }
 
+fn next_doc_id(path: &str) -> Result<DocId> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| invalid(path, "ran out of document IDs"))?;
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(DocId(id)),
+            Err(current) => id = current,
+        }
+    }
+}
+
+fn effect_name(effect: &Value) -> &str {
+    effect["effect_name"]
+        .as_str()
+        .unwrap_or_else(|| schema(effect))
+}
+
+fn explicit_payload(value: &Value) -> Option<PayloadId> {
+    extension(value)["payload"].as_u64().map(PayloadId)
+}
+
 fn media_reference(value: &Value) -> &Value {
     let active = value["active_media_reference_key"]
         .as_str()
@@ -547,10 +896,39 @@ fn media_reference(value: &Value) -> &Value {
     non_null(&value["media_references"][active]).unwrap_or(&value["media_reference"])
 }
 
-fn source_range(value: &Value, path: &str, diagnostics: &mut Vec<Diagnostic>) -> Result<TickRange> {
-    let range =
-        non_null(&value["source_range"]).unwrap_or(&media_reference(value)["available_range"]);
-    time::range(range, &format!("{path}.source_range"), diagnostics)
+fn source_range(value: &Value) -> Option<&Value> {
+    non_null(&value["source_range"])
+        .or_else(|| non_null(&media_reference(value)["available_range"]))
+}
+
+fn restore_warp_anchor(clip: &mut Clip, item: ClipItem<'_>, lead: Tick) {
+    let Some(value) = non_null(&extension(item.value)["warp_anchor"]) else {
+        return;
+    };
+    if let Ok(anchor) = serde_json::from_value::<time::WarpAnchor>(value.clone())
+        && anchor.time_scalar.to_bits() == item.speed.to_bits()
+        && let Some(phase) = anchor.cut_phase.checked_sub(i128::from(lead.0))
+        && let Ok(phase) = i64::try_from(phase)
+    {
+        let candidate = Clip {
+            source_in: anchor.source_in,
+            warp_phase_offset: Tick(phase),
+            ..clip.clone()
+        };
+        // An external editor can move the cut or change the effect without updating metadata.
+        if candidate
+            .source_tick_at(lead.into(), None)
+            .ok()
+            .and_then(crate::TickReal::round_tick)
+            == Some(item.source_start)
+        {
+            *clip = candidate;
+        }
+    }
+}
+
+fn overlap_duration(transition: Option<(Offsets, TransitionCurve)>, path: &str) -> Result<Tick> {
+    transition.map_or(Ok(Tick::ZERO), |(offsets, _)| offsets.duration(path))
 }
 
 fn placed_range(
