@@ -56,31 +56,40 @@ pub fn quat_conj([x, y, z, w]: [f64; 4]) -> [f64; 4] {
     [-x, -y, -z, w]
 }
 
+#[inline]
 fn length([x, y, z]: [f64; 3]) -> f64 {
-    libm::hypot(libm::hypot(x, y), z)
+    let len_sq = x * x + y * y + z * z;
+    if len_sq > 1e-200 && len_sq < 1e200 {
+        libm::sqrt(len_sq)
+    } else if len_sq == 0.0 {
+        0.0
+    } else {
+        libm::hypot(libm::hypot(x, y), z)
+    }
 }
 
 /// Logarithm of a unit quaternion, returning a 3-vector of half-angle coordinates.
 /// At the antipode of the identity the positive X axis resolves the ambiguity.
+#[inline]
 pub fn quat_log([x, y, z, w]: [f64; 4]) -> [f64; 3] {
-    let vector = [x, y, z];
-    let norm = length(vector);
+    let norm = length([x, y, z]);
     if norm == 0.0 {
         return [if w < 0.0 { PI } else { 0.0 }, 0.0, 0.0];
     }
-    let angle = libm::atan2(norm, w);
-    vector.map(|c| (c / norm) * angle)
+    let scale = libm::atan2(norm, w) / norm;
+    [x * scale, y * scale, z * scale]
 }
 
 /// Exponential of a pure-imaginary quaternion in half-angle coordinates.
-pub fn quat_exp(v: [f64; 3]) -> [f64; 4] {
-    let angle = length(v);
+#[inline]
+pub fn quat_exp([x, y, z]: [f64; 3]) -> [f64; 4] {
+    let angle = length([x, y, z]);
     if angle == 0.0 {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let (sin, cos) = libm::sincos(angle);
-    let [x, y, z] = v.map(|c| (c / angle) * sin);
-    [x, y, z, cos]
+    let scale = sin / angle;
+    [x * scale, y * scale, z * scale, cos]
 }
 
 fn canonical_negative(q: [f64; 4]) -> bool {
@@ -151,6 +160,7 @@ fn slerp_lifted_with_dot(from: [f64; 4], to: [f64; 4], raw_dot: f64, u: f64) -> 
 
 /// Computes the inner Squad control at `center` for positive adjacent tick spans.
 /// An endpoint without a positive span on each side uses its key orientation.
+#[inline]
 pub fn quat_squad_inner_tangent(
     previous: [f64; 4],
     center: [f64; 4],
@@ -164,12 +174,36 @@ pub fn quat_squad_inner_tangent(
     let inverse = quat_conj(center);
     let left = quat_log(quat_mul(inverse, align_hemisphere(center, previous)));
     let right = quat_log(quat_mul(inverse, align_hemisphere(center, next)));
+    squad_tangent_from_logs(center, left, right, dt_prev, dt_next)
+}
+
+#[inline]
+fn squad_tangent_from_logs(
+    center: [f64; 4],
+    left: [f64; 3],
+    right: [f64; 3],
+    dt_prev: f64,
+    dt_next: f64,
+) -> [f64; 4] {
     // Equate the two time derivatives at the knot. Each logarithm is weighted
     // by the opposite edge's duration because its velocity is divided by its own.
-    let left_weight = dt_next / (dt_prev + dt_next);
-    let right_weight = dt_prev / (dt_prev + dt_next);
-    let offset = core::array::from_fn(|i| -0.5 * (left_weight * left[i] + right_weight * right[i]));
+    let inv_total = -0.5 / (dt_prev + dt_next);
+    let lw = dt_next * inv_total;
+    let rw = dt_prev * inv_total;
+    let offset = [
+        lw * left[0] + rw * right[0],
+        lw * left[1] + rw * right[1],
+        lw * left[2] + rw * right[2],
+    ];
     quat_mul(center, quat_exp(offset))
+}
+
+#[inline]
+fn tick_diff_f64(later: Tick, earlier: Tick) -> f64 {
+    later
+        .0
+        .checked_sub(earlier.0)
+        .map_or_else(|| later.diff_i128(earlier) as f64, |d| d as f64)
 }
 
 /// Evaluates an edge of a quaternion track with unit inputs and ordered ticks.
@@ -188,37 +222,66 @@ pub fn eval_quat_edge(
     if time <= from_time {
         return start.1;
     }
-    let to = align_hemisphere(start.1, end.1);
+    let (to, edge_dot) = align_hemisphere_with_dot(start.1, end.1);
     if time >= to_time {
         return to;
     }
     if interpolation == QuatInterp::Constant {
         return start.1;
     }
-    let dt = end.0.diff_i128(start.0) as f64;
+    let dt = tick_diff_f64(end.0, start.0);
     let u = time.diff_f64(from_time) / dt;
-    let edge = slerp_lifted(start.1, to, u);
+    let edge = slerp_lifted_with_dot(start.1, to, edge_dot, u);
     if interpolation != QuatInterp::Squad {
         return edge;
     }
-    let from_control = previous.map_or(start.1, |(t, q)| {
-        quat_squad_inner_tangent(q, start.1, to, start.0.diff_i128(t) as f64, dt)
-    });
-    let to_control = next.map_or(to, |(t, q)| {
-        quat_squad_inner_tangent(start.1, to, q, dt, t.diff_i128(end.0) as f64)
-    });
+    // Share the interior edge logarithm between both endpoint Squad tangents:
+    // since `to` is hemisphere-aligned to `start`, `log(to^-1 * start) == -log(start^-1 * to)`.
+    let need_from = previous.is_some_and(|(t, _)| tick_diff_f64(start.0, t) > 0.0);
+    let need_to = next.is_some_and(|(t, _)| tick_diff_f64(t, end.0) > 0.0);
+    let edge_log = if need_from || need_to {
+        quat_log(quat_mul(quat_conj(start.1), to))
+    } else {
+        [0.0; 3]
+    };
+    let from_control = match previous {
+        Some((t, q)) => {
+            let dt_prev = tick_diff_f64(start.0, t);
+            if dt_prev > 0.0 && dt > 0.0 {
+                let left_log = quat_log(quat_mul(quat_conj(start.1), align_hemisphere(start.1, q)));
+                squad_tangent_from_logs(start.1, left_log, edge_log, dt_prev, dt)
+            } else {
+                start.1
+            }
+        }
+        None => start.1,
+    };
+    let to_control = match next {
+        Some((t, q)) => {
+            let dt_next = tick_diff_f64(t, end.0);
+            if dt > 0.0 && dt_next > 0.0 {
+                let left_log = [-edge_log[0], -edge_log[1], -edge_log[2]];
+                let right_log = quat_log(quat_mul(quat_conj(to), align_hemisphere(to, q)));
+                squad_tangent_from_logs(to, left_log, right_log, dt, dt_next)
+            } else {
+                to
+            }
+        }
+        None => to,
+    };
     // Keep the controls in the lift selected by the key edge. Independently flipping
     // a control can introduce a sign jump in the blend and change a knot derivative.
-    let control = if quat_dot(from_control, to_control) < -SLERP_LINEAR_DOT {
+    let control_dot = quat_dot(from_control, to_control);
+    let control = if control_dot < -SLERP_LINEAR_DOT {
         // At nearly antipodal controls, route the control arc via the key midpoint.
-        let midpoint = slerp_lifted(start.1, to, 0.5);
+        let midpoint = slerp_lifted_with_dot(start.1, to, edge_dot, 0.5);
         if u < 0.5 {
             slerp_lifted(from_control, midpoint, 2.0 * u)
         } else {
             slerp_lifted(midpoint, to_control, 2.0 * u - 1.0)
         }
     } else {
-        slerp_lifted(from_control, to_control, u)
+        slerp_lifted_with_dot(from_control, to_control, control_dot, u)
     };
     slerp_lifted(edge, control, 2.0 * u * (1.0 - u))
 }

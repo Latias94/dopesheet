@@ -1,5 +1,6 @@
 use alloc::string::ToString;
 
+use serde::Serialize;
 use serde_json::{Number, Value, json};
 
 use crate::{FLICKS_PER_SECOND, FrameRate, Tick, TickRange};
@@ -154,27 +155,106 @@ pub(super) fn range(
     TickRange::try_new(start, duration).map_err(|error| core_error(path, error))
 }
 
-pub(super) fn write(tick: Tick, tick_rate: i64, rate: FrameRate) -> Value {
+/// Compact typed JSON number avoiding `serde_json::Number`'s `arbitrary_precision` heap `String`
+/// allocation during OTIO export.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum OtioNumber {
+    Int(i64),
+    Float(f64),
+}
+
+/// Typed `RationalTime.1` payload for zero-DOM OTIO serialization.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct RationalTimeJson {
+    #[serde(rename = "OTIO_SCHEMA")]
+    pub schema: &'static str,
+    pub value: OtioNumber,
+    pub rate: OtioNumber,
+}
+
+#[inline]
+const fn is_canonical_exact_rate(rate: FrameRate) -> bool {
+    rate.den() == 1
+        || (rate.den() == 1001 && matches!(rate.num(), 24_000 | 30_000 | 48_000 | 60_000 | 120_000))
+}
+
+/// Encodes `tick` as a typed `RationalTime.1` plus a flag indicating whether an integer value
+/// exceeds binary64's exact `2^53` integer precision.
+pub(super) fn write_typed(tick: Tick, tick_rate: i64, rate: FrameRate) -> (RationalTimeJson, bool) {
     let num = i128::from(tick.0) * i128::from(rate.num());
     let den = i128::from(tick_rate) * i128::from(rate.den());
-    let real_rate = f64::from(rate.num()) / f64::from(rate.den());
-    let preferred = if num % den == 0 {
-        if let Ok(frames) = i64::try_from(num / den) {
-            json!(frames)
+    // Fast exact path: when `tick` lands on an exact integer frame at an integer or canonical
+    // NTSC rate, `read_rate` + `scaled_time` round-trip is mathematically guaranteed without
+    // allocating a `serde_json::Value`, formatting strings, or running `u128` gcd.
+    if num % den == 0
+        && let Ok(frames) = i64::try_from(num / den)
+        && is_canonical_exact_rate(rate)
+    {
+        let rate_num = if rate.den() == 1 {
+            OtioNumber::Float(f64::from(rate.num()))
         } else {
-            json!(num as f64 / den as f64)
+            OtioNumber::Float(f64::from(rate.num()) / f64::from(rate.den()))
+        };
+        let rounded_in_f64 = frames as f64 as i128 != i128::from(frames);
+        return (
+            RationalTimeJson {
+                schema: "RationalTime.1",
+                value: OtioNumber::Int(frames),
+                rate: rate_num,
+            },
+            rounded_in_f64,
+        );
+    }
+
+    let real_rate = f64::from(rate.num()) / f64::from(rate.den());
+    let (preferred_val, preferred_json) = if num % den == 0 {
+        if let Ok(frames) = i64::try_from(num / den) {
+            (OtioNumber::Int(frames), json!(frames))
+        } else {
+            let f = num as f64 / den as f64;
+            (OtioNumber::Float(f), json!(f))
         }
     } else {
-        json!(num as f64 / den as f64)
+        let f = num as f64 / den as f64;
+        (OtioNumber::Float(f), json!(f))
     };
-    let value = json!({"OTIO_SCHEMA": "RationalTime.1", "value": preferred, "rate": real_rate});
+    let probe =
+        json!({"OTIO_SCHEMA": "RationalTime.1", "value": preferred_json, "rate": real_rate});
     // Large times or rates that cannot round-trip as binary64 use integer ticks
     // and a canonical rate. Clips carry their native rate in OTIO metadata.
-    if scaled_time(&value, tick_rate, "")
+    if scaled_time(&probe, tick_rate, "")
         .is_ok_and(|(decoded, rounded)| decoded == tick && !rounded)
     {
-        value
+        let rounded_in_f64 = match preferred_val {
+            OtioNumber::Int(integer) => integer as f64 as i128 != i128::from(integer),
+            OtioNumber::Float(_) => false,
+        };
+        (
+            RationalTimeJson {
+                schema: "RationalTime.1",
+                value: preferred_val,
+                rate: OtioNumber::Float(real_rate),
+            },
+            rounded_in_f64,
+        )
     } else {
-        json!({"OTIO_SCHEMA": "RationalTime.1", "value": tick.0, "rate": tick_rate})
+        let rounded_in_f64 = tick.0 as f64 as i128 != i128::from(tick.0);
+        (
+            RationalTimeJson {
+                schema: "RationalTime.1",
+                value: OtioNumber::Int(tick.0),
+                rate: OtioNumber::Int(tick_rate),
+            },
+            rounded_in_f64,
+        )
     }
+}
+
+pub(super) fn write_value(tick: Tick, tick_rate: i64, rate: FrameRate) -> (Value, bool) {
+    let (typed, rounded) = write_typed(tick, tick_rate, rate);
+    (
+        serde_json::to_value(typed).expect("RationalTimeJson serializes cleanly"),
+        rounded,
+    )
 }
