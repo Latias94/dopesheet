@@ -11,6 +11,7 @@ use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{CurveSamples, CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
 use crate::time::{Tick, TickReal};
 
+use super::BatchTracks;
 use super::cursor::{CursorBinding, EvalCursor, find_span, find_span_cached};
 
 /// Samples a committed scalar curve independently of mixer track flags.
@@ -272,7 +273,8 @@ impl CachedSpan {
         kind: SPAN_EMPTY,
     };
 
-    #[inline]
+    #[allow(clippy::inline_always)] // Keep span sampling in the batch loops.
+    #[inline(always)]
     fn try_sample(&self, time: TickReal, floor: i64, is_exact_tick: bool) -> Option<f64> {
         if self.kind == SPAN_EMPTY || floor < self.t0 || floor >= self.t1 {
             return None;
@@ -309,18 +311,7 @@ fn refill_and_sample_slot(
     time: TickReal,
     cached: &mut CachedSpan,
 ) -> f64 {
-    let entry = doc
-        .track_by_slot(track_slot as usize)
-        .expect("validated compiled track");
-    let TrackKind::Curve(curve) = entry.kind() else {
-        unreachable!("validated compiled curve track");
-    };
-    if !curve.modifiers().is_empty() {
-        // Modifier stacks may change the sampled span or the value at any raw tick.
-        // Use the reference path until a modifier-aware compiled descriptor exists.
-        *cached = CachedSpan::EMPTY;
-        return ScalarRead::from_curve(curve, CursorBinding::UNBOUND).sample(time, None);
-    }
+    let curve = compiled_curve(doc, track_slot);
     let times = curve.times();
     let len = times.len();
     if len <= 1 {
@@ -449,6 +440,17 @@ fn refill_and_sample_slot(
             }
         }
     }
+}
+
+#[inline]
+fn compiled_curve(doc: &TimelineDoc, track_slot: u32) -> &CurveTrack {
+    let entry = doc
+        .track_by_slot(track_slot as usize)
+        .expect("validated compiled track");
+    let TrackKind::Curve(curve) = entry.kind() else {
+        unreachable!("validated compiled curve track");
+    };
+    curve
 }
 
 #[cold]
@@ -644,25 +646,36 @@ struct CompiledWrite {
     weight: f64,
 }
 
+impl CompiledWrite {
+    fn slot(self) -> usize {
+        (self.slot_op & SLOT_MASK) as usize
+    }
+}
+
+/// Layer instructions keep request order for weight validation and global solo selection.
+#[derive(Clone, Copy, Debug)]
+struct CompiledLayer {
+    write: CompiledWrite,
+    weight_idx: Option<u32>,
+    active: bool,
+    solo: bool,
+    effective_weight: f64,
+}
+
 /// Ownership-first, pre-validated batch evaluator for committed scalar curves.
 ///
-/// [`Self::compile`] performs handle, kind, slot, weight, `MUTE`, and `SOLO`
-/// validation once against a [`TimelineDoc`] snapshot, deduplicates shared active
-/// tracks, packs active blend instructions into 16-byte L1-tiled entries, and owns
-/// contiguous 64-byte cache-line-aligned active-span descriptors (`CachedSpan`)
-/// so steady-state playback evaluates without chasing `TimelineDoc` track arenas.
+/// Compilation validates handles, kinds, slots and static weights against a
+/// [`TimelineDoc`] snapshot and deduplicates animation and control tracks.
+/// Active spans use contiguous, cache-line-aligned 64-byte descriptors, and
+/// static blend instructions use 16-byte entries grouped by output block.
 ///
-/// Every [`Self::evaluate`] call verifies `(instance_id, doc_id, history_head, publish_rev)` in
-/// `O(1)` and then executes with `0 B` heap allocation:
-/// - **Direct 1:1 full-override rigs**: skips the `base -> out` copy, intermediate
-///   buffer, and slot indirection, writing directly to sequential output slots.
-/// - **Shared-track / multi-writer rigs**: evaluates each unique active curve at most
-///   once per frame into a compact L1-resident scratch slice and scatters tiled blends.
+/// [`Self::evaluate`] verifies the document instance and publication in `O(1)`
+/// and allocates `0 B`. Direct static overrides write to output slots in place.
+/// Blends sample each distinct curve once. Animated layer weights determine
+/// global `SOLO` selection on every evaluation.
 ///
-/// Any committed document mutation invalidates the batch cleanly with
-/// [`CoreError::HistoryHeadMismatch`]. Re-calling [`Self::compile`] reuses all
-/// internal buffers (`0 B` warm recompile), or [`Self::evaluate_sync`] rebinds
-/// automatically when the document advances.
+/// A committed mutation invalidates the batch. Recompiling reuses internal
+/// buffers, which can be reserved in advance with [`Self::prewarm`].
 #[derive(Clone, Debug, Default)]
 pub struct CompiledCurveBatch {
     instance_id: Option<InstanceId>,
@@ -672,17 +685,23 @@ pub struct CompiledCurveBatch {
     output_len: usize,
     active_writes: usize,
     compiled: bool,
+    fixed_output_len: bool,
     direct_override: bool,
     direct_identity_slots: bool,
     all_slots_overridden: bool,
     all_writes_full_override: bool,
     unique_track_slots: Vec<u32>,
+    #[cfg(feature = "edit")]
+    track_ids: Vec<TrackId>,
     spans: Vec<CachedSpan>,
+    modified_tracks: Vec<usize>,
     track_values: Vec<f64>,
     writes: Vec<CompiledWrite>,
+    layers: Vec<CompiledLayer>,
     direct_slots: Vec<u32>,
-    // Reusable compile-time scratch storage for 0 B warm recompiles.
-    slot_to_unique: Vec<u32>,
+    override_tracks: Vec<u32>,
+    // Reusable compilation scratch, including the index for sparse track handles.
+    tracks: BatchTracks,
     block_counts: Vec<usize>,
     slot_init_state: Vec<u8>,
     staged_writes: Vec<CompiledWrite>,
@@ -699,20 +718,53 @@ impl CompiledCurveBatch {
             output_len: 0,
             active_writes: 0,
             compiled: false,
+            fixed_output_len: false,
             direct_override: false,
             direct_identity_slots: false,
             all_slots_overridden: false,
             all_writes_full_override: false,
             unique_track_slots: Vec::new(),
+            #[cfg(feature = "edit")]
+            track_ids: Vec::new(),
             spans: Vec::new(),
+            modified_tracks: Vec::new(),
             track_values: Vec::new(),
             writes: Vec::new(),
+            layers: Vec::new(),
             direct_slots: Vec::new(),
-            slot_to_unique: Vec::new(),
+            override_tracks: Vec::new(),
+            tracks: BatchTracks::new(),
             block_counts: Vec::new(),
             slot_init_state: Vec::new(),
             staged_writes: Vec::new(),
         }
+    }
+
+    /// Reserves storage for recompilation across direct, blended, and layer layouts.
+    ///
+    /// Count distinct animation and control tracks in `unique_tracks`, the output
+    /// extent in `slots`, and the total number of requests in `writes`. Subsequent
+    /// compilations within these capacities allocate `0 B`.
+    pub fn prewarm(&mut self, unique_tracks: usize, slots: usize, writes: usize) {
+        reserve_to(&mut self.tracks.tracks, unique_tracks);
+        if unique_tracks != 0 {
+            // BatchTracks grows a power-of-two table at half occupancy.
+            let buckets = unique_tracks.max(4).next_power_of_two().saturating_mul(2);
+            reserve_to(&mut self.tracks.buckets, buckets);
+        }
+        reserve_to(&mut self.unique_track_slots, unique_tracks);
+        #[cfg(feature = "edit")]
+        reserve_to(&mut self.track_ids, unique_tracks);
+        reserve_to(&mut self.spans, unique_tracks);
+        reserve_to(&mut self.modified_tracks, unique_tracks);
+        reserve_to(&mut self.track_values, unique_tracks);
+        reserve_to(&mut self.direct_slots, unique_tracks.min(writes));
+        reserve_to(&mut self.override_tracks, slots.min(writes));
+        reserve_to(&mut self.writes, writes);
+        reserve_to(&mut self.layers, writes);
+        reserve_to(&mut self.staged_writes, writes);
+        reserve_to(&mut self.block_counts, slots.div_ceil(BATCH_BLOCK));
+        reserve_to(&mut self.slot_init_state, slots);
     }
 
     /// Returns `true` if this batch is compiled for `doc`'s current committed state.
@@ -725,19 +777,21 @@ impl CompiledCurveBatch {
             && self.publish_rev == doc.publish_rev()
     }
 
-    /// Output slice length this batch was compiled for.
+    /// Output length specified by [`Self::compile`] or the minimum length inferred
+    /// by [`Self::compile_into`] and [`Self::compile_layers_into`].
     #[inline]
     pub const fn output_len(&self) -> usize {
         self.output_len
     }
 
-    /// Number of distinct active scalar curve tracks evaluated per frame.
+    /// Number of distinct animation and control curves evaluated per frame.
     #[inline]
     pub fn unique_track_count(&self) -> usize {
         self.unique_track_slots.len()
     }
 
-    /// Number of active weighted writes after `MUTE` / `SOLO` / zero-weight filtering.
+    /// Number of writes that can contribute after compile-time filtering.
+    /// Animated weights and their `SOLO` selection are resolved at evaluation time.
     #[inline]
     pub const fn active_write_count(&self) -> usize {
         self.active_writes
@@ -745,15 +799,101 @@ impl CompiledCurveBatch {
 
     /// Compiles `requests` against `doc`'s current committed state for `output_len` output slots.
     ///
-    /// Reuses existing internal buffers so recompiling a same-size or smaller batch
-    /// allocates `0 B` on the Rust heap.
-    #[allow(clippy::float_cmp)]
+    /// Reuses existing internal buffers. Use [`Self::prewarm`] to reserve capacity
+    /// for batches with different layouts before recompiling.
     pub fn compile(
         &mut self,
         doc: &TimelineDoc,
         requests: &[CurveEvalRequest],
         output_len: usize,
     ) -> Result<()> {
+        self.compile_static::<false>(doc, requests.iter().copied(), output_len, true)
+    }
+
+    /// Compiles static curve requests with the output length inferred from their slots.
+    /// Extra output slots retain their base values.
+    pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[CurveEvalRequest]) -> Result<()> {
+        self.compiled = false;
+        let output_len = inferred_output_len(requests.iter().map(|request| request.slot))?;
+        self.compile_static::<false>(doc, requests.iter().copied(), output_len, false)
+    }
+
+    /// Creates a compiled batch for scalar layers with optional animated weights.
+    pub fn compile_layers(doc: &TimelineDoc, requests: &[LayerCurveRequest]) -> Result<Self> {
+        let mut batch = Self::new();
+        batch.compile_layers_into(doc, requests)?;
+        Ok(batch)
+    }
+
+    /// Compiles layers in place, inferring the minimum output length from their slots.
+    ///
+    /// Weight curves are sampled independently of mixer flags. Layer `MUTE`,
+    /// ancestor `MUTE` and `LOCKED`, and global `SOLO` follow
+    /// [`crate::eval::evaluate_layers_batch`]. A failed compilation leaves the batch uncompiled.
+    pub fn compile_layers_into(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[LayerCurveRequest],
+    ) -> Result<()> {
+        self.compiled = false;
+        let output_len = inferred_output_len(requests.iter().map(|request| request.slot))?;
+        if requests
+            .iter()
+            .all(|request| request.weight_track.is_none())
+        {
+            let static_requests = requests.iter().map(|request| CurveEvalRequest {
+                track: request.track,
+                slot: request.slot,
+                weight: request.weight,
+                blend: request.blend,
+            });
+            return self.compile_static::<true>(doc, static_requests, output_len, false);
+        }
+
+        let dense_index = self.begin_compile(doc, output_len)?;
+        let doc_has_solo = doc.has_solo_track();
+        for request in requests {
+            validate_blend_weight(request.weight)?;
+            let (entry, _) = scalar_entry(doc, request.track)?;
+            let flags = entry.properties().flags;
+            let weight_idx = request
+                .weight_track
+                .map(|track| -> Result<_> {
+                    scalar_entry(doc, track)?;
+                    Ok(self.intern_track(track, dense_index))
+                })
+                .transpose()?;
+            let active =
+                request.weight != 0.0 && !mix_track_blocked(doc, request.track, flags, true);
+            if !active && weight_idx.is_none() {
+                continue;
+            }
+            // Even an inactive request must validate its animated weight at evaluation time.
+            let track_idx = if active {
+                self.active_writes += 1;
+                self.intern_track(request.track, dense_index)
+            } else {
+                0
+            };
+            self.layers.push(CompiledLayer {
+                write: CompiledWrite {
+                    slot_op: request.slot as u32
+                        | compiled_op(request.blend, request.weight, weight_idx.is_some()),
+                    track_idx,
+                    weight: request.weight,
+                },
+                weight_idx,
+                active,
+                solo: doc_has_solo && flags.contains(TrackFlags::SOLO),
+                effective_weight: 0.0,
+            });
+        }
+        self.use_interned_track_order();
+        self.finish_compile(doc, output_len, false);
+        Ok(())
+    }
+
+    fn begin_compile(&mut self, doc: &TimelineDoc, output_len: usize) -> Result<bool> {
         self.compiled = false;
         if output_len > MAX_COMPILED_SLOTS {
             return Err(CoreError::CapacityExceeded {
@@ -762,145 +902,107 @@ impl CompiledCurveBatch {
             });
         }
         self.unique_track_slots.clear();
+        #[cfg(feature = "edit")]
+        self.track_ids.clear();
         self.spans.clear();
+        self.modified_tracks.clear();
         self.track_values.clear();
         self.writes.clear();
+        self.layers.clear();
         self.direct_slots.clear();
+        self.override_tracks.clear();
         self.staged_writes.clear();
-        self.active_writes = 0;
 
+        // Reuse the bucket storage as a direct slot index when the arena fits.
+        // Sparse arenas use the hash index with capacity based on referenced tracks.
         let track_slots = doc.track_slot_count();
-        if self.slot_to_unique.len() < track_slots {
-            self.slot_to_unique.resize(track_slots, u32::MAX);
+        let buckets = &mut self.tracks.buckets;
+        let dense_index = track_slots <= buckets.capacity();
+        if dense_index {
+            buckets.resize(track_slots, BatchTracks::VACANT);
+        } else if buckets.len() < 8 || !buckets.len().is_power_of_two() {
+            buckets.clear();
         }
+        self.tracks.clear();
+
+        self.active_writes = 0;
+        self.direct_override = false;
+        self.direct_identity_slots = false;
+        self.all_slots_overridden = false;
+        self.all_writes_full_override = false;
+        Ok(dense_index)
+    }
+
+    #[inline]
+    fn intern_track(&mut self, track: TrackId, dense_index: bool) -> u32 {
+        let index = if dense_index {
+            let bucket = &mut self.tracks.buckets[track.index() as usize];
+            if *bucket == BatchTracks::VACANT {
+                *bucket = self.tracks.tracks.len();
+                self.tracks.tracks.push(track);
+            }
+            *bucket
+        } else {
+            self.tracks.intern(track)
+        };
+        // Every interned handle was validated against one arena with u32 slot indices.
+        index as u32
+    }
+
+    fn use_interned_track_order(&mut self) {
+        self.unique_track_slots
+            .extend((0..self.tracks.tracks.len()).map(|index| index as u32));
+    }
+
+    fn compile_static<const RESPECT_ANCESTORS: bool>(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: impl Iterator<Item = CurveEvalRequest> + Clone,
+        output_len: usize,
+        fixed_output_len: bool,
+    ) -> Result<()> {
+        let dense_index = self.begin_compile(doc, output_len)?;
         self.slot_init_state.clear();
         self.slot_init_state.resize(output_len, 0);
 
         let doc_has_solo = doc.has_solo_track();
         let mut solo = false;
         if doc_has_solo {
-            for request in requests {
-                if request.slot >= output_len {
-                    return Err(CoreError::InvalidHandle("curve output slot"));
-                }
-                if !request.weight.is_finite() {
-                    return Err(CoreError::NonFiniteOrOutOfDomain("curve blend weight"));
-                }
-                let (entry, _) = scalar_entry(doc, request.track)?;
-                let flags = entry.properties().flags;
+            for request in requests.clone() {
+                let flags = validate_curve_request(doc, request, output_len)?;
                 solo |= request.weight != 0.0
                     && flags.contains(TrackFlags::SOLO)
-                    && !flags.contains(TrackFlags::MUTE);
+                    && !mix_track_blocked(doc, request.track, flags, RESPECT_ANCESTORS);
             }
         }
-
-        let mut all_writes_full_override = true;
-        let mut overridden_first_count = 0_usize;
-        let stage_result: Result<()> = (|| {
-            for request in requests {
-                let entry = if doc_has_solo {
-                    doc.track(request.track).expect("validated track")
-                } else {
-                    if request.slot >= output_len {
-                        return Err(CoreError::InvalidHandle("curve output slot"));
-                    }
-                    if !request.weight.is_finite() {
-                        return Err(CoreError::NonFiniteOrOutOfDomain("curve blend weight"));
-                    }
-                    scalar_entry(doc, request.track)?.0
-                };
-                if request.weight == 0.0 {
-                    continue;
-                }
-                let flags = entry.properties().flags;
-                if flags.contains(TrackFlags::MUTE) || (solo && !flags.contains(TrackFlags::SOLO)) {
-                    continue;
-                }
-                let track_slot = request.track.index();
-                let ts = track_slot as usize;
-                let unique_idx = if self.slot_to_unique[ts] == u32::MAX {
-                    let idx = u32::try_from(self.unique_track_slots.len())
-                        .map_err(|_| CoreError::ArithmeticOverflow)?;
-                    self.slot_to_unique[ts] = idx;
-                    self.unique_track_slots.push(track_slot);
-                    idx
-                } else {
-                    self.slot_to_unique[ts]
-                };
-                let op = match request.blend {
-                    BlendMode::Override if request.weight == 1.0 => OP_FULL_OVERRIDE,
-                    BlendMode::Override => OP_OVERRIDE_BLEND,
-                    BlendMode::Additive => OP_ADDITIVE,
-                };
-                all_writes_full_override &= op == OP_FULL_OVERRIDE;
-                let state = &mut self.slot_init_state[request.slot];
-                if *state == 0 {
-                    if op == OP_FULL_OVERRIDE {
-                        *state = 1;
-                        overridden_first_count += 1;
-                    } else {
-                        *state = 2;
-                    }
-                }
-                self.staged_writes.push(CompiledWrite {
-                    slot_op: (request.slot as u32) | op,
-                    track_idx: unique_idx,
-                    weight: request.weight,
-                });
-            }
-            Ok(())
-        })();
-
-        for &ts in &self.unique_track_slots {
-            self.slot_to_unique[ts as usize] = u32::MAX;
-        }
-        stage_result?;
+        let solo = doc_has_solo.then_some(solo);
+        let (all_writes_full_override, overridden_first_count) = if dense_index {
+            self.stage_static_writes::<RESPECT_ANCESTORS, true>(doc, requests, output_len, solo)?
+        } else {
+            self.stage_static_writes::<RESPECT_ANCESTORS, false>(doc, requests, output_len, solo)?
+        };
 
         let active_count = self.staged_writes.len();
-        let unique_count = self.unique_track_slots.len();
-        let all_slots_overridden = overridden_first_count == output_len;
-
-        if all_writes_full_override
-            && all_slots_overridden
-            && active_count == output_len
-            && unique_count == output_len
-        {
-            // Every output slot 0..output_len is written once by a unique active track with
-            // Override(1.0). Bucket-place track slots by output slot for direct sequential writes.
-            self.direct_slots.resize(output_len, 0);
-            for w in &self.staged_writes {
-                let slot = (w.slot_op & SLOT_MASK) as usize;
-                self.direct_slots[slot] = self.unique_track_slots[w.track_idx as usize];
+        self.active_writes = active_count;
+        self.all_slots_overridden = overridden_first_count == output_len;
+        self.all_writes_full_override = all_writes_full_override;
+        self.direct_override = all_writes_full_override && active_count == self.tracks.tracks.len();
+        self.direct_identity_slots =
+            self.direct_override && self.all_slots_overridden && active_count == output_len;
+        if self.direct_identity_slots {
+            // Place each unique track directly in its destination slot's sampling order.
+            self.unique_track_slots.resize(output_len, 0);
+            for write in &self.staged_writes {
+                self.unique_track_slots[write.slot()] = write.track_idx;
             }
-            core::mem::swap(&mut self.unique_track_slots, &mut self.direct_slots);
-            self.direct_slots.clear();
-            self.spans.resize(output_len, CachedSpan::EMPTY);
-            self.direct_override = true;
-            self.direct_identity_slots = true;
-        } else if all_writes_full_override && active_count == unique_count {
-            // Every active track contributes once with Override(1.0); keep writes tile-local
-            // and write straight to out[slot] without an intermediate value buffer.
-            tile_order_writes(
-                &self.staged_writes,
-                output_len,
-                &mut self.block_counts,
-                &mut self.writes,
-            );
-            for w in &mut self.writes {
-                w.track_idx = self.unique_track_slots[w.track_idx as usize];
+        } else if all_writes_full_override && self.all_slots_overridden {
+            // Every slot's last override determines its value. Keep the sampled
+            // tracks shared and gather the final values in output order.
+            self.override_tracks.resize(output_len, 0);
+            for write in &self.staged_writes {
+                self.override_tracks[write.slot()] = write.track_idx;
             }
-            self.unique_track_slots.clear();
-            self.unique_track_slots.reserve(active_count);
-            self.direct_slots.clear();
-            self.direct_slots.reserve(active_count);
-            for w in &self.writes {
-                self.unique_track_slots.push(w.track_idx);
-                self.direct_slots.push(w.slot_op & SLOT_MASK);
-            }
-            self.writes.clear();
-            self.spans.resize(active_count, CachedSpan::EMPTY);
-            self.direct_override = true;
-            self.direct_identity_slots = false;
+            self.use_interned_track_order();
         } else {
             tile_order_writes(
                 &self.staged_writes,
@@ -908,33 +1010,165 @@ impl CompiledCurveBatch {
                 &mut self.block_counts,
                 &mut self.writes,
             );
-            self.spans.resize(unique_count, CachedSpan::EMPTY);
-            self.track_values.resize(unique_count, 0.0);
-            self.direct_override = false;
-            self.direct_identity_slots = false;
+            if self.direct_override {
+                for write in &self.writes {
+                    self.unique_track_slots.push(write.track_idx);
+                    self.direct_slots.push(write.slot_op & SLOT_MASK);
+                }
+                self.writes.clear();
+            } else {
+                self.use_interned_track_order();
+            }
+        }
+        self.finish_compile(doc, output_len, fixed_output_len);
+        Ok(())
+    }
+
+    fn stage_static_writes<const RESPECT_ANCESTORS: bool, const DENSE_INDEX: bool>(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: impl Iterator<Item = CurveEvalRequest>,
+        output_len: usize,
+        solo: Option<bool>,
+    ) -> Result<(bool, usize)> {
+        let mut all_writes_full_override = true;
+        let mut overridden_first_count = 0_usize;
+        for request in requests {
+            let flags = if solo.is_some() {
+                doc.track(request.track)
+                    .expect("validated track")
+                    .properties()
+                    .flags
+            } else {
+                validate_curve_request(doc, request, output_len)?
+            };
+            if request.weight == 0.0
+                || mix_track_blocked(doc, request.track, flags, RESPECT_ANCESTORS)
+                || (solo == Some(true) && !flags.contains(TrackFlags::SOLO))
+            {
+                continue;
+            }
+            let track_idx = self.intern_track(request.track, DENSE_INDEX);
+            let op = compiled_op(request.blend, request.weight, false);
+            all_writes_full_override &= op == OP_FULL_OVERRIDE;
+            let state = &mut self.slot_init_state[request.slot];
+            if *state == 0 {
+                *state = 1;
+                overridden_first_count += usize::from(op == OP_FULL_OVERRIDE);
+            }
+            self.staged_writes.push(CompiledWrite {
+                slot_op: request.slot as u32 | op,
+                track_idx,
+                weight: request.weight,
+            });
         }
 
+        Ok((all_writes_full_override, overridden_first_count))
+    }
+
+    fn finish_compile(&mut self, doc: &TimelineDoc, output_len: usize, fixed_output_len: bool) {
+        let unique_count = self.unique_track_slots.len();
+        for (index, track_slot) in self.unique_track_slots.iter_mut().enumerate() {
+            let track = self.tracks.tracks[*track_slot as usize];
+            *track_slot = track.index();
+            if !compiled_curve(doc, *track_slot).modifiers().is_empty() {
+                self.modified_tracks.push(index);
+            }
+            #[cfg(feature = "edit")]
+            self.track_ids.push(track);
+        }
+        self.spans.resize(unique_count, CachedSpan::EMPTY);
+        self.track_values.resize(unique_count, 0.0);
         self.instance_id = Some(doc.instance_id());
         self.doc_id = doc.doc_id();
         self.history_head = doc.history_head();
         self.publish_rev = doc.publish_rev();
         self.output_len = output_len;
-        self.active_writes = active_count;
-        self.all_slots_overridden = all_slots_overridden;
-        self.all_writes_full_override = all_writes_full_override;
+        self.fixed_output_len = fixed_output_len;
         self.compiled = true;
-        Ok(())
     }
 
     /// Evaluates the pre-compiled batch against `doc` at `time` with `0 B` heap allocation.
     ///
-    /// Requires the same document instance and publication used by [`Self::compile`].
+    /// Requires the same document instance and publication used for compilation.
     pub fn evaluate(
         &mut self,
         doc: &TimelineDoc,
         time: TickReal,
         base_values: &[f64],
         out_values: &mut [f64],
+    ) -> Result<()> {
+        self.validate_evaluation(doc, base_values.len(), out_values.len())?;
+        let (base_values, out_values) = self.split_output(base_values, out_values);
+        if self.modified_tracks.is_empty() && self.layers.is_empty() {
+            self.evaluate_static(doc, time, base_values, out_values);
+            return Ok(());
+        }
+        self.sample_committed(doc, time);
+        self.apply_sampled(base_values, out_values)
+    }
+
+    /// Evaluates the selected view with `0 B` heap allocation. Leased tracks are
+    /// sampled into scratch, and the committed span cache is preserved.
+    #[cfg(feature = "edit")]
+    pub fn evaluate_view(
+        &mut self,
+        doc: &TimelineDoc,
+        view: ReadView,
+        time: TickReal,
+        base_values: &[f64],
+        out_values: &mut [f64],
+    ) -> Result<()> {
+        self.validate_evaluation(doc, base_values.len(), out_values.len())?;
+        match view {
+            ReadView::Committed => return self.evaluate(doc, time, base_values, out_values),
+            ReadView::Preview(lease) => doc.validate_lease(lease)?,
+            ReadView::ActivePreview if doc.preview().active_lease().is_none() => {
+                return self.evaluate(doc, time, base_values, out_values);
+            }
+            ReadView::ActivePreview => {}
+        }
+
+        for ((&track, span), value) in self
+            .track_ids
+            .iter()
+            .zip(&self.spans)
+            .zip(&mut self.track_values)
+        {
+            // The validated lease remains active for this shared document borrow.
+            *value = match doc.resolve_curve_track(track, ReadView::ActivePreview)? {
+                ResolvedCurveTrack::Committed(curve) => {
+                    let modifiers = curve.modifiers();
+                    let mapped = eval_modifier_time(modifiers, time);
+                    let base = if let Some(value) =
+                        span.try_sample(mapped, mapped.floor_tick().0, (mapped.0 as u64) == 0)
+                    {
+                        value
+                    } else {
+                        let mut scratch = *span;
+                        refill_and_sample_slot(doc, track.index(), mapped, &mut scratch)
+                    };
+                    eval_modifier_value(modifiers, time, base)
+                }
+                ResolvedCurveTrack::Preview(preview) => {
+                    let curve = compiled_curve(doc, track.index());
+                    let mut read = ScalarRead::from_curve(curve, CursorBinding::UNBOUND);
+                    read.samples = preview.projected().samples();
+                    read.default_value = preview.default_value();
+                    read.sample(time, None)
+                }
+            };
+        }
+        let (base_values, out_values) = self.split_output(base_values, out_values);
+        self.apply_sampled(base_values, out_values)
+    }
+
+    #[inline]
+    fn validate_evaluation(
+        &self,
+        doc: &TimelineDoc,
+        base_len: usize,
+        out_len: usize,
     ) -> Result<()> {
         if !self.compiled {
             return Err(CoreError::InvariantViolation(
@@ -959,29 +1193,45 @@ impl CompiledCurveBatch {
                 actual: doc.history_head(),
             });
         }
-        if base_values.len() != out_values.len() || out_values.len() != self.output_len {
+        if base_len != out_len
+            || (out_len != self.output_len && (self.fixed_output_len || out_len < self.output_len))
+        {
             return Err(CoreError::InvariantViolation(
                 "curve base and output lengths differ from compiled batch",
             ));
         }
+        Ok(())
+    }
 
+    #[inline]
+    fn split_output<'base, 'out>(
+        &self,
+        base: &'base [f64],
+        out: &'out mut [f64],
+    ) -> (&'base [f64], &'out mut [f64]) {
+        if out.len() == self.output_len {
+            return (base, out);
+        }
+        let (base, base_tail) = base.split_at(self.output_len);
+        let (out, out_tail) = out.split_at_mut(self.output_len);
+        out_tail.copy_from_slice(base_tail);
+        (base, out)
+    }
+
+    #[inline]
+    fn evaluate_static(
+        &mut self,
+        doc: &TimelineDoc,
+        time: TickReal,
+        base_values: &[f64],
+        out_values: &mut [f64],
+    ) {
         let floor = time.floor_tick().0;
         let is_exact_tick = (time.0 as u64) == 0;
 
         if self.direct_identity_slots {
-            for ((&track_slot, span), dst) in self
-                .unique_track_slots
-                .iter()
-                .zip(self.spans.iter_mut())
-                .zip(out_values.iter_mut())
-            {
-                *dst = if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
-                    val
-                } else {
-                    refill_and_sample_slot(doc, track_slot, time, span)
-                };
-            }
-            return Ok(());
+            self.sample_direct_identity(doc, time, out_values);
+            return;
         }
 
         if self.direct_override {
@@ -1001,45 +1251,142 @@ impl CompiledCurveBatch {
                         refill_and_sample_slot(doc, track_slot, time, span)
                     };
             }
-            return Ok(());
+            return;
         }
 
-        // Stage 1: sample every unique active curve track at most once.
-        for ((&track_slot, span), value_out) in self
+        sample_cached_tracks(
+            doc,
+            time,
+            &self.unique_track_slots,
+            &mut self.spans,
+            &mut self.track_values,
+        );
+
+        if !self.all_slots_overridden {
+            out_values.copy_from_slice(base_values);
+        }
+        self.scatter_static(out_values);
+    }
+
+    #[inline(never)]
+    fn sample_direct_identity(&mut self, doc: &TimelineDoc, time: TickReal, out: &mut [f64]) {
+        let floor = time.floor_tick().0;
+        let is_exact_tick = (time.0 as u64) == 0;
+        for ((&track_slot, span), dst) in self
             .unique_track_slots
             .iter()
             .zip(self.spans.iter_mut())
-            .zip(self.track_values.iter_mut())
+            .zip(out.iter_mut())
         {
-            *value_out = if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
+            *dst = if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
                 val
             } else {
                 refill_and_sample_slot(doc, track_slot, time, span)
             };
         }
+    }
 
-        // Stage 2: seed output from base only when at least one slot reads base.
-        if !self.all_slots_overridden {
-            out_values.copy_from_slice(base_values);
-        }
-
-        // Stage 3: scatter compact L1-tiled blends from unique track values.
+    #[inline]
+    fn scatter_static(&self, out_values: &mut [f64]) {
         let track_values = &self.track_values;
-        if self.all_writes_full_override {
+        if !self.override_tracks.is_empty() {
+            for (dst, &track) in out_values.iter_mut().zip(&self.override_tracks) {
+                *dst = track_values[track as usize];
+            }
+        } else if self.all_writes_full_override {
             for w in &self.writes {
                 out_values[(w.slot_op & SLOT_MASK) as usize] = track_values[w.track_idx as usize];
             }
         } else {
-            for w in &self.writes {
-                let slot = (w.slot_op & SLOT_MASK) as usize;
-                let op = w.slot_op & !SLOT_MASK;
-                let value = track_values[w.track_idx as usize];
-                let acc = &mut out_values[slot];
-                match op {
-                    OP_FULL_OVERRIDE => *acc = value,
-                    OP_OVERRIDE_BLEND => *acc += (value - *acc) * w.weight,
-                    _ => *acc += value * w.weight,
+            scatter_static_blends(&self.writes, track_values, out_values);
+        }
+    }
+
+    // Keep modifier processing outside the static evaluation loop's code and stack frame.
+    #[inline(never)]
+    fn sample_committed(&mut self, doc: &TimelineDoc, time: TickReal) {
+        let mut start = 0;
+        for &index in &self.modified_tracks {
+            sample_cached_tracks(
+                doc,
+                time,
+                &self.unique_track_slots[start..index],
+                &mut self.spans[start..index],
+                &mut self.track_values[start..index],
+            );
+            let track_slot = self.unique_track_slots[index];
+            let curve = compiled_curve(doc, track_slot);
+            let modifiers = curve.modifiers();
+            let mapped = eval_modifier_time(modifiers, time);
+            let span = &mut self.spans[index];
+            let base = if let Some(value) =
+                span.try_sample(mapped, mapped.floor_tick().0, (mapped.0 as u64) == 0)
+            {
+                value
+            } else {
+                refill_and_sample_slot(doc, track_slot, mapped, span)
+            };
+            self.track_values[index] = eval_modifier_value(modifiers, time, base);
+            start = index + 1;
+        }
+        sample_cached_tracks(
+            doc,
+            time,
+            &self.unique_track_slots[start..],
+            &mut self.spans[start..],
+            &mut self.track_values[start..],
+        );
+    }
+
+    fn apply_sampled(&mut self, base: &[f64], out: &mut [f64]) -> Result<()> {
+        if !self.all_slots_overridden {
+            out.copy_from_slice(base);
+        }
+        if self.direct_identity_slots {
+            out.copy_from_slice(&self.track_values);
+        } else if self.direct_override {
+            for (&slot, &value) in self.direct_slots.iter().zip(&self.track_values) {
+                out[slot as usize] = value;
+            }
+        } else if self.layers.is_empty() {
+            self.scatter_static(out);
+        } else {
+            self.apply_layers(out)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::float_cmp)] // Effective unit overrides assign the sample exactly.
+    fn apply_layers(&mut self, out: &mut [f64]) -> Result<()> {
+        let mut solo = false;
+        for layer in &mut self.layers {
+            let mut weight = layer.write.weight;
+            if let Some(index) = layer.weight_idx {
+                let control = self.track_values[index as usize];
+                if !control.is_finite() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("animated layer weight"));
                 }
+                weight *= control;
+                if !weight.is_finite() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("effective layer weight"));
+                }
+            }
+            layer.effective_weight = if layer.active { weight } else { 0.0 };
+            solo |= layer.solo && layer.effective_weight != 0.0;
+        }
+        for layer in &self.layers {
+            let weight = layer.effective_weight;
+            if weight == 0.0 || (solo && !layer.solo) {
+                continue;
+            }
+            let write = layer.write;
+            let value = self.track_values[write.track_idx as usize];
+            let acc = &mut out[write.slot()];
+            match write.slot_op & !SLOT_MASK {
+                OP_FULL_OVERRIDE => *acc = value,
+                OP_OVERRIDE_BLEND if weight == 1.0 => *acc = value,
+                OP_OVERRIDE_BLEND => *acc += (value - *acc) * weight,
+                _ => *acc += value * weight,
             }
         }
         Ok(())
@@ -1057,10 +1404,103 @@ impl CompiledCurveBatch {
         base_values: &[f64],
         out_values: &mut [f64],
     ) -> Result<()> {
-        if !self.is_valid_for(doc) || self.output_len != out_values.len() {
+        if !self.is_valid_for(doc) || !self.fixed_output_len || self.output_len != out_values.len()
+        {
             self.compile(doc, requests, out_values.len())?;
         }
         self.evaluate(doc, time, base_values, out_values)
+    }
+}
+
+// Keep the output pointer and write stream local to the blend loop.
+#[inline(never)]
+fn scatter_static_blends(writes: &[CompiledWrite], track_values: &[f64], out: &mut [f64]) {
+    for w in writes {
+        let slot = (w.slot_op & SLOT_MASK) as usize;
+        let op = w.slot_op & !SLOT_MASK;
+        let value = track_values[w.track_idx as usize];
+        let acc = &mut out[slot];
+        match op {
+            OP_FULL_OVERRIDE => *acc = value,
+            OP_OVERRIDE_BLEND => *acc += (value - *acc) * w.weight,
+            _ => *acc += value * w.weight,
+        }
+    }
+}
+
+#[inline(never)]
+fn sample_cached_tracks(
+    doc: &TimelineDoc,
+    time: TickReal,
+    track_slots: &[u32],
+    spans: &mut [CachedSpan],
+    values: &mut [f64],
+) {
+    let floor = time.floor_tick().0;
+    let is_exact_tick = (time.0 as u64) == 0;
+    for ((&track_slot, span), value_out) in track_slots.iter().zip(spans).zip(values) {
+        *value_out = if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
+            val
+        } else {
+            refill_and_sample_slot(doc, track_slot, time, span)
+        };
+    }
+}
+
+fn reserve_to<T>(buffer: &mut Vec<T>, capacity: usize) {
+    buffer.reserve(capacity.saturating_sub(buffer.len()));
+}
+
+fn inferred_output_len(slots: impl Iterator<Item = usize>) -> Result<usize> {
+    slots.max().map_or(Ok(0), |slot| {
+        slot.checked_add(1).ok_or(CoreError::ArithmeticOverflow)
+    })
+}
+
+fn validate_blend_weight(weight: f64) -> Result<()> {
+    if !weight.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain("curve blend weight"));
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_curve_request(
+    doc: &TimelineDoc,
+    request: CurveEvalRequest,
+    output_len: usize,
+) -> Result<TrackFlags> {
+    if request.slot >= output_len {
+        return Err(CoreError::InvalidHandle("curve output slot"));
+    }
+    validate_blend_weight(request.weight)?;
+    let (entry, _) = scalar_entry(doc, request.track)?;
+    Ok(entry.properties().flags)
+}
+
+#[inline]
+fn mix_track_blocked(
+    doc: &TimelineDoc,
+    track: TrackId,
+    flags: TrackFlags,
+    respect_ancestors: bool,
+) -> bool {
+    flags.contains(TrackFlags::MUTE)
+        || (respect_ancestors
+            && doc.ancestors_of(track).any(|ancestor| {
+                doc.track(ancestor).is_some_and(|entry| {
+                    let flags = entry.properties().flags;
+                    flags.contains(TrackFlags::MUTE) || flags.contains(TrackFlags::LOCKED)
+                })
+            }))
+}
+
+#[allow(clippy::float_cmp)]
+fn compiled_op(blend: BlendMode, weight: f64, animated: bool) -> u32 {
+    match blend {
+        BlendMode::Override if !animated && weight == 1.0 => OP_FULL_OVERRIDE,
+        BlendMode::Override => OP_OVERRIDE_BLEND,
+        BlendMode::Additive => OP_ADDITIVE,
     }
 }
 
