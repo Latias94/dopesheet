@@ -41,6 +41,14 @@ pub enum EditOp {
         track: TrackId,
         keys: Vec<(KeyId, CurveKey)>,
     },
+    /// Atomically replaces all keys within the inclusive tick range `[min_tick, max_tick]` with
+    /// `keys`, preserving keys outside the range and preserving `KeyId`s for `Some(id)` entries.
+    ReplaceCurveRange {
+        track: TrackId,
+        min_tick: Tick,
+        max_tick: Tick,
+        keys: Vec<(Option<KeyId>, CurveKey)>,
+    },
     SetCurveSettings {
         track: TrackId,
         smooth_mode: CurveSmoothMode,
@@ -164,6 +172,40 @@ pub enum EditOp {
     Restore(RestoreEdit),
 }
 
+/// Outcome of an authoring or curve-processing planner.
+///
+/// [`EditOutcome::NoChange`] signals that the canonical document state would be identical after
+/// applying the requested operation, allowing hosts to skip publishing a new head and preserve
+/// the active Redo branch and peer view leases.
+#[derive(Clone, Debug)]
+pub enum EditOutcome {
+    NoChange,
+    Changed(EditDelta),
+}
+
+impl EditOutcome {
+    #[inline]
+    pub const fn is_changed(&self) -> bool {
+        matches!(self, Self::Changed(_))
+    }
+
+    #[inline]
+    pub fn into_delta(self) -> Option<EditDelta> {
+        match self {
+            Self::NoChange => None,
+            Self::Changed(delta) => Some(delta),
+        }
+    }
+
+    #[inline]
+    pub const fn as_delta(&self) -> Option<&EditDelta> {
+        match self {
+            Self::NoChange => None,
+            Self::Changed(delta) => Some(delta),
+        }
+    }
+}
+
 /// A transaction stamped against a particular document state.
 #[derive(Clone, Debug)]
 pub struct EditDelta {
@@ -174,6 +216,8 @@ pub struct EditDelta {
     pub inverse_ops: Vec<EditOp>,
     pub dirty_tracks: Vec<TrackId>,
     pub survivor_map: Vec<(KeyId, KeyId)>,
+    /// Track-qualified key collision survivor map `(track, source_key, survivor_key)`.
+    pub track_survivor_map: Vec<(TrackId, KeyId, KeyId)>,
 }
 
 impl EditDelta {
@@ -185,6 +229,7 @@ impl EditDelta {
             inverse_ops: Vec::new(),
             dirty_tracks: Vec::new(),
             survivor_map: Vec::new(),
+            track_survivor_map: Vec::new(),
         }
     }
 }
@@ -196,6 +241,7 @@ pub struct ApplyReceipt {
     pub publish_rev: u64,
     pub dirty_tracks: Vec<TrackId>,
     pub survivor_map: Vec<(KeyId, KeyId)>,
+    pub track_survivor_map: Vec<(TrackId, KeyId, KeyId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +272,7 @@ pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<AppliedDe
         publish_rev: doc.publish_rev(),
         dirty_tracks: dirty_tracks.clone(),
         survivor_map: delta.survivor_map.clone(),
+        track_survivor_map: delta.track_survivor_map.clone(),
     };
     let delta = EditDelta {
         doc_id: delta.doc_id,
@@ -234,6 +281,7 @@ pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<AppliedDe
         inverse_ops: vec![EditOp::Restore(inverse)],
         dirty_tracks,
         survivor_map: delta.survivor_map.clone(),
+        track_survivor_map: delta.track_survivor_map.clone(),
     };
     Ok(AppliedDelta { receipt, delta })
 }
@@ -269,11 +317,34 @@ pub fn delta_from_commit_proposal(
         if sources.len() != track.times().len() || retained.len() != edit.keys.len() {
             return Err(CoreError::EditRejected("incomplete proposal survivor map"));
         }
+        let mut existing_ticks = BTreeSet::new();
+        for &(_, key) in &edit.keys {
+            existing_ticks.insert(key.tick);
+        }
+        let mut inserted_ticks = BTreeSet::new();
+        for &key in &edit.inserted_keys {
+            if existing_ticks.contains(&key.tick) || !inserted_ticks.insert(key.tick) {
+                return Err(CoreError::EditRejected(
+                    "inserted proposal key collides with existing or duplicate tick",
+                ));
+            }
+        }
         delta.forward_ops.push(EditOp::SetCurveTrackKeys {
             track: edit.track,
             keys: edit.keys.clone(),
         });
+        for &key in &edit.inserted_keys {
+            delta.forward_ops.push(EditOp::InsertCurveKey {
+                track: edit.track,
+                key,
+            });
+        }
         delta.survivor_map.extend_from_slice(&edit.survivor_map);
+        delta.track_survivor_map.extend(
+            edit.survivor_map
+                .iter()
+                .map(|&(src, dst)| (edit.track, src, dst)),
+        );
     }
     delta.dirty_tracks = tracks.into_iter().collect();
     Ok(delta)

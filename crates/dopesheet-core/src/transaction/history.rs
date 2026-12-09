@@ -101,6 +101,9 @@ impl HistoryStack {
         delta.dirty_tracks.clone_from(&entry.delta.dirty_tracks);
         if !undo {
             delta.survivor_map.clone_from(&entry.delta.survivor_map);
+            delta
+                .track_survivor_map
+                .clone_from(&entry.delta.track_survivor_map);
         }
         apply_delta(doc, &delta)
     }

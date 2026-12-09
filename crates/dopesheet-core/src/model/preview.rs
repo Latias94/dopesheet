@@ -2,7 +2,10 @@
 
 use alloc::{collections::BTreeSet, vec::Vec};
 
-use crate::curve::{EasingDir, Interpolation, KeyTangent, SpanValueBounds};
+use crate::curve::{
+    CurveSmoothMode, EasingDir, Interpolation, KeyTangent, SpanValueBounds, TangentMode,
+    TangentScratch, lerp, recalc_tangents_with_scratch,
+};
 use crate::error::{CoreError, Result};
 use crate::id::{DocId, HistoryHeadId, KeyId, LeaseId, SessionId, TrackId};
 use crate::time::{Tick, TickReal};
@@ -32,6 +35,9 @@ pub enum KeyCollisionPolicy {
     DualValuedKnot,
 }
 
+// Canonical key slots only issue nonzero generations.
+pub(crate) const EPHEMERAL_KEY: KeyId = KeyId::from_raw(0, 0);
+
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewKey {
     pub id: KeyId,
@@ -49,6 +55,8 @@ pub struct PreviewCurveTrack {
     staged: Vec<CurveKey>,
     order: Vec<usize>,
     projected: ProjectedCurveTrack,
+    breakdown: Option<BreakdownKnot>,
+    tangent_recalc: TangentRecalc,
 }
 
 /// Collapsed, strictly increasing scalar samples with right-continuous exact values.
@@ -77,7 +85,7 @@ impl ProjectedCurveTrack {
         &self.dense_to_key
     }
 
-    /// Every gesture key maps to its projected key, including survivors mapping to themselves.
+    /// Every canonical gesture key maps to its projected key, including survivors mapping to themselves.
     pub fn survivor_map(&self) -> &[(KeyId, KeyId)] {
         &self.survivor_map
     }
@@ -137,6 +145,7 @@ impl ProjectedCurveTrack {
 }
 
 impl PreviewCurveTrack {
+    /// Begin and current data for the gesture, including any preview-only inserted key.
     pub fn gesture_keys(&self) -> &[PreviewKey] {
         &self.keys
     }
@@ -159,6 +168,7 @@ impl PreviewCurveTrack {
     fn capture(&mut self, track: TrackId, curve: &CurveTrack) {
         self.track = Some(track);
         self.default_value = curve.default_value();
+        self.breakdown = None;
         self.keys.clear();
         self.projected.clear();
         for (begin_order, &id) in curve.dense_to_key().iter().enumerate() {
@@ -175,27 +185,56 @@ impl PreviewCurveTrack {
         self.sort_projection_indices();
     }
 
-    fn update(
+    fn stage(
         &mut self,
         policy: KeyCollisionPolicy,
-        mut transform: impl FnMut(PreviewKey, Option<PreviewKey>) -> Result<CurveKey>,
+        mut transform: impl FnMut(PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
     ) -> Result<()> {
+        if self.breakdown.is_some() {
+            return Err(CoreError::EditRejected("lease is a breakdown scrub"));
+        }
         self.staged.clear();
-        for (index, &key) in self.keys.iter().enumerate() {
-            let previous = index.checked_sub(1).map(|i| self.keys[i]);
+        let mut previous = None;
+        for &key in &self.keys {
             let current = transform(key, previous)?;
             current.validate()?;
             self.staged.push(current);
+            previous = Some(key.begin);
         }
+        self.sort_staged(policy)
+    }
+
+    fn stage_breakdown(&mut self, factor: f64) -> Result<()> {
+        let breakdown = self
+            .breakdown
+            .ok_or(CoreError::EditRejected("lease is not a breakdown scrub"))?;
+        self.staged.clear();
+        self.staged.extend(
+            self.keys
+                .iter()
+                .take_while(|key| key.id != EPHEMERAL_KEY)
+                .map(|key| key.begin),
+        );
+        breakdown.apply(&mut self.staged, factor, &mut self.tangent_recalc)?;
         self.order.clear();
-        self.order.extend(0..self.keys.len());
-        self.order.sort_unstable_by_key(|&i| {
-            (
-                self.staged[i].tick,
-                self.keys[i].begin_order,
-                self.keys[i].id,
-            )
-        });
+        let len = self.staged.len();
+        if breakdown.insert {
+            // Keep staging in Begin order, with the inserted key at the end.
+            self.staged[breakdown.index..].rotate_left(1);
+            self.order.extend(0..breakdown.index);
+            self.order.push(len - 1);
+            self.order.extend(breakdown.index..len - 1);
+        } else {
+            self.order.extend(0..len);
+        }
+        Ok(())
+    }
+
+    fn sort_staged(&mut self, policy: KeyCollisionPolicy) -> Result<()> {
+        self.order.clear();
+        self.order.extend(0..self.staged.len());
+        self.order
+            .sort_unstable_by_key(|&i| (self.staged[i].tick, i));
         if policy == KeyCollisionPolicy::Reject
             && self
                 .order
@@ -203,6 +242,20 @@ impl PreviewCurveTrack {
                 .any(|pair| self.staged[pair[0]].tick == self.staged[pair[1]].tick)
         {
             return Err(CoreError::EditRejected("preview contains coincident keys"));
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, policy: KeyCollisionPolicy) {
+        if self.staged.len() > self.keys.len() {
+            let begin_order = self.keys.len();
+            let begin = self.staged[begin_order];
+            self.keys.push(PreviewKey {
+                id: EPHEMERAL_KEY,
+                begin_order,
+                begin,
+                current: begin,
+            });
         }
         self.projected.clear();
         for group in self
@@ -228,21 +281,20 @@ impl PreviewCurveTrack {
             let id = self.keys[survivor].id;
             let mut key = self.staged[survivor];
             if policy == KeyCollisionPolicy::DualValuedKnot && first != last {
-                let earliest = self.staged[first];
-                key.pre_value = Some(earliest.pre_value.unwrap_or(earliest.value));
-                key.tangent.in_dt = earliest.tangent.in_dt;
-                key.tangent.in_dv = earliest.tangent.in_dv;
+                key = merge_curve_knot(self.staged[first], key);
             }
             self.projected.push(id, key);
             self.projected
                 .survivor_map
-                .extend(group.iter().map(|&i| (self.keys[i].id, id)));
+                .extend(group.iter().filter_map(|&i| {
+                    let source = self.keys[i].id;
+                    (source != EPHEMERAL_KEY).then_some((source, id))
+                }));
         }
         self.sort_projection_indices();
         for (gesture, &current) in self.keys.iter_mut().zip(&self.staged) {
             gesture.current = current;
         }
-        Ok(())
     }
 
     fn sort_projection_indices(&mut self) {
@@ -253,6 +305,13 @@ impl PreviewCurveTrack {
             .survivor_map
             .sort_unstable_by_key(|&(id, _)| id);
     }
+}
+
+pub(crate) fn merge_curve_knot(earliest: CurveKey, mut latest: CurveKey) -> CurveKey {
+    latest.pre_value = Some(earliest.pre_value.unwrap_or(earliest.value));
+    latest.tangent.in_dt = earliest.tangent.in_dt;
+    latest.tangent.in_dv = earliest.tangent.in_dv;
+    latest
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -325,6 +384,8 @@ impl<'a> ResolvedCurveTrack<'a> {
 pub struct ProposedCurveEdit {
     pub track: TrackId,
     pub keys: Vec<(KeyId, CurveKey)>,
+    /// Newly created keys (e.g. from blank-tick live Breakdown/Tween) to insert atomically on commit.
+    pub inserted_keys: Vec<CurveKey>,
     pub survivor_map: Vec<(KeyId, KeyId)>,
 }
 
@@ -392,6 +453,61 @@ impl TimelineDoc {
         Ok(lease)
     }
 
+    /// Begins a tween scrub at a tick with both a strictly earlier and a strictly later
+    /// key on each track. A blank tick gains a preview-only key on the first update.
+    pub fn begin_breakdown_lease(
+        &mut self,
+        owner: SessionId,
+        tracks: &[TrackId],
+        at_tick: Tick,
+        tangent_mode: Option<TangentMode>,
+    ) -> Result<LeaseId> {
+        if self.preview.active.is_some() {
+            return Err(CoreError::LeaseAlreadyActive);
+        }
+        if tracks.is_empty() {
+            return Err(CoreError::EditRejected("breakdown needs a curve track"));
+        }
+        let breakdowns = tracks
+            .iter()
+            .map(|&track| BreakdownKnot::new(self.curve_track(track)?, at_tick, tangent_mode))
+            .collect::<Result<Vec<_>>>()?;
+        let lease = self.begin_lease(owner, tracks, KeyCollisionPolicy::Reject)?;
+        for (preview, breakdown) in self.preview.tracks.iter_mut().zip(breakdowns) {
+            let capacity = preview.keys.len() + usize::from(breakdown.insert);
+            preview.prewarm(capacity);
+            preview.tangent_recalc.reserve(capacity);
+            preview.breakdown = Some(breakdown);
+        }
+        Ok(lease)
+    }
+
+    /// Recomputes all leased tween keys and affected tangents from Begin. Returns whether the
+    /// projection differs from committed keys. Both successful and rejected updates reuse scratch.
+    pub fn update_lease_breakdown(&mut self, lease: LeaseId, factor: f64) -> Result<bool> {
+        self.validate_lease(lease)?;
+        validate_breakdown_factor(factor)?;
+        let seq = self.next_preview_seq()?;
+        let active = self.preview.active.expect("validated active preview");
+        let tracks = &mut self.preview.tracks[..active.tracks];
+        if tracks.is_empty() {
+            return Err(CoreError::EditRejected("lease is not a breakdown scrub"));
+        }
+        for preview in &mut *tracks {
+            preview.stage_breakdown(factor)?;
+        }
+        let mut changed = false;
+        for preview in tracks {
+            preview.publish(active.policy);
+            changed |= preview
+                .keys
+                .iter()
+                .any(|key| key.id == EPHEMERAL_KEY || key.begin != key.current);
+        }
+        self.preview_seq = seq;
+        Ok(changed)
+    }
+
     pub fn validate_lease(&self, lease: LeaseId) -> Result<()> {
         if lease.doc_id != self.doc_id
             || lease.base_head != self.history_head
@@ -424,7 +540,7 @@ impl TimelineDoc {
             return Err(CoreError::NonFiniteOrOutOfDomain("gesture scale"));
         }
         self.update_preview(lease, track, |key, previous| {
-            scale_key(key, previous, pivot, factor)
+            scale_curve_key(key.begin, previous, pivot, factor)
         })
     }
 
@@ -437,26 +553,25 @@ impl TimelineDoc {
             .iter()
             .map(|preview| {
                 let projected = preview.projected();
-                let keys = projected
-                    .dense_to_key()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &id)| {
-                        let pre_value = projected.samples().pre_values().by_key(id);
-                        (
-                            id,
-                            CurveKey {
-                                tick: projected.times[i],
-                                value: projected.values[i],
-                                tangent: projected.tangents[i],
-                                pre_value,
-                            },
-                        )
-                    })
-                    .collect();
+                let mut keys = Vec::with_capacity(projected.times.len());
+                let mut inserted_keys = Vec::new();
+                for (i, &id) in projected.dense_to_key().iter().enumerate() {
+                    let key = CurveKey {
+                        tick: projected.times[i],
+                        value: projected.values[i],
+                        tangent: projected.tangents[i],
+                        pre_value: projected.samples().pre_values().by_key(id),
+                    };
+                    if id == EPHEMERAL_KEY {
+                        inserted_keys.push(key);
+                    } else {
+                        keys.push((id, key));
+                    }
+                }
                 ProposedCurveEdit {
                     track: preview.track.expect("active preview track"),
                     keys,
+                    inserted_keys,
                     survivor_map: projected.survivor_map.clone(),
                 }
             })
@@ -534,7 +649,7 @@ impl TimelineDoc {
         &mut self,
         lease: LeaseId,
         track: TrackId,
-        transform: impl FnMut(PreviewKey, Option<PreviewKey>) -> Result<CurveKey>,
+        transform: impl FnMut(PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
     ) -> Result<()> {
         self.validate_lease(lease)?;
         let index = self
@@ -547,7 +662,30 @@ impl TimelineDoc {
             .active
             .expect("validated active preview")
             .policy;
-        self.preview.tracks[index].update(policy, transform)?;
+        let preview = &mut self.preview.tracks[index];
+        preview.stage(policy, transform)?;
+        preview.publish(policy);
+        self.preview_seq = seq;
+        Ok(())
+    }
+
+    /// Stages all participating curves before replacing any part of the active projection.
+    pub(crate) fn update_lease_curves(
+        &mut self,
+        lease: LeaseId,
+        mut transform: impl FnMut(TrackId, PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
+    ) -> Result<()> {
+        self.validate_lease(lease)?;
+        let seq = self.next_preview_seq()?;
+        let active = self.preview.active.expect("validated active preview");
+        let tracks = &mut self.preview.tracks[..active.tracks];
+        for preview in &mut *tracks {
+            let id = preview.track.expect("active preview track");
+            preview.stage(active.policy, |key, previous| transform(id, key, previous))?;
+        }
+        for preview in tracks {
+            preview.publish(active.policy);
+        }
         self.preview_seq = seq;
         Ok(())
     }
@@ -568,43 +706,41 @@ impl TimelineDoc {
     }
 }
 
-fn scale_key(
-    key: PreviewKey,
-    previous: Option<PreviewKey>,
+pub(crate) fn scale_curve_key(
+    key: CurveKey,
+    previous: Option<CurveKey>,
     pivot: Tick,
     factor: f64,
 ) -> Result<CurveKey> {
-    let mut scaled = key.begin;
-    let tick = scale_offset(i128::from(pivot.0), key.begin.tick.diff_i128(pivot), factor)?;
-    scaled.tick = Tick(i64::try_from(tick).map_err(|_| CoreError::ArithmeticOverflow)?);
-    let original = key.begin.tangent;
-    if factor < 0.0 {
-        let incoming = key.begin.pre_value.unwrap_or(key.begin.value);
-        let previous_key = previous.map(|key| key.begin);
-        let interpolation = previous_key.map_or(original.interpolation, |previous| {
-            previous.tangent.interpolation
-        });
-        scaled.value = if let Some(previous) = previous_key
-            .filter(|previous| previous.tangent.interpolation == Interpolation::Constant)
-        {
-            previous.value
-        } else {
-            incoming
-        };
-        scaled.pre_value = Some(key.begin.value);
-        scaled.tangent = KeyTangent {
-            in_dt: original.out_dt * factor,
-            in_dv: original.out_dv,
-            out_dt: original.in_dt * factor,
-            out_dv: original.in_dv,
-            interpolation: reverse_interpolation(interpolation),
-            tangent_mode: original.tangent_mode,
-        };
+    let mut scaled = if factor < 0.0 {
+        reverse_curve_key(key, previous)
     } else {
-        scaled.tangent.in_dt *= factor;
-        scaled.tangent.out_dt *= factor;
-    }
+        key
+    };
+    let tick = scale_offset(i128::from(pivot.0), key.tick.diff_i128(pivot), factor)?;
+    scaled.tick = Tick(i64::try_from(tick).map_err(|_| CoreError::ArithmeticOverflow)?);
+    scaled.tangent.in_dt *= factor.abs();
+    scaled.tangent.out_dt *= factor.abs();
     Ok(scaled)
+}
+
+pub(crate) fn reverse_curve_key(mut key: CurveKey, previous: Option<CurveKey>) -> CurveKey {
+    let original = key.tangent;
+    let interpolation = previous.map_or(original.interpolation, |key| key.tangent.interpolation);
+    let incoming = previous
+        .filter(|key| key.tangent.interpolation == Interpolation::Constant)
+        .map_or(key.pre_value.unwrap_or(key.value), |key| key.value);
+    key.pre_value = Some(key.value);
+    key.value = incoming;
+    key.tangent = KeyTangent {
+        in_dt: -original.out_dt,
+        in_dv: original.out_dv,
+        out_dt: -original.in_dt,
+        out_dv: original.in_dv,
+        interpolation: reverse_interpolation(interpolation),
+        tangent_mode: original.tangent_mode,
+    };
+    key
 }
 
 fn reverse_interpolation(interpolation: Interpolation) -> Interpolation {
@@ -617,6 +753,281 @@ fn reverse_interpolation(interpolation: Interpolation) -> Interpolation {
         EasingDir::InOut => EasingDir::InOut,
     };
     Interpolation::Easing(easing)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BreakdownKnot {
+    index: usize,
+    insert: bool,
+    left: f64,
+    right: f64,
+    key: CurveKey,
+    smooth_mode: CurveSmoothMode,
+    cyclic_handles: bool,
+}
+
+impl BreakdownKnot {
+    pub(crate) fn new(
+        curve: &CurveTrack,
+        at_tick: Tick,
+        tangent_mode: Option<TangentMode>,
+    ) -> Result<Self> {
+        let (index, insert) = match curve.times().binary_search(&at_tick) {
+            Ok(index) => (index, false),
+            Err(index) => (index, true),
+        };
+        let right = index + usize::from(!insert);
+        if index == 0 || right >= curve.times().len() {
+            return Err(CoreError::EditRejected(
+                "breakdown needs keys on both sides of the target tick",
+            ));
+        }
+        let mut key = if insert {
+            CurveKey::new(at_tick, 0.0, KeyTangent::default())
+        } else {
+            curve.key_at(index)
+        };
+        if let Some(mode) = tangent_mode {
+            key.tangent.tangent_mode = mode;
+        }
+        Ok(Self {
+            index,
+            insert,
+            left: curve.values()[index - 1],
+            right: curve.values()[right],
+            key,
+            smooth_mode: curve.smooth_mode,
+            cyclic_handles: curve.cyclic_handles,
+        })
+    }
+
+    pub(crate) fn inserted_index(self) -> Option<usize> {
+        self.insert.then_some(self.index)
+    }
+
+    pub(crate) fn apply(
+        self,
+        keys: &mut Vec<CurveKey>,
+        factor: f64,
+        recalc: &mut TangentRecalc,
+    ) -> Result<()> {
+        let mut key = self.key;
+        key.value = lerp(self.left, self.right, factor);
+        if !key.value.is_finite() {
+            // The fused evaluation can retain a representable overshoot after cancellation.
+            key.value = libm::fma(factor, self.right - self.left, self.left);
+        }
+        if self.insert {
+            keys.insert(self.index, key);
+        } else {
+            keys[self.index] = key;
+        }
+        recalc.run(keys, [self.index], self.smooth_mode, self.cyclic_handles)
+    }
+}
+
+pub(crate) fn validate_breakdown_factor(factor: f64) -> Result<()> {
+    if !factor.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain("breakdown factor"));
+    }
+    Ok(())
+}
+
+/// Shared tangent staging for authored changes and live tween scrubs.
+#[derive(Debug, Default)]
+pub(crate) struct TangentRecalc {
+    times: Vec<Tick>,
+    values: Vec<f64>,
+    tangents: Vec<KeyTangent>,
+    affected: Vec<RecalcSides>,
+    pending: Vec<usize>,
+    scratch: TangentScratch,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RecalcSides {
+    #[default]
+    None,
+    In,
+    Out,
+    Both,
+}
+
+impl TangentRecalc {
+    fn reserve(&mut self, capacity: usize) {
+        reserve(&mut self.times, capacity);
+        reserve(&mut self.values, capacity);
+        reserve(&mut self.tangents, capacity);
+        reserve(&mut self.affected, capacity);
+        reserve(&mut self.pending, capacity);
+        self.scratch.reserve(capacity);
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        keys: &mut [CurveKey],
+        edited: impl IntoIterator<Item = usize>,
+        smooth_mode: CurveSmoothMode,
+        cyclic_handles: bool,
+    ) -> Result<()> {
+        let Some(last) = keys.len().checked_sub(1) else {
+            return Ok(());
+        };
+        let cyclic =
+            cyclic_handles && last >= 2 && auto_continuous(keys[0]) && auto_continuous(keys[last]);
+        self.affected.clear();
+        self.affected.resize(keys.len(), RecalcSides::None);
+        self.pending.clear();
+        for index in edited {
+            self.mark(index, RecalcSides::Both);
+            if index > 0 {
+                self.mark(index - 1, RecalcSides::Out);
+            }
+            if index < last {
+                self.mark(index + 1, RecalcSides::In);
+            }
+            // Changing an endpoint's mode or continuity can open or close the seam.
+            if cyclic_handles && last >= 2 && (index == 0 || index == last) {
+                self.mark(0, RecalcSides::Both);
+                self.mark(last, RecalcSides::Both);
+                self.mark(1, RecalcSides::In);
+                self.mark(last - 1, RecalcSides::Out);
+            }
+        }
+        if cyclic && self.touches_seam(last) {
+            self.mark(0, RecalcSides::Both);
+            self.mark(last, RecalcSides::Both);
+        }
+        if smooth_mode == CurveSmoothMode::ContinuousAccel {
+            while let Some(index) = self.pending.pop() {
+                if !auto_continuous(keys[index]) {
+                    continue;
+                }
+                if cyclic && (index == 0 || index == last) {
+                    self.mark(0, RecalcSides::Both);
+                    self.mark(last, RecalcSides::Both);
+                }
+                for neighbor in [index.checked_sub(1), (index < last).then_some(index + 1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if auto_continuous(keys[neighbor]) {
+                        self.mark(neighbor, RecalcSides::Both);
+                    }
+                }
+            }
+        }
+        self.times.clear();
+        self.values.clear();
+        self.tangents.clear();
+        for key in &*keys {
+            self.times.push(key.tick);
+            self.values.push(key.value);
+        }
+        for (i, key) in keys.iter().copied().enumerate() {
+            let sides = self.affected[i];
+            let tangent = match sides {
+                RecalcSides::None => KeyTangent {
+                    tangent_mode: TangentMode::Free,
+                    ..key.tangent
+                },
+                RecalcSides::In | RecalcSides::Out
+                    if i > 0 && i < last && fixed_auto_boundary(key) =>
+                {
+                    self.stage_boundary_handle(keys, i, sides)?
+                }
+                _ => key.tangent,
+            };
+            self.tangents.push(tangent);
+        }
+        let cyclic = cyclic && self.touches_seam(last);
+        recalc_tangents_with_scratch(
+            &self.times,
+            &self.values,
+            |i| keys[i].pre_value,
+            &mut self.tangents,
+            smooth_mode,
+            cyclic,
+            &mut self.scratch,
+        )?;
+        for (i, key) in keys.iter_mut().enumerate() {
+            if self.affected[i] != RecalcSides::None {
+                key.tangent = KeyTangent {
+                    tangent_mode: key.tangent.tangent_mode,
+                    ..self.tangents[i]
+                };
+            }
+            key.validate()?;
+        }
+        Ok(())
+    }
+
+    // Discontinuous and vector knots decouple neighboring chains. Recompute just the
+    // affected handle and make it a fixed boundary for the continuous solve.
+    fn stage_boundary_handle(
+        &mut self,
+        keys: &[CurveKey],
+        index: usize,
+        side: RecalcSides,
+    ) -> Result<KeyTangent> {
+        let incoming = side == RecalcSides::In;
+        let from = index - usize::from(incoming);
+        let local = usize::from(incoming);
+        let mut handles = [keys[from].tangent, keys[from + 1].tangent];
+        handles[1 - local].tangent_mode = TangentMode::Free;
+        recalc_tangents_with_scratch(
+            &self.times[from..=from + 1],
+            &self.values[from..=from + 1],
+            |i| keys[from + i].pre_value,
+            &mut handles,
+            CurveSmoothMode::LocalAuto,
+            false,
+            &mut self.scratch,
+        )?;
+        let mut tangent = keys[index].tangent;
+        if incoming {
+            tangent.in_dt = handles[local].in_dt;
+            tangent.in_dv = handles[local].in_dv;
+        } else {
+            tangent.out_dt = handles[local].out_dt;
+            tangent.out_dv = handles[local].out_dv;
+        }
+        tangent.tangent_mode = TangentMode::Free;
+        Ok(tangent)
+    }
+
+    fn touches_seam(&self, last: usize) -> bool {
+        self.affected[0] != RecalcSides::None || self.affected[last] != RecalcSides::None
+    }
+
+    fn mark(&mut self, index: usize, sides: RecalcSides) {
+        let affected = &mut self.affected[index];
+        if *affected == RecalcSides::None {
+            *affected = sides;
+            self.pending.push(index);
+        } else if *affected != sides {
+            *affected = RecalcSides::Both;
+        }
+    }
+}
+
+fn fixed_auto_boundary(key: CurveKey) -> bool {
+    matches!(
+        key.tangent.tangent_mode,
+        TangentMode::Vector | TangentMode::Auto | TangentMode::AutoClamped
+    ) && !auto_continuous(key)
+}
+
+#[allow(clippy::float_cmp)] // Exact branch equality is the tangent solver's continuity rule.
+fn auto_continuous(key: CurveKey) -> bool {
+    matches!(
+        key.tangent.tangent_mode,
+        TangentMode::Auto | TangentMode::AutoClamped
+    ) && key.pre_value.is_none_or(|value| value == key.value)
+}
+
+pub(crate) fn validate_curve_key(key: CurveKey) -> Result<()> {
+    key.validate()
 }
 
 fn reserve<T>(items: &mut Vec<T>, capacity: usize) {

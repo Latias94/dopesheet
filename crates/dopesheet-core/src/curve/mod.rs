@@ -5,6 +5,8 @@ use crate::error::{CoreError, Result};
 mod bezier;
 mod easing;
 mod extrap;
+#[cfg(feature = "edit")]
+pub mod process;
 mod rotation;
 mod tangent;
 
@@ -16,6 +18,12 @@ pub use bezier::{
 pub(crate) use bezier::{CubicValue, lerp, monotone_span_handles};
 pub use easing::eval_easing;
 pub use extrap::{ExtrapolationMap, extrapolation_endpoint_slope, map_extrapolation};
+#[cfg(feature = "edit")]
+pub use process::{
+    BakeOptions, BakeStep, SimplifyMode, SimplifyOptions, SmoothFilter, SmoothOptions, bake_curve,
+    clean_redundant_keys, plan_bake_curve, plan_clean_redundant_keys, plan_resample_curve,
+    plan_simplify_curve, plan_smooth_curve, resample_curve, simplify_curve_bezier, smooth_curve,
+};
 pub use rotation::{
     euler_to_quat, euler_unroll_filter, eval_quat_edge, normalize_quat, quat_conj, quat_dot,
     quat_exp, quat_log, quat_mul, quat_slerp, quat_squad_inner_tangent, quat_to_euler,
