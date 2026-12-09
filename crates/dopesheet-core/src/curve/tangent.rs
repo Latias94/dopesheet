@@ -10,7 +10,8 @@ use super::{CurveSmoothMode, KeyTangent, TangentMode, correct_bezpart_span};
 #[derive(Debug, Default)]
 pub struct TangentScratch {
     knots: Vec<Knot>,
-    rows: Vec<Row>,
+    open_rows: Vec<OpenRow>,
+    cyclic_rows: Vec<CyclicRow>,
 }
 
 impl TangentScratch {
@@ -18,7 +19,8 @@ impl TangentScratch {
     pub fn with_capacity(key_count: usize) -> Self {
         Self {
             knots: Vec::with_capacity(key_count),
-            rows: Vec::with_capacity(key_count),
+            open_rows: Vec::with_capacity(key_count),
+            cyclic_rows: Vec::with_capacity(key_count),
         }
     }
 
@@ -26,7 +28,10 @@ impl TangentScratch {
     pub fn reserve(&mut self, key_count: usize) {
         self.knots
             .reserve(key_count.saturating_sub(self.knots.len()));
-        self.rows.reserve(key_count.saturating_sub(self.rows.len()));
+        self.open_rows
+            .reserve(key_count.saturating_sub(self.open_rows.len()));
+        self.cyclic_rows
+            .reserve(key_count.saturating_sub(self.cyclic_rows.len()));
     }
 }
 
@@ -36,17 +41,48 @@ struct Span {
     secant: f64,
 }
 
+/// Compact 64-byte (single cache line) knot representation for the buffered/C² solver.
+/// `smooth_lo <= smooth_hi` indicates a freely solved slope constrained to `[smooth_lo, smooth_hi]`;
+/// `smooth_lo > smooth_hi` indicates a fixed knot.
 #[derive(Clone, Copy, Debug)]
 struct Knot {
-    incoming_value: f64,
     after: Span,
-    tangent: KeyTangent,
-    // None fixes both handles, including at a discontinuity with two distinct slopes.
-    smooth_range: Option<[f64; 2]>,
+    in_dt: f64,
+    in_dv: f64,
+    out_dt: f64,
+    out_dv: f64,
+    smooth_lo: f64,
+    smooth_hi: f64,
+}
+
+impl Knot {
+    #[inline]
+    fn is_smooth(&self) -> bool {
+        self.smooth_lo <= self.smooth_hi
+    }
+
+    #[inline]
+    fn set_fixed(&mut self) {
+        self.smooth_lo = 1.0;
+        self.smooth_hi = -1.0;
+    }
+
+    #[inline]
+    fn set_slope(&mut self, slope: f64) {
+        self.in_dv = self.in_dt * slope;
+        self.out_dv = self.out_dt * slope;
+    }
+}
+
+/// 16-byte reduced row for open tridiagonal back-substitution (`rhs = rhs_norm - upper_norm * next`).
+#[derive(Clone, Copy, Debug, Default)]
+struct OpenRow {
+    upper_norm: f64,
+    rhs_norm: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Row {
+struct CyclicRow {
     lower: f64,
     diagonal: f64,
     upper: f64,
@@ -87,105 +123,285 @@ pub fn recalc_tangents_with_scratch(
     if times.is_empty() {
         return Ok(());
     }
+    if smooth_mode == CurveSmoothMode::LocalAuto
+        && try_recalc_local_in_place(times, values, &mut pre_value, tangents, cyclic_handles)?
+    {
+        return Ok(());
+    }
     scratch.reserve(times.len());
     let knots = &mut scratch.knots;
     knots.clear();
-    for (i, (&value, &tangent)) in values.iter().zip(tangents.iter()).enumerate() {
-        let incoming_value = pre_value(i).unwrap_or(value);
-        if !value.is_finite() || !incoming_value.is_finite() {
-            return Err(CoreError::NonFiniteOrOutOfDomain("tangent input value"));
-        }
-        knots.push(Knot {
-            incoming_value,
-            after: Span::default(),
-            tangent,
-            smooth_range: None,
-        });
+    let n = times.len();
+    let last = n - 1;
+
+    // Fused pass 1: validate finite inputs, strictly increasing times, and build span secants
+    // in one forward sweep without storing `incoming_value` in `Knot`.
+    let first_incoming = pre_value(0).unwrap_or(values[0]);
+    if !values[0].is_finite() || !first_incoming.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain("tangent input value"));
     }
-    for (i, times) in times.windows(2).enumerate() {
-        let ticks = times[1].diff_i128(times[0]) as f64;
-        if ticks <= 0.0 {
-            return Err(CoreError::InvariantViolation("tangent times must increase"));
-        }
-        knots[i].after = Span {
-            ticks,
-            secant: secant(values[i], knots[i + 1].incoming_value, ticks),
+    let mut last_incoming = first_incoming;
+    let mut prev_discontinuous = first_incoming != values[0];
+    // Temporarily encode per-knot discontinuity in `smooth_lo` (`2.0` = discontinuous,
+    // `1.0` = continuous; both keep `smooth_lo > smooth_hi` so `is_smooth() == false`).
+    for i in 0..n {
+        let next_incoming = if i + 1 < n {
+            let next_val = values[i + 1];
+            let inc = pre_value(i + 1).unwrap_or(next_val);
+            if !next_val.is_finite() || !inc.is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("tangent input value"));
+            }
+            if i + 1 == last {
+                last_incoming = inc;
+            }
+            inc
+        } else {
+            0.0
         };
+        let after = if i < last {
+            let ticks = times[i + 1].diff_i128(times[i]) as f64;
+            if ticks <= 0.0 {
+                return Err(CoreError::InvariantViolation("tangent times must increase"));
+            }
+            Span {
+                ticks,
+                secant: secant(values[i], next_incoming, ticks),
+            }
+        } else {
+            Span::default()
+        };
+        let t = tangents[i];
+        knots.push(Knot {
+            after,
+            in_dt: t.in_dt,
+            in_dv: t.in_dv,
+            out_dt: t.out_dt,
+            out_dv: t.out_dv,
+            smooth_lo: if prev_discontinuous { 2.0 } else { 1.0 },
+            smooth_hi: -1.0,
+        });
+        if i + 1 < n {
+            prev_discontinuous = next_incoming != values[i + 1];
+        }
     }
-    let last = times.len() - 1;
+
     let cyclic = cyclic_handles
         && last >= 2
-        && [0, last].into_iter().all(|i| {
-            is_auto(knots[i].tangent.tangent_mode) && knots[i].incoming_value == values[i]
-        });
-    let count = if cyclic { last } else { times.len() };
-    let clamp_seam = cyclic && knots[last].tangent.tangent_mode == TangentMode::AutoClamped;
+        && is_auto(tangents[0].tangent_mode)
+        && is_auto(tangents[last].tangent_mode)
+        && first_incoming == values[0]
+        && last_incoming == values[last];
+    let count = if cyclic { last } else { n };
+    let clamp_seam = cyclic && tangents[last].tangent_mode == TangentMode::AutoClamped;
+    let mut before = if cyclic {
+        knots[last - 1].after
+    } else {
+        Span::default()
+    };
+    let mut any_smooth = false;
+    let mut all_smooth = true;
     for i in 0..count {
-        let mode = knots[i].tangent.tangent_mode;
-        let before = if i == 0 && cyclic {
-            knots[last - 1].after
-        } else {
-            i.checked_sub(1).map_or(Span::default(), |p| knots[p].after)
-        };
+        let mode = tangents[i].tangent_mode;
         let after = knots[i].after;
-        let discontinuous = knots[i].incoming_value != values[i];
+        let discontinuous = knots[i].smooth_lo == 2.0;
         let clamped = mode == TangentMode::AutoClamped || (i == 0 && clamp_seam);
         let can_smooth = smooth_mode == CurveSmoothMode::ContinuousAccel
             && before.ticks > 0.0
             && after.ticks > 0.0;
         init_knot(
             &mut knots[i],
+            mode,
             before,
             after,
             discontinuous,
             clamped,
             can_smooth,
         );
+        let is_s = knots[i].is_smooth();
+        any_smooth |= is_s;
+        all_smooth &= is_s;
+        before = after;
     }
 
-    if smooth_mode == CurveSmoothMode::ContinuousAccel {
-        smooth(&mut knots[..count], cyclic, &mut scratch.rows)?;
+    if smooth_mode == CurveSmoothMode::ContinuousAccel && any_smooth {
+        smooth(
+            &mut knots[..count],
+            cyclic,
+            all_smooth,
+            &mut scratch.open_rows,
+            &mut scratch.cyclic_rows,
+        )?;
     }
     if cyclic {
-        let seam = knots[0].tangent;
-        let end = &mut knots[last].tangent;
+        let seam = knots[0];
+        let end = &mut knots[last];
         end.in_dt = seam.in_dt;
         end.in_dv = seam.in_dv;
         end.out_dt = seam.out_dt;
         end.out_dv = seam.out_dv;
     }
     for knot in knots.iter() {
-        knot.tangent.validate()?;
+        if !knot.in_dt.is_finite()
+            || !knot.in_dv.is_finite()
+            || !knot.out_dt.is_finite()
+            || !knot.out_dv.is_finite()
+            || knot.in_dt > 0.0
+            || knot.out_dt < 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("KeyTangent"));
+        }
     }
-    for (handle, knot) in tangents.iter_mut().zip(knots) {
-        *handle = knot.tangent;
+    for (handle, knot) in tangents.iter_mut().zip(knots.iter()) {
+        handle.in_dt = knot.in_dt;
+        handle.in_dv = knot.in_dv;
+        handle.out_dt = knot.out_dt;
+        handle.out_dv = knot.out_dv;
     }
     Ok(())
 }
 
-fn is_auto(mode: TangentMode) -> bool {
-    matches!(mode, TangentMode::Auto | TangentMode::AutoClamped)
+/// Safe magnitude ceiling below which `dt * slope` cannot overflow `f64` for any valid `i64` tick span
+/// (`max_ticks <= 2^64 < 2e19`, `max_dv <= 6e100 * 2e19 / 3 < 4e119 << f64::MAX`).
+const SAFE_IN_PLACE_VALUE_BOUND: f64 = 1e100;
+
+/// Streaming in-place fast path for `CurveSmoothMode::LocalAuto`.
+///
+/// Validates all inputs upfront without mutating `tangents`, then updates handles in a single
+/// sequential pass using only two `Span` registers (avoiding the 88 B/key `Knot` scratch buffer).
+/// Returns `Ok(false)` when extreme value magnitudes could overflow computed handles, letting
+/// the caller fall back to the buffered validation path.
+#[allow(clippy::float_cmp)]
+fn try_recalc_local_in_place(
+    times: &[Tick],
+    values: &[f64],
+    pre_value: &mut impl FnMut(usize) -> Option<f64>,
+    tangents: &mut [KeyTangent],
+    cyclic_handles: bool,
+) -> Result<bool> {
+    let n = times.len();
+    let mut has_pre = false;
+    let mut safe_magnitudes = true;
+    for i in 0..n {
+        if i > 0 && times[i] <= times[i - 1] {
+            return Err(CoreError::InvariantViolation("tangent times must increase"));
+        }
+        let value = values[i];
+        let pre = pre_value(i);
+        let incoming = match pre {
+            Some(pv) => {
+                has_pre = true;
+                pv
+            }
+            None => value,
+        };
+        if !value.is_finite() || !incoming.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("tangent input value"));
+        }
+        if value.abs() > SAFE_IN_PLACE_VALUE_BOUND || incoming.abs() > SAFE_IN_PLACE_VALUE_BOUND {
+            safe_magnitudes = false;
+        }
+        if matches!(
+            tangents[i].tangent_mode,
+            TangentMode::Aligned | TangentMode::Free
+        ) {
+            tangents[i].validate()?;
+        }
+    }
+    if !safe_magnitudes {
+        return Ok(false);
+    }
+
+    let last = n - 1;
+    let incoming_at = |pre_fn: &mut dyn FnMut(usize) -> Option<f64>, idx: usize| -> f64 {
+        if has_pre {
+            pre_fn(idx).unwrap_or(values[idx])
+        } else {
+            values[idx]
+        }
+    };
+    let incoming_first = incoming_at(pre_value, 0);
+    let incoming_last = if last == 0 {
+        incoming_first
+    } else {
+        incoming_at(pre_value, last)
+    };
+    let cyclic = cyclic_handles
+        && last >= 2
+        && is_auto(tangents[0].tangent_mode)
+        && is_auto(tangents[last].tangent_mode)
+        && incoming_first == values[0]
+        && incoming_last == values[last];
+    let count = if cyclic { last } else { n };
+    let clamp_seam = cyclic && tangents[last].tangent_mode == TangentMode::AutoClamped;
+
+    let mut before = if cyclic {
+        let ticks = times[last].diff_i128(times[last - 1]) as f64;
+        Span {
+            ticks,
+            secant: secant(values[last - 1], incoming_last, ticks),
+        }
+    } else {
+        Span::default()
+    };
+    let mut cur_incoming = incoming_first;
+
+    for i in 0..count {
+        let next_incoming = if i + 1 < n {
+            if i + 1 == last {
+                incoming_last
+            } else {
+                incoming_at(pre_value, i + 1)
+            }
+        } else {
+            0.0
+        };
+        let after = if i < last {
+            let ticks = times[i + 1].diff_i128(times[i]) as f64;
+            Span {
+                ticks,
+                secant: secant(values[i], next_incoming, ticks),
+            }
+        } else {
+            Span::default()
+        };
+        let discontinuous = cur_incoming != values[i];
+        let tangent = &mut tangents[i];
+        let clamped = tangent.tangent_mode == TangentMode::AutoClamped || (i == 0 && clamp_seam);
+        init_tangent_local(tangent, before, after, discontinuous, clamped);
+        before = after;
+        cur_incoming = next_incoming;
+    }
+
+    if cyclic {
+        let seam = tangents[0];
+        let end = &mut tangents[last];
+        end.in_dt = seam.in_dt;
+        end.in_dv = seam.in_dv;
+        end.out_dt = seam.out_dt;
+        end.out_dv = seam.out_dv;
+    }
+    Ok(true)
 }
 
-fn init_knot(
-    knot: &mut Knot,
+#[inline]
+fn init_tangent_local(
+    tangent: &mut KeyTangent,
     before: Span,
     after: Span,
     discontinuous: bool,
     clamped: bool,
-    can_smooth: bool,
 ) {
     if matches!(
-        knot.tangent.tangent_mode,
+        tangent.tangent_mode,
         TangentMode::Aligned | TangentMode::Free
     ) {
         return;
     }
     let left = if before.ticks == 0.0 { after } else { before };
     let right = if after.ticks == 0.0 { before } else { after };
-    knot.tangent.in_dt = -left.ticks / 3.0;
-    knot.tangent.out_dt = right.ticks / 3.0;
-    if knot.tangent.tangent_mode == TangentMode::Vector || discontinuous {
+    tangent.in_dt = -left.ticks / 3.0;
+    tangent.out_dt = right.ticks / 3.0;
+    if tangent.tangent_mode == TangentMode::Vector || discontinuous {
         let left_slope = if discontinuous {
             before.secant
         } else {
@@ -196,8 +412,53 @@ fn init_knot(
         } else {
             right.secant
         };
-        knot.tangent.in_dv = knot.tangent.in_dt * left_slope;
-        knot.tangent.out_dv = knot.tangent.out_dt * right_slope;
+        tangent.in_dv = tangent.in_dt * left_slope;
+        tangent.out_dv = tangent.out_dt * right_slope;
+        return;
+    }
+    let slope = if clamped {
+        let range = clamp_range(left.secant, right.secant);
+        (0.5 * left.secant + 0.5 * right.secant).clamp(range[0], range[1])
+    } else {
+        0.5 * left.secant + 0.5 * right.secant
+    };
+    set_slope(tangent, slope);
+}
+
+fn is_auto(mode: TangentMode) -> bool {
+    matches!(mode, TangentMode::Auto | TangentMode::AutoClamped)
+}
+
+fn init_knot(
+    knot: &mut Knot,
+    mode: TangentMode,
+    before: Span,
+    after: Span,
+    discontinuous: bool,
+    clamped: bool,
+    can_smooth: bool,
+) {
+    knot.set_fixed();
+    if matches!(mode, TangentMode::Aligned | TangentMode::Free) {
+        return;
+    }
+    let left = if before.ticks == 0.0 { after } else { before };
+    let right = if after.ticks == 0.0 { before } else { after };
+    knot.in_dt = -left.ticks / 3.0;
+    knot.out_dt = right.ticks / 3.0;
+    if mode == TangentMode::Vector || discontinuous {
+        let left_slope = if discontinuous {
+            before.secant
+        } else {
+            left.secant
+        };
+        let right_slope = if discontinuous {
+            after.secant
+        } else {
+            right.secant
+        };
+        knot.in_dv = knot.in_dt * left_slope;
+        knot.out_dv = knot.out_dt * right_slope;
         return;
     }
     let range = if clamped {
@@ -206,9 +467,10 @@ fn init_knot(
         [f64::NEG_INFINITY, f64::INFINITY]
     };
     let slope = (0.5 * left.secant + 0.5 * right.secant).clamp(range[0], range[1]);
-    set_slope(&mut knot.tangent, slope);
+    knot.set_slope(slope);
     if can_smooth && range[0] < range[1] {
-        knot.smooth_range = Some(range);
+        knot.smooth_lo = range[0];
+        knot.smooth_hi = range[1];
     }
 }
 
@@ -227,28 +489,39 @@ fn set_slope(tangent: &mut KeyTangent, slope: f64) {
     tangent.out_dv = tangent.out_dt * slope;
 }
 
-fn smooth(knots: &mut [Knot], cyclic: bool, rows: &mut Vec<Row>) -> Result<()> {
-    if !knots.iter().any(|k| k.smooth_range.is_some()) {
-        return Ok(());
-    }
-    loop {
-        rows.clear();
-        rows.extend((0..knots.len()).map(|i| smoothing_row(knots, i)));
-        solve(rows, cyclic);
-
-        // Fix newly constrained slopes, then solve with those slopes as additional
-        // boundary conditions. Clamping the final output alone would break C² at
-        // neighboring unconstrained knots. Each retry fixes at least one new knot.
+fn smooth(
+    knots: &mut [Knot],
+    cyclic: bool,
+    all_smooth: bool,
+    open_rows: &mut Vec<OpenRow>,
+    cyclic_rows: &mut Vec<CyclicRow>,
+) -> Result<()> {
+    let n = knots.len();
+    if cyclic && all_smooth {
+        // Closed ring with no fixed boundaries: solve the full periodic system once.
+        // If any knot gets clamped, the ring splits into open chains handled below.
+        cyclic_rows.clear();
+        for i in 0..n {
+            let (lower, diagonal, upper, rhs) = smoothing_coeffs(knots, i);
+            cyclic_rows.push(CyclicRow {
+                lower,
+                diagonal,
+                upper,
+                rhs,
+                correction: 0.0,
+            });
+        }
+        solve_cyclic(cyclic_rows);
         let mut constrained = false;
-        for (knot, row) in knots.iter_mut().zip(rows.iter()) {
-            if let Some([lo, hi]) = knot.smooth_range {
+        for (knot, row) in knots.iter_mut().zip(cyclic_rows.iter()) {
+            if knot.is_smooth() {
                 if row.rhs.is_nan() {
                     return Err(CoreError::NonFiniteOrOutOfDomain("continuous acceleration"));
                 }
-                let slope = row.rhs.clamp(lo, hi);
-                set_slope(&mut knot.tangent, slope);
-                if !(lo..=hi).contains(&row.rhs) {
-                    knot.smooth_range = None;
+                let slope = row.rhs.clamp(knot.smooth_lo, knot.smooth_hi);
+                knot.set_slope(slope);
+                if !(knot.smooth_lo..=knot.smooth_hi).contains(&row.rhs) {
+                    knot.set_fixed();
                     constrained = true;
                 }
             }
@@ -257,15 +530,133 @@ fn smooth(knots: &mut [Knot], cyclic: bool, rows: &mut Vec<Row>) -> Result<()> {
             return Ok(());
         }
     }
+
+    // At least one knot is fixed, or the curve is open. Every maximal run of smooth knots
+    // forms an independent open tridiagonal chain solved with fused forward elimination
+    // and division-free 16-byte back-substitution.
+    if !cyclic {
+        let mut pos = 0;
+        while pos < n {
+            if !knots[pos].is_smooth() {
+                pos += 1;
+                continue;
+            }
+            let start = pos;
+            while pos < n && knots[pos].is_smooth() {
+                pos += 1;
+            }
+            let end = pos;
+            open_rows.clear();
+            let mut prev_upper_norm = 0.0;
+            let mut prev_rhs_norm = 0.0;
+            for i in start..end {
+                let (lower, mut diag, upper, mut rhs) = smoothing_coeffs(knots, i);
+                if i > start {
+                    diag -= lower * prev_upper_norm;
+                    rhs -= lower * prev_rhs_norm;
+                }
+                let inv_diag = 1.0 / diag;
+                let upper_norm = upper * inv_diag;
+                let rhs_norm = rhs * inv_diag;
+                open_rows.push(OpenRow {
+                    upper_norm,
+                    rhs_norm,
+                });
+                prev_upper_norm = upper_norm;
+                prev_rhs_norm = rhs_norm;
+            }
+            let mut rhs = 0.0;
+            for row in open_rows.iter_mut().rev() {
+                rhs = row.rhs_norm - row.upper_norm * rhs;
+                row.rhs_norm = rhs;
+            }
+            let mut constrained = false;
+            for (knot, row) in knots[start..end].iter_mut().zip(open_rows.iter()) {
+                let solved = row.rhs_norm;
+                if solved.is_nan() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("continuous acceleration"));
+                }
+                let slope = solved.clamp(knot.smooth_lo, knot.smooth_hi);
+                knot.set_slope(slope);
+                if !(knot.smooth_lo..=knot.smooth_hi).contains(&solved) {
+                    knot.set_fixed();
+                    constrained = true;
+                }
+            }
+            if constrained {
+                pos = start;
+            }
+        }
+        return Ok(());
+    }
+
+    // Broken cyclic ring: start right after a fixed knot so wrap-around chains stay contiguous.
+    let cut = knots
+        .iter()
+        .position(|k| !k.is_smooth())
+        .expect("at least one fixed knot breaks the ring");
+    let mut offset = 1;
+    while offset < n {
+        let idx = (cut + offset) % n;
+        if !knots[idx].is_smooth() {
+            offset += 1;
+            continue;
+        }
+        let start_off = offset;
+        open_rows.clear();
+        let mut prev_upper_norm = 0.0;
+        let mut prev_rhs_norm = 0.0;
+        while offset < n {
+            let k = (cut + offset) % n;
+            if !knots[k].is_smooth() {
+                break;
+            }
+            let (lower, mut diag, upper, mut rhs) = smoothing_coeffs(knots, k);
+            if offset > start_off {
+                diag -= lower * prev_upper_norm;
+                rhs -= lower * prev_rhs_norm;
+            }
+            let inv_diag = 1.0 / diag;
+            let upper_norm = upper * inv_diag;
+            let rhs_norm = rhs * inv_diag;
+            open_rows.push(OpenRow {
+                upper_norm,
+                rhs_norm,
+            });
+            prev_upper_norm = upper_norm;
+            prev_rhs_norm = rhs_norm;
+            offset += 1;
+        }
+        let mut rhs = 0.0;
+        for row in open_rows.iter_mut().rev() {
+            rhs = row.rhs_norm - row.upper_norm * rhs;
+            row.rhs_norm = rhs;
+        }
+        let mut constrained = false;
+        for (row_idx, row) in open_rows.iter().enumerate() {
+            let k = (cut + start_off + row_idx) % n;
+            let knot = &mut knots[k];
+            let solved = row.rhs_norm;
+            if solved.is_nan() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("continuous acceleration"));
+            }
+            let slope = solved.clamp(knot.smooth_lo, knot.smooth_hi);
+            knot.set_slope(slope);
+            if !(knot.smooth_lo..=knot.smooth_hi).contains(&solved) {
+                knot.set_fixed();
+                constrained = true;
+            }
+        }
+        if constrained {
+            offset = start_off;
+        }
+    }
+    Ok(())
 }
 
-fn smoothing_row(knots: &[Knot], i: usize) -> Row {
-    if knots[i].smooth_range.is_none() {
-        return Row {
-            diagonal: 1.0,
-            ..Row::default()
-        };
-    }
+/// Computes `(lower, diagonal, upper, rhs)` for a smooth knot `i`.
+#[inline]
+fn smoothing_coeffs(knots: &[Knot], i: usize) -> (f64, f64, f64, f64) {
     let n = knots.len();
     let previous = &knots[if i == 0 { n - 1 } else { i - 1 }];
     let next = &knots[if i + 1 == n { 0 } else { i + 1 }];
@@ -278,60 +669,48 @@ fn smoothing_row(knots: &[Knot], i: usize) -> Row {
     // Equalize d²y/dt² on the two spans. At this knot the handle lengths are
     // h/3. A fixed neighbor can have a nonuniform time handle, so its effective
     // dt changes the diagonal and its dv contributes directly to the RHS.
-    let mut row = Row {
-        rhs: weight_l * before.secant + weight_r * after.secant,
-        ..Row::default()
-    };
-    if previous.smooth_range.is_some() {
-        row.lower = weight_l / 3.0;
-        row.diagonal += 2.0 * row.lower;
+    let mut lower = 0.0;
+    let mut diagonal = 0.0;
+    let mut upper = 0.0;
+    let mut rhs = weight_l * before.secant + weight_r * after.secant;
+    if previous.is_smooth() {
+        lower = weight_l / 3.0;
+        diagonal += 2.0 * lower;
     } else {
-        let tangent = previous.tangent;
         let ((dt, dv), _) =
-            correct_bezpart_span(before.ticks, (tangent.out_dt, tangent.out_dv), (0.0, 0.0));
-        row.diagonal += weight_l * ((before.ticks - dt) / before.ticks);
-        row.rhs -= weight_l * (dv / before.ticks);
+            correct_bezpart_span(before.ticks, (previous.out_dt, previous.out_dv), (0.0, 0.0));
+        diagonal += weight_l * ((before.ticks - dt) / before.ticks);
+        rhs -= weight_l * (dv / before.ticks);
     }
-    if next.smooth_range.is_some() {
-        row.upper = weight_r / 3.0;
-        row.diagonal += 2.0 * row.upper;
+    if next.is_smooth() {
+        upper = weight_r / 3.0;
+        diagonal += 2.0 * upper;
     } else {
-        let tangent = next.tangent;
-        let (_, (dt, dv)) =
-            correct_bezpart_span(after.ticks, (0.0, 0.0), (tangent.in_dt, tangent.in_dv));
-        row.diagonal += weight_r * ((after.ticks + dt) / after.ticks);
-        row.rhs += weight_r * (dv / after.ticks);
+        let (_, (dt, dv)) = correct_bezpart_span(after.ticks, (0.0, 0.0), (next.in_dt, next.in_dv));
+        diagonal += weight_r * ((after.ticks + dt) / after.ticks);
+        rhs += weight_r * (dv / after.ticks);
     }
-    if row.diagonal == 0.0 {
+    if diagonal == 0.0 {
         // Two full-span fixed handles make acceleration matching independent of this slope.
-        let tangent = knots[i].tangent;
-        return Row {
-            diagonal: 1.0,
-            rhs: tangent.out_dv / tangent.out_dt,
-            ..Row::default()
-        };
+        return (0.0, 1.0, 0.0, knots[i].out_dv / knots[i].out_dt);
     }
-    row
+    (lower, diagonal, upper, rhs)
 }
 
-fn solve(rows: &mut [Row], cyclic: bool) {
-    if !cyclic {
-        thomas(rows);
-        return;
-    }
+fn solve_cyclic(rows: &mut [CyclicRow]) {
     let last = rows.len() - 1;
     if last == 1 {
         // Three keys have two distinct cyclic phases. Both neighbors of a phase
         // are the other phase, so the two off-diagonal contributions coincide.
         rows[0].upper += rows[0].lower;
         rows[1].lower += rows[1].upper;
-        thomas(rows);
+        thomas_cyclic(rows);
         return;
     }
     let upper_corner = rows[0].lower;
     let lower_corner = rows[last].upper;
     if upper_corner == 0.0 && lower_corner == 0.0 {
-        thomas(rows);
+        thomas_cyclic(rows);
         return;
     }
 
@@ -343,7 +722,7 @@ fn solve(rows: &mut [Row], cyclic: bool) {
     rows[last].diagonal -= tail_weight * lower_corner;
     rows[0].correction = gamma;
     rows[last].correction = lower_corner;
-    thomas(rows);
+    thomas_cyclic(rows);
     let amount = (rows[0].rhs + tail_weight * rows[last].rhs)
         / (1.0 + rows[0].correction + tail_weight * rows[last].correction);
     for row in rows {
@@ -351,7 +730,7 @@ fn solve(rows: &mut [Row], cyclic: bool) {
     }
 }
 
-fn thomas(rows: &mut [Row]) {
+fn thomas_cyclic(rows: &mut [CyclicRow]) {
     for i in 1..rows.len() {
         let previous = rows[i - 1];
         let row = &mut rows[i];
