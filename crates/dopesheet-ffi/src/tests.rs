@@ -1,0 +1,154 @@
+use super::*;
+
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
+
+fn last_error_text() -> String {
+    // SAFETY: The getter returns a non-null C string. This copies it before any other ABI call.
+    unsafe { CStr::from_ptr(ds_last_error()) }
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn errors_are_local_to_each_thread_and_cleared_by_success() {
+    let mut count = 42;
+    // SAFETY: A null document is a checked error and count is a writable slot.
+    let status = unsafe { ds_doc_track_count(ptr::null(), &mut count) };
+    assert_eq!(status, DS_STATUS_NULL_POINTER);
+    assert_eq!(count, 42);
+    assert_eq!(last_error_text(), "doc is NULL");
+
+    std::thread::spawn(|| {
+        assert!(last_error_text().is_empty());
+        // SAFETY: The library checks the null result pointer before use.
+        let status = unsafe { ds_doc_id(ptr::null(), ptr::null_mut()) };
+        assert_eq!(status, DS_STATUS_NULL_POINTER);
+        assert!(!last_error_text().is_empty());
+        ds_clear_last_error();
+        assert!(last_error_text().is_empty());
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(last_error_text(), "doc is NULL");
+    assert_eq!(ds_abi_version(), DS_ABI_VERSION);
+    assert!(last_error_text().is_empty());
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn status_boundary_catches_panics() {
+    assert_eq!(
+        error::status(|| panic!("test panic")),
+        DS_STATUS_INTERNAL_PANIC,
+    );
+    assert_eq!(last_error_text(), "internal Rust panic");
+    ds_clear_last_error();
+    assert!(last_error_text().is_empty());
+}
+
+#[test]
+fn empty_batches_accept_null_arrays() {
+    let doc = ds_doc_new(9);
+    assert!(!doc.is_null());
+    let mut curve = ptr::null_mut();
+    let mut quat = ptr::null_mut();
+    // SAFETY: The handles are owned here, the result slots are distinct, and the arrays are empty.
+    unsafe {
+        assert_eq!(
+            ds_curve_batch_compile(doc, ptr::null(), 0, &mut curve),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            ds_quat_batch_compile(doc, ptr::null(), 0, &mut quat),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            ds_curve_batch_eval(curve, doc, 0, ptr::null(), ptr::null_mut(), 0),
+            DS_STATUS_OK,
+        );
+        assert_eq!(
+            ds_quat_batch_eval(quat, doc, 0, ptr::null(), ptr::null_mut(), 0),
+            DS_STATUS_OK,
+        );
+        ds_curve_batch_free(curve);
+        ds_quat_batch_free(quat);
+        ds_doc_free(doc);
+    }
+}
+
+#[test]
+fn rejected_edits_preserve_the_compiled_publication() {
+    let doc = ds_doc_new(1);
+    assert!(!doc.is_null());
+    let mut track = MaybeUninit::uninit();
+    let mut batch = ptr::null_mut();
+    // SAFETY: Handles retain exclusive ownership in this test. Inputs are readable,
+    // and each raw result pointer references a separate writable slot.
+    unsafe {
+        assert_eq!(
+            ds_doc_add_curve_track(doc, 2.0, track.as_mut_ptr()),
+            DS_STATUS_OK
+        );
+        let track = track.assume_init();
+        let request = DsCurveEvalRequest {
+            track,
+            slot: 0,
+            weight: 1.0,
+            blend: 0,
+        };
+        assert_eq!(
+            ds_curve_batch_compile(doc, &request, 1, &mut batch),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            ds_doc_insert_curve_key(doc, track, 0, 1.0, u8::MAX),
+            DS_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            ds_doc_insert_curve_key(doc, track, 0, f64::NAN, 0),
+            DS_STATUS_INVALID_ARGUMENT
+        );
+        let stale_track = DsTrackId {
+            generation: track.generation + 1,
+            ..track
+        };
+        let base = 0.0;
+        let mut out = -1.0;
+        assert_eq!(
+            ds_eval_curve_at(doc, stale_track, 0, &mut out),
+            DS_STATUS_OUT_OF_RANGE
+        );
+        assert_eq!(out, -1.0);
+        assert_eq!(
+            ds_curve_batch_eval(batch, doc, 0, &base, &mut out, 1),
+            DS_STATUS_OK
+        );
+        assert_eq!(out, 2.0);
+
+        assert_eq!(ds_doc_insert_curve_key(doc, track, 0, 1.0, 0), DS_STATUS_OK);
+        assert_eq!(
+            ds_curve_batch_eval(batch, doc, 0, &base, &mut out, 1),
+            DS_STATUS_STALE_DOCUMENT
+        );
+        assert_eq!(out, 2.0);
+        ds_curve_batch_free(batch);
+        ds_doc_free(doc);
+    }
+}
+
+#[test]
+fn range_checks_reject_byte_length_and_end_address_overflow() {
+    let value = [0.0; 4];
+    assert_eq!(
+        error::status(|| array_range(&raw const value, usize::MAX, "values").map(drop)),
+        DS_STATUS_INVALID_ARGUMENT,
+    );
+    let aligned_end = ptr::without_provenance::<u8>(usize::MAX);
+    assert_eq!(
+        error::status(|| array_range(aligned_end, 1, "values").map(drop)),
+        DS_STATUS_INVALID_ARGUMENT,
+    );
+}
