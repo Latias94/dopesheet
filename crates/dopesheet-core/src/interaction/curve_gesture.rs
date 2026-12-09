@@ -2,17 +2,20 @@
 
 use alloc::vec::Vec;
 
-use crate::curve::{EasingDir, Interpolation, KeyTangent, TangentMode};
+use crate::curve::TangentMode;
 use crate::error::{CoreError, Result};
 use crate::id::{KeyId, LeaseId, SessionId, TrackId};
-use crate::model::preview::{KeyCollisionPolicy, ReadView};
+use crate::model::preview::{KeyCollisionPolicy, PreviewKey, ReadView, scale_curve_key};
 use crate::model::{CurveKey, TimelineDoc};
 use crate::time::{Tick, TickReal};
 use crate::view::{RetimeCageBounds, SnapGuide, Viewport2D};
 
-use super::geometry::{Geometry, Pane, Point, ValueAxis, in_pane, rounded_delta, shifted_time};
+use super::geometry::{
+    Geometry, Pane, Point, ValueAxis, editable, in_pane, rounded_delta, shifted_time,
+};
 use super::hit::{CageHandle, HandleSide};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
+use super::soft_select::{SoftSelectionConfig, SoftSelectionScope};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CurveAction {
@@ -48,7 +51,7 @@ pub(super) struct CurveDrag {
     graph: Option<Pane>,
     display_span: f64,
     focus_axis: ValueAxis,
-    keys: Vec<(TrackId, KeyId)>,
+    moving_keys: Vec<(TrackId, KeyId)>,
     tracks: Vec<CurveMotion>,
     last: Transform,
 }
@@ -67,6 +70,7 @@ struct CurveMotion {
 struct Member {
     id: KeyId,
     previous: Option<CurveKey>,
+    weight: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,7 +135,7 @@ impl CurveDrag {
             focus_axis: prepared.focus_axis,
             extremum_lock: prepared.extremum_lock,
             track_extremum_locks: prepared.track_extremum_locks,
-            keys: prepared.keys,
+            moving_keys: prepared.moving_keys,
             tracks: prepared.tracks,
             last: Transform::Identity,
         })
@@ -169,7 +173,7 @@ impl CurveDrag {
                         read_view: ReadView::Committed,
                         playhead,
                         exclusions: SnapExclusions {
-                            keys: &self.keys,
+                            keys: &self.moving_keys,
                             ..SnapExclusions::default()
                         },
                     },
@@ -276,19 +280,19 @@ impl CurveDrag {
         };
         let transform = transform.without_identity();
         if transform != self.last {
-            for (index, track) in self.tracks.iter().enumerate() {
-                if let Err(error) = track.apply(doc, self.lease, transform) {
-                    // Each track stages its own update. Restore the other tracks from the last
-                    // accepted transform if a member rejects the new multi-track placement.
-                    for track in &self.tracks[..index] {
-                        track.apply(doc, self.lease, self.last)?;
-                    }
-                    snap.reset();
-                    if error == CoreError::EditRejected("preview contains coincident keys") {
-                        return Ok(None);
-                    }
-                    return Err(error);
+            let result = doc.update_lease_curves(self.lease, |id, key, previous| {
+                let index = self
+                    .tracks
+                    .binary_search_by_key(&id, |track| track.id)
+                    .expect("leased motion track");
+                self.tracks[index].apply(key, previous, transform)
+            });
+            if let Err(error) = result {
+                snap.reset();
+                if error == CoreError::EditRejected("preview contains coincident keys") {
+                    return Ok(None);
                 }
+                return Err(error);
             }
             self.last = transform;
         }
@@ -322,7 +326,7 @@ pub(super) struct PreparedCurveDrag {
     focus_axis: ValueAxis,
     extremum_lock: Option<(f64, f64)>,
     track_extremum_locks: Vec<(TrackId, f64, f64)>,
-    keys: Vec<(TrackId, KeyId)>,
+    moving_keys: Vec<(TrackId, KeyId)>,
     tracks: Vec<CurveMotion>,
 }
 
@@ -331,6 +335,8 @@ impl PreparedCurveDrag {
         start: CurveStart<'_>,
         action: CurveAction,
         mut keys: Vec<(TrackId, KeyId)>,
+        soft_selection: SoftSelectionConfig,
+        selected_tracks: &[TrackId],
     ) -> Result<Self> {
         let CurveStart {
             origin,
@@ -350,6 +356,39 @@ impl PreparedCurveDrag {
         let (min, max) = geometry.display_bounds();
         let display_span = max - min;
         let mut tracks = Vec::new();
+        let use_soft_selection = soft_selection.active()
+            && matches!(
+                action,
+                CurveAction::Move { .. }
+                    | CurveAction::Cage {
+                        handle: CageHandle::Move,
+                        ..
+                    }
+            );
+        let across =
+            use_soft_selection && soft_selection.scope == SoftSelectionScope::AcrossSelectedTracks;
+        let mut track_ids = keys.iter().map(|&(track, _)| track).collect::<Vec<_>>();
+        let mut shared_anchors = Vec::new();
+        if across {
+            track_ids.extend(geometry.rows().filter_map(|(track, entry)| {
+                (selected_tracks.contains(&track)
+                    && editable(geometry.doc, track)
+                    && matches!(entry.kind(), crate::model::TrackKind::Curve(_)))
+                .then_some(track)
+            }));
+            for &(track, key) in &keys {
+                let curve = geometry.doc.curve_track(track)?;
+                let index = curve
+                    .dense_index(key)
+                    .ok_or(CoreError::InvalidHandle("curve key"))?;
+                shared_anchors.push(curve.times()[index]);
+            }
+            shared_anchors.sort_unstable();
+            shared_anchors.dedup();
+        }
+        track_ids.sort_unstable();
+        track_ids.dedup();
+        let mut moving_keys = Vec::with_capacity(keys.len());
         let rows: Vec<_> =
             if graph.is_none() && matches!(action, CurveAction::Cage { skew: true, .. }) {
                 geometry
@@ -364,8 +403,10 @@ impl PreparedCurveDrag {
             } else {
                 Vec::new()
             };
-        for selected in keys.chunk_by(|a, b| a.0 == b.0) {
-            let id = selected[0].0;
+        for id in track_ids {
+            let start = keys.partition_point(|&(track, _)| track < id);
+            let end = keys.partition_point(|&(track, _)| track <= id);
+            let selected = &keys[start..end];
             let curve = geometry.doc.curve_track(id)?;
             let mut ordered: Vec<_> = selected
                 .iter()
@@ -378,14 +419,53 @@ impl PreparedCurveDrag {
                 .collect::<Result<_>>()?;
             ordered.sort_unstable();
             let mut previous = None;
-            let members = ordered
+            let mut members = ordered
                 .iter()
                 .map(|&(_, key)| {
-                    let member = Member { id: key, previous };
+                    let member = Member {
+                        id: key,
+                        previous,
+                        weight: 1.0,
+                    };
                     previous = curve.key(key);
                     member
                 })
                 .collect::<Vec<_>>();
+            if use_soft_selection {
+                let local_anchors = if across {
+                    Vec::new()
+                } else {
+                    ordered
+                        .iter()
+                        .map(|&(index, _)| curve.times()[index])
+                        .collect()
+                };
+                let anchors = if across {
+                    &shared_anchors
+                } else {
+                    &local_anchors
+                };
+                members.reserve(curve.times().len() - members.len());
+                let mut hard = ordered.iter().map(|&(index, _)| index).peekable();
+                for (index, (&tick, &key)) in
+                    curve.times().iter().zip(curve.dense_to_key()).enumerate()
+                {
+                    if hard.next_if_eq(&index).is_some() {
+                        continue;
+                    }
+                    let weight = soft_selection.weight(tick, anchors);
+                    if weight > 0.0 {
+                        members.push(Member {
+                            id: key,
+                            previous: None,
+                            weight,
+                        });
+                    }
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
             let tangent = if matches!(action, CurveAction::Tangent { .. }) {
                 let index = ordered[0].0;
                 let key = curve
@@ -419,8 +499,8 @@ impl PreparedCurveDrag {
                         (row - first) as f64 / (last - first) as f64
                     }
                 });
-            let mut members = members;
             members.sort_unstable_by_key(|member| member.id);
+            moving_keys.extend(members.iter().map(|member| (id, member.id)));
             tracks.push(CurveMotion {
                 id,
                 keys: members,
@@ -449,25 +529,28 @@ impl PreparedCurveDrag {
             focus_axis,
             extremum_lock: graph.map(|_| focus_axis.bounds(&viewport)),
             track_extremum_locks,
-            keys,
+            moving_keys,
             tracks,
         })
     }
 }
 
 impl CurveMotion {
-    fn apply(&self, doc: &mut TimelineDoc, lease: LeaseId, transform: Transform) -> Result<()> {
+    fn apply(
+        &self,
+        key: PreviewKey,
+        previous: Option<CurveKey>,
+        transform: Transform,
+    ) -> Result<CurveKey> {
         if self.all_keys
             && let Transform::ScaleTime { pivot, factor } = transform
         {
-            return doc.scale_lease_curve(lease, self.id, pivot, factor);
+            return scale_curve_key(key.begin, previous, pivot, factor);
         }
-        doc.update_lease_curve(lease, self.id, |key| {
-            let Ok(index) = self.keys.binary_search_by_key(&key.id, |member| member.id) else {
-                return Ok(key.begin);
-            };
-            self.transform(key.begin, &self.keys[index], transform)
-        })
+        let Ok(index) = self.keys.binary_search_by_key(&key.id, |member| member.id) else {
+            return Ok(key.begin);
+        };
+        self.transform(key.begin, &self.keys[index], transform)
     }
 
     fn transform(
@@ -479,8 +562,13 @@ impl CurveMotion {
         match transform {
             Transform::Identity => {}
             Transform::Translate { ticks, value } => {
+                let ticks = if member.weight < 1.0 {
+                    scale_ticks(ticks, member.weight)?
+                } else {
+                    ticks
+                };
                 key.tick = offset_tick(key.tick, ticks)?;
-                offset_value(&mut key, self.axis.raw_delta(value));
+                offset_value(&mut key, self.axis.raw_delta(value * member.weight));
             }
             Transform::Tangent { side, dt, dv } => {
                 edit_tangent(
@@ -492,15 +580,7 @@ impl CurveMotion {
                 );
             }
             Transform::ScaleTime { pivot, factor } => {
-                key.tick = offset_tick(pivot, scale_ticks(key.tick.diff_i128(pivot), factor)?)?;
-                if factor < 0.0 {
-                    reflect(&mut key, member.previous);
-                    key.tangent.in_dt *= -factor;
-                    key.tangent.out_dt *= -factor;
-                } else {
-                    key.tangent.in_dt *= factor;
-                    key.tangent.out_dt *= factor;
-                }
+                key = scale_curve_key(key, member.previous, pivot, factor)?;
             }
             Transform::ScaleValue { pivot, factor } => {
                 let pivot = self.axis.raw(pivot);
@@ -603,32 +683,6 @@ fn scale_ticks(offset: i128, factor: f64) -> Result<i128> {
     } else {
         value
     })
-}
-
-fn reflect(key: &mut CurveKey, previous: Option<CurveKey>) {
-    let tangent = key.tangent;
-    let value = key.value;
-    key.value = previous
-        .filter(|prev| prev.tangent.interpolation == Interpolation::Constant)
-        .map_or(key.pre_value.unwrap_or(value), |prev| prev.value);
-    key.pre_value = Some(value);
-    let mut interpolation =
-        previous.map_or(tangent.interpolation, |prev| prev.tangent.interpolation);
-    if let Interpolation::Easing(easing) = &mut interpolation {
-        easing.dir = match easing.dir {
-            EasingDir::In => EasingDir::Out,
-            EasingDir::Out => EasingDir::In,
-            EasingDir::InOut => EasingDir::InOut,
-        };
-    }
-    key.tangent = KeyTangent {
-        in_dt: -tangent.out_dt,
-        in_dv: tangent.out_dv,
-        out_dt: -tangent.in_dt,
-        out_dv: tangent.in_dv,
-        interpolation,
-        ..tangent
-    };
 }
 
 fn edit_tangent(key: &mut CurveKey, side: HandleSide, dt: f64, dv: f64, spans: TangentSpans) {

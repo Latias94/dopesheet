@@ -1,0 +1,1628 @@
+//! Transaction planners for authoring keys on scalar, quaternion, and discrete tracks.
+
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+
+use crate::curve::{Interpolation, QuatInterp, TangentMode};
+use crate::error::{CoreError, Result};
+use crate::eval::evaluate_curve_at;
+use crate::id::{DocId, KeyId, PayloadId, TrackId};
+use crate::model::preview::{
+    BreakdownKnot, KeyCollisionPolicy, TangentRecalc, merge_curve_knot, reverse_curve_key,
+    validate_breakdown_factor, validate_curve_key,
+};
+use crate::model::{CurveKey, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, TrackKind};
+use crate::time::{FrameRate, Tick, Timebase};
+use crate::transaction::{EditDelta, EditOp, EditOutcome};
+
+use super::{geometry::locked, selection::SelectionSet};
+
+/// A quaternion key's authored data, separate from its track-local handle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuatKey {
+    pub tick: Tick,
+    pub quat: [f64; 4],
+    pub interp: QuatInterp,
+}
+
+/// A discrete key's authored data, separate from its track-local handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscreteKey {
+    pub tick: Tick,
+    pub payload: PayloadId,
+}
+
+/// Copied keys and their source handles, grouped by track kind.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipboardTrack {
+    Curve {
+        track: TrackId,
+        anchor_value: f64,
+        keys: Vec<(KeyId, CurveKey)>,
+    },
+    Quat {
+        track: TrackId,
+        keys: Vec<(KeyId, QuatKey)>,
+    },
+    Discrete {
+        track: TrackId,
+        keys: Vec<(KeyId, DiscreteKey)>,
+    },
+}
+
+/// A clipboard independent of its source document's lifetime and current history head.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyClipboard {
+    pub source_doc_id: DocId,
+    pub anchor_tick: Tick,
+    pub tracks: Vec<ClipboardTrack>,
+}
+
+/// Where to place the clipboard in canonical ticks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PasteTimeMode {
+    #[default]
+    Absolute,
+    AtPlayhead(Tick),
+    Offset(Tick),
+}
+
+/// How to shift scalar values. Quaternion and discrete samples retain their payloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PasteValueMode {
+    #[default]
+    Absolute,
+    /// Aligns each copied curve's anchor value with the committed curve at the pasted anchor.
+    RelativeToTrackAtTarget,
+    Additive(f64),
+}
+
+/// How clipboard source tracks resolve to destination tracks of the same kind.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TrackMapping<'a> {
+    /// Uses source handles within the same logical document.
+    #[default]
+    SameTracks,
+    /// Source and destination pairs. Every copied track must appear exactly once as a source.
+    ExplicitMap(&'a [(TrackId, TrackId)]),
+    SingleTargetTrack(TrackId),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PasteOptions<'a> {
+    pub time_mode: PasteTimeMode,
+    pub value_mode: PasteValueMode,
+    pub track_mapping: TrackMapping<'a>,
+    pub collision_policy: KeyCollisionPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MirrorAxis {
+    Time(Tick),
+    Value(f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QuantizeGrid {
+    FrameRate(FrameRate),
+    MusicalSubdivision { beats_per_step: f64 },
+    TickStep(Tick),
+}
+
+/// Copies selected keys in track and tick order. The earliest copied tick is the common anchor,
+/// and each curve is sampled at that tick for the relative paste baseline.
+pub fn plan_copy_keys(doc: &TimelineDoc, selection: &SelectionSet) -> Result<KeyClipboard> {
+    let selection = selected_indices(doc, selection)?;
+    let mut anchor = None;
+    for (&track, indices) in &selection {
+        let tick = key_track(doc, track)?.layout().0[indices[0]];
+        anchor = Some(anchor.map_or(tick, |current: Tick| current.min(tick)));
+    }
+    let anchor_tick = anchor.unwrap_or(Tick::ZERO);
+    let mut tracks = Vec::with_capacity(selection.len());
+    for (track, indices) in selection {
+        let source = key_track(doc, track)?;
+        let (_, ids) = source.layout();
+        tracks.push(match source {
+            KeyTrack::Curve(curve) => ClipboardTrack::Curve {
+                track,
+                anchor_value: evaluate_curve_at(doc, track, anchor_tick.into(), None)?,
+                keys: indices
+                    .into_iter()
+                    .map(|i| (ids[i], curve_key(curve, i)))
+                    .collect(),
+            },
+            KeyTrack::Quat(quats) => ClipboardTrack::Quat {
+                track,
+                keys: indices
+                    .into_iter()
+                    .map(|i| (ids[i], quat_key(quats, i)))
+                    .collect(),
+            },
+            KeyTrack::Discrete(discrete) => ClipboardTrack::Discrete {
+                track,
+                keys: indices
+                    .into_iter()
+                    .map(|i| (ids[i], discrete_key(discrete, i)))
+                    .collect(),
+            },
+        });
+    }
+    Ok(KeyClipboard {
+        source_doc_id: doc.doc_id(),
+        anchor_tick,
+        tracks,
+    })
+}
+
+/// Plans a paste against committed keys, retaining destination handles at occupied ticks.
+/// The unqualified collision map relates clipboard source handles to destination survivors.
+/// The track-qualified map uses destination-document handles. A foreign source contributes
+/// an identity entry for its destination survivor. Input order breaks ties between pasted keys.
+pub fn plan_paste_keys(
+    doc: &TimelineDoc,
+    clipboard: &KeyClipboard,
+    options: PasteOptions<'_>,
+) -> Result<EditOutcome> {
+    if options.track_mapping == TrackMapping::SameTracks && clipboard.source_doc_id != doc.doc_id()
+    {
+        return Err(CoreError::DocumentMismatch {
+            expected: doc.doc_id(),
+            actual: clipboard.source_doc_id,
+        });
+    }
+    if let PasteValueMode::Additive(value) = options.value_mode {
+        finite(value, "paste value offset")?;
+    }
+    let offset = match options.time_mode {
+        PasteTimeMode::Absolute => 0,
+        PasteTimeMode::AtPlayhead(tick) => tick.diff_i128(clipboard.anchor_tick),
+        PasteTimeMode::Offset(tick) => i128::from(tick.0),
+    };
+    let mut incoming = BTreeMap::<TrackId, Vec<PastedKey>>::new();
+    for source in &clipboard.tracks {
+        let source_id = match source {
+            ClipboardTrack::Curve { track, .. }
+            | ClipboardTrack::Quat { track, .. }
+            | ClipboardTrack::Discrete { track, .. } => *track,
+        };
+        let target = resolve_mapping(options.track_mapping, source_id)?;
+        let view = key_track(doc, target)?;
+        validate_collision_policy(view, options.collision_policy)?;
+        let output = incoming.entry(target).or_default();
+        let same_track = clipboard.source_doc_id == doc.doc_id() && source_id == target;
+        let pasted = |source, sample| PastedKey {
+            source,
+            same_track,
+            sample,
+        };
+        match (source, view) {
+            (
+                ClipboardTrack::Curve {
+                    keys, anchor_value, ..
+                },
+                KeyTrack::Curve(_),
+            ) => {
+                let shift = match options.value_mode {
+                    PasteValueMode::Absolute => 0.0,
+                    PasteValueMode::Additive(value) => value,
+                    PasteValueMode::RelativeToTrackAtTarget => {
+                        let anchor = offset_tick(clipboard.anchor_tick, offset)?;
+                        evaluate_curve_at(doc, target, anchor.into(), None)? - anchor_value
+                    }
+                };
+                finite(shift, "paste value offset")?;
+                output.extend(keys.iter().map(|&(id, mut key)| {
+                    if shift != 0.0 {
+                        key.value += shift;
+                        key.pre_value = key.pre_value.map(|value| value + shift);
+                    }
+                    pasted(id, KeySample::Curve(key))
+                }));
+            }
+            (ClipboardTrack::Quat { keys, .. }, KeyTrack::Quat(_)) => {
+                output.extend(
+                    keys.iter()
+                        .map(|&(id, key)| pasted(id, KeySample::Quat(key))),
+                );
+            }
+            (ClipboardTrack::Discrete { keys, .. }, KeyTrack::Discrete(_)) => {
+                output.extend(
+                    keys.iter()
+                        .map(|&(id, key)| pasted(id, KeySample::Discrete(key))),
+                );
+            }
+            _ => return Err(CoreError::TrackKindMismatch { track: target }),
+        }
+    }
+
+    let mut delta = EditDelta::new(doc, Vec::new());
+    for (track, mut keys) in incoming {
+        for key in &mut keys {
+            key.sample = key.sample.at_tick(offset_tick(key.sample.tick(), offset)?);
+        }
+        keys.sort_by_key(|key| key.sample.tick());
+        paste_track(&mut delta, doc, track, &keys, options.collision_policy)?;
+    }
+    delta
+        .track_survivor_map
+        .sort_by_key(|&(track, source, survivor)| (track, source, source == survivor));
+    delta
+        .track_survivor_map
+        .dedup_by_key(|(track, source, _)| (*track, *source));
+    Ok(edit_outcome(delta))
+}
+
+/// Duplicates the selected keys in their original tracks at a signed tick offset.
+pub fn plan_duplicate_keys(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    offset: Tick,
+    collision_policy: KeyCollisionPolicy,
+) -> Result<EditOutcome> {
+    plan_paste_keys(
+        doc,
+        &plan_copy_keys(doc, selection)?,
+        PasteOptions {
+            time_mode: PasteTimeMode::Offset(offset),
+            collision_policy,
+            ..PasteOptions::default()
+        },
+    )
+}
+
+/// Mirrors selected keys. Time reflection moves interpolation from the preceding selected key
+/// onto the reflected key. Scalar knots are right-continuous after reflection, including at the
+/// pivot, where the original left limit becomes the exact value. A preceding constant span
+/// supplies that limit at its right endpoint. A time collision with an unselected key is
+/// rejected. Value reflection requires a scalar curve selection.
+pub fn plan_mirror_keys(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    axis: MirrorAxis,
+) -> Result<EditOutcome> {
+    if let MirrorAxis::Value(pivot) = axis {
+        finite(pivot, "mirror value pivot")?;
+    }
+    plan_transform(
+        doc,
+        selection,
+        KeyCollisionPolicy::Reject,
+        |track, key, previous| match (axis, key) {
+            (MirrorAxis::Time(pivot), mut key) => {
+                let tick = offset_tick(pivot, pivot.diff_i128(key.tick()))?;
+                match &mut key {
+                    KeySample::Curve(key) => {
+                        let mut mirrored =
+                            reverse_curve_key(*key, previous.and_then(KeySample::curve));
+                        if key.pre_value.is_none() && mirrored.pre_value == Some(mirrored.value) {
+                            mirrored.pre_value = None;
+                        }
+                        *key = mirrored;
+                    }
+                    KeySample::Quat(key) => {
+                        if let Some(KeySample::Quat(previous)) = previous {
+                            key.interp = previous.interp;
+                        }
+                    }
+                    KeySample::Discrete(_) => {}
+                }
+                Ok(key.at_tick(tick))
+            }
+            (MirrorAxis::Value(pivot), KeySample::Curve(mut key)) => {
+                key.value = libm::fma(2.0, pivot, -key.value);
+                key.pre_value = key.pre_value.map(|value| libm::fma(2.0, pivot, -value));
+                key.tangent.in_dv = -key.tangent.in_dv;
+                key.tangent.out_dv = -key.tangent.out_dv;
+                Ok(KeySample::Curve(key))
+            }
+            (MirrorAxis::Value(_), _) => Err(CoreError::TrackKindMismatch { track }),
+        },
+    )
+}
+
+/// Rounds the selected keys to the requested grid, resolving coincidences within each track.
+/// Frame and tick ties round away from zero. Musical grid ties choose the earlier grid point.
+pub fn plan_quantize_keys(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    grid: QuantizeGrid,
+    collision_policy: KeyCollisionPolicy,
+) -> Result<EditOutcome> {
+    match grid {
+        QuantizeGrid::TickStep(step) if step <= Tick::ZERO => {
+            return Err(CoreError::NonFiniteOrOutOfDomain("quantize tick step"));
+        }
+        QuantizeGrid::MusicalSubdivision { beats_per_step }
+            if !beats_per_step.is_finite() || beats_per_step <= 0.0 =>
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain(
+                "musical grid subdivision",
+            ));
+        }
+        _ => {}
+    }
+    plan_transform(doc, selection, collision_policy, |_, key, _| {
+        Ok(key.at_tick(quantized_tick(doc.timebase(), key.tick(), grid)?))
+    })
+}
+
+/// Sets interpolation or tangent mode on selected curve keys. Recalculation reaches the ends
+/// of affected continuous-acceleration chains and includes the selected keys' local neighbors.
+pub fn plan_set_key_tangents(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    interp: Option<Interpolation>,
+    tangent_mode: Option<TangentMode>,
+    recalc_neighbors: bool,
+) -> Result<EditOutcome> {
+    let mut delta = EditDelta::new(doc, Vec::new());
+    let mut scratch = TangentRecalc::default();
+    for (track, indices) in selected_indices(doc, selection)? {
+        let curve = doc.curve_track(track)?;
+        let mut keys = curve_keys(curve);
+        for &index in &indices {
+            let tangent = &mut keys[index].tangent;
+            tangent.interpolation = interp.unwrap_or(tangent.interpolation);
+            tangent.tangent_mode = tangent_mode.unwrap_or(tangent.tangent_mode);
+        }
+        if recalc_neighbors {
+            scratch.run(&mut keys, indices, curve.smooth_mode, curve.cyclic_handles)?;
+        }
+        plan_curve_values(doc, &mut delta, track, curve, &keys, None)?;
+    }
+    Ok(edit_outcome(delta))
+}
+
+/// Blends the immediate surrounding values into `at_tick` as one atomic edit. Each curve
+/// needs a key strictly on either side, including when replacing the value of an existing knot.
+/// The existing incoming branch is retained and finite factors may overshoot either neighbor.
+pub fn plan_breakdown_tween(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    at_tick: Tick,
+    factor: f64,
+    tangent_mode: Option<TangentMode>,
+) -> Result<EditOutcome> {
+    validate_breakdown_factor(factor)?;
+    let mut delta = EditDelta::new(doc, Vec::new());
+    let mut scratch = TangentRecalc::default();
+    for track in tracks.iter().copied().collect::<BTreeSet<_>>() {
+        let curve = doc.curve_track(track)?;
+        let tween = BreakdownKnot::new(curve, at_tick, tangent_mode)?;
+        let mut keys = curve_keys(curve);
+        tween.apply(&mut keys, factor, &mut scratch)?;
+        plan_curve_values(doc, &mut delta, track, curve, &keys, tween.inserted_index())?;
+    }
+    Ok(edit_outcome(delta))
+}
+
+fn resolve_mapping(mapping: TrackMapping<'_>, source: TrackId) -> Result<TrackId> {
+    match mapping {
+        TrackMapping::SameTracks => Ok(source),
+        TrackMapping::SingleTargetTrack(target) => Ok(target),
+        TrackMapping::ExplicitMap(pairs) => {
+            let mut targets = pairs
+                .iter()
+                .filter_map(|&(from, to)| (from == source).then_some(to));
+            let target = targets.next().ok_or(CoreError::EditRejected(
+                "clipboard track has no destination",
+            ))?;
+            if targets.next().is_some() {
+                return Err(CoreError::EditRejected(
+                    "clipboard track has multiple destinations",
+                ));
+            }
+            Ok(target)
+        }
+    }
+}
+
+struct PastedKey {
+    source: KeyId,
+    same_track: bool,
+    sample: KeySample,
+}
+
+fn paste_track(
+    delta: &mut EditDelta,
+    doc: &TimelineDoc,
+    track: TrackId,
+    incoming: &[PastedKey],
+    policy: KeyCollisionPolicy,
+) -> Result<()> {
+    let kind = doc
+        .track(track)
+        .ok_or(CoreError::InvalidHandle("track"))?
+        .kind();
+    let original = KeyTrack::from_kind(track, kind)?;
+    let (times, ids) = original.layout();
+    let mut staged = None;
+    let before = delta.forward_ops.len();
+    for group in incoming.chunk_by(|a, b| a.sample.tick() == b.sample.tick()) {
+        let first = group[0].sample;
+        let last = group[group.len() - 1].sample;
+        let existing = times
+            .binary_search(&first.tick())
+            .ok()
+            .map(|i| (ids[i], original.at(i)));
+        let collision = existing.is_some() || group.len() > 1;
+        let key = match policy {
+            KeyCollisionPolicy::Reject if collision => return Err(coincident()),
+            KeyCollisionPolicy::KeepExisting => existing.map_or(first, |(_, key)| key),
+            KeyCollisionPolicy::DualValuedKnot if collision => {
+                combine(existing.map_or(first, |(_, key)| key), last)
+            }
+            _ => last,
+        };
+        let id = if let Some((id, _)) = existing.filter(|&(_, old)| old == key) {
+            id
+        } else {
+            let staged = staged.get_or_insert_with(|| kind.clone());
+            let id = key.write(staged, track, existing.map(|(id, _)| id))?;
+            let final_track = KeyTrack::from_kind(track, staged)?;
+            let final_index = final_track.index(id).expect("staged pasted key");
+            if existing.is_none_or(|(_, old)| old != final_track.at(final_index)) {
+                delta
+                    .forward_ops
+                    .push(key.edit_op(track, existing.map(|(id, _)| id)));
+            }
+            id
+        };
+        if collision {
+            for pasted in group {
+                delta.survivor_map.push((pasted.source, id));
+                let source = if pasted.same_track { pasted.source } else { id };
+                delta.track_survivor_map.push((track, source, id));
+            }
+        }
+    }
+    note_dirty(doc, delta, track, before)
+}
+
+fn plan_transform(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    policy: KeyCollisionPolicy,
+    mut transform: impl FnMut(TrackId, KeySample, Option<KeySample>) -> Result<KeySample>,
+) -> Result<EditOutcome> {
+    let mut delta = EditDelta::new(doc, Vec::new());
+    for (track, selected) in selected_indices(doc, selection)? {
+        let view = key_track(doc, track)?;
+        validate_collision_policy(view, policy)?;
+        let (times, ids) = view.layout();
+        let mut staged = (0..ids.len()).map(|i| view.at(i)).collect::<Vec<_>>();
+        let mut previous = None;
+        let mut changed_any = false;
+        for index in selected {
+            let begin = staged[index];
+            let changed = transform(track, begin, previous)?;
+            if let KeySample::Curve(key) = changed {
+                validate_curve_key(key)?;
+            }
+            changed_any |= changed != begin;
+            staged[index] = changed;
+            previous = Some(begin);
+        }
+        if !changed_any {
+            continue;
+        }
+        let mut order: Vec<_> = (0..staged.len()).collect();
+        order.sort_unstable_by_key(|&i| (staged[i].tick(), i));
+        let mut replacement = Vec::with_capacity(staged.len());
+        for group in order.chunk_by(|&a, &b| staged[a].tick() == staged[b].tick()) {
+            let first = group[0];
+            let last = group[group.len() - 1];
+            let stationary = |i: usize| staged[i].tick() == times[i];
+            let winner = match policy {
+                KeyCollisionPolicy::OverwriteExisting => group
+                    .iter()
+                    .rfind(|&&i| !stationary(i))
+                    .copied()
+                    .unwrap_or(last),
+                KeyCollisionPolicy::KeepExisting => group
+                    .iter()
+                    .find(|&&i| stationary(i))
+                    .copied()
+                    .unwrap_or(first),
+                KeyCollisionPolicy::Reject if first != last => return Err(coincident()),
+                _ => last,
+            };
+            let id = ids[winner];
+            let mut key = staged[winner];
+            if first != last {
+                if policy == KeyCollisionPolicy::DualValuedKnot {
+                    key = combine(staged[first], key);
+                    validate_curve_key(key.curve().expect("merged scalar key"))?;
+                }
+                for &i in group.iter().filter(|&&i| i != winner) {
+                    record_survivor(&mut delta, track, ids[i], id);
+                }
+            }
+            replacement.push((id, key));
+        }
+        let before = delta.forward_ops.len();
+        if matches!(view, KeyTrack::Curve(_)) {
+            let min_tick = times[0].min(replacement[0].1.tick());
+            let max_tick = times[times.len() - 1].max(replacement[replacement.len() - 1].1.tick());
+            let keys = replacement
+                .into_iter()
+                .map(|(id, key)| (Some(id), key.curve().expect("scalar edit")))
+                .collect();
+            delta.forward_ops.push(EditOp::ReplaceCurveRange {
+                track,
+                min_tick,
+                max_tick,
+                keys,
+            });
+        } else {
+            plan_timed_moves(&mut delta, track, view, &replacement)?;
+        }
+        note_dirty(doc, &mut delta, track, before)?;
+    }
+    Ok(edit_outcome(delta))
+}
+
+fn plan_timed_moves(
+    delta: &mut EditDelta,
+    track: TrackId,
+    original: KeyTrack<'_>,
+    replacement: &[(KeyId, KeySample)],
+) -> Result<()> {
+    let final_keys = replacement.iter().copied().collect::<BTreeMap<_, _>>();
+    let mut occupied = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    for (i, &id) in original.layout().1.iter().enumerate() {
+        let key = original.at(i);
+        match final_keys.get(&id).copied() {
+            None => delta.forward_ops.push(key.remove_op(track, id)),
+            Some(next) => {
+                occupied.insert(key.tick());
+                if key.tick() != next.tick() {
+                    pending.insert(next.tick(), (key.tick(), id, next));
+                } else if key != next {
+                    delta.forward_ops.push(next.edit_op(track, Some(id)));
+                }
+            }
+        }
+    }
+    let mut ready = pending
+        .keys()
+        .filter(|tick| !occupied.contains(tick))
+        .copied()
+        .collect::<Vec<_>>();
+    let mut cycle_parking_tick = None;
+    while !pending.is_empty() {
+        if let Some(target) = ready.pop() {
+            let (from, id, key) = pending.remove(&target).expect("pending move");
+            delta.forward_ops.push(key.edit_op(track, Some(id)));
+            if pending.contains_key(&from) {
+                ready.push(from);
+            }
+        } else {
+            let parking = if let Some(tick) = cycle_parking_tick {
+                tick
+            } else {
+                let mut tick = Tick::MIN;
+                while occupied.contains(&tick)
+                    || replacement
+                        .binary_search_by_key(&tick, |&(_, key)| key.tick())
+                        .is_ok()
+                {
+                    tick = offset_tick(tick, 1)?;
+                }
+                cycle_parking_tick = Some(tick);
+                tick
+            };
+            let mut entry = pending.first_entry().expect("pending cycle");
+            let (from, id, key) = entry.get_mut();
+            ready.push(*from);
+            *from = parking;
+            delta
+                .forward_ops
+                .push(key.at_tick(parking).edit_op(track, Some(*id)));
+        }
+    }
+    Ok(())
+}
+
+fn plan_curve_values(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    curve: &CurveTrack,
+    keys: &[CurveKey],
+    inserted_index: Option<usize>,
+) -> Result<()> {
+    let source_index = |i| {
+        (inserted_index != Some(i))
+            .then(|| i - usize::from(inserted_index.is_some_and(|inserted| inserted < i)))
+    };
+    let changed =
+        |&i: &usize| source_index(i).is_none_or(|source| keys[i] != curve_key(curve, source));
+    let mut indices = 0..keys.len();
+    let Some(first) = indices.find(changed) else {
+        return Ok(());
+    };
+    let last = indices.rfind(changed).unwrap_or(first);
+    let before = delta.forward_ops.len();
+    delta.forward_ops.push(EditOp::ReplaceCurveRange {
+        track,
+        min_tick: keys[first].tick,
+        max_tick: keys[last].tick,
+        keys: (first..=last)
+            .map(|i| {
+                (
+                    source_index(i).map(|index| curve.dense_to_key()[index]),
+                    keys[i],
+                )
+            })
+            .collect(),
+    });
+    note_dirty(doc, delta, track, before)
+}
+
+fn selected_indices(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+) -> Result<BTreeMap<TrackId, Vec<usize>>> {
+    let mut tracks = BTreeMap::<_, Vec<_>>::new();
+    for &(track, id) in &selection.keys {
+        let index = key_track(doc, track)?
+            .index(id)
+            .ok_or(CoreError::InvalidHandle("selected key"))?;
+        tracks.entry(track).or_default().push(index);
+    }
+    for indices in tracks.values_mut() {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    Ok(tracks)
+}
+
+fn note_dirty(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    before: usize,
+) -> Result<()> {
+    if delta.forward_ops.len() != before {
+        if locked(doc, track).is_some() {
+            return Err(CoreError::EditRejected("authoring track is locked"));
+        }
+        delta.dirty_tracks.push(track);
+    }
+    Ok(())
+}
+
+fn edit_outcome(delta: EditDelta) -> EditOutcome {
+    if delta.forward_ops.is_empty() {
+        EditOutcome::NoChange
+    } else {
+        EditOutcome::Changed(delta)
+    }
+}
+
+fn record_survivor(delta: &mut EditDelta, track: TrackId, source: KeyId, survivor: KeyId) {
+    delta.track_survivor_map.push((track, source, survivor));
+    delta.survivor_map.push((source, survivor));
+}
+
+fn validate_collision_policy(track: KeyTrack<'_>, policy: KeyCollisionPolicy) -> Result<()> {
+    if policy == KeyCollisionPolicy::DualValuedKnot && !matches!(track, KeyTrack::Curve(_)) {
+        return Err(CoreError::EditRejected(
+            "dual-valued knots require a scalar curve",
+        ));
+    }
+    Ok(())
+}
+
+fn coincident() -> CoreError {
+    CoreError::EditRejected("authoring edit contains coincident keys")
+}
+
+fn combine(earliest: KeySample, latest: KeySample) -> KeySample {
+    let (KeySample::Curve(earliest), KeySample::Curve(latest)) = (earliest, latest) else {
+        unreachable!("validated dual-valued collision")
+    };
+    KeySample::Curve(merge_curve_knot(earliest, latest))
+}
+
+fn quantized_tick(timebase: &Timebase, tick: Tick, grid: QuantizeGrid) -> Result<Tick> {
+    let raw = i128::from(tick.0);
+    let rounded = match grid {
+        QuantizeGrid::FrameRate(rate) => {
+            // Keep the frame index wide as a valid timebase can fit several frames into one tick.
+            let num = i128::from(rate.num());
+            let den = i128::from(timebase.ticks_per_second) * i128::from(rate.den());
+            let frame = round_ratio(raw * num, den);
+            round_ratio(frame * den, num)
+        }
+        QuantizeGrid::TickStep(step) => {
+            let step = i128::from(step.0);
+            round_ratio(raw, step) * step
+        }
+        QuantizeGrid::MusicalSubdivision { beats_per_step } => {
+            return timebase
+                .tempo_map
+                .snap_musical_tick(tick.into(), beats_per_step)?
+                .round_tick()
+                .ok_or(CoreError::ArithmeticOverflow);
+        }
+    };
+    narrow_tick(rounded)
+}
+
+fn round_ratio(num: i128, den: i128) -> i128 {
+    let whole = num / den;
+    let rem = num % den;
+    whole
+        + if rem.abs() * 2 >= den {
+            rem.signum()
+        } else {
+            0
+        }
+}
+
+fn narrow_tick(tick: i128) -> Result<Tick> {
+    i64::try_from(tick)
+        .map(Tick)
+        .map_err(|_| CoreError::ArithmeticOverflow)
+}
+
+fn offset_tick(tick: Tick, offset: i128) -> Result<Tick> {
+    narrow_tick(i128::from(tick.0) + offset)
+}
+
+fn finite(value: f64, field: &'static str) -> Result<()> {
+    if !value.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain(field));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum KeyTrack<'a> {
+    Curve(&'a CurveTrack),
+    Quat(&'a QuatTrack),
+    Discrete(&'a DiscreteTrack),
+}
+
+fn key_track(doc: &TimelineDoc, track: TrackId) -> Result<KeyTrack<'_>> {
+    KeyTrack::from_kind(
+        track,
+        doc.track(track)
+            .ok_or(CoreError::InvalidHandle("track"))?
+            .kind(),
+    )
+}
+
+impl<'a> KeyTrack<'a> {
+    fn from_kind(track: TrackId, kind: &'a TrackKind) -> Result<Self> {
+        match kind {
+            TrackKind::Curve(curve) => Ok(Self::Curve(curve)),
+            TrackKind::Quat(quats) => Ok(Self::Quat(quats)),
+            TrackKind::Discrete(discrete) => Ok(Self::Discrete(discrete)),
+            _ => Err(CoreError::TrackKindMismatch { track }),
+        }
+    }
+
+    fn layout(self) -> (&'a [Tick], &'a [KeyId]) {
+        match self {
+            Self::Curve(curve) => (curve.times(), curve.dense_to_key()),
+            Self::Quat(quats) => (quats.times(), quats.dense_to_key()),
+            Self::Discrete(discrete) => (discrete.times(), discrete.dense_to_key()),
+        }
+    }
+
+    fn index(self, id: KeyId) -> Option<usize> {
+        match self {
+            Self::Curve(curve) => curve.dense_index(id),
+            Self::Quat(quats) => quats.dense_index(id),
+            Self::Discrete(discrete) => discrete.dense_index(id),
+        }
+    }
+
+    fn at(self, i: usize) -> KeySample {
+        match self {
+            Self::Curve(curve) => KeySample::Curve(curve_key(curve, i)),
+            Self::Quat(quats) => KeySample::Quat(quat_key(quats, i)),
+            Self::Discrete(discrete) => KeySample::Discrete(discrete_key(discrete, i)),
+        }
+    }
+}
+
+fn curve_keys(curve: &CurveTrack) -> Vec<CurveKey> {
+    (0..curve.times().len())
+        .map(|i| curve_key(curve, i))
+        .collect()
+}
+
+fn curve_key(curve: &CurveTrack, i: usize) -> CurveKey {
+    curve.key(curve.dense_to_key()[i]).expect("live scalar key")
+}
+
+fn quat_key(track: &QuatTrack, i: usize) -> QuatKey {
+    QuatKey {
+        tick: track.times()[i],
+        quat: track.quats()[i],
+        interp: track.interps()[i],
+    }
+}
+
+fn discrete_key(track: &DiscreteTrack, i: usize) -> DiscreteKey {
+    DiscreteKey {
+        tick: track.times()[i],
+        payload: track.payloads()[i],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum KeySample {
+    Curve(CurveKey),
+    Quat(QuatKey),
+    Discrete(DiscreteKey),
+}
+
+impl KeySample {
+    fn tick(self) -> Tick {
+        match self {
+            Self::Curve(key) => key.tick,
+            Self::Quat(key) => key.tick,
+            Self::Discrete(key) => key.tick,
+        }
+    }
+
+    fn at_tick(self, tick: Tick) -> Self {
+        match self {
+            Self::Curve(key) => Self::Curve(CurveKey { tick, ..key }),
+            Self::Quat(key) => Self::Quat(QuatKey { tick, ..key }),
+            Self::Discrete(key) => Self::Discrete(DiscreteKey { tick, ..key }),
+        }
+    }
+
+    fn curve(self) -> Option<CurveKey> {
+        match self {
+            Self::Curve(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn edit_op(self, track: TrackId, id: Option<KeyId>) -> EditOp {
+        match (self, id) {
+            (Self::Curve(key), None) => EditOp::InsertCurveKey { track, key },
+            (Self::Curve(key), Some(id)) => EditOp::UpdateCurveKey { track, id, key },
+            (Self::Quat(QuatKey { tick, quat, interp }), None) => EditOp::InsertQuatKey {
+                track,
+                tick,
+                quat,
+                interp,
+            },
+            (Self::Quat(QuatKey { tick, quat, interp }), Some(id)) => EditOp::UpdateQuatKey {
+                track,
+                id,
+                tick,
+                quat,
+                interp,
+            },
+            (Self::Discrete(DiscreteKey { tick, payload }), None) => EditOp::InsertDiscreteKey {
+                track,
+                tick,
+                payload,
+            },
+            (Self::Discrete(DiscreteKey { tick, payload }), Some(id)) => {
+                EditOp::UpdateDiscreteKey {
+                    track,
+                    id,
+                    tick,
+                    payload,
+                }
+            }
+        }
+    }
+
+    fn remove_op(self, track: TrackId, id: KeyId) -> EditOp {
+        match self {
+            Self::Curve(_) => EditOp::RemoveCurveKey { track, id },
+            Self::Quat(_) => EditOp::RemoveQuatKey { track, id },
+            Self::Discrete(_) => EditOp::RemoveDiscreteKey { track, id },
+        }
+    }
+
+    fn write(self, kind: &mut TrackKind, track: TrackId, id: Option<KeyId>) -> Result<KeyId> {
+        match (self, kind, id) {
+            (Self::Curve(key), TrackKind::Curve(curve), None) => curve.insert_key(key),
+            (Self::Curve(key), TrackKind::Curve(curve), Some(id)) => {
+                curve.update_key(id, key).map(|()| id)
+            }
+            (Self::Quat(key), TrackKind::Quat(quats), None) => {
+                quats.insert_key(key.tick, key.quat, key.interp)
+            }
+            (Self::Quat(key), TrackKind::Quat(quats), Some(id)) => quats
+                .update_key(id, key.tick, key.quat, key.interp)
+                .map(|()| id),
+            (Self::Discrete(key), TrackKind::Discrete(discrete), None) => {
+                discrete.insert_key(key.tick, key.payload)
+            }
+            (Self::Discrete(key), TrackKind::Discrete(discrete), Some(id)) => {
+                discrete.update_key(id, key.tick, key.payload).map(|()| id)
+            }
+            _ => Err(CoreError::TrackKindMismatch { track }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use crate::curve::{CurveSmoothMode, EasingDir, EasingKind, EasingSpec, KeyTangent};
+    use crate::id::SessionId;
+    use crate::transaction::{HistoryStack, apply_delta};
+
+    use super::*;
+
+    fn scalar(tick: i64, value: f64) -> CurveKey {
+        CurveKey::new(
+            Tick(tick),
+            value,
+            KeyTangent {
+                interpolation: Interpolation::Linear,
+                tangent_mode: TangentMode::Free,
+                ..KeyTangent::default()
+            },
+        )
+    }
+
+    fn add_curve<const N: usize>(
+        doc: &mut TimelineDoc,
+        keys: [CurveKey; N],
+    ) -> (TrackId, [KeyId; N]) {
+        let mut curve = CurveTrack::default();
+        let ids = keys.map(|key| curve.insert_key(key).unwrap());
+        (doc.add_track(None, TrackKind::Curve(curve)).unwrap(), ids)
+    }
+
+    fn selection(keys: impl Into<Vec<(TrackId, KeyId)>>) -> SelectionSet {
+        SelectionSet {
+            keys: keys.into(),
+            ..SelectionSet::default()
+        }
+    }
+
+    #[test]
+    fn clipboard_requires_mapping_across_documents_and_shifts_both_scalar_branches() {
+        let mut source = TimelineDoc::new(DocId(1));
+        let mut knot = scalar(10, 2.0);
+        knot.pre_value = Some(-3.0);
+        let (from, [a, b]) = add_curve(&mut source, [knot, scalar(20, 4.0)]);
+        let clipboard = plan_copy_keys(&source, &selection([(from, b), (from, a)])).unwrap();
+        assert_eq!(clipboard.anchor_tick, Tick(10));
+
+        let mut target = TimelineDoc::new(DocId(2));
+        let (to, _) = add_curve(&mut target, [scalar(90, 10.0), scalar(110, 20.0)]);
+        assert!(matches!(
+            plan_paste_keys(&target, &clipboard, PasteOptions::default()),
+            Err(CoreError::DocumentMismatch {
+                expected: DocId(2),
+                actual: DocId(1)
+            })
+        ));
+        let options = PasteOptions {
+            time_mode: PasteTimeMode::AtPlayhead(Tick(100)),
+            value_mode: PasteValueMode::RelativeToTrackAtTarget,
+            track_mapping: TrackMapping::ExplicitMap(&[(from, to)]),
+            ..PasteOptions::default()
+        };
+        let delta = plan_paste_keys(&target, &clipboard, options)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut target, &delta).unwrap();
+        let track = target.curve_track(to).unwrap();
+        assert_eq!(track.times(), &[Tick(90), Tick(100), Tick(110)]);
+        assert_eq!(track.values(), &[10.0, 15.0, 17.0]);
+        assert_eq!(track.pre_value_by_key(track.dense_to_key()[1]), Some(10.0));
+
+        let options = PasteOptions {
+            time_mode: PasteTimeMode::Offset(Tick(-20)),
+            value_mode: PasteValueMode::Additive(3.0),
+            track_mapping: TrackMapping::SingleTargetTrack(to),
+            ..options
+        };
+        let delta = plan_paste_keys(&target, &clipboard, options)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut target, &delta).unwrap();
+        let track = target.curve_track(to).unwrap();
+        assert_eq!(track.times()[..2], [Tick(-10), Tick(0)]);
+        assert_eq!(track.values()[..2], [5.0, 7.0]);
+        assert_eq!(track.pre_value_by_key(track.dense_to_key()[0]), Some(0.0));
+    }
+
+    #[test]
+    fn paste_collision_uses_the_destination_handle_and_both_survivor_maps() {
+        let mut doc = TimelineDoc::new(DocId(3));
+        let mut first = scalar(10, 4.0);
+        first.tangent.out_dt = 1.0;
+        first.tangent.out_dv = 2.0;
+        let mut second = scalar(20, 8.0);
+        second.pre_value = Some(6.0);
+        second.tangent.in_dt = -3.0;
+        second.tangent.in_dv = -1.0;
+        let (track, [source, target]) = add_curve(&mut doc, [first, second]);
+        let delta = plan_duplicate_keys(
+            &doc,
+            &selection([(track, source)]),
+            Tick(10),
+            KeyCollisionPolicy::DualValuedKnot,
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        assert_eq!(delta.survivor_map, [(source, target)]);
+        assert_eq!(delta.track_survivor_map, [(track, source, target)]);
+        apply_delta(&mut doc, &delta).unwrap();
+        let merged = doc.curve_track(track).unwrap().key(target).unwrap();
+        assert_eq!(
+            merged,
+            CurveKey {
+                tick: Tick(20),
+                pre_value: Some(6.0),
+                tangent: KeyTangent {
+                    in_dt: -3.0,
+                    in_dv: -1.0,
+                    ..first.tangent
+                },
+                ..first
+            }
+        );
+    }
+
+    #[test]
+    fn foreign_paste_collision_preserves_unrelated_destination_selection() {
+        let mut source = TimelineDoc::new(DocId(31));
+        let (from, [copied]) = add_curve(&mut source, [scalar(10, 2.0)]);
+        let clipboard = plan_copy_keys(&source, &selection([(from, copied)])).unwrap();
+        let mut target = TimelineDoc::new(DocId(32));
+        let (to, [untouched, survivor]) = add_curve(&mut target, [scalar(5, 3.0), scalar(10, 4.0)]);
+        assert_eq!(copied, untouched);
+
+        let delta = plan_paste_keys(
+            &target,
+            &clipboard,
+            PasteOptions {
+                track_mapping: TrackMapping::ExplicitMap(&[(from, to)]),
+                ..PasteOptions::default()
+            },
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        let applied = apply_delta(&mut target, &delta).unwrap();
+        assert_eq!(applied.receipt.survivor_map, [(copied, survivor)]);
+        assert_eq!(
+            applied.receipt.track_survivor_map,
+            [(to, survivor, survivor)]
+        );
+        let mut selection = selection([(to, untouched), (to, survivor)]);
+        selection.apply_track_survivor_map(&applied.receipt.track_survivor_map);
+        assert_eq!(selection.keys, [(to, untouched), (to, survivor)]);
+        assert_eq!(
+            target.curve_track(to).unwrap().key(survivor),
+            Some(scalar(10, 2.0))
+        );
+    }
+
+    #[test]
+    fn quaternion_and_discrete_clipboards_retain_typed_payloads() {
+        let mut source = TimelineDoc::new(DocId(4));
+        let mut quat = QuatTrack::default();
+        let rotation = [1.0, 0.0, 0.0, 0.0];
+        let q = quat
+            .insert_key(Tick(0), rotation, QuatInterp::Squad)
+            .unwrap();
+        let q_from = source.add_track(None, TrackKind::Quat(quat)).unwrap();
+        let mut discrete = DiscreteTrack::default();
+        let d = discrete.insert_key(Tick(5), PayloadId(99)).unwrap();
+        let d_from = source
+            .add_track(None, TrackKind::Discrete(discrete))
+            .unwrap();
+        let clipboard = plan_copy_keys(&source, &selection([(q_from, q), (d_from, d)])).unwrap();
+
+        let mut target = TimelineDoc::new(DocId(5));
+        let d_to = target
+            .add_track(None, TrackKind::Discrete(DiscreteTrack::default()))
+            .unwrap();
+        let q_to = target
+            .add_track(None, TrackKind::Quat(QuatTrack::default()))
+            .unwrap();
+        let mapping = [(q_from, q_to), (d_from, d_to)];
+        let options = PasteOptions {
+            track_mapping: TrackMapping::ExplicitMap(&mapping),
+            time_mode: PasteTimeMode::AtPlayhead(Tick(10)),
+            ..PasteOptions::default()
+        };
+        for track in [q_from, d_from] {
+            let id = if track == q_from { q } else { d };
+            let lone = plan_copy_keys(&source, &selection([(track, id)])).unwrap();
+            assert!(matches!(
+                plan_paste_keys(
+                    &target,
+                    &lone,
+                    PasteOptions {
+                        collision_policy: KeyCollisionPolicy::DualValuedKnot,
+                        ..options
+                    }
+                ),
+                Err(CoreError::EditRejected(_))
+            ));
+        }
+        assert!(matches!(plan_paste_keys(&target, &clipboard, PasteOptions {
+            track_mapping: TrackMapping::SingleTargetTrack(q_to), ..options
+        }), Err(CoreError::TrackKindMismatch { track }) if track == q_to));
+
+        let delta = plan_paste_keys(&target, &clipboard, options)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut target, &delta).unwrap();
+        let KeyTrack::Quat(quat) = key_track(&target, q_to).unwrap() else {
+            panic!("quaternion track")
+        };
+        let KeyTrack::Discrete(discrete) = key_track(&target, d_to).unwrap() else {
+            panic!("discrete track")
+        };
+        assert_eq!(
+            quat_key(quat, 0),
+            QuatKey {
+                tick: Tick(10),
+                quat: rotation,
+                interp: QuatInterp::Squad
+            }
+        );
+        assert_eq!(
+            discrete_key(discrete, 0),
+            DiscreteKey {
+                tick: Tick(15),
+                payload: PayloadId(99)
+            }
+        );
+        assert!(matches!(
+            plan_paste_keys(&target, &clipboard, options).unwrap(),
+            EditOutcome::NoChange
+        ));
+        assert!(matches!(
+            plan_paste_keys(
+                &target,
+                &clipboard,
+                PasteOptions {
+                    collision_policy: KeyCollisionPolicy::Reject,
+                    ..options
+                }
+            ),
+            Err(CoreError::EditRejected(_))
+        ));
+    }
+
+    #[test]
+    fn time_and_value_mirrors_reflect_different_halves_of_dual_knots() {
+        let mut doc = TimelineDoc::new(DocId(6));
+        let mut a = scalar(0, 0.0);
+        a.tangent.interpolation = Interpolation::Easing(EasingSpec {
+            kind: EasingKind::Quad,
+            dir: EasingDir::In,
+        });
+        let mut b = scalar(10, 5.0);
+        b.pre_value = Some(-2.0);
+        b.tangent = KeyTangent {
+            in_dt: -3.0,
+            in_dv: -1.0,
+            out_dt: 2.0,
+            out_dv: 3.0,
+            interpolation: Interpolation::Constant,
+            ..b.tangent
+        };
+        let (track, [first, pivot, last]) = add_curve(&mut doc, [a, b, scalar(20, 7.0)]);
+        let delta = plan_mirror_keys(
+            &doc,
+            &selection([(track, first), (track, pivot), (track, last)]),
+            MirrorAxis::Time(Tick(10)),
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let curve = doc.curve_track(track).unwrap();
+        assert_eq!(curve.dense_to_key(), &[last, pivot, first]);
+        assert_eq!(curve.values(), &[5.0, -2.0, 0.0]);
+        let reflected = curve.key(pivot).unwrap();
+        assert_eq!(reflected.pre_value, Some(5.0));
+        assert_eq!(
+            reflected.tangent,
+            KeyTangent {
+                in_dt: -2.0,
+                in_dv: 3.0,
+                out_dt: 3.0,
+                out_dv: -1.0,
+                interpolation: Interpolation::Easing(EasingSpec {
+                    kind: EasingKind::Quad,
+                    dir: EasingDir::Out
+                }),
+                ..b.tangent
+            }
+        );
+        assert_eq!(curve.key(last).unwrap().pre_value, Some(7.0));
+        assert_eq!(
+            curve.key(last).unwrap().tangent.interpolation,
+            Interpolation::Constant
+        );
+
+        let delta = plan_mirror_keys(&doc, &selection([(track, pivot)]), MirrorAxis::Value(3.0))
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let updated = doc.curve_track(track).unwrap().key(pivot).unwrap();
+        assert_eq!(
+            updated,
+            CurveKey {
+                value: 8.0,
+                pre_value: Some(1.0),
+                tangent: KeyTangent {
+                    in_dv: -3.0,
+                    out_dv: 1.0,
+                    ..reflected.tangent
+                },
+                ..reflected
+            }
+        );
+    }
+
+    #[test]
+    fn mirror_swaps_native_key_positions_without_replacing_quat_or_discrete_handles() {
+        let mut doc = TimelineDoc::new(DocId(7));
+        let mut quat = QuatTrack::default();
+        let q0 = quat
+            .insert_key(Tick::MIN, [1.0, 0.0, 0.0, 0.0], QuatInterp::Slerp)
+            .unwrap();
+        let q1 = quat
+            .insert_key(Tick(-2), [0.0, 1.0, 0.0, 0.0], QuatInterp::Squad)
+            .unwrap();
+        let q2 = quat
+            .insert_key(Tick(2), [0.0, 0.0, 1.0, 0.0], QuatInterp::Constant)
+            .unwrap();
+        let q = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+        let mut discrete = DiscreteTrack::default();
+        let d0 = discrete.insert_key(Tick(-4), PayloadId(7)).unwrap();
+        let d1 = discrete.insert_key(Tick(4), PayloadId(8)).unwrap();
+        let d = doc.add_track(None, TrackKind::Discrete(discrete)).unwrap();
+        let keys = selection([(q, q1), (q, q2), (d, d0), (d, d1)]);
+        assert!(matches!(
+            plan_mirror_keys(&doc, &keys, MirrorAxis::Value(0.0)),
+            Err(CoreError::TrackKindMismatch { .. })
+        ));
+        let delta = plan_mirror_keys(&doc, &keys, MirrorAxis::Time(Tick::ZERO))
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let KeyTrack::Quat(quat) = key_track(&doc, q).unwrap() else {
+            panic!("quaternion track")
+        };
+        let KeyTrack::Discrete(discrete) = key_track(&doc, d).unwrap() else {
+            panic!("discrete track")
+        };
+        assert_eq!(quat.dense_to_key(), &[q0, q2, q1]);
+        assert_eq!(quat.interps()[1], QuatInterp::Squad);
+        assert_eq!(discrete.dense_to_key(), &[d1, d0]);
+        assert_eq!(discrete.payloads(), &[PayloadId(8), PayloadId(7)]);
+    }
+
+    #[test]
+    fn quantize_remaps_track_local_ids_independently() {
+        let mut doc = TimelineDoc::new(DocId(8));
+        let (a, [a0, a1]) = add_curve(&mut doc, [scalar(8, 1.0), scalar(10, 2.0)]);
+        let mut discrete = DiscreteTrack::default();
+        let b0 = discrete.insert_key(Tick(-10), PayloadId(1)).unwrap();
+        let b1 = discrete.insert_key(Tick(-6), PayloadId(2)).unwrap();
+        let b = doc.add_track(None, TrackKind::Discrete(discrete)).unwrap();
+        assert_eq!((a0, a1), (b0, b1));
+        let mut keys = selection([(a, a0), (a, a1), (b, b0), (b, b1)]);
+        let delta = plan_quantize_keys(
+            &doc,
+            &keys,
+            QuantizeGrid::TickStep(Tick(10)),
+            KeyCollisionPolicy::OverwriteExisting,
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        let applied = apply_delta(&mut doc, &delta).unwrap();
+        assert_eq!(
+            applied.receipt.track_survivor_map,
+            [(a, a1, a0), (b, b0, b1)]
+        );
+        assert_eq!(applied.receipt.survivor_map, [(a1, a0), (b0, b1)]);
+        keys.apply_track_survivor_map(&applied.receipt.track_survivor_map);
+        assert_eq!(keys.keys, [(a, a0), (b, b1)]);
+        assert_eq!(
+            doc.curve_track(a).unwrap().key(a0).unwrap(),
+            scalar(10, 1.0)
+        );
+        let KeyTrack::Discrete(discrete) = key_track(&doc, b).unwrap() else {
+            panic!("discrete track")
+        };
+        assert_eq!(
+            discrete_key(discrete, 0),
+            DiscreteKey {
+                tick: Tick(-10),
+                payload: PayloadId(2)
+            }
+        );
+    }
+
+    #[test]
+    fn quantize_uses_rational_frames_and_signed_integer_ties() {
+        let timebase = Timebase::default();
+        let grid = QuantizeGrid::FrameRate(FrameRate::NTSC_29_97);
+        let frame = -300_000_000_001;
+        let tick = FrameRate::NTSC_29_97
+            .frame_to_tick(frame, timebase.ticks_per_second)
+            .unwrap();
+        assert_eq!(
+            quantized_tick(&timebase, Tick(tick.0 - 1), grid).unwrap(),
+            tick
+        );
+        assert_eq!(
+            quantized_tick(&timebase, Tick(-5), QuantizeGrid::TickStep(Tick(10))).unwrap(),
+            Tick(-10)
+        );
+        assert_eq!(
+            quantized_tick(&timebase, Tick(5), QuantizeGrid::TickStep(Tick(10))).unwrap(),
+            Tick(10)
+        );
+        assert_eq!(
+            quantized_tick(
+                &timebase,
+                Tick(170_000_000),
+                QuantizeGrid::MusicalSubdivision {
+                    beats_per_step: 0.5
+                }
+            )
+            .unwrap(),
+            Tick(176_400_000)
+        );
+    }
+
+    #[test]
+    fn tangent_edit_resolves_the_entire_acceleration_chain_up_to_its_boundary() {
+        let mut doc = TimelineDoc::new(DocId(9));
+        let mut curve = CurveTrack::default();
+        curve.smooth_mode = CurveSmoothMode::ContinuousAccel;
+        let mut ids = Vec::new();
+        for (i, value) in [0.0, 2.0, 1.0, 3.0, 7.0, 5.0, 9.0, 10.0, 11.0]
+            .into_iter()
+            .enumerate()
+        {
+            let mode = if i == 1 || i == 7 {
+                TangentMode::Free
+            } else {
+                TangentMode::Auto
+            };
+            ids.push(
+                curve
+                    .insert_key(CurveKey::new(
+                        Tick(i as i64 * 10),
+                        value,
+                        KeyTangent {
+                            tangent_mode: mode,
+                            in_dt: -10.0 / 3.0,
+                            out_dt: 10.0 / 3.0,
+                            ..KeyTangent::default()
+                        },
+                    ))
+                    .unwrap(),
+            );
+        }
+        let beyond = curve.key(ids[8]).unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let delta = plan_set_key_tangents(
+            &doc,
+            &selection([(track, ids[1])]),
+            None,
+            Some(TangentMode::Auto),
+            true,
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let curve = doc.curve_track(track).unwrap();
+        let keys = curve_keys(curve);
+        assert!(keys[5].tangent.out_dv.abs() > 0.01);
+        for knots in keys[..=7].windows(3) {
+            let [left, mid, right] = knots else {
+                unreachable!("three-knot window")
+            };
+            let left_accel = mid.value - 2.0 * (mid.value + mid.tangent.in_dv)
+                + left.value
+                + left.tangent.out_dv;
+            let right_accel = mid.value - 2.0 * (mid.value + mid.tangent.out_dv)
+                + right.value
+                + right.tangent.in_dv;
+            assert!((left_accel - right_accel).abs() < 1e-12);
+        }
+        assert_eq!(curve.key(ids[8]), Some(beyond));
+    }
+
+    #[test]
+    fn breakdown_preserves_the_other_side_of_a_discontinuous_tangent_boundary() {
+        let mut doc = TimelineDoc::new(DocId(33));
+        let mut curve = CurveTrack::default();
+        curve.smooth_mode = CurveSmoothMode::ContinuousAccel;
+        let manual = KeyTangent {
+            tangent_mode: TangentMode::Free,
+            ..KeyTangent::default()
+        };
+        let automatic = KeyTangent {
+            tangent_mode: TangentMode::Auto,
+            in_dt: -1.0,
+            out_dt: 1.0,
+            ..manual
+        };
+        let jump = CurveKey {
+            pre_value: Some(1.0),
+            ..CurveKey::new(Tick(6), 0.0, automatic)
+        };
+        let next = CurveKey::new(
+            Tick(9),
+            3.0,
+            KeyTangent {
+                in_dv: -1.25,
+                out_dv: 1.25,
+                ..automatic
+            },
+        );
+        for key in [
+            CurveKey::new(Tick(0), -3.0, manual),
+            CurveKey::new(Tick(3), -2.0, manual),
+            jump,
+            next,
+            CurveKey::new(
+                Tick(12),
+                6.0,
+                KeyTangent {
+                    in_dt: -1.0,
+                    in_dv: -1.0,
+                    ..manual
+                },
+            ),
+        ] {
+            curve.insert_key(key).unwrap();
+        }
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let delta = plan_breakdown_tween(&doc, &[track], Tick(3), 0.5, None)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let curve = doc.curve_track(track).unwrap();
+        let recalculated = curve.tangents()[2];
+        assert!((recalculated.in_dv + 2.5 / 3.0).abs() < 1e-15);
+        assert_eq!(
+            (recalculated.out_dt.to_bits(), recalculated.out_dv.to_bits()),
+            (jump.tangent.out_dt.to_bits(), jump.tangent.out_dv.to_bits())
+        );
+        assert_eq!(curve_key(curve, 3), next);
+    }
+
+    #[test]
+    fn breakdown_leaves_an_unaffected_cyclic_seam_outside_the_solve() {
+        let mut doc = TimelineDoc::new(DocId(34));
+        let mut curve = CurveTrack::default();
+        curve.smooth_mode = CurveSmoothMode::ContinuousAccel;
+        curve.cyclic_handles = true;
+        let extreme = f64::MAX;
+        for (index, value) in [-extreme, extreme, 0.0, 0.0, 2.0, extreme, -extreme]
+            .into_iter()
+            .enumerate()
+        {
+            let tangent_mode = if index == 0 || index == 6 {
+                TangentMode::Auto
+            } else {
+                TangentMode::Free
+            };
+            curve
+                .insert_key(CurveKey::new(
+                    Tick(index as i64),
+                    value,
+                    KeyTangent {
+                        tangent_mode,
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+        }
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let delta = plan_breakdown_tween(&doc, &[track], Tick(3), 0.5, None)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap();
+        let curve = doc.curve_track(track).unwrap();
+        assert_eq!(curve.values()[3].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(
+            curve.tangents()[0],
+            KeyTangent {
+                tangent_mode: TangentMode::Auto,
+                ..KeyTangent::default()
+            }
+        );
+    }
+
+    #[test]
+    fn no_change_plans_preserve_redo_and_peer_lease() {
+        let mut doc = TimelineDoc::new(DocId(10));
+        let (track, [_, id, _]) =
+            add_curve(&mut doc, [scalar(0, 0.0), scalar(10, 1.0), scalar(20, 2.0)]);
+        let update = EditDelta::new(
+            &doc,
+            vec![EditOp::UpdateCurveKey {
+                track,
+                id,
+                key: scalar(10, 2.0),
+            }],
+        );
+        let mut history = HistoryStack::default();
+        history.record(apply_delta(&mut doc, &update).unwrap(), "Earlier edit");
+        history.undo(&mut doc).unwrap().unwrap();
+        let lease = doc
+            .begin_lease(SessionId(88), &[track], KeyCollisionPolicy::Reject)
+            .unwrap();
+        let stamp = (doc.history_head(), doc.publish_rev(), doc.preview_seq());
+        let keys = selection([(track, id)]);
+        let outcomes = [
+            plan_duplicate_keys(&doc, &keys, Tick::ZERO, KeyCollisionPolicy::KeepExisting),
+            plan_duplicate_keys(
+                &doc,
+                &keys,
+                Tick::ZERO,
+                KeyCollisionPolicy::OverwriteExisting,
+            ),
+            plan_mirror_keys(&doc, &keys, MirrorAxis::Time(Tick(10))),
+            plan_mirror_keys(&doc, &keys, MirrorAxis::Value(1.0)),
+            plan_quantize_keys(
+                &doc,
+                &keys,
+                QuantizeGrid::TickStep(Tick(10)),
+                KeyCollisionPolicy::Reject,
+            ),
+            plan_set_key_tangents(
+                &doc,
+                &keys,
+                Some(Interpolation::Linear),
+                Some(TangentMode::Free),
+                true,
+            ),
+            plan_breakdown_tween(&doc, &[track], Tick(10), 0.5, None),
+        ];
+        for outcome in outcomes {
+            assert!(matches!(outcome.unwrap(), EditOutcome::NoChange));
+        }
+        assert_eq!(
+            (doc.history_head(), doc.publish_rev(), doc.preview_seq()),
+            stamp
+        );
+        assert_eq!(doc.preview().active_lease(), Some(lease));
+        assert_eq!(history.redo_label(), Some("Earlier edit"));
+        history.redo(&mut doc).unwrap().unwrap();
+        assert_eq!(
+            doc.curve_track(track).unwrap().key(id),
+            Some(scalar(10, 2.0))
+        );
+    }
+}

@@ -2,9 +2,10 @@
 
 use alloc::{vec, vec::Vec};
 
+use crate::curve::TangentMode;
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, DocId, HistoryHeadId, KeyId, MarkerId, SessionId, TrackId};
-use crate::model::preview::{CommitProposal, KeyCollisionPolicy, ReadView};
+use crate::id::{ClipId, DocId, HistoryHeadId, KeyId, LeaseId, MarkerId, SessionId, TrackId};
+use crate::model::preview::{CommitProposal, EPHEMERAL_KEY, KeyCollisionPolicy, ReadView};
 use crate::model::{TimelineDoc, TrackKind};
 use crate::nle::{
     EditFeasibility, EditPlan, PlanResult, RippleOptions, RipplePreviewMode, TrimEdge,
@@ -21,7 +22,7 @@ use crate::view::{
 use super::clip_gesture::{ClipAction, ClipDrag, MoveClips};
 use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
 use super::geometry::{
-    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
+    Geometry, Point, editable, in_pane, locked, rounded_delta, selection_rect, shifted_time,
 };
 use super::hit::{CageHandle, ClipEdge, HitRadii, HitTarget, HitTest};
 use super::input::{
@@ -30,6 +31,7 @@ use super::input::{
 use super::playback::{PlayState, PlaybackController};
 use super::selection::{Marquee, SelectionSet};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
+use super::soft_select::SoftSelectionConfig;
 
 /// Independent interaction state for one view. The host assigns a unique session ID and
 /// passes the same document on each call. All positions are local to the timeline canvas.
@@ -46,6 +48,7 @@ pub struct TimelineSession {
     /// Additional clip or marker tracks that participate in a ripple drag.
     pub ripple_tracks: Vec<TrackId>,
     pub key_collision_policy: KeyCollisionPolicy,
+    pub soft_selection: SoftSelectionConfig,
     pub retime_cage_enabled: bool,
     pub follow_active_preview: bool,
     binding: Option<(DocId, HistoryHeadId)>,
@@ -65,6 +68,10 @@ enum Gesture {
     Pan,
     Marquee(Marquee),
     Curve(CurveDrag),
+    Breakdown {
+        lease: LeaseId,
+        changed: bool,
+    },
     Clip {
         drag: ClipDrag,
         origin: Point,
@@ -85,6 +92,7 @@ impl TimelineSession {
             ripple_options: RippleOptions::default(),
             ripple_tracks: Vec::new(),
             key_collision_policy: KeyCollisionPolicy::default(),
+            soft_selection: SoftSelectionConfig::default(),
             retime_cage_enabled: false,
             follow_active_preview: false,
             binding: None,
@@ -105,13 +113,98 @@ impl TimelineSession {
 
     /// Call [`Self::sync_document`] after an external document edit before building a snapshot.
     pub fn read_view(&self) -> ReadView {
-        if let Some(Gesture::Curve(drag)) = &self.gesture {
-            ReadView::Preview(drag.lease)
+        if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
+            ReadView::Preview(lease)
         } else if self.follow_active_preview {
             ReadView::ActivePreview
         } else {
             ReadView::Committed
         }
+    }
+
+    /// Begins an explicit slider gesture, capturing the surrounding keys at `at_tick`.
+    /// Call [`Self::update_breakdown_scrub`] to produce the first preview.
+    pub fn begin_breakdown_scrub(
+        &mut self,
+        doc: &mut TimelineDoc,
+        tracks: &[TrackId],
+        at_tick: Tick,
+        tangent_mode: Option<TangentMode>,
+    ) -> Result<LeaseId> {
+        self.sync_document(doc)?;
+        if self.gesture.is_some() {
+            return Err(CoreError::EditRejected(
+                "session already has an active gesture",
+            ));
+        }
+        if tracks.iter().any(|&track| locked(doc, track).is_some()) {
+            return Err(CoreError::EditRejected("breakdown track is locked"));
+        }
+        let lease = doc.begin_breakdown_lease(self.id, tracks, at_tick, tangent_mode)?;
+        self.gesture = Some(Gesture::Breakdown {
+            lease,
+            changed: false,
+        });
+        Ok(lease)
+    }
+
+    /// Updates the scrub from its Begin values. Returns whether the preview differs from
+    /// the committed curves. Values outside the slider's endpoints overshoot the blend.
+    pub fn update_breakdown_scrub(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
+        self.check_document(doc)?;
+        let Some(Gesture::Breakdown { lease, changed }) = &mut self.gesture else {
+            return Err(CoreError::EditRejected("no active breakdown scrub"));
+        };
+        match doc.update_lease_breakdown(*lease, factor) {
+            Ok(next) => {
+                *changed = next;
+                self.refresh_cage(doc);
+                Ok(next)
+            }
+            Err(error) => self.breakdown_error(doc, error),
+        }
+    }
+
+    /// Ends the scrub and returns a proposal for the host to publish in one transaction.
+    /// An unchanged scrub returns `None`. [`Self::commit_and_apply_uncontrolled`] also
+    /// supports scrubs when the session should publish directly into a history stack.
+    pub fn commit_breakdown_scrub(
+        &mut self,
+        doc: &mut TimelineDoc,
+    ) -> Result<Option<CommitProposal>> {
+        self.check_document(doc)?;
+        let Some(Gesture::Breakdown { lease, changed }) = self.gesture else {
+            return Ok(None);
+        };
+        let proposal = match finish_breakdown(doc, lease, changed) {
+            Ok(proposal) => proposal,
+            Err(error) => return self.breakdown_error(doc, error),
+        };
+        self.gesture = None;
+        self.clear_drag_overlays();
+        self.refresh_cage(doc);
+        Ok(proposal)
+    }
+
+    /// Cancels an explicit scrub and releases its preview keys. Returns whether the lease
+    /// was still active when cancelled.
+    pub fn cancel_breakdown_scrub(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
+        self.check_document(doc)?;
+        let Some(Gesture::Breakdown { lease, .. }) = self.gesture else {
+            return Ok(false);
+        };
+        let cancelled = doc.cancel_lease(lease)?;
+        self.gesture = None;
+        self.clear_drag_overlays();
+        self.refresh_cage(doc);
+        Ok(cancelled)
+    }
+
+    fn breakdown_error<T>(&mut self, doc: &mut TimelineDoc, error: CoreError) -> Result<T> {
+        if matches!(error, CoreError::InvalidLease { .. }) {
+            self.sync_document(doc)?;
+        }
+        Err(error)
     }
 
     pub fn overlay_input(&self) -> ViewOverlayInput<'_> {
@@ -216,7 +309,11 @@ impl TimelineSession {
         self.check_document(doc)?;
         let stamp = (doc.doc_id(), doc.history_head());
         let changed = self.binding != Some(stamp);
-        let lost_lease = matches!(&self.gesture, Some(Gesture::Curve(drag)) if doc.validate_lease(drag.lease).is_err());
+        let lost_lease = self
+            .gesture
+            .as_ref()
+            .and_then(Gesture::lease)
+            .is_some_and(|lease| doc.validate_lease(lease).is_err());
         let cancelled = if changed || lost_lease {
             self.cancel_if_active(doc)?
         } else {
@@ -249,9 +346,9 @@ impl TimelineSession {
     /// Cancels a local gesture. An invalidated lease cancellation is a document no-op.
     pub fn cancel_if_active(&mut self, doc: &mut TimelineDoc) -> Result<Option<LeaseEvent>> {
         self.check_document(doc)?;
-        let event = if let Some(Gesture::Curve(drag)) = &self.gesture {
-            doc.cancel_lease(drag.lease)?;
-            Some(LeaseEvent::Cancelled(drag.lease))
+        let event = if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
+            doc.cancel_lease(lease)?;
+            Some(LeaseEvent::Cancelled(lease))
         } else {
             None
         };
@@ -484,10 +581,13 @@ impl TimelineSession {
         modifiers: Modifiers,
     ) -> Result<Option<LeaseEvent>> {
         let (action, focus, keys) = match hit {
-            HitTarget::Key { track, keys } => {
+            HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
                 let mut picked = Vec::with_capacity(keys.companion_count + 1);
-                self.oracle(doc)
-                    .visit_key_stack(track, keys, |id| picked.push((track, id)));
+                self.oracle(doc).visit_key_stack(track, keys, |id| {
+                    if id != EPHEMERAL_KEY {
+                        picked.push((track, id));
+                    }
+                });
                 self.selection.choose(
                     SelectionSet {
                         keys: picked,
@@ -527,6 +627,7 @@ impl TimelineSession {
                         geometry
                             .keys(track, entry)
                             .within(tick, tick)
+                            .filter(|key| key.id != EPHEMERAL_KEY)
                             .map(move |key| (track, key.id))
                     })
                     .collect();
@@ -561,7 +662,9 @@ impl TimelineSession {
                     keys,
                 )
             }
-            HitTarget::TangentHandle { track, key, side } if editable(doc, track) => {
+            HitTarget::TangentHandle { track, key, side }
+                if key != EPHEMERAL_KEY && editable(doc, track) =>
+            {
                 (CurveAction::Tangent { side }, track, vec![(track, key)])
             }
             HitTarget::RetimeCageHandle(handle) => {
@@ -595,6 +698,8 @@ impl TimelineSession {
             },
             action,
             keys,
+            self.soft_selection,
+            &self.selection.tracks,
         )?;
         let drag = CurveDrag::begin(doc, self.id, self.key_collision_policy, prepared)?;
         let lease = drag.lease;
@@ -735,6 +840,7 @@ impl TimelineSession {
         let prior = self.last_pointer.replace(pointer);
         let view = self.read_view();
         match &mut self.gesture {
+            Some(Gesture::Breakdown { .. }) => return Ok(()),
             Some(Gesture::Scrub) => outcome.playback_interval = Some(self.scrub(doc, pointer)?),
             Some(Gesture::Pan) => {
                 if let Some(prior) = prior {
@@ -750,6 +856,7 @@ impl TimelineSession {
                     collapsed: &self.collapsed_tracks,
                 };
                 self.selection_rect = Some(marquee.update(geometry, &mut self.selection, pointer));
+                self.selection.keys.retain(|&(_, key)| key != EPHEMERAL_KEY);
             }
             Some(Gesture::Curve(drag)) => {
                 self.guide = None;
@@ -797,8 +904,12 @@ impl TimelineSession {
             None => {
                 let hit = self.hit_test(doc, pointer);
                 let key = match hit {
-                    HitTarget::Key { track, keys } => Some((track, keys.primary)),
-                    HitTarget::TangentHandle { track, key, .. } => Some((track, key)),
+                    HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
+                        Some((track, keys.primary))
+                    }
+                    HitTarget::TangentHandle { track, key, .. } if key != EPHEMERAL_KEY => {
+                        Some((track, key))
+                    }
                     _ => None,
                 };
                 let clip = match hit {
@@ -836,6 +947,14 @@ impl TimelineSession {
             Gesture::Curve(drag) => {
                 doc.cancel_lease(drag.lease)?;
                 outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
+            }
+            Gesture::Breakdown { lease, changed } => {
+                outcome.commit_proposal = finish_breakdown(doc, lease, changed)?;
+                outcome.lease_event = Some(if changed {
+                    LeaseEvent::ProposedCommit(lease)
+                } else {
+                    LeaseEvent::Cancelled(lease)
+                });
             }
             Gesture::Clip { drag, .. } => outcome.nle_plan = drag.finish(doc)?,
             Gesture::Marquee(marquee) if !marquee.moved => {
@@ -891,8 +1010,8 @@ impl TimelineSession {
     fn captures(&self, button: PointerButton) -> bool {
         match &self.gesture {
             Some(Gesture::Pan) => button == PointerButton::Middle,
+            Some(Gesture::Breakdown { .. }) | None => false,
             Some(_) => button == PointerButton::Primary,
-            None => false,
         }
     }
 
@@ -1170,6 +1289,14 @@ struct ClipStart {
 }
 
 impl Gesture {
+    fn lease(&self) -> Option<LeaseId> {
+        match self {
+            Self::Curve(drag) => Some(drag.lease),
+            Self::Breakdown { lease, .. } => Some(*lease),
+            _ => None,
+        }
+    }
+
     fn cursor(&self) -> CursorHint {
         match self {
             Self::Marquee(_) => CursorHint::Crosshair,
@@ -1178,13 +1305,27 @@ impl Gesture {
                 _ => CursorHint::Grabbing,
             },
             Self::Clip { cursor, .. } => *cursor,
-            Self::Pan | Self::Scrub => CursorHint::Grabbing,
+            Self::Pan | Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
         }
+    }
+}
+
+fn finish_breakdown(
+    doc: &mut TimelineDoc,
+    lease: LeaseId,
+    changed: bool,
+) -> Result<Option<CommitProposal>> {
+    if changed {
+        doc.commit_lease(lease).map(Some)
+    } else {
+        doc.cancel_lease(lease)?;
+        Ok(None)
     }
 }
 
 fn hint(target: HitTarget) -> CursorHint {
     match target {
+        HitTarget::Key { keys, .. } if keys.primary == EPHEMERAL_KEY => CursorHint::Default,
         HitTarget::ClipEdge { .. } => CursorHint::ResizeEw,
         HitTarget::RetimeCageHandle(handle) => cage_cursor(handle),
         HitTarget::Playhead
@@ -1207,4 +1348,369 @@ fn cage_cursor(handle: CageHandle) -> CursorHint {
 
 fn finite_point(pointer: Point) -> bool {
     pointer.0.is_finite() && pointer.1.is_finite()
+}
+
+#[cfg(test)]
+mod authoring_tests {
+    use super::*;
+    use crate::curve::{CurveSmoothMode, Interpolation, KeyTangent};
+    use crate::eval::evaluate_curve_at_view;
+    use crate::interaction::{FalloffCurve, SoftSelectionScope, plan_breakdown_tween};
+    use crate::model::{CurveKey, CurveTrack};
+
+    fn session() -> TimelineSession {
+        let mut view = TimelineSession::new(
+            SessionId(1),
+            Viewport2D {
+                time_spanned: 400.0,
+                canvas_px: (400.0, 280.0),
+                ..Viewport2D::default()
+            },
+        );
+        view.snap_config.enabled_time = false;
+        view.playback.playhead = Tick(-100).into();
+        view
+    }
+
+    fn curve<const N: usize>(
+        doc: &mut TimelineDoc,
+        values: [(i64, f64); N],
+        mode: TangentMode,
+    ) -> (TrackId, [KeyId; N]) {
+        let mut curve = CurveTrack::default();
+        curve.smooth_mode = CurveSmoothMode::ContinuousAccel;
+        let keys = values.map(|(tick, value)| {
+            curve
+                .insert_key(CurveKey::new(
+                    Tick(tick),
+                    value,
+                    KeyTangent {
+                        interpolation: Interpolation::Linear,
+                        tangent_mode: mode,
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap()
+        });
+        (doc.add_track(None, TrackKind::Curve(curve)).unwrap(), keys)
+    }
+
+    fn down(view: &mut TimelineSession, doc: &mut TimelineDoc, x: f32) -> LeaseId {
+        let outcome = view
+            .handle_input(
+                doc,
+                TimelineInput::PointerDown {
+                    pointer_px: (x, 40.0),
+                    modifiers: Modifiers::default(),
+                    button: PointerButton::Primary,
+                },
+            )
+            .unwrap();
+        let Some(LeaseEvent::Begun(lease)) = outcome.lease_event else {
+            panic!("expected curve drag")
+        };
+        lease
+    }
+
+    fn drag(view: &mut TimelineSession, doc: &mut TimelineDoc, x: f32) -> InputOutcome {
+        view.handle_input(
+            doc,
+            TimelineInput::PointerMove {
+                pointer_px: (x, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn active_times(doc: &TimelineDoc, track: TrackId) -> &[Tick] {
+        doc.resolve_curve_track(track, ReadView::ActivePreview)
+            .unwrap()
+            .samples()
+            .times()
+    }
+
+    #[test]
+    fn soft_drag_leaves_the_anchor_gap_stationary_and_excludes_weighted_keys_from_snap() {
+        let mut doc = TimelineDoc::new(DocId(101));
+        let (track, [a, _, _, b]) = curve(
+            &mut doc,
+            [(100, 0.0), (120, 0.0), (200, 0.0), (300, 0.0)],
+            TangentMode::Free,
+        );
+        let mut view = session();
+        view.selection.keys = vec![(track, a), (track, b)];
+        let hard = view.selection.clone();
+        view.snap_config = SnapConfig {
+            enabled_time: true,
+            snap_frame_grid: false,
+            snap_playhead: false,
+            time_radius_px: 3.0,
+            ..SnapConfig::default()
+        };
+        view.soft_selection = SoftSelectionConfig {
+            enabled: true,
+            radius_ticks: 40,
+            falloff: FalloffCurve::Linear,
+            ..SoftSelectionConfig::default()
+        };
+        let lease = down(&mut view, &mut doc, 100.0);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..16 {
+                for x in [122.0, 121.0] {
+                    assert_eq!(
+                        drag(&mut view, &mut doc, x).lease_event,
+                        Some(LeaseEvent::Updated(lease))
+                    );
+                    assert_eq!(view.overlay_input().snap_guides, []);
+                    assert_eq!(view.selection, hard);
+                }
+            }
+        });
+        assert_eq!(allocations.bytes_total, 0);
+        assert_eq!(allocations.count_total, 0);
+        assert_eq!(
+            active_times(&doc, track),
+            &[Tick(121), Tick(131), Tick(200), Tick(321)]
+        );
+        assert_eq!(
+            doc.curve_track(track).unwrap().times(),
+            &[Tick(100), Tick(120), Tick(200), Tick(300)]
+        );
+    }
+
+    #[test]
+    fn cross_track_soft_drag_rolls_back_the_full_projection_on_collision() {
+        let mut doc = TimelineDoc::new(DocId(102));
+        let (a, [hard, _]) = curve(&mut doc, [(100, 0.0), (110, 0.0)], TangentMode::Free);
+        let (b, _) = curve(&mut doc, [(110, 0.0), (130, 0.0)], TangentMode::Free);
+        let mut view = session();
+        view.selection.keys.push((a, hard));
+        view.selection.tracks.push(b);
+        view.key_collision_policy = KeyCollisionPolicy::Reject;
+        view.soft_selection = SoftSelectionConfig {
+            enabled: true,
+            radius_ticks: 20,
+            falloff: FalloffCurve::Constant,
+            scope: SoftSelectionScope::AcrossSelectedTracks,
+        };
+        let selection = view.selection.clone();
+        down(&mut view, &mut doc, 100.0);
+        drag(&mut view, &mut doc, 110.0);
+        assert_eq!(active_times(&doc, a), &[Tick(110), Tick(120)]);
+        assert_eq!(active_times(&doc, b), &[Tick(120), Tick(130)]);
+        let version = doc.preview_seq();
+        drag(&mut view, &mut doc, 120.0);
+        assert_eq!(doc.preview_seq(), version);
+        assert_eq!(active_times(&doc, a), &[Tick(110), Tick(120)]);
+        assert_eq!(active_times(&doc, b), &[Tick(120), Tick(130)]);
+        assert_eq!(view.selection, selection);
+        assert_eq!(doc.curve_track(a).unwrap().times(), &[Tick(100), Tick(110)]);
+        assert_eq!(doc.curve_track(b).unwrap().times(), &[Tick(110), Tick(130)]);
+        drag(&mut view, &mut doc, 115.0);
+        assert_eq!(active_times(&doc, b), &[Tick(125), Tick(130)]);
+    }
+
+    #[test]
+    fn budgeted_blank_tick_scrub_commits_one_history_step_and_cancels_cleanly() {
+        let mut doc = TimelineDoc::new(DocId(103));
+        let (a, ids) = curve(&mut doc, [(20, 0.0), (80, 12.0)], TangentMode::Auto);
+        let (b, _) = curve(&mut doc, [(10, -8.0), (90, 0.0)], TangentMode::AutoClamped);
+        let tracks = [a, b];
+        let mut view = session();
+        let mut history = HistoryStack::default();
+        let base = (doc.history_head(), doc.publish_rev());
+        let lease = view
+            .begin_breakdown_scrub(&mut doc, &tracks, Tick(50), None)
+            .unwrap();
+        assert_eq!(view.read_view(), ReadView::Preview(lease));
+        assert_eq!(active_times(&doc, a), &[Tick(20), Tick(80)]);
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..16 {
+                for factor in [-0.5, 0.25, 1.5] {
+                    assert!(view.update_breakdown_scrub(&mut doc, factor).unwrap());
+                }
+            }
+        });
+        assert_eq!(allocations.bytes_total, 0);
+        assert_eq!(allocations.count_total, 0);
+        assert_eq!(active_times(&doc, a), &[Tick(20), Tick(50), Tick(80)]);
+        let sample = |doc: &TimelineDoc, track, read_view| {
+            evaluate_curve_at_view(doc, track, read_view, Tick(50).into(), None)
+                .unwrap()
+                .to_bits()
+        };
+        assert_eq!(sample(&doc, a, ReadView::ActivePreview), 18.0_f64.to_bits());
+        assert_eq!(sample(&doc, b, ReadView::ActivePreview), 4.0_f64.to_bits());
+        assert_eq!(sample(&doc, a, ReadView::Committed), 6.0_f64.to_bits());
+        assert_eq!((doc.history_head(), doc.publish_rev()), base);
+
+        let planned = plan_breakdown_tween(&doc, &tracks, Tick(50), 1.5, None)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        let proposal = view.commit_breakdown_scrub(&mut doc).unwrap().unwrap();
+        for edit in &proposal.curves {
+            assert_eq!(edit.inserted_keys.len(), 1);
+            assert_eq!(edit.inserted_keys[0].tick, Tick(50));
+            assert_eq!(edit.keys.len(), 2);
+            assert!(
+                edit.survivor_map
+                    .iter()
+                    .all(|&(src, dst)| src == dst && src.generation() != 0)
+            );
+            let planned_track = planned
+                .forward_ops
+                .iter()
+                .find_map(|op| match op {
+                    EditOp::ReplaceCurveRange { track, keys, .. } if *track == edit.track => {
+                        Some(keys)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for &(id, key) in planned_track {
+                if let Some(id) = id {
+                    assert!(edit.keys.contains(&(id, key)));
+                } else {
+                    assert_eq!(edit.inserted_keys, [key]);
+                }
+            }
+        }
+        assert_eq!(doc.preview().active_lease(), None);
+        let delta = delta_from_commit_proposal(&doc, &proposal).unwrap();
+        let applied = apply_delta(&mut doc, &delta).unwrap();
+        view.accept_commit(&doc, &proposal, &applied.receipt)
+            .unwrap();
+        history.record(applied, "Breakdown");
+        assert_eq!(doc.history_head().0, base.0.0 + 1);
+        let committed = doc.curve_track(a).unwrap();
+        let inserted = committed.dense_to_key()[1];
+        assert_ne!(inserted.generation(), 0);
+        assert_eq!(committed.dense_to_key(), &[ids[0], inserted, ids[1]]);
+        assert_eq!(history.undo_label(), Some("Breakdown"));
+        history.undo(&mut doc).unwrap().unwrap();
+        assert_eq!(history.undo_label(), None);
+        assert_eq!(doc.curve_track(a).unwrap().dense_to_key(), &ids);
+        assert_eq!(doc.curve_track(b).unwrap().times(), &[Tick(10), Tick(90)]);
+
+        let undone = (doc.history_head(), doc.publish_rev());
+        view.begin_breakdown_scrub(&mut doc, &tracks, Tick(50), None)
+            .unwrap();
+        view.update_breakdown_scrub(&mut doc, -0.5).unwrap();
+        assert!(view.cancel_breakdown_scrub(&mut doc).unwrap());
+        assert_eq!((doc.history_head(), doc.publish_rev()), undone);
+        assert_eq!(active_times(&doc, a), &[Tick(20), Tick(80)]);
+        assert_eq!(sample(&doc, a, ReadView::ActivePreview), 6.0_f64.to_bits());
+        assert_eq!(history.redo_label(), Some("Breakdown"));
+        history.redo(&mut doc).unwrap().unwrap();
+        assert_eq!(
+            doc.curve_track(a).unwrap().dense_to_key(),
+            &[ids[0], inserted, ids[1]]
+        );
+        assert_eq!(sample(&doc, b, ReadView::Committed), 4.0_f64.to_bits());
+    }
+
+    #[test]
+    fn breakdown_rejection_preserves_the_previous_preview_on_all_tracks() {
+        let mut doc = TimelineDoc::new(DocId(104));
+        let (a, _) = curve(
+            &mut doc,
+            [(20, 0.0), (50, 9.0), (80, 8.0)],
+            TangentMode::Free,
+        );
+        let (b, _) = curve(
+            &mut doc,
+            [(20, 0.0), (80, f64::MAX / 4.0)],
+            TangentMode::Free,
+        );
+        let mut view = session();
+        view.begin_breakdown_scrub(&mut doc, &[a, b], Tick(50), Some(TangentMode::Free))
+            .unwrap();
+        view.update_breakdown_scrub(&mut doc, 0.5).unwrap();
+        let version = doc.preview_seq();
+        assert!(matches!(
+            view.update_breakdown_scrub(&mut doc, 8.0),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
+        assert_eq!(doc.preview_seq(), version);
+        let proposal = view.commit_breakdown_scrub(&mut doc).unwrap().unwrap();
+        assert_eq!(proposal.curves[0].inserted_keys.as_slice(), []);
+        assert_eq!(
+            proposal.curves[0].keys[1].1.value.to_bits(),
+            4.0_f64.to_bits()
+        );
+        assert_eq!(
+            proposal.curves[1].inserted_keys[0].value.to_bits(),
+            (f64::MAX / 8.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn preview_only_knots_remain_unselected_in_following_views() {
+        let mut doc = TimelineDoc::new(DocId(105));
+        let (track, _) = curve(&mut doc, [(20, 0.0), (80, 8.0)], TangentMode::Free);
+        let mut owner = session();
+        owner
+            .begin_breakdown_scrub(&mut doc, &[track], Tick(50), None)
+            .unwrap();
+        owner.update_breakdown_scrub(&mut doc, 0.75).unwrap();
+
+        let mut peer = session();
+        peer.id = SessionId(2);
+        peer.follow_active_preview = true;
+        drag(&mut peer, &mut doc, 50.0);
+        assert!(matches!(
+            peer.hit_test(&doc, (50.0, 40.0)),
+            HitTarget::Key { .. }
+        ));
+        assert_eq!(peer.overlay_input().hovered_key, None);
+        let click = |x, y| TimelineInput::PointerDown {
+            pointer_px: (x, y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::default(),
+        };
+        peer.handle_input(&mut doc, click(50.0, 40.0)).unwrap();
+        assert_eq!(peer.selection.keys, []);
+
+        peer.handle_input(&mut doc, click(35.0, 35.0)).unwrap();
+        peer.handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: (65.0, 45.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+        assert!(peer.overlay_input().selection_rect.is_some());
+        assert_eq!(peer.selection.keys, []);
+        assert!(owner.cancel_breakdown_scrub(&mut doc).unwrap());
+        assert_eq!(peer.selection.keys, []);
+    }
+
+    #[test]
+    fn invalidated_breakdown_update_and_commit_release_only_the_local_gesture() {
+        let mut doc = TimelineDoc::new(DocId(106));
+        let (track, _) = curve(&mut doc, [(20, 0.0), (80, 8.0)], TangentMode::Free);
+        let mut view = session();
+        for commit in [false, true] {
+            let old = view
+                .begin_breakdown_scrub(&mut doc, &[track], Tick(50), None)
+                .unwrap();
+            view.update_breakdown_scrub(&mut doc, 0.5).unwrap();
+            assert!(doc.cancel_lease(old).unwrap());
+            let peer = doc
+                .begin_lease(SessionId(2), &[track], KeyCollisionPolicy::Reject)
+                .unwrap();
+            let result = if commit {
+                view.commit_breakdown_scrub(&mut doc).map(|_| ())
+            } else {
+                view.update_breakdown_scrub(&mut doc, 0.25).map(|_| ())
+            };
+            assert_eq!(result, Err(CoreError::InvalidLease { lease: old }));
+            assert_eq!(view.read_view(), ReadView::Committed);
+            assert_eq!(doc.preview().active_lease(), Some(peer));
+            assert!(doc.cancel_lease(peer).unwrap());
+        }
+    }
 }
