@@ -1,6 +1,6 @@
 # Dopesheet Benchmark Suite (`dopesheet-bench`)
 
-`crates/dopesheet-bench` is a non-published workspace crate housing 5 Criterion benchmark suites (116 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
+`crates/dopesheet-bench` is a non-published workspace crate housing 5 Criterion benchmark suites (117 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
 
 ## Reproducing Benchmarks
 
@@ -39,6 +39,11 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `eval/batch_curves/compiled_shared_64_tracks/16384` | `443.6 µs` | **`6.99 µs`** | **63.4×** | Ownership-first `CompiledCurveBatch`: unique-track dedup, 64 B cache-line `CachedSpan`, 16 B L1-tiled writes, skip-`base` copy (`2.34 Gelem/s`, `0 B`) |
 | `eval/batch_curves/compiled_unsorted_multi_writer/16384` (32,768 reqs) | `7.73 ms` | **`17.73 µs`** | **436×** | `CompiledCurveBatch` dedup + 16 B L1-tiled blend scatter (`1.85 Gelem/s`, `0 B` alloc; uncompiled `evaluate_curves_batch`: `15.14 ms -> 454 µs`) |
 | `eval/batch_curves/compiled_unique_1to1/16384` (16,384 distinct tracks) | `1.26 ms` | **`161.1 µs`** | **7.8×** | 64 B `CachedSpan` eliminates 4-level pointer chase across 36 MB track arenas (`101.7 Melem/s`, `9.8 ns/ch`, `0 ULP` exact, `0 B`) |
+| `time/time_sig_map/beat_bar_roundtrip/512` | `630.1 ns` | **`75.5 ns`** | **8.4×** | Precomputed `f64`/split prefixes + hardware `i64` Euclidean div + dyadic fast path (`musical_variable_ramp`: `27.7 -> 13.4 µs`) |
+| `view/m4_envelope_pyramid/cold_build_full_range/100000` | `7.47 ms` | **`593.8 µs`** | **12.6×** | Unclipped leaf-range accumulator + Bernstein convex-hull / handle-contraction zero-root fast path (`168.4 M keys/s`) |
+| `storage/serde_and_otio/otio_export_json/250` | `23.93 ms` | **`997.4 µs`** | **24.0×** | Zero-DOM typed `Serialize` structs + exact canonical-rate integer-frame fast path + `O(1)` pre-indexed marker scopes |
+| `transaction/apply_undo_redo/single_key_apply_undo_redo_on_100k_studio_doc` | `O(doc)` | **`2.23 µs`** | **O(dirty)** | Lazy copy-on-write track-local overlay + untouched key-track & arena elision in `Staging` (`200-clip ripple`: `141.3 -> 84.6 µs`) |
+| `eval/rotation/quat_squad_1000_keys_cursor` | `477.1 ns` | **`157.0 ns`** | **3.0×** | Hardware `sqrt` replacing `hypot` in `quat_log`/`quat_exp`, shared interior-edge `log` reuse, single `quat_dot` Slerp |
 
 ### 1. Time, Musical Maps & Adaptive Ruler (`time_and_ruler`)
 
@@ -53,13 +58,13 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `time/tempo_map/constant_beat_tick_roundtrip/1000` | `52.75 ns` | — |
 | `time/tempo_map/linear_ramp_beat_tick_roundtrip/1000` | `68.37 ns` | — |
 | `time/tempo_map/linear_ramp_snap_16th/1000` | `71.66 ns` | — |
-| `time/time_sig_map/beat_bar_roundtrip/8` | `258.76 ns` | — |
-| `time/time_sig_map/beat_bar_roundtrip/64` | `356.22 ns` | — |
-| `time/time_sig_map/beat_bar_roundtrip/512` | `630.08 ns` | — |
+| `time/time_sig_map/beat_bar_roundtrip/8` | `53.49 ns` | — |
+| `time/time_sig_map/beat_bar_roundtrip/64` | `61.81 ns` | — |
+| `time/time_sig_map/beat_bar_roundtrip/512` | `75.46 ns` | — |
 | `time/ruler_solver_1440px/seconds` | `6.05 µs` | `16.71 Melem/s` |
 | `time/ruler_solver_1440px/frames` | `9.60 µs` | `15.62 Melem/s` |
 | `time/ruler_solver_1440px/smpte_2997df` | `7.37 µs` | `20.35 Melem/s` |
-| `time/ruler_solver_1440px/musical_variable_ramp` | `27.71 µs` | `4.15 Melem/s` |
+| `time/ruler_solver_1440px/musical_variable_ramp` | `13.41 µs` | `8.58 Melem/s` |
 
 ### 2. Curve Math, Tangent Solvers & Rotation Manifolds (`curve_math`)
 
@@ -81,10 +86,10 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `curve/recalc_tangents/auto_clamped_local/100000` | `1.51 ms` | `66.0 Melem/s` (`758 µs` / `131.9 Melem/s` P-core) |
 | `curve/recalc_tangents/auto_smooth_c2_open/100000` | `5.26 ms` | `19.0 Melem/s` (`2.11 ms` / `47.4 Melem/s` P-core) |
 | `curve/subdivision_and_bounds/insert_breakdown_crossed_cubic` | `70.97 ns` | — |
-| `curve/subdivision_and_bounds/span_value_bounds_cubic` | `34.70 ns` | — |
+| `curve/subdivision_and_bounds/span_value_bounds_cubic` | `0.37 ns` | Convex-hull fast path (`34.7 ns` overshoot fallback) |
 | `curve/subdivision_and_bounds/cubic_inflections_and_split` | `29.17 ns` | — |
 | `curve/rotation_manifolds/quat_slerp` | `20.83 ns` | — |
-| `curve/rotation_manifolds/quat_squad_edge` | `337.25 ns` | — |
+| `curve/rotation_manifolds/quat_squad_edge` | `225.04 ns` | — |
 | `curve/rotation_manifolds/euler_quat_roundtrip_zyx` | `33.68 ns` | — |
 | `curve/rotation_manifolds/euler_unroll_1000_keys` | `1.93 µs` | `519.1 Melem/s` |
 
@@ -125,7 +130,7 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `eval/events/point_markers_full_advance_rev/10000` | `45.51 µs` | `219.7 Melem/s` |
 | `eval/events/discrete_and_markers_5_laps` | `385.44 µs` | `12.97 Melem/s` |
 | `eval/events/warped_clip_turning_point_200_markers` | `80.98 µs` | `123.5 Melem/s` (`47.9 µs` P-core, **247–418×** faster) |
-| `eval/rotation/quat_squad_1000_keys_cursor` | `217.9 ns` | — |
+| `eval/rotation/quat_squad_1000_keys_cursor` | `156.95 ns` | — |
 | `eval/rotation/euler_group_to_quat_1000_keys_cursor` | `41.38 ns` | — |
 
 ### 4. NLE Solvers, Atomic History & Persistence (`nle_and_storage`)
@@ -141,24 +146,25 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `nle/solvers/ripple_plan_autosplit/100` | `36.37 µs` | `5.50 Melem/s` |
 | `nle/solvers/ripple_feasibility_autosplit/500` | `191.5 µs` | `5.22 Melem/s` (**1,531×** faster) |
 | `nle/solvers/ripple_plan_autosplit/500` | `268.0 µs` | `3.73 Melem/s` (**2.0×** faster) |
-| `transaction/apply_undo_redo/single_key_apply_undo_redo_on_1k_curve` | `19.11 µs` | — |
-| `transaction/apply_undo_redo/nle_ripple_commit_undo_redo_200_clips` | `141.3 µs` | — |
+| `transaction/apply_undo_redo/single_key_apply_undo_redo_on_1k_curve` | `9.54 µs` | — |
+| `transaction/apply_undo_redo/single_key_apply_undo_redo_on_100k_studio_doc` | `2.23 µs` | `O(dirty)` CoW overlay (zero clone of 100k mocap) |
+| `transaction/apply_undo_redo/nle_ripple_commit_undo_redo_200_clips` | `84.62 µs` | — |
 | `storage/serde_and_otio/serde_json_serialize/1000` | `402.4 µs` | `530.5 MiB/s` |
 | `storage/serde_and_otio/serde_json_validated_deserialize/1000` | `704.6 µs` | `302.9 MiB/s` |
 | `storage/serde_and_otio/serde_json_serialize/10000` | `7.16 ms` | `297.6 MiB/s` |
 | `storage/serde_and_otio/serde_json_validated_deserialize/10000` | `3.89 ms` | `547.2 MiB/s` |
-| `storage/serde_and_otio/otio_export_json/50` | `1.75 ms` | `28.6 Kelem/s` |
+| `storage/serde_and_otio/otio_export_json/50` | `211.3 µs` | `236.7 Kelem/s` |
 | `storage/serde_and_otio/otio_import_json/50` | `1.58 ms` | `31.6 Kelem/s` |
-| `storage/serde_and_otio/otio_export_json/250` | `23.93 ms` | `10.4 Kelem/s` |
+| `storage/serde_and_otio/otio_export_json/250` | `997.4 µs` | `250.7 Kelem/s` (**24.0×** faster) |
 | `storage/serde_and_otio/otio_import_json/250` | `6.20 ms` | `40.4 Kelem/s` |
 
 ### 5. View Snapshot, M4 Envelopes & Live Interaction (`view_and_interaction`)
 
 | Benchmark | Median | Notes |
 |---|---:|---|
-| `view/m4_envelope_pyramid/cold_build_full_range/10000` | `452.5 µs` | `22.10 Melem/s` |
+| `view/m4_envelope_pyramid/cold_build_full_range/10000` | `30.68 µs` | `326.0 Melem/s` (**14.8×** faster) |
 | `view/m4_envelope_pyramid/warm_cached_10pct_window/10000` | `4.63 µs` | `2.16 Gelem/s` |
-| `view/m4_envelope_pyramid/cold_build_full_range/100000` | `7.47 ms` | `13.39 Melem/s` |
+| `view/m4_envelope_pyramid/cold_build_full_range/100000` | `593.8 µs` | `168.4 Melem/s` (**12.6×** faster) |
 | `view/m4_envelope_pyramid/warm_cached_10pct_window/100000` | `7.61 µs` | `13.14 Gelem/s` |
 | `view/build_view_snapshot/studio_100k_split_10s_m4_pan` | `3.63 ms` | `1.34 ms` P-core (`644 µs` in live 1440×900 WGPU studio), `0 B` alloc |
 | `view/build_view_snapshot/studio_100k_split_1s_m4_zoom` | `599.6 µs` | `545 µs` P-core (**8.5×** faster), `0 B` alloc |
