@@ -1,0 +1,55 @@
+---
+status: accepted
+date: 2026-12-09
+---
+
+# ADR-0008 — C99 FFI and WASM ABI Boundaries
+
+## Context and Problem Statement
+
+Native hosts need to load and edit `.dsbin` documents and sample tracks through a stable C ABI. Browser hosts need to retain rendered timeline snapshots across frames. The core owns canonical documents and reusable evaluation and projection buffers. Each adapter needs a lifetime contract suited to its host's memory model.
+
+## Decision Drivers
+
+- Keep the core renderer-agnostic and preserve its prohibition on unsafe code.
+- Reuse core document validation, compiled batch binding, and snapshot projection.
+- Allow allocation-free batch evaluation after compilation and safe reuse of browser snapshot buffers.
+- Give hosts explicit ownership, buffer extents, and error reporting across each boundary.
+
+## Considered Options
+
+- A blanket C binding over Rust internals and allocation layouts.
+- A narrow C99 ABI with opaque handles and an independent WASM snapshot boundary that copies into JavaScript-owned storage.
+- A WASM snapshot API returning borrowed typed-array views into linear memory.
+
+## Decision Outcome
+
+Use the narrow native ABI and JavaScript-owned snapshots. The native adapter owns the pointer operations and relies on core for document validation and evaluation. A browser adapter can reuse core projection storage while each published snapshot resides in memory the JavaScript host owns.
+
+### Native C99 ownership and validity
+
+[`dopesheet.h`](../../crates/dopesheet-ffi/include/dopesheet.h) defines the versioned ABI. Status codes use `int32_t`, time uses `int64_t` ticks, and array lengths use `size_t`. Tracks use an index and generation together. The document, curve batch, and quaternion batch are opaque handles.
+
+Every non-null handle from `ds_doc_new`, `ds_doc_decode_dsbin`, or a batch compile function transfers to the caller. The caller releases it at most once with the matching `ds_*_free`. The free functions accept `NULL` as a no-op. Using a freed, dangling, or forged pointer is caller undefined behavior. An encoded byte buffer has a separate lifetime. Release it with `ds_bytes_free` using the original pointer and exact length.
+
+The caller supplies correctly aligned pointers to live storage covering the specified ranges, with initialized input and writable output. The caller keeps that storage valid for the duration of the call. A document can be used concurrently for read-only calls, including batch compilation and evaluation, while no thread mutates or frees it. Each batch has mutable span caches. Its caller must externally serialize all uses of that batch, including destruction. Successful document mutations invalidate batches through the core publication identity. A decoded document receives a fresh runtime identity even when its persisted document ID matches.
+
+The batch input and output ranges must be entirely disjoint or start at exactly the same address. The adapter checks addresses and byte extents before forming Rust slices and returns `DS_STATUS_INVALID_ARGUMENT` for partial overlap. In-place evaluation uses a single mutable view of caller storage. Scalar evaluation copies the active base slots into batch-owned scratch before applying writes. Quaternion evaluation applies writes directly to the initialized slots. Disjoint outputs can be uninitialized on entry. Scalar writes are staged in scratch and copied into the output. For quaternions, the adapter seeds the output via a raw copy before creating the mutable slice. Evaluation uses the allocation made at compilation and preserves base values in unused slots.
+
+### C99 error and panic reporting
+
+Each C entry point catches unwinding Rust panics with `catch_unwind` when built with `panic = "unwind"`. Status-returning calls report `DS_STATUS_INTERNAL_PANIC`. Constructors returning a direct pointer return `NULL`, the ABI version query returns zero, and void calls report the error through the thread-local message. The error getter always returns a non-null NUL-terminated UTF-8 string, including an empty string when no error is recorded. Its pointer is valid until the next `ds_*` call on the same thread. The getter leaves the message available for repeated queries.
+
+The caller remains responsible for pointer validity, lifetimes, aliasing, and thread exclusivity. The adapter can detect null pointers, numeric range errors, and partial overlap. A non-null address alone carries no evidence that an allocation exists. Panic containment leaves the state affected by an unexpected panic unspecified. `panic = "abort"` and allocation failures that abort remain process-level events.
+
+### WASM snapshot ownership
+
+The WASM adapter keeps `TimelineViewSnapshot` and its projection scratch inside the module. JavaScript allocates and reuses typed arrays backed by its own `ArrayBuffer` storage. For each snapshot, the adapter checks destination capacities, copies the initialized projected fields into those arrays, and reports the written counts and snapshot identity. JavaScript renders the written ranges and may retain them across later module calls and WASM memory growth. A retained snapshot's contents remain valid until JavaScript overwrites or reuses its buffers.
+
+Keep any temporary view into linear memory inside the synchronous copy and obtain it after operations that may grow memory. Module growth can detach old views, and the next projection can reuse Rust's scratch storage. Carry ticks and 64-bit identities losslessly if exposed to JavaScript. Positions projected into screen space can use floating-point typed arrays.
+
+## Consequences
+
+- The C ABI can evolve through explicit versioning without exposing Rust layouts or the allocator to hosts.
+- The scalar batch owns scratch sized at compilation. Browser projection adds a copy at the snapshot boundary. Host-owned outputs have independent lifetimes and can be reused to amortize allocations.
+- The C99 smoke test compiles against the public header and runs against the built shared library. It exercises archive validation, in-place and disjoint buffers, overlap rejection, and staleness after a committed edit.

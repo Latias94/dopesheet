@@ -1,0 +1,210 @@
+#ifndef DOPESHEET_H
+#define DOPESHEET_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Ownership and pointer validity
+ *
+ * A successful ds_doc_new, ds_doc_decode_dsbin or ds_*_batch_compile transfers
+ * ownership of a live handle to the caller. Release it at most once with its
+ * matching ds_*_free. Passing a freed, dangling or forged handle is undefined
+ * behavior. All ds_*_free functions accept NULL as a no-op.
+ *
+ * Every supplied pointer must be correctly aligned and valid for the full
+ * indicated range in a single live allocation. Inputs must be initialized and
+ * readable. Outputs must be writable and may be uninitialized. Keep the memory
+ * valid throughout the call. Writable ranges must be disjoint from all other
+ * arguments, except for the exact in-place batch mode described below.
+ * NULL is permitted for empty input and batch arrays, optional limits and free
+ * calls. Other required pointers produce DS_STATUS_NULL_POINTER when NULL.
+ * Status functions write result slots only on success. Batch evaluation writes
+ * to its output buffer as described below.
+ *
+ * Concurrency
+ *
+ * Threads may share a DsDoc for concurrent read-only calls, including batch
+ * compilation and evaluation, while no thread mutates or frees it. Mutating
+ * or freeing a document requires exclusive access. Each batch holds mutable
+ * span caches. Serialize all calls using the same DsCurveBatch or DsQuatBatch,
+ * including destruction, through external synchronization.
+ *
+ * Panics
+ *
+ * With panic = "unwind", the library catches unwinding Rust panics and sets
+ * the thread-local error. Status functions return DS_STATUS_INTERNAL_PANIC.
+ * ds_doc_new returns NULL, ds_abi_version returns 0, and void functions report
+ * the error through ds_last_error. Output from an evaluation that panics may
+ * be incomplete. OOM aborts and builds with panic = "abort" can terminate the
+ * process. Null and range checks cannot establish pointer validity or catch UB.
+ */
+
+typedef struct DsDoc DsDoc;
+typedef struct DsCurveBatch DsCurveBatch;
+typedef struct DsQuatBatch DsQuatBatch;
+
+typedef int32_t DsStatus;
+enum {
+    DS_STATUS_OK = 0,
+    DS_STATUS_NULL_POINTER = 1,
+    DS_STATUS_INVALID_ARGUMENT = 2,
+    DS_STATUS_OUT_OF_RANGE = 3,
+    DS_STATUS_INVALID_DATA = 4,
+    DS_STATUS_CAPACITY_EXCEEDED = 5,
+    DS_STATUS_STALE_DOCUMENT = 6,
+    DS_STATUS_INTERNAL_PANIC = 99
+};
+
+/*
+ * Unknown track IDs and unrepresentable slot indices return OUT_OF_RANGE.
+ * Invalid tags, values, and track kinds return INVALID_ARGUMENT. Invalid
+ * archives return INVALID_DATA. Decode budgets and batch output lengths can
+ * produce CAPACITY_EXCEEDED.
+ */
+
+#define DS_ABI_VERSION UINT32_C(1)
+
+/* IDs encode the arena index and generation. Pass them back unchanged. */
+typedef struct DsTrackId {
+    uint32_t index;
+    uint32_t generation;
+} DsTrackId;
+
+enum {
+    DS_CURVE_INTERP_CONSTANT = 0,
+    DS_CURVE_INTERP_LINEAR = 1,
+    DS_CURVE_INTERP_CUBIC_BEZIER = 2
+};
+
+enum {
+    DS_QUAT_INTERP_CONSTANT = 0,
+    DS_QUAT_INTERP_SLERP = 1,
+    DS_QUAT_INTERP_SQUAD = 2,
+    DS_QUAT_INTERP_CUBIC_HERMITE = 3
+};
+
+enum {
+    DS_CURVE_BLEND_OVERRIDE = 0,
+    DS_CURVE_BLEND_ADDITIVE = 1
+};
+
+enum {
+    DS_QUAT_BLEND_OVERRIDE = 0,
+    DS_QUAT_BLEND_SLERP = 1
+};
+
+/* Custom decode limits apply literally, including zero. Pass NULL for defaults. */
+typedef struct DsDecodeLimits {
+    size_t max_input_bytes;
+    size_t max_tracks;
+    size_t max_total_keys;
+    size_t max_total_clips;
+    size_t max_total_markers;
+    size_t max_modifiers_per_track;
+    size_t max_string_bytes;
+    size_t max_peak_memory_bytes;
+    uint64_t max_validation_work_units;
+} DsDecodeLimits;
+
+typedef struct DsCurveEvalRequest {
+    DsTrackId track;
+    size_t slot;
+    double weight;
+    uint8_t blend;
+} DsCurveEvalRequest;
+
+typedef struct DsQuatEvalRequest {
+    DsTrackId track;
+    size_t slot;
+    double weight;
+    uint8_t blend;
+} DsQuatEvalRequest;
+
+uint32_t ds_abi_version(void);
+
+/*
+ * Returns a non-NULL, NUL-terminated UTF-8 string for the calling thread.
+ * The string is "" when no error is recorded. Use or copy it before the next
+ * ds_* call on this thread. This getter leaves the error recorded. All other
+ * ds_* calls clear the preceding error and record a new one on failure.
+ */
+const char *ds_last_error(void);
+void ds_clear_last_error(void);
+
+/* Returns NULL on failure. */
+DsDoc *ds_doc_new(uint64_t doc_id);
+DsStatus ds_doc_decode_dsbin(const uint8_t *bytes, size_t len,
+                             const DsDecodeLimits *limits_or_null, DsDoc **out_doc);
+/*
+ * On success, release *out_bytes at most once with ds_bytes_free using exactly
+ * the original pointer and *out_len. The buffer is independent of the document.
+ */
+DsStatus ds_doc_encode_dsbin(const DsDoc *doc, uint8_t **out_bytes, size_t *out_len);
+void ds_bytes_free(uint8_t *bytes, size_t len);
+void ds_doc_free(DsDoc *doc);
+
+DsStatus ds_doc_id(const DsDoc *doc, uint64_t *out_doc_id);
+DsStatus ds_doc_track_count(const DsDoc *doc, size_t *out_count);
+DsStatus ds_doc_add_curve_track(DsDoc *doc, double default_value, DsTrackId *out_track);
+
+/*
+ * Key insertion and evaluation use signed ticks in the document's timebase.
+ * Newly created documents use 705,600,000 ticks per second. Interpolation
+ * applies to the outgoing span. Scalar keys use the default tangents.
+ */
+DsStatus ds_doc_insert_curve_key(DsDoc *doc, DsTrackId track, int64_t tick,
+                                 double value, uint8_t interp);
+DsStatus ds_doc_add_quat_track(DsDoc *doc, DsTrackId *out_track);
+/* The input is normalized on insertion. Cubic Hermite keys have zero derivatives. */
+DsStatus ds_doc_insert_quat_key(DsDoc *doc, DsTrackId track, int64_t tick,
+                                const double quat_xyzw[4], uint8_t interp);
+
+DsStatus ds_eval_curve_at(const DsDoc *doc, DsTrackId track, int64_t tick,
+                          double *out_value);
+DsStatus ds_eval_quat_at(const DsDoc *doc, DsTrackId track, int64_t tick,
+                         double out_xyzw[4]);
+
+/*
+ * Compilation copies reqs. A batch is bound to the document instance and
+ * committed state used at compilation. Recompile after a successful mutation
+ * or when switching to another document, including a reload with the same ID.
+ * Evaluation with a different instance or committed state returns
+ * DS_STATUS_STALE_DOCUMENT. Each request uses a zero-based slot. Evaluation
+ * requires at least one slot beyond the largest requested index and preserves
+ * base values in slots with no contributing writes. Weights must be finite.
+ * Requests targeting the same slot are applied in request order.
+ *
+ * Both eval functions support disjoint base_values and out_values or exact
+ * address equality for in-place evaluation. In-place storage must be writable.
+ * Any partial overlap returns DS_STATUS_INVALID_ARGUMENT before writing. The
+ * disjoint output may be uninitialized. NULL arrays are accepted with zero
+ * slots, and NULL reqs are accepted with zero requests.
+ */
+DsStatus ds_curve_batch_compile(const DsDoc *doc, const DsCurveEvalRequest *reqs,
+                                 size_t req_len, DsCurveBatch **out_batch);
+DsStatus ds_curve_batch_eval(DsCurveBatch *batch, const DsDoc *doc, int64_t tick,
+                              const double *base_values, double *out_values, size_t slot_len);
+void ds_curve_batch_free(DsCurveBatch *batch);
+
+/*
+ * Each quaternion slot contains four consecutive doubles in x, y, z, w order.
+ * slot_len counts quaternions, so each buffer is 4 * slot_len doubles long.
+ * Quaternion weights are clamped to [0, 1]. Supply unit base quaternions in
+ * slots that are read by a slerp blend.
+ */
+DsStatus ds_quat_batch_compile(const DsDoc *doc, const DsQuatEvalRequest *reqs,
+                                size_t req_len, DsQuatBatch **out_batch);
+DsStatus ds_quat_batch_eval(DsQuatBatch *batch, const DsDoc *doc, int64_t tick,
+                             const double *base_values, double *out_values, size_t slot_len);
+void ds_quat_batch_free(DsQuatBatch *batch);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DOPESHEET_H */
