@@ -2,11 +2,12 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
 use crate::curve::{
-    Interpolation, KeyTangent, correct_bezpart_span, span_value_bounds_subinterval,
+    CubicValue, Interpolation, KeyTangent, bezier_parameter_at_real, eval_easing,
+    monotone_span_handles, span_value_bounds_subinterval,
 };
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, TrackId};
-use crate::model::{Clip, ClipTimeWarp, CurveSamples, TimelineDoc};
+use crate::model::{Clip, ClipTimeWarp, CurveSamples, CurveTrack, TimelineDoc};
 use crate::time::{Tick, TickReal};
 
 use super::{
@@ -60,11 +61,13 @@ pub fn sample_warped_clip_events(
         return Ok(());
     }
 
-    let samples = match clip.time_warp {
+    let warp_curve = match clip.time_warp {
         ClipTimeWarp::Linear(_) => None,
-        ClipTimeWarp::Curve(curve) => Some(doc.curve_track(curve.track_id())?.samples()),
-    }
-    .filter(|samples| samples.times().len() > 1);
+        ClipTimeWarp::Curve(curve) => Some(doc.curve_track(curve.track_id())?),
+    };
+    let samples = warp_curve
+        .map(CurveTrack::samples)
+        .filter(|samples| samples.times().len() > 1);
     // A keyed curve is traversed in phase coordinates. Linear and segmentless
     // warps can stay in local coordinates and use the source map directly.
     let phase = samples.map_or(0, |_| i128::from(clip.warp_phase_offset.0));
@@ -72,6 +75,7 @@ pub fn sample_warped_clip_events(
         let pass = WarpPass {
             events: &events,
             clip,
+            warp_curve,
             phase,
             timeline_offset: i128::from(clip.start.0) + traversal.lap_offset(part.lap) - phase,
             lap: part.lap,
@@ -87,6 +91,7 @@ pub fn sample_warped_clip_events(
 struct WarpPass<'a, 'doc> {
     events: &'a EventTracks<'doc>,
     clip: &'doc Clip,
+    warp_curve: Option<&'doc CurveTrack>,
     phase: i128,
     timeline_offset: i128,
     lap: i64,
@@ -96,7 +101,7 @@ struct WarpPass<'a, 'doc> {
 impl WarpPass<'_, '_> {
     fn source_at(&self, time: TickReal) -> Result<TickReal> {
         let local = shift_time(time, -self.phase)?;
-        self.events.doc.clip_source_tick_at(self.clip.id, local)
+        self.clip.source_tick_at(local, self.warp_curve)
     }
 
     fn timeline_at(&self, time: TickReal) -> Result<TickReal> {
@@ -147,7 +152,7 @@ impl WarpPass<'_, '_> {
         if let Some(samples) = samples {
             self.advance_curve(range, samples, start, part.from_exclusive_loop_end, visit)
         } else {
-            self.continuous(
+            self.continuous_linear(
                 range.start,
                 range.end,
                 start,
@@ -209,6 +214,8 @@ impl WarpPass<'_, '_> {
             }
             let (mut time, mut source) = (from, start);
             if let Some(span) = span {
+                let mut u_cur = span.parameter_at(from);
+                let u_to = span.parameter_at(to);
                 let turns = turns::parameters(span);
                 for index in 0..turns.len() {
                     let u = if reverse {
@@ -222,19 +229,19 @@ impl WarpPass<'_, '_> {
                     }
                     let value = self.source_with_offset(span.value_at_parameter(u))?;
                     if self
-                        .continuous(time, phase, source, value, true, visit)?
+                        .continuous_span(span, u_cur, u, time, phase, source, value, true, visit)?
                         .is_break()
                     {
                         return Ok(ControlFlow::Break(()));
                     }
-                    (time, source) = (phase, value);
+                    (time, source, u_cur) = (phase, value, u);
                 }
-            }
-            if self
-                .continuous(time, to, source, end, end_closed, visit)?
-                .is_break()
-            {
-                return Ok(ControlFlow::Break(()));
+                if self
+                    .continuous_span(span, u_cur, u_to, time, to, source, end, end_closed, visit)?
+                    .is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
             if end_closed {
                 exact = self.source_at(to)?;
@@ -291,7 +298,9 @@ impl WarpPass<'_, '_> {
         }
     }
 
-    fn continuous(
+    /// Exact Q64.64 first-crossing solver for linear (non-curve) warps, warm-started
+    /// with an analytical `f64` estimate and a shrinking monotone departure cursor.
+    fn continuous_linear(
         &self,
         start: TickReal,
         end: TickReal,
@@ -309,26 +318,336 @@ impl WarpPass<'_, '_> {
             start_closed: false,
             end_closed,
         };
+        let increasing = source_start < source_end;
+        let forward = end >= start;
+        let total_src = source_end.diff_f64(source_start);
+        let mut cur_before = start;
         let time_at = |tick: Tick| {
-            let target = tick.into();
+            let target = TickReal::from_tick(tick);
             if target == source_end {
                 return self.timeline_at(end);
             }
-            // Bracket the first crossing in travel order on the fixed-point lattice.
-            let increasing = source_start < source_end;
-            let (mut before, mut after) = (start, end);
+            let is_before =
+                |src: TickReal| (increasing && src < target) || (!increasing && src > target);
+
+            let (mut before, mut after) = if total_src.is_finite() && total_src != 0.0 {
+                let frac = (target.diff_f64(source_start) / total_src).clamp(0.0, 1.0);
+                let est = interpolate_tick_real(start, end, frac);
+                let est = if forward {
+                    est.clamp(cur_before, end)
+                } else {
+                    est.clamp(end, cur_before)
+                };
+                let est_src = self.source_at(est)?;
+                if is_before(est_src) {
+                    let mut lo = est;
+                    let mut step: u128 = 1;
+                    let hi = loop {
+                        let cand = step_toward(est, end, step);
+                        if cand == end {
+                            break end;
+                        }
+                        let src = self.source_at(cand)?;
+                        if is_before(src) {
+                            lo = cand;
+                        } else {
+                            break cand;
+                        }
+                        step = step.saturating_mul(2);
+                    };
+                    (lo, hi)
+                } else {
+                    let mut hi = est;
+                    let mut step: u128 = 1;
+                    let lo = loop {
+                        let cand = step_toward(est, cur_before, step);
+                        if cand == cur_before {
+                            break cur_before;
+                        }
+                        let src = self.source_at(cand)?;
+                        if is_before(src) {
+                            break cand;
+                        }
+                        hi = cand;
+                        step = step.saturating_mul(2);
+                    };
+                    (lo, hi)
+                }
+            } else {
+                (cur_before, end)
+            };
+
             while before.0.abs_diff(after.0) > 1 {
                 let mid = TickReal(before.0.midpoint(after.0));
                 let source = self.source_at(mid)?;
-                if (increasing && source < target) || (!increasing && source > target) {
+                if is_before(source) {
                     before = mid;
                 } else {
                     after = mid;
                 }
             }
+            cur_before = before;
             self.timeline_at(after)
         };
         self.events.advance(range, self.lap, time_at, visit)
+    }
+
+    /// Direct parameter-space inversion for a strictly monotone sub-piece `[u_start, u_end]`
+    /// of a single curve warp span. Avoids nested RTSAFE inside 95-step Q64.64 bisection
+    /// by inverting `y(u) = target_offset` directly in `u` and mapping `u -> x(u)` once.
+    #[allow(clippy::too_many_arguments, clippy::float_cmp)]
+    fn continuous_span(
+        &self,
+        span: WarpSpan<'_>,
+        u_start: f64,
+        u_end: f64,
+        start: TickReal,
+        end: TickReal,
+        source_start: TickReal,
+        source_end: TickReal,
+        end_closed: bool,
+        visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
+    ) -> VisitResult {
+        if source_start == source_end {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let range = DirectedRange {
+            start: source_start,
+            end: source_end,
+            start_closed: false,
+            end_closed,
+        };
+        let forward_time = end >= start;
+        let u_forward = u_end >= u_start;
+        let source_increasing = source_start < source_end;
+        // Whether increasing parameter `u` increases the curve value `y(u)`.
+        let val_increases_with_u = u_forward == source_increasing;
+
+        let ticks = span.right_tick.diff_i128(span.left_tick);
+        let ticks_f64 = ticks as f64;
+        let (cubic_value, time_a, time_b, linear_time) =
+            if span.left_tangent.interpolation == Interpolation::CubicBezier {
+                let (out, incoming) = span.handles();
+                let a = out.0 / ticks_f64;
+                let b = -incoming.0 / ticks_f64;
+                let linear = (a - 1.0 / 3.0).abs() < 1e-12 && (b - 1.0 / 3.0).abs() < 1e-12;
+                (
+                    CubicValue::new(span.left, span.right, out.1, incoming.1),
+                    a,
+                    b,
+                    linear,
+                )
+            } else {
+                (
+                    CubicValue::new(span.left, span.right, 0.0, 0.0),
+                    0.0,
+                    0.0,
+                    true,
+                )
+            };
+
+        let mut u_cursor = u_start;
+        let mut prev_phase = start;
+        let source_in = self.clip.source_in;
+
+        let time_at = |tick: Tick| {
+            let target = TickReal::from_tick(tick);
+            if target == source_end {
+                return self.timeline_at(end);
+            }
+            let target_offset = tick.diff_i128(source_in) as f64;
+            let (lo, hi) = if u_forward {
+                (u_cursor, u_end)
+            } else {
+                (u_end, u_cursor)
+            };
+
+            let u_sol = match span.left_tangent.interpolation {
+                Interpolation::Constant => u_end,
+                Interpolation::Linear => {
+                    let delta = span.right - span.left;
+                    if delta.is_finite() && delta != 0.0 {
+                        ((target_offset - span.left) / delta).clamp(lo, hi)
+                    } else {
+                        bisect_u(lo, hi, val_increases_with_u, |u| {
+                            (1.0 - u) * span.left + u * span.right - target_offset
+                        })
+                    }
+                }
+                Interpolation::CubicBezier => {
+                    solve_cubic_u(cubic_value, target_offset, lo, hi, val_increases_with_u)
+                }
+                Interpolation::Easing(spec) => {
+                    let delta = span.right - span.left;
+                    if delta.is_finite() && delta != 0.0 {
+                        let target_factor = (target_offset - span.left) / delta;
+                        let factor_increases_with_u = val_increases_with_u == (delta > 0.0);
+                        secant_bisect_u(lo, hi, factor_increases_with_u, |u| {
+                            eval_easing(spec, u) - target_factor
+                        })
+                    } else {
+                        bisect_u(lo, hi, val_increases_with_u, |u| {
+                            let f = eval_easing(spec, u);
+                            (1.0 - f) * span.left + f * span.right - target_offset
+                        })
+                    }
+                }
+            };
+
+            u_cursor = u_sol;
+            let raw_phase = span.time_at_cached(ticks, time_a, time_b, linear_time, u_sol);
+            let phase = if forward_time {
+                raw_phase.clamp(prev_phase, end)
+            } else {
+                raw_phase.clamp(end, prev_phase)
+            };
+            prev_phase = phase;
+            self.timeline_at(phase)
+        };
+        self.events.advance(range, self.lap, time_at, visit)
+    }
+}
+
+/// Safeguarded 1D Newton-Bisection for `cubic.at(u) = target` on a monotone `[lo, hi]`.
+fn solve_cubic_u(
+    cubic: CubicValue,
+    target: f64,
+    mut lo: f64,
+    mut hi: f64,
+    val_increases_with_u: bool,
+) -> f64 {
+    let tol = 1e-14_f64.max(4.0 * f64::EPSILON * hi.abs());
+    if hi - lo <= tol {
+        return lo.midpoint(hi);
+    }
+    let f_lo = cubic.at(lo) - target;
+    let f_hi = cubic.at(hi) - target;
+    let df_span = f_hi - f_lo;
+    let mut u = if df_span.is_finite() && df_span != 0.0 {
+        let frac = (-f_lo / df_span).clamp(0.05, 0.95);
+        lo + frac * (hi - lo)
+    } else {
+        lo.midpoint(hi)
+    };
+    let mut prev_step = hi - lo;
+    let mut newton_budget = 16_u32;
+
+    for _ in 0..56 {
+        if hi - lo <= tol {
+            break;
+        }
+        let v = 1.0 - u;
+        let f = cubic.at_parameter([u, v]) - target;
+        if f == 0.0 {
+            return u;
+        }
+        if (val_increases_with_u && f < 0.0) || (!val_increases_with_u && f > 0.0) {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let deriv = 3.0 * cubic.derivative_third([u, v]);
+        let step = if deriv.abs() >= 1e-18 && deriv.is_finite() {
+            f / deriv
+        } else {
+            f64::INFINITY
+        };
+        let cand = u - step;
+        if newton_budget > 0 && cand > lo && cand < hi && step.abs() <= 0.5 * prev_step {
+            newton_budget -= 1;
+            prev_step = step.abs();
+            u = cand;
+        } else {
+            prev_step = (hi - lo) * 0.5;
+            u = lo + prev_step;
+        }
+    }
+    lo.midpoint(hi)
+}
+
+/// Safeguarded secant-bisection solver for monotone analytical easing functions.
+fn secant_bisect_u(
+    mut lo: f64,
+    mut hi: f64,
+    increases: bool,
+    mut residual: impl FnMut(f64) -> f64,
+) -> f64 {
+    let tol = 1e-14_f64.max(4.0 * f64::EPSILON * hi.abs());
+    let mut f_lo = residual(lo);
+    let mut f_hi = residual(hi);
+    for iter in 0..56 {
+        let width = hi - lo;
+        if width <= tol {
+            break;
+        }
+        let df = f_hi - f_lo;
+        let u = if iter % 2 == 0 && df.is_finite() && df != 0.0 {
+            let frac = (-f_lo / df).clamp(0.05, 0.95);
+            lo + frac * width
+        } else {
+            lo.midpoint(hi)
+        };
+        let f = residual(u);
+        if f == 0.0 {
+            return u;
+        }
+        if (increases && f < 0.0) || (!increases && f > 0.0) {
+            lo = u;
+            f_lo = f;
+        } else {
+            hi = u;
+            f_hi = f;
+        }
+    }
+    lo.midpoint(hi)
+}
+
+fn bisect_u(
+    mut lo: f64,
+    mut hi: f64,
+    increases: bool,
+    mut residual: impl FnMut(f64) -> f64,
+) -> f64 {
+    let tol = 1e-14_f64.max(4.0 * f64::EPSILON * hi.abs());
+    for _ in 0..56 {
+        if hi - lo <= tol {
+            break;
+        }
+        let mid = lo.midpoint(hi);
+        let f = residual(mid);
+        if (increases && f < 0.0) || (!increases && f > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.midpoint(hi)
+}
+
+fn interpolate_tick_real(start: TickReal, end: TickReal, frac: f64) -> TickReal {
+    let dist = start.0.abs_diff(end.0);
+    let forward = end.0 >= start.0;
+    let delta = if frac <= 0.5 {
+        let scaled = (dist as f64 * frac) as u128;
+        scaled.min(dist)
+    } else {
+        let rem = ((dist as f64) * (1.0 - frac)) as u128;
+        dist.saturating_sub(rem.min(dist))
+    };
+    if forward {
+        TickReal(start.0.wrapping_add(delta as i128))
+    } else {
+        TickReal(start.0.wrapping_sub(delta as i128))
+    }
+}
+
+fn step_toward(origin: TickReal, target: TickReal, step: u128) -> TickReal {
+    let dist = origin.0.abs_diff(target.0);
+    let delta = step.min(dist);
+    if target.0 >= origin.0 {
+        TickReal(origin.0.wrapping_add(delta as i128))
+    } else {
+        TickReal(origin.0.wrapping_sub(delta as i128))
     }
 }
 
@@ -355,11 +674,31 @@ impl<'a> WarpSpan<'a> {
     }
 
     fn handles(self) -> ((f64, f64), (f64, f64)) {
-        correct_bezpart_span(
+        monotone_span_handles(
             self.right_tick.diff_i128(self.left_tick) as f64,
-            (self.left_tangent.out_dt, self.left_tangent.out_dv),
-            (self.right_tangent.in_dt, self.right_tangent.in_dv),
+            self.left_tangent,
+            self.right_tangent,
         )
+    }
+
+    fn parameter_at(self, time: TickReal) -> f64 {
+        let left_real = TickReal::from_tick(self.left_tick);
+        let right_real = TickReal::from_tick(self.right_tick);
+        if time <= left_real {
+            0.0
+        } else if time >= right_real {
+            1.0
+        } else if self.left_tangent.interpolation == Interpolation::CubicBezier {
+            bezier_parameter_at_real(
+                self.left_tick,
+                self.left_tangent,
+                self.right_tick,
+                self.right_tangent,
+                time,
+            )
+        } else {
+            time.ratio_in_span(self.left_tick, self.right_tick)
+        }
     }
 
     fn value_at_parameter(self, u: f64) -> f64 {
@@ -407,22 +746,29 @@ impl<'a> WarpSpan<'a> {
 
     fn time_at(self, u: f64) -> TickReal {
         let ticks = self.right_tick.diff_i128(self.left_tick);
-        let (from_left, from_right) =
-            if self.left_tangent.interpolation == Interpolation::CubicBezier {
-                let (out, incoming) = self.handles();
-                let (a, b) = (out.0 / ticks as f64, -incoming.0 / ticks as f64);
-                let cubic = |u: f64, a, b| {
-                    let v = 1.0 - u;
-                    u * (u * u + 3.0 * v * (a * v + (1.0 - b) * u))
-                };
-                if (a - 1.0 / 3.0).abs() < 1e-12 && (b - 1.0 / 3.0).abs() < 1e-12 {
-                    (u, 1.0 - u)
-                } else {
-                    (cubic(u, a, b), cubic(1.0 - u, b, a))
-                }
-            } else {
-                (u, 1.0 - u)
+        let (a, b, linear_time) = if self.left_tangent.interpolation == Interpolation::CubicBezier {
+            let (out, incoming) = self.handles();
+            let a = out.0 / ticks as f64;
+            let b = -incoming.0 / ticks as f64;
+            let linear = (a - 1.0 / 3.0).abs() < 1e-12 && (b - 1.0 / 3.0).abs() < 1e-12;
+            (a, b, linear)
+        } else {
+            (0.0, 0.0, true)
+        };
+        self.time_at_cached(ticks, a, b, linear_time, u)
+    }
+
+    #[inline]
+    fn time_at_cached(self, ticks: i128, a: f64, b: f64, linear_time: bool, u: f64) -> TickReal {
+        let (from_left, from_right) = if linear_time {
+            (u, 1.0 - u)
+        } else {
+            let cubic = |u: f64, a, b| {
+                let v = 1.0 - u;
+                u * (u * u + 3.0 * v * (a * v + (1.0 - b) * u))
             };
+            (cubic(u, a, b), cubic(1.0 - u, b, a))
+        };
         // Anchor to the nearer knot. Half the widest possible span fits in Q64.64.
         let half_span = TickReal(ticks << (TickReal::FRAC_BITS - 1));
         let distance = |fraction: f64| {

@@ -70,6 +70,7 @@ impl EvalCursor {
 }
 
 /// Finds the owning span for `times[0] <= mapped < times[last]`.
+#[inline]
 pub(super) fn find_span(
     times: &[Tick],
     mapped: TickReal,
@@ -77,24 +78,46 @@ pub(super) fn find_span(
     binding: CursorBinding,
     cursor: Option<&mut EvalCursor>,
 ) -> usize {
-    let search = || times.partition_point(|&tick| TickReal::from_tick(tick) <= mapped) - 1;
+    // `TickReal::from_tick(t) <= mapped` iff `t <= mapped.floor_tick()`, and
+    // `mapped < TickReal::from_tick(t)` iff `mapped.floor_tick() < t`.
+    let floor = mapped.floor_tick();
+    let search = || times.partition_point(|&tick| tick <= floor) - 1;
     let Some(cursor) = cursor else {
         return search();
     };
-    let in_span = |index| {
-        times
-            .get(index..)
-            .and_then(<[Tick]>::first_chunk::<2>)
-            .is_some_and(|&[left, right]| {
-                TickReal::from_tick(left) <= mapped && mapped < TickReal::from_tick(right)
-            })
-    };
+    let last_span = times.len() - 2;
+    let in_span =
+        |index: usize| index <= last_span && times[index] <= floor && floor < times[index + 1];
     let index = if cursor.binding == binding && cursor.seg_idx != EvalCursor::NO_SPAN {
         let cached = cursor.seg_idx as usize;
         if in_span(cached) {
             cached
         } else if in_span(cached + 1) {
             cached + 1
+        } else if cached + 2 <= last_span && times[cached + 2] <= floor {
+            // Forward exponential gallop: handles multi-span steps (e.g. 60 Hz playback over
+            // 100 Hz / 1 kHz mocap) in L1 cache without a full-array binary search.
+            let mut lo = cached + 2;
+            let mut step = 1_usize;
+            while lo + step <= last_span && times[lo + step] <= floor {
+                lo += step;
+                step <<= 1;
+            }
+            let hi = (lo + step).min(last_span + 1);
+            lo + times[lo..hi].partition_point(|&tick| tick <= floor) - 1
+        } else if cached > 0 && floor < times[cached] {
+            if in_span(cached - 1) {
+                cached - 1
+            } else {
+                let mut hi = cached - 1;
+                let mut step = 1_usize;
+                while step <= hi && floor < times[hi - step] {
+                    hi -= step;
+                    step <<= 1;
+                }
+                let lo = hi.saturating_sub(step);
+                lo + times[lo..=hi].partition_point(|&tick| tick <= floor) - 1
+            }
         } else {
             search()
         }
