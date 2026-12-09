@@ -1,6 +1,10 @@
 //! Validated archives of canonical document state and generational handles.
 
-use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -189,59 +193,111 @@ impl TryFrom<TimelineDocDto> for TimelineDoc {
     type Error = CoreError;
 
     fn try_from(dto: TimelineDocDto) -> Result<Self> {
-        let mut doc = Self::new(dto.doc_id);
-        ensure(
-            dto.preview_seq >= dto.publish_rev,
-            "invalid document revisions",
-        )?;
-        doc.history_head = dto.history_head;
-        doc.publish_rev = dto.publish_rev;
-        doc.preview_seq = dto.preview_seq;
-        doc.timebase = dto.timebase.try_into()?;
-        doc.root_tracks = dto.root_tracks;
-        (doc.tracks, doc.vacancies.tracks) =
-            dto.tracks
-                .try_map(TrackEntry::try_from)?
-                .restore(|| TrackEntry {
-                    kind: TrackKind::Group,
-                    parent: None,
-                    children: Vec::new(),
-                    properties: TrackProperties::default(),
-                    revision: 0,
-                })?;
-        (doc.clips, doc.vacancies.clips) = dto.clips.restore(|| {
-            let range = TickRange::try_new(Tick::ZERO, Tick(1)).expect("unit range");
-            Clip::new(
-                range,
-                Tick::ZERO,
-                FrameRate::default(),
-                PayloadId::default(),
-            )
-            .expect("unit clip")
-        })?;
-        (doc.transitions, doc.vacancies.transitions) =
-            dto.transitions.restore(|| CrossfadeEdge {
-                id: TransitionId::from_raw(0, 0),
-                track: TrackId::from_raw(0, 0),
-                left_clip: ClipId::from_raw(0, 0),
-                right_clip: ClipId::from_raw(0, 0),
-                curve: super::TransitionCurve::Linear,
-            })?;
-        (doc.markers, doc.vacancies.markers) = dto
-            .markers
-            .restore(|| Marker::new(TickRange::default(), PayloadId::default(), String::new()))?;
-        (doc.link_groups, doc.vacancies.link_groups) = dto
-            .link_groups
-            .try_map(|clips| Ok(LinkGroup { clips }))?
-            .restore(LinkGroup::default)?;
-        (doc.channel_groups, doc.vacancies.channel_groups) = dto
-            .channel_groups
-            .restore(|| ChannelGroup::Vec2([TrackId::from_raw(0, 0); 2]))?;
-        validate_hierarchy(&doc)?;
-        rebuild_document_indices(&mut doc)?;
-        doc.recompute_solo_track_count();
-        Ok(doc)
+        try_from_dto_with_work_budget(dto, None)
     }
+}
+
+/// Restores a canonical [`TimelineDoc`] from a validated [`TimelineDocDto`], optionally enforcing
+/// a cumulative validation work budget and memoizing repeated warp-curve window scans so many
+/// clips sharing a single warp track cannot amplify validation cost quadratically.
+pub(crate) fn try_from_dto_with_work_budget(
+    dto: TimelineDocDto,
+    work_limit: Option<u64>,
+) -> Result<TimelineDoc> {
+    let mut work_spent: u64 = 0;
+    let mut charge = |units: u64| -> Result<()> {
+        work_spent = work_spent
+            .checked_add(units)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        if let Some(limit) = work_limit
+            && work_spent > limit
+        {
+            return Err(CoreError::CapacityExceeded {
+                required: usize::try_from(work_spent).unwrap_or(usize::MAX),
+                available: usize::try_from(limit).unwrap_or(usize::MAX),
+            });
+        }
+        Ok(())
+    };
+    let mut doc = TimelineDoc::new(dto.doc_id);
+    ensure(
+        dto.preview_seq >= dto.publish_rev,
+        "invalid document revisions",
+    )?;
+    doc.history_head = dto.history_head;
+    doc.publish_rev = dto.publish_rev;
+    doc.preview_seq = dto.preview_seq;
+    charge(
+        (dto.timebase.tempo_points.len() as u64)
+            .saturating_add(dto.timebase.time_signatures.len() as u64)
+            .max(1),
+    )?;
+    doc.timebase = dto.timebase.try_into()?;
+    doc.root_tracks = dto.root_tracks;
+    (doc.tracks, doc.vacancies.tracks) = dto
+        .tracks
+        .try_map(|track| {
+            let units = match &track.kind {
+                TrackKindDto::Group => 1,
+                TrackKindDto::Curve(c) => (c.times.len() as u64)
+                    .saturating_add(c.pre_values.len() as u64)
+                    .saturating_add(c.modifiers.len() as u64)
+                    .max(1),
+                TrackKindDto::Quat(q) => (q.times.len() as u64).max(1),
+                TrackKindDto::Clip { clips, .. } => (clips.len() as u64).max(1),
+                TrackKindDto::Discrete(d) => (d.times.len() as u64).max(1),
+                TrackKindDto::Marker { markers } => (markers.len() as u64).max(1),
+            };
+            charge(units)?;
+            TrackEntry::try_from(track)
+        })?
+        .restore(|| TrackEntry {
+            kind: TrackKind::Group,
+            parent: None,
+            children: Vec::new(),
+            properties: TrackProperties::default(),
+            revision: 0,
+        })?;
+    charge(
+        (doc.clips.len() as u64)
+            .saturating_add(dto.clips.live.len() as u64)
+            .saturating_add(dto.transitions.live.len() as u64)
+            .saturating_add(dto.markers.live.len() as u64)
+            .saturating_add(dto.link_groups.live.len() as u64)
+            .saturating_add(dto.channel_groups.live.len() as u64),
+    )?;
+    (doc.clips, doc.vacancies.clips) = dto.clips.restore(|| {
+        let range = TickRange::try_new(Tick::ZERO, Tick(1)).expect("unit range");
+        Clip::new(
+            range,
+            Tick::ZERO,
+            FrameRate::default(),
+            PayloadId::default(),
+        )
+        .expect("unit clip")
+    })?;
+    (doc.transitions, doc.vacancies.transitions) = dto.transitions.restore(|| CrossfadeEdge {
+        id: TransitionId::from_raw(0, 0),
+        track: TrackId::from_raw(0, 0),
+        left_clip: ClipId::from_raw(0, 0),
+        right_clip: ClipId::from_raw(0, 0),
+        curve: super::TransitionCurve::Linear,
+    })?;
+    (doc.markers, doc.vacancies.markers) = dto
+        .markers
+        .restore(|| Marker::new(TickRange::default(), PayloadId::default(), String::new()))?;
+    (doc.link_groups, doc.vacancies.link_groups) = dto
+        .link_groups
+        .try_map(|clips| Ok(LinkGroup { clips }))?
+        .restore(LinkGroup::default)?;
+    (doc.channel_groups, doc.vacancies.channel_groups) = dto
+        .channel_groups
+        .restore(|| ChannelGroup::Vec2([TrackId::from_raw(0, 0); 2]))?;
+    charge(doc.tracks.len() as u64)?;
+    validate_hierarchy(&doc)?;
+    rebuild_document_indices(&mut doc, &mut charge)?;
+    doc.recompute_solo_track_count();
+    Ok(doc)
 }
 
 impl TryFrom<TimebaseDto> for Timebase {
@@ -604,7 +660,10 @@ fn validate_hierarchy(doc: &TimelineDoc) -> Result<()> {
     )
 }
 
-fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
+fn rebuild_document_indices(
+    doc: &mut TimelineDoc,
+    charge: &mut impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
     let mut clip_ids = BTreeSet::new();
     let mut marker_ids = BTreeSet::new();
     let mut overlap_pairs = BTreeSet::new();
@@ -687,10 +746,21 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
         doc.transitions_by_pair.insert(pair, id);
     }
     ensure(overlap_pairs.is_empty(), "overlap has no transition")?;
+    // Memoize `(warp_track, start_tick, end_tick) -> SpanValueBounds` so many clips or transitions
+    // referencing the same dense warp curve over identical windows pay the scan cost once instead
+    // of quadratically, while distinct windows still charge their actual span scan count against
+    // the work budget.
+    let mut warp_bounds_cache: BTreeMap<(TrackId, Tick, Tick), crate::curve::SpanValueBounds> =
+        BTreeMap::new();
     for (id, clip) in doc.clips.iter() {
-        validated(
-            doc.validate_clip_source_bounds(clip),
-            "invalid clip source map",
+        validated(clip.validate_placement(), "invalid clip placement")?;
+        validate_clip_window_cached(
+            doc,
+            clip,
+            Tick::ZERO,
+            clip.duration,
+            &mut warp_bounds_cache,
+            charge,
         )?;
         if let ClipTimeWarp::Curve(reference) = clip.time_warp {
             doc.warp_dependents
@@ -716,9 +786,27 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
             .clips
             .get(edge.right_clip)
             .ok_or(CoreError::InvariantViolation("invalid transition clip"))?;
-        validated(
-            doc.validate_crossfade_pair(left, right, None),
-            "invalid crossfade media handle range",
+        let overlap = left
+            .range()
+            .ok()
+            .zip(right.range().ok())
+            .and_then(|(l, r)| l.intersection(r))
+            .ok_or(CoreError::InvariantViolation("transition without overlap"))?
+            .duration();
+        let tail = left
+            .duration
+            .checked_add(overlap)
+            .ok_or(CoreError::InvariantViolation(
+                "invalid crossfade media handle range",
+            ))?;
+        validate_clip_window_cached(doc, left, Tick::ZERO, tail, &mut warp_bounds_cache, charge)?;
+        validate_clip_window_cached(
+            doc,
+            right,
+            Tick(-overlap.0),
+            right.duration,
+            &mut warp_bounds_cache,
+            charge,
         )?;
     }
     for (id, group) in doc.link_groups.iter() {
@@ -739,6 +827,61 @@ fn rebuild_document_indices(doc: &mut TimelineDoc) -> Result<()> {
         validated(doc.validate_channel_group(group), "invalid channel group")?;
     }
     Ok(())
+}
+
+fn validate_clip_window_cached(
+    doc: &TimelineDoc,
+    clip: &Clip,
+    min: Tick,
+    max: Tick,
+    cache: &mut BTreeMap<(TrackId, Tick, Tick), crate::curve::SpanValueBounds>,
+    charge: &mut impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    if min > max {
+        return Err(CoreError::InvariantViolation("invalid clip source map"));
+    }
+    match clip.time_warp {
+        ClipTimeWarp::Linear(_) => {
+            charge(1)?;
+            validated(
+                clip.validate_source_window(min, max, None),
+                "invalid clip source map",
+            )
+        }
+        ClipTimeWarp::Curve(reference) => {
+            let warp_id = reference.track_id();
+            let curve = validated(doc.curve_track(warp_id), "invalid clip source map")?;
+            let start = clip
+                .warp_phase_offset
+                .checked_add(min)
+                .ok_or(CoreError::InvariantViolation("invalid clip source map"))?;
+            let end = clip
+                .warp_phase_offset
+                .checked_add(max)
+                .ok_or(CoreError::InvariantViolation("invalid clip source map"))?;
+            let key = (warp_id, start, end);
+            let bounds = if let Some(&cached) = cache.get(&key) {
+                charge(1)?;
+                cached
+            } else {
+                let times = curve.times();
+                let lo = times.partition_point(|&t| t < start);
+                let hi = times.partition_point(|&t| t <= end);
+                let scan_units = (hi.saturating_sub(lo) as u64).saturating_add(1);
+                charge(scan_units)?;
+                let computed = curve
+                    .samples()
+                    .held_range_bounds(start.into(), end.into(), curve.default_value())
+                    .ok_or(CoreError::InvariantViolation("invalid clip source map"))?;
+                cache.insert(key, computed);
+                computed
+            };
+            validated(
+                clip.validate_precomputed_curve_bounds(bounds),
+                "invalid clip source map",
+            )
+        }
+    }
 }
 
 fn ensure(valid: bool, reason: &'static str) -> Result<()> {

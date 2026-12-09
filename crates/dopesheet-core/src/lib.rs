@@ -14,6 +14,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(feature = "binary")]
+pub mod binary;
 pub mod curve;
 pub mod error;
 pub mod eval;
