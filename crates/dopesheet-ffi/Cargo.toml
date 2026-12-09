@@ -10,7 +10,7 @@ repository.workspace = true
 documentation = "https://docs.rs/dopesheet-ffi"
 readme = "README.md"
 keywords.workspace = true
-categories = ["external-ffi", "multimedia"]
+categories = ["api-bindings", "multimedia", "game-development"]
 exclude = ["proptest-regressions/**"]
 
 [package.metadata.docs.rs]
