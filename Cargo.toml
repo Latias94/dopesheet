@@ -4,6 +4,7 @@ members = [
     "crates/dopesheet-core",
     "crates/dopesheet",
     "crates/dopesheet-imgui",
+    "crates/dopesheet-bench",
 ]
 exclude = [
     "repo-ref",
@@ -27,6 +28,7 @@ codegen-units = 1
 
 [workspace.dependencies]
 dopesheet-core = { version = "0.1.0", path = "crates/dopesheet-core", default-features = false }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "html_reports"] }
 libm = "0.2.15"
 proptest = "1.7"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

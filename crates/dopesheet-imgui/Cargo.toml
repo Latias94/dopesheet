@@ -7,8 +7,15 @@ rust-version = "1.95"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/dopesheet-imgui"
+readme = "README.md"
 keywords = ["animation", "timeline", "dopesheet", "imgui", "fcurve"]
 categories = ["gui", "game-development", "multimedia"]
+exclude = ["proptest-regressions/**"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

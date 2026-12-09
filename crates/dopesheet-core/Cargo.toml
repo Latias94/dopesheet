@@ -7,8 +7,15 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/dopesheet-core"
+readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
+exclude = ["proptest-regressions/**"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true

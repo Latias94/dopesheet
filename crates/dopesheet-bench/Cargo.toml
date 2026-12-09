@@ -1,0 +1,44 @@
+[package]
+name = "dopesheet-bench"
+description = "Comprehensive Criterion performance benchmark suite and zero-allocation regression harness for dopesheet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+doctest = false
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dopesheet = { path = "../dopesheet", features = ["edit", "std", "serde", "otio"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+allocation-counter.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "time_and_ruler"
+harness = false
+
+[[bench]]
+name = "curve_math"
+harness = false
+
+[[bench]]
+name = "eval_runtime"
+harness = false
+
+[[bench]]
+name = "nle_and_storage"
+harness = false
+
+[[bench]]
+name = "view_and_interaction"
+harness = false

@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  hygiene:
+    name: Format & Core Dependency Boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check core dependency boundary
+        run: python3 scripts/check_core_dependencies.py
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  test-and-lint:
+    name: Test, Doc & Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI system libraries for dopesheet-imgui dev-deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev pkg-config
+
+      - name: Test workspace (--all-features)
+        run: cargo nextest run --workspace --all-features
+
+      - name: Test slim runtime profile (dopesheet-core eval-only)
+        run: cargo nextest run -p dopesheet-core --no-default-features --features eval
+
+      - name: Doc tests
+        run: cargo test --workspace --doc --all-features
+
+      - name: Rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
+
+      - name: Clippy workspace (--all-targets --all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy slim runtime profile (eval-only)
+        run: cargo clippy -p dopesheet-core --all-targets --no-default-features --features eval -- -D warnings
+
+      - name: Verify Criterion benchmarks compile cleanly
+        run: cargo check -p dopesheet-bench --benches
+
+  wasm:
+    name: WebAssembly no_std Core (eval & edit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check wasm32-unknown-unknown (--features eval)
+        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features eval
+
+      - name: Check wasm32-unknown-unknown (--features edit)
+        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit
+
+  msrv:
+    name: MSRV 1.88 (dopesheet-core & dopesheet)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check dopesheet-core (eval-only) on Rust 1.88
+        run: cargo check -p dopesheet-core --no-default-features --features eval
+
+      - name: Check dopesheet-core (all-features) on Rust 1.88
+        run: cargo check -p dopesheet-core --all-features
+
+      - name: Check dopesheet-core wasm32 on Rust 1.88
+        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit
+
+      - name: Check dopesheet facade (all-features) on Rust 1.88
+        run: cargo check -p dopesheet --all-features

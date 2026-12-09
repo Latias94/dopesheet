@@ -1,0 +1,166 @@
+# Dopesheet
+
+A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown`) headless nonlinear timeline sequencer, dope sheet, and F-Curve curve-editor engine built for 240 Hz multi-view authoring and zero-allocation game-engine runtime playback.
+
+## Why Dopesheet?
+
+- **Zero-Allocation Hot Paths**: Pre-warmed curve evaluation, `CurveBatchPlan` multi-channel blending, clip sampling, event-edge traversal, `RulerSolver`, live `PreviewWorkspace` key drags, `LiveReflow` NLE previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap (enforced by automated `allocation-counter` tests).
+- **Exact Canonical Time**: Persisted timestamps use integer Flicks (`Tick(i64)`, default `705_600_000` ticks/s, dividing 24–240 Hz, audio 44.1–192 kHz, and NTSC 23.976/29.97/59.94 fps exactly); viewport/playback coordinates use limb-safe `TickReal` (`Q64.64`) with wide `i128` ratios, segmented variable-BPM `TempoMap` ramps, and rational `TimeSigMap` meters.
+- **Production F-Curve & Rotation Math**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation for De Casteljau breakdown sub-segments, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` and `AutoSmoothC2` (`ContinuousAccel`) tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation (`Hold`, `Linear`, `Cycle`, `CycleWithOffset`, `PingPong`), and `Quat` Slerp/Squad + Euler unrolling.
+- **Transactional Two-Phase NLE**: Connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete` with single-authority crossfades, unified clip source-map handle validation, and anti-ABA branch-safe `HistoryStack` Undo/Redo.
+- **Spike-Exact 100k-Key Visualization**: Lazy 4-ary M4 `CurveEnvelopeTree` pyramid + octave-locked M4 envelope strips + finite-`f64` pixel-space Bezier clipping, decoupled cleanly from any UI toolkit.
+- **Zero-Coupling Core**: `dopesheet-core` has zero UI, GPU, async, clock, math-framework, or copyleft dependencies (verified in CI by `scripts/check_core_dependencies.py`).
+
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Core["dopesheet-core (#![no_std] + alloc, #![forbid(unsafe_code)], wasm32)"]
+        direction TB
+        subgraph Eval["feature = eval (Slim Game Runtime, MSRV 1.88)"]
+            Time["time: Tick(i64), TickReal(Q64.64), FrameRate, TempoMap, TimeSigMap"]
+            Id["id: Anti-ABA Generational SlotArena"]
+            Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker Tracks, serde DTOs"]
+            Curve["curve: Monotonic Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad"]
+            Runtime["eval: EvalCursor, CurveBatchPlan, sample_clips, Unfolded Events"]
+        end
+        subgraph Edit["feature = edit (Default Authoring Kernel, MSRV 1.88)"]
+            Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Tree)"]
+            NLE["nle & transaction (Two-Phase NLE Solvers, Branch-Safe EditDelta & History)"]
+            Interact["interaction (TimelineSession, PreviewWorkspace, HitTest, SnapEngine)"]
+            View["view (Viewport2D, 0-B TimelineViewSnapshot, f64 Bezier Clip & M4 Strips)"]
+        end
+        Edit --> Eval
+    end
+
+    subgraph Facade["dopesheet (Facade Crate, MSRV 1.88)"]
+        WS["DopesheetWorkspace (Single-View Doc + Session + History + Snapshot)"]
+        OTIO["otio: OpenTimelineIO JSON Import / Export + Diagnostics"]
+    end
+
+    subgraph UI["Thin Renderer Adapters (Zero Core Coupling)"]
+        ImGui["dopesheet-imgui (dear-imgui-rs 0.23, path_clear/line_to/stroke, WGPU Studio)"]
+        Custom["Your Engine / Custom UI (egui, gpui, wgpu, Bevy, Godot, ...)"]
+    end
+
+    Facade --> Core
+    ImGui --> Facade
+    Custom --> Facade
+```
+
+## Workspace Crates & Feature Matrix
+
+| Crate | Purpose | Key Features | `no_std` | WASM | MSRV |
+|---|---|---|---|---|---|
+| [`dopesheet-core`](crates/dopesheet-core) | Headless kernel (`eval` runtime + `edit` authoring) | `eval`, `edit` (default), `std` (default), `serde` | Yes (`+ alloc`) | Yes (`eval` & `edit`) | `1.88` |
+| [`dopesheet`](crates/dopesheet) | Ergonomic facade, `DopesheetWorkspace`, OTIO JSON I/O | `eval`, `edit` (default), `std` (default), `serde`, `otio` | Yes (without `std`) | Yes | `1.88` |
+| [`dopesheet-imgui`](crates/dopesheet-imgui) | Flagship Dear ImGui widget (`TimelineWidget`, `CurveField`) & WGPU studio | `dear-imgui-rs = "0.23.0"` | No (`std`) | — | `1.95` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 5-suite Criterion benchmark & `0 B` allocation gate (`publish = false`) | `criterion = "0.5"` | No | — | `1.88` |
+
+## Quick Start
+
+### 1. Slim Game Runtime Evaluation (`--no-default-features --features eval`)
+
+```rust
+use dopesheet_core::curve::{Interpolation, KeyTangent};
+use dopesheet_core::eval::{
+    BlendMode, CurveBatchPlan, CurveEvalRequest, EvalCursor, evaluate_curves_batch_with_plan,
+};
+use dopesheet_core::model::{CurveKey, CurveTrack, TimelineDoc, TrackKind};
+use dopesheet_core::{DocId, FLICKS_PER_SECOND, Tick, TickReal};
+
+let mut doc = TimelineDoc::new(DocId(1));
+let mut curve = CurveTrack::default();
+let linear = KeyTangent { interpolation: Interpolation::Linear, ..KeyTangent::default() };
+curve.insert_key(CurveKey::new(Tick(0), 0.0, linear)).unwrap();
+curve.insert_key(CurveKey::new(Tick(FLICKS_PER_SECOND), 10.0, linear)).unwrap();
+let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+let requests = [CurveEvalRequest {
+    track,
+    slot: 0,
+    weight: 1.0,
+    blend: BlendMode::Override,
+}];
+let mut plan = CurveBatchPlan::new();
+plan.build(&requests, 1).unwrap();
+let mut cursors = [EvalCursor::new()];
+let mut out = [0.0];
+
+// Steady-state evaluation allocates 0 B on the Rust heap.
+evaluate_curves_batch_with_plan(
+    &doc,
+    &requests,
+    &plan,
+    TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2)),
+    &[0.0],
+    Some(&mut cursors),
+    &mut out,
+)
+.unwrap();
+assert!((out[0] - 5.0).abs() < 1e-12);
+```
+
+### 2. Authoring Workspace, Atomic Undo/Redo & OTIO Export
+
+```rust
+use dopesheet::{DocId, DopesheetWorkspace, Viewport2D};
+use dopesheet::otio::export_otio_json;
+
+let mut ws = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
+let _snapshot = ws.rebuild_snapshot().unwrap();
+let (_otio_json, _report) = export_otio_json(ws.doc()).unwrap();
+```
+
+### 3. Run the Interactive Dear ImGui WGPU Studio
+
+```sh
+cargo run -p dopesheet-imgui --example studio --release
+```
+
+To capture a deterministic offscreen 1440×900 GPU screenshot (with live `0 B` snapshot telemetry HUD):
+
+```sh
+cargo run -p dopesheet-imgui --example studio --release -- --mode split --ruler musical --screenshot studio.png
+```
+
+## Performance Benchmarks
+
+Full 104-case Criterion results and methodology are documented in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Selected single-threaded release medians on a desktop x86_64 CPU:
+
+| Workload | Median Latency | Throughput / Notes | Heap Alloc |
+|---|---:|---|---:|
+| `TickReal::ratio_in_span` (`Tick::MIN..Tick::MAX`) | **8.9 ns** | Limb-safe `Q64.64` / wide `i128` | `0 B` |
+| `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **10.9 ns / 25.6 ns / 120 ns** | Exact monotonic Bezier | `0 B` |
+| `TempoMap` 1,000-segment linear BPM ramp round-trip | **184 ns** | Analytic log/exp integral | `0 B` |
+| `RulerSolver` 1440 px (`Seconds` / `SMPTE DF` / `Musical` 100-seg) | **3.6 µs / 5.1 µs / 28.0 µs** | 3-tier `C0`-continuous ladder | `0 B` |
+| `evaluate_curve_at` on 100,000 keys (cursor) | **107 ns** | ~9.3 M evals/s | `0 B` |
+| `evaluate_curves_batch` 1,024 sorted channels | **118 µs** | **8.67 M channels/s** | `0 B` |
+| `evaluate_curves_batch_with_plan` 16,384 unsorted multi-writer channels | **7.73 ms** | **2.0× faster** than unplanned (`15.14 ms`) | `0 B` |
+| `sample_clips` on 1,000 crossfaded + curve-warped clips | **613 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
+| `sample_events_interval` across 10,000 point markers | **269 µs** | **37.1 M events/s**, $O(\log M + N)$ | `0 B` |
+| `CurveEnvelopeTree` warm 10% range query on 100,000 keys | **7.4 µs** | **13.4 Gkeys/s** effective | `0 B` |
+| `HitTest` Split view on 10,000-key normalized mocap | **7.0 µs** | Reuses cached 4-ary M4 pyramid | `0 B` |
+| `DopesheetWorkspace` `LiveReflow` 100-clip drag + snapshot | **18.3 µs** | AutoSplit + marker live reflow | `0 B` |
+| `plan_ripple` (`AutoSplit` + linked A/V + markers, 1,000 clips) | **527 µs** | Deterministic structural `EditPlan` | — |
+
+Run the entire suite locally:
+
+```sh
+cargo bench -p dopesheet-bench
+```
+
+## Documentation & Architecture Decisions
+
+- System overview: [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- Benchmark suite & full 104-case baseline: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
+- Release notes: [`CHANGELOG.md`](CHANGELOG.md)
+- Architecture Decision Records:
+  - [`ADR-0001`](docs/adr/0001-integer-flicks-tickreal-and-segmented-tempomap.md): Integer Flicks, `TickReal`, and Segmented `TempoMap`
+  - [`ADR-0002`](docs/adr/0002-soa-curves-monotonic-bezier-and-rotation-manifolds.md): SoA Curves, Monotonic Beziers, and Rotation Manifolds
+  - [`ADR-0003`](docs/adr/0003-document-preview-workspace-history-and-multi-view-sessions.md): Document `PreviewWorkspace`, Atomic History, and Multi-View Sessions
+  - [`ADR-0004`](docs/adr/0004-transactional-nle-m4-envelopes-and-zero-alloc-projection.md): Transactional NLE, M4 Envelopes, and Zero-Alloc Projection
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
