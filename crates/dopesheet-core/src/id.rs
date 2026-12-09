@@ -1,13 +1,39 @@
 //! Generational handles, document/history identity types, and reusable `SlotArena`.
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 use core::fmt;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Unique logical identity of a [`crate::model::TimelineDoc`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DocId(pub u64);
+
+/// Process-local identity of one runtime document instance, excluded from archives.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct InstanceId(u64);
+
+impl InstanceId {
+    /// Issues a fresh identity. The counter never wraps and reissues an identity.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut current = NEXT.load(Ordering::Relaxed);
+        loop {
+            let next = current
+                .checked_add(1)
+                .expect("document instance identities exhausted");
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(id) => return Self(id),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
 
 /// Monotonic, never-reused history head identifier for branch-safe Undo/Redo and delta replay.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -142,6 +168,39 @@ pub struct ChannelPathId(pub u32);
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PayloadId(pub u64);
 
+/// Host-resolved reference to a child sequence in a logical document's scope.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubSequenceRef {
+    pub scope_doc_id: DocId,
+    pub target_key: PayloadId,
+}
+
+/// Maps a child track to a destination mixer slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubSequenceBinding {
+    pub child_track: TrackId,
+    pub output_slot: usize,
+}
+
+/// Limits recursive sequence evaluation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubSequenceConfig {
+    pub max_depth: u8,
+}
+
+impl Default for SubSequenceConfig {
+    fn default() -> Self {
+        Self { max_depth: 8 }
+    }
+}
+
+pub trait SubSequenceResolver {
+    fn resolve(&self, reference: SubSequenceRef) -> Option<&crate::model::TimelineDoc>;
+}
+
 /// Trait implemented by typed generational slot handles stored in [`SlotArena`].
 pub trait SlotKey: Copy + Eq {
     fn from_raw_slot(raw: RawSlotId) -> Self;
@@ -257,7 +316,7 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         if nth < self.free.len() {
             let index = self.free[self.free.len() - 1 - nth];
             let slot = &self.slots[index as usize];
-            let next_gen = slot.max_generation.wrapping_add(1).max(1);
+            let next_gen = slot.max_generation.checked_add(1)?;
             Some(K::from_raw_slot(RawSlotId::new(index, next_gen)))
         } else {
             self.slots
@@ -278,19 +337,73 @@ impl<K: SlotKey, T> SlotArena<K, T> {
             for (idx, src) in other.slots.iter().enumerate().skip(old_len) {
                 let high = src.max_generation;
                 self.slots.push(ArenaSlot {
-                    generation: high.wrapping_add(1).max(1),
+                    generation: high.saturating_add(1),
                     max_generation: high,
                     value: None,
                 });
-                self.free.push(idx as u32);
+                if high < u32::MAX {
+                    self.free.push(idx as u32);
+                }
             }
         }
         for (dst, src) in self.slots.iter_mut().zip(other.slots.iter()) {
             let high = src.max_generation;
             if high > dst.max_generation {
                 dst.max_generation = high;
+                if dst.value.is_none() {
+                    dst.generation = high.saturating_add(1);
+                }
             }
         }
+        self.free
+            .retain(|&index| self.slots[index as usize].max_generation < u32::MAX);
+    }
+
+    /// Captures only live slots whose issued generations extend beyond their restored handle.
+    /// Vacant slots already carry their high-water generation in [`Self::vacant_keys`].
+    pub fn capture_high_water(&self) -> Vec<(u32, u32)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.value.is_some() && slot.max_generation > slot.generation)
+            .map(|(index, slot)| (index as u32, slot.max_generation))
+            .collect()
+    }
+
+    /// Validates all records before restoring generations. Existing high-water marks only advance.
+    pub fn restore_high_water(&mut self, pairs: &[(u32, u32)]) -> crate::Result<()> {
+        use crate::error::CoreError;
+
+        let mut seen = BTreeSet::new();
+        for &(index, high) in pairs {
+            let slot = self
+                .slots
+                .get(index as usize)
+                .ok_or(CoreError::InvariantViolation(
+                    "high-water slot index out of bounds",
+                ))?;
+            if !seen.insert(index) || high < slot.generation {
+                return Err(CoreError::InvariantViolation(
+                    "invalid slot high-water generation",
+                ));
+            }
+        }
+        for &(index, high) in pairs {
+            let slot = &mut self.slots[index as usize];
+            slot.max_generation = slot.max_generation.max(high);
+            if slot.value.is_none() {
+                slot.generation = slot.max_generation.saturating_add(1);
+            }
+        }
+        if !pairs.is_empty() {
+            self.free
+                .retain(|&index| self.slots[index as usize].max_generation < u32::MAX);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_reuse_slot(&self, key: K) -> bool {
+        self.slots[key.into_raw_slot().index as usize].max_generation < u32::MAX
     }
 
     /// Inserts a value and returns its fresh generational key.
@@ -298,7 +411,7 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         self.len += 1;
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
-            let next_gen = slot.max_generation.wrapping_add(1).max(1);
+            let next_gen = slot.max_generation.checked_add(1).expect("reusable slot");
             slot.generation = next_gen;
             slot.max_generation = next_gen;
             slot.value = Some(value);
@@ -358,8 +471,10 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         }
         let val = slot.value.take();
         slot.max_generation = slot.max_generation.max(slot.generation);
-        slot.generation = slot.max_generation.wrapping_add(1).max(1);
-        self.free.push(raw.index);
+        slot.generation = slot.max_generation.saturating_add(1);
+        if slot.max_generation < u32::MAX {
+            self.free.push(raw.index);
+        }
         self.len -= 1;
         val
     }
@@ -384,7 +499,7 @@ impl<K: SlotKey, T> SlotArena<K, T> {
 
     /// Immutably borrows the live entry at `slot_index` without checking its generation.
     ///
-    /// Callers must validate the owning document's `(doc_id, history_head, publish_rev)`
+    /// Callers must validate the owning document's `(instance_id, doc_id, history_head, publish_rev)`
     /// before indexing pre-validated slot indices.
     #[inline]
     pub(crate) fn get_slot_value(&self, slot_index: usize) -> Option<&T> {
@@ -430,13 +545,19 @@ impl<K: SlotKey, T> SlotArena<K, T> {
         }
     }
 
-    /// Iterates over all vacant slots in reuse order as `(index, high_water_generation)` keys
-    /// for lossless archive round-tripping.
+    /// Iterates over vacant slots as `(index, high_water_generation)` keys for lossless archives.
+    /// Exhausted slots come first in index order, followed by reusable slots in reuse order.
     pub fn vacant_keys(&self) -> impl Iterator<Item = K> + '_ {
-        self.free.iter().map(|&index| {
+        let retired = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.value.is_none() && slot.max_generation == u32::MAX)
+            .map(|(index, _)| K::from_raw_slot(RawSlotId::new(index as u32, u32::MAX)));
+        retired.chain(self.free.iter().map(|&index| {
             let high = self.slots[index as usize].max_generation.max(1);
             K::from_raw_slot(RawSlotId::new(index, high))
-        })
+        }))
     }
 
     /// Iterates over all live `(key, &value)` pairs in deterministic slot-index order.
@@ -486,5 +607,33 @@ mod tests {
         assert!(arena.insert_at(k1, 99));
         assert_eq!(arena.get(k1), Some(&99));
         assert_eq!(arena.get(k2), Some(&20));
+    }
+
+    #[test]
+    fn high_water_restore_is_atomic_and_exhausted_slots_are_retired() {
+        let mut arena = SlotArena::<TrackId, _>::new();
+        let a = arena.insert(1);
+        let b = arena.insert(2);
+        assert_eq!(arena.capture_high_water(), [] as [(u32, u32); 0]);
+        for corrupt in [
+            [(a.index(), 4), (b.index(), 0)],
+            [(a.index(), 4), (a.index(), 5)],
+            [(a.index(), 4), (9, 5)],
+        ] {
+            assert!(arena.restore_high_water(&corrupt).is_err());
+            assert_eq!(arena.capture_high_water(), [] as [(u32, u32); 0]);
+        }
+        arena.restore_high_water(&[(a.index(), u32::MAX)]).unwrap();
+        assert_eq!(arena.capture_high_water(), [(a.index(), u32::MAX)]);
+        assert_eq!(arena.remove(a), Some(1));
+        assert_eq!(arena.free_count(), 0);
+        assert_eq!(
+            arena.vacant_keys().collect::<Vec<_>>(),
+            [TrackId::from_raw(a.index(), u32::MAX)]
+        );
+        assert_eq!(arena.capture_high_water(), [] as [(u32, u32); 0]);
+        let next = arena.peek_next_key().unwrap();
+        assert_ne!(next.index(), a.index());
+        assert_eq!(arena.insert(3), next);
     }
 }

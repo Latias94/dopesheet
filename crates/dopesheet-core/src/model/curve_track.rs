@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::curve::{CurveSmoothMode, Extrapolation, KeyTangent};
+use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation, KeyTangent};
 use crate::error::{CoreError, Result};
 use crate::id::KeyId;
 use crate::time::Tick;
@@ -55,6 +55,7 @@ pub struct CurveTrack {
     pub(super) keys: KeyIndex,
     pub(super) pre_values: Vec<(KeyId, f64)>,
     pub(super) default_value: f64,
+    pub(super) modifiers: Vec<CurveModifier>,
     pub smooth_mode: CurveSmoothMode,
     pub cyclic_handles: bool,
     pub pre_extrapolation: Extrapolation,
@@ -90,6 +91,74 @@ impl CurveTrack {
 
     pub const fn default_value(&self) -> f64 {
         self.default_value
+    }
+
+    pub fn modifiers(&self) -> &[CurveModifier] {
+        &self.modifiers
+    }
+
+    /// Appends a validated modifier and returns its stack index.
+    pub fn add_modifier(&mut self, modifier: CurveModifier) -> Result<usize> {
+        modifier.validate()?;
+        let index = self.modifiers.len();
+        self.modifiers.push(modifier);
+        #[cfg(feature = "edit")]
+        self.envelope.invalidate_from(0);
+        Ok(index)
+    }
+
+    pub fn update_modifier(&mut self, index: usize, modifier: CurveModifier) -> Result<()> {
+        modifier.validate()?;
+        *self
+            .modifiers
+            .get_mut(index)
+            .ok_or(CoreError::InvalidHandle("modifier index"))? = modifier;
+        #[cfg(feature = "edit")]
+        self.envelope.invalidate_from(0);
+        Ok(())
+    }
+
+    pub fn remove_modifier(&mut self, index: usize) -> Result<CurveModifier> {
+        if index >= self.modifiers.len() {
+            return Err(CoreError::InvalidHandle("modifier index"));
+        }
+        let removed = self.modifiers.remove(index);
+        #[cfg(feature = "edit")]
+        self.envelope.invalidate_from(0);
+        Ok(removed)
+    }
+
+    /// Reorders the entire stack by a permutation of its current indices.
+    pub fn reorder_modifiers(&mut self, order: &[usize]) -> Result<()> {
+        if order.len() != self.modifiers.len() {
+            return Err(CoreError::EditRejected(
+                "modifier order must be a permutation",
+            ));
+        }
+        let mut seen = alloc::vec![false; order.len()];
+        let reordered = order
+            .iter()
+            .map(|&index| {
+                let used = seen
+                    .get_mut(index)
+                    .ok_or(CoreError::InvalidHandle("modifier index"))?;
+                if core::mem::replace(used, true) {
+                    return Err(CoreError::EditRejected("duplicate modifier index"));
+                }
+                Ok(self.modifiers[index])
+            })
+            .collect::<Result<_>>()?;
+        self.set_modifiers(reordered)
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Vec<CurveModifier>) -> Result<()> {
+        for modifier in &modifiers {
+            modifier.validate()?;
+        }
+        self.modifiers = modifiers;
+        #[cfg(feature = "edit")]
+        self.envelope.invalidate_from(0);
+        Ok(())
     }
 
     pub fn set_default_value(&mut self, value: f64) -> Result<()> {
@@ -273,7 +342,11 @@ impl CurveTrack {
                 new_count += 1;
             }
         }
-        let removed_count = preserved.iter().filter(|&&keep| !keep).count();
+        let removed_count = preserved
+            .iter()
+            .zip(&self.keys.dense_to_key[lo..hi])
+            .filter(|&(&keep, &id)| !keep && self.keys.key_slots.can_reuse_slot(id))
+            .count();
         let free_after_removals = self.keys.key_slots.free_count() + removed_count;
         if new_count > free_after_removals {
             let extra_needed = new_count - free_after_removals;
@@ -328,13 +401,32 @@ impl CurveTrack {
     }
 
     #[cfg(feature = "edit")]
-    pub(crate) fn query_range_bounds_cached(
+    pub fn query_range_bounds_cached(
         &self,
         min: crate::time::TickReal,
         max: crate::time::TickReal,
     ) -> Option<crate::curve::SpanValueBounds> {
-        self.envelope
-            .query_range_bounds_cached(self.samples(), min, max)
+        let samples = self.samples();
+        if self.modifiers.is_empty() {
+            return self.envelope.query_range_bounds_cached(samples, min, max);
+        }
+        crate::curve::range_bounds_with_modifiers(
+            samples,
+            self.default_value,
+            &self.modifiers,
+            min,
+            max,
+            |lo, hi| {
+                super::envelope::base_bounds_with_extrapolation(
+                    samples,
+                    self.default_value,
+                    [self.pre_extrapolation, self.post_extrapolation],
+                    lo,
+                    hi,
+                    |a, b| self.envelope.query_range_bounds_cached(samples, a, b),
+                )
+            },
+        )
     }
 
     fn write_pre_value(&mut self, key: KeyId, value: Option<f64>) {

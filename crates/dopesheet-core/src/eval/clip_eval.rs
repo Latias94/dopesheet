@@ -12,6 +12,8 @@ pub struct ActiveClipSample {
     pub payload: PayloadId,
     pub local_time: TickReal,
     pub source_time: TickReal,
+    pub cycle_index: i64,
+    pub reversed_cycle: bool,
     pub blend_weight: f64,
     /// Normalized media time on the horizontal axis, paired with zero on the vertical axis.
     pub source_uv: (f32, f32),
@@ -87,6 +89,8 @@ fn sample(
         payload: clip.payload,
         local_time,
         source_time,
+        cycle_index: 0,
+        reversed_cycle: false,
         blend_weight,
         source_uv: (u as f32, 0.0),
     })

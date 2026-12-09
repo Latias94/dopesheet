@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 
-use crate::curve::{CurveSmoothMode, Extrapolation, QuatInterp};
+use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation, QuatInterp};
 use crate::error::{CoreError, Result};
 use crate::id::{
     ChannelGroupId, ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, MarkerId, PayloadId, TrackId,
@@ -60,6 +60,27 @@ pub enum EditOp {
         track: TrackId,
         value: f64,
     },
+    AddCurveModifier {
+        track: TrackId,
+        modifier: CurveModifier,
+    },
+    UpdateCurveModifier {
+        track: TrackId,
+        index: usize,
+        modifier: CurveModifier,
+    },
+    RemoveCurveModifier {
+        track: TrackId,
+        index: usize,
+    },
+    ReorderCurveModifiers {
+        track: TrackId,
+        order: Vec<usize>,
+    },
+    SetCurveModifiers {
+        track: TrackId,
+        modifiers: Vec<CurveModifier>,
+    },
     InsertQuatKey {
         track: TrackId,
         tick: Tick,
@@ -72,6 +93,21 @@ pub enum EditOp {
         tick: Tick,
         quat: [f64; 4],
         interp: QuatInterp,
+    },
+    InsertQuatHermiteKey {
+        track: TrackId,
+        tick: Tick,
+        quat: [f64; 4],
+        in_tangent: [f64; 4],
+        out_tangent: [f64; 4],
+    },
+    UpdateQuatHermiteKey {
+        track: TrackId,
+        id: KeyId,
+        tick: Tick,
+        quat: [f64; 4],
+        in_tangent: [f64; 4],
+        out_tangent: [f64; 4],
     },
     RemoveQuatKey {
         track: TrackId,

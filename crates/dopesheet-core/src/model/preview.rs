@@ -4,7 +4,7 @@ use alloc::{collections::BTreeSet, vec::Vec};
 
 use crate::curve::{
     CurveSmoothMode, EasingDir, Interpolation, KeyTangent, SpanValueBounds, TangentMode,
-    TangentScratch, lerp, recalc_tangents_with_scratch,
+    TangentScratch, lerp, range_bounds_with_modifiers, recalc_tangents_with_scratch,
 };
 use crate::error::{CoreError, Result};
 use crate::id::{DocId, HistoryHeadId, KeyId, LeaseId, SessionId, TrackId};
@@ -12,7 +12,8 @@ use crate::time::{Tick, TickReal};
 
 use super::{
     CurveKey, CurveSamples, CurveTrack, PreValues, TimelineDoc, TrackKind,
-    envelope::CurveEnvelopeTree, scale::scale_offset,
+    envelope::{CurveEnvelopeTree, base_bounds_with_extrapolation},
+    scale::scale_offset,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -110,6 +111,50 @@ impl ProjectedCurveTrack {
             &self.tangents,
             min,
             max,
+        )
+    }
+
+    fn query_modified_bounds(
+        &mut self,
+        curve: &CurveTrack,
+        default_value: f64,
+        min: TickReal,
+        max: TickReal,
+    ) -> Option<SpanValueBounds> {
+        if curve.modifiers().is_empty() {
+            return self.query_range_bounds(min, max);
+        }
+        let samples = CurveSamples::new(
+            &self.times,
+            &self.values,
+            PreValues::new(&self.dense_to_key, &self.pre_values),
+            &self.tangents,
+        );
+        range_bounds_with_modifiers(
+            samples,
+            default_value,
+            curve.modifiers(),
+            min,
+            max,
+            |lo, hi| {
+                base_bounds_with_extrapolation(
+                    samples,
+                    default_value,
+                    [curve.pre_extrapolation, curve.post_extrapolation],
+                    lo,
+                    hi,
+                    |a, b| {
+                        self.envelope.query_range_bounds(
+                            samples.times(),
+                            samples.values(),
+                            samples.pre_values(),
+                            samples.tangents(),
+                            a,
+                            b,
+                        )
+                    },
+                )
+            },
         )
     }
 
@@ -613,9 +658,20 @@ impl TimelineDoc {
         max: TickReal,
     ) -> Result<Option<SpanValueBounds>> {
         if let Some(index) = self.preview_index(track, view)? {
-            return Ok(self.preview.tracks[index]
-                .projected
-                .query_range_bounds(min, max));
+            let entry = self
+                .tracks
+                .get(track)
+                .ok_or(CoreError::InvalidHandle("track"))?;
+            let TrackKind::Curve(curve) = &entry.kind else {
+                return Err(CoreError::TrackKindMismatch { track });
+            };
+            let preview = &mut self.preview.tracks[index];
+            return Ok(preview.projected.query_modified_bounds(
+                curve,
+                preview.default_value,
+                min,
+                max,
+            ));
         }
         let entry = self
             .tracks
@@ -637,10 +693,36 @@ impl TimelineDoc {
         max: TickReal,
     ) -> Result<Option<SpanValueBounds>> {
         match self.resolve_curve_track(track, view)? {
-            ResolvedCurveTrack::Preview(preview) => Ok(preview
-                .projected
-                .envelope
-                .query_range_bounds_cached(preview.projected.samples(), min, max)),
+            ResolvedCurveTrack::Preview(preview) => {
+                let curve = self.curve_track(track)?;
+                let samples = preview.projected.samples();
+                let query = |lo, hi| {
+                    preview
+                        .projected
+                        .envelope
+                        .query_range_bounds_cached(samples, lo, hi)
+                };
+                if curve.modifiers().is_empty() {
+                    return Ok(query(min, max));
+                }
+                Ok(range_bounds_with_modifiers(
+                    samples,
+                    preview.default_value,
+                    curve.modifiers(),
+                    min,
+                    max,
+                    |lo, hi| {
+                        base_bounds_with_extrapolation(
+                            samples,
+                            preview.default_value,
+                            [curve.pre_extrapolation, curve.post_extrapolation],
+                            lo,
+                            hi,
+                            query,
+                        )
+                    },
+                ))
+            }
             ResolvedCurveTrack::Committed(curve) => Ok(curve.query_range_bounds_cached(min, max)),
         }
     }

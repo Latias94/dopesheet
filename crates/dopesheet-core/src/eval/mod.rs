@@ -9,8 +9,8 @@ pub mod rotation_eval;
 pub use clip_eval::{ActiveClipSample, sample_clips};
 pub use cursor::{CursorState, EvalCursor};
 pub use curve_eval::{
-    BlendMode, CompiledCurveBatch, CurveBatchPlan, CurveEvalRequest, evaluate_curve_at,
-    evaluate_curves_batch, evaluate_curves_batch_with_plan,
+    BlendMode, CompiledCurveBatch, CurveBatchPlan, CurveEvalRequest, LayerCurveRequest,
+    evaluate_curve_at, evaluate_curves_batch, evaluate_curves_batch_with_plan,
 };
 #[cfg(feature = "edit")]
 pub use curve_eval::{

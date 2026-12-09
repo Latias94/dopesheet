@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::id::{DocId, HistoryHeadId, LeaseId, TrackId};
+use crate::id::{DocId, HistoryHeadId, InstanceId, LeaseId, TrackId};
 
 /// Result alias for `dopesheet-core` operations.
 pub type Result<T> = core::result::Result<T, CoreError>;
@@ -31,6 +31,11 @@ pub enum CoreError {
     InvariantViolation(&'static str),
     /// A delta targeted a different logical document than the receiver.
     DocumentMismatch { expected: DocId, actual: DocId },
+    /// A runtime cache belongs to another instance of the logical document.
+    InstanceMismatch {
+        expected: InstanceId,
+        actual: InstanceId,
+    },
     /// A delta's `expected_head` did not match the document's current `HistoryHeadId`.
     HistoryHeadMismatch {
         expected: HistoryHeadId,
@@ -70,6 +75,12 @@ impl fmt::Display for CoreError {
                 write!(
                     f,
                     "document id mismatch: expected {expected:?}, got {actual:?}"
+                )
+            }
+            Self::InstanceMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "document instance mismatch: expected {expected:?}, got {actual:?}"
                 )
             }
             Self::HistoryHeadMismatch { expected, actual } => {

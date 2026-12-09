@@ -1,4 +1,4 @@
-use crate::curve::{euler_to_quat, eval_quat_edge};
+use crate::curve::{QuatInterp, euler_to_quat, eval_quat_edge, eval_quat_hermite_span};
 use crate::error::{CoreError, Result};
 use crate::id::{ChannelGroupId, TrackId};
 use crate::model::{ChannelGroup, TimelineDoc, TrackKind};
@@ -20,12 +20,7 @@ pub fn evaluate_quat_at(
     let TrackKind::Quat(track) = entry.kind() else {
         return Err(CoreError::TrackKindMismatch { track: track_id });
     };
-    let binding = CursorBinding {
-        doc_id: doc.doc_id(),
-        track_id,
-        track_rev: entry.revision(),
-        preview_seq: 0,
-    };
+    let binding = CursorBinding::new(doc, track_id, entry);
     let times = track.times();
     let quats = track.quats();
     let held = match times {
@@ -42,6 +37,16 @@ pub fn evaluate_quat_at(
     }
     let index = find_span(times, time, time, binding, cursor);
     let key = |index: usize| (times[index], quats[index]);
+    if track.interps()[index] == QuatInterp::CubicHermite {
+        let next = index + 1;
+        return Ok(eval_quat_hermite_span(
+            key(index),
+            track.out_tangents()[index],
+            key(next),
+            track.in_tangents()[next],
+            time,
+        ));
+    }
     Ok(eval_quat_edge(
         index.checked_sub(1).map(key),
         key(index),

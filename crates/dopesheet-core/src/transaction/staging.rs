@@ -163,7 +163,14 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                     return None;
                 }
             }
-            EditOp::InsertQuatKey { .. }
+            EditOp::AddCurveModifier { .. }
+            | EditOp::UpdateCurveModifier { .. }
+            | EditOp::RemoveCurveModifier { .. }
+            | EditOp::ReorderCurveModifiers { .. }
+            | EditOp::SetCurveModifiers { .. }
+            | EditOp::InsertQuatHermiteKey { .. }
+            | EditOp::UpdateQuatHermiteKey { .. }
+            | EditOp::InsertQuatKey { .. }
             | EditOp::UpdateQuatKey { .. }
             | EditOp::RemoveQuatKey { .. }
             | EditOp::InsertDiscreteKey { .. }
@@ -249,6 +256,47 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                     };
                     curve.set_default_value(*value)?;
                 }
+                EditOp::AddCurveModifier { track, .. }
+                | EditOp::UpdateCurveModifier { track, .. }
+                | EditOp::RemoveCurveModifier { track, .. }
+                | EditOp::ReorderCurveModifiers { track, .. }
+                | EditOp::SetCurveModifiers { track, .. } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    apply_modifier_op(curve, op)?;
+                }
+                EditOp::InsertQuatHermiteKey {
+                    track,
+                    tick,
+                    quat,
+                    in_tangent,
+                    out_tangent,
+                } => {
+                    let TrackKind::Quat(quats) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    quats.insert_hermite_key(*tick, *quat, *in_tangent, *out_tangent)?;
+                }
+                EditOp::UpdateQuatHermiteKey {
+                    track,
+                    id,
+                    tick,
+                    quat,
+                    in_tangent,
+                    out_tangent,
+                } => {
+                    let TrackKind::Quat(quats) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    quats.update_hermite_key(*id, *tick, *quat, *in_tangent, *out_tangent)?;
+                }
                 EditOp::InsertQuatKey {
                     track,
                     tick,
@@ -332,6 +380,24 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
     }))
 }
 
+fn apply_modifier_op(curve: &mut CurveTrack, op: &EditOp) -> Result<()> {
+    match op {
+        EditOp::AddCurveModifier { modifier, .. } => {
+            curve.add_modifier(*modifier)?;
+        }
+        EditOp::UpdateCurveModifier {
+            index, modifier, ..
+        } => curve.update_modifier(*index, *modifier)?,
+        EditOp::RemoveCurveModifier { index, .. } => {
+            curve.remove_modifier(*index)?;
+        }
+        EditOp::ReorderCurveModifiers { order, .. } => curve.reorder_modifiers(order)?,
+        EditOp::SetCurveModifiers { modifiers, .. } => curve.set_modifiers(modifiers.clone())?,
+        _ => unreachable!("modifier operation"),
+    }
+    Ok(())
+}
+
 impl Staging {
     fn new(doc: &TimelineDoc, ops: &[EditOp]) -> Self {
         let mut needs_full_track_arena = false;
@@ -374,6 +440,13 @@ impl Staging {
                 | EditOp::ReplaceCurveRange { track, .. }
                 | EditOp::SetCurveSettings { track, .. }
                 | EditOp::SetCurveDefaultValue { track, .. }
+                | EditOp::AddCurveModifier { track, .. }
+                | EditOp::UpdateCurveModifier { track, .. }
+                | EditOp::RemoveCurveModifier { track, .. }
+                | EditOp::ReorderCurveModifiers { track, .. }
+                | EditOp::SetCurveModifiers { track, .. }
+                | EditOp::InsertQuatHermiteKey { track, .. }
+                | EditOp::UpdateQuatHermiteKey { track, .. }
                 | EditOp::InsertQuatKey { track, .. }
                 | EditOp::UpdateQuatKey { track, .. }
                 | EditOp::RemoveQuatKey { track, .. }
@@ -508,6 +581,43 @@ impl Staging {
             }
             EditOp::SetCurveDefaultValue { track, value } => {
                 self.curve(*track)?.set_default_value(*value)?;
+            }
+            EditOp::AddCurveModifier { track, .. }
+            | EditOp::UpdateCurveModifier { track, .. }
+            | EditOp::RemoveCurveModifier { track, .. }
+            | EditOp::ReorderCurveModifiers { track, .. }
+            | EditOp::SetCurveModifiers { track, .. } => {
+                // Modifier-only edits do not change a clip's raw scalar warp.
+                let TrackKind::Curve(curve) = self.track_kind(*track)? else {
+                    return Err(CoreError::TrackKindMismatch { track: *track });
+                };
+                apply_modifier_op(curve, op)?;
+            }
+            EditOp::InsertQuatHermiteKey {
+                track,
+                tick,
+                quat,
+                in_tangent,
+                out_tangent,
+            } => {
+                self.quat(*track)?
+                    .insert_hermite_key(*tick, *quat, *in_tangent, *out_tangent)?;
+            }
+            EditOp::UpdateQuatHermiteKey {
+                track,
+                id,
+                tick,
+                quat,
+                in_tangent,
+                out_tangent,
+            } => {
+                self.quat(*track)?.update_hermite_key(
+                    *id,
+                    *tick,
+                    *quat,
+                    *in_tangent,
+                    *out_tangent,
+                )?;
             }
             EditOp::InsertQuatKey {
                 track,

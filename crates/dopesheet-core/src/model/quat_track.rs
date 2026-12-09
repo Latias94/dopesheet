@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::curve::{QuatInterp, normalize_quat};
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::id::KeyId;
 use crate::time::Tick;
 
@@ -15,6 +15,8 @@ pub struct QuatTrack {
     pub(super) times: Vec<Tick>,
     pub(super) quats: Vec<[f64; 4]>,
     pub(super) interps: Vec<QuatInterp>,
+    pub(super) in_tangents: Vec<[f64; 4]>,
+    pub(super) out_tangents: Vec<[f64; 4]>,
     pub(super) keys: KeyIndex,
 }
 
@@ -31,6 +33,16 @@ impl QuatTrack {
         &self.interps
     }
 
+    /// Per-tick incoming derivatives, present only while a Hermite key exists.
+    pub fn in_tangents(&self) -> &[[f64; 4]] {
+        &self.in_tangents
+    }
+
+    /// Per-tick outgoing derivatives, present only while a Hermite key exists.
+    pub fn out_tangents(&self) -> &[[f64; 4]] {
+        &self.out_tangents
+    }
+
     pub fn dense_to_key(&self) -> &[KeyId] {
         &self.keys.dense_to_key
     }
@@ -43,9 +55,31 @@ impl QuatTrack {
         let index = insertion_index(&self.times, tick)?;
         let quat = normalize(quat)?;
         let key = self.keys.insert(index)?;
+        if interp == QuatInterp::CubicHermite {
+            self.materialize_tangents();
+        }
+        if !self.in_tangents.is_empty() || interp == QuatInterp::CubicHermite {
+            self.in_tangents.insert(index, [0.0; 4]);
+            self.out_tangents.insert(index, [0.0; 4]);
+        }
         self.times.insert(index, tick);
         self.quats.insert(index, quat);
         self.interps.insert(index, interp);
+        Ok(key)
+    }
+
+    pub fn insert_hermite_key(
+        &mut self,
+        tick: Tick,
+        quat: [f64; 4],
+        in_tangent: [f64; 4],
+        out_tangent: [f64; 4],
+    ) -> Result<KeyId> {
+        validate_tangents(in_tangent, out_tangent)?;
+        let key = self.insert_key(tick, quat, QuatInterp::CubicHermite)?;
+        let index = self.keys.require(key)?;
+        self.in_tangents[index] = in_tangent;
+        self.out_tangents[index] = out_tangent;
         Ok(key)
     }
 
@@ -59,11 +93,21 @@ impl QuatTrack {
         let from = self.keys.require(key)?;
         let to = update_index(&self.times, from, tick)?;
         let quat = normalize(quat)?;
+        let old_interp = self.interps[from];
+        if interp == QuatInterp::CubicHermite {
+            self.materialize_tangents();
+        }
         if from == to {
             self.times[to] = tick;
             self.quats[to] = quat;
             self.interps[to] = interp;
         } else {
+            if !self.in_tangents.is_empty() {
+                let incoming = self.in_tangents.remove(from);
+                let outgoing = self.out_tangents.remove(from);
+                self.in_tangents.insert(to, incoming);
+                self.out_tangents.insert(to, outgoing);
+            }
             self.times.remove(from);
             self.quats.remove(from);
             self.interps.remove(from);
@@ -72,16 +116,71 @@ impl QuatTrack {
             self.interps.insert(to, interp);
             self.keys.move_key(key, from, to);
         }
+        if old_interp == QuatInterp::CubicHermite && interp != old_interp {
+            self.release_unused_tangents();
+        }
+        Ok(())
+    }
+
+    pub fn update_hermite_key(
+        &mut self,
+        key: KeyId,
+        tick: Tick,
+        quat: [f64; 4],
+        in_tangent: [f64; 4],
+        out_tangent: [f64; 4],
+    ) -> Result<()> {
+        validate_tangents(in_tangent, out_tangent)?;
+        self.update_key(key, tick, quat, QuatInterp::CubicHermite)?;
+        let index = self.keys.require(key)?;
+        self.in_tangents[index] = in_tangent;
+        self.out_tangents[index] = out_tangent;
         Ok(())
     }
 
     pub fn remove_key(&mut self, key: KeyId) -> Result<(Tick, [f64; 4], QuatInterp)> {
         let index = self.keys.require(key)?;
         self.keys.remove(key, index);
-        Ok((
+        if !self.in_tangents.is_empty() {
+            self.in_tangents.remove(index);
+            self.out_tangents.remove(index);
+        }
+        let removed = (
             self.times.remove(index),
             self.quats.remove(index),
             self.interps.remove(index),
+        );
+        if removed.2 == QuatInterp::CubicHermite {
+            self.release_unused_tangents();
+        }
+        Ok(removed)
+    }
+
+    fn materialize_tangents(&mut self) {
+        if self.in_tangents.is_empty() {
+            self.in_tangents.resize(self.times.len(), [0.0; 4]);
+            self.out_tangents.resize(self.times.len(), [0.0; 4]);
+        }
+    }
+
+    fn release_unused_tangents(&mut self) {
+        if !self.interps.contains(&QuatInterp::CubicHermite) {
+            self.in_tangents = Vec::new();
+            self.out_tangents = Vec::new();
+        }
+    }
+}
+
+fn validate_tangents(in_tangent: [f64; 4], out_tangent: [f64; 4]) -> Result<()> {
+    if in_tangent
+        .into_iter()
+        .chain(out_tangent)
+        .all(f64::is_finite)
+    {
+        Ok(())
+    } else {
+        Err(CoreError::NonFiniteOrOutOfDomain(
+            "quaternion Hermite derivative",
         ))
     }
 }

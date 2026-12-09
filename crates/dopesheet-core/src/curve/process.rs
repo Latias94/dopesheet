@@ -87,9 +87,7 @@ pub fn bake_curve(
         if keys.last().is_some_and(|key| key.tick >= tick) {
             return Ok(());
         }
-        let value = if times.is_empty() {
-            source.default_value()
-        } else if matches!(source, ResolvedCurveTrack::Committed(_)) {
+        let value = if matches!(source, ResolvedCurveTrack::Committed(_)) {
             evaluate_curve_at(doc, track, tick.into(), Some(&mut cursor))?
         } else {
             evaluate_curve_at_view(doc, track, view, tick.into(), Some(&mut cursor))?
@@ -260,6 +258,9 @@ pub fn plan_bake_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<EditOutcome> {
+    if !doc.curve_track(track)?.modifiers().is_empty() {
+        return plan_bake_modifiers(doc, track, view, options);
+    }
     let mut keys = bake_curve(doc, track, view, options)?;
     let curve = doc.curve_track(track)?;
     let Some((first, last)) = keys.first().zip(keys.last()) else {
@@ -292,6 +293,52 @@ pub fn plan_bake_curve(
     validate_keys(&keys)?;
     let replacement = match_ids(curve, range, keys, options.preserve_key_ids);
     Ok(replacement_plan(doc, track, curve, bounds, replacement))
+}
+
+/// Bakes the modified samples over the requested interval and clears the entire
+/// modifier stack in one atomic transaction. An empty modified curve requires
+/// explicit sampling bounds. Exact tick matches can retain their key IDs.
+pub fn plan_bake_modifiers(
+    doc: &TimelineDoc,
+    track: TrackId,
+    view: ReadView,
+    options: BakeOptions,
+) -> Result<EditOutcome> {
+    let curve = doc.curve_track(track)?;
+    let mut delta = if curve.modifiers().is_empty() {
+        let Some(delta) = plan_bake_curve(doc, track, view, options)?.into_delta() else {
+            return Ok(EditOutcome::NoChange);
+        };
+        delta
+    } else {
+        let keys = bake_curve(doc, track, view, options)?;
+        let Some((first, last)) = keys.first().zip(keys.last()) else {
+            return Err(CoreError::EditRejected(
+                "baking an empty modified curve needs a range",
+            ));
+        };
+        let bounds = (first.tick, last.tick);
+        let keys = match_ids(
+            curve,
+            key_range(curve, bounds),
+            keys,
+            options.preserve_key_ids,
+        );
+        EditDelta::new(
+            doc,
+            vec![EditOp::ReplaceCurveRange {
+                track,
+                min_tick: bounds.0,
+                max_tick: bounds.1,
+                keys,
+            }],
+        )
+    };
+    delta.forward_ops.push(EditOp::SetCurveModifiers {
+        track,
+        modifiers: Vec::new(),
+    });
+    Ok(EditOutcome::Changed(delta))
 }
 
 /// Plans a whole-track or subrange resample as one undoable edit.

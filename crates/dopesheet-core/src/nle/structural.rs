@@ -138,9 +138,19 @@ fn split(doc: &TimelineDoc, id: ClipId, cut: Tick) -> PlanResult<Draft<'_>> {
     for member in scope.with_linked(BTreeSet::from([id]))? {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
+            let owner = scope.owner(member)?;
+            let track = doc.clip_track(owner)?;
+            // A split at a transition boundary preserves the whole overlap. An interior
+            // split would subdivide its progress function and restart the crossfade.
+            for index in track.query_active_indices(cut) {
+                let other = draft.clip(track.clips()[index])?;
+                if other.id != member && other.start < cut {
+                    return Err(ConstraintBlocker::SplitInsideTransition(member).into());
+                }
+            }
             split_clip(
                 &mut draft,
-                scope.owner(member)?,
+                owner,
                 peer,
                 (cut, cut),
                 MotionKind::Fixed,

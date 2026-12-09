@@ -461,28 +461,71 @@ fn split_outside_crossfade_preserves_smooth_step_through_undo_redo() {
     );
 }
 
+#[test]
+fn split_blocks_interior_crossfades_including_linked_peers() {
+    let mut doc = TimelineDoc::new(DocId(89));
+    let track = track(&mut doc, ClipPlacementPolicy::AllowCrossfadeOverlap);
+    let a = add(&mut doc, track, 0, 100);
+    let b = add(&mut doc, track, 80, 180);
+    for id in [a, b] {
+        assert!(
+            matches!(plan_split(&doc, id, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
+        );
+        assert!(
+            matches!(check_split(&doc, id, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
+        );
+    }
+    assert!(plan_split(&doc, a, Tick(80)).is_ok());
+    assert!(plan_split(&doc, b, Tick(100)).is_ok());
+    let audio = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let linked = add(&mut doc, audio, 0, 180);
+    doc.add_link_group(&[linked, a]).unwrap();
+    let head = doc.history_head();
+    assert!(
+        matches!(plan_split(&doc, linked, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == a)
+    );
+    assert_eq!(doc.history_head(), head);
+}
+
 #[cfg(feature = "serde")]
 fn clip_image(doc: &TimelineDoc) -> Vec<u8> {
     use crate::model::dto::TrackKindDto;
 
     let mut dto = crate::model::dto::TimelineDocDto::from(doc);
-    // Publication identities and vacant-slot high-water marks intentionally move forward
+    // Publication identities and slot high-water marks intentionally move forward
     // monotonically through Undo/Redo to prevent cross-branch ABA handle reuse.
     dto.history_head = HistoryHeadId(0);
     dto.publish_rev = 0;
     dto.preview_seq = 0;
     dto.tracks.vacant.clear();
+    dto.tracks.high_water.clear();
     dto.clips.vacant.clear();
+    dto.clips.high_water.clear();
     dto.transitions.vacant.clear();
+    dto.transitions.high_water.clear();
     dto.markers.vacant.clear();
+    dto.markers.high_water.clear();
     dto.link_groups.vacant.clear();
+    dto.link_groups.high_water.clear();
     dto.channel_groups.vacant.clear();
+    dto.channel_groups.high_water.clear();
     for (_, entry) in &mut dto.tracks.live {
         entry.revision = 0;
         match &mut entry.kind {
-            TrackKindDto::Curve(track) => track.vacant_keys.clear(),
-            TrackKindDto::Quat(track) => track.vacant_keys.clear(),
-            TrackKindDto::Discrete(track) => track.vacant_keys.clear(),
+            TrackKindDto::Curve(track) => {
+                track.vacant_keys.clear();
+                track.key_high_water.clear();
+            }
+            TrackKindDto::Quat(track) => {
+                track.vacant_keys.clear();
+                track.key_high_water.clear();
+            }
+            TrackKindDto::Discrete(track) => {
+                track.vacant_keys.clear();
+                track.key_high_water.clear();
+            }
             _ => {}
         }
     }

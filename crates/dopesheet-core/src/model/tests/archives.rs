@@ -204,3 +204,123 @@ fn archive_rejects_crossfades_without_media_handles() {
         "DTO restoration must enforce crossfade handle margins"
     );
 }
+
+#[test]
+fn frozen_v01_json_archive_restores_with_v02_defaults() {
+    // This fixture was emitted by the v0.1 serializer and is kept verbatim.
+    let archive = include_str!("fixtures/v0.1.json");
+    let doc: TimelineDoc = serde_json::from_str(archive).unwrap();
+    assert_eq!(doc.doc_id(), DocId(42));
+    assert_eq!(doc.root_tracks().len(), 4);
+    let dto = TimelineDocDto::from(&doc);
+    assert_eq!(dto.tracks.high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.clips.high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.transitions.high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.markers.high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.link_groups.high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.channel_groups.high_water, [] as [(u32, u32); 0]);
+    let TrackKindDto::Curve(curve) = &dto.tracks.live[0].1.kind else {
+        panic!("curve DTO")
+    };
+    assert_eq!(curve.modifiers, [] as [crate::curve::CurveModifier; 0]);
+    assert_eq!(curve.key_high_water, [] as [(u32, u32); 0]);
+    assert_eq!(
+        crate::eval::evaluate_curve_at(&doc, doc.root_tracks()[0], Tick(5).into(), None).unwrap(),
+        7.0
+    );
+    let TrackKindDto::Quat(quat) = &dto.tracks.live[1].1.kind else {
+        panic!("quaternion DTO")
+    };
+    assert!(quat.in_tangents.is_empty() && quat.out_tangents.is_empty());
+    assert_eq!(quat.key_high_water, [] as [(u32, u32); 0]);
+    let TrackKindDto::Discrete(discrete) = &dto.tracks.live[2].1.kind else {
+        panic!("discrete DTO")
+    };
+    assert_eq!(discrete.key_high_water, [] as [(u32, u32); 0]);
+    assert_eq!(dto.clips.live[0].1.loop_mode, ClipLoopMode::Clamp);
+}
+
+#[test]
+fn v02_archive_roundtrip_preserves_modifier_loop_and_hermite_schema() {
+    use crate::curve::{CurveModifier, WaveBlend, WaveShape};
+
+    let (mut doc, track, _) = curve_document();
+    let modifiers = vec![
+        CurveModifier::Stepped {
+            step_ticks: Tick(2),
+            offset_ticks: Tick(-1),
+            range: None,
+        },
+        CurveModifier::Noise {
+            scale_ticks: 1.5,
+            strength: 3.0,
+            phase_ticks: -0.5,
+            seed: 123,
+            octaves: 4,
+            range: None,
+        },
+        CurveModifier::Wave {
+            shape: WaveShape::Triangle,
+            blend: WaveBlend::Multiplicative,
+            period_ticks: 4.0,
+            amplitude: 2.0,
+            phase: 0.25,
+            offset: 1.0,
+            range: Some(TickRange::try_new(Tick(0), Tick(4)).unwrap()),
+        },
+        CurveModifier::Limits {
+            min_v: Some(-5.0),
+            max_v: None,
+            range: None,
+        },
+    ];
+    doc.edit_curve_track(track, |curve| curve.set_modifiers(modifiers.clone()))
+        .unwrap();
+    let mut quat = QuatTrack::default();
+    quat.insert_hermite_key(
+        Tick(0),
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0; 4],
+        [1.0, 0.0, 0.0, 0.0],
+    )
+    .unwrap();
+    quat.insert_hermite_key(
+        Tick(10),
+        [0.0, 0.0, 0.0, -1.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+    )
+    .unwrap();
+    let rotation = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+    let clips = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut repeating = clip(0, 10);
+    repeating.loop_mode = ClipLoopMode::PingPong;
+    let repeating = doc.add_clip(clips, repeating).unwrap();
+
+    let json = serde_json::to_string(&doc).unwrap();
+    let restored: TimelineDoc = serde_json::from_str(&json).unwrap();
+    assert_ne!(restored.instance_id(), doc.instance_id());
+    assert!(!json.contains("instance_id"));
+    assert_eq!(serde_json::to_string(&restored).unwrap(), json);
+    assert_eq!(restored.curve_track(track).unwrap().modifiers(), modifiers);
+    assert_eq!(
+        restored.clip(repeating).unwrap().loop_mode,
+        ClipLoopMode::PingPong
+    );
+    assert_eq!(
+        crate::eval::evaluate_quat_at(&restored, rotation, Tick(5).into(), None).unwrap(),
+        crate::eval::evaluate_quat_at(&doc, rotation, Tick(5).into(), None).unwrap()
+    );
+    let mut malformed = TimelineDocDto::from(&restored);
+    let TrackKindDto::Curve(curve) = &mut malformed.tracks.live[0].1.kind else {
+        panic!("curve DTO")
+    };
+    curve.modifiers[0] = CurveModifier::Stepped {
+        step_ticks: Tick::ZERO,
+        offset_ticks: Tick::ZERO,
+        range: None,
+    };
+    assert!(TimelineDoc::try_from(malformed).is_err());
+}

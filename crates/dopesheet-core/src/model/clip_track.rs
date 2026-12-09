@@ -24,8 +24,64 @@ pub enum ClipPlacementPolicy {
 pub enum ClipTimeWarp {
     /// Source ticks per local tick, including zero (freeze) and negative (reverse).
     Linear(f64),
-    /// A scalar curve of source-tick offsets sampled at `warp_phase_offset + u`.
+    /// A raw scalar curve of source-tick offsets sampled at `warp_phase_offset + u`.
+    /// Holds endpoints and ignores the curve's modifiers and extrapolation settings.
     Curve(ScalarCurveRef),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ClipLoopMode {
+    #[default]
+    Clamp,
+    Loop,
+    PingPong,
+}
+
+/// A folded media coordinate and the outgoing lap that owns it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FoldedMediaSample {
+    pub folded: TickReal,
+    pub lap: i128,
+    pub reversed: bool,
+}
+
+/// Folds an unfolded media coordinate into a media span with half-open lap ownership.
+/// Loop laps own `[lo, hi)`. Ping-pong laps alternate `[lo, hi)` and `(lo, hi]`.
+pub fn fold_media_tick(
+    unfolded: TickReal,
+    lo: Tick,
+    hi: Tick,
+    mode: ClipLoopMode,
+) -> Result<FoldedMediaSample> {
+    let span = hi.diff_i128(lo);
+    if span < 0 || (span == 0 && mode != ClipLoopMode::Clamp) {
+        return Err(CoreError::EditRejected("invalid media loop span"));
+    }
+    if mode == ClipLoopMode::Clamp {
+        return Ok(FoldedMediaSample {
+            folded: unfolded.clamp(lo.into(), hi.into()),
+            lap: 0,
+            reversed: false,
+        });
+    }
+    // Integer media endpoints let the floor limb carry the signed quotient.
+    // Its fractional limb cannot cross a lap boundary, even at the i64 extremes.
+    let elapsed = unfolded.floor_tick().diff_i128(lo);
+    let lap = elapsed.div_euclid(span);
+    let remainder = elapsed.rem_euclid(span);
+    let fraction = i128::from(unfolded.0 as u64);
+    let reversed = mode == ClipLoopMode::PingPong && lap & 1 != 0;
+    let folded = if reversed {
+        TickReal(((i128::from(hi.0) - remainder) << TickReal::FRAC_BITS) - fraction)
+    } else {
+        TickReal(((i128::from(lo.0) + remainder) << TickReal::FRAC_BITS) + fraction)
+    };
+    Ok(FoldedMediaSample {
+        folded,
+        lap,
+        reversed,
+    })
 }
 
 /// Canonical clip placement and source mapping. The document assigns `id` on insertion.
@@ -40,6 +96,8 @@ pub struct Clip {
     pub available_range: Option<TickRange>,
     pub warp_phase_offset: Tick,
     pub time_warp: ClipTimeWarp,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loop_mode: ClipLoopMode,
     pub fade_in: Tick,
     pub fade_out: Tick,
     pub link_group: Option<LinkGroupId>,
@@ -62,6 +120,7 @@ impl Clip {
             available_range: None,
             warp_phase_offset: Tick::ZERO,
             time_warp: ClipTimeWarp::Linear(1.0),
+            loop_mode: ClipLoopMode::Clamp,
             fade_in: Tick::ZERO,
             fade_out: Tick::ZERO,
             link_group: None,
@@ -91,7 +150,7 @@ impl Clip {
 
     /// The source map `source_in + warp(warp_phase_offset + u)`, in canonical source ticks.
     ///
-    /// A curve warp holds its boundary values and requires the resolved scalar track.
+    /// A curve warp holds its raw boundary values and requires the resolved scalar track.
     pub fn source_tick_at(&self, u: TickReal, warp_curve: Option<&CurveTrack>) -> Result<TickReal> {
         let origin = TickReal::from_tick(self.source_in).raw_q64_64();
         let phase = TickReal::from_tick(self.warp_phase_offset).raw_q64_64();

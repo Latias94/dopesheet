@@ -113,6 +113,12 @@ impl TickRange {
         tick.0 >= self.start.0 && tick.0 < self.end().0
     }
 
+    /// Tests membership at fractional tick precision, excluding the end boundary.
+    #[inline]
+    pub const fn contains_real(self, tick: TickReal) -> bool {
+        self.contains(tick.floor_tick())
+    }
+
     pub fn overlaps(self, other: Self) -> bool {
         self.start.max(other.start) < self.end().min(other.end())
     }
