@@ -430,7 +430,7 @@ fn separated_by_less_than_key_gap(window: TimeWindow, first: Tick, last: Tick) -
     first != last && last.diff_i128(first) as f64 * window.px_per_tick < MIN_KEY_GAP_PX
 }
 
-/// Groups visible keys by pixel, skipping dense runs by binary search.
+/// Groups visible keys by pixel, skipping dense runs by exponential galloping search.
 fn collect_buckets(
     input: ProjectionInput<'_>,
     track: TrackId,
@@ -440,6 +440,7 @@ fn collect_buckets(
     count_selected: bool,
 ) {
     let window = input.window;
+    let max_px = libm::floor(window.width);
     let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width));
     let count_selected = count_selected && !input.selected_keys(track).is_empty();
     let mut index = indices.start;
@@ -447,10 +448,17 @@ fn collect_buckets(
         let first = keys.tick(index);
         let px = pixel(first);
         let next = index + 1;
-        let end = if next == indices.end || pixel(keys.tick(next)) > px {
-            next
+        let end = if px >= max_px {
+            indices.end
         } else {
-            partition(next..indices.end, |i| pixel(keys.tick(i)) <= px)
+            let next_px = px + 1.0;
+            if next == indices.end || window.x(keys.tick(next).into()) >= next_px {
+                next
+            } else {
+                gallop_partition(next..indices.end, |i| {
+                    window.x(keys.tick(i).into()) < next_px
+                })
+            }
         };
         let selected = if count_selected {
             (index..end)
@@ -468,6 +476,17 @@ fn collect_buckets(
         });
         index = end;
     }
+}
+
+fn gallop_partition(range: Range<usize>, mut before: impl FnMut(usize) -> bool) -> usize {
+    let mut lo = range.start;
+    let mut step = 1_usize;
+    while lo + step < range.end && before(lo + step) {
+        lo += step;
+        step <<= 1;
+    }
+    let hi = (lo + step).min(range.end);
+    partition(lo..hi, before)
 }
 
 fn partition(range: Range<usize>, mut before: impl FnMut(usize) -> bool) -> usize {

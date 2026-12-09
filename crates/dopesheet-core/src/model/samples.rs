@@ -34,6 +34,9 @@ impl<'a> PreValues<'a> {
     }
 
     fn at(self, index: usize) -> Option<f64> {
+        if self.entries.is_empty() {
+            return None;
+        }
         self.by_key(*self.dense_to_key.get(index)?)
     }
 }
@@ -97,9 +100,8 @@ impl<'a> CurveSamples<'a> {
         if self.times.len() <= 1 {
             return self.values.first().copied().unwrap_or(default_value);
         }
-        let upper = self
-            .times
-            .partition_point(|&tick| TickReal::from_tick(tick) <= time);
+        let floor = time.floor_tick();
+        let upper = self.times.partition_point(|&tick| tick <= floor);
         if upper == 0 {
             return self.incoming(0);
         }

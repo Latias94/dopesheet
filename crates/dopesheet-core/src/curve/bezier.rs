@@ -48,6 +48,11 @@ pub(crate) fn monotone_span_handles(
     let out = (left.out_dt, left.out_dv);
     let incoming = (right.in_dt, right.in_dv);
     if span > 0.0 && out.0 >= 0.0 && incoming.0 <= 0.0 {
+        // When both handles stay inside the span (a, b in [0, 1]), (1 - a)(1 - b) >= 0 and
+        // sqrt(ab) >= ab guarantee a + b <= 1 + sqrt(ab) without division or sqrt.
+        if out.0 <= span && -incoming.0 <= span {
+            return (out, incoming);
+        }
         let a = out.0 / span;
         let b = -incoming.0 / span;
         // Exact Bernstein monotonicity criterion for a >= 0, b >= 0:
@@ -303,7 +308,7 @@ pub(super) fn lerp(left: f64, right: f64, u: f64) -> f64 {
 }
 
 #[derive(Clone, Copy)]
-struct CubicValue {
+pub(crate) struct CubicValue {
     left: f64,
     right: f64,
     out_dv: f64,
@@ -311,7 +316,7 @@ struct CubicValue {
 }
 
 impl CubicValue {
-    fn new(left: f64, right: f64, out_dv: f64, in_dv: f64) -> Self {
+    pub(crate) fn new(left: f64, right: f64, out_dv: f64, in_dv: f64) -> Self {
         Self {
             left,
             right,
@@ -320,11 +325,11 @@ impl CubicValue {
         }
     }
 
-    fn at(self, u: f64) -> f64 {
+    pub(crate) fn at(self, u: f64) -> f64 {
         self.at_parameter([u, 1.0 - u])
     }
 
-    fn at_parameter(self, [u, v]: [f64; 2]) -> f64 {
+    pub(crate) fn at_parameter(self, [u, v]: [f64; 2]) -> f64 {
         let chord = if u <= 0.5 {
             lerp(self.left, self.right, u * u * (1.0 + 2.0 * v))
         } else {
@@ -354,7 +359,7 @@ impl CubicValue {
         quadratic_roots(a - 2.0 * middle + c, 2.0 * (middle - a), a)
     }
 
-    fn derivative_third(self, [u, v]: [f64; 2]) -> f64 {
+    pub(crate) fn derivative_third(self, [u, v]: [f64; 2]) -> f64 {
         let middle_weight = 2.0 * u * v;
         let delta = self.right - self.left;
         let chord = if delta.is_finite() {

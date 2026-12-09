@@ -8,13 +8,12 @@ mod extrap;
 mod rotation;
 mod tangent;
 
-#[cfg(any(feature = "edit", test))]
-pub(crate) use bezier::monotone_span_handles;
 pub use bezier::{
     BreakdownSpan, bezier_parameter_at_real, correct_bezpart_span, cubic_inflections,
     de_casteljau_split_at_u, eval_span_at_real, insert_breakdown_span, span_value_bounds,
     span_value_bounds_subinterval,
 };
+pub(crate) use bezier::{CubicValue, monotone_span_handles};
 pub use easing::eval_easing;
 pub use extrap::{ExtrapolationMap, extrapolation_endpoint_slope, map_extrapolation};
 pub use rotation::{
