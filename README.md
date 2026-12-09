@@ -130,19 +130,23 @@ Full 104-case Criterion results and methodology are documented in [`docs/BENCHMA
 
 | Workload | Median Latency | Throughput / Notes | Heap Alloc |
 |---|---:|---|---:|
-| `TickReal::ratio_in_span` (`Tick::MIN..Tick::MAX`) | **8.9 ns** | Limb-safe `Q64.64` / wide `i128` | `0 B` |
-| `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **10.9 ns / 25.6 ns / 120 ns** | Exact monotonic Bezier | `0 B` |
-| `TempoMap` 1,000-segment linear BPM ramp round-trip | **184 ns** | Analytic log/exp integral | `0 B` |
-| `RulerSolver` 1440 px (`Seconds` / `SMPTE DF` / `Musical` 100-seg) | **3.6 µs / 5.1 µs / 28.0 µs** | 3-tier `C0`-continuous ladder | `0 B` |
-| `evaluate_curve_at` on 100,000 keys (cursor) | **107 ns** | ~9.3 M evals/s | `0 B` |
-| `evaluate_curves_batch` 1,024 sorted channels | **118 µs** | **8.67 M channels/s** | `0 B` |
-| `evaluate_curves_batch_with_plan` 16,384 unsorted multi-writer channels | **7.73 ms** | **2.0× faster** than unplanned (`15.14 ms`) | `0 B` |
-| `sample_clips` on 1,000 crossfaded + curve-warped clips | **613 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
-| `sample_events_interval` across 10,000 point markers | **269 µs** | **37.1 M events/s**, $O(\log M + N)$ | `0 B` |
-| `CurveEnvelopeTree` warm 10% range query on 100,000 keys | **7.4 µs** | **13.4 Gkeys/s** effective | `0 B` |
-| `HitTest` Split view on 10,000-key normalized mocap | **7.0 µs** | Reuses cached 4-ary M4 pyramid | `0 B` |
-| `DopesheetWorkspace` `LiveReflow` 100-clip drag + snapshot | **18.3 µs** | AutoSplit + marker live reflow | `0 B` |
-| `plan_ripple` (`AutoSplit` + linked A/V + markers, 1,000 clips) | **527 µs** | Deterministic structural `EditPlan` | — |
+| `TickReal::ratio_in_span` (`Tick::MIN..Tick::MAX`) | **5.0 ns** | Limb-safe `Q64.64` / wide `i128` | `0 B` |
+| `eval_span_at_real` (`Linear` / `CubicBezier` 1/3 / RTSAFE) | **10.7 ns / 21.6 ns / 109 ns** | Exact monotonic Bezier | `0 B` |
+| `TempoMap` 1,000-segment linear BPM ramp round-trip | **68.4 ns** | Analytic log/exp integral | `0 B` |
+| `RulerSolver` 1440 px (`Seconds` / `SMPTE DF` / `Musical` 100-seg) | **6.0 µs / 7.4 µs / 27.7 µs** | 3-tier `C0`-continuous ladder | `0 B` |
+| `recalc_tangents` (`LocalAuto` / `C²` open, 100,000 keys) | **0.76–1.51 ms / 2.11–5.26 ms** | Up to **132 M keys/s** in-place | `0 B` |
+| `evaluate_curve_at` on 100,000 keys (galloping cursor) | **39.4 ns** | ~25.4 M evals/s | `0 B` |
+| `evaluate_curves_batch` 16,384 sorted channels | **444 µs** | **36.9 M channels/s** | `0 B` |
+| `evaluate_curves_batch` 16,384 unsorted multi-writer (32,768 reqs) | **846 µs–1.02 ms** | **32–39 M reqs/s** (`O(R)` + `CurveBatchPlan`) | `0 B` |
+| `sample_clips` on 1,000 crossfaded + curve-warped clips | **76.1 ns** | $O(\log N + k)$ prefix-max index | `0 B` |
+| `sample_events_interval` across 10,000 point markers | **33.7 µs** | **297 M events/s**, $O(\log M + N)$ | `0 B` |
+| `sample_warped_clip_events` (turning-point cubic, 200 markers) | **48–81 µs** | Direct 1D Newton-Bisection in `u` | `0 B` |
+| `CurveEnvelopeTree` warm 10% range query on 100,000 keys | **7.6 µs** | **13.1 Gkeys/s** effective | `0 B` |
+| `build_view_snapshot` Split view on 100,000-key M4 mocap (10 s) | **1.34–3.63 ms** | **`644 µs`** in 1440×900 WGPU Studio | `0 B` |
+| `HitTest` Split view on 10,000-key normalized mocap | **2.3 µs** | Reuses cached 4-ary M4 pyramid | `0 B` |
+| `DopesheetWorkspace` `LiveReflow` 100-clip drag + snapshot | **7.7–13.5 µs** | AutoSplit + marker live reflow | `0 B` |
+| `ripple_feasibility` (`AutoSplit` + linked A/V + markers, 1,000 clips) | **192 µs** | $O(N \log N)$ depth-band solver (**5.2 M clips/s**) | — |
+| `trim_feasibility` + `plan_trim` (curve-warped, 200 clips) | **97–139 µs** | $O(\log N + k)$ local neighborhood sweep | — |
 
 Run the entire suite locally:
 
