@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer version to release without leading v (must match Cargo.toml & CHANGELOG.md, e.g. 0.1.1)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Validate, package, and extract notes without tagging, publishing, or creating a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  prepare:
+    name: Validate Version, Changelog & Workspace
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version against Cargo.toml and CHANGELOG.md
+        id: meta
+        shell: python3 {0}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_dispatch":
+              version = os.environ["INPUT_VERSION"].strip().lstrip("v")
+              dry_run = os.environ.get("INPUT_DRY_RUN", "false").lower() == "true"
+          else:
+              version = os.environ["REF_NAME"].strip().lstrip("v")
+              dry_run = False
+
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Invalid SemVer version: {version!r}")
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_version = cargo["workspace"]["package"]["version"]
+          if ws_version != version:
+              sys.exit(f"Cargo.toml workspace version ({ws_version}) does not match release version ({version})")
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if not re.search(rf"^## \[{re.escape(version)}\]", changelog, re.MULTILINE):
+              sys.exit(f"CHANGELOG.md is missing a '## [{version}]' section")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag=v{version}\n")
+              out.write(f"dry_run={'true' if dry_run else 'false'}\n")
+          print(f"Validated release v{version} (dry_run={dry_run})")
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI dev libraries for dopesheet-imgui tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev pkg-config
+
+      - name: Run release preflight gates
+        run: |
+          python3 scripts/check_core_dependencies.py
+          cargo fmt --all --check
+          cargo nextest run --workspace --all-features
+          cargo nextest run -p dopesheet-core --no-default-features --features eval
+          cargo nextest run -p dopesheet-core --no-default-features --features eval,binary
+          cargo test --workspace --doc --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features eval,binary
+          cargo check -p dopesheet-wasm --target wasm32-unknown-unknown
+
+  tag:
+    name: Create Annotated Git Tag (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create and push annotated tag if absent
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists; keeping existing tag."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+  publish:
+    name: Publish Crates via OIDC Trusted Publishing
+    needs: [prepare, tag]
+    if: always() && needs.prepare.result == 'success' && (needs.tag.result == 'success' || needs.tag.result == 'skipped') && needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish workspace crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          is_published() {
+            local crate="$1"
+            python3 - "$crate" "$VERSION" <<'PY'
+          import json, sys, urllib.error, urllib.request
+          crate, version = sys.argv[1], sys.argv[2]
+          url = f"https://crates.io/api/v1/crates/{crate}/{version}"
+          req = urllib.request.Request(url, headers={"User-Agent": "dopesheet-release-workflow/1.0"})
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  sys.exit(0 if resp.status == 200 else 1)
+          except urllib.error.HTTPError as e:
+              sys.exit(1 if e.code == 404 else 2)
+          PY
+          }
+
+          wait_for_index() {
+            local crate="$1"
+            for attempt in $(seq 1 36); do
+              if python3 - "$crate" "$VERSION" <<'PY'
+          import json, sys, urllib.error, urllib.request
+          crate, version = sys.argv[1].lower(), sys.argv[2]
+          url = f"https://index.crates.io/{crate[:2]}/{crate[2:4]}/{crate}"
+          req = urllib.request.Request(url, headers={"User-Agent": "dopesheet-release-workflow/1.0"})
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  for line in resp.read().decode("utf-8").splitlines():
+                      if line.strip() and json.loads(line).get("vers") == version:
+                          sys.exit(0)
+          except urllib.error.HTTPError:
+              pass
+          sys.exit(1)
+          PY
+              then
+                echo "Verified ${crate} ${VERSION} is live in crates.io sparse index."
+                sleep 5
+                return 0
+              fi
+              echo "Waiting for ${crate} ${VERSION} in crates.io sparse index (${attempt}/36)..."
+              sleep 5
+            done
+            echo "Timed out waiting for ${crate} ${VERSION} in crates.io sparse index" >&2
+            return 1
+          }
+
+          publish_crate() {
+            local crate="$1"
+            local wait_after="${2:-false}"
+            if is_published "$crate"; then
+              echo "Skipping ${crate} ${VERSION} (already published)."
+              return 0
+            fi
+            echo "Publishing ${crate} ${VERSION}..."
+            cargo publish -p "$crate" --locked
+            if [ "$wait_after" = "true" ]; then
+              wait_for_index "$crate"
+            fi
+          }
+
+          publish_crate dopesheet-core true
+          publish_crate dopesheet true
+          publish_crate dopesheet-ffi false
+          publish_crate dopesheet-egui false
+          publish_crate dopesheet-imgui false
+          publish_crate dopesheet-wasm false
+
+  github-release:
+    name: Create GitHub Release (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: python3 {0}
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          import os, re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          notes = match.group(1).strip() if match else f"Release v{version}."
+          Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for v{version}")
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" --title "${TAG}" --notes-file release-notes.md
+          fi
