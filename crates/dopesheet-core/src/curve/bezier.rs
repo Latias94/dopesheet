@@ -84,6 +84,7 @@ fn span_handles(span: f64, left: &KeyTangent, right: &KeyTangent) -> ((f64, f64)
 /// At a discontinuous knot the track evaluator selects the outgoing span for a
 /// right-continuous result. The incoming span ends at the knot's left limit.
 #[allow(clippy::float_cmp)] // Only exactly flat spans qualify for the shortcut.
+#[inline]
 pub fn eval_span_at_real(
     t0: Tick,
     left_out_val: f64,
@@ -94,17 +95,21 @@ pub fn eval_span_at_real(
     eval_t: TickReal,
 ) -> f64 {
     let start = TickReal::from_tick(t0);
-    let end = TickReal::from_tick(t1);
     if eval_t <= start {
         return left_out_val;
     }
+    let end = TickReal::from_tick(t1);
     if eval_t >= end {
         return right_in_val;
     }
-    let span = t1.diff_i128(t0) as f64;
+    if left_tangent.interpolation == Interpolation::Constant {
+        return left_out_val;
+    }
+    let span =
+        t1.0.checked_sub(t0.0)
+            .map_or_else(|| t1.diff_i128(t0) as f64, |d| d as f64);
     let from_start = eval_t.diff_f64(start);
     let to_end = end.diff_f64(eval_t);
-    let s = from_start / span;
     match left_tangent.interpolation {
         Interpolation::Constant => left_out_val,
         Interpolation::Linear => {
@@ -114,16 +119,86 @@ pub fn eval_span_at_real(
                 lerp(right_in_val, left_out_val, to_end / span)
             }
         }
-        Interpolation::Easing(spec) => lerp(left_out_val, right_in_val, eval_easing(spec, s)),
+        Interpolation::Easing(spec) => lerp(
+            left_out_val,
+            right_in_val,
+            eval_easing(spec, from_start / span),
+        ),
         Interpolation::CubicBezier => {
-            let (out, incoming) = span_handles(span, left_tangent, right_tangent);
-            if left_out_val == right_in_val && out.1 == 0.0 && incoming.1 == 0.0 {
-                return left_out_val;
+            // Fast path for standard one-third time handles (Auto / AutoClamped / Vector):
+            // verify |out_dt / span - 1/3| < 1e-12 and |-in_dt / span - 1/3| < 1e-12
+            // without any division, then evaluate with a single endpoint-anchored division.
+            let third_tol = 3e-12 * span;
+            if (left_tangent.out_dt * 3.0 - span).abs() < third_tol
+                && (-right_tangent.in_dt * 3.0 - span).abs() < third_tol
+            {
+                if left_out_val == right_in_val
+                    && left_tangent.out_dv == 0.0
+                    && right_tangent.in_dv == 0.0
+                {
+                    return left_out_val;
+                }
+                let uv = if from_start <= to_end {
+                    let u = from_start / span;
+                    [u, 1.0 - u]
+                } else {
+                    let v = to_end / span;
+                    [1.0 - v, v]
+                };
+                return CubicValue::new(
+                    left_out_val,
+                    right_in_val,
+                    left_tangent.out_dv,
+                    right_tangent.in_dv,
+                )
+                .at_parameter(uv);
             }
-            let u = parameter(out.0 / span, -incoming.0 / span, start, end, eval_t, s);
-            CubicValue::new(left_out_val, right_in_val, out.1, incoming.1).at_parameter(u)
+            eval_general_cubic_bezier(
+                start,
+                end,
+                span,
+                left_out_val,
+                left_tangent,
+                right_in_val,
+                right_tangent,
+                eval_t,
+                from_start,
+                to_end,
+            )
         }
     }
+}
+
+#[allow(clippy::float_cmp, clippy::too_many_arguments)]
+#[inline(never)]
+fn eval_general_cubic_bezier(
+    start: TickReal,
+    end: TickReal,
+    span: f64,
+    left_out_val: f64,
+    left_tangent: &KeyTangent,
+    right_in_val: f64,
+    right_tangent: &KeyTangent,
+    eval_t: TickReal,
+    from_start: f64,
+    to_end: f64,
+) -> f64 {
+    let (out, incoming) = span_handles(span, left_tangent, right_tangent);
+    if left_out_val == right_in_val && out.1 == 0.0 && incoming.1 == 0.0 {
+        return left_out_val;
+    }
+    let inv_span = 1.0 / span;
+    let u = parameter_with_ratios(
+        out.0 * inv_span,
+        -incoming.0 * inv_span,
+        start,
+        end,
+        inv_span,
+        eval_t,
+        from_start * inv_span,
+        to_end * inv_span,
+    );
+    CubicValue::new(left_out_val, right_in_val, out.1, incoming.1).at_parameter(u)
 }
 
 /// Inverts Bezier time to obtain the parameter for clipping or subdividing a span.
@@ -143,7 +218,9 @@ pub fn bezier_parameter_at_real(
     if time >= end {
         return 1.0;
     }
-    let span = t1.diff_i128(t0) as f64;
+    let span =
+        t1.0.checked_sub(t0.0)
+            .map_or_else(|| t1.diff_i128(t0) as f64, |d| d as f64);
     let (out, incoming) = span_handles(span, left, right);
     parameter(
         out.0 / span,
@@ -156,30 +233,48 @@ pub fn bezier_parameter_at_real(
 }
 
 fn parameter(a: f64, b: f64, start: TickReal, end: TickReal, time: TickReal, s: f64) -> [f64; 2] {
-    let span = end.diff_f64(start);
-    let to_right = end.diff_f64(time) / span;
+    let inv_span = 1.0 / end.diff_f64(start);
+    let to_right = end.diff_f64(time) * inv_span;
+    parameter_with_ratios(a, b, start, end, inv_span, time, s, to_right)
+}
+
+#[allow(clippy::float_cmp, clippy::too_many_arguments)]
+fn parameter_with_ratios(
+    a: f64,
+    b: f64,
+    start: TickReal,
+    end: TickReal,
+    inv_span: f64,
+    time: TickReal,
+    s: f64,
+    to_right: f64,
+) -> [f64; 2] {
     if (a - 1.0 / 3.0).abs() < 1e-12 && (b - 1.0 / 3.0).abs() < 1e-12 {
         return [s, to_right];
     }
 
     // Keep the tiny distance from the midpoint or right endpoint even if s rounds to 0.5 or 1.
     let midpoint = TickReal(start.0 / 2 + end.0 / 2);
-    let from_mid = time.diff_f64(midpoint) / span;
-    let target = SpanRatio {
-        from_left: s,
-        from_mid,
-        to_right,
-    };
-    if target.residual(a, b, 0.5) < 0.0 {
+    let from_mid = time.diff_f64(midpoint) * inv_span;
+    let r_mid = 0.375 * (a - b) - from_mid;
+    if r_mid == 0.0 {
+        return [0.5, 0.5];
+    }
+    if r_mid < 0.0 {
         let reverse = SpanRatio {
             from_left: to_right,
             from_mid: -from_mid,
             to_right: s,
         };
-        let v = invert_time(b, a, reverse).0;
+        let v = invert_time_bounded(b, a, reverse, 0.5).0;
         [1.0 - v, v]
     } else {
-        let u = invert_time(a, b, target).0;
+        let target = SpanRatio {
+            from_left: s,
+            from_mid,
+            to_right,
+        };
+        let u = invert_time_bounded(a, b, target, 0.5).0;
         [u, 1.0 - u]
     }
 }
@@ -189,25 +284,6 @@ struct SpanRatio {
     from_left: f64,
     from_mid: f64,
     to_right: f64,
-}
-
-impl SpanRatio {
-    fn residual(self, out_weight: f64, in_weight: f64, u: f64) -> f64 {
-        let v = 1.0 - u;
-        if u < 0.25 {
-            u * (u * u + 3.0 * v * (out_weight * v + (1.0 - in_weight) * u)) - self.from_left
-        } else if u > 0.75 {
-            self.to_right - v * (v * v + 3.0 * u * (in_weight * u + (1.0 - out_weight) * v))
-        } else {
-            // Expand about u = 1/2. At (a, b) = (1, 1) this becomes 4z^3 - (s - 1/2).
-            // Subtracting s from a rounded x(u) loses the cubic term near the triple root.
-            let z = u - 0.5;
-            let deficit = (1.0 - out_weight) + (1.0 - in_weight);
-            let skew = out_weight - in_weight;
-            let centered = z * ((4.0 - 3.0 * deficit) * z * z - 1.5 * skew * z + 0.75 * deficit);
-            (0.375 * skew - self.from_mid) + centered
-        }
-    }
 }
 
 fn time_derivative(a: f64, b: f64, u: f64) -> f64 {
@@ -220,22 +296,65 @@ fn time_derivative(a: f64, b: f64, u: f64) -> f64 {
         + a * b * middle * middle)
 }
 
+#[cfg(test)]
 fn invert_time(a: f64, b: f64, target: SpanRatio) -> (f64, usize) {
+    invert_time_bounded(a, b, target, 1.0)
+}
+
+#[allow(clippy::float_cmp)]
+fn invert_time_bounded(a: f64, b: f64, target: SpanRatio, mut hi: f64) -> (f64, usize) {
     let mut lo: f64 = 0.0;
-    let mut hi: f64 = 1.0;
     if b <= 1.0 && target.from_left < 1.0 / 64.0 {
         // When b <= 1 every Bernstein term is nonnegative, so x(u) >= u³ and the root lies
         // below 1/4, further bounded by s/(1.5a) and sqrt(s/(2(1-b))).
         // Use a tight starting interval to also resolve a tiny relative span
         // when a breakdown is only a few ticks from a distant endpoint.
         let s = target.from_left;
-        hi = libm::cbrt(s)
+        let bound = libm::cbrt(s)
             .min(s / (1.5 * a))
             .min(libm::sqrt(s / (2.0 * (1.0 - b))))
             * (1.0 + 4.0 * f64::EPSILON);
+        hi = hi.min(bound);
     }
+
+    // Hoist loop-invariant Bernstein derivative and centered-cubic coefficients.
+    let om_a = 1.0 - a;
+    let om_b = 1.0 - b;
+    let d_mid = 6.0 * om_a * om_b;
+    let d_left = 3.0 * a * om_b;
+    let d_right = 3.0 * om_a * b;
+    let d_triple = 3.0 * a * b;
+    let deficit = om_a + om_b;
+    let skew = a - b;
+    let c3_mid = 4.0 - 3.0 * deficit;
+    let c2_mid = -1.5 * skew;
+    let c1_mid = 0.75 * deficit;
+    let c0_mid = 0.375 * skew - target.from_mid;
+    let half_domain = hi <= 0.5;
+
+    let eval_residual = |u: f64| -> f64 {
+        let v = 1.0 - u;
+        if u < 0.25 {
+            u * (u * u + 3.0 * v * (a * v + om_b * u)) - target.from_left
+        } else if !half_domain && u > 0.75 {
+            target.to_right - v * (v * v + 3.0 * u * (b * u + om_a * v))
+        } else {
+            let z = u - 0.5;
+            c0_mid + z * (c1_mid + z * (c2_mid + c3_mid * z))
+        }
+    };
+
     let tolerance = PARAMETER_TOLERANCE * hi;
-    let mut u = hi * 0.5;
+    let mut u = if hi == 0.5 {
+        let x_half = 0.5 + 0.375 * skew;
+        if x_half > 0.0 {
+            (0.5 * target.from_left / x_half).clamp(0.01, 0.49)
+        } else {
+            0.25
+        }
+    } else {
+        hi * 0.5
+    };
     let mut previous_step = hi;
     let mut newton_budget = 14;
     let mut iterations = 0;
@@ -244,23 +363,31 @@ fn invert_time(a: f64, b: f64, target: SpanRatio) -> (f64, usize) {
     // bound the work even when a sequence of Newton steps barely moves one bracket end.
     while hi - lo > tolerance {
         iterations += 1;
-        let residual = target.residual(a, b, u);
-        let derivative = time_derivative(a, b, u);
+        let residual = eval_residual(u);
+        let v = 1.0 - u;
+        let middle = 2.0 * u - 1.0;
+        let derivative =
+            d_mid * u * v + d_left * v * v + d_right * u * u + d_triple * middle * middle;
         let step = if derivative >= MIN_NEWTON_DERIVATIVE {
             residual / derivative
         } else {
             f64::INFINITY
         };
-        if step.abs() <= tolerance {
-            // Verify a narrow bracket around a converged Newton estimate. A small
-            // residual alone is inconclusive for a nearly stationary time curve.
+        let step_abs = step.abs();
+        if step_abs <= tolerance || step * step * 6.0 <= tolerance * derivative {
+            // Verify a narrow bracket around the converged Newton estimate. By IVT on
+            // the monotone cubic, opposite-signed endpoints certify the root within
+            // `0.98 * tolerance` even when probing one Newton iteration early.
+            let probe = if step_abs <= tolerance {
+                u
+            } else {
+                (u - step).clamp(lo, hi)
+            };
             let half = tolerance * 0.49;
-            let near_lo = lo.max(u - half);
-            let near_hi = hi.min(u + half);
-            if target.residual(a, b, near_lo) <= 0.0 && target.residual(a, b, near_hi) >= 0.0 {
-                lo = near_lo;
-                hi = near_hi;
-                continue;
+            let near_lo = lo.max(probe - half);
+            let near_hi = hi.min(probe + half);
+            if eval_residual(near_lo) <= 0.0 && eval_residual(near_hi) >= 0.0 {
+                return (near_lo.midpoint(near_hi), iterations);
             }
         }
 
@@ -270,13 +397,10 @@ fn invert_time(a: f64, b: f64, target: SpanRatio) -> (f64, usize) {
             hi = u;
         }
         let candidate = u - step;
-        if newton_budget > 0
-            && candidate > lo
-            && candidate < hi
-            && step.abs() <= 0.5 * previous_step
+        if newton_budget > 0 && candidate > lo && candidate < hi && step_abs <= 0.5 * previous_step
         {
             newton_budget -= 1;
-            previous_step = step.abs();
+            previous_step = step_abs;
             u = candidate;
         } else {
             previous_step = (hi - lo) * 0.5;
@@ -287,7 +411,8 @@ fn invert_time(a: f64, b: f64, target: SpanRatio) -> (f64, usize) {
 }
 
 #[allow(clippy::float_cmp)] // Preserve the exact values at both endpoints.
-pub(super) fn lerp(left: f64, right: f64, u: f64) -> f64 {
+#[inline]
+pub(crate) fn lerp(left: f64, right: f64, u: f64) -> f64 {
     if u == 0.0 || left == right {
         return left;
     }
@@ -316,6 +441,7 @@ pub(crate) struct CubicValue {
 }
 
 impl CubicValue {
+    #[inline]
     pub(crate) fn new(left: f64, right: f64, out_dv: f64, in_dv: f64) -> Self {
         Self {
             left,
@@ -325,10 +451,12 @@ impl CubicValue {
         }
     }
 
+    #[inline]
     pub(crate) fn at(self, u: f64) -> f64 {
         self.at_parameter([u, 1.0 - u])
     }
 
+    #[inline]
     pub(crate) fn at_parameter(self, [u, v]: [f64; 2]) -> f64 {
         let chord = if u <= 0.5 {
             lerp(self.left, self.right, u * u * (1.0 + 2.0 * v))

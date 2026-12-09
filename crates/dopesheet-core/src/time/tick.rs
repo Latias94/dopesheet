@@ -181,6 +181,8 @@ impl TickReal {
     pub const FRAC_BITS: u32 = 64;
 
     const SCALE: f64 = (1_u128 << Self::FRAC_BITS) as f64;
+    /// Exact reciprocal `2^-64` (exact IEEE-754 power of two; bit-identical to `/ SCALE`).
+    const INV_SCALE: f64 = 1.0 / Self::SCALE;
 
     #[inline]
     pub const fn from_tick(tick: Tick) -> Self {
@@ -228,7 +230,7 @@ impl TickReal {
     /// Lossy conversion to `f64` ticks. Use relative differences for large coordinates.
     #[inline]
     pub fn to_f64(self) -> f64 {
-        self.0 as f64 / Self::SCALE
+        self.0 as f64 * Self::INV_SCALE
     }
 
     #[inline]
@@ -280,8 +282,13 @@ impl TickReal {
     /// Relative difference in ticks, computed before converting to `f64`.
     #[inline]
     pub fn diff_f64(self, origin: Self) -> f64 {
+        if ((self.0 | origin.0) as u64) == 0
+            && let Some(delta) = self.floor_tick().0.checked_sub(origin.floor_tick().0)
+        {
+            return delta as f64;
+        }
         let (negative, magnitude) = self.diff_signed_u128(origin);
-        let ticks = magnitude as f64 / Self::SCALE;
+        let ticks = magnitude as f64 * Self::INV_SCALE;
         if negative { -ticks } else { ticks }
     }
 

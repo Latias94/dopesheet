@@ -9,7 +9,13 @@ use super::{AngleUnit, EulerOrder, QuatInterp};
 const SLERP_LINEAR_DOT: f64 = 1.0 - 1e-8;
 
 /// Validates and unit-normalizes a finite non-zero quaternion `[x, y, z, w]`.
+#[inline]
 pub fn normalize_quat(q: [f64; 4]) -> Result<[f64; 4]> {
+    let len_sq = quat_dot(q, q);
+    if len_sq > 1e-200 && len_sq < 1e200 {
+        let inv = 1.0 / libm::sqrt(len_sq);
+        return Ok([q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]);
+    }
     if !q.iter().all(|c| c.is_finite()) {
         return Err(CoreError::InvalidQuaternion);
     }
@@ -18,8 +24,13 @@ pub fn normalize_quat(q: [f64; 4]) -> Result<[f64; 4]> {
         return Err(CoreError::InvalidQuaternion);
     }
     let scaled = q.map(|c| c / scale);
-    let norm = libm::sqrt(quat_dot(scaled, scaled));
-    Ok(scaled.map(|c| c / norm))
+    let inv = 1.0 / libm::sqrt(quat_dot(scaled, scaled));
+    Ok([
+        scaled[0] * inv,
+        scaled[1] * inv,
+        scaled[2] * inv,
+        scaled[3] * inv,
+    ])
 }
 
 /// Dot product of two quaternions.
@@ -78,40 +89,62 @@ fn canonical_negative(q: [f64; 4]) -> bool {
         .is_some_and(|component| component < 0.0)
 }
 
-fn align_hemisphere(from: [f64; 4], to: [f64; 4]) -> [f64; 4] {
+fn align_hemisphere_with_dot(from: [f64; 4], to: [f64; 4]) -> ([f64; 4], f64) {
     let dot = quat_dot(from, to);
     // With orthogonal endpoints, use the same representatives in either traversal
     // direction. Negating either input changes at most the overall output sign.
     if dot < 0.0 || (dot == 0.0 && canonical_negative(from) != canonical_negative(to)) {
-        to.map(|c| -c)
+        ([-to[0], -to[1], -to[2], -to[3]], -dot)
     } else {
-        to
+        (to, dot)
     }
+}
+
+fn align_hemisphere(from: [f64; 4], to: [f64; 4]) -> [f64; 4] {
+    align_hemisphere_with_dot(from, to).0
 }
 
 /// Interpolates unit quaternions over the shortest arc, selecting signs per edge.
 /// The result at `u = 1` is the sign-aligned representative of `to`.
+#[inline]
 pub fn quat_slerp(from: [f64; 4], to: [f64; 4], u: f64) -> [f64; 4] {
-    slerp_lifted(from, align_hemisphere(from, to), u)
+    let (aligned, dot) = align_hemisphere_with_dot(from, to);
+    slerp_lifted_with_dot(from, aligned, dot, u)
 }
 
 // Interpolate between already chosen representatives on S³.
+#[inline]
 fn slerp_lifted(from: [f64; 4], to: [f64; 4], u: f64) -> [f64; 4] {
+    slerp_lifted_with_dot(from, to, quat_dot(from, to), u)
+}
+
+#[inline]
+fn slerp_lifted_with_dot(from: [f64; 4], to: [f64; 4], raw_dot: f64, u: f64) -> [f64; 4] {
     if u <= 0.0 {
         return from;
     }
     if u >= 1.0 {
         return to;
     }
-    let dot = quat_dot(from, to).clamp(-1.0, 1.0);
+    let dot = raw_dot.clamp(-1.0, 1.0);
     let q = if dot > SLERP_LINEAR_DOT {
-        core::array::from_fn(|i| lerp(from[i], to[i], u))
+        [
+            lerp(from[0], to[0], u),
+            lerp(from[1], to[1], u),
+            lerp(from[2], to[2], u),
+            lerp(from[3], to[3], u),
+        ]
     } else {
         let angle = libm::acos(dot);
         let a = libm::sin((1.0 - u) * angle);
         let b = libm::sin(u * angle);
         // The common sin(angle) denominator cancels on normalization.
-        core::array::from_fn(|i| a * from[i] + b * to[i])
+        [
+            a * from[0] + b * to[0],
+            a * from[1] + b * to[1],
+            a * from[2] + b * to[2],
+            a * from[3] + b * to[3],
+        ]
     };
     normalize_quat(q).unwrap_or(from)
 }
@@ -204,23 +237,59 @@ impl EulerOrder {
 }
 
 /// Converts angles stored as `[x, y, z]` to a quaternion using the given axis order.
+#[inline]
 pub fn euler_to_quat(euler: [f64; 3], order: EulerOrder, unit: AngleUnit) -> [f64; 4] {
-    let axis_quat = |i: usize| {
-        let radians = match unit {
-            AngleUnit::Degrees => euler[i].to_radians(),
-            AngleUnit::Radians => euler[i],
-        };
-        let (sin, cos) = libm::sincos(0.5 * radians);
-        let mut q = [0.0, 0.0, 0.0, cos];
-        q[i] = sin;
-        q
+    let scale = match unit {
+        AngleUnit::Degrees => 0.5 * (PI / 180.0),
+        AngleUnit::Radians => 0.5,
     };
-    let ([i, j, k], _) = order.axes();
-    quat_mul(axis_quat(k), quat_mul(axis_quat(j), axis_quat(i)))
+    let (sx, cx) = libm::sincos(euler[0] * scale);
+    let (sy, cy) = libm::sincos(euler[1] * scale);
+    let (sz, cz) = libm::sincos(euler[2] * scale);
+    // Fixed-axis (extrinsic) composition `q_k * q_j * q_i` for `order.axes() = [i, j, k]`.
+    match order {
+        EulerOrder::Xyz => [
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+            cx * cy * cz + sx * sy * sz,
+        ],
+        EulerOrder::Xzy => [
+            sx * cy * cz + cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+            cx * cy * cz - sx * sy * sz,
+        ],
+        EulerOrder::Yxz => [
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz + sx * sy * cz,
+            cx * cy * cz - sx * sy * sz,
+        ],
+        EulerOrder::Yzx => [
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz - sx * cy * sz,
+            cx * cy * sz + sx * sy * cz,
+            cx * cy * cz + sx * sy * sz,
+        ],
+        EulerOrder::Zxy => [
+            sx * cy * cz + cx * sy * sz,
+            cx * sy * cz - sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+            cx * cy * cz + sx * sy * sz,
+        ],
+        EulerOrder::Zyx => [
+            sx * cy * cz + cx * sy * sz,
+            cx * sy * cz - sx * cy * sz,
+            cx * cy * sz + sx * sy * cz,
+            cx * cy * cz - sx * sy * sz,
+        ],
+    }
 }
 
 /// Converts a unit quaternion to principal Euler angles stored as `[x, y, z]`.
 /// At gimbal lock the last axis in `order` is set to zero.
+#[inline]
 pub fn quat_to_euler(quat: [f64; 4], order: EulerOrder, unit: AngleUnit) -> [f64; 3] {
     let [x, y, z, w] = quat;
     let matrix = [
@@ -241,20 +310,29 @@ pub fn quat_to_euler(quat: [f64; 4], order: EulerOrder, unit: AngleUnit) -> [f64
         ],
     ];
     let ([first, middle, last], odd) = order.axes();
-    let cos_middle = libm::hypot(matrix[first][first], matrix[middle][first]);
+    let m_ff = matrix[first][first];
+    let m_mf = matrix[middle][first];
+    let cos_middle = libm::sqrt(m_ff * m_ff + m_mf * m_mf);
     let mut euler = [0.0; 3];
     if cos_middle > 1e-8 {
         euler[first] = libm::atan2(matrix[last][middle], matrix[last][last]);
-        euler[last] = libm::atan2(matrix[middle][first], matrix[first][first]);
+        euler[last] = libm::atan2(m_mf, m_ff);
     } else {
         euler[first] = libm::atan2(-matrix[middle][last], matrix[middle][middle]);
     }
     euler[middle] = libm::atan2(-matrix[last][first], cos_middle);
     if odd {
-        euler = euler.map(|a| -a);
+        euler = [-euler[0], -euler[1], -euler[2]];
     }
     match unit {
-        AngleUnit::Degrees => euler.map(f64::to_degrees),
+        AngleUnit::Degrees => {
+            const RAD_TO_DEG: f64 = 180.0 / PI;
+            [
+                euler[0] * RAD_TO_DEG,
+                euler[1] * RAD_TO_DEG,
+                euler[2] * RAD_TO_DEG,
+            ]
+        }
         AngleUnit::Radians => euler,
     }
 }
