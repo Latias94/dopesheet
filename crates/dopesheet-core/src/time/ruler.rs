@@ -449,7 +449,7 @@ fn emit_musical_grid(
         let Some((bar, beat)) = step.bar_beat_at(index, length) else {
             continue;
         };
-        let Ok(position) = meter.bar_beat_to_beat(bar, beat) else {
+        let Ok(position) = meter.bar_beat_to_beat_hint(meter_index, bar, beat) else {
             continue;
         };
         if position < window.start
