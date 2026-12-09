@@ -1,8 +1,9 @@
 use core::ops::Range;
 
 use crate::curve::{
-    Extrapolation, Interpolation, KeyTangent, SpanValueBounds, bezier_parameter_at_real,
-    de_casteljau_split_at_u, eval_easing, map_extrapolation, monotone_span_handles,
+    CurveModifier, Extrapolation, Interpolation, KeyTangent, SpanValueBounds,
+    bezier_parameter_at_real, de_casteljau_split_at_u, eval_easing, map_extrapolation,
+    modifier::next_range_boundary, monotone_span_handles,
 };
 use crate::error::{CoreError, Result};
 use crate::eval::evaluate_curve_at_view;
@@ -192,6 +193,10 @@ pub(crate) fn curve_normalization_bounds(
         hi = hi.max(bounds.max_v);
     }
     let committed = doc.curve_track(id)?;
+    if !committed.modifiers().is_empty() {
+        // The modified bounds query includes stepped time mapping and extrapolated tails.
+        return Ok([lo, hi]);
+    }
     let resolved = doc.resolve_curve_track(id, read_view)?;
     let samples = resolved.samples();
     let times = samples.times();
@@ -283,6 +288,13 @@ fn project_curve(
     let spans = span_indices(times, window.min, window.max);
     let dense = spans.len() as f64 > window.width * super::m4::DENSE_SPANS_PER_PX;
     project_controls(graph, curve, dense, out);
+    let committed = match curve {
+        ResolvedCurveTrack::Committed(curve) => curve,
+        ResolvedCurveTrack::Preview(_) => doc.curve_track(track_id)?,
+    };
+    if !committed.modifiers().is_empty() {
+        return project_modified_curve(doc, graph, committed.modifiers(), out);
+    }
     if times.len() < 2 {
         let y = axis.y(samples.held_value_at(window.min, curve.default_value()));
         bezier_clip::emit_line(
@@ -307,6 +319,76 @@ fn project_curve(
             ..style
         };
         project_span(GraphCurve { style, ..graph }, span, out);
+    }
+    Ok(())
+}
+
+/// Projects the modified scalar result at pixel-scale intervals. Authored keys and
+/// their handles remain editable controls. Normalization uses the analytic bounds.
+fn project_modified_curve(
+    doc: &TimelineDoc,
+    graph: GraphCurve<'_>,
+    modifiers: &[CurveModifier],
+    out: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let window = graph.input.window;
+    let style = graph.style;
+    let steps = libm::ceil(window.width * 2.0).clamp(2.0, 4096.0) as u128;
+    let extent = window.max.0.abs_diff(window.min.0);
+    let whole = extent / steps;
+    let remainder = extent % steps;
+    let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.axis.rect);
+    let mut cursor = crate::eval::EvalCursor::new();
+    let mut previous = None;
+    let mut append = |time| -> Result<()> {
+        if previous.is_some_and(|(prior, _)| prior >= time) {
+            return Ok(());
+        }
+        let value = evaluate_curve_at_view(
+            doc,
+            style.track_id,
+            graph.input.read_view,
+            time,
+            Some(&mut cursor),
+        )?;
+        let point = graph.point(time, value);
+        if let Some((_, a)) = previous
+            && let Some(range) = writer.line(a, point)
+        {
+            out.curve_segments.push(VisibleCurveSegment::Polyline {
+                track_id: style.track_id,
+                color_token: style.color_token,
+                point_start: range.start,
+                point_len: range.len(),
+                selected: style.selected,
+            });
+        }
+        previous = Some((time, point));
+        Ok(())
+    };
+    let mut boundary = next_range_boundary(modifiers, window.min, window.max);
+    for step in 0..=steps {
+        // Unsigned local interpolation spans even opposite i64 extremes without
+        // conversion of the absolute coordinate to floating point.
+        let offset = whole * step + remainder * step / steps;
+        let time = TickReal(window.min.0.wrapping_add(offset as i128));
+        while let Some(edge) = boundary.filter(|&edge| edge <= time) {
+            // Sample both sides even when a whole modifier range fits between
+            // adjacent pixel samples. The boundary owns the outgoing value.
+            append(TickReal(edge.0 - 1))?;
+            append(edge)?;
+            boundary = next_range_boundary(modifiers, edge, window.max);
+        }
+        append(time)?;
+    }
+    if let Some(range) = writer.finish() {
+        out.curve_segments.push(VisibleCurveSegment::Polyline {
+            track_id: style.track_id,
+            color_token: style.color_token,
+            point_start: range.start,
+            point_len: range.len(),
+            selected: style.selected,
+        });
     }
     Ok(())
 }

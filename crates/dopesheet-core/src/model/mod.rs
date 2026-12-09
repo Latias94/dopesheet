@@ -14,7 +14,6 @@ mod samples;
 mod scale;
 pub mod track;
 
-#[cfg(feature = "serde")]
 pub mod dto;
 #[cfg(feature = "edit")]
 pub mod envelope;
@@ -22,7 +21,8 @@ pub mod envelope;
 pub mod preview;
 
 pub use clip_track::{
-    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, LinkGroup, TransitionCurve,
+    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge,
+    FoldedMediaSample, LinkGroup, TransitionCurve, fold_media_tick,
 };
 pub use curve_track::{CurveKey, CurveTrack};
 pub use discrete_track::DiscreteTrack;

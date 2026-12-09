@@ -5,6 +5,7 @@ use crate::error::{CoreError, Result};
 mod bezier;
 mod easing;
 mod extrap;
+pub mod modifier;
 #[cfg(feature = "edit")]
 pub mod process;
 mod rotation;
@@ -18,15 +19,22 @@ pub use bezier::{
 pub(crate) use bezier::{CubicValue, lerp, monotone_span_handles};
 pub use easing::eval_easing;
 pub use extrap::{ExtrapolationMap, extrapolation_endpoint_slope, map_extrapolation};
+pub use modifier::{
+    CurveModifier, WaveBlend, WaveShape, eval_modifier_time, eval_modifier_value,
+    range_bounds_with_modifiers,
+};
 #[cfg(feature = "edit")]
 pub use process::{
     BakeOptions, BakeStep, SimplifyMode, SimplifyOptions, SmoothFilter, SmoothOptions, bake_curve,
-    clean_redundant_keys, plan_bake_curve, plan_clean_redundant_keys, plan_resample_curve,
-    plan_simplify_curve, plan_smooth_curve, resample_curve, simplify_curve_bezier, smooth_curve,
+    clean_redundant_keys, plan_bake_curve, plan_bake_modifiers, plan_clean_redundant_keys,
+    plan_resample_curve, plan_simplify_curve, plan_smooth_curve, resample_curve,
+    simplify_curve_bezier, smooth_curve,
 };
+pub(crate) use rotation::eval_quat_hermite_span;
 pub use rotation::{
-    euler_to_quat, euler_unroll_filter, eval_quat_edge, normalize_quat, quat_conj, quat_dot,
-    quat_exp, quat_log, quat_mul, quat_slerp, quat_squad_inner_tangent, quat_to_euler,
+    euler_to_quat, euler_unroll_filter, eval_quat_edge, eval_quat_hermite, normalize_quat,
+    quat_conj, quat_dot, quat_exp, quat_log, quat_mul, quat_slerp, quat_squad_inner_tangent,
+    quat_to_euler,
 };
 pub use tangent::{TangentScratch, recalc_tangents_with_scratch};
 
@@ -164,6 +172,8 @@ pub enum QuatInterp {
     #[default]
     Slerp,
     Squad,
+    /// Component-wise cubic Hermite interpolation followed by quaternion normalization.
+    CubicHermite,
 }
 
 /// Order of fixed-axis rotations for `ChannelGroup::Euler`. Axes are applied in the listed order.

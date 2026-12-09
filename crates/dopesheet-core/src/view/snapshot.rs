@@ -3,7 +3,9 @@ use core::ops::Range;
 
 use crate::curve::Interpolation;
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, DocId, HistoryHeadId, KeyId, MarkerId, PayloadId, TrackId, TransitionId};
+use crate::id::{
+    ClipId, DocId, HistoryHeadId, InstanceId, KeyId, MarkerId, PayloadId, TrackId, TransitionId,
+};
 use crate::model::{TimelineDoc, TransitionCurve, UnitTag, preview::ReadView};
 use crate::time::{
     Tick, TickRange, TickReal,
@@ -17,6 +19,7 @@ use super::{SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewpor
 /// The document publication and effective read view represented by a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotIdentity {
+    pub instance_id: InstanceId,
     pub doc_id: DocId,
     pub history_head: HistoryHeadId,
     pub publish_rev: u64,
@@ -392,6 +395,7 @@ fn build(
     snapshot.scratch_selected_keys = selected;
     result?;
     snapshot.identity = Some(SnapshotIdentity {
+        instance_id: doc.instance_id(),
         doc_id: doc.doc_id(),
         history_head: doc.history_head(),
         publish_rev: doc.publish_rev(),

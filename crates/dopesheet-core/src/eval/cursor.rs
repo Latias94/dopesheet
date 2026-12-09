@@ -1,4 +1,5 @@
-use crate::id::{DocId, TrackId};
+use crate::id::{DocId, HistoryHeadId, InstanceId, TrackId};
+use crate::model::{TimelineDoc, TrackEntry};
 use crate::time::{Tick, TickReal};
 
 /// Playback position last observed by an evaluator, before any extrapolation mapping.
@@ -11,11 +12,38 @@ pub enum CursorState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct CursorBinding {
+    pub instance_id: Option<InstanceId>,
     pub doc_id: DocId,
+    pub history_head: HistoryHeadId,
+    pub publish_rev: u64,
     pub track_id: TrackId,
     pub track_rev: u64,
     // Zero identifies a committed read. A projected preview starts at sequence one.
     pub preview_seq: u64,
+}
+
+impl CursorBinding {
+    pub const UNBOUND: Self = Self {
+        instance_id: None,
+        doc_id: DocId(0),
+        history_head: HistoryHeadId(0),
+        publish_rev: 0,
+        track_id: TrackId::from_raw(0, 0),
+        track_rev: 0,
+        preview_seq: 0,
+    };
+
+    pub fn new(doc: &TimelineDoc, track_id: TrackId, entry: &TrackEntry) -> Self {
+        Self {
+            instance_id: Some(doc.instance_id()),
+            doc_id: doc.doc_id(),
+            history_head: doc.history_head(),
+            publish_rev: doc.publish_rev(),
+            track_id,
+            track_rev: entry.revision(),
+            preview_seq: 0,
+        }
+    }
 }
 
 /// A caller-owned cache of the last evaluated span. Any track or view can reuse it.
@@ -37,12 +65,7 @@ impl EvalCursor {
 
     pub const fn new() -> Self {
         Self {
-            binding: CursorBinding {
-                doc_id: DocId(0),
-                track_id: TrackId::from_raw(0, 0),
-                track_rev: 0,
-                preview_seq: 0,
-            },
+            binding: CursorBinding::UNBOUND,
             seg_idx: Self::NO_SPAN,
             state: CursorState::Unstarted,
         }
@@ -66,6 +89,10 @@ impl EvalCursor {
         self.binding = binding;
         self.state = CursorState::At(time);
         self.invalidate();
+    }
+
+    pub(super) fn record_time(&mut self, time: TickReal) {
+        self.state = CursorState::At(time);
     }
 }
 
@@ -151,4 +178,47 @@ pub(super) fn find_span(
     cursor.binding = binding;
     cursor.seg_idx = u32::try_from(index).unwrap_or(EvalCursor::NO_SPAN);
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::eval::evaluate_curve_at;
+    use crate::model::{CurveKey, CurveTrack, TrackKind, dto::TimelineDocDto};
+
+    #[test]
+    fn cursor_rebinds_when_two_restored_instances_have_equal_publication_stamps() {
+        let mut doc = TimelineDoc::new(DocId(109));
+        let mut curve = CurveTrack::default();
+        let key = |tick: i64, value: f64| {
+            CurveKey::new(
+                Tick(tick),
+                value,
+                KeyTangent {
+                    interpolation: Interpolation::Linear,
+                    ..KeyTangent::default()
+                },
+            )
+        };
+        let first = curve.insert_key(key(0, 0.0)).unwrap();
+        curve.insert_key(key(10, 10.0)).unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let mut other = TimelineDoc::try_from(TimelineDocDto::from(&doc)).unwrap();
+        doc.edit_curve_track(track, |curve| curve.update_key(first, key(0, 2.0)))
+            .unwrap();
+        other
+            .edit_curve_track(track, |curve| curve.update_key(first, key(0, 8.0)))
+            .unwrap();
+        let mut cursor = EvalCursor::new();
+        evaluate_curve_at(&doc, track, Tick(5).into(), Some(&mut cursor)).unwrap();
+        let first_binding = cursor.binding;
+        assert_eq!(first_binding.instance_id, Some(doc.instance_id()));
+        evaluate_curve_at(&other, track, Tick(5).into(), Some(&mut cursor)).unwrap();
+        assert_eq!(cursor.binding.instance_id, Some(other.instance_id()));
+        assert_eq!(cursor.binding.track_rev, first_binding.track_rev);
+        assert_eq!(cursor.binding.history_head, first_binding.history_head);
+        assert_eq!(cursor.binding.publish_rev, first_binding.publish_rev);
+        assert_ne!(cursor.binding, first_binding);
+    }
 }

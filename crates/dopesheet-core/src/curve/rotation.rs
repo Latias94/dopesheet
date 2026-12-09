@@ -206,6 +206,90 @@ fn tick_diff_f64(later: Tick, earlier: Tick) -> f64 {
         .map_or_else(|| later.diff_i128(earlier) as f64, |d| d as f64)
 }
 
+/// Evaluates the glTF-style four-component cubic between unit quaternions with
+/// derivatives in units per tick.
+/// Quaternion signs are preserved throughout the polynomial, including the endpoints.
+/// A near-zero polynomial falls back to shortest-path spherical interpolation.
+pub fn eval_quat_hermite(
+    q0: [f64; 4],
+    out_t0: [f64; 4],
+    q1: [f64; 4],
+    in_t1: [f64; 4],
+    dt_ticks: f64,
+    u: f64,
+) -> [f64; 4] {
+    eval_quat_hermite_parameter(q0, out_t0, q1, in_t1, dt_ticks, [u, 1.0 - u])
+}
+
+pub(crate) fn eval_quat_hermite_span(
+    start: (Tick, [f64; 4]),
+    out_t0: [f64; 4],
+    end: (Tick, [f64; 4]),
+    in_t1: [f64; 4],
+    time: TickReal,
+) -> [f64; 4] {
+    let from_time = TickReal::from_tick(start.0);
+    let to_time = TickReal::from_tick(end.0);
+    if time <= from_time {
+        return start.1;
+    }
+    if time >= to_time {
+        return end.1;
+    }
+    let dt = tick_diff_f64(end.0, start.0);
+    let from_start = time.diff_f64(from_time);
+    let to_end = to_time.diff_f64(time);
+    let uv = if from_start <= to_end {
+        let u = from_start / dt;
+        [u, 1.0 - u]
+    } else {
+        let v = to_end / dt;
+        [1.0 - v, v]
+    };
+    eval_quat_hermite_parameter(start.1, out_t0, end.1, in_t1, dt, uv)
+}
+
+fn eval_quat_hermite_parameter(
+    q0: [f64; 4],
+    out_t0: [f64; 4],
+    q1: [f64; 4],
+    in_t1: [f64; 4],
+    dt_ticks: f64,
+    [u, v]: [f64; 2],
+) -> [f64; 4] {
+    if u <= 0.0 {
+        return q0;
+    }
+    if v <= 0.0 {
+        return q1;
+    }
+    let h00 = (1.0 + 2.0 * u) * v * v;
+    let h01 = (1.0 + 2.0 * v) * u * u;
+    let h10 = u * v * v;
+    let h11 = -u * u * v;
+    let base: [f64; 4] = core::array::from_fn(|i| h00 * q0[i] + h01 * q1[i]);
+    // Sum the derivative terms before applying the duration. Each coefficient
+    // has magnitude below one, so even extreme finite tangents can cancel.
+    let derivatives: [f64; 4] = core::array::from_fn(|i| h10 * out_t0[i] + h11 * in_t1[i]);
+    let q = core::array::from_fn(|i| base[i] + dt_ticks * derivatives[i]);
+    if quat_dot(q, q) >= 1e-24
+        && let Ok(unit) = normalize_quat(q)
+    {
+        return unit;
+    }
+    if q.iter().any(|component| !component.is_finite()) {
+        // Factor the duration out of an overflowing polynomial. Normalization
+        // preserves its direction without multiplying the derivatives again.
+        let time_scale = dt_ticks.abs().max(1.0);
+        let signed_scale = dt_ticks / time_scale;
+        let scaled = core::array::from_fn(|i| base[i] / time_scale + signed_scale * derivatives[i]);
+        if let Ok(unit) = normalize_quat(scaled) {
+            return unit;
+        }
+    }
+    quat_slerp(q0, q1, u)
+}
+
 /// Evaluates an edge of a quaternion track with unit inputs and ordered ticks.
 /// `previous` and `next` supply adjacent samples for Squad. Omit a neighbor at an
 /// open endpoint, or pass its time in the neighboring cycle for a cyclic edge.
@@ -219,6 +303,11 @@ pub fn eval_quat_edge(
 ) -> [f64; 4] {
     let from_time = TickReal::from_tick(start.0);
     let to_time = TickReal::from_tick(end.0);
+    if interpolation == QuatInterp::CubicHermite {
+        // The standalone edge API has no derivative inputs. Track evaluation
+        // supplies authored derivatives to the Hermite span evaluator.
+        return eval_quat_hermite_span(start, [0.0; 4], end, [0.0; 4], time);
+    }
     if time <= from_time {
         return start.1;
     }

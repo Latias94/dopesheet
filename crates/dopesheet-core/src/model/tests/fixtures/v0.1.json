@@ -1,0 +1,283 @@
+{
+  "doc_id": 42,
+  "history_head": 5,
+  "publish_rev": 5,
+  "preview_seq": 5,
+  "timebase": {
+    "ticks_per_second": 705600000,
+    "frame_rate": {
+      "num": 60,
+      "den": 1
+    },
+    "tempo_points": [
+      {
+        "beat": 0.0,
+        "bpm": 120.0,
+        "curve": "Constant"
+      }
+    ],
+    "time_signatures": [
+      {
+        "bar": 0,
+        "numerator": 4,
+        "denominator": 4,
+        "beat_grouping": null
+      }
+    ]
+  },
+  "tracks": {
+    "live": [
+      [
+        {
+          "index": 0,
+          "generation": 1
+        },
+        {
+          "kind": {
+            "Curve": {
+              "times": [
+                0,
+                10
+              ],
+              "values": [
+                2.0,
+                12.0
+              ],
+              "tangents": [
+                {
+                  "in_dt": 0.0,
+                  "in_dv": 0.0,
+                  "out_dt": 0.0,
+                  "out_dv": 0.0,
+                  "interpolation": "Linear",
+                  "tangent_mode": "AutoClamped"
+                },
+                {
+                  "in_dt": 0.0,
+                  "in_dv": 0.0,
+                  "out_dt": 0.0,
+                  "out_dv": 0.0,
+                  "interpolation": "CubicBezier",
+                  "tangent_mode": "AutoClamped"
+                }
+              ],
+              "pre_values": [],
+              "dense_to_key": [
+                {
+                  "index": 0,
+                  "generation": 1
+                },
+                {
+                  "index": 1,
+                  "generation": 1
+                }
+              ],
+              "vacant_keys": [],
+              "default_value": 0.0,
+              "smooth_mode": "LocalAuto",
+              "cyclic_handles": false,
+              "pre_extrapolation": "Hold",
+              "post_extrapolation": "Hold"
+            }
+          },
+          "properties": {
+            "name": "",
+            "flags": 0,
+            "unit": "Unitless",
+            "binding": null
+          },
+          "revision": 1,
+          "parent": null,
+          "children": []
+        }
+      ],
+      [
+        {
+          "index": 1,
+          "generation": 1
+        },
+        {
+          "kind": {
+            "Quat": {
+              "times": [
+                0,
+                10
+              ],
+              "quats": [
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0,
+                  0.0
+                ]
+              ],
+              "interps": [
+                "Slerp",
+                "Squad"
+              ],
+              "dense_to_key": [
+                {
+                  "index": 0,
+                  "generation": 1
+                },
+                {
+                  "index": 1,
+                  "generation": 1
+                }
+              ],
+              "vacant_keys": []
+            }
+          },
+          "properties": {
+            "name": "",
+            "flags": 0,
+            "unit": "Unitless",
+            "binding": null
+          },
+          "revision": 2,
+          "parent": null,
+          "children": []
+        }
+      ],
+      [
+        {
+          "index": 2,
+          "generation": 1
+        },
+        {
+          "kind": {
+            "Discrete": {
+              "times": [
+                4
+              ],
+              "payloads": [
+                9
+              ],
+              "dense_to_key": [
+                {
+                  "index": 0,
+                  "generation": 1
+                }
+              ],
+              "vacant_keys": []
+            }
+          },
+          "properties": {
+            "name": "",
+            "flags": 0,
+            "unit": "Unitless",
+            "binding": null
+          },
+          "revision": 3,
+          "parent": null,
+          "children": []
+        }
+      ],
+      [
+        {
+          "index": 3,
+          "generation": 1
+        },
+        {
+          "kind": {
+            "Clip": {
+              "policy": "StrictNonOverlapping",
+              "clips": [
+                {
+                  "index": 0,
+                  "generation": 1
+                }
+              ]
+            }
+          },
+          "properties": {
+            "name": "",
+            "flags": 0,
+            "unit": "Unitless",
+            "binding": null
+          },
+          "revision": 5,
+          "parent": null,
+          "children": []
+        }
+      ]
+    ],
+    "vacant": []
+  },
+  "root_tracks": [
+    {
+      "index": 0,
+      "generation": 1
+    },
+    {
+      "index": 1,
+      "generation": 1
+    },
+    {
+      "index": 2,
+      "generation": 1
+    },
+    {
+      "index": 3,
+      "generation": 1
+    }
+  ],
+  "clips": {
+    "live": [
+      [
+        {
+          "index": 0,
+          "generation": 1
+        },
+        {
+          "id": {
+            "index": 0,
+            "generation": 1
+          },
+          "start": 20,
+          "duration": 10,
+          "source_in": 0,
+          "source_rate": {
+            "num": 24,
+            "den": 1
+          },
+          "available_range": {
+            "start": 0,
+            "duration": 10
+          },
+          "warp_phase_offset": 0,
+          "time_warp": {
+            "Linear": 1.0
+          },
+          "fade_in": 0,
+          "fade_out": 0,
+          "link_group": null,
+          "payload": 7
+        }
+      ]
+    ],
+    "vacant": []
+  },
+  "transitions": {
+    "live": [],
+    "vacant": []
+  },
+  "markers": {
+    "live": [],
+    "vacant": []
+  },
+  "link_groups": {
+    "live": [],
+    "vacant": []
+  },
+  "channel_groups": {
+    "live": [],
+    "vacant": []
+  }
+}

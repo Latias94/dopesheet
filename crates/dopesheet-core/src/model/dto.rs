@@ -2,9 +2,10 @@
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::curve::{CurveSmoothMode, Extrapolation, KeyTangent, QuatInterp};
+use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation, KeyTangent, QuatInterp};
 use crate::error::{CoreError, Result};
 use crate::id::{
     ChannelGroupId, ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, MarkerId, PayloadId,
@@ -23,7 +24,8 @@ use super::{
 };
 
 /// Serialized state excludes leases, projections, and derived indices.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimelineDocDto {
     pub doc_id: DocId,
     pub history_head: HistoryHeadId,
@@ -39,7 +41,8 @@ pub struct TimelineDocDto {
     pub channel_groups: ArenaDto<ChannelGroupId, ChannelGroup>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimebaseDto {
     pub ticks_per_second: i64,
     pub frame_rate: FrameRate,
@@ -48,13 +51,17 @@ pub struct TimebaseDto {
 }
 
 /// Live entries and removed handles in slot reuse order (last vacancy is reused first).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArenaDto<K, T> {
     pub live: Vec<(K, T)>,
     pub vacant: Vec<K>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub high_water: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrackDto {
     pub kind: TrackKindDto,
     pub properties: TrackProperties,
@@ -63,7 +70,8 @@ pub struct TrackDto {
     pub children: Vec<TrackId>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TrackKindDto {
     Group,
     Curve(CurveTrackDto),
@@ -78,7 +86,8 @@ pub enum TrackKindDto {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CurveTrackDto {
     pub times: Vec<Tick>,
     pub values: Vec<f64>,
@@ -86,36 +95,52 @@ pub struct CurveTrackDto {
     pub pre_values: Vec<(KeyId, f64)>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub key_high_water: Vec<(u32, u32)>,
     pub default_value: f64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub modifiers: Vec<CurveModifier>,
     pub smooth_mode: CurveSmoothMode,
     pub cyclic_handles: bool,
     pub pre_extrapolation: Extrapolation,
     pub post_extrapolation: Extrapolation,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct QuatTrackDto {
     pub times: Vec<Tick>,
     pub quats: Vec<[f64; 4]>,
     pub interps: Vec<QuatInterp>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub in_tangents: Vec<[f64; 4]>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub out_tangents: Vec<[f64; 4]>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub key_high_water: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DiscreteTrackDto {
     pub times: Vec<Tick>,
     pub payloads: Vec<PayloadId>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub key_high_water: Vec<(u32, u32)>,
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for TimelineDoc {
     fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
         TimelineDocDto::from(self).serialize(serializer)
     }
 }
 
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for TimelineDoc {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         Self::try_from(TimelineDocDto::deserialize(deserializer)?).map_err(serde::de::Error::custom)
@@ -251,6 +276,7 @@ impl<K: SlotKey, T> ArenaDto<K, T> {
         Self {
             live: arena.iter().map(|(id, entry)| (id, value(entry))).collect(),
             vacant: arena.vacant_keys().collect(),
+            high_water: arena.capture_high_water(),
         }
     }
 
@@ -263,6 +289,7 @@ impl<K: SlotKey, T> ArenaDto<K, T> {
         Ok(ArenaDto {
             live,
             vacant: self.vacant,
+            high_water: self.high_water,
         })
     }
 
@@ -305,6 +332,7 @@ impl<K: SlotKey, T> ArenaDto<K, T> {
         for &id in &self.vacant {
             ensure(arena.remove(id).is_some(), "failed to restore vacant slot")?;
         }
+        arena.restore_high_water(&self.high_water)?;
         Ok((arena, Vacancies(self.vacant)))
     }
 }
@@ -320,7 +348,9 @@ impl From<&TrackKind> for TrackKindDto {
                 pre_values: track.pre_values.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
+                key_high_water: track.keys.key_slots.capture_high_water(),
                 default_value: track.default_value,
+                modifiers: track.modifiers.clone(),
                 smooth_mode: track.smooth_mode,
                 cyclic_handles: track.cyclic_handles,
                 pre_extrapolation: track.pre_extrapolation,
@@ -330,8 +360,11 @@ impl From<&TrackKind> for TrackKindDto {
                 times: track.times.clone(),
                 quats: track.quats.clone(),
                 interps: track.interps.clone(),
+                in_tangents: track.in_tangents.clone(),
+                out_tangents: track.out_tangents.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
+                key_high_water: track.keys.key_slots.capture_high_water(),
             }),
             TrackKind::Clip(track) => Self::Clip {
                 policy: track.policy,
@@ -342,6 +375,7 @@ impl From<&TrackKind> for TrackKindDto {
                 payloads: track.payloads.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
+                key_high_water: track.keys.key_slots.capture_high_water(),
             }),
             TrackKind::Marker(track) => Self::Marker {
                 markers: track.markers.clone(),
@@ -396,9 +430,10 @@ impl TryFrom<CurveTrackDto> for CurveTrack {
             times: dto.times,
             values: dto.values,
             tangents: dto.tangents,
-            keys: restore_keys(dto.dense_to_key, dto.vacant_keys)?,
+            keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
             pre_values: dto.pre_values,
             default_value: dto.default_value,
+            modifiers: dto.modifiers,
             smooth_mode: dto.smooth_mode,
             cyclic_handles: dto.cyclic_handles,
             pre_extrapolation: dto.pre_extrapolation,
@@ -425,6 +460,9 @@ impl TryFrom<CurveTrackDto> for CurveTrack {
                 "invalid scalar value or tangent",
             )?;
         }
+        for modifier in &curve.modifiers {
+            validated(modifier.validate(), "invalid curve modifier")?;
+        }
         curve.rebuild_key_slots();
         #[cfg(feature = "edit")]
         curve.envelope.prewarm(curve.times.len());
@@ -440,6 +478,22 @@ impl TryFrom<QuatTrackDto> for QuatTrack {
             &dto.times,
             &[dto.quats.len(), dto.interps.len(), dto.dense_to_key.len()],
         )?;
+        let has_hermite = dto.interps.contains(&QuatInterp::CubicHermite);
+        let empty_tangents = dto.in_tangents.is_empty() && dto.out_tangents.is_empty();
+        ensure(
+            (empty_tangents && !has_hermite)
+                || (dto.in_tangents.len() == dto.times.len()
+                    && dto.out_tangents.len() == dto.times.len()),
+            "invalid quaternion tangent array lengths",
+        )?;
+        ensure(
+            dto.in_tangents
+                .iter()
+                .chain(&dto.out_tangents)
+                .flatten()
+                .all(|v| v.is_finite()),
+            "non-finite quaternion derivative",
+        )?;
         for quat in &dto.quats {
             let norm_sq = quat
                 .iter()
@@ -454,7 +508,17 @@ impl TryFrom<QuatTrackDto> for QuatTrack {
             times: dto.times,
             quats: dto.quats,
             interps: dto.interps,
-            keys: restore_keys(dto.dense_to_key, dto.vacant_keys)?,
+            in_tangents: if has_hermite {
+                dto.in_tangents
+            } else {
+                Vec::new()
+            },
+            out_tangents: if has_hermite {
+                dto.out_tangents
+            } else {
+                Vec::new()
+            },
+            keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
         })
     }
 }
@@ -467,19 +531,28 @@ impl TryFrom<DiscreteTrackDto> for DiscreteTrack {
         Ok(Self {
             times: dto.times,
             payloads: dto.payloads,
-            keys: restore_keys(dto.dense_to_key, dto.vacant_keys)?,
+            keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
         })
     }
 }
 
-fn restore_keys(dense_to_key: Vec<KeyId>, vacant: Vec<KeyId>) -> Result<KeyIndex> {
+fn restore_keys(
+    dense_to_key: Vec<KeyId>,
+    vacant: Vec<KeyId>,
+    high_water: Vec<(u32, u32)>,
+) -> Result<KeyIndex> {
     let live = dense_to_key
         .iter()
         .copied()
         .enumerate()
         .map(|(index, id)| (id, index))
         .collect();
-    let (key_slots, vacancies) = ArenaDto { live, vacant }.restore(|| 0)?;
+    let (key_slots, vacancies) = ArenaDto {
+        live,
+        vacant,
+        high_water,
+    }
+    .restore(|| 0)?;
     Ok(KeyIndex {
         dense_to_key,
         key_slots,

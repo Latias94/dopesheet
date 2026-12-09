@@ -214,7 +214,7 @@ impl KeySeries<'_> {
                 match track.interps()[index] {
                     QuatInterp::Constant => Interpolation::Constant,
                     QuatInterp::Slerp => Interpolation::Linear,
-                    QuatInterp::Squad => Interpolation::CubicBezier,
+                    QuatInterp::Squad | QuatInterp::CubicHermite => Interpolation::CubicBezier,
                 },
                 false,
             ),

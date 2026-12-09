@@ -7,8 +7,8 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ChannelGroupId, ClipId, DocId, HistoryHeadId, LinkGroupId, MarkerId, ScalarCurveRef, SlotArena,
-    TrackId, TransitionId,
+    ChannelGroupId, ClipId, DocId, HistoryHeadId, InstanceId, LinkGroupId, MarkerId,
+    ScalarCurveRef, SlotArena, TrackId, TransitionId,
 };
 use crate::time::{FrameRate, TempoPoint, Tick, TickRange, TickReal, Timebase};
 
@@ -29,6 +29,7 @@ pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
 #[derive(Debug)]
 pub struct TimelineDoc {
     pub(super) doc_id: DocId,
+    instance_id: InstanceId,
     pub(super) history_head: HistoryHeadId,
     // An exact restore identifies its canonical contents separately from its publication head.
     #[cfg(feature = "edit")]
@@ -51,8 +52,7 @@ pub struct TimelineDoc {
     pub(super) preview: PreviewWorkspace,
 }
 
-#[derive(Debug, Default)]
-#[cfg_attr(feature = "edit", derive(Clone))]
+#[derive(Clone, Debug, Default)]
 pub(super) struct DocVacancies {
     pub tracks: Vacancies<TrackId>,
     pub clips: Vacancies<ClipId>,
@@ -62,11 +62,41 @@ pub(super) struct DocVacancies {
     pub channel_groups: Vacancies<ChannelGroupId>,
 }
 
+impl Clone for TimelineDoc {
+    /// Clones the committed document into a new runtime instance with an empty preview workspace.
+    fn clone(&self) -> Self {
+        Self {
+            doc_id: self.doc_id,
+            instance_id: InstanceId::next(),
+            history_head: self.history_head,
+            #[cfg(feature = "edit")]
+            restored_from: self.restored_from,
+            publish_rev: self.publish_rev,
+            preview_seq: self.preview_seq,
+            timebase: self.timebase.clone(),
+            tracks: self.tracks.clone(),
+            solo_track_count: self.solo_track_count,
+            root_tracks: self.root_tracks.clone(),
+            clips: self.clips.clone(),
+            transitions: self.transitions.clone(),
+            markers: self.markers.clone(),
+            link_groups: self.link_groups.clone(),
+            channel_groups: self.channel_groups.clone(),
+            warp_dependents: self.warp_dependents.clone(),
+            transitions_by_pair: self.transitions_by_pair.clone(),
+            vacancies: self.vacancies.clone(),
+            #[cfg(feature = "edit")]
+            preview: PreviewWorkspace::default(),
+        }
+    }
+}
+
 impl TimelineDoc {
     /// Creates a document with an identity supplied by the host and the default timebase.
     pub fn new(doc_id: DocId) -> Self {
         Self {
             doc_id,
+            instance_id: InstanceId::next(),
             history_head: HistoryHeadId(0),
             #[cfg(feature = "edit")]
             restored_from: None,
@@ -91,6 +121,10 @@ impl TimelineDoc {
 
     pub const fn doc_id(&self) -> DocId {
         self.doc_id
+    }
+
+    pub const fn instance_id(&self) -> InstanceId {
+        self.instance_id
     }
 
     pub const fn history_head(&self) -> HistoryHeadId {
@@ -142,7 +176,6 @@ impl TimelineDoc {
         self.tracks.get_slot_value(slot_index)
     }
 
-    #[cfg(any(feature = "edit", feature = "serde"))]
     pub(crate) fn recompute_solo_track_count(&mut self) {
         let count = self
             .tracks
@@ -719,9 +752,13 @@ impl TimelineDoc {
             .into_iter()
             .filter(|&(left, right)| !self.transitions_by_pair.contains_key(&(track, left, right)))
             .collect();
+        let reusable = removed
+            .iter()
+            .filter(|(_, id)| self.transitions.can_reuse_slot(*id))
+            .count();
         let needed = added
             .len()
-            .saturating_sub(removed.len() + self.transitions.free_count());
+            .saturating_sub(reusable + self.transitions.free_count());
         if self.transitions.slot_count() as u64 + needed as u64 > u64::from(u32::MAX) + 1 {
             return Err(CoreError::ArithmeticOverflow);
         }

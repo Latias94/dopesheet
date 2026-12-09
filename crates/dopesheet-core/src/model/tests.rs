@@ -419,3 +419,4 @@ proptest! {
 mod archives;
 #[cfg(feature = "edit")]
 mod editing;
+mod wave_b0;

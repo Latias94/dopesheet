@@ -1,11 +1,11 @@
 use alloc::vec::Vec;
 
 use crate::curve::{
-    CubicValue, Extrapolation, Interpolation, eval_span_at_real, extrapolation_endpoint_slope,
-    lerp, map_extrapolation,
+    CubicValue, CurveModifier, Extrapolation, Interpolation, eval_modifier_time,
+    eval_modifier_value, eval_span_at_real, extrapolation_endpoint_slope, lerp, map_extrapolation,
 };
 use crate::error::{CoreError, Result};
-use crate::id::{DocId, HistoryHeadId, TrackId};
+use crate::id::{DocId, HistoryHeadId, InstanceId, TrackId};
 #[cfg(feature = "edit")]
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{CurveSamples, CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
@@ -55,26 +55,41 @@ struct ScalarRead<'a> {
     samples: CurveSamples<'a>,
     default_value: f64,
     extrapolation: [Extrapolation; 2],
+    modifiers: &'a [CurveModifier],
     binding: CursorBinding,
 }
 
 impl<'a> ScalarRead<'a> {
     fn new(doc: &TimelineDoc, track: TrackId, entry: &TrackEntry, curve: &'a CurveTrack) -> Self {
+        Self::from_curve(curve, CursorBinding::new(doc, track, entry))
+    }
+
+    fn from_curve(curve: &'a CurveTrack, binding: CursorBinding) -> Self {
         Self {
             samples: curve.samples(),
             default_value: curve.default_value(),
             extrapolation: [curve.pre_extrapolation, curve.post_extrapolation],
-            binding: CursorBinding {
-                doc_id: doc.doc_id(),
-                track_id: track,
-                track_rev: entry.revision(),
-                preview_seq: 0,
-            },
+            modifiers: curve.modifiers(),
+            binding,
         }
     }
 
     #[inline]
     fn sample(&self, time: TickReal, cursor: Option<&mut EvalCursor>) -> f64 {
+        if self.modifiers.is_empty() {
+            return self.sample_base(time, cursor);
+        }
+        let mapped = eval_modifier_time(self.modifiers, time);
+        let mut cursor = cursor;
+        let base = self.sample_base(mapped, cursor.as_deref_mut());
+        if let Some(cursor) = cursor {
+            cursor.record_time(time);
+        }
+        eval_modifier_value(self.modifiers, time, base)
+    }
+
+    #[inline]
+    fn sample_base(&self, time: TickReal, cursor: Option<&mut EvalCursor>) -> f64 {
         let times = self.samples.times();
         let len = times.len();
         if len <= 1 {
@@ -300,6 +315,12 @@ fn refill_and_sample_slot(
     let TrackKind::Curve(curve) = entry.kind() else {
         unreachable!("validated compiled curve track");
     };
+    if !curve.modifiers().is_empty() {
+        // Modifier stacks may change the sampled span or the value at any raw tick.
+        // Use the reference path until a modifier-aware compiled descriptor exists.
+        *cached = CachedSpan::EMPTY;
+        return ScalarRead::from_curve(curve, CursorBinding::UNBOUND).sample(time, None);
+    }
     let times = curve.times();
     let len = times.len();
     if len <= 1 {
@@ -535,6 +556,16 @@ pub struct CurveEvalRequest {
     pub blend: BlendMode,
 }
 
+/// A scalar layer with an optional independently sampled weight curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerCurveRequest {
+    pub track: TrackId,
+    pub slot: usize,
+    pub weight: f64,
+    pub weight_track: Option<TrackId>,
+    pub blend: BlendMode,
+}
+
 const BATCH_BLOCK: usize = 1024;
 
 /// Reusable block-indexed execution plan for repeated [`evaluate_curves_batch_with_plan`] calls
@@ -621,7 +652,7 @@ struct CompiledWrite {
 /// contiguous 64-byte cache-line-aligned active-span descriptors (`CachedSpan`)
 /// so steady-state playback evaluates without chasing `TimelineDoc` track arenas.
 ///
-/// Every [`Self::evaluate`] call verifies `(doc_id, history_head, publish_rev)` in
+/// Every [`Self::evaluate`] call verifies `(instance_id, doc_id, history_head, publish_rev)` in
 /// `O(1)` and then executes with `0 B` heap allocation:
 /// - **Direct 1:1 full-override rigs**: skips the `base -> out` copy, intermediate
 ///   buffer, and slot indirection, writing directly to sequential output slots.
@@ -634,6 +665,7 @@ struct CompiledWrite {
 /// automatically when the document advances.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledCurveBatch {
+    instance_id: Option<InstanceId>,
     doc_id: DocId,
     history_head: HistoryHeadId,
     publish_rev: u64,
@@ -660,6 +692,7 @@ impl CompiledCurveBatch {
     /// Creates an empty, uncompiled batch evaluator that can be populated and reused via [`Self::compile`].
     pub const fn new() -> Self {
         Self {
+            instance_id: None,
             doc_id: DocId(0),
             history_head: HistoryHeadId(0),
             publish_rev: 0,
@@ -686,6 +719,7 @@ impl CompiledCurveBatch {
     #[inline]
     pub const fn is_valid_for(&self, doc: &TimelineDoc) -> bool {
         self.compiled
+            && matches!(self.instance_id, Some(id) if id.as_u64() == doc.instance_id().as_u64())
             && self.doc_id.0 == doc.doc_id().0
             && self.history_head.0 == doc.history_head().0
             && self.publish_rev == doc.publish_rev()
@@ -880,6 +914,7 @@ impl CompiledCurveBatch {
             self.direct_identity_slots = false;
         }
 
+        self.instance_id = Some(doc.instance_id());
         self.doc_id = doc.doc_id();
         self.history_head = doc.history_head();
         self.publish_rev = doc.publish_rev();
@@ -893,8 +928,7 @@ impl CompiledCurveBatch {
 
     /// Evaluates the pre-compiled batch against `doc` at `time` with `0 B` heap allocation.
     ///
-    /// Fails with [`CoreError::DocumentMismatch`] or [`CoreError::HistoryHeadMismatch`]
-    /// if `doc` has changed since [`Self::compile`].
+    /// Requires the same document instance and publication used by [`Self::compile`].
     pub fn evaluate(
         &mut self,
         doc: &TimelineDoc,
@@ -911,6 +945,12 @@ impl CompiledCurveBatch {
             return Err(CoreError::DocumentMismatch {
                 expected: self.doc_id,
                 actual: doc.doc_id(),
+            });
+        }
+        if self.instance_id != Some(doc.instance_id()) {
+            return Err(CoreError::InstanceMismatch {
+                expected: self.instance_id.expect("compiled instance identity"),
+                actual: doc.instance_id(),
             });
         }
         if self.history_head != doc.history_head() || self.publish_rev != doc.publish_rev() {

@@ -68,6 +68,7 @@ pub enum ConstraintBlocker {
     OverlapExceeded(TrackId),
     LockedTrack(TrackId),
     SpanningClipBlocked(ClipId),
+    SplitInsideTransition(ClipId),
     WarpBoundsExceeded(ClipId),
 }
 
@@ -84,6 +85,7 @@ impl fmt::Display for ConstraintBlocker {
             }
             Self::LockedTrack(track) => write!(f, "track is locked: {track:?}"),
             Self::SpanningClipBlocked(id) => write!(f, "clip spans the ripple pivot: {id:?}"),
+            Self::SplitInsideTransition(id) => write!(f, "split is inside a crossfade for {id:?}"),
             Self::WarpBoundsExceeded(id) => {
                 write!(f, "source warp exceeds its representable bounds for {id:?}")
             }
