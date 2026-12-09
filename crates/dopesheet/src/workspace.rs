@@ -1,11 +1,21 @@
 //! Ergonomic single-view workspace facade combining [`TimelineDoc`], [`TimelineSession`],
 //! [`HistoryStack`], and a reusable [`TimelineViewSnapshot`].
 
+use crate::curve::{
+    BakeOptions, Interpolation, SimplifyOptions, SmoothOptions, TangentMode, plan_bake_curve,
+    plan_clean_redundant_keys, plan_resample_curve, plan_simplify_curve, plan_smooth_curve,
+};
 use crate::error::Result;
-use crate::id::{DocId, SessionId};
-use crate::interaction::{InputOutcome, TimelineInput, TimelineSession};
+use crate::id::{DocId, KeyId, SessionId, TrackId};
+use crate::interaction::{
+    InputOutcome, KeyClipboard, MirrorAxis, PasteOptions, QuantizeGrid, TimelineInput,
+    TimelineSession, plan_breakdown_tween, plan_copy_keys, plan_duplicate_keys, plan_mirror_keys,
+    plan_paste_keys, plan_quantize_keys, plan_set_key_tangents,
+};
 use crate::model::TimelineDoc;
+use crate::model::preview::{KeyCollisionPolicy, ReadView};
 use crate::nle::PlanResult;
+use crate::time::Tick;
 use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack, apply_delta};
 use crate::view::{TimelineViewSnapshot, Viewport2D, build_view_snapshot};
 
@@ -110,6 +120,134 @@ impl DopesheetWorkspace {
         };
         self.apply_edit(&delta, label)?;
         Ok(true)
+    }
+
+    /// Copies the currently selected keys into a value-owned [`KeyClipboard`].
+    pub fn copy_selection(&self) -> Result<KeyClipboard> {
+        plan_copy_keys(&self.doc, &self.session.selection)
+    }
+
+    /// Pastes a [`KeyClipboard`] into the document in one atomic undoable edit.
+    pub fn paste_keys(
+        &mut self,
+        clipboard: &KeyClipboard,
+        options: PasteOptions<'_>,
+    ) -> Result<bool> {
+        let outcome = plan_paste_keys(&self.doc, clipboard, options)?;
+        self.apply_outcome(outcome, "Paste keys")
+    }
+
+    /// Duplicates the current key selection at a signed tick `offset` in one undoable edit.
+    pub fn duplicate_selection(
+        &mut self,
+        offset: Tick,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<bool> {
+        let outcome =
+            plan_duplicate_keys(&self.doc, &self.session.selection, offset, collision_policy)?;
+        self.apply_outcome(outcome, "Duplicate keys")
+    }
+
+    /// Mirrors the current key selection across time or value in one undoable edit.
+    pub fn mirror_selection(&mut self, axis: MirrorAxis) -> Result<bool> {
+        let outcome = plan_mirror_keys(&self.doc, &self.session.selection, axis)?;
+        self.apply_outcome(outcome, "Mirror keys")
+    }
+
+    /// Quantizes the current key selection onto `grid` in one undoable edit.
+    pub fn quantize_selection(
+        &mut self,
+        grid: QuantizeGrid,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<bool> {
+        let outcome =
+            plan_quantize_keys(&self.doc, &self.session.selection, grid, collision_policy)?;
+        self.apply_outcome(outcome, "Quantize keys")
+    }
+
+    /// Updates interpolation and/or tangent mode on selected curve keys in one undoable edit.
+    pub fn set_selection_tangents(
+        &mut self,
+        interp: Option<Interpolation>,
+        tangent_mode: Option<TangentMode>,
+        recalc_neighbors: bool,
+    ) -> Result<bool> {
+        let outcome = plan_set_key_tangents(
+            &self.doc,
+            &self.session.selection,
+            interp,
+            tangent_mode,
+            recalc_neighbors,
+        )?;
+        self.apply_outcome(outcome, "Set key tangents")
+    }
+
+    /// Inserts or updates breakdown/tween keys across `tracks` at `at_tick` in one undoable edit.
+    pub fn breakdown_tween(
+        &mut self,
+        tracks: &[TrackId],
+        at_tick: Tick,
+        factor: f64,
+        tangent_mode: Option<TangentMode>,
+    ) -> Result<bool> {
+        let outcome = plan_breakdown_tween(&self.doc, tracks, at_tick, factor, tangent_mode)?;
+        self.apply_outcome(outcome, "Breakdown tween")
+    }
+
+    /// Bakes a scalar curve track over `options` in one undoable edit.
+    pub fn bake_curve(
+        &mut self,
+        track: TrackId,
+        view: ReadView,
+        options: BakeOptions,
+    ) -> Result<bool> {
+        let outcome = plan_bake_curve(&self.doc, track, view, options)?;
+        self.apply_outcome(outcome, "Bake curve")
+    }
+
+    /// Resamples a scalar curve track over `options` in one undoable edit.
+    pub fn resample_curve(
+        &mut self,
+        track: TrackId,
+        view: ReadView,
+        options: BakeOptions,
+    ) -> Result<bool> {
+        let outcome = plan_resample_curve(&self.doc, track, view, options)?;
+        self.apply_outcome(outcome, "Resample curve")
+    }
+
+    /// Simplifies a scalar curve track (or inclusive tick subrange) in one undoable edit.
+    pub fn simplify_curve(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        pinned: &[KeyId],
+        options: SimplifyOptions,
+    ) -> Result<bool> {
+        let outcome = plan_simplify_curve(&self.doc, track, bounds, pinned, options)?;
+        self.apply_outcome(outcome, "Simplify curve")
+    }
+
+    /// Applies a denoising smooth filter to a scalar curve track in one undoable edit.
+    pub fn smooth_curve(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        options: SmoothOptions,
+    ) -> Result<bool> {
+        let outcome = plan_smooth_curve(&self.doc, track, bounds, options)?;
+        self.apply_outcome(outcome, "Smooth curve")
+    }
+
+    /// Removes provably redundant interior keys from a scalar curve track in one undoable edit.
+    pub fn clean_redundant_keys(
+        &mut self,
+        track: TrackId,
+        bounds: Option<(Tick, Tick)>,
+        epsilon: f64,
+    ) -> Result<bool> {
+        let outcome = plan_clean_redundant_keys(&self.doc, track, bounds, epsilon)?;
+        self.apply_outcome(outcome, "Clean redundant keys")
     }
 
     /// Commits any active interactive gesture into canonical document history.
@@ -462,5 +600,89 @@ mod tests {
         });
         assert_eq!(allocs.count_total, 0);
         assert_eq!(allocs.bytes_total, 0);
+    }
+
+    #[test]
+    fn wave_a_workspace_helpers_round_trip_and_preserve_redo_on_no_change() {
+        use crate::curve::{BakeOptions, BakeStep, SimplifyOptions};
+        use crate::interaction::{MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid};
+        use crate::model::preview::{KeyCollisionPolicy, ReadView};
+
+        let (mut ws, track) = make_workspace();
+        // Bake at 1/2 second steps across [1s, 3s] -> 5 keys.
+        let baked = ws
+            .bake_curve(
+                track,
+                ReadView::Committed,
+                BakeOptions::new(BakeStep::FixedTickStep(Tick(FLICKS_PER_SECOND / 2))),
+            )
+            .unwrap();
+        assert!(baked);
+        assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 5);
+
+        // Simplify straight line back down to 2 keys.
+        let simplified = ws
+            .simplify_curve(
+                track,
+                None,
+                &[],
+                SimplifyOptions {
+                    max_error: 1e-6,
+                    ..SimplifyOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(simplified);
+        assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 2);
+
+        // Breakdown insert at midpoint (2s) with 0.75 bias -> 3 keys.
+        assert!(
+            ws.breakdown_tween(&[track], Tick(2 * FLICKS_PER_SECOND), 0.75, None)
+                .unwrap()
+        );
+        assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 3);
+
+        // Undo breakdown, then run a no-op quantize (all keys already on 1s grid):
+        // Redo MUST stay intact!
+        ws.undo().unwrap();
+        assert!(ws.can_redo());
+        let head_before = ws.doc().history_head();
+        let all_keys: alloc::vec::Vec<_> = ws
+            .doc()
+            .curve_track(track)
+            .unwrap()
+            .dense_to_key()
+            .iter()
+            .map(|&k| (track, k))
+            .collect();
+        ws.session_mut().selection.keys = all_keys;
+        let changed = ws
+            .quantize_selection(
+                QuantizeGrid::TickStep(Tick(FLICKS_PER_SECOND)),
+                KeyCollisionPolicy::OverwriteExisting,
+            )
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(ws.doc().history_head(), head_before);
+        assert!(ws.can_redo());
+
+        // Redo restores the 3-key breakdown state cleanly.
+        ws.redo().unwrap();
+        assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 3);
+
+        // Copy, paste shifted by +5s, then mirror in value across 0.0.
+        let clip = ws.copy_selection().unwrap();
+        assert!(
+            ws.paste_keys(
+                &clip,
+                PasteOptions {
+                    time_mode: PasteTimeMode::Offset(Tick(5 * FLICKS_PER_SECOND)),
+                    ..PasteOptions::default()
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 5);
+        assert!(ws.mirror_selection(MirrorAxis::Value(0.0)).unwrap());
     }
 }
