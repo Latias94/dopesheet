@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Curve Processing & Pro Authoring Ops (ADR-0005)**:
+  - Offline curve processing (`bake_curve`, `resample_curve`, closed-form & weighted `simplify_curve_bezier` preserving dual-valued jumps, `smooth_curve` full C² chain, `clean_redundant_keys`), atomic `EditOp::ReplaceCurveRange`, `EditOutcome::NoChange` Redo preservation, and `track_survivor_map`.
+  - Bulk authoring ops (`KeyClipboard`, `Mirror`, `Quantize`, `BulkTangents`, `Breakdown/Tween`), zero-allocation `SoftSelection` live drag, and ephemeral blank-tick key scrubbing in `PreviewWorkspace`.
+- **Composition, Modifiers, Loops, Hermite Rotations & Compiled Batches (ADR-0006)**:
+  - Runtime `InstanceId` preventing cross-document cache aliasing; non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 envelope bounds and `ClipTimeWarp::Curve` isolation; `plan_bake_modifiers`.
+  - Half-open `ClipLoopMode` (`Loop`, `PingPong`) with `fold_media_tick`, `SplitInsideTransition` guard, and unfolded loop+warp event traversal.
+  - Native lazy `QuatInterp::CubicHermite` derivatives on `QuatTrack`, animated `LayerCurveRequest`, `SubSequenceResolver` with exact rational `i128` timebase conversion and ancestor-only cycle check, `CompiledQuatBatch`, `CompiledGroupBatch`, and `CompiledCurveBatch::evaluate_view`.
+- **Interchange & Compact Binary Format (ADR-0007)**:
+  - Zero-dep `#![no_std]` `dopesheet-core::binary` (`.dsbin` v1) with CRC-32 framing, sparse live-slot `max_generation` preservation (shared with JSON DTOs), and `DecodeLimits` peak-RAM / validation-work budgets.
+  - Zero-new-dep `dopesheet::gltf` (glTF 2.0 `CUBICSPLINE` round-trip, strided/normalized/sparse accessors) and enhanced `dopesheet::otio` (`LinearTimeWarp.1`, `FreezeFrame.1`, `OtioMetadata::propagate_split`, nested `Stack.1` `OtioBundle`).
+- **Multi-View Studio UI (`dopesheet-imgui` Pro & `dopesheet-egui`)**:
+  - `MultiViewHost`, `TimelinePaneView`, session-owned `TrackFilter`, undoable `EditOp::MoveTrack`, `HistoryStack::jump_to`, `VisibleClipMediaSegment`, `hit_test_point`, and shared `dopesheet::format`.
+  - `dopesheet-imgui` Pro panels (context menu, field-diff Inspector, Outliner filter/reorder, History panel, `ClipContentPainter` waveform) and brand-new pure-Rust `#![forbid(unsafe_code)]` `dopesheet-egui` (`egui 0.31.1`, MSRV 1.88).
+- **Parallel Evaluation, C99 FFI & WASM Canvas2D Playground (ADR-0008)**:
+  - `dopesheet::parallel` (`ShardedCurveBatch` / `ShardedQuatBatch` via Rayon with global `SOLO`, contiguous whole-slot sharding, and `0 B` steady-state allocation on warmed pools).
+  - `dopesheet-ffi` strict C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS `ds_last_error()`, exact in-place vs disjoint aliasing checks, `c99_smoke.c`).
+  - `dopesheet-wasm` safe JS-owned typed-array bridge and zero-bundler 100k-key HTML5 Canvas2D `examples/web-playground/`.
+- **`dopesheet-bench`**:
+  - Added 6th Criterion suite `v02_features` (137 total measured cases) covering curve simplification, `CompiledQuatBatch`, `CompiledGroupBatch`, `.dsbin` vs JSON, and 65,536-track Rayon sharding.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

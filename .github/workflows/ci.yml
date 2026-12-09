@@ -55,8 +55,27 @@ jobs:
       - name: Test workspace (--all-features)
         run: cargo nextest run --workspace --all-features
 
-      - name: Test slim runtime profile (dopesheet-core eval-only)
-        run: cargo nextest run -p dopesheet-core --no-default-features --features eval
+      - name: Test slim runtime profiles (dopesheet-core eval & eval,binary)
+        run: |
+          cargo nextest run -p dopesheet-core --no-default-features --features eval
+          cargo nextest run -p dopesheet-core --no-default-features --features eval,binary
+
+      - name: Test isolated facade features (gltf, otio, parallel)
+        run: |
+          cargo nextest run -p dopesheet --no-default-features --features gltf
+          cargo nextest run -p dopesheet --no-default-features --features otio
+          cargo nextest run -p dopesheet --no-default-features --features parallel
+
+      - name: Compile and run C99 FFI smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p dopesheet-ffi
+          gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
+            -I crates/dopesheet-ffi/include \
+            crates/dopesheet-ffi/tests/c99_smoke.c \
+            -L target/debug -ldopesheet_ffi -Wl,-rpath,'$ORIGIN' \
+            -o target/debug/c99_smoke
+          ./target/debug/c99_smoke
 
       - name: Doc tests
         run: cargo test --workspace --doc --all-features
@@ -69,14 +88,16 @@ jobs:
       - name: Clippy workspace (--all-targets --all-features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Clippy slim runtime profile (eval-only)
-        run: cargo clippy -p dopesheet-core --all-targets --no-default-features --features eval -- -D warnings
+      - name: Clippy slim runtime profiles (eval & eval,binary)
+        run: |
+          cargo clippy -p dopesheet-core --all-targets --no-default-features --features eval -- -D warnings
+          cargo clippy -p dopesheet-core --all-targets --no-default-features --features eval,binary -- -D warnings
 
       - name: Verify Criterion benchmarks compile cleanly
-        run: cargo check -p dopesheet-bench --benches
+        run: cargo check -p dopesheet-bench --benches --all-features
 
   wasm:
-    name: WebAssembly no_std Core (eval & edit)
+    name: WebAssembly Core & Playground Bridge
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -85,14 +106,17 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check wasm32-unknown-unknown (--features eval)
-        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features eval
+      - name: Check dopesheet-core wasm32 (eval, eval+binary, edit+binary)
+        run: |
+          cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features eval
+          cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features eval,binary
+          cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit,binary
 
-      - name: Check wasm32-unknown-unknown (--features edit)
-        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit
+      - name: Check dopesheet-wasm wasm32
+        run: cargo check -p dopesheet-wasm --target wasm32-unknown-unknown
 
   msrv:
-    name: MSRV 1.88 (core, facade & egui)
+    name: MSRV 1.88 (core, facade, egui, ffi & wasm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,17 +125,20 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check dopesheet-core (eval-only) on Rust 1.88
-        run: cargo check -p dopesheet-core --no-default-features --features eval
-
-      - name: Check dopesheet-core (all-features) on Rust 1.88
-        run: cargo check -p dopesheet-core --all-features
+      - name: Check dopesheet-core (eval, eval+binary, all-features) on Rust 1.88
+        run: |
+          cargo check -p dopesheet-core --no-default-features --features eval
+          cargo check -p dopesheet-core --no-default-features --features eval,binary
+          cargo check -p dopesheet-core --all-features
 
       - name: Check dopesheet-core wasm32 on Rust 1.88
-        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit
+        run: cargo check -p dopesheet-core --target wasm32-unknown-unknown --no-default-features --features edit,binary
 
       - name: Check dopesheet facade (all-features) on Rust 1.88
         run: cargo check -p dopesheet --all-features
 
-      - name: Check dopesheet-egui (all targets) on Rust 1.88
-        run: cargo check -p dopesheet-egui --all-targets
+      - name: Check dopesheet-egui, dopesheet-ffi & dopesheet-wasm on Rust 1.88
+        run: |
+          cargo check -p dopesheet-egui --all-targets
+          cargo check -p dopesheet-ffi --all-targets
+          cargo check -p dopesheet-wasm --target wasm32-unknown-unknown

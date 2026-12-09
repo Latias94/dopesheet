@@ -16,7 +16,7 @@ bench = false
 workspace = true
 
 [dependencies]
-dopesheet = { path = "../dopesheet", features = ["edit", "std", "serde", "otio"] }
+dopesheet = { path = "../dopesheet", features = ["edit", "std", "serde", "binary", "gltf", "otio", "parallel"] }
 serde_json.workspace = true
 
 [dev-dependencies]
@@ -41,4 +41,8 @@ harness = false
 
 [[bench]]
 name = "view_and_interaction"
+harness = false
+
+[[bench]]
+name = "v02_features"
 harness = false

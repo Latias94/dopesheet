@@ -1,11 +1,11 @@
 # Dopesheet Benchmark Suite (`dopesheet-bench`)
 
-`crates/dopesheet-bench` is a non-published workspace crate housing 5 Criterion benchmark suites (117 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
+`crates/dopesheet-bench` is a non-published workspace crate housing 6 Criterion benchmark suites (137 measured cases) plus an automated `allocation-counter` steady-state `0 B` regression test (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state`).
 
 ## Reproducing Benchmarks
 
 ```sh
-# Run all 5 Criterion suites
+# Run all 6 Criterion suites
 cargo bench -p dopesheet-bench
 
 # Run a single suite with quick sampling
@@ -173,3 +173,24 @@ Measured single-threaded under `--profile bench` (`opt-level = 3`, `rustc 1.100`
 | `interaction/live_and_hit_test/live_curve_drag_plus_10k_split_snapshot` | `674.3 µs` | **8.5×** faster (`5.73 ms -> 674 µs`), `0 B` alloc |
 | `interaction/live_and_hit_test/hit_test_split_view_10k_mocap` | `2.33 µs` | **762×** faster (`1.78 ms -> 2.33 µs`) via read-only M4 cache query |
 | `interaction/live_and_hit_test/workspace_live_reflow_100_clips_move_plus_snapshot` | `13.50 µs` | (`7.70 µs` P-core), `0 B` steady-state `LiveReflow` |
+
+### 6. v0.2 Curve Processing, Compiled Rotation/Group Batches, `.dsbin` & Parallel Shards (`v02_features`)
+
+Measured under `--profile bench` (`opt-level = 3`, 1 s warmup / 2 s measurement, 20 samples) on the same desktop hybrid x86_64 Windows workstation:
+
+| Benchmark | Median | Throughput / Comparison |
+|---|---:|---|
+| `v02/curve_process/simplify_bezier_standard_third_100k` | `60.23 ms` | `1.66 Melem/s` (closed-form 2×2 Bezier fit + recursive error split) |
+| `v02/curve_process/simplify_bezier_free_weighted_100k` | `4.42 s` | `22.6 Kelem/s` (2D weighted cubic fit + RTSAFE verification) |
+| `v02/eval_rotation/compiled_quat_batch/squad_1024` | `72.83 µs` | **`14.06 Melem/s`** (`2.28×` faster vs `166.05 µs` uncompiled cursors, `0 B` alloc) |
+| `v02/eval_rotation/compiled_quat_batch/cubic_hermite_1024` | `10.10 µs` | **`101.4 Melem/s`** (`2.29×` faster vs `23.16 µs` uncompiled cursors, `0 B` alloc) |
+| `v02/eval_group/compiled_1024_euler_independent_3072_axes` | `32.59 µs` | `31.42 Melem/s` (`31.8 ns/group`, `0 B` alloc) |
+| `v02/eval_group/compiled_1024_euler_shared_64_axes` | `11.26 µs` | **`90.95 Melem/s`** (`2.89×` faster via shared-axis deduplication, `0 B` alloc) |
+| `v02/binary_dsbin/dsbin_encode_reuse/10000` | `976.4 µs` | `566.8 MiB/s` (`580 KB` vs `2.28 MB` JSON — **`3.93×` smaller**, **`2.48×` faster** vs `2.42 ms`) |
+| `v02/binary_dsbin/dsbin_decode_validated/10000` | `1.08 ms` | `511.3 MiB/s` (**`2.46×` faster** vs `2.66 ms` validated `serde_json` decode) |
+| `v02/binary_dsbin/dsbin_encode_reuse/100000` | `10.66 ms` | `518.7 MiB/s` (`5.80 MB` vs `23.51 MB` JSON — **`4.05×` smaller**, **`2.18×` faster** vs `23.22 ms`) |
+| `v02/binary_dsbin/dsbin_decode_validated/100000` | `12.14 ms` | `455.6 MiB/s` (**`2.34×` faster** vs `28.38 ms` validated `serde_json` decode) |
+| `v02/parallel_sharded/serial_compiled_65536_distinct` | `5.86 ms` | `11.19 Melem/s` (single-threaded `CompiledCurveBatch`, 65,536 distinct tracks) |
+| `v02/parallel_sharded/sharded_65536_distinct/4` | `1.92 ms` | `34.10 Melem/s` (**`3.05×` speedup**, `0 B` on warmed pool) |
+| `v02/parallel_sharded/sharded_65536_distinct/8` | `1.58 ms` | `41.45 Melem/s` (**`3.70×` speedup**, `0 B` on warmed pool) |
+| `v02/parallel_sharded/sharded_65536_distinct/16` | `1.05 ms` | **`62.15 Melem/s`** (**`5.55×` speedup**, `0 B` on warmed pool) |
