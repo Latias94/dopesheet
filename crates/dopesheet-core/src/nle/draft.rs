@@ -10,7 +10,10 @@ use crate::model::{Clip, Marker, TimelineDoc, TrackFlags, TransitionCurve};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
 
-use super::geometry::{GeometryResult, Motion, MotionKind, TrackMotion, connected_side};
+use super::geometry::{
+    BoundaryEvents, FeasibilityScratch, GeometryResult, Motion, MotionKind, PreparedTrack,
+    TrackMotion, connected_side,
+};
 use super::{ConstraintBlocker, EditFeasibility, EditPlan, PlanResult, SplitRecord};
 
 #[derive(Debug)]
@@ -154,8 +157,8 @@ impl<'a> Draft<'a> {
         }
         for (_, edit) in &self.markers {
             if let MarkerEdit::Shift(marker) = edit {
-                shift_marker(marker, first)?;
-                shift_marker(marker, last)?;
+                validate_shift_marker(marker, first)?;
+                validate_shift_marker(marker, last)?;
             }
         }
         Ok(())
@@ -169,9 +172,61 @@ impl<'a> Draft<'a> {
                 max_blocker: Some(blocker),
             };
         }
-        let events: Vec<_> = self.tracks.values().map(TrackMotion::events).collect();
-        let (min, min_blocker) = connected_side(&events, -1, |a, b| self.validate_span(a, b));
-        let (max, max_blocker) = connected_side(&events, 1, |a, b| self.validate_span(a, b));
+        let prepared: Vec<PreparedTrack<'_>> = self
+            .tracks
+            .iter()
+            .map(|(&id, track)| PreparedTrack::new(self.doc, id, track))
+            .collect();
+        let events: Vec<BoundaryEvents> =
+            prepared.iter().filter_map(PreparedTrack::events).collect();
+
+        let (mut min_bound, mut max_bound) = (
+            self.edit_point_bounds
+                .0
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            self.edit_point_bounds
+                .1
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        );
+        for track in &prepared {
+            let (lo, hi) = track.analytical_bounds();
+            min_bound = min_bound.max(lo);
+            max_bound = max_bound.min(hi);
+        }
+        let (mut marker_lo, mut marker_hi) = (i64::MIN, i64::MAX);
+        for (_, edit) in &self.markers {
+            if let MarkerEdit::Shift(marker) = edit {
+                let (lo, hi) = marker_shift_bounds(marker);
+                marker_lo = marker_lo.max(lo);
+                marker_hi = marker_hi.min(hi);
+            }
+        }
+        min_bound = min_bound.max(marker_lo);
+        max_bound = max_bound.min(marker_hi);
+
+        let mut scratch = FeasibilityScratch::default();
+        let mut validate_prepared = |first: i64, last: i64| -> GeometryResult<()> {
+            if let Some(blocker) = self.blocked {
+                return Err(blocker);
+            }
+            let (min, max) = self.edit_point_bounds;
+            if [first, last]
+                .into_iter()
+                .any(|delta| !(min..=max).contains(&i128::from(delta)))
+            {
+                return Err(ConstraintBlocker::MinClipDuration);
+            }
+            for track in &prepared {
+                track.validate_span(self.doc, first, last, &mut scratch)?;
+            }
+            if first < marker_lo || first > marker_hi || last < marker_lo || last > marker_hi {
+                return Err(ConstraintBlocker::TimelineFloor);
+            }
+            Ok(())
+        };
+
+        let (min, min_blocker) = connected_side(&events, -1, min_bound, &mut validate_prepared);
+        let (max, max_blocker) = connected_side(&events, 1, max_bound, &mut validate_prepared);
         EditFeasibility {
             contiguous_delta_range: (min, max),
             min_blocker,
@@ -360,7 +415,7 @@ pub(super) fn placement_clip(clip: &Clip, start: Tick, end: Tick) -> GeometryRes
     Ok(cropped)
 }
 
-fn shift_marker(marker: &Marker, delta: i64) -> GeometryResult<Marker> {
+fn validate_shift_marker(marker: &Marker, delta: i64) -> GeometryResult<TickRange> {
     let range = marker
         .range
         .checked_add(Tick(delta))
@@ -368,6 +423,23 @@ fn shift_marker(marker: &Marker, delta: i64) -> GeometryResult<Marker> {
     if range.start() < marker.range.start().min(Tick::ZERO) {
         return Err(ConstraintBlocker::TimelineFloor);
     }
+    Ok(range)
+}
+
+fn marker_shift_bounds(marker: &Marker) -> (i64, i64) {
+    let s0 = i128::from(marker.range.start().0);
+    let e0 = s0 + i128::from(marker.range.duration().0);
+    let floor = i128::from(marker.range.start().0.min(0));
+    let min_i64 = i128::from(i64::MIN);
+    let max_i64 = i128::from(i64::MAX);
+    (
+        (floor - s0).clamp(min_i64, max_i64) as i64,
+        (max_i64 - e0).clamp(min_i64, max_i64) as i64,
+    )
+}
+
+fn shift_marker(marker: &Marker, delta: i64) -> GeometryResult<Marker> {
+    let range = validate_shift_marker(marker, delta)?;
     Ok(Marker {
         range,
         ..marker.clone()
