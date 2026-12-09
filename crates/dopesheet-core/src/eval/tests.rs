@@ -1,8 +1,15 @@
 mod clips;
 mod curves;
 mod events;
+mod subsequence;
 
-use crate::curve::{Interpolation, KeyTangent};
+use crate::curve::{CurveModifier, Extrapolation, Interpolation, KeyTangent};
+use crate::eval::{
+    BlendMode, CurveEvalRequest, LayerBatchPlan, LayerCurveRequest, evaluate_curves_batch,
+    evaluate_layers_batch, evaluate_layers_batch_with_plan,
+};
+use crate::id::{DocId, TrackId};
+use crate::model::{CurveKey, CurveTrack, TimelineDoc, TrackFlags, TrackKind, TrackProperties};
 use crate::time::{Tick, TickRange, TickReal};
 
 fn t(tick: i64) -> TickReal {
@@ -22,4 +29,219 @@ fn linear() -> KeyTangent {
         interpolation: Interpolation::Linear,
         ..KeyTangent::default()
     }
+}
+
+fn scalar(doc: &mut TimelineDoc, parent: Option<TrackId>, value: f64) -> TrackId {
+    let mut curve = CurveTrack::default();
+    curve.set_default_value(value).unwrap();
+    doc.add_track(parent, TrackKind::Curve(curve)).unwrap()
+}
+
+fn flags(doc: &mut TimelineDoc, track: TrackId, flags: TrackFlags) {
+    doc.set_track_properties(
+        track,
+        TrackProperties {
+            flags,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn animated_layers_sample_modified_control_curves_independently_of_flags() {
+    let mut doc = TimelineDoc::new(DocId(10));
+    let a = scalar(&mut doc, None, 8.0);
+    let b = scalar(&mut doc, None, 2.0);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut curve = CurveTrack::default();
+    curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, linear()))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(8), 1.0, linear()))
+        .unwrap();
+    curve
+        .add_modifier(CurveModifier::Limits {
+            min_v: Some(0.25),
+            max_v: None,
+            range: None,
+        })
+        .unwrap();
+    let control = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
+    flags(&mut doc, group, TrackFlags::MUTE | TrackFlags::LOCKED);
+    let requests = [
+        LayerCurveRequest {
+            track: a,
+            slot: 0,
+            weight: 0.5,
+            weight_track: Some(control),
+            blend: BlendMode::Override,
+        },
+        LayerCurveRequest {
+            track: b,
+            slot: 0,
+            weight: 1.0,
+            weight_track: None,
+            blend: BlendMode::Additive,
+        },
+    ];
+    let mut plan = LayerBatchPlan::new();
+    let mut out = [0.0];
+    for control_flags in [
+        TrackFlags::SOLO,
+        TrackFlags::MUTE,
+        TrackFlags::SOLO | TrackFlags::MUTE,
+    ] {
+        flags(&mut doc, control, control_flags);
+        evaluate_layers_batch_with_plan(&doc, &requests, &mut plan, t(0), &[0.0], &mut out)
+            .unwrap();
+        assert_eq!(out.map(f64::to_bits), [3.0_f64.to_bits()]);
+        let allocs = allocation_counter::measure(|| {
+            for time in 4..=8 {
+                evaluate_layers_batch_with_plan(
+                    &doc,
+                    &requests,
+                    &mut plan,
+                    t(time),
+                    &[0.0],
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out.map(f64::to_bits), [(2.0 + time as f64 / 2.0).to_bits()]);
+            }
+        });
+        assert_eq!(allocs.bytes_total, 0);
+    }
+    flags(&mut doc, a, TrackFlags::SOLO);
+    evaluate_layers_batch(&doc, &requests, t(4), &[0.0], &mut out).unwrap();
+    assert_eq!(out.map(f64::to_bits), [2.0_f64.to_bits()]);
+}
+
+#[test]
+fn fixed_layers_match_scalar_blend_order_and_respect_ancestor_flags() {
+    let mut doc = TimelineDoc::new(DocId(10));
+    let a = scalar(&mut doc, None, 1.0);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let b = scalar(&mut doc, Some(group), 3.0);
+    let fixed = [
+        CurveEvalRequest {
+            track: a,
+            slot: 0,
+            weight: 1.0,
+            blend: BlendMode::Override,
+        },
+        CurveEvalRequest {
+            track: b,
+            slot: 0,
+            weight: 0.875,
+            blend: BlendMode::Override,
+        },
+        CurveEvalRequest {
+            track: a,
+            slot: 1,
+            weight: -0.35,
+            blend: BlendMode::Additive,
+        },
+        CurveEvalRequest {
+            track: b,
+            slot: 1,
+            weight: 0.0,
+            blend: BlendMode::Override,
+        },
+    ];
+    let layers = fixed.map(|req| LayerCurveRequest {
+        track: req.track,
+        slot: req.slot,
+        weight: req.weight,
+        blend: req.blend,
+        weight_track: None,
+    });
+    let base = [1e100, -0.0];
+    let mut expected = [0.0; 2];
+    let mut actual = [0.0; 2];
+    for b_flags in [
+        TrackFlags::default(),
+        TrackFlags::MUTE,
+        TrackFlags::SOLO,
+        TrackFlags::MUTE | TrackFlags::SOLO,
+    ] {
+        flags(&mut doc, b, b_flags);
+        evaluate_curves_batch(&doc, &fixed, t(0), &base, None, &mut expected).unwrap();
+        evaluate_layers_batch(&doc, &layers, t(0), &base, &mut actual).unwrap();
+        assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+    }
+    flags(&mut doc, b, TrackFlags::SOLO);
+    for group_flags in [TrackFlags::MUTE, TrackFlags::LOCKED] {
+        flags(&mut doc, group, group_flags);
+        evaluate_layers_batch(&doc, &layers, t(0), &base, &mut actual).unwrap();
+        assert_eq!(
+            actual.map(f64::to_bits),
+            [1.0_f64.to_bits(), (-0.35_f64).to_bits()]
+        );
+    }
+}
+
+#[test]
+fn animated_layers_validate_handles_slots_and_finite_weights() {
+    let mut doc = TimelineDoc::new(DocId(10));
+    let track = scalar(&mut doc, None, 1.0);
+    let control = scalar(&mut doc, None, f64::MAX);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let valid = LayerCurveRequest {
+        track,
+        slot: 0,
+        weight: 2.0,
+        weight_track: None,
+        blend: BlendMode::Override,
+    };
+    let mut out = [0.0];
+    for invalid in [
+        LayerCurveRequest {
+            track: group,
+            ..valid
+        },
+        LayerCurveRequest {
+            weight_track: Some(group),
+            ..valid
+        },
+        LayerCurveRequest {
+            weight_track: Some(TrackId::from_raw(999, 0)),
+            ..valid
+        },
+        LayerCurveRequest {
+            weight_track: Some(control),
+            ..valid
+        },
+        LayerCurveRequest { slot: 1, ..valid },
+        LayerCurveRequest {
+            weight: f64::NAN,
+            ..valid
+        },
+    ] {
+        assert!(evaluate_layers_batch(&doc, &[valid, invalid], t(0), &[1.0], &mut out).is_err());
+        assert_eq!(out.map(f64::to_bits), [1.0_f64.to_bits()]);
+    }
+    assert!(evaluate_layers_batch(&doc, &[valid], t(0), &[], &mut out).is_err());
+
+    let mut curve = CurveTrack::default();
+    curve.post_extrapolation = Extrapolation::Linear;
+    curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, linear()))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(1), f64::MAX, linear()))
+        .unwrap();
+    let overflowing = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let invalid = LayerCurveRequest {
+        weight: 0.0,
+        weight_track: Some(overflowing),
+        ..valid
+    };
+    assert_eq!(
+        evaluate_layers_batch(&doc, &[invalid], t(2), &[1.0], &mut out),
+        Err(crate::CoreError::NonFiniteOrOutOfDomain(
+            "animated layer weight"
+        )),
+    );
 }
