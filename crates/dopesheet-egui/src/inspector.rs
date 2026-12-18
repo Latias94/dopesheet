@@ -4,7 +4,7 @@ use dopesheet::transaction::{EditDelta, EditOp};
 use dopesheet::{
     ClipId, DopesheetWorkspace, KeyId, MultiViewHost, Tick, TimelinePaneView, TrackId,
 };
-use egui::{Align, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
+use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
 
 use crate::widget::EditTarget;
 use crate::{DocumentStamp, StackLabel, ensure_unlocked, format_unit_suffix, track_locked};
@@ -387,7 +387,7 @@ impl TimelineInspector {
                 .id(id)
                 .desired_width(width)
                 .font(TextStyle::Monospace)
-                .horizontal_align(Align::RIGHT),
+                .align(Align2::RIGHT_CENTER),
         );
         ui.end_row();
         let mut changed = false;

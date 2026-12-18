@@ -256,36 +256,37 @@ impl CurveField {
             &ViewOverlayInput::default(),
             &mut self.preview,
         )?;
-        let draw = ui.get_window_draw_list();
-        let panel = Canvas {
-            draw: &draw,
-            origin,
-            theme,
-        };
-        let _clip = draw.push_clip_rect(origin, panel.point([width, height]), true);
-        panel.fill(
-            [0.0, 0.0],
-            [width, height],
-            if hovered {
-                theme.group_row
-            } else {
-                theme.border
-            },
-            5.0,
-        );
-        if width > 2.0 && height > 2.0 {
-            panel.fill([1.0, 1.0], [width - 1.0, height - 1.0], theme.canvas, 4.0);
-        }
-        let plot = Canvas {
-            origin: panel.point([10.0, 6.0]),
-            ..panel
-        };
-        for index in 1..4 {
-            let x = w * index as f32 / 4.0;
-            plot.line([x, 0.0], [x, h], theme.header, 1.0);
-        }
-        plot.line([0.0, h * 0.5], [w, h * 0.5], theme.header, 1.0);
-        plot.curves(&self.preview);
+        ui.with_window_draw_list(|draw| {
+            let panel = Canvas {
+                draw,
+                origin,
+                theme,
+            };
+            let _clip = draw.push_clip_rect(origin, panel.point([width, height]), true);
+            panel.fill(
+                [0.0, 0.0],
+                [width, height],
+                if hovered {
+                    theme.group_row
+                } else {
+                    theme.border
+                },
+                5.0,
+            );
+            if width > 2.0 && height > 2.0 {
+                panel.fill([1.0, 1.0], [width - 1.0, height - 1.0], theme.canvas, 4.0);
+            }
+            let plot = Canvas {
+                origin: panel.point([10.0, 6.0]),
+                ..panel
+            };
+            for index in 1..4 {
+                let x = w * index as f32 / 4.0;
+                plot.line([x, 0.0], [x, h], theme.header, 1.0);
+            }
+            plot.line([0.0, h * 0.5], [w, h * 0.5], theme.header, 1.0);
+            plot.curves(&self.preview);
+        });
         Ok(())
     }
 }

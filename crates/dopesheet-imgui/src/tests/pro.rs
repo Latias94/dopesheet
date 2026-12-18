@@ -697,19 +697,20 @@ fn both_painter_paths_receive_exact_media_through_live_autosplit_and_commit() {
             widget
                 .show_with_painter(ui, "timeline", ws, &config, Some(&mut from_widget))
                 .unwrap();
-            let draw = ui.get_window_draw_list();
-            let previous_clip = (draw.clip_rect_min(), draw.clip_rect_max());
-            render_snapshot_to_draw_list_with_painter(
-                ui,
-                &draw,
-                origin,
-                &ws.session().viewport,
-                ws.doc(),
-                ws.snapshot(),
-                &config.theme,
-                Some(&mut from_draw),
-            );
-            assert_eq!((draw.clip_rect_min(), draw.clip_rect_max()), previous_clip);
+            ui.with_window_draw_list(|draw| {
+                let previous_clip = (draw.clip_rect_min(), draw.clip_rect_max());
+                render_snapshot_to_draw_list_with_painter(
+                    ui,
+                    draw,
+                    origin,
+                    &ws.session().viewport,
+                    ws.doc(),
+                    ws.snapshot(),
+                    &config.theme,
+                    Some(&mut from_draw),
+                );
+                assert_eq!((draw.clip_rect_min(), draw.clip_rect_max()), previous_clip);
+            });
         });
         assert_eq!(from_widget.0, from_draw.0);
         from_widget.0
@@ -831,7 +832,7 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
     let mut imgui = Headless::new();
     let mut recorder = PaintRecorder::default();
     imgui.frame(|ui| {
-        ui.child_window("first").size([0.0, 260.0]).build(ui, || {
+        ui.child_window("first").size([0.0, 260.0]).build(|| {
             let output = widget_a
                 .show_pane_with_painter(
                     ui,
@@ -845,7 +846,7 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
             assert!(output.needs_tick);
             assert!(output.playback_interval.is_none());
         });
-        ui.child_window("second").size([0.0, 260.0]).build(ui, || {
+        ui.child_window("second").size([0.0, 260.0]).build(|| {
             let output = widget_b
                 .show_pane(
                     ui,

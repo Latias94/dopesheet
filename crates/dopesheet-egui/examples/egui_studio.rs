@@ -417,8 +417,8 @@ impl Studio {
         })
     }
 
-    pub(crate) fn ui(&mut self, ctx: &Context) -> PlanResult<()> {
-        egui::TopBottomPanel::top("studio-title").show(ctx, |ui| {
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> PlanResult<()> {
+        egui::Panel::top("studio-title").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Dopesheet Studio");
                 ui.separator();
@@ -428,10 +428,10 @@ impl Studio {
                 });
             });
         });
-        egui::SidePanel::right("studio-inspector")
+        egui::Panel::right("studio-inspector")
             .resizable(false)
-            .exact_width(270.0)
-            .show(ctx, |ui| -> PlanResult<()> {
+            .exact_size(270.0)
+            .show(ui, |ui| -> PlanResult<()> {
                 self.inspector.show(ui, &mut self.workspace)?;
                 ui.add_space(12.0);
                 ui.separator();
@@ -451,7 +451,7 @@ impl Studio {
             })
             .inner?;
         egui::CentralPanel::default()
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.timeline
                     .show_with_painter(ui, &mut self.workspace, &mut self.waveform)
             })
@@ -466,16 +466,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     TimelineTheme::dark_studio().apply_visuals(&ctx);
     let mut studio = Studio::new()?;
     let mut result = Ok(());
-    let output = ctx.run(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 760.0))),
             ..egui::RawInput::default()
         },
-        |ctx| {
-            result = studio.ui(ctx);
+        |ui| {
+            result = studio.ui(ui);
         },
     );
     result?;
+    output.textures_delta.clear();
     let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
     println!(
         "Rendered {} clipped primitives with {} dense curve strips",

@@ -1,7 +1,7 @@
 # dopesheet-egui
 
-A renderer adapter for the headless `dopesheet` timeline engine using egui 0.31. It runs on
-Rust 1.88 or later and works with any egui backend, including a headless `Context::run` loop.
+A renderer adapter for the headless `dopesheet` timeline engine using egui 0.38. It runs on
+Rust 1.95 or later and works with any egui backend, including a headless `Context::run_ui` loop.
 
 ## Single view
 

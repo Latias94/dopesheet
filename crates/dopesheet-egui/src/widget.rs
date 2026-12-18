@@ -533,7 +533,7 @@ impl TimelineWidget {
         viewport.layout.header_width_px = header_width;
         let response = ui.interact(
             canvas,
-            ui.id().with("timeline-canvas"),
+            ui.scope_id().with("timeline-canvas"),
             Sense::click_and_drag(),
         );
         out.canvas_rect = Some(canvas);
@@ -638,7 +638,24 @@ impl TimelineWidget {
         }
         let header = header_rect(canvas, &target.session().viewport);
         let rows = header_rows_clip(header, &target.session().viewport);
-        let (pointer, dy) = ui.input(|input| (input.pointer.hover_pos(), input.raw_scroll_delta.y));
+        let (pointer, dy) = ui.input(|input| {
+            let dy = input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::MouseWheel { unit, delta, .. } => Some(
+                        delta.y
+                            * match unit {
+                                MouseWheelUnit::Point => 1.0,
+                                MouseWheelUnit::Line => 40.0,
+                                MouseWheelUnit::Page => rows.height(),
+                            },
+                    ),
+                    _ => None,
+                })
+                .sum::<f32>();
+            (input.pointer.hover_pos(), dy)
+        });
         if let Some(pointer) =
             pointer.filter(|&point| rows.contains(point) && ui.rect_contains_pointer(rows))
             && dy != 0.0
@@ -756,6 +773,7 @@ impl TimelineWidget {
                     unit,
                     delta,
                     modifiers: egui_modifiers,
+                    ..
                 } if eligible && self.grabbed.is_none() => {
                     if let Some(pos) = current.filter(|&pos| response.rect.contains(pos)) {
                         let points = delta
@@ -842,7 +860,7 @@ impl TimelineWidget {
         let stamp = DocumentStamp::capture(target.doc());
         for &row in rows {
             let layout = header_row_layout(header, row);
-            let id = ui.id().with(("track", row.track_id));
+            let id = ui.scope_id().with(("track", row.track_id));
             if let Some(rect) = layout.collapse
                 && interact_rect(ui, rect, clip, id.with("collapse"), Sense::click())
                     .is_some_and(|response| response.clicked())
@@ -881,7 +899,7 @@ impl TimelineWidget {
                             .clicked()
                         {
                             action = move_action;
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });

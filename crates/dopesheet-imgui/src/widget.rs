@@ -406,27 +406,31 @@ impl TimelineWidget {
             }
         }
         ws.rebuild_snapshot()?;
-        let draw = ui.get_window_draw_list();
-        let canvas = Canvas {
-            draw: &draw,
-            origin: canvas_origin,
-            theme: &config.theme,
-        };
-        canvas.render(
-            ui,
-            &ws.session().viewport,
-            ws.doc(),
-            ws.snapshot(),
-            config.payload_label,
-            painter,
-        );
-        if headers > 0.0 {
-            let action = track_headers(ui, Canvas { origin, ..canvas }, headers, ws);
-            ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
-            ui.dummy([0.0, 0.0]);
-            if let Some(action) = action {
-                out.needs_redraw |= apply_row_action(ws, action)?;
+        let row_action = ui.with_window_draw_list(|draw| {
+            let canvas = Canvas {
+                draw,
+                origin: canvas_origin,
+                theme: &config.theme,
+            };
+            canvas.render(
+                ui,
+                &ws.session().viewport,
+                ws.doc(),
+                ws.snapshot(),
+                config.payload_label,
+                painter,
+            );
+            if headers > 0.0 {
+                let action = track_headers(ui, Canvas { origin, ..canvas }, headers, ws);
+                ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
+                ui.dummy([0.0, 0.0]);
+                action
+            } else {
+                None
             }
+        });
+        if let Some(action) = row_action {
+            out.needs_redraw |= apply_row_action(ws, action)?;
         }
         out.needs_redraw |= self.context_menu.show_popup(ui, ws)?;
         Ok(())

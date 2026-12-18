@@ -271,8 +271,8 @@ impl NumericFields<'_> {
                     .speed(speed)
                     .flags(DragFlags::NO_ROUND_TO_FORMAT);
                 match NumericFormat::new("%.9g") {
-                    Ok(format) => drag.display_format(format).build(ui, value),
-                    Err(_) => drag.build(ui, value),
+                    Ok(format) => drag.display_format(format).build(value),
+                    Err(_) => drag.build(value),
                 }
             }
         };

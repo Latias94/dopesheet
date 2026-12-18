@@ -43,9 +43,9 @@
 +------------------------------+ +------------------------------+ +------------------------------+
 |  dopesheet (Facade Crate)    | |  Thin Studio UI Adapters     | |  Native & Web ABI Crates     |
 |  - Re-exports dopesheet-core | |  - `dopesheet-imgui`         | |  - `dopesheet-ffi` (C99 ABI, |
-|  - `DopesheetWorkspace`      | |    (dear-imgui-rs 0.23 WGPU) | |    `include/dopesheet.h`)    |
+|  - `DopesheetWorkspace`      | |    (dear-imgui-rs 0.24 WGPU) | |    `include/dopesheet.h`)    |
 |  - `format` (shared readouts)| |  - `dopesheet-egui`          | |  - `dopesheet-wasm` (JS-owned|
-|  - `gltf` (glTF 2.0 I/O)     | |    (egui 0.31, MSRV 1.88)    | |    typed-array bridge)       |
+|  - `gltf` (glTF 2.0 I/O)     | |    (egui 0.38, MSRV 1.95)    | |    typed-array bridge)       |
 |  - `otio` (OTIO + Stack.1)   | |  - Custom engines / Bevy ... | |  - `examples/web-playground` |
 |  - `parallel` (Rayon shards) | |                              | |    (100k-key Canvas2D app)   |
 +------------------------------+ +------------------------------+ +------------------------------+

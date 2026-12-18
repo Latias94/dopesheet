@@ -3,7 +3,7 @@ name = "dopesheet-imgui"
 description = "Dear ImGui renderer and interactive timeline widget adapter for dopesheet"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.95"
+rust-version = "1.97.1"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -21,12 +21,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
-dopesheet = { version = "0.1.0", path = "../dopesheet", features = ["edit", "std"] }
-dear-imgui-rs = "0.23.0"
+dopesheet = { version = "0.2.0", path = "../dopesheet", features = ["edit", "std"] }
+dear-imgui-rs = "0.24.0"
 
 [dev-dependencies]
 allocation-counter.workspace = true
-dear-app = "0.23.0"
-dear-imgui-wgpu = "0.23.0"
-png = "0.17"
-pollster = "0.4"
+dear-app = "0.24.0"
+dear-imgui-wgpu = "0.24.0"
+png = "0.18"
+pollster = "1.0"

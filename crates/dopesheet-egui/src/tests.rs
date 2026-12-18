@@ -20,8 +20,8 @@ use dopesheet::{
 };
 use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive, Vertex};
 use egui::{
-    Color32, Context, Event, FullOutput, Key, Modifiers, MouseWheelUnit, Painter, PointerButton,
-    Pos2, RawInput, Rect, Shape, TextureId, Ui, Vec2, pos2, vec2,
+    Color32, Context, Event, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Painter,
+    PointerButton, Pos2, RawInput, Rect, Shape, TextureId, TouchPhase, Ui, Vec2, pos2, vec2,
 };
 
 use crate::{
@@ -49,24 +49,35 @@ impl Headless {
         }
     }
 
-    fn frame(
+    fn frame_raw(
         &mut self,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
         modifiers: Modifiers,
-        run: impl FnMut(&Context),
+        run: impl FnMut(&mut Ui),
     ) -> FullOutput {
         self.time += 1.0 / 60.0;
-        self.ctx.run(
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        self.ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
-                modifiers,
                 focused: true,
                 ..RawInput::default()
             },
             run,
         )
+    }
+
+    fn frame(
+        &mut self,
+        events: Vec<Event>,
+        modifiers: Modifiers,
+        run: impl FnMut(&mut Ui),
+    ) -> FullOutput {
+        let mut output = self.frame_raw(events, modifiers, run);
+        output.textures_delta.clear();
+        output
     }
 
     fn panel(
@@ -75,8 +86,8 @@ impl Headless {
         modifiers: Modifiers,
         mut show: impl FnMut(&mut Ui),
     ) -> FullOutput {
-        self.frame(events, modifiers, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui));
+        self.frame(events, modifiers, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui));
         })
     }
 }
@@ -299,6 +310,8 @@ fn wheel_uses_the_same_pane_rules_as_the_core() {
             Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
                 delta: vec2(0.0, -40.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
                 modifiers: alt,
             },
         ],
@@ -319,6 +332,8 @@ fn wheel_uses_the_same_pane_rules_as_the_core() {
             Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
                 delta: vec2(0.0, 40.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
                 modifiers: alt_shift,
             },
         ],
@@ -1331,25 +1346,26 @@ impl SoftwareRasterizer {
         }
     }
 
-    fn render(&mut self, ctx: &Context, output: FullOutput) {
-        for (id, delta) in output.textures_delta.set {
-            let size = delta.image.size();
-            let pixels = match delta.image {
-                ImageData::Color(image) => image.pixels.clone(),
-                ImageData::Font(image) => image.srgba_pixels(None).collect(),
-            };
-            if let Some([x, y]) = delta.pos {
-                let texture = self
-                    .textures
-                    .get_mut(&id)
-                    .expect("partial update follows full texture upload");
-                assert!(x + size[0] <= texture.size[0] && y + size[1] <= texture.size[1]);
-                for (row, source) in pixels.chunks_exact(size[0]).enumerate() {
-                    let offset = (y + row) * texture.size[0] + x;
-                    texture.pixels[offset..offset + size[0]].copy_from_slice(source);
+    fn render(&mut self, ctx: &Context, mut output: FullOutput) {
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in deltas {
+                let size = delta.image.resolution();
+                let pixels = match delta.image {
+                    ImageData::Color(image) => image.pixels().to_vec(),
+                };
+                if let Some([x, y]) = delta.pos {
+                    let texture = self
+                        .textures
+                        .get_mut(&id)
+                        .expect("partial update follows full texture upload");
+                    assert!(x + size[0] <= texture.size[0] && y + size[1] <= texture.size[1]);
+                    for (row, source) in pixels.chunks_exact(size[0]).enumerate() {
+                        let offset = (y + row) * texture.size[0] + x;
+                        texture.pixels[offset..offset + size[0]].copy_from_slice(source);
+                    }
+                } else {
+                    self.textures.insert(id, SoftwareTexture { size, pixels });
                 }
-            } else {
-                self.textures.insert(id, SoftwareTexture { size, pixels });
             }
         }
         self.pixels.fill([0.0, 0.0, 0.0, 1.0]);
@@ -1383,7 +1399,7 @@ impl SoftwareRasterizer {
                 raster_triangle(&mut self.pixels, self.width, texture, clip, vertices);
             }
         }
-        for id in output.textures_delta.free {
+        for id in output.textures_delta.free.drain() {
             self.textures.remove(&id);
         }
     }
@@ -1494,7 +1510,7 @@ fn studio_software_offscreen_screenshot() {
     // Retain incremental font uploads across layout warm-up passes.
     let mut output = FullOutput::default();
     for _ in 0..3 {
-        output.append(harness.frame(vec![], Modifiers::NONE, |ctx| studio.ui(ctx).unwrap()));
+        output.append(harness.frame_raw(vec![], Modifiers::NONE, |ui| studio.ui(ui).unwrap()));
     }
     rasterizer.render(&harness.ctx, output);
     let snapshot = studio.workspace.snapshot();

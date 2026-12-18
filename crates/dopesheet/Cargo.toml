@@ -34,7 +34,7 @@ parallel = ["eval", "std", "dep:rayon"]
 [dependencies]
 dopesheet-core.workspace = true
 libm = { workspace = true, optional = true }
-rayon = { version = "1.10", optional = true }
+rayon = { version = "1.12", optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["arbitrary_precision"] }
 

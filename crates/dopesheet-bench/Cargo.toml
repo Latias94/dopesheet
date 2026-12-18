@@ -23,7 +23,7 @@ serde_json.workspace = true
 [dev-dependencies]
 allocation-counter.workspace = true
 criterion.workspace = true
-rayon = "1.10"
+rayon = "1.12"
 
 [[bench]]
 name = "time_and_ruler"

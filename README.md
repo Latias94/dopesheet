@@ -25,8 +25,8 @@
 |---|---|---|:-:|:-:|:-:|
 | [`dopesheet-core`](crates/dopesheet-core) | Headless runtime & authoring kernel | `eval`, `binary`, `edit` *(default)*, `std` *(default)*, `serde` | Yes (`+ alloc`) | Yes | `1.88` |
 | [`dopesheet`](crates/dopesheet) | Ergonomic facade, workspaces, glTF 2.0, OTIO, Rayon shards | `eval`, `binary`, `edit` *(default)*, `std` *(default)*, `serde`, `gltf`, `otio`, `parallel` | Yes (no `std`) | Yes (no `parallel`) | `1.88` |
-| [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget suite (`dear-imgui-rs 0.23`) & WGPU studio | `dear-imgui-rs` | No | — | `1.95` |
-| [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.31` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.88` |
+| [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget suite (`dear-imgui-rs 0.24`) & WGPU studio | `dear-imgui-rs` | No | — | `1.97.1` |
+| [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.38` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.95` |
 | [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `eval`, `binary` | No | — | `1.88` |
 | [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned typed-array WASM bridge for `examples/web-playground` | `wasm-bindgen`, `js-sys` | No | Yes | `1.88` |
 | [`dopesheet-bench`](crates/dopesheet-bench) | 7-suite Criterion harness (161 cases), `0 B` gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
@@ -65,8 +65,8 @@ flowchart TB
     end
 
     subgraph Adapters["Renderer Adapters & Cross-Language ABIs"]
-        ImGui["dopesheet-imgui (dear-imgui-rs 0.23 WGPU Studio)"]
-        Egui["dopesheet-egui (egui 0.31 Pure-Rust Studio)"]
+        ImGui["dopesheet-imgui (dear-imgui-rs 0.24 WGPU Studio)"]
+        Egui["dopesheet-egui (egui 0.38 Pure-Rust Studio)"]
         FFI["dopesheet-ffi (C99 ABI, include/dopesheet.h)"]
         WASM["dopesheet-wasm + examples/web-playground (100k-key Canvas2D)"]
     end
@@ -86,7 +86,7 @@ flowchart TB
 
 ```toml
 [dependencies]
-dopesheet-core = { version = "0.1", default-features = false, features = ["eval", "binary"] }
+dopesheet-core = { version = "0.2", default-features = false, features = ["eval", "binary"] }
 ```
 
 ```rust
@@ -132,7 +132,7 @@ assert!((out[0] - 5.0).abs() < 1e-12);
 
 ```toml
 [dependencies]
-dopesheet = { version = "0.1", features = ["edit", "binary", "gltf", "otio", "parallel"] }
+dopesheet = { version = "0.2", features = ["edit", "binary", "gltf", "otio", "parallel"] }
 ```
 
 ```rust

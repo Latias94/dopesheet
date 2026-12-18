@@ -116,7 +116,7 @@ jobs:
         run: cargo check -p dopesheet-wasm --target wasm32-unknown-unknown
 
   msrv:
-    name: MSRV 1.88 (core, facade, egui, ffi & wasm)
+    name: MSRV 1.88 (core, facade, ffi, wasm & bench)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,8 +137,37 @@ jobs:
       - name: Check dopesheet facade (all-features) on Rust 1.88
         run: cargo check -p dopesheet --all-features
 
-      - name: Check dopesheet-egui, dopesheet-ffi & dopesheet-wasm on Rust 1.88
+      - name: Check dopesheet-ffi, dopesheet-wasm & dopesheet-bench on Rust 1.88
         run: |
-          cargo check -p dopesheet-egui --all-targets
           cargo check -p dopesheet-ffi --all-targets
           cargo check -p dopesheet-wasm --target wasm32-unknown-unknown
+          cargo check -p dopesheet-bench --benches --all-features
+
+  msrv-ui:
+    name: MSRV UI Adapters (${{ matrix.crate }} / Rust ${{ matrix.rust }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: dopesheet-egui
+            rust: "1.95.0"
+            install_gui_deps: false
+          - crate: dopesheet-imgui
+            rust: "1.97.1"
+            install_gui_deps: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI system libraries for dopesheet-imgui dev-deps
+        if: matrix.install_gui_deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev pkg-config
+
+      - name: Check ${{ matrix.crate }} on Rust ${{ matrix.rust }}
+        run: cargo check -p ${{ matrix.crate }} --all-targets

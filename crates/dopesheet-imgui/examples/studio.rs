@@ -578,7 +578,7 @@ impl StudioState {
 
                 ui.child_window("##TimelinePane")
                     .size([timeline_w, avail[1]])
-                    .build(ui, || {
+                    .build(|| {
                         let result = self.timeline.show_pane_with_painter(
                             ui,
                             "main_timeline",
@@ -630,7 +630,7 @@ impl StudioState {
                 ui.child_window("##InspectorPane")
                     .size([inspector_w, avail[1]])
                     .border(true)
-                    .build(ui, || {
+                    .build(|| {
                         self.draw_inspector(ui, inspector_w - 18.0);
                     });
             });
@@ -663,13 +663,11 @@ impl StudioState {
             self.status = Some(error.to_string());
         }
         ui.spacing();
-        ui.child_window("##History")
-            .size([0.0, 94.0])
-            .build(ui, || {
-                if let Err(error) = self.history.show_host(ui, "edits", &mut self.host) {
-                    self.status = Some(error.to_string());
-                }
-            });
+        ui.child_window("##History").size([0.0, 94.0]).build(|| {
+            if let Err(error) = self.history.show_host(ui, "edits", &mut self.host) {
+                self.status = Some(error.to_string());
+            }
+        });
         if let Some(status) = &self.status {
             ui.text_wrapped(status);
         }
