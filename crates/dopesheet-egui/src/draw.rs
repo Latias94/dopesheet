@@ -139,7 +139,7 @@ pub(crate) fn render_timeline(
             painter: &pane,
             ..canvas
         }
-        .dopesheet(doc, snapshot, viewport.layout.row_height_px, clip_painter);
+        .dopesheet(doc, snapshot, viewport, clip_painter);
     }
     if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
         let pane = painter.with_clip_rect(canvas.rect([0.0, top], [w, bottom]));
@@ -285,7 +285,7 @@ impl Canvas<'_> {
         self,
         doc: &TimelineDoc,
         snapshot: &TimelineViewSnapshot,
-        row_height: f32,
+        viewport: &Viewport2D,
         mut clip_painter: Option<&mut dyn ClipContentPainter>,
     ) {
         let theme = self.theme;
@@ -371,6 +371,9 @@ impl Canvas<'_> {
             self.outline(rect, edge, 4);
         }
         for fade in &snapshot.crossfades {
+            let Some(edge) = doc.transition(fade.transition_id) else {
+                continue;
+            };
             let top = fade.row_y + 3.0;
             let bottom = fade.row_y + fade.height - 3.0;
             if bottom <= top {
@@ -386,7 +389,7 @@ impl Canvas<'_> {
                 self.stroke(
                     (0..=16).map(|step| {
                         let u = f64::from(step) / 16.0;
-                        let weight = fade.curve.right_weight(u) as f32;
+                        let weight = fade.right_weight(viewport, edge.right_clip, u) as f32;
                         let weight = if inverse { 1.0 - weight } else { weight };
                         [
                             (fade.x1 - fade.x0).mul_add(u as f32, fade.x0),
@@ -400,7 +403,7 @@ impl Canvas<'_> {
         }
         for marker in &snapshot.markers {
             let top = marker.row_y + 4.0;
-            let bottom = marker.row_y + (row_height - 4.0).max(4.0);
+            let bottom = marker.row_y + (viewport.layout.row_height_px - 4.0).max(4.0);
             let color = if marker.selected {
                 theme.playhead
             } else {

@@ -354,6 +354,85 @@ mod tests {
     }
 
     #[test]
+    fn workspace_drag_release_budget() {
+        let mut workspace = dopesheet::DopesheetWorkspace::from_doc(
+            KeyDrag::dense().doc,
+            Viewport2D {
+                time_min: Tick(50 * SEC - SEC / 50).into(),
+                time_spanned: SEC as f64 / 25.,
+                canvas_px: (1200., 300.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = workspace.rebuild_snapshot().unwrap().dopesheet_keys[10];
+        let modifiers = Modifiers::default();
+        let button = PointerButton::Primary;
+        let pointer_px = (key.x_px + 12., key.row_y_px);
+        workspace
+            .dispatch_input(TimelineInput::PointerDown {
+                pointer_px: (key.x_px, key.row_y_px),
+                button,
+                modifiers,
+            })
+            .unwrap();
+        workspace
+            .dispatch_input(TimelineInput::PointerMove {
+                pointer_px,
+                modifiers,
+            })
+            .unwrap();
+        assert!(workspace.doc().preview().active_lease().is_some());
+        let stats = allocation_counter::measure(|| {
+            let out = workspace
+                .dispatch_input(TimelineInput::PointerUp {
+                    pointer_px,
+                    button,
+                    modifiers,
+                })
+                .unwrap();
+            assert!(out.changes.document_changed && !out.capture_active());
+        });
+        assert_eq!(workspace.history().undo_len(), 1);
+        println!("workspace_release: {} B", stats.bytes_total);
+        assert!(stats.bytes_total < 64 * 1024, "{stats:?}");
+    }
+
+    #[test]
+    fn wasm_studio_drag_release_budget() {
+        let bytes = dopesheet::binary::encode_doc(&KeyDrag::dense().doc).unwrap();
+        let mut studio = dopesheet_wasm::WasmStudio::new_studio_demo(1200., 400.);
+        studio.load_dsbin(&bytes, bytes.len()).unwrap();
+        studio.set_view_mode(0).unwrap();
+        // Zoom about the midpoint until the middle two keys are individually pickable.
+        for _ in 0..2 {
+            studio
+                .wheel(600., 54., 0., -400., false, true, false)
+                .unwrap();
+        }
+        let frame = studio.rebuild_snapshot().unwrap();
+        assert_eq!(frame.max_track_keys, 100_000);
+        assert!(frame.keys > 2);
+        // The centered keys straddle x=600. Move the right key into the gap.
+        assert!(
+            studio
+                .pointer_down(613., 54., 0, false, false, false)
+                .unwrap()
+        );
+        assert!(studio.pointer_move(601., 54., false, false, false).unwrap());
+        let stats = allocation_counter::measure(|| {
+            assert!(
+                studio
+                    .pointer_up(601., 54., 0, false, false, false)
+                    .unwrap()
+            );
+        });
+        assert!(studio.undo().unwrap());
+        println!("studio_release: {} B", stats.bytes_total);
+        assert!(stats.bytes_total < 64 * 1024, "{stats:?}");
+    }
+
+    #[test]
     fn grouped_scroll_budget() {
         let mut scene = GroupedRows::warm();
         assert_zero("grouped rebuild + scroll", || {

@@ -3,8 +3,7 @@ use dopesheet::TimelineEditor;
 use dopesheet::error::{CoreError, Result};
 use dopesheet::eval::EvalInterval;
 use dopesheet::interaction::{
-    CursorHint, InputOutcome, LoopMode, Modifiers, PlayState, PointerButton, TimelineInput,
-    TimelineKey,
+    CursorHint, InputOutcome, Modifiers, PlayState, PointerButton, TimelineInput, TimelineKey,
 };
 use dopesheet::interaction::{EditCapabilities as Caps, InputChanges, TimelineCommand};
 use dopesheet::model::{TimelineDoc, TrackFlags};
@@ -12,7 +11,7 @@ use dopesheet::nle::PlanResult;
 use dopesheet::time::ruler::RulerMode;
 
 use dopesheet::view::{ViewMode, VisibleTrackRow, YAxisMode};
-use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, Tick, TickRange, TickReal, TrackId};
+use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, TickRange, TickReal, TrackId};
 use egui::{
     ComboBox, CursorIcon, Event, Id, Key, MouseWheelUnit, Pos2, Rect, Response, Sense, Ui, Vec2,
     pos2, vec2,
@@ -100,7 +99,6 @@ pub struct TimelineWidget {
     frame_output: TimelineWidgetOutput,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
-    previous_loop: Option<TickRange>,
     filter_scratch: dopesheet::view::TrackFilter,
     row_drag: Option<RowDrag>,
 }
@@ -272,7 +270,8 @@ impl TimelineWidget {
                 .on_hover_text("Play / pause (Space)")
                 .clicked()
             {
-                out.accept(&key_input(target, TimelineKey::Space)?);
+                target.toggle_playback();
+                out.needs_redraw = true;
             }
             if ui
                 .add_enabled(transport, egui::Button::new("Stop"))
@@ -280,32 +279,14 @@ impl TimelineWidget {
                 .clicked()
             {
                 self.cancel_target(target)?;
-                target.pause();
-                out.accept(&key_input(target, TimelineKey::Home)?);
+                out.accept(&target.stop()?);
             }
             let range = target.session().playback.loop_mode.range();
             if ui
                 .add_enabled(transport, egui::Button::selectable(range.is_some(), "Loop"))
                 .clicked()
             {
-                let mut playback = target.session().playback;
-                playback.loop_mode = if let Some(range) = range {
-                    self.previous_loop = Some(range);
-                    LoopMode::None
-                } else {
-                    let viewport = target.session().viewport;
-                    let visible = viewport.time_max().ok().and_then(|end| {
-                        let start = viewport.time_min.floor_tick();
-                        let duration = i64::try_from(end.floor_tick().diff_i128(start)).ok()?;
-                        TickRange::try_new(start, Tick(duration)).ok()
-                    });
-                    self.previous_loop
-                        .or(self.config.loop_range)
-                        .or(visible)
-                        .filter(|range| !range.is_empty())
-                        .map_or(LoopMode::None, LoopMode::Range)
-                };
-                target.set_playback(playback);
+                target.toggle_loop(self.config.loop_range);
                 out.needs_redraw = true;
             }
             let mut readout = StackLabel::<64>::new();
@@ -683,7 +664,7 @@ impl TimelineWidget {
         if dy != 0.
             && pointer.is_some_and(|point| rows.contains(point) && ui.rect_contains_pointer(rows))
         {
-            let changed = target.scroll_tracks(-dy)?;
+            let changed = target.scroll_tracks_wheel(-dy)?;
             out.needs_redraw |= changed;
             out.changes.viewport_changed |= changed;
         }
@@ -992,6 +973,7 @@ impl TimelineWidget {
                         SelectionIntent::Replace
                     },
                 );
+                target.sync_links()?;
             }
             RowAction::Collapse(track) => {
                 target.toggle_collapsed(track)?;
@@ -1100,13 +1082,6 @@ fn drop_row(
             rect.contains(pointer)
                 .then_some((row, pointer.y > rect.center().y))
         })
-}
-
-fn key_input(target: &mut TimelineEditor<'_>, key: TimelineKey) -> PlanResult<InputOutcome> {
-    target.dispatch_input(TimelineInput::KeyDown {
-        key,
-        modifiers: Modifiers::default(),
-    })
 }
 
 fn modifiers(mods: egui::Modifiers) -> Modifiers {

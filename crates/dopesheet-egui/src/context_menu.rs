@@ -8,7 +8,7 @@ use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_c
 use dopesheet::interaction::{
     HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet,
     TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys, plan_mirror_keys,
-    plan_paste_keys, plan_quantize_keys, plan_set_key_tangents,
+    plan_quantize_keys, plan_set_key_tangents,
 };
 use dopesheet::model::{TimelineDoc, TrackKind, preview::ReadView};
 
@@ -211,19 +211,15 @@ impl ContextMenuState {
                     .clipboard
                     .as_ref()
                     .ok_or(CoreError::EditRejected("key clipboard is empty"))?;
-                (
-                    plan_paste_keys(
-                        doc,
-                        clipboard,
-                        PasteOptions {
-                            time_mode: PasteTimeMode::AtPlayhead(locked.tick),
-                            track_mapping: TrackMapping::SingleTargetTrack(track),
-                            collision_policy,
-                            ..PasteOptions::default()
-                        },
-                    )?,
-                    "Paste keys",
-                )
+                return target.paste_keys(
+                    clipboard,
+                    PasteOptions {
+                        time_mode: PasteTimeMode::AtPlayhead(locked.tick),
+                        track_mapping: TrackMapping::SingleTargetTrack(track),
+                        collision_policy,
+                        ..PasteOptions::default()
+                    },
+                );
             }
             ContextAction::Interpolation(interpolation) => (
                 plan_set_key_tangents(doc, &locked.selection()?, Some(interpolation), None, true)?,

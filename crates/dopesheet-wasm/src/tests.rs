@@ -515,6 +515,135 @@ fn imports_shift_padding_at_tick_limits() {
 }
 
 #[test]
+fn leaving_graph_removes_all_retained_curve_buffers() {
+    let mut studio = WasmStudio::new_studio_demo(1080., 640.);
+    for mode in [1, 2] {
+        studio.set_view_mode(mode).unwrap();
+        studio.update_snapshot().unwrap();
+        assert!(studio.curve_lines_len() > 0 && studio.polyline_points_len() > 0);
+        assert!(studio.m4_strips_len() > 0 && studio.m4_points_len() > 0);
+        studio.set_view_mode(0).unwrap();
+        studio.update_snapshot().unwrap();
+        let ranges = studio.dirty_ranges();
+        for id in [9, 11, 12, 13] {
+            assert!(ranges.as_chunks::<3>().0.contains(&[id, 0, 0]));
+        }
+        assert_eq!(
+            [
+                studio.curve_lines_len(),
+                studio.polyline_points_len(),
+                studio.m4_strips_len(),
+                studio.m4_points_len()
+            ],
+            [0; 4]
+        );
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.dirty_ranges(), [] as [u32; 0]);
+    }
+}
+
+#[test]
+fn rebuild_reprojects_rows_after_pan_and_selection_in_one_frame() {
+    let (mut studio, track) = small_studio();
+    for mode in [0, 1, 2] {
+        studio.set_view_mode(mode).unwrap();
+        studio.workspace.session_mut().selection.clear();
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.row_data[4] & 1, 0);
+        studio
+            .wheel(100., 50., 12., 0., false, false, false)
+            .unwrap();
+        studio
+            .select_track(track.index(), track.generation(), false, false)
+            .unwrap();
+        studio.rebuild_snapshot().unwrap();
+        assert_eq!(studio.buffers.row_data[4] & 1, 1);
+        assert_eq!(studio.dirty_layers_mask(), 63);
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.dirty_ranges(), [] as [u32; 0]);
+    }
+}
+
+#[test]
+fn exact_directed_phase_supplements_legacy_crossfade_buffers() {
+    use dopesheet::{FadeCurve, FadeEnvelope, TransitionEnvelope};
+    let mut studio = WasmStudio::new_studio_demo(1080., 640.);
+    studio.update_snapshot().unwrap();
+    let mut fade = studio.workspace.snapshot().crossfades[0];
+    let edge = studio
+        .workspace
+        .doc()
+        .transition(fade.transition_id)
+        .unwrap();
+    let right = edge.right_clip;
+    let viewport = Viewport2D {
+        time_spanned: 100.,
+        canvas_px: (100., 200.),
+        ..Default::default()
+    };
+    fade.x0 = 10.;
+    fade.x1 = 30.;
+    fade.visible_offset = Tick(15);
+    fade.envelope = TransitionEnvelope {
+        rising_clip: edge.left_clip,
+        phase: FadeEnvelope {
+            start: Tick(-10),
+            duration: Tick(100),
+            curve: FadeCurve::Exponential { exponent: 2. },
+        },
+    };
+    assert_eq!(
+        fade.right_weight(&viewport, right, 0.),
+        1. - 0.25_f64.powi(2)
+    );
+    assert!((fade.right_weight(&viewport, right, 0.5) - (1. - 0.35_f64.powi(2))).abs() < 1e-12);
+    fade.envelope.rising_clip = right;
+    assert_eq!(fade.right_weight(&viewport, right, 0.), 0.25_f64.powi(2));
+    fade.visible_offset = Tick((1_i64 << 55) + 3);
+    let mut snapshot = TimelineViewSnapshot::default();
+    snapshot.crossfades.push(fade);
+    let mut buffers = SnapshotBuffers::default();
+    buffers.pack_media(studio.workspace.doc(), &snapshot);
+    assert_eq!(buffers.crossfade_data, studio.buffers.crossfade_data);
+    let words = &buffers.crossfade_envelopes;
+    assert_eq!(words.len(), studio.crossfade_envelopes_stride());
+    assert_eq!(words[..2], id_words(right.raw()));
+    assert_eq!(signed_words(&words[2..4]), -10);
+    assert_eq!(signed_words(&words[4..6]), 100);
+    assert_eq!(signed_words(&words[6..8]), fade.visible_offset.0);
+    assert_eq!(words[8], 3);
+    assert_eq!(words[9..11], u64_words(2_f64.to_bits()));
+    assert!(
+        studio
+            .dirty_ranges()
+            .as_chunks::<3>()
+            .0
+            .contains(&[36, 0, 17])
+    );
+}
+
+#[test]
+fn invalid_js_numbers_return_before_accessing_the_destination() {
+    let (mut studio, _) = small_studio();
+    studio.rebuild_snapshot().unwrap();
+    assert!(studio.rows_len() > 0);
+    // Any typed-array operation on this sentinel would panic on a native target.
+    #[cfg(not(target_arch = "wasm32"))]
+    let dst = JsValue::NULL;
+    #[cfg(target_arch = "wasm32")]
+    let dst = Float32Array::from(&[42_f32, 17.][..]);
+    for invalid in [4_294_967_296.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
+        assert_eq!(buffer_index(invalid), None);
+        assert_eq!(studio.copy_range_into(invalid, 0., 1., &dst), 0);
+        assert_eq!(studio.copy_range_into(0., invalid, 1., &dst), 0);
+        assert_eq!(studio.copy_range_into(0., 0., invalid, &dst), 0);
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(dst.to_vec(), [42., 17.]);
+    }
+    assert_eq!(buffer_index(f64::from(u32::MAX)), Some(u32::MAX));
+}
+
+#[test]
 fn incremental_playback_only_replaces_the_playhead_buffer() {
     let (mut studio, _) = small_studio();
     assert_eq!(studio.snapshot_identity(), [] as [u32; 0]);

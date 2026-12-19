@@ -172,14 +172,7 @@ impl Canvas<'_, '_> {
             let _pane =
                 self.draw
                     .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-            self.dopesheet(
-                ui,
-                doc,
-                snapshot,
-                viewport.layout.row_height_px,
-                payload_label,
-                painter,
-            );
+            self.dopesheet(ui, doc, snapshot, viewport, payload_label, painter);
         }
         if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
             let _pane =
@@ -280,7 +273,7 @@ impl Canvas<'_, '_> {
         ui: &Ui,
         doc: &TimelineDoc,
         snapshot: &TimelineViewSnapshot,
-        row_height: f32,
+        viewport: &Viewport2D,
         payload_label: Option<PayloadLabel>,
         mut painter: Option<&mut dyn ClipContentPainter>,
     ) {
@@ -459,6 +452,9 @@ impl Canvas<'_, '_> {
             }
         }
         for fade in &snapshot.crossfades {
+            let Some(edge) = doc.transition(fade.transition_id) else {
+                continue;
+            };
             let top = fade.row_y + 3.0;
             let bottom = fade.row_y + fade.height - 3.0;
             if bottom <= top {
@@ -474,7 +470,7 @@ impl Canvas<'_, '_> {
                 self.stroke(
                     (0..=16).map(|step| {
                         let u = f64::from(step) / 16.0;
-                        let weight = fade.curve.right_weight(u) as f32;
+                        let weight = fade.right_weight(viewport, edge.right_clip, u) as f32;
                         let weight = if inverse { 1.0 - weight } else { weight };
                         [
                             (fade.x1 - fade.x0).mul_add(u as f32, fade.x0),
@@ -493,7 +489,7 @@ impl Canvas<'_, '_> {
             } else {
                 theme.marker
             };
-            let bottom = marker.row_y + (row_height - 5.0).max(5.0);
+            let bottom = marker.row_y + (viewport.layout.row_height_px - 5.0).max(5.0);
             if marker.x1 > marker.x0 {
                 self.fill(
                     [marker.x0, top],

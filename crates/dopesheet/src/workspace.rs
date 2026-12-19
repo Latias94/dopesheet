@@ -27,7 +27,9 @@ use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack};
 use crate::view::{
     RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, Viewport2D, VisibleTrackRow,
 };
-use crate::{EditCapabilities, HistoryLimits, InteractionProfile, TimelineCommand};
+use crate::{
+    EditCapabilities, HistoryJumpStamp, HistoryLimits, InteractionProfile, TimelineCommand,
+};
 use alloc::vec::Vec;
 
 /// Single-view workspace. The one pane lives for the entire workspace lifetime.
@@ -170,10 +172,17 @@ impl DopesheetWorkspace {
         host.controlled_input(id, input, true)
     }
 
+    /// Return a proposal to an approval workflow without publishing it.
+    pub fn dispatch_input_controlled(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
+        self.handle_input_controlled(input)
+    }
+
     pub fn dispatch_input(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
-        let mut outcome = self.handle_input_controlled(input)?;
-        self.apply_input_outcome(&mut outcome)?;
-        Ok(outcome)
+        if matches!(input, TimelineInput::TickDt(_)) {
+            return self.handle_input_controlled(input);
+        }
+        let (host, id) = self.parts_mut();
+        host.dispatch_input(id, input)
     }
 
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
@@ -212,7 +221,7 @@ impl DopesheetWorkspace {
         &mut self,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
-        self.editor().apply_input_outcome(outcome)
+        self.host.apply_input_outcome(self.id, outcome)
     }
 
     pub fn frame_all(&mut self) -> Result<bool> {
@@ -325,6 +334,14 @@ impl DopesheetWorkspace {
         self.editor().jump_history(expected_stamp, target_position)
     }
 
+    pub fn jump_history_stamped(
+        &mut self,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.editor().jump_history_stamped(stamp, position)
+    }
+
     /// Copies the currently selected keys into a value-owned [`KeyClipboard`].
     pub fn copy_selection(&self) -> Result<KeyClipboard> {
         self.host.copy_selection_from(self.id)
@@ -336,8 +353,7 @@ impl DopesheetWorkspace {
         clipboard: &KeyClipboard,
         options: PasteOptions<'_>,
     ) -> Result<bool> {
-        let (host, id) = self.parts_mut();
-        Ok(host.paste_keys_from(id, clipboard, options)?.is_some())
+        self.editor().paste_keys(clipboard, options)
     }
 
     /// Duplicates the current key selection at a signed tick `offset` in one undoable edit.
@@ -642,7 +658,7 @@ impl TimelineEditor<'_> {
         self.pane().session()
     }
 
-    /// Use `set_playback` to propagate transport edits to all panes immediately.
+    /// Use the transport helpers to apply playback edits with this pane’s link policy.
     pub fn session_mut(&mut self) -> &mut TimelineSession {
         let (host, id) = self.parts_mut();
         host.pane_mut(id)
@@ -659,38 +675,106 @@ impl TimelineEditor<'_> {
     }
 
     pub fn playback(&self) -> PlaybackController {
-        match self {
-            Self::Workspace(ws) => ws.playback(),
-            Self::Pane { host, .. } => host.playback(),
-        }
+        self.session().playback
+    }
+
+    fn transport(&mut self, command: impl FnOnce(&mut TimelineSession)) {
+        let (host, id) = self.parts_mut();
+        host.transport(id, command).expect("live editor transport");
     }
 
     pub fn set_playback(&mut self, playback: PlaybackController) {
-        self.parts_mut().0.set_playback(playback);
-    }
-
-    /// Apply a transport command locally and immediately mirror it to every peer.
-    fn transport<T>(&mut self, command: impl FnOnce(&mut PlaybackController) -> T) -> T {
-        let mut playback = self.playback();
-        let result = command(&mut playback);
-        self.set_playback(playback);
-        result
+        self.transport(|session| session.playback = playback);
     }
 
     pub fn play(&mut self) {
-        self.transport(PlaybackController::play);
+        self.transport(|session| session.playback.play());
     }
     pub fn pause(&mut self) {
-        self.transport(PlaybackController::pause);
+        self.transport(|session| session.playback.pause());
     }
     pub fn toggle_playback(&mut self) {
-        self.transport(PlaybackController::toggle);
+        self.transport(|session| session.playback.toggle());
+    }
+    /// Pause and rewind to the first visible item, rearming marker dispatch.
+    pub fn stop(&mut self) -> PlanResult<InputOutcome> {
+        if !self
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            return Ok(InputOutcome {
+                needs_tick: self.playback().state == crate::interaction::PlayState::Playing,
+                captured_button: self.captured_button(),
+                ..Default::default()
+            });
+        }
+        let mut out = self.execute_command(TimelineCommand::SeekStart)?;
+        if out.playback_interval.is_some() {
+            out.changes.playback_changed |=
+                self.playback().state == crate::interaction::PlayState::Playing;
+            self.transport(|session| session.playback.stop_at(session.playback.playhead));
+            out.needs_tick = false;
+            out.needs_redraw |= out.changes.playback_changed;
+        }
+        Ok(out)
     }
     pub fn seek(&mut self, tick: TickReal) -> EvalInterval {
-        self.transport(|playback| playback.seek(tick))
+        let mut interval = EvalInterval {
+            start: self.playback().playhead,
+            ..Default::default()
+        };
+        self.transport(|session| interval = session.playback.seek(tick));
+        interval
+    }
+    pub fn set_loop_enabled(&mut self, enabled: bool) {
+        self.transport(|session| session.set_loop_enabled(enabled));
     }
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
-        self.transport(|playback| playback.set_loop_range(range));
+        self.transport(|session| session.set_loop_range(range));
+    }
+
+    /// Restore this pane's remembered loop or initialize it from the toolbar
+    /// default and the visible window.
+    pub fn toggle_loop(&mut self, default_range: Option<TickRange>) {
+        if self.session().loop_selection().is_some() {
+            self.set_loop_enabled(!self.session().loop_enabled());
+            return;
+        }
+        let viewport = self.session().viewport;
+        let visible = || {
+            let start = viewport.time_min.floor_tick();
+            let end = viewport.time_max().ok()?.floor_tick();
+            let duration = i64::try_from(end.diff_i128(start)).ok()?;
+            TickRange::try_new(start, Tick(duration)).ok()
+        };
+        self.set_loop_range(
+            default_range
+                .or_else(visible)
+                .filter(|range| !range.is_empty()),
+        );
+    }
+
+    pub fn sync_links(&mut self) -> Result<()> {
+        let (host, id) = self.parts_mut();
+        host.sync_links(id)
+    }
+
+    pub fn paste_keys(
+        &mut self,
+        clipboard: &KeyClipboard,
+        options: PasteOptions<'_>,
+    ) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        Ok(host.paste_keys_from(id, clipboard, options)?.is_some())
+    }
+
+    /// Scroll the outliner with the same logical pixel scale as canvas wheel panning.
+    pub fn scroll_tracks_wheel(&mut self, delta_px: f32) -> Result<bool> {
+        let scaled = delta_px * self.session().profile.wheel_pan_px_per_line;
+        if scaled == 0. {
+            return Ok(false);
+        }
+        self.scroll_tracks(scaled)
     }
 
     /// Controlled input. A workspace advances on `TickDt`. Multiple panes share
@@ -748,8 +832,10 @@ impl TimelineEditor<'_> {
         &mut self,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
-        let (host, id) = self.parts_mut();
-        host.apply_input_outcome(id, outcome)
+        match self {
+            Self::Workspace(workspace) => workspace.apply_input_outcome(outcome),
+            Self::Pane { host, pane } => host.apply_input_outcome(*pane, outcome),
+        }
     }
 
     pub fn frame_all(&mut self) -> Result<bool> {
@@ -880,6 +966,17 @@ impl TimelineEditor<'_> {
         let (host, id) = self.parts_mut();
         host.ensure_editable(id)?;
         host.jump_history(expected_stamp, target_position)
+    }
+
+    pub fn jump_history_stamped(
+        &mut self,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.doc().validate_stamp(stamp.doc)?;
+        let (host, id) = self.parts_mut();
+        host.ensure_editable(id)?;
+        host.jump_history_stamped(stamp, position)
     }
 }
 
@@ -2076,6 +2173,178 @@ mod tests {
             .unwrap();
         assert!(seek.changes.playhead_changed);
         assert_eq!(host.pane(a).unwrap().session().playback, host.playback());
+    }
+
+    fn history_input(redo: bool) -> TimelineInput {
+        TimelineInput::KeyDown {
+            key: TimelineKey::KeyZ,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: redo,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn delayed_history_commands_cannot_replay_another_panes_edit_or_a_reload() {
+        let (mut host, [a, b, _], _, _) = host_fixture();
+        quantize(&mut host.editor(a).unwrap(), 20);
+        let mut undo = host.handle_input(a, history_input(false)).unwrap();
+        quantize(&mut host.editor(b).unwrap(), 60);
+        let head = host.stamp();
+        assert!(host.apply_input_outcome(a, &mut undo).is_err());
+        assert_eq!(undo.history_command, Some(TimelineCommand::Undo));
+        assert_eq!(host.stamp(), head);
+        assert_eq!(host.history().undo_len(), 2);
+        undo.history_command_stamp = None;
+        assert!(host.apply_input_outcome(a, &mut undo).is_err());
+
+        let (doc, track, [key, ..]) = fixture();
+        let mut ws = DopesheetWorkspace::from_doc(doc.clone(), viewport()).unwrap();
+        ws.session_mut().selection.keys.push((track, key));
+        quantize(&mut ws.editor(), 20);
+        let mut delayed = ws.handle_input_controlled(history_input(false)).unwrap();
+        ws.undo().unwrap();
+        let mut redo = ws.handle_input_controlled(history_input(true)).unwrap();
+        ws.reload_doc(doc).unwrap();
+        ws.session_mut().selection.keys.push((track, key));
+        quantize(&mut ws.editor(), 20);
+        let head = ws.stamp();
+        assert!(ws.apply_input_outcome(&mut delayed).is_err());
+        assert_eq!(ws.stamp(), head);
+        ws.undo().unwrap();
+        assert!(ws.apply_input_outcome(&mut redo).is_err());
+        assert!(ws.can_redo());
+    }
+
+    #[test]
+    fn history_replay_and_fast_release_report_changes_across_sync() {
+        let (mut host, [a, _, _], track, [key, ..]) = host_fixture();
+        quantize(&mut host.editor(a).unwrap(), 20);
+        host.undo().unwrap();
+        select_all_panes(&mut host, track, key);
+        let mut redo = host.handle_input(a, history_input(true)).unwrap();
+        host.handle_input(a, down(90.)).unwrap();
+        let lease = host.doc().preview().active_lease().unwrap();
+        host.apply_input_outcome(a, &mut redo).unwrap().unwrap();
+        assert!(redo.changes.document_changed && redo.changes.selection_changed);
+        assert!(redo.changes.preview_changed && redo.needs_redraw && !redo.capture_active());
+        assert_eq!(
+            redo.lease_event,
+            Some(crate::interaction::LeaseEvent::Cancelled(lease))
+        );
+        assert!(redo.history_command_stamp.is_none());
+
+        for command in [false, true] {
+            let (mut host, [a, _, _], track, _) = host_fixture();
+            host.dispatch_input(a, down(90.)).unwrap();
+            let lease = host.doc().preview().active_lease().unwrap();
+            host.doc_mut().remove_track(track).unwrap();
+            let out = if command {
+                host.execute_command(a, TimelineCommand::Undo).unwrap()
+            } else {
+                host.dispatch_input(a, up(110.)).unwrap()
+            };
+            assert!(out.needs_redraw && !out.capture_active());
+            assert!(out.changes.selection_changed && out.changes.document_changed);
+            assert!(out.changes.preview_changed);
+            assert_eq!(
+                out.lease_event,
+                Some(crate::interaction::LeaseEvent::Cancelled(lease))
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_marquee_restores_linked_selection() {
+        let (mut host, [a, b, _], track, [key, ..]) = host_fixture();
+        for id in [a, b] {
+            host.set_pane_link(
+                id,
+                Some(crate::LinkGroupId::from_raw(1, 1)),
+                crate::PaneLinkPolicy::SELECTION,
+            )
+            .unwrap();
+        }
+        host.handle_input(a, down(170.)).unwrap();
+        host.handle_input(a, motion(230.)).unwrap();
+        assert!(host.pane(b).unwrap().session().selection.is_empty());
+        host.cancel_gesture(a).unwrap();
+        assert_eq!(
+            host.pane(b).unwrap().session().selection.keys,
+            [(track, key)]
+        );
+    }
+
+    #[test]
+    fn workspace_release_checks_tangent_permissions_and_keeps_controlled_proposals() {
+        for controlled in [false, true] {
+            let mut doc = TimelineDoc::new(DocId(77));
+            let mut curve = CurveTrack::default();
+            let tangent = KeyTangent {
+                out_dt: 5.,
+                ..Default::default()
+            };
+            let a = curve
+                .insert_key(CurveKey::new(Tick(100), 1., tangent))
+                .unwrap();
+            let b = curve
+                .insert_key(CurveKey::new(Tick(140), 2., KeyTangent::default()))
+                .unwrap();
+            let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+            let mut workspace = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+            workspace
+                .set_edit_capabilities(EditCapabilities::SELECTION | EditCapabilities::KEY_EDIT)
+                .unwrap();
+            let session = workspace.session_mut();
+            session.retime_cage_enabled = true;
+            session.snap_config.enabled_time = false;
+            session.selection.keys = vec![(track, a), (track, b)];
+            let stamp = workspace.stamp();
+            workspace.dispatch_input(down(140.)).unwrap();
+            workspace.dispatch_input(motion(180.)).unwrap();
+            if controlled {
+                let mut out = workspace.dispatch_input_controlled(up(180.)).unwrap();
+                assert!(out.commit_proposal.is_some());
+                assert!(workspace.apply_input_outcome(&mut out).is_err());
+                assert!(out.commit_proposal.is_some());
+            } else {
+                assert!(workspace.dispatch_input(up(180.)).is_err());
+            }
+            assert_eq!(workspace.stamp(), stamp);
+            assert_eq!(workspace.history().undo_len(), 0);
+            assert_eq!(workspace.captured_button(), None);
+            assert_eq!(workspace.doc().preview().active_lease(), None);
+        }
+    }
+
+    #[test]
+    fn paste_requires_both_capabilities_independently_of_history_label() {
+        let (mut host, [a, _, _], _, _) = host_fixture();
+        let clipboard = host.copy_selection_from(a).unwrap();
+        let options = || PasteOptions {
+            time_mode: crate::interaction::PasteTimeMode::Offset(Tick(50)),
+            ..Default::default()
+        };
+        for caps in [EditCapabilities::CLIPBOARD, EditCapabilities::KEY_EDIT] {
+            host.set_edit_capabilities(a, caps).unwrap();
+            assert!(
+                host.editor(a)
+                    .unwrap()
+                    .paste_keys(&clipboard, options())
+                    .is_err()
+            );
+        }
+        let mut editor = host.editor(a).unwrap();
+        let edit = plan_quantize_keys(
+            editor.doc(),
+            &editor.session().selection,
+            QuantizeGrid::TickStep(Tick(20)),
+            KeyCollisionPolicy::KeepExisting,
+        )
+        .unwrap();
+        assert!(editor.apply_outcome(edit, "Paste keys").unwrap().is_some());
     }
 
     #[test]

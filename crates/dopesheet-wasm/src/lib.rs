@@ -719,8 +719,12 @@ impl WasmStudio {
         let started = performance_now();
 
         self.refresh_metrics();
-        let updated = self.workspace.update_snapshot().map_err(js_error)?.0;
-        let layers = if force { UpdatedLayers::ALL } else { updated };
+        let layers = if force {
+            self.workspace.rebuild_snapshot().map_err(js_error)?;
+            UpdatedLayers::ALL
+        } else {
+            self.workspace.update_snapshot().map_err(js_error)?.0
+        };
         let snapshot = self.workspace.snapshot();
         let doc = self.workspace.doc();
         self.buffers.clear_layers(layers);
@@ -855,7 +859,7 @@ impl WasmStudio {
         let previous = self.workspace.session().viewport;
         let result = self
             .workspace
-            .handle_input(input)
+            .dispatch_input(input)
             .map_err(js_error)
             .and_then(|outcome| {
                 let viewport = self.workspace.session().viewport;
@@ -1078,6 +1082,15 @@ fn modifiers(shift: bool, ctrl: bool, alt: bool) -> Modifiers {
 }
 
 // Each declaration ties one Rust buffer to its element count, stride, and copy API.
+// Validate JS Numbers before the binding can coerce them to wasm32 integers.
+fn buffer_index(value: f64) -> Option<u32> {
+    if (0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0 {
+        Some(value as u32)
+    } else {
+        None
+    }
+}
+
 macro_rules! snapshot_buffers {
     ($($id:literal $layer:ident $field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
         #[derive(Debug, Default)]
@@ -1114,7 +1127,11 @@ macro_rules! snapshot_buffers {
 
             /// Copy a checked element range to the prefix of a matching typed array.
             /// Invalid ranges, types and undersized destinations leave the array untouched.
-            pub fn copy_range_into(&self, id: u32, start: usize, len: usize, dst: &JsValue) -> usize {
+            pub fn copy_range_into(&self, id: f64, start: f64, len: f64, dst: &JsValue) -> usize {
+                let [Some(id), Some(start), Some(len)] = [id, start, len].map(buffer_index) else {
+                    return 0;
+                };
+                let (start, len) = (start as usize, len as usize);
                 let Some(end) = start.checked_add(len) else { return 0 };
                 match id {
                     $($id => {
@@ -1194,6 +1211,7 @@ snapshot_buffers! {
     33 overlay snap_guides: f32, Float32Array, 1, snap_guides_len, snap_guides_stride, copy_snap_guides_into;
     34 overlay snap_guide_data: u32, Uint32Array, 3, snap_guide_data_len, snap_guide_data_stride, copy_snap_guide_data_into;
     35 overlay marquee_rect: f32, Float32Array, 4, marquee_rect_len, marquee_rect_stride, copy_marquee_rect_into;
+    36 geometry crossfade_envelopes: u32, Uint32Array, 17, crossfade_envelopes_len, crossfade_envelopes_stride, copy_crossfade_envelopes_into;
 }
 
 impl SnapshotBuffers {
@@ -1456,6 +1474,22 @@ impl SnapshotBuffers {
                 fg,
                 u32::from(fade.curve == TransitionCurve::SmoothStep),
             ]);
+            let phase = fade.envelope.phase;
+            let (kind, params) = match phase.curve {
+                dopesheet::FadeCurve::Linear => (0, [0.; 4]),
+                dopesheet::FadeCurve::SmoothStep => (1, [0.; 4]),
+                dopesheet::FadeCurve::CubicBezier { x1, y1, x2, y2 } => (2, [x1, y1, x2, y2]),
+                dopesheet::FadeCurve::Exponential { exponent } => (3, [exponent, 0., 0., 0.]),
+            };
+            let words = &mut self.crossfade_envelopes;
+            words.extend(id_words(fade.envelope.rising_clip.raw()));
+            words.extend(tick_words(phase.start));
+            words.extend(tick_words(phase.duration));
+            words.extend(tick_words(fade.visible_offset));
+            words.push(kind);
+            for value in params {
+                words.extend(u64_words(value.to_bits()));
+            }
         }
         for marker in &snapshot.markers {
             let authored = doc.marker(marker.marker_id);

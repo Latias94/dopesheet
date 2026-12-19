@@ -276,6 +276,64 @@ fn filtered_rows_drive_click_and_marquee_hit_testing() {
 }
 
 #[test]
+fn linked_header_click_and_profile_scaled_wheel() {
+    let mut doc = TimelineDoc::new(DocId(10));
+    let (track, _) = test_curve(&mut doc, None, "Clicked", &[(100, 0.0)]);
+    for _ in 0..30 {
+        doc.add_track(None, TrackKind::Group).unwrap();
+    }
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let [a, b] = core::array::from_fn(|_| host.create_pane(viewport()).unwrap());
+    for pane in [a, b] {
+        host.set_pane_link(
+            pane,
+            Some(dopesheet::LinkGroupId::from_raw(1, 1)),
+            dopesheet::PaneLinkPolicy::SELECTION,
+        )
+        .unwrap();
+    }
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(960., 430.));
+    let mut render = |host: &mut MultiViewHost, events| {
+        harness.panel(events, Modifiers::NONE, |ui| {
+            widget.show_pane(ui, host, a).unwrap();
+        })
+    };
+    let point = text_rect(&render(&mut host, vec![]), "Clicked").center();
+    for down in [true, false] {
+        render(
+            &mut host,
+            press(point, PointerButton::Primary, down, Modifiers::NONE),
+        );
+    }
+    assert_eq!(host.pane(b).unwrap().session().selection.tracks, [track]);
+    for (scale, expected) in [(0., 0.), (0.5, 20.)] {
+        host.pane_mut(a)
+            .unwrap()
+            .session_mut()
+            .profile
+            .wheel_pan_px_per_line = scale;
+        render(
+            &mut host,
+            vec![
+                Event::PointerMoved(point),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -1.),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            host.pane(a).unwrap().session().viewport.scroll_y_px,
+            expected
+        );
+    }
+}
+
+#[test]
 fn wheel_uses_the_same_pane_rules_as_the_core() {
     let mut doc = TimelineDoc::new(DocId(10));
     for index in 0..16 {
@@ -798,6 +856,26 @@ fn edit_value(ws: &mut DopesheetWorkspace, track: TrackId, id: KeyId, value: f64
     key.value = value;
     let delta = EditDelta::new(ws.doc(), vec![EditOp::UpdateCurveKey { track, id, key }]);
     ws.apply_edit(&delta, label).unwrap();
+}
+
+#[test]
+fn history_panel_rejects_evicted_positions_at_same_head() {
+    let mut doc = TimelineDoc::new(DocId(6));
+    let (track, keys) = test_curve(&mut doc, None, "Curve", &[(200, 1.0)]);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    edit_value(&mut ws, track, keys[0], 2.0, "First edit");
+    edit_value(&mut ws, track, keys[0], 3.0, "Second edit");
+    let mut panel = TimelineHistoryPanel::new();
+    Headless::new(vec2(340., 300.)).panel(vec![], Modifiers::NONE, |ui| {
+        panel.show(ui, &mut ws).unwrap();
+    });
+    let head = ws.stamp();
+    ws.set_history_limits(dopesheet::HistoryLimits {
+        max_entries: 1,
+        ..Default::default()
+    });
+    assert!(panel.jump_to(&mut ws, 0).is_err());
+    assert_eq!(ws.stamp(), head);
 }
 
 #[test]

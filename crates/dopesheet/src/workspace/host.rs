@@ -4,21 +4,27 @@ use super::TimelineEditor;
 use crate::error::{CoreError, Result};
 use crate::eval::EvalInterval;
 use crate::id::{DocId, DocumentStamp, SessionId, TrackId};
-use crate::interaction::{EditCapabilities, InteractionProfile, TimelineCommand};
+use crate::interaction::{
+    EditCapabilities, InputChanges, InteractionProfile, LeaseEvent, PointerButton, TimelineCommand,
+};
 use crate::interaction::{
     EditPolicy, GestureCancellation, HitTarget, InputOutcome, PlayState, PlaybackController,
     TimelineInput, TimelineSession, plan_move_sibling, plan_move_track,
 };
 use crate::model::TimelineDoc;
+use crate::model::preview::ReadView;
 use crate::nle::{ConstraintBlocker, PlanError, PlanResult};
 use crate::transaction::{
     ApplyReceipt, EditDelta, EditOutcome, HistoryStack, apply_delta, delta_from_commit_proposal,
 };
 use crate::view::{
-    RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, Viewport2D, VisibleTrackRow,
-    update_view_snapshot_with_changes,
+    RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, ViewRevisions, Viewport2D,
+    VisibleTrackRow, update_view_snapshot_with_changes,
 };
-use crate::{LinkGroupId, PaneLinkPolicy, PendingPaneChanges, PublicationLog};
+use crate::{
+    HistoryJumpStamp, LeaseId, LinkGroupId, PaneLinkPolicy, PendingPaneChanges, PublicationLog,
+    TickReal,
+};
 use alloc::{collections::BTreeMap, vec::Vec};
 
 const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
@@ -33,7 +39,8 @@ pub struct TimelinePaneView {
     consumed_publish_rev: u64,
     links: Option<(LinkGroupId, PaneLinkPolicy)>,
     last_link: Option<(SessionId, u64)>,
-    link_state: Option<LinkState>,
+    link_state: LinkState,
+    last_interval: Option<EvalInterval>,
 }
 
 impl TimelinePaneView {
@@ -64,6 +71,26 @@ impl TimelinePaneView {
         &self.snapshot
     }
 
+    /// Traversal of this pane's source in the most recent host step, including full laps.
+    pub fn playback_interval(&self) -> Option<EvalInterval> {
+        self.last_interval
+    }
+
+    fn clear_projection(&mut self) {
+        self.snapshot.clear();
+        self.graph_rows.clear();
+        self.graph_scroll = 0.;
+    }
+
+    fn project_graph_rows(&mut self, doc: &TimelineDoc) -> Result<()> {
+        if let Err(err) = self.session.project_track_rows(doc, &mut self.graph_rows) {
+            self.clear_projection();
+            return Err(err);
+        }
+        self.graph_scroll = self.session.viewport.scroll_y_px;
+        Ok(())
+    }
+
     fn fresh_session(&self, doc: &mut TimelineDoc, id: SessionId) -> Result<TimelineSession> {
         let old = &self.session;
         old.viewport.validate_for_projection()?;
@@ -81,11 +108,50 @@ impl TimelinePaneView {
         new.profile = old.profile;
         new.set_edit_capabilities(doc, old.edit_capabilities())?;
         new.sync_document(doc)?;
+        new.clamp_track_scroll(doc)?;
         Ok(new)
     }
 }
 
-/// One publication chain and one clock shared by all managed panes.
+struct InputState {
+    stamp: DocumentStamp,
+    revisions: ViewRevisions,
+    playback: PlaybackController,
+    preview: Option<(LeaseId, u64)>,
+    read_view: ReadView,
+    button: Option<PointerButton>,
+}
+
+impl InputState {
+    fn finish(self, host: &MultiViewHost, id: SessionId, out: &mut InputOutcome) {
+        let session = &host.panes[&id].session;
+        let after = session.revisions();
+        let before = self.revisions;
+        let playback = session.playback;
+        let preview = host.doc.active_preview_stamp();
+        let lost_lease = matches!(self.read_view, ReadView::Preview(lease)
+            if session.read_view() != ReadView::Preview(lease));
+        if lost_lease && let ReadView::Preview(lease) = self.read_view {
+            out.lease_event.get_or_insert(LeaseEvent::Cancelled(lease));
+        }
+        out.changes.or_assign(InputChanges {
+            document_changed: self.stamp != host.stamp(),
+            selection_changed: before.selection != after.selection,
+            playhead_changed: self.playback.playhead != playback.playhead,
+            playback_changed: self.playback.state != playback.state
+                || self.playback.loop_mode != playback.loop_mode,
+            viewport_changed: before.viewport != after.viewport,
+            visibility_changed: before.visibility != after.visibility,
+            preview_changed: self.preview != preview || (lost_lease && self.preview.is_none()),
+            overlay_changed: before.overlay != after.overlay,
+        });
+        out.captured_button = session.captured_button();
+        out.needs_redraw |= !out.changes.is_empty() || self.button != out.captured_button;
+        out.needs_tick = playback.state == PlayState::Playing;
+    }
+}
+
+/// One publication chain with a shared clock and pane-local playback groups.
 #[derive(Debug)]
 pub struct MultiViewHost {
     doc: TimelineDoc,
@@ -148,9 +214,11 @@ impl MultiViewHost {
             .collect::<Result<Vec<_>>>()?;
         for (pane, session) in panes.values_mut().zip(sessions) {
             pane.session = session;
+            pane.last_interval = None;
+            pane.consumed_publish_rev = doc.publish_rev();
             pane.last_link = None;
-            pane.link_state = None;
-            pane.snapshot.clear();
+            pane.link_state = LinkState::default();
+            pane.clear_projection();
         }
         Ok(())
     }
@@ -239,7 +307,8 @@ impl MultiViewHost {
                 consumed_publish_rev: self.doc.publish_rev(),
                 links: None,
                 last_link: None,
-                link_state: None,
+                link_state: LinkState::default(),
+                last_interval: None,
             },
         );
         Ok(id)
@@ -281,7 +350,7 @@ impl MultiViewHost {
         } else {
             for pane in self.panes.values_mut() {
                 pane.session.sync_document(&mut self.doc)?;
-                pane.snapshot.clear();
+                pane.clear_projection();
             }
         }
         self.publications.clear();
@@ -325,39 +394,77 @@ impl MultiViewHost {
         }
     }
 
-    /// Advance the shared transport once per frame. Per-pane `TickDt` events only synchronize.
+    /// Step each independent clock once. The first playing pane in a PLAYHEAD
+    /// group drives its followers. Read each pane's [`TimelinePaneView::playback_interval`] for all
+    /// traversals. Prefer the shared interval when it actually advanced.
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
         use core::ops::Bound::{Excluded, Unbounded};
 
-        let interval = self
-            .playback
-            .step_seconds(dt_secs, self.doc.timebase().ticks_per_second)?;
+        let rate = self.doc.timebase().ticks_per_second;
+        let shared = self.playback.step_seconds(dt_secs, rate)?;
+        let mut result = shared;
         for pane in self.panes.values_mut() {
+            pane.last_interval = None;
             if pane.links.is_none() {
                 pane.session.playback = self.playback;
-            } else {
-                pane.session
-                    .playback
-                    .step_seconds(dt_secs, self.doc.timebase().ticks_per_second)?;
+                pane.last_interval = Some(shared);
             }
         }
-        // A paused peer still follows a playing pane. Advance all clocks first,
-        // then propagate once per group, without stepping the received time again.
+
         let mut start = Unbounded;
-        while let Some((&id, _)) = self.panes.range((start, Unbounded)).find(|(_, pane)| {
-            let playback = pane.session.playback;
-            playback.state == PlayState::Playing
-                && pane
-                    .links
-                    .is_some_and(|(_, policy)| policy.contains(PaneLinkPolicy::PLAYHEAD))
-                && pane
-                    .link_state
-                    .is_none_or(|old| old.playhead != playback.playhead)
+        while let Some((&id, pane)) = self.panes.range((start, Unbounded)).find(|(_, pane)| {
+            pane.last_interval.is_none() && pane.session.playback.state == PlayState::Playing
         }) {
-            self.sync_links(id)?;
+            let links = pane.links;
+            let source = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+            let interval = source.session.playback.step_seconds(dt_secs, rate)?;
+            source.last_interval = Some(interval);
+            if result.delta == TickReal::ZERO {
+                result = interval;
+            }
+            if let Some((group, policy)) = links
+                && policy.contains(PaneLinkPolicy::PLAYHEAD)
+            {
+                self.sync_fields(id, PaneLinkPolicy::PLAYHEAD)?;
+                for peer in self.panes.values_mut() {
+                    if peer
+                        .links
+                        .is_some_and(|(g, p)| g == group && p.contains(PaneLinkPolicy::PLAYHEAD))
+                    {
+                        peer.last_interval = Some(interval);
+                    }
+                }
+            }
             start = Excluded(id);
         }
-        Ok(interval)
+        Ok(result)
+    }
+
+    fn mirror_shared_playback(&mut self, id: SessionId) {
+        let pane = &self.panes[&id];
+        if pane.links.is_none() && self.playback != pane.session.playback {
+            self.playback = pane.session.playback;
+            for peer in self.panes.values_mut().filter(|peer| peer.links.is_none()) {
+                peer.session.playback = self.playback;
+            }
+        }
+    }
+
+    pub(super) fn transport(
+        &mut self,
+        id: SessionId,
+        command: impl FnOnce(&mut TimelineSession),
+    ) -> Result<()> {
+        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        if !session
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            return Ok(());
+        }
+        command(session);
+        self.mirror_shared_playback(id);
+        self.sync_fields(id, PaneLinkPolicy::PLAYHEAD)
     }
 
     /// Controlled input. The caller decides whether to accept a proposal or plan.
@@ -367,6 +474,18 @@ impl MultiViewHost {
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
         self.controlled_input(id, input, false)
+    }
+
+    fn before_input(&self, id: SessionId) -> Result<InputState> {
+        let session = self.pane(id).ok_or(MISSING_PANE)?.session();
+        Ok(InputState {
+            stamp: self.history.current_head().unwrap_or_else(|| self.stamp()),
+            revisions: session.revisions(),
+            playback: session.playback,
+            preview: self.doc.active_preview_stamp(),
+            read_view: session.read_view(),
+            button: session.captured_button(),
+        })
     }
 
     fn prepare_input(
@@ -391,6 +510,7 @@ impl MultiViewHost {
         input: TimelineInput,
         advance_clock: bool,
     ) -> PlanResult<InputOutcome> {
+        let before = self.before_input(id)?;
         let (doc, pane) = self.prepare_input(id)?;
         let transport = pane.session.playback;
         let sync_only = !advance_clock && matches!(input, TimelineInput::TickDt(_));
@@ -401,15 +521,10 @@ impl MultiViewHost {
         if sync_only {
             pane.session.playback = transport;
         }
-        let playback = pane.session.playback;
-        if pane.links.is_none() && playback != self.playback {
-            self.playback = playback;
-            for peer in self.panes.values_mut().filter(|peer| peer.links.is_none()) {
-                peer.session.playback = playback;
-            }
-        }
+        self.mirror_shared_playback(id);
         self.reconcile_external_doc_edit()?;
         let mut outcome = result?;
+        before.finish(self, id, &mut outcome);
         if outcome.changes.viewport_changed
             || outcome.changes.selection_changed
             || outcome.changes.visibility_changed
@@ -418,7 +533,6 @@ impl MultiViewHost {
             self.sync_links(id)?;
         }
         if sync_only {
-            outcome.needs_tick = playback.state == PlayState::Playing;
             outcome.needs_redraw |= outcome.needs_tick;
         }
         Ok(outcome)
@@ -431,20 +545,17 @@ impl MultiViewHost {
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
         if matches!(input, TimelineInput::PointerUp { .. }) {
+            let before = self.before_input(id)?;
             self.reconcile_external_doc_edit()?;
             let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-            let (outcome, receipt) =
+            let (mut outcome, receipt) =
                 pane.session
                     .dispatch_with_receipt(&mut self.doc, &mut self.history, input)?;
             if let Some(receipt) = receipt {
                 self.broadcast(None, core::slice::from_ref(&receipt))?;
             }
-            if outcome.changes.playhead_changed && self.panes[&id].links.is_none() {
-                self.playback = self.panes[&id].session.playback;
-                for peer in self.panes.values_mut().filter(|p| p.links.is_none()) {
-                    peer.session.playback = self.playback;
-                }
-            }
+            self.mirror_shared_playback(id);
+            before.finish(self, id, &mut outcome);
             self.sync_links(id)?;
             return Ok(outcome);
         }
@@ -495,7 +606,6 @@ impl MultiViewHost {
                 .edit_capabilities();
             if self.panes[&id].session.edit_policy() == EditPolicy::ReadOnly
                 || !capabilities.allows_delta(&self.doc, delta)
-                || (label == "Paste keys" && !capabilities.contains(EditCapabilities::CLIPBOARD))
             {
                 return Err(CoreError::EditRejected("read-only session"));
             }
@@ -538,26 +648,33 @@ impl MultiViewHost {
         id: SessionId,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
-        let pane = self.pane(id).ok_or(MISSING_PANE)?;
         if let Some(cmd) = outcome.history_command {
+            self.doc.validate_stamp(
+                outcome
+                    .history_command_stamp
+                    .ok_or(CoreError::EditRejected("missing history command stamp"))?,
+            )?;
             self.ensure_editable(id)?;
+            let before = self.before_input(id)?;
             let receipt = match cmd {
                 TimelineCommand::Undo => self.undo()?,
                 TimelineCommand::Redo => self.redo()?,
                 _ => return Err(CoreError::EditRejected("invalid history command")),
             };
             outcome.history_command = None;
-            outcome.changes.document_changed |= receipt.is_some();
+            outcome.history_command_stamp = None;
+            before.finish(self, id, outcome);
             return Ok(receipt);
         }
+        let pane = self.pane(id).ok_or(MISSING_PANE)?;
         if outcome.commit_proposal.is_none() && outcome.nle_plan.is_none() {
             return Ok(None);
         }
         if pane.session.edit_policy() == EditPolicy::ReadOnly {
             return Err(CoreError::EditRejected("read-only session"));
         }
-        let before = pane.session.revisions();
-        let seq = self.doc.active_preview_stamp();
+
+        let before = self.before_input(id)?;
         let receipt = if let Some(proposal) = &outcome.commit_proposal {
             let delta = delta_from_commit_proposal(&self.doc, proposal)?;
             let receipt = self.apply_edit_from(Some(id), &delta, "Edit keys")?;
@@ -571,17 +688,7 @@ impl MultiViewHost {
         } else {
             return Ok(None);
         };
-        if receipt.is_some() {
-            let session = &self.panes[&id].session;
-            let after = session.revisions();
-            outcome.changes.document_changed = true;
-            outcome.changes.selection_changed |= before.selection != after.selection;
-            outcome.changes.visibility_changed |= before.visibility != after.visibility;
-            outcome.changes.preview_changed |= seq != self.doc.active_preview_stamp();
-            outcome.changes.overlay_changed |= before.overlay != after.overlay;
-            outcome.captured_button = session.captured_button();
-            outcome.needs_redraw = true;
-        }
+        before.finish(self, id, outcome);
         Ok(receipt)
     }
 
@@ -609,11 +716,16 @@ impl MultiViewHost {
     }
 
     pub fn cancel_gesture(&mut self, id: SessionId) -> Result<GestureCancellation> {
-        self.panes
+        let cancelled = self
+            .panes
             .get_mut(&id)
             .ok_or(MISSING_PANE)?
             .session
-            .cancel_gesture(&mut self.doc)
+            .cancel_gesture(&mut self.doc)?;
+        if cancelled.selection_changed {
+            self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
+        }
+        Ok(cancelled)
     }
 
     pub fn set_edit_policy(
@@ -660,6 +772,19 @@ impl MultiViewHost {
         let receipt = self.history.redo(&mut self.doc)?;
         self.broadcast(None, receipt.as_slice())?;
         Ok(receipt)
+    }
+
+    pub fn jump_history_stamped(
+        &mut self,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.doc.validate_stamp(stamp.doc)?;
+        let mut receipts = self
+            .history
+            .jump_to_stamped(&mut self.doc, stamp, position)?;
+        self.broadcast(None, &receipts)?;
+        Ok(receipts.pop())
     }
 
     /// Returns the last publication, after broadcasting every intermediate step.
@@ -758,8 +883,7 @@ impl MultiViewHost {
         self.panes
             .get_mut(&id)
             .ok_or(MISSING_PANE)?
-            .snapshot
-            .clear();
+            .clear_projection();
         Ok(self.update_snapshot(id)?.1)
     }
 
@@ -793,16 +917,21 @@ impl MultiViewHost {
         };
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
         if reset {
-            pane.snapshot.clear();
+            pane.clear_projection();
         }
         let previous = pane.snapshot.view_stamp;
-        let mut layers = update_view_snapshot_with_changes(
+        let mut layers = match update_view_snapshot_with_changes(
             &mut self.doc,
             &pane.session,
             &mut pane.snapshot,
             self.publications.scopes(count),
-        )?
-        .layers;
+        ) {
+            Ok(update) => update.layers,
+            Err(err) => {
+                pane.clear_projection();
+                return Err(err);
+            }
+        };
         // Graph scrolling affects only the outliner. Core also classifies row
         // selection as a style change, so propagate it to packed header buffers.
         let graph_only = pane.session.viewport.pane_y_ranges().dopesheet.is_none();
@@ -810,9 +939,7 @@ impl MultiViewHost {
         let selection_changed = previous.map(|stamp| stamp.view.selection)
             != pane.snapshot.view_stamp.map(|stamp| stamp.view.selection);
         if graph_only && (layers.rows || scroll.to_bits() != pane.graph_scroll.to_bits()) {
-            pane.session
-                .project_track_rows(&self.doc, &mut pane.graph_rows)?;
-            pane.graph_scroll = scroll;
+            pane.project_graph_rows(&self.doc)?;
             layers.rows = true;
         } else if selection_changed && !layers.rows {
             if graph_only {
@@ -836,25 +963,44 @@ impl MultiViewHost {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Record only fields actually sent or accepted. A received selection must
+/// never acknowledge a pending time-window, collapse or filter change.
+#[derive(Clone, Copy, Debug, Default)]
 struct LinkState {
-    viewport: Viewport2D,
-    playhead: crate::TickReal,
-    visibility: u64,
-    selection: u64,
-    follow: bool,
+    time: Option<(TickReal, f64)>,
+    graph: Option<(f64, f64)>,
+    playhead: Option<TickReal>,
+    collapse: Option<u64>,
+    filter: Option<u64>,
+    selection: Option<u64>,
+    follow: Option<bool>,
 }
 
 impl LinkState {
-    fn of(session: &TimelineSession) -> Self {
-        let rev = session.revisions();
-        Self {
-            viewport: session.viewport,
-            playhead: session.playback.playhead,
-            visibility: rev.visibility,
-            selection: rev.selection,
-            follow: session.follow_active_preview,
+    fn observe(&mut self, session: &TimelineSession, fields: PaneLinkPolicy) -> PaneLinkPolicy {
+        use PaneLinkPolicy as Link;
+        let viewport = session.viewport;
+        let mut changed = Link::empty();
+        macro_rules! observe {
+            ($policy:ident, $field:ident, $value:expr) => {
+                let next = $value;
+                if fields.contains(Link::$policy) && self.$field.replace(next) != Some(next) {
+                    changed = changed | Link::$policy;
+                }
+            };
         }
+        observe!(
+            TIME_WINDOW,
+            time,
+            (viewport.time_min, viewport.time_spanned)
+        );
+        observe!(GRAPH_Y, graph, (viewport.value_min, viewport.value_max));
+        observe!(PLAYHEAD, playhead, session.playback.playhead);
+        observe!(COLLAPSE, collapse, session.collapsed_tracks.revision());
+        observe!(FILTER, filter, session.track_filter.revision());
+        observe!(SELECTION, selection, session.selection.revision());
+        observe!(FOLLOW_PREVIEW, follow, session.follow_active_preview);
+        changed
     }
 }
 
@@ -880,41 +1026,47 @@ impl MultiViewHost {
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
         pane.links = group.map(|group| (group, policy));
         pane.last_link = None;
-        pane.link_state = None;
+        pane.link_state = LinkState::default();
         for peer in self
             .panes
             .values_mut()
             .filter(|peer| peer.links.map(|link| link.0) == group)
         {
-            peer.link_state = None;
+            peer.link_state = LinkState::default();
         }
         Ok(())
     }
 
     /// Call after direct session writes. Input dispatch and framing propagate automatically.
     pub fn sync_links(&mut self, origin: SessionId) -> Result<()> {
+        self.sync_fields(origin, PaneLinkPolicy::all())
+    }
+
+    fn sync_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) -> Result<()> {
         use PaneLinkPolicy as Link;
         let source = self.pane(origin).ok_or(MISSING_PANE)?;
         let Some((group, policy)) = source.links else {
             return Ok(());
         };
         let session = &source.session;
-        let state = LinkState::of(session);
-        if source.link_state == Some(state) {
+        let mut baseline = source.link_state;
+        let changed = baseline.observe(session, policy & fields);
+        if changed == Link::empty() {
             return Ok(());
         }
-        let selected = (policy.contains(Link::SELECTION)
-            && source
-                .link_state
-                .is_none_or(|old| old.selection != state.selection))
-        .then(|| session.selection.clone());
-        let visibility = source
-            .link_state
-            .is_none_or(|old| old.visibility != state.visibility);
-        let collapsed = (visibility && policy.contains(Link::COLLAPSE))
+        let viewport = session.viewport;
+        let playhead = session.playback.playhead;
+        let follow = session.follow_active_preview;
+        let selected = changed
+            .contains(Link::SELECTION)
+            .then(|| session.selection.clone());
+        let collapsed = changed
+            .contains(Link::COLLAPSE)
             .then(|| session.collapsed_tracks.clone());
-        let filter =
-            (visibility && policy.contains(Link::FILTER)).then(|| session.track_filter.clone());
+        let filter = changed
+            .contains(Link::FILTER)
+            .then(|| session.track_filter.clone());
+
         self.link_rev = self
             .link_rev
             .checked_add(1)
@@ -924,54 +1076,59 @@ impl MultiViewHost {
             let Some((target, accept)) = pane.links else {
                 continue;
             };
-            if target != group || pane.last_link == Some(stamp) {
-                continue;
-            }
-            let link = policy & accept;
-            if link == Link::empty() {
+            let link = changed & accept;
+            if id == origin || target != group || link == Link::empty() {
                 continue;
             }
             let session = &mut pane.session;
-            if id != origin {
-                if link.contains(Link::TIME_WINDOW) {
-                    session.viewport.time_min = state.viewport.time_min;
-                    session.viewport.time_spanned = state.viewport.time_spanned;
-                }
-                if link.contains(Link::GRAPH_Y) {
-                    session.viewport.value_min = state.viewport.value_min;
-                    session.viewport.value_max = state.viewport.value_max;
-                }
-                if link.contains(Link::PLAYHEAD) {
-                    session.playback.playhead = state.playhead;
-                }
-                if link.contains(Link::FOLLOW_PREVIEW) {
-                    session.follow_active_preview = state.follow;
-                }
-                if let Some(selection) = &selected
-                    && accept.contains(Link::SELECTION)
-                    && session
-                        .edit_capabilities()
-                        .contains(EditCapabilities::SELECTION)
-                    && *session.selection != *selection
-                {
-                    session.selection.clone_from(selection);
-                }
-                if let Some(collapse) = &collapsed
-                    && accept.contains(Link::COLLAPSE)
-                    && *session.collapsed_tracks != *collapse
-                {
-                    session.collapsed_tracks.clone_from(collapse);
-                }
-                if let Some(filter) = &filter
-                    && accept.contains(Link::FILTER)
-                    && *session.track_filter != *filter
-                {
-                    session.track_filter.clone_from(filter);
-                }
+            if link.contains(Link::TIME_WINDOW) {
+                session.viewport.time_min = viewport.time_min;
+                session.viewport.time_spanned = viewport.time_spanned;
+            }
+            if link.contains(Link::GRAPH_Y) {
+                session.viewport.value_min = viewport.value_min;
+                session.viewport.value_max = viewport.value_max;
+            }
+            if link.contains(Link::PLAYHEAD) {
+                session.playback.playhead = playhead;
+            }
+            if link.contains(Link::FOLLOW_PREVIEW) {
+                session.follow_active_preview = follow;
+            }
+            let mut rows_changed = false;
+            if let Some(selection) = &selected
+                && link.contains(Link::SELECTION)
+                && session
+                    .edit_capabilities()
+                    .contains(EditCapabilities::SELECTION)
+                && *session.selection != *selection
+            {
+                session.selection.clone_from(selection);
+                rows_changed = session.track_filter.selected_only;
+            }
+            if let Some(collapse) = &collapsed
+                && link.contains(Link::COLLAPSE)
+                && *session.collapsed_tracks != *collapse
+            {
+                session.collapsed_tracks.clone_from(collapse);
+                rows_changed = true;
+            }
+            if let Some(filter) = &filter
+                && link.contains(Link::FILTER)
+                && *session.track_filter != *filter
+            {
+                session.track_filter.clone_from(filter);
+                rows_changed = true;
+            }
+            if rows_changed {
+                session.clamp_track_scroll(&self.doc)?;
             }
             pane.last_link = Some(stamp);
-            pane.link_state = Some(LinkState::of(session));
+            pane.link_state.observe(session, link);
         }
+        let source = self.panes.get_mut(&origin).ok_or(MISSING_PANE)?;
+        source.last_link = Some(stamp);
+        source.link_state = baseline;
         Ok(())
     }
 
@@ -1010,17 +1167,13 @@ impl MultiViewHost {
         id: SessionId,
         cmd: TimelineCommand,
     ) -> PlanResult<InputOutcome> {
+        let before = self.before_input(id)?;
         let (doc, pane) = self.sync_pane(id)?;
         let mut out = pane.session.execute_command(doc, cmd)?;
-        if pane.links.is_none() {
-            let playback = pane.session.playback;
-            self.playback = playback;
-            for peer in self.panes.values_mut().filter(|p| p.links.is_none()) {
-                peer.session.playback = playback;
-            }
-        }
+        self.mirror_shared_playback(id);
         self.apply_input_outcome(id, &mut out)?;
         self.sync_links(id)?;
+        before.finish(self, id, &mut out);
         Ok(out)
     }
 }
@@ -1141,6 +1294,212 @@ mod tests {
         host.update_snapshot(pane).unwrap();
         host.reload_doc(host.doc().clone()).unwrap();
         assert_eq!(host.pending_changes(pane), PendingPaneChanges::FullRebuild);
+    }
+
+    #[test]
+    fn shared_playhead_preserves_laps_and_steps_independent_sources_once() {
+        use crate::interaction::{Modifiers, TimelineKey};
+        let (mut host, a, _, _) = fixture();
+        let b = host.create_pane(Viewport2D::default()).unwrap();
+        let c = host.create_pane(Viewport2D::default()).unwrap();
+        for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+            host.set_pane_link(
+                id,
+                Some(LinkGroupId::from_raw(group, 1)),
+                PaneLinkPolicy::PLAYHEAD,
+            )
+            .unwrap();
+        }
+        let range = TickRange::try_new(Tick(10), Tick(100)).unwrap();
+        let mut editor = host.editor(a).unwrap();
+        editor.set_loop_range(Some(range));
+        editor.seek(Tick(100).into());
+        editor
+            .dispatch_input(TimelineInput::KeyDown {
+                key: TimelineKey::Space,
+                modifiers: Modifiers::default(),
+            })
+            .unwrap();
+        assert_eq!(host.playback().state, PlayState::Paused);
+        let dt = 225. / host.doc().timebase().ticks_per_second as f64;
+        let interval = host.step_playback(dt).unwrap();
+        assert_eq!(interval.start, Tick(100).into());
+        assert_eq!(interval.delta, Tick(225).into());
+        assert_eq!(interval.loop_window, Some(range));
+        for id in [a, b] {
+            assert_eq!(host.panes[&id].session.playback.playhead, Tick(25).into());
+            assert_eq!(host.panes[&id].playback_interval(), Some(interval));
+        }
+        assert_eq!(host.panes[&b].session.playback.state, PlayState::Paused);
+        host.editor(b).unwrap().play();
+        host.editor(c).unwrap().play();
+        let interval = host.step_playback(dt).unwrap();
+        assert_eq!(interval.start, Tick(25).into());
+        assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+        assert_eq!(host.panes[&b].playback_interval(), Some(interval));
+        assert_eq!(
+            host.panes[&c].playback_interval().unwrap().delta,
+            Tick(225).into()
+        );
+        assert_eq!(host.panes[&c].session.playback.playhead, Tick(225).into());
+    }
+
+    #[test]
+    fn pane_transport_respects_capabilities_and_group_boundaries() {
+        let (mut host, a, _, _) = fixture();
+        let b = host.create_pane(Viewport2D::default()).unwrap();
+        let c = host.create_pane(Viewport2D::default()).unwrap();
+        for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+            host.set_pane_link(
+                id,
+                Some(LinkGroupId::from_raw(group, 1)),
+                PaneLinkPolicy::PLAYHEAD,
+            )
+            .unwrap();
+        }
+        let range = TickRange::try_new(Tick(0), Tick(100)).unwrap();
+        let mut editor = host.editor(a).unwrap();
+        editor.play();
+        editor.set_loop_range(Some(range));
+        editor.set_loop_enabled(false);
+        assert_eq!(editor.playback().loop_mode.range(), None);
+        editor.toggle_loop(None);
+        editor.seek(Tick(20).into());
+        let saved = editor.playback();
+        assert_eq!(saved.loop_mode.range(), Some(range));
+        assert_eq!(host.panes[&b].session.playback.playhead, Tick(20).into());
+        assert!(!host.panes[&b].session.loop_enabled());
+        host.set_edit_capabilities(a, EditCapabilities::SELECTION)
+            .unwrap();
+        let mut editor = host.editor(a).unwrap();
+        editor.pause();
+        editor.toggle_playback();
+        editor.stop().unwrap();
+        editor.set_loop_enabled(false);
+        editor.set_loop_range(None);
+        editor.set_playback(PlaybackController::default());
+        assert_eq!(editor.seek(Tick(75).into()).delta, TickReal::ZERO);
+        assert_eq!(editor.playback(), saved);
+        host.set_edit_capabilities(a, EditCapabilities::TRANSPORT)
+            .unwrap();
+        host.editor(a).unwrap().stop().unwrap();
+        assert_eq!(host.panes[&a].session.playback.state, PlayState::Paused);
+        assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+        assert_eq!(
+            host.panes[&c].session.playback,
+            PlaybackController::default()
+        );
+        assert_eq!(host.playback(), PlaybackController::default());
+    }
+
+    #[test]
+    fn selection_delivery_preserves_pending_time_in_intersecting_links() {
+        use PaneLinkPolicy as Link;
+        let (mut host, a, track, _) = fixture();
+        let b = host.create_pane(Viewport2D::default()).unwrap();
+        let c = host.create_pane(Viewport2D::default()).unwrap();
+        let group = Some(LinkGroupId::from_raw(1, 1));
+        host.set_pane_link(a, group, Link::SELECTION).unwrap();
+        host.set_pane_link(b, group, Link::SELECTION | Link::TIME_WINDOW)
+            .unwrap();
+        host.set_pane_link(c, group, Link::TIME_WINDOW).unwrap();
+        host.sync_links(b).unwrap();
+        host.pane_mut(b).unwrap().session.viewport.time_min = Tick(88).into();
+        host.pane_mut(a)
+            .unwrap()
+            .session
+            .selection
+            .tracks
+            .push(track);
+        host.editor(a).unwrap().sync_links().unwrap();
+        assert_eq!(host.panes[&b].session.selection.tracks, [track]);
+        let received = host.panes[&a].last_link();
+        host.sync_links(b).unwrap();
+        assert_eq!(host.panes[&a].last_link(), received);
+        assert_eq!(host.panes[&c].session.viewport.time_min, Tick(88).into());
+    }
+
+    #[test]
+    fn linked_row_changes_and_reload_clamp_outliner_scroll() {
+        let mut doc = TimelineDoc::new(DocId(99));
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        for _ in 0..30 {
+            doc.add_track(Some(group), TrackKind::Group).unwrap();
+        }
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
+        let viewport = Viewport2D {
+            canvas_px: (400., 120.),
+            ..Default::default()
+        };
+        let [a, b] = core::array::from_fn(|_| host.create_pane(viewport).unwrap());
+        for id in [a, b] {
+            host.set_pane_link(id, Some(LinkGroupId::from_raw(1, 1)), PaneLinkPolicy::all())
+                .unwrap();
+        }
+        let scroll = |host: &mut MultiViewHost| {
+            assert!(host.scroll_tracks(b, 500.).unwrap());
+            assert!(host.panes[&b].session.viewport.scroll_y_px > 0.);
+        };
+        scroll(&mut host);
+        host.toggle_collapsed(a, group).unwrap();
+        assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+        host.toggle_collapsed(a, group).unwrap();
+        scroll(&mut host);
+        host.set_track_filter(
+            a,
+            TrackFilter {
+                name_query: "missing".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+        let tracks = host.doc().tracks().map(|(id, _)| id).collect();
+        host.pane_mut(a).unwrap().session.selection.tracks = tracks;
+        host.set_track_filter(
+            a,
+            TrackFilter {
+                selected_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        scroll(&mut host);
+        host.pane_mut(a).unwrap().session.selection.clear();
+        host.sync_links(a).unwrap();
+        assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+        host.set_track_filter(a, TrackFilter::default()).unwrap();
+        scroll(&mut host);
+        host.reload_doc(TimelineDoc::new(DocId(100))).unwrap();
+        assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+    }
+
+    #[test]
+    fn graph_headers_clear_on_reload_reconciliation_and_failed_projection() {
+        let (mut host, a, _, _) = fixture();
+        host.pane_mut(a).unwrap().session.viewport.mode = crate::view::ViewMode::GraphEditor {
+            y_mode: crate::view::YAxisMode::Raw,
+        };
+        for action in 0..3 {
+            host.update_snapshot(a).unwrap();
+            let capacity = host.panes[&a].graph_rows.capacity();
+            assert_ne!(host.panes[&a].header_rows(), []);
+            match action {
+                0 => host.reload_doc(host.doc().clone()).unwrap(),
+                1 => {
+                    host.doc_mut().add_track(None, TrackKind::Group).unwrap();
+                    host.reconcile_external_doc_edit().unwrap();
+                }
+                _ => {
+                    host.pane_mut(a).unwrap().session.viewport.time_spanned = 0.;
+                    assert!(host.update_snapshot(a).is_err());
+                }
+            }
+            let pane = &host.panes[&a];
+            assert!(pane.snapshot.identity.is_none() && pane.graph_rows.is_empty());
+            assert_eq!(pane.graph_rows.capacity(), capacity);
+            assert_eq!(pane.graph_scroll, 0.);
+        }
     }
 
     #[test]

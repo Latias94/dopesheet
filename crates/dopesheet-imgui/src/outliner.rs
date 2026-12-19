@@ -338,10 +338,14 @@ fn track_row(
 
 pub(crate) fn apply_row_action(ws: &mut TimelineEditor<'_>, action: RowAction) -> Result<bool> {
     match action {
-        RowAction::Select(id) => Ok(ws
-            .session_mut()
-            .selection
-            .select_track(id, SelectionIntent::Replace)),
+        RowAction::Select(id) => {
+            let changed = ws
+                .session_mut()
+                .selection
+                .select_track(id, SelectionIntent::Replace);
+            ws.sync_links()?;
+            Ok(changed)
+        }
         RowAction::Collapse(id) => ws.toggle_collapsed(id),
         RowAction::Flag(track, flag, label) => Ok(ws
             .apply_outcome(plan_toggle_track_flag(ws.doc(), track, flag)?, label)?

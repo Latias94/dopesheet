@@ -56,7 +56,9 @@ Keep any temporary view into linear memory inside the synchronous copy and obtai
 
 ### Incremental WASM transfer and compiled evaluation
 
-`update_snapshot` repacks affected layers. Read `dirty_layers_mask` and `dirty_ranges` before the next update. Each triple identifies a buffer, first element and replacement length. The current adapter replaces whole affected buffers, with zero length indicating removal. `copy_range_into` copies a checked element range to the prefix of a matching typed array. Invalid type, bounds or capacity returns zero and leaves the destination intact.
+`update_snapshot` repacks affected layers. Read `dirty_layers_mask` and `dirty_ranges` before the next update. Each triple identifies a buffer, first element and replacement length. The current adapter replaces whole affected buffers, with zero length indicating removal. `copy_range_into` copies a checked element range to the prefix of a matching typed array. The exported binding accepts `id`, `start` and `len` as JavaScript numbers (`f64`). It checks that each is a finite integer in `0..=4294967295` before converting it to an index. This prevents modulo conversion at the Wasm boundary. Invalid indices, types, bounds or capacity return zero and leave the destination intact.
+
+Buffer 36 (`crossfade_envelopes`) supplements buffers 23 and 24 in the same record order. Each 17-word `Uint32Array` record contains the rising clip index and generation, signed tick pairs for phase start, duration and visible overlap offset, a curve tag, and four binary64 parameter pairs. All pairs store the low word first. Tags 0 and 1 denote linear and smoothstep. Tag 2 stores cubic Bézier controls (x1, y1, x2, y2). Tag 3 stores the exponential exponent in the first pair. Unused parameters are zero.
 
 `snapshot_identity` is empty before projection. It then returns low/high `u32` pairs for instance, document, history head, publication revision, preview sequence, lease owner and lease sequence. Committed reads use zero for the last two pairs. Interactive layer changes can occur under the same document identity.
 

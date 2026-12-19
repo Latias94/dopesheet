@@ -406,6 +406,66 @@ fn inspector_numeric_drag_commits_once_and_discards_a_stale_draft() {
 }
 
 #[test]
+fn linked_outliner_click_and_profile_scaled_wheel() {
+    let mut doc = TimelineDoc::new(DocId(10));
+    let track = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    for _ in 0..40 {
+        doc.add_track(None, TrackKind::Group).unwrap();
+    }
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let [a, b] = core::array::from_fn(|_| host.create_pane(Viewport2D::default()).unwrap());
+    for pane in [a, b] {
+        host.set_pane_link(
+            pane,
+            Some(dopesheet::LinkGroupId::from_raw(1, 1)),
+            dopesheet::PaneLinkPolicy::SELECTION,
+        )
+        .unwrap();
+    }
+    let mut widget = TimelineWidget::new();
+    let mut imgui = Headless::new();
+    let mut draw = |host: &mut MultiViewHost, imgui: &mut Headless| {
+        let mut point = [0.; 2];
+        imgui.frame(|ui| {
+            widget
+                .show_pane(ui, "timeline", host, a, &TimelineWidgetConfig::default())
+                .unwrap();
+            let pane = host.pane(a).unwrap();
+            let origin = outliner_origin(ui, &pane.session().viewport);
+            let row = &pane.header_rows()[0];
+            point = [
+                origin[0] + 54.,
+                origin[1] + row.row_y_px + row.height_px * 0.5,
+            ];
+        });
+        point
+    };
+    let point = draw(&mut host, &mut imgui);
+    imgui.mouse(point);
+    draw(&mut host, &mut imgui);
+    for down in [true, false] {
+        imgui.button(MouseButton::Left, down);
+        draw(&mut host, &mut imgui);
+    }
+    assert_eq!(host.pane(b).unwrap().session().selection.tracks, [track]);
+    for (scale, expected) in [(0., 0.), (0.5, 20.)] {
+        host.pane_mut(a)
+            .unwrap()
+            .session_mut()
+            .profile
+            .wheel_pan_px_per_line = scale;
+        imgui.context.io_mut().add_mouse_wheel_event([0., -1.]);
+        draw(&mut host, &mut imgui);
+        assert_eq!(
+            host.pane(a).unwrap().session().viewport.scroll_y_px,
+            expected
+        );
+    }
+}
+
+#[test]
 fn outliner_move_buttons_and_drag_reorder_siblings_with_undo_redo() {
     let (mut ws, group, a, _, _) = authored_keys();
     let b = ws
@@ -573,7 +633,7 @@ fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
     for value in [3.0, 4.0, 5.0] {
         assert!(apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(value)).unwrap());
     }
-    let rendered_head = ws.stamp();
+    let rendered_head = ws.history().jump_stamp().unwrap();
     let mut imgui = Headless::new();
     let panel = TimelineHistoryPanel;
     let mut point = [0.0; 2];
@@ -592,9 +652,9 @@ fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
     }
     assert_eq!(ws.history().current_position(), 1);
     assert_eq!(key(&ws, track, a).value.to_bits(), 3.0_f64.to_bits());
-    let current = ws.stamp();
+    let current = ws.history().jump_stamp().unwrap();
     assert!(
-        matches!(TimelineHistoryPanel::jump_to(&mut ws, rendered_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual }) if expected == current.history_head && actual == rendered_head.history_head)
+        matches!(TimelineHistoryPanel::jump_to(&mut ws, rendered_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual }) if expected == current.doc.history_head && actual == rendered_head.doc.history_head)
     );
     assert_eq!(ws.history().current_position(), 1);
     assert!(TimelineHistoryPanel::jump_to(&mut ws, current, 2).unwrap());
@@ -608,6 +668,13 @@ fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
     imgui.frame(|ui| assert!(!panel.show(ui, "history", &mut ws).unwrap()));
     assert_eq!(ws.history().current_position(), 3);
     assert_eq!(key(&ws, track, a).value.to_bits(), 7.0_f64.to_bits());
+    let stale = ws.history().jump_stamp().unwrap();
+    ws.set_history_limits(dopesheet::HistoryLimits {
+        max_entries: 1,
+        ..Default::default()
+    });
+    assert!(TimelineHistoryPanel::jump_to(&mut ws, stale, 0).is_err());
+    assert_eq!(ws.stamp(), stale.doc);
 }
 
 fn clip(start: i64, duration: i64, source: i64, payload: u64) -> Clip {

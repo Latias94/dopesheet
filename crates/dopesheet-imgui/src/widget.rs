@@ -4,12 +4,10 @@ use dear_imgui_rs::{
 };
 use dopesheet::eval::EvalInterval;
 use dopesheet::interaction::InputChanges;
-use dopesheet::interaction::{
-    InputOutcome, LoopMode, Modifiers, PlayState, TimelineInput, TimelineKey,
-};
+use dopesheet::interaction::{InputOutcome, PlayState};
 use dopesheet::nle::PlanResult;
+use dopesheet::time::TickRange;
 use dopesheet::time::ruler::RulerMode;
-use dopesheet::time::{Tick, TickRange};
 use dopesheet::view::{ViewMode, YAxisMode};
 use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
 
@@ -91,7 +89,6 @@ pub struct TimelineWidget {
     context_menu: ContextMenuState,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
-    previous_loop: Option<TickRange>,
     filter_scratch: dopesheet::view::TrackFilter,
 }
 
@@ -254,36 +251,19 @@ impl TimelineWidget {
             60.0,
             "Play / Pause (Space)",
         ) {
-            out.accept(&key(ws, TimelineKey::Space)?);
+            ws.toggle_playback();
+            out.needs_redraw = true;
         }
         toolbar.item(52.0);
         if ui.button_with_size("Stop", [52.0, 0.0]) {
             self.input.cancel(ws, out)?;
-            ws.pause();
-            out.accept(&key(ws, TimelineKey::Home)?);
+            out.accept(&ws.stop()?);
         }
         tooltip(ui, "Stop and rewind to the first item");
         toolbar.item(50.0);
         let range = ws.session().playback.loop_mode.range();
         if toggle(ui, "Loop", range.is_some(), 50.0, "Loop playback") {
-            let mut playback = ws.session().playback;
-            playback.loop_mode = if let Some(range) = range {
-                self.previous_loop = Some(range);
-                LoopMode::None
-            } else {
-                let viewport = ws.session().viewport;
-                let visible = viewport.time_max().ok().and_then(|end| {
-                    let start = viewport.time_min.floor_tick();
-                    let duration = Tick(i64::try_from(end.floor_tick().diff_i128(start)).ok()?);
-                    TickRange::try_new(start, duration).ok()
-                });
-                self.previous_loop
-                    .or(config.loop_range)
-                    .or(visible)
-                    .filter(|range| !range.is_empty())
-                    .map_or(LoopMode::None, LoopMode::Range)
-            };
-            ws.set_playback(playback);
+            ws.toggle_loop(config.loop_range);
             out.needs_redraw = true;
         }
         drop(transport);
@@ -476,7 +456,7 @@ impl TimelineWidget {
                 && y >= origin[1]
                 && y < origin[1] + height
             {
-                let changed = ws.scroll_tracks(-wheel * 40.)?;
+                let changed = ws.scroll_tracks_wheel(-wheel * 40.)?;
                 out.needs_redraw |= changed;
                 out.changes.viewport_changed |= changed;
             }
@@ -522,13 +502,6 @@ impl TimelineWidget {
         }
         Ok(())
     }
-}
-
-fn key(ws: &mut TimelineEditor<'_>, key: TimelineKey) -> PlanResult<InputOutcome> {
-    ws.dispatch_input(TimelineInput::KeyDown {
-        key,
-        modifiers: Modifiers::default(),
-    })
 }
 
 fn history_button(

@@ -9,8 +9,7 @@ use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::{
     ClipboardTrack, HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid,
     SelectionSet, TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys,
-    plan_duplicate_keys, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
-    plan_set_key_tangents,
+    plan_duplicate_keys, plan_mirror_keys, plan_quantize_keys, plan_set_key_tangents,
 };
 use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_curve_settings};
 use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
@@ -190,7 +189,11 @@ impl ContextMenuState {
             Action::Select if !view.edit_capabilities().contains(Caps::SELECTION) => {
                 return Err(CoreError::EditRejected("selection disabled"));
             }
-            Action::Select => return Ok(select(&mut view.session_mut().selection, locked.item)),
+            Action::Select => {
+                let changed = select(&mut view.session_mut().selection, locked.item);
+                view.sync_links()?;
+                return Ok(changed);
+            }
             Action::Copy => {
                 if !view.edit_capabilities().contains(Caps::CLIPBOARD) {
                     return Err(CoreError::EditRejected("clipboard disabled"));
@@ -205,18 +208,14 @@ impl ContextMenuState {
                     .as_ref()
                     .ok_or(CoreError::EditRejected("key clipboard is empty"))?;
                 let track_mapping = locked.paste_mapping(doc, clipboard)?;
-                (
-                    plan_paste_keys(
-                        doc,
-                        clipboard,
-                        PasteOptions {
-                            time_mode: PasteTimeMode::AtPlayhead(playhead),
-                            track_mapping,
-                            ..PasteOptions::default()
-                        },
-                    )?,
-                    "Paste keys",
-                )
+                return view.paste_keys(
+                    clipboard,
+                    PasteOptions {
+                        time_mode: PasteTimeMode::AtPlayhead(playhead),
+                        track_mapping,
+                        ..PasteOptions::default()
+                    },
+                );
             }
             Action::Duplicate => {
                 locked.validate_keys(doc)?;
@@ -561,7 +560,7 @@ fn menu(
         ),
         (
             "Paste (At Playhead)",
-            can_paste && caps.contains(Caps::CLIPBOARD),
+            can_paste && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
             Action::PasteAtPlayhead,
         ),
         ("Duplicate", has_keys, Action::Duplicate),

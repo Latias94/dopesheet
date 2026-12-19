@@ -60,6 +60,11 @@ impl<T: PartialEq<U>, U> PartialEq<U> for Tracked<T> {
 }
 
 impl<T> Tracked<T> {
+    /// Opaque change token for consumers tracking individual linked fields.
+    pub const fn revision(&self) -> u64 {
+        self.version
+    }
+
     pub(super) fn update(&mut self, edit: impl FnOnce(&mut T) -> bool) -> bool {
         let changed = edit(&mut self.value);
         if changed {

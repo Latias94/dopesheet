@@ -286,6 +286,28 @@ pub struct VisibleCrossfade {
     pub curve: TransitionCurve,
 }
 
+impl VisibleCrossfade {
+    /// Sample the right clip at a fraction of the visible span. Keep the
+    /// overlap-local origin in fixed point, even for a deeply trimmed fade.
+    pub fn right_weight(&self, viewport: &Viewport2D, right_clip: ClipId, fraction: f64) -> f64 {
+        let offset = TickReal::from_tick(self.visible_offset);
+        let sub_tick = if self.x0 == 0. {
+            viewport.time_min.0 - TickReal::from_tick(viewport.time_min.floor_tick()).0
+        } else {
+            0
+        };
+        let ticks = f64::from(self.x1 - self.x0) * fraction / viewport.px_per_tick();
+        let elapsed = TickReal::try_from_f64(ticks).unwrap_or(TickReal(i128::MAX));
+        let local = TickReal((offset.0 + sub_tick).saturating_add(elapsed.0));
+        let rising = self.envelope.evaluate_rising_weight(local);
+        if self.envelope.rising_clip == right_clip {
+            rising
+        } else {
+            1. - rising
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleMarker {
     pub marker_id: MarkerId,
@@ -765,13 +787,18 @@ fn update<'c>(
             }
         }
     }
-    let layers = if full {
-        out.clear();
+    if full {
+        build_view_snapshot(doc, session.read_view(), vp, &session.overlay_input(), out)?;
         out.capture_reflow(doc, session);
         out.capture_preview(doc, identity);
         out.damage.push(ProjectionDamage::FullRebuild);
-        UpdatedLayers::ALL
-    } else {
+        out.capture_structure(doc, &rows);
+        out.view_stamp = Some(stamp);
+        out.dependencies = Some((token, state));
+        out.projected_playhead = session.playback.playhead;
+        return Ok((identity, UpdatedLayers::ALL));
+    }
+    let layers = {
         out.dirty_tracks.sort_unstable();
         out.dirty_tracks.dedup();
         let panes = vp.pane_y_ranges();
@@ -805,10 +832,9 @@ fn update<'c>(
                 || (flags.layout && !session.overlay_input().ripple_ghosts.is_empty()),
         }
     };
-    if full
-        || out
-            .view_stamp
-            .is_none_or(|s| s.document.structure != stamp.document.structure)
+    if out
+        .view_stamp
+        .is_none_or(|s| s.document.structure != stamp.document.structure)
     {
         out.capture_structure(doc, &rows);
     }
@@ -825,26 +851,24 @@ fn update<'c>(
     if layers.playhead {
         out.playhead_x_px = finite_pixel(window.x(session.playback.playhead));
     }
-    if !full {
-        if layers.rows {
-            out.damage.push(ProjectionDamage::Rows);
-        }
-        if flags.transform
-            || flags.ruler
-            || (flags.curves && out.dirty_tracks.is_empty() && layers.curves)
+    if layers.rows {
+        out.damage.push(ProjectionDamage::Rows);
+    }
+    if flags.transform
+        || flags.ruler
+        || (flags.curves && out.dirty_tracks.is_empty() && layers.curves)
+    {
+        out.damage.push(ProjectionDamage::Transform);
+    }
+    for &track in &out.dirty_tracks {
+        if rows.expanded.is_visible_curve(track) && vp.pane_y_ranges().graph.is_some()
+            || out.visible_rows.iter().any(|row| row.track_id == track)
         {
-            out.damage.push(ProjectionDamage::Transform);
+            out.damage.push(ProjectionDamage::Track(track));
         }
-        for &track in &out.dirty_tracks {
-            if rows.expanded.is_visible_curve(track) && vp.pane_y_ranges().graph.is_some()
-                || out.visible_rows.iter().any(|row| row.track_id == track)
-            {
-                out.damage.push(ProjectionDamage::Track(track));
-            }
-        }
-        if flags.styles {
-            out.damage.push(ProjectionDamage::Styles);
-        }
+    }
+    if flags.styles {
+        out.damage.push(ProjectionDamage::Styles);
     }
     if layers.rows || layers.geometry || layers.curves || layers.overlay {
         let overlay = session.overlay_input();
@@ -861,18 +885,16 @@ fn update<'c>(
             read_view: identity.read_view,
             rows: &rows,
         };
-        let result = render(doc, vp, input, out, layers, &flags, full);
+        let result = render(doc, vp, input, out, layers, &flags, false);
         selected.clear();
         out.scratch_selected_keys = selected;
         result?;
     }
-    if !full {
-        if layers.overlay {
-            out.damage.push(ProjectionDamage::Overlay);
-        }
-        if layers.playhead {
-            out.damage.push(ProjectionDamage::Playhead);
-        }
+    if layers.overlay {
+        out.damage.push(ProjectionDamage::Overlay);
+    }
+    if layers.playhead {
+        out.damage.push(ProjectionDamage::Playhead);
     }
     out.identity = Some(identity);
     out.view_stamp = Some(stamp);

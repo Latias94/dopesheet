@@ -48,6 +48,7 @@ Signed ticks and laps use two's-complement `(lo, hi)` words. Reconstruct a signe
 | `media_segment_data` | `u32` | Source start (four words), source end (four words), lap, reversed bit |
 | `crossfades` | `f32` | Left X, right X, row Y, height |
 | `crossfade_data` | `u32` | Track, transition, SmoothStep bit |
+| `crossfade_envelopes` | `u32` | Rising clip, phase start and duration, visible offset, curve tag and four f64 bit pairs ([layout](../../docs/adr/0008-c99-ffi-and-wasm-abi-boundaries.md#incremental-wasm-transfer-and-compiled-evaluation)) |
 | `markers` | `f32` | Left X, right X, row Y |
 | `marker_data` | `u32` | Track, marker, RGB token, selected bit, range bit, label in `marker_labels`, payload |
 | `marker_labels` | `u8` | UTF-8 bytes |
