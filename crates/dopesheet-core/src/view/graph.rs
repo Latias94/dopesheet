@@ -9,7 +9,7 @@ use crate::error::{CoreError, Result};
 use crate::eval::evaluate_curve_at_view;
 use crate::id::{KeyId, TrackId};
 use crate::model::{
-    CurveSamples, TimelineDoc, TrackKind, UnitTag,
+    CurveSamples, TimelineDoc, UnitTag,
     preview::{ReadView, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickReal};
@@ -25,6 +25,8 @@ use super::{
 pub(super) struct CurveRange {
     track: TrackId,
     unit: UnitTag,
+    // Segment, polyline point, strip, M4 point, control and handle lengths in flat output order.
+    sizes: [usize; 6],
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +56,21 @@ impl YProjection {
     }
 }
 
+pub(super) fn cached_axis(
+    viewport: &super::Viewport2D,
+    out: &TimelineViewSnapshot,
+) -> Option<YProjection> {
+    let (top, bottom) = viewport.pane_y_ranges().graph.filter(|(a, b)| a < b)?;
+    Some(YProjection {
+        bounds: [out.y_axis_info.min_label, out.y_axis_info.max_label],
+        rect: PixelRect {
+            width: viewport.canvas_px.0.into(),
+            top: top.into(),
+            bottom: bottom.into(),
+        },
+    })
+}
+
 pub(super) fn project(
     doc: &mut TimelineDoc,
     input: ProjectionInput<'_>,
@@ -61,18 +78,23 @@ pub(super) fn project(
     viewport_bounds: [f64; 2],
     (top, bottom): (f32, f32),
     out: &mut TimelineViewSnapshot,
+    partial: bool,
 ) -> Result<YProjection> {
-    out.scratch_curve_ranges.extend(
-        input
-            .overlay
-            .track_visibility()
-            .rows(doc)
-            .filter(|row| matches!(row.entry.kind(), TrackKind::Curve(_)))
-            .map(|row| CurveRange {
-                track: row.id,
-                unit: row.entry.properties().unit,
-            }),
-    );
+    if !partial {
+        out.scratch_curve_ranges
+            .extend(
+                input
+                    .rows
+                    .filter
+                    .visible_curves()
+                    .iter()
+                    .map(|&track| CurveRange {
+                        track,
+                        unit: doc.track(track).expect("indexed curve").properties().unit,
+                        sizes: [0; 6],
+                    }),
+            );
+    }
     let unit = out.scratch_curve_ranges.first().map(|curve| curve.unit);
     let mixed = out
         .scratch_curve_ranges
@@ -114,8 +136,19 @@ pub(super) fn project(
     out.y_axis_info.effective_mode = mode;
     out.y_axis_info.unit = if mixed || normalized { None } else { unit };
     [out.y_axis_info.min_label, out.y_axis_info.max_label] = bounds;
+    let mut offsets = [0; 6];
     for index in 0..out.scratch_curve_ranges.len() {
-        let track_id = out.scratch_curve_ranges[index].track;
+        let CurveRange {
+            track: track_id,
+            sizes: old,
+            ..
+        } = out.scratch_curve_ranges[index];
+        if partial && out.dirty_tracks.binary_search(&track_id).is_err() {
+            for (offset, size) in offsets.iter_mut().zip(old) {
+                *offset += size;
+            }
+            continue;
+        }
         let scale = if normalized {
             let range = if let Some((a, b)) = input.overlay.track_extremum_lock(track_id) {
                 [a, b]
@@ -124,13 +157,16 @@ pub(super) fn project(
             } else {
                 normalization_range(doc, input, track_id)?
             };
-            out.y_axis_info
-                .normalization_ranges
-                .push(TrackNormalizationRange {
-                    track_id,
-                    min: range[0],
-                    max: range[1],
-                });
+            let record = TrackNormalizationRange {
+                track_id,
+                min: range[0],
+                max: range[1],
+            };
+            if partial {
+                out.y_axis_info.normalization_ranges[index] = record;
+            } else {
+                out.y_axis_info.normalization_ranges.push(record);
+            }
             YProjection {
                 bounds: range,
                 ..axis
@@ -143,6 +179,17 @@ pub(super) fn project(
             color_token: track_id.index(),
             selected: input.overlay.selected_tracks.contains(&track_id),
         };
+        let sizes = |out: &TimelineViewSnapshot| {
+            [
+                out.curve_segments.len(),
+                out.polyline_points.len(),
+                out.m4_strips.len(),
+                out.m4_points.len(),
+                out.graph_keys.len(),
+                out.tangent_handles.len(),
+            ]
+        };
+        let before = sizes(out);
         project_curve(
             doc,
             GraphCurve {
@@ -152,8 +199,115 @@ pub(super) fn project(
             },
             out,
         )?;
+        out.segment_spans.resize(out.curve_segments.len(), None);
+        let after = sizes(out);
+        let added = core::array::from_fn(|i| after[i] - before[i]);
+        if partial {
+            use super::snapshot::replace_tail;
+            for segment in &mut out.curve_segments[before[0]..] {
+                if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
+                    *point_start = *point_start - before[1] + offsets[1];
+                }
+            }
+            for strip in &mut out.m4_strips[before[2]..] {
+                strip.point_start = strip.point_start - before[3] + offsets[3];
+            }
+            if added[1] != old[1] {
+                for segment in &mut out.curve_segments[offsets[0] + old[0]..before[0]] {
+                    if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
+                        *point_start = *point_start - old[1] + added[1];
+                    }
+                }
+            }
+            if added[3] != old[3] {
+                for strip in &mut out.m4_strips[offsets[2] + old[2]..before[2]] {
+                    strip.point_start = strip.point_start - old[3] + added[3];
+                }
+            }
+            replace_tail(&mut out.curve_segments, offsets[0], old[0], before[0]);
+            replace_tail(&mut out.segment_spans, offsets[0], old[0], before[0]);
+            replace_tail(&mut out.polyline_points, offsets[1], old[1], before[1]);
+            replace_tail(&mut out.m4_strips, offsets[2], old[2], before[2]);
+            replace_tail(&mut out.m4_points, offsets[3], old[3], before[3]);
+            replace_tail(&mut out.graph_keys, offsets[4], old[4], before[4]);
+            replace_tail(&mut out.tangent_handles, offsets[5], old[5], before[5]);
+        }
+        out.scratch_curve_ranges[index].sizes = added;
+        for (offset, size) in offsets.iter_mut().zip(added) {
+            *offset += size;
+        }
     }
     Ok(axis)
+}
+
+/// Refresh control glyphs and endpoint selection using the retained span mapping.
+pub(super) fn restyle(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    axis: YProjection,
+    out: &mut TimelineViewSnapshot,
+    selection: bool,
+) -> Result<()> {
+    out.graph_keys.clear();
+    out.scratch_handles.clear();
+    core::mem::swap(&mut out.tangent_handles, &mut out.scratch_handles);
+    let mut segment_start = 0;
+    let mut handle_start = 0;
+    for i in 0..out.scratch_curve_ranges.len() {
+        let CurveRange {
+            track: track_id,
+            sizes,
+            ..
+        } = out.scratch_curve_ranges[i];
+        let curve = doc.resolve_curve_track(track_id, input.read_view)?;
+        let style = CurveStyle {
+            track_id,
+            color_token: track_id.index(),
+            selected: input.overlay.selected_tracks.contains(&track_id),
+        };
+        if selection {
+            let keys = GraphKeys::new(curve);
+            for j in segment_start..segment_start + sizes[0] {
+                let selected = match &mut out.curve_segments[j] {
+                    VisibleCurveSegment::Line { selected, .. }
+                    | VisibleCurveSegment::CubicBezier { selected, .. }
+                    | VisibleCurveSegment::Step { selected, .. }
+                    | VisibleCurveSegment::Polyline { selected, .. } => selected,
+                };
+                *selected = style.selected
+                    || out.segment_spans[j].is_some_and(|span| {
+                        keys.selected(input, track_id, span)
+                            || keys.selected(input, track_id, span + 1)
+                    });
+            }
+        }
+        segment_start += sizes[0];
+        let axis = out
+            .y_axis_info
+            .normalization_ranges
+            .get(i)
+            .map_or(axis, |r| YProjection {
+                bounds: [r.min, r.max],
+                ..axis
+            });
+        let window = input.window;
+        let dense = span_indices(curve.samples().times(), window.min, window.max).len() as f64
+            > window.width * super::m4::DENSE_SPANS_PER_PX;
+        let keys = out.graph_keys.len();
+        let handles = out.tangent_handles.len();
+        project_controls(GraphCurve { input, axis, style }, curve, dense, out);
+        let counts = &mut out.scratch_curve_ranges[i].sizes;
+        counts[4] = out.graph_keys.len() - keys;
+        counts[5] = out.tangent_handles.len() - handles;
+        if out.tangent_handles[handles..]
+            != out.scratch_handles[handle_start..handle_start + sizes[5]]
+            || (dense && counts[4] != sizes[4])
+        {
+            out.damage.push(super::ProjectionDamage::Handles(track_id));
+        }
+        handle_start += sizes[5];
+    }
+    Ok(())
 }
 
 fn normalization_range(
@@ -302,6 +456,7 @@ fn project_curve(
     if dense {
         return super::m4::project(doc, graph, out);
     }
+    out.segment_spans.resize(out.curve_segments.len(), None);
     let keys = GraphKeys::new(curve);
     for index in spans {
         let span = CurveSpan::new(samples, index);
@@ -312,6 +467,8 @@ fn project_curve(
             ..style
         };
         project_span(GraphCurve { style, ..graph }, span, out);
+        out.segment_spans
+            .resize(out.curve_segments.len(), Some(index));
     }
     Ok(())
 }

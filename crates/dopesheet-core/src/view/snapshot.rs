@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::PaneRows;
 use crate::curve::Interpolation;
 use crate::error::Result;
 use crate::id::{
@@ -12,7 +13,8 @@ use crate::time::{
     Tick, TickRange, TickReal,
     ruler::{RulerSolver, RulerTick},
 };
-use crate::{DocumentRevisions, SessionId};
+use crate::transaction::{ChangeScope, TrackChangeMask as Mask};
+use crate::{DocumentRevisions, PublicationStamp, SessionId};
 
 use super::graph::{CurveRange, YProjection};
 use super::summary::{DensityBucket, SummaryTick};
@@ -43,6 +45,37 @@ pub struct UpdatedLayers {
     pub curves: bool,
     pub playhead: bool,
     pub overlay: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionDamage {
+    Rows,
+    Track(TrackId),
+    Styles,
+    Handles(TrackId),
+    Transform,
+    Overlay,
+    Playhead,
+    FullRebuild,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewUpdate<'a> {
+    pub identity: SnapshotIdentity,
+    pub layers: UpdatedLayers,
+    pub damage: &'a [ProjectionDamage],
+    pub full_rebuild: bool,
+}
+
+impl UpdatedLayers {
+    const ALL: Self = Self {
+        ruler: true,
+        rows: true,
+        geometry: true,
+        curves: true,
+        playhead: true,
+        overlay: true,
+    };
 }
 
 /// The document publication and effective read view represented by a snapshot.
@@ -304,6 +337,16 @@ pub struct TimelineViewSnapshot {
     pub view_stamp: Option<ViewStamp>,
     dependencies: Option<(u64, ViewState)>,
     projected_playhead: TickReal,
+    standalone_rows: PaneRows,
+    // Each visible row owns consecutive keys, summaries, densities, clips, media, fades and markers.
+    pub(super) row_sizes: Vec<[usize; 7]>,
+    pub(super) segment_spans: Vec<Option<usize>>,
+    pub(super) scratch_handles: Vec<VisibleTangentHandle>,
+    pub(super) damage: Vec<ProjectionDamage>,
+    pub(super) dirty_tracks: Vec<TrackId>,
+    preview_tracks: Vec<TrackId>,
+    reflow_tracks: Vec<TrackId>,
+    last_structure: Vec<(crate::model::TopologyNode, UnitTag)>,
     pub ruler_ticks: Vec<RulerTick>,
     pub visible_rows: Vec<VisibleTrackRow>,
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
@@ -334,6 +377,10 @@ pub struct TimelineViewSnapshot {
 }
 
 impl TimelineViewSnapshot {
+    pub fn damage(&self) -> &[ProjectionDamage] {
+        &self.damage
+    }
+
     /// Returns the media spans of a clip in this snapshot, ordered from left to right.
     /// Projection retains the first 64 spans when more fit inside the visible clip.
     pub fn clip_media_segments(&self, clip: &VisibleClip) -> &[VisibleClipMediaSegment] {
@@ -348,6 +395,14 @@ impl TimelineViewSnapshot {
         self.view_stamp = None;
         self.dependencies = None;
         self.projected_playhead = TickReal::ZERO;
+        self.row_sizes.clear();
+        self.segment_spans.clear();
+        self.scratch_handles.clear();
+        self.damage.clear();
+        self.dirty_tracks.clear();
+        self.preview_tracks.clear();
+        self.reflow_tracks.clear();
+        self.last_structure.clear();
         self.ruler_ticks.clear();
         self.visible_rows.clear();
         self.dopesheet_keys.clear();
@@ -404,68 +459,421 @@ fn resolve_identity(doc: &TimelineDoc, read_view: ReadView) -> Result<SnapshotId
     })
 }
 
-/// Updates a session projection. Unchanged panes and pure playhead movement take constant
-/// time. All other transitions use the reference projection and reuse its storage.
+impl SnapshotIdentity {
+    fn publication(self) -> PublicationStamp {
+        PublicationStamp {
+            document: crate::DocumentStamp {
+                instance_id: self.instance_id,
+                doc_id: self.doc_id,
+                history_head: self.history_head,
+            },
+            publish_rev: self.publish_rev,
+        }
+    }
+
+    fn preview_key(self) -> Option<(ReadView, u64)> {
+        (self.read_view != ReadView::Committed).then_some((self.read_view, self.preview_seq))
+    }
+}
+
+/// Replace one flat track slice with the freshly projected tail, retaining the allocation.
+pub(super) fn replace_tail<T: Copy>(data: &mut Vec<T>, offset: usize, old: usize, before: usize) {
+    let added = data.len() - before;
+    if added == old {
+        data.copy_within(before.., offset);
+        data.truncate(before);
+    } else {
+        data[offset..].rotate_right(added);
+        data.drain(offset + added..offset + added + old);
+    }
+}
+
 pub fn update_view_snapshot(
     doc: &mut TimelineDoc,
     session: &TimelineSession,
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<UpdatedLayers> {
-    let validated = session
-        .check_document(doc)
-        .and_then(|()| TimeWindow::new(&session.viewport))
-        .and_then(|window| Ok((window, resolve_identity(doc, session.read_view())?)));
-    let (window, identity) = match validated {
-        Ok(pair) => pair,
-        Err(error) => {
+    Ok(update_view_snapshot_detailed(doc, session, snapshot)?.layers)
+}
+
+/// Returns borrowed renderer damage together with the current public identity.
+pub fn update_view_snapshot_detailed<'a>(
+    doc: &mut TimelineDoc,
+    session: &TimelineSession,
+    snapshot: &'a mut TimelineViewSnapshot,
+) -> Result<ViewUpdate<'a>> {
+    update_view_snapshot_with_changes(doc, session, snapshot, core::iter::empty())
+}
+
+/// A discontinuous publication chain invalidates the retained projection.
+pub fn update_view_snapshot_with_changes<'a, 'c>(
+    doc: &mut TimelineDoc,
+    session: &TimelineSession,
+    snapshot: &'a mut TimelineViewSnapshot,
+    changes: impl IntoIterator<Item = ChangeScope<'c>>,
+) -> Result<ViewUpdate<'a>> {
+    let (identity, layers) = match update(doc, session, snapshot, changes) {
+        Ok(result) => result,
+        Err(err) => {
             snapshot.clear();
-            return Err(error);
+            return Err(err);
         }
     };
+    Ok(ViewUpdate {
+        identity,
+        layers,
+        damage: &snapshot.damage,
+        full_rebuild: snapshot.damage == [ProjectionDamage::FullRebuild],
+    })
+}
+
+#[derive(Default)]
+struct Invalidation {
+    rows: bool,
+    layout: bool,
+    curves: bool,
+    geometry: bool,
+    styles: bool,
+    graph_styles: bool,
+    selection: bool,
+    ruler: bool,
+    transform: bool,
+    playhead: bool,
+    overlay: bool,
+}
+
+impl TimelineViewSnapshot {
+    fn dirty(&mut self, doc: &TimelineDoc, track: TrackId) {
+        self.dirty_tracks.push(track);
+        self.dirty_tracks.extend(doc.ancestors_of(track));
+        self.dirty_tracks.extend(
+            doc.warp_dependents(track)
+                .filter_map(|id| doc.clip_owner(id)),
+        );
+    }
+
+    fn capture_reflow(&mut self, doc: &TimelineDoc, session: &TimelineSession) {
+        self.reflow_tracks.clear();
+        self.reflow_tracks
+            .extend(session.live_reflow_clips().iter().map(|clip| clip.track_id));
+        self.reflow_tracks.extend(
+            session
+                .live_reflow_markers()
+                .iter()
+                .filter_map(|&(id, _)| doc.marker_owner(id)),
+        );
+        self.reflow_tracks.sort_unstable();
+        self.reflow_tracks.dedup();
+    }
+
+    fn capture_preview(&mut self, doc: &TimelineDoc, identity: SnapshotIdentity) {
+        self.preview_tracks.clear();
+        if identity.preview_key().is_some() {
+            self.preview_tracks
+                .extend(doc.tracks().filter_map(|(id, entry)| {
+                    (matches!(entry.kind(), crate::model::TrackKind::Curve(_))
+                        && matches!(
+                            doc.resolve_curve_track(id, identity.read_view),
+                            Ok(crate::model::preview::ResolvedCurveTrack::Preview(_))
+                        ))
+                    .then_some(id)
+                }));
+        }
+    }
+
+    fn capture_structure(&mut self, doc: &TimelineDoc, rows: &PaneRows) {
+        self.last_structure.clear();
+        self.last_structure
+            .extend(rows.topology.nodes().iter().map(|&node| {
+                (
+                    node,
+                    doc.track(node.track)
+                        .expect("indexed track")
+                        .properties()
+                        .unit,
+                )
+            }));
+    }
+}
+
+fn update<'c>(
+    doc: &mut TimelineDoc,
+    session: &TimelineSession,
+    out: &mut TimelineViewSnapshot,
+    changes: impl IntoIterator<Item = ChangeScope<'c>>,
+) -> Result<(SnapshotIdentity, UpdatedLayers)> {
+    session.check_document(doc)?;
+    let vp = &session.viewport;
+    let window = TimeWindow::new(vp)?;
+    let identity = resolve_identity(doc, session.read_view())?;
     session.refresh_cage(doc);
     let stamp = ViewStamp {
         session_id: session.id(),
         document: doc.revisions(),
         view: session.revisions(),
     };
-    let dependencies = (session.runtime_token(), session.projection_dependencies());
-    if snapshot.identity == Some(identity)
-        && snapshot.dependencies == Some(dependencies)
-        && let Some(mut old) = snapshot.view_stamp
-    {
-        let playhead = old.view.playhead != stamp.view.playhead
-            || snapshot.projected_playhead != session.playback.playhead;
-        old.view.playhead = stamp.view.playhead;
-        if old == stamp {
-            if playhead {
-                snapshot.playhead_x_px = finite_pixel(window.x(session.playback.playhead));
-                snapshot.projected_playhead = session.playback.playhead;
+    let state = session.projection_dependencies();
+    let token = session.runtime_token();
+    out.damage.clear();
+    out.dirty_tracks.clear();
+    let previous = out
+        .identity
+        .zip(out.view_stamp)
+        .zip(out.dependencies)
+        .filter(|((id, _), (owner, _))| {
+            *owner == token
+                && id.instance_id == identity.instance_id
+                && id.doc_id == identity.doc_id
+        });
+    let mut flags = Invalidation::default();
+    let mut full = previous.is_none();
+    let rows = session.indexed_rows(doc);
+    if let Some(((id, stamp_before), (_, old))) = previous {
+        let x = old.viewport.time_min != vp.time_min
+            || old.viewport.time_spanned.to_bits() != vp.time_spanned.to_bits()
+            || old.viewport.canvas_px.0.to_bits() != vp.canvas_px.0.to_bits();
+        let y = old.viewport.layout != vp.layout
+            || old.viewport.canvas_px.1.to_bits() != vp.canvas_px.1.to_bits()
+            || old.viewport.mode != vp.mode;
+        let scroll = old.viewport.scroll_y_px.to_bits() != vp.scroll_y_px.to_bits()
+            && vp.pane_y_ranges().dopesheet.is_some();
+        let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
+            || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
+        flags.layout = y
+            || stamp_before.view.visibility != stamp.view.visibility
+            || old.visibility != state.visibility;
+        flags.transform = x || y || axis;
+        flags.ruler = x
+            || old.viewport.ruler_mode != vp.ruler_mode
+            || stamp_before.document.timebase != stamp.document.timebase;
+        flags.playhead = x || out.projected_playhead != session.playback.playhead;
+        flags.selection = old.selection != state.selection;
+        flags.graph_styles = flags.selection || old.overlay.hover_key != state.overlay.hover_key;
+        flags.styles = flags.graph_styles || old.overlay.hover_clip != state.overlay.hover_clip;
+        flags.overlay = flags.transform || scroll || old.overlay != state.overlay;
+        if flags.layout
+            && (!out.ripple_ghosts_px.is_empty()
+                || !session.overlay_input().ripple_ghosts.is_empty())
+        {
+            flags.overlay = true;
+        }
+        flags.curves = x || axis || old.overlay.locks != state.overlay.locks;
+        flags.geometry = x || scroll;
+        if (old.overlay.reflow || state.overlay.reflow)
+            && old.overlay.placements != state.overlay.placements
+        {
+            out.dirty_tracks.extend_from_slice(&out.reflow_tracks);
+            out.capture_reflow(doc, session);
+            out.dirty_tracks.extend_from_slice(&out.reflow_tracks);
+        }
+        flags.rows = scroll;
+        let mut cursor = id.publication();
+        let mut supplied = false;
+        for change in changes {
+            if cursor != change.before {
+                full = true;
+                break;
             }
-            snapshot.view_stamp = Some(stamp);
-            return Ok(UpdatedLayers {
-                playhead,
-                ..UpdatedLayers::default()
-            });
+            supplied = true;
+            cursor = change.after;
+            flags.layout |= !change.changes.rows.is_empty();
+            flags.ruler |= change.changes.timebase_changed;
+            for item in &change.changes.tracks {
+                let mask = item.mask;
+                flags.rows |= rows.expanded.row_of_track(item.track).is_some();
+                flags.layout |= mask.intersects(Mask::HIERARCHY | Mask::FLAGS)
+                    || (mask.contains(Mask::NAME) && !session.track_filter.name_query.is_empty())
+                    || (session.track_filter.animated_only || session.track_filter.selected_only)
+                        && mask != Mask::NAME;
+                flags.curves |= mask.contains(Mask::UNIT);
+                if mask.intersects(
+                    Mask::KEY_TIME
+                        | Mask::KEY_VALUE
+                        | Mask::TANGENT
+                        | Mask::INTERPOLATION
+                        | Mask::MODIFIERS
+                        | Mask::CLIP_PLACEMENT
+                        | Mask::MEDIA_MAPPING
+                        | Mask::TRANSITION
+                        | Mask::MARKER
+                        | Mask::LINK_MEMBERSHIP
+                        | Mask::CHANNEL_GROUP
+                        | Mask::BINDING,
+                ) {
+                    out.dirty(doc, item.track);
+                }
+            }
+        }
+        if supplied {
+            full |= cursor != identity.publication();
+        } else if !full && cursor != identity.publication() {
+            let structure = stamp_before.document.structure != stamp.document.structure;
+            let data = stamp_before.document.data != stamp.document.data;
+            flags.rows |= structure || data;
+            flags.layout |= session.track_filter.is_active()
+                || structure
+                    && !out
+                        .last_structure
+                        .iter()
+                        .copied()
+                        .eq(rows.topology.nodes().iter().map(|&node| {
+                            (
+                                node,
+                                doc.track(node.track)
+                                    .expect("indexed track")
+                                    .properties()
+                                    .unit,
+                            )
+                        }));
+            if data {
+                for (track, _) in doc.tracks() {
+                    out.dirty_tracks.push(track);
+                }
+            }
+        }
+        if !full && id.preview_key() != identity.preview_key() {
+            if id.read_view == identity.read_view
+                && let Some(scope) = doc.preview().change_scope()
+                && id.preview_seq.checked_add(1) == Some(identity.preview_seq)
+            {
+                for item in &scope.dirty_tracks {
+                    out.dirty(doc, item.track);
+                }
+            } else {
+                for i in 0..out.preview_tracks.len() {
+                    out.dirty(doc, out.preview_tracks[i]);
+                }
+                out.capture_preview(doc, identity);
+                for i in 0..out.preview_tracks.len() {
+                    out.dirty(doc, out.preview_tracks[i]);
+                }
+            }
         }
     }
-    build_view_snapshot(
-        doc,
-        identity.read_view,
-        &session.viewport,
-        &session.overlay_input(),
-        snapshot,
-    )?;
-    snapshot.view_stamp = Some(stamp);
-    snapshot.dependencies = Some(dependencies);
-    snapshot.projected_playhead = session.playback.playhead;
-    Ok(UpdatedLayers {
-        ruler: true,
-        rows: true,
-        geometry: true,
-        curves: true,
-        playhead: true,
-        overlay: true,
-    })
+    let layers = if full {
+        out.clear();
+        out.capture_reflow(doc, session);
+        out.capture_preview(doc, identity);
+        out.damage.push(ProjectionDamage::FullRebuild);
+        UpdatedLayers::ALL
+    } else {
+        out.dirty_tracks.sort_unstable();
+        out.dirty_tracks.dedup();
+        let panes = vp.pane_y_ranges();
+        let sheet = panes.dopesheet.is_some();
+        let graph = panes.graph.is_some();
+        let dirty_graph = graph
+            && out
+                .dirty_tracks
+                .iter()
+                .any(|&id| rows.expanded.is_visible_curve(id));
+        let dirty_sheet = !out.dirty_tracks.is_empty()
+            && sheet
+            && out
+                .visible_rows
+                .iter()
+                .any(|row| out.dirty_tracks.binary_search(&row.track_id).is_ok());
+        UpdatedLayers {
+            ruler: flags.ruler,
+            rows: flags.layout || flags.rows,
+            geometry: flags.styles
+                || (sheet && (flags.layout || flags.geometry))
+                || dirty_sheet
+                || (graph && (flags.curves || flags.layout))
+                || dirty_graph,
+            curves: (graph && (flags.curves || flags.layout)) || dirty_graph,
+            playhead: flags.playhead,
+            overlay: flags.overlay
+                || (flags.layout && !session.overlay_input().ripple_ghosts.is_empty()),
+        }
+    };
+    if full
+        || out
+            .view_stamp
+            .is_none_or(|s| s.document.structure != stamp.document.structure)
+    {
+        out.capture_structure(doc, &rows);
+    }
+    if layers.ruler {
+        RulerSolver.solve(
+            doc.timebase(),
+            vp.ruler_mode,
+            window.min,
+            window.max,
+            vp.canvas_px.0,
+            &mut out.ruler_ticks,
+        )?;
+    }
+    if layers.playhead {
+        out.playhead_x_px = finite_pixel(window.x(session.playback.playhead));
+    }
+    if !full {
+        if layers.rows {
+            out.damage.push(ProjectionDamage::Rows);
+        }
+        if flags.transform
+            || flags.ruler
+            || (flags.curves && out.dirty_tracks.is_empty() && layers.curves)
+        {
+            out.damage.push(ProjectionDamage::Transform);
+        }
+        for &track in &out.dirty_tracks {
+            if rows.expanded.is_visible_curve(track) && vp.pane_y_ranges().graph.is_some()
+                || out.visible_rows.iter().any(|row| row.track_id == track)
+            {
+                out.damage.push(ProjectionDamage::Track(track));
+            }
+        }
+        if flags.styles {
+            out.damage.push(ProjectionDamage::Styles);
+        }
+    }
+    if layers.rows || layers.geometry || layers.curves || layers.overlay {
+        let overlay = session.overlay_input();
+        let mut selected = core::mem::take(&mut out.scratch_selected_keys);
+        let keys = if layers.geometry || layers.curves {
+            sorted_keys(&overlay, &mut selected)
+        } else {
+            &[]
+        };
+        let input = ProjectionInput {
+            window,
+            overlay: &overlay,
+            keys,
+            read_view: identity.read_view,
+            rows: &rows,
+        };
+        let result = render(doc, vp, input, out, layers, &flags, full);
+        selected.clear();
+        out.scratch_selected_keys = selected;
+        result?;
+    }
+    if !full {
+        if layers.overlay {
+            out.damage.push(ProjectionDamage::Overlay);
+        }
+        if layers.playhead {
+            out.damage.push(ProjectionDamage::Playhead);
+        }
+    }
+    out.identity = Some(identity);
+    out.view_stamp = Some(stamp);
+    out.dependencies = Some((token, state));
+    out.projected_playhead = session.playback.playhead;
+    Ok((identity, layers))
+}
+
+fn sorted_keys<'a>(
+    overlay: &ViewOverlayInput<'a>,
+    selected: &'a mut Vec<(TrackId, KeyId)>,
+) -> &'a [(TrackId, KeyId)] {
+    if overlay.selected_keys.is_sorted() {
+        overlay.selected_keys
+    } else {
+        selected.extend_from_slice(overlay.selected_keys);
+        selected.sort_unstable();
+        selected
+    }
 }
 
 /// Rebuilds the view from the requested publication and preview lease.
@@ -507,21 +915,28 @@ fn build(
         &mut snapshot.ruler_ticks,
     )?;
 
+    let mut rows = core::mem::take(&mut snapshot.standalone_rows);
+    rows.rebuild(doc, overlay);
     let mut selected = core::mem::take(&mut snapshot.scratch_selected_keys);
-    let keys = if overlay.selected_keys.is_sorted() {
-        overlay.selected_keys
-    } else {
-        selected.extend_from_slice(overlay.selected_keys);
-        selected.sort_unstable();
-        &selected
-    };
+    let keys = sorted_keys(overlay, &mut selected);
     let input = ProjectionInput {
         window,
         overlay,
         keys,
         read_view,
+        rows: &rows,
     };
-    let result = project_panes(doc, viewport, input, snapshot);
+    snapshot.playhead_x_px = finite_pixel(window.x(overlay.playhead));
+    let result = render(
+        doc,
+        viewport,
+        input,
+        snapshot,
+        UpdatedLayers::ALL,
+        &Invalidation::default(),
+        true,
+    );
+    snapshot.standalone_rows = rows;
     selected.clear();
     snapshot.scratch_selected_keys = selected;
     result?;
@@ -529,33 +944,91 @@ fn build(
     Ok(())
 }
 
-fn project_panes(
+fn render(
     doc: &mut TimelineDoc,
     viewport: &Viewport2D,
     input: ProjectionInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
+    layers: UpdatedLayers,
+    flags: &Invalidation,
+    full: bool,
 ) -> Result<()> {
     let panes = viewport.pane_y_ranges();
-    if panes.dopesheet.is_some_and(|(top, bottom)| top < bottom) {
-        super::summary::project(doc, input, viewport, snapshot)?;
+    let sheet = panes.dopesheet.is_some_and(|(a, b)| a < b);
+    if layers.rows {
+        snapshot.visible_rows.clear();
+        if sheet {
+            super::summary::project_rows(
+                doc,
+                viewport,
+                input.overlay,
+                &mut snapshot.visible_rows,
+                Some(input.rows),
+            )?;
+        }
     }
-    let y_mode = match viewport.mode {
-        ViewMode::DopeSheet => YAxisMode::Raw,
-        ViewMode::GraphEditor { y_mode } | ViewMode::Split { y_mode, .. } => y_mode,
-    };
-    let axis = if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
-        Some(super::graph::project(
+    let redraw_sheet = full || flags.geometry || flags.layout;
+    if redraw_sheet {
+        snapshot.row_sizes.clear();
+        snapshot.dopesheet_keys.clear();
+        snapshot.summary_keys.clear();
+        snapshot.density_spans.clear();
+        snapshot.clips.clear();
+        snapshot.clip_media_segments.clear();
+        snapshot.crossfades.clear();
+        snapshot.markers.clear();
+    }
+    if sheet && (redraw_sheet || !snapshot.dirty_tracks.is_empty()) {
+        super::summary::project(doc, input, snapshot, !redraw_sheet)?;
+    }
+    if sheet && flags.styles && !redraw_sheet {
+        super::summary::restyle(doc, input, snapshot, flags.selection)?;
+    }
+    let redraw_graph = full || flags.layout || flags.curves;
+    if redraw_graph {
+        snapshot.scratch_curve_ranges.clear();
+        snapshot.curve_segments.clear();
+        snapshot.segment_spans.clear();
+        snapshot.m4_points.clear();
+        snapshot.m4_strips.clear();
+        snapshot.polyline_points.clear();
+        snapshot.graph_keys.clear();
+        snapshot.tangent_handles.clear();
+        snapshot.y_axis_info.normalization_ranges.clear();
+        snapshot.y_axis_info.effective_mode = YAxisMode::Raw;
+        snapshot.y_axis_info.unit = None;
+        snapshot.y_axis_info.min_label = 0.;
+        snapshot.y_axis_info.max_label = 0.;
+    }
+    if layers.curves
+        && let Some(pane) = panes.graph.filter(|(a, b)| a < b)
+    {
+        let mode = match viewport.mode {
+            ViewMode::DopeSheet => YAxisMode::Raw,
+            ViewMode::GraphEditor { y_mode } | ViewMode::Split { y_mode, .. } => y_mode,
+        };
+        super::graph::project(
             doc,
             input,
-            y_mode,
+            mode,
             [viewport.value_min, viewport.value_max],
-            (top, bottom),
+            pane,
             snapshot,
-        )?)
-    } else {
-        None
-    };
-    project_overlays(input, axis, snapshot);
+            !redraw_graph,
+        )?;
+    }
+    let axis = super::graph::cached_axis(viewport, snapshot);
+    if !redraw_graph
+        && flags.graph_styles
+        && let Some(axis) = axis
+    {
+        super::graph::restyle(doc, input, axis, snapshot, flags.selection)?;
+    }
+    if layers.overlay {
+        snapshot.snap_guides_px.clear();
+        snapshot.ripple_ghosts_px.clear();
+        project_overlays(input, axis, snapshot);
+    }
     Ok(())
 }
 
@@ -566,7 +1039,6 @@ fn project_overlays(
 ) {
     let window = input.window;
     let overlay = input.overlay;
-    snapshot.playhead_x_px = finite_pixel(window.x(overlay.playhead));
     snapshot.loop_range_x_px = overlay.loop_range.and_then(|range| window.range_x(range));
     snapshot
         .snap_guides_px
@@ -611,6 +1083,7 @@ fn project_overlays(
 
 #[derive(Clone, Copy)]
 pub(super) struct ProjectionInput<'a> {
+    pub rows: &'a PaneRows,
     pub window: TimeWindow,
     pub overlay: &'a ViewOverlayInput<'a>,
     keys: &'a [(TrackId, KeyId)],

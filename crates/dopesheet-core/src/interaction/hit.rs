@@ -107,6 +107,8 @@ pub struct HitTest<'a> {
     view: ReadView,
     overlay: ViewOverlayInput<'a>,
     pub radii: HitRadii,
+    pub(super) rows: Option<&'a core::cell::RefCell<crate::view::PaneRows>>,
+    pub playhead_hit_mode: super::PlayheadHitMode,
 }
 
 impl<'a> HitTest<'a> {
@@ -122,6 +124,8 @@ impl<'a> HitTest<'a> {
             view,
             overlay,
             radii: HitRadii::default(),
+            rows: None,
+            playhead_hit_mode: super::PlayheadHitMode::default(),
         }
     }
 
@@ -134,7 +138,10 @@ impl<'a> HitTest<'a> {
             return HitTarget::Empty;
         }
         let playhead_x = self.viewport.tick_to_x_f64(self.overlay.playhead);
-        if within((f64::from(x) - playhead_x).abs(), self.radii.playhead_px) {
+        if (self.playhead_hit_mode == super::PlayheadHitMode::GlobalPriority
+            || y < self.viewport.layout.ruler_height_px)
+            && within((f64::from(x) - playhead_x).abs(), self.radii.playhead_px)
+        {
             return HitTarget::Playhead;
         }
         let panes = self.viewport.pane_y_ranges();
@@ -185,7 +192,10 @@ impl<'a> HitTest<'a> {
             doc: self.doc,
             viewport: self.viewport,
             view: self.view,
-            visibility: self.overlay.track_visibility(),
+            visibility: crate::view::TrackVisibility {
+                raw: self.overlay.track_visibility(),
+                cache: self.rows,
+            },
         }
     }
 
@@ -208,7 +218,14 @@ impl<'a> HitTest<'a> {
         self.doc
             .track(track)
             .into_iter()
-            .flat_map(move |entry| geometry.keys(track, entry).within(min, max))
+            .flat_map(move |entry| {
+                let keys = if graph.is_some() {
+                    geometry.graph_keys(track, entry)
+                } else {
+                    geometry.keys(track, entry)
+                };
+                keys.within(min, max)
+            })
             .filter_map(move |key| {
                 let x = pixel(geometry.x(key.tick));
                 let y = graph
@@ -233,10 +250,25 @@ impl<'a> HitTest<'a> {
     fn row_hit(self, pointer: Point, pane: Pane) -> HitTarget {
         let y = f64::from(pointer.1);
         let geometry = self.geometry();
-        let Some((index, (track, entry))) = geometry.rows().enumerate().find(|&(index, _)| {
-            let (top, bottom) = geometry.row(pane, index);
-            (top..bottom).contains(&y)
-        }) else {
+        let hit = if let Some(cache) = self.rows {
+            let rows = cache.borrow();
+            rows.expanded
+                .row_at_y(
+                    pointer.1 - pane.0,
+                    self.viewport.scroll_y_px,
+                    self.viewport.layout.row_height_px,
+                )
+                .and_then(|i| {
+                    let track = rows.expanded.rows()[i];
+                    Some((i, (track, self.doc.track(track)?)))
+                })
+        } else {
+            geometry.rows().enumerate().find(|&(index, _)| {
+                let (top, bottom) = geometry.row(pane, index);
+                (top..bottom).contains(&y)
+            })
+        };
+        let Some((index, (track, entry))) = hit else {
             return HitTarget::Empty;
         };
         let (top, bottom) = geometry.row(pane, index);
@@ -399,7 +431,7 @@ impl<'a> HitTest<'a> {
                     .track_extremum_lock(track)
                     .or(self.overlay.extremum_lock),
             );
-            for key in geometry.keys(track, entry).within(min, max) {
+            for key in geometry.graph_keys(track, entry).within(min, max) {
                 let Some(value) = key.value else { continue };
                 let point = (geometry.x(key.tick), geometry.y(value, axis, pane));
                 if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&point.1) {

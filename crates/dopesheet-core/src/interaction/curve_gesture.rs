@@ -16,6 +16,7 @@ use super::geometry::{
 use super::hit::{CageHandle, HandleSide};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
 use super::soft_select::{SoftSelectionConfig, SoftSelectionScope};
+use super::{InteractionProfile, Modifiers, SnapScope, VisibilityQuery};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CurveAction {
@@ -46,11 +47,12 @@ pub(super) struct CurveDrag {
     pub extremum_lock: Option<(f64, f64)>,
     pub track_extremum_locks: Vec<(TrackId, f64, f64)>,
     pub action: CurveAction,
-    origin: Point,
+    pub(super) origin: Point,
     viewport: Viewport2D,
     graph: Option<Pane>,
     display_span: f64,
     focus_axis: ValueAxis,
+    focus: TrackId,
     moving_keys: Vec<(TrackId, KeyId)>,
     tracks: Vec<CurveMotion>,
     last: Transform,
@@ -62,7 +64,6 @@ struct CurveMotion {
     keys: Vec<Member>,
     axis: ValueAxis,
     row_fraction: f64,
-    all_keys: bool,
     tangent: Option<TangentSpans>,
 }
 
@@ -123,8 +124,37 @@ impl CurveDrag {
         policy: KeyCollisionPolicy,
         prepared: PreparedCurveDrag,
     ) -> Result<Self> {
-        let tracks: Vec<_> = prepared.tracks.iter().map(|motion| motion.id).collect();
-        let lease = doc.begin_lease(owner, &tracks, policy)?;
+        // Skew can change both adjacent handles across the entire selection.
+        let lease = if matches!(prepared.action, CurveAction::Cage { skew: true, .. }) {
+            doc.begin_lease(
+                owner,
+                &prepared
+                    .tracks
+                    .iter()
+                    .map(|motion| motion.id)
+                    .collect::<Vec<_>>(),
+                policy,
+            )?
+        } else {
+            let targets: Vec<_> = prepared
+                .tracks
+                .iter()
+                .map(|motion| {
+                    (
+                        motion.id,
+                        motion.keys.iter().map(|member| member.id).collect(),
+                    )
+                })
+                .collect();
+            doc.begin_local_lease(
+                owner,
+                &targets,
+                crate::model::preview::LocalEditIntent {
+                    collision_policy: policy,
+                    recalculate_tangents: false,
+                },
+            )?
+        };
         Ok(Self {
             lease,
             action: prepared.action,
@@ -133,6 +163,7 @@ impl CurveDrag {
             graph: prepared.graph,
             display_span: prepared.display_span,
             focus_axis: prepared.focus_axis,
+            focus: prepared.focus,
             extremum_lock: prepared.extremum_lock,
             track_extremum_locks: prepared.track_extremum_locks,
             moving_keys: prepared.moving_keys,
@@ -141,6 +172,7 @@ impl CurveDrag {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         doc: &mut TimelineDoc,
@@ -148,7 +180,23 @@ impl CurveDrag {
         snap: &mut SnapEngine,
         config: &SnapConfig,
         playhead: TickReal,
+        profile: InteractionProfile,
+        modifiers: Modifiers,
+        visibility: &VisibilityQuery<'_>,
     ) -> Result<Option<SnapGuide>> {
+        let policy = profile.policy(config);
+        let mut pointer = profile.drag_point(self.origin, pointer, modifiers);
+        if self.graph.is_some()
+            && profile.shift_axis_lock
+            && modifiers.shift
+            && matches!(self.action, CurveAction::Move { .. })
+        {
+            if (pointer.0 - self.origin.0).abs() >= (pointer.1 - self.origin.1).abs() {
+                pointer.1 = self.origin.1;
+            } else {
+                pointer.0 = self.origin.0;
+            }
+        }
         let dx = f64::from(pointer.0) - f64::from(self.origin.0);
         let dy = self.graph.map_or(0.0, |(top, bottom)| {
             let span = self.display_span;
@@ -164,7 +212,7 @@ impl CurveDrag {
                     return 0;
                 }
                 let candidate = shifted_time(&self.viewport, anchor.into(), dx);
-                let result = snap.snap_time(
+                let result = snap.snap_time_with_policy_and_filter(
                     config,
                     candidate,
                     SnapContext {
@@ -177,6 +225,13 @@ impl CurveDrag {
                             ..SnapExclusions::default()
                         },
                     },
+                    &policy,
+                    SnapScope {
+                        tracks: profile.snap_scope.into(),
+                        ..Default::default()
+                    },
+                    Some(visibility),
+                    |_| true,
                 );
                 *guide = result.guide;
                 if result.guide.is_some() {
@@ -199,11 +254,18 @@ impl CurveDrag {
                         .map_or(0.0, |(top, bottom)| f64::from(bottom) - f64::from(top));
                     let raw_span = self.focus_axis.raw_delta(self.display_span);
                     if config.enabled_value {
-                        self.focus_axis.display(snap.snap_value(
-                            config,
-                            desired_raw,
-                            pixels / raw_span,
-                        )) - self.focus_axis.display(raw)
+                        self.focus_axis.display(
+                            snap.snap_value_for_unit(
+                                config,
+                                &policy,
+                                doc.track(self.focus)
+                                    .expect("leased track")
+                                    .properties()
+                                    .unit,
+                                desired_raw,
+                                pixels / raw_span,
+                            ),
+                        ) - self.focus_axis.display(raw)
                     } else {
                         dy
                     }
@@ -280,13 +342,41 @@ impl CurveDrag {
         };
         let transform = transform.without_identity();
         if transform != self.last {
-            let result = doc.update_lease_curves(self.lease, |id, key, previous| {
-                let index = self
-                    .tracks
-                    .binary_search_by_key(&id, |track| track.id)
-                    .expect("leased motion track");
-                self.tracks[index].apply(key, previous, transform)
-            });
+            if matches!(self.action, CurveAction::Tangent { .. }) {
+                let (track, id) = self.moving_keys[0];
+                let index = doc
+                    .curve_track(track)?
+                    .dense_index(id)
+                    .ok_or(CoreError::InvalidHandle("key"))?;
+                if let crate::model::preview::ResolvedCurveTrack::Preview(curve) =
+                    doc.resolve_curve_track(track, ReadView::Preview(self.lease))?
+                {
+                    let key = curve.gesture_keys()[index];
+                    if self.tracks[0].apply(key, transform)? == key.current {
+                        self.last = transform;
+                        return Ok(guide);
+                    }
+                }
+            }
+            let result = if matches!(self.action, CurveAction::Cage { skew: true, .. }) {
+                doc.update_lease_curves(self.lease, |id, key, _| {
+                    let index = self
+                        .tracks
+                        .binary_search_by_key(&id, |track| track.id)
+                        .expect("leased track");
+                    self.tracks[index].apply(key, transform)
+                })
+            } else if let Transform::ScaleTime { pivot, factor } = transform {
+                doc.scale_local_lease(self.lease, pivot, factor)
+            } else {
+                doc.update_local_lease(self.lease, |id, key| {
+                    let index = self
+                        .tracks
+                        .binary_search_by_key(&id, |track| track.id)
+                        .expect("leased motion track");
+                    self.tracks[index].apply(key, transform)
+                })
+            };
             if let Err(error) = result {
                 snap.reset();
                 if error == CoreError::CoincidentPreviewKeys {
@@ -321,12 +411,13 @@ impl Transform {
 
 #[derive(Debug)]
 pub(super) struct PreparedCurveDrag {
-    action: CurveAction,
-    origin: Point,
+    pub(super) action: CurveAction,
+    pub(super) origin: Point,
     viewport: Viewport2D,
     graph: Option<Pane>,
     display_span: f64,
     focus_axis: ValueAxis,
+    focus: TrackId,
     extremum_lock: Option<(f64, f64)>,
     track_extremum_locks: Vec<(TrackId, f64, f64)>,
     moving_keys: Vec<(TrackId, KeyId)>,
@@ -503,7 +594,6 @@ impl PreparedCurveDrag {
                 keys: members,
                 axis: axis(id),
                 row_fraction,
-                all_keys: ordered.len() == curve.times().len(),
                 tangent,
             });
         }
@@ -524,6 +614,7 @@ impl PreparedCurveDrag {
             graph,
             display_span,
             focus_axis,
+            focus,
             extremum_lock: graph.map(|_| focus_axis.bounds(&viewport)),
             track_extremum_locks,
             moving_keys,
@@ -533,17 +624,7 @@ impl PreparedCurveDrag {
 }
 
 impl CurveMotion {
-    fn apply(
-        &self,
-        key: PreviewKey,
-        previous: Option<CurveKey>,
-        transform: Transform,
-    ) -> Result<CurveKey> {
-        if self.all_keys
-            && let Transform::ScaleTime { pivot, factor } = transform
-        {
-            return scale_curve_key(key.begin, previous, pivot, factor);
-        }
+    fn apply(&self, key: PreviewKey, transform: Transform) -> Result<CurveKey> {
         let Ok(index) = self.keys.binary_search_by_key(&key.id, |member| member.id) else {
             return Ok(key.begin);
         };

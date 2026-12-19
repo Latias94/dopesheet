@@ -57,29 +57,39 @@ pub fn project_track_rows(
 ) -> Result<RowMetrics> {
     out.clear();
     viewport.validate_for_projection()?;
-    let total_rows = project_rows(doc, viewport, overlay, out, true)?;
+    let total_rows = project_rows(doc, viewport, overlay, out, None)?;
     Ok(metrics(viewport, total_rows))
 }
 
-// The full timeline does not need the total. Stop at the bottom of the pane in that case.
-fn project_rows(
+impl crate::interaction::TimelineSession {
+    pub fn project_track_rows(
+        &self,
+        doc: &TimelineDoc,
+        out: &mut Vec<VisibleTrackRow>,
+    ) -> Result<RowMetrics> {
+        out.clear();
+        self.check_document(doc)?;
+        self.viewport.validate_for_projection()?;
+        let rows = self.indexed_rows(doc);
+        let count = project_rows(doc, &self.viewport, &self.overlay_input(), out, Some(&rows))?;
+        Ok(metrics(&self.viewport, count))
+    }
+}
+
+pub(super) fn project_rows(
     doc: &TimelineDoc,
     viewport: &Viewport2D,
     overlay: &super::ViewOverlayInput<'_>,
     out: &mut Vec<VisibleTrackRow>,
-    measure_all: bool,
+    cached: Option<&super::PaneRows>,
 ) -> Result<usize> {
     let (top, bottom) = pane(viewport);
-    let mut total_rows = 0;
     let height = viewport.layout.row_height_px;
-    for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
-        total_rows += 1;
+    let mut total_rows = 0;
+    let mut push = |index: usize, track: super::rows::TrackRow<'_>| -> Result<()> {
         let (y, end_y) = row_bounds(viewport, top, index);
         if top >= bottom || y >= f64::from(bottom) {
-            if measure_all {
-                continue;
-            }
-            break;
+            return Ok(());
         }
         let track_id = track.id;
         let entry = track.entry;
@@ -93,8 +103,14 @@ fn project_rows(
             TrackKind::Discrete(_) => VisibleTrackKind::Discrete,
             TrackKind::Marker(_) => VisibleTrackKind::Marker,
         };
-        let collapsed =
-            kind == VisibleTrackKind::Group && overlay.collapsed_tracks.contains(&track_id);
+        let collapsed = kind == VisibleTrackKind::Group
+            && cached.map_or_else(
+                || overlay.collapsed_tracks.contains(&track_id),
+                |rows| {
+                    rows.filter
+                        .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
+                },
+            );
         if end_y > f64::from(top) {
             out.push(VisibleTrackRow {
                 track_id,
@@ -106,34 +122,82 @@ fn project_rows(
                 collapsed,
                 muted: flags.contains(TrackFlags::MUTE),
                 solo: flags.contains(TrackFlags::SOLO),
-                effective_locked: doc.locking_track(track_id)?.is_some(),
+                effective_locked: if let Some(rows) = cached {
+                    rows.topology
+                        .get(track_id)
+                        .expect("indexed row")
+                        .effective_locked
+                } else {
+                    doc.locking_track(track_id)?.is_some()
+                },
                 locked: flags.contains(TrackFlags::LOCKED),
                 selected: overlay.selected_tracks.contains(&track_id),
                 unit: properties.unit,
                 color_token: track_id.index(),
             });
         }
+        Ok(())
+    };
+    if let Some(rows) = cached {
+        total_rows = rows.expanded.rows().len();
+        for index in rows
+            .expanded
+            .visible_window(viewport.scroll_y_px, bottom - top, height)
+        {
+            let id = rows.expanded.rows()[index];
+            push(
+                index,
+                super::rows::TrackRow {
+                    id,
+                    entry: doc.track(id).ok_or(CoreError::InvalidHandle("track"))?,
+                    depth: rows.topology.get(id).expect("indexed row").depth,
+                },
+            )?;
+        }
+    } else {
+        for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
+            total_rows += 1;
+            push(index, track)?;
+        }
     }
-
     Ok(total_rows)
 }
 
 pub(super) fn project(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
-    viewport: &Viewport2D,
     snapshot: &mut TimelineViewSnapshot,
+    partial: bool,
 ) -> Result<()> {
     let tree = doc.track_tree();
-    project_rows(
-        doc,
-        viewport,
-        input.overlay,
-        &mut snapshot.visible_rows,
-        false,
-    )?;
+    let mut offsets = [0; 7];
+    let mut media_changed = false;
     for index in 0..snapshot.visible_rows.len() {
         let row = snapshot.visible_rows[index];
+        let old = if partial {
+            snapshot.row_sizes[index]
+        } else {
+            [0; 7]
+        };
+        let dirty = !partial || snapshot.dirty_tracks.binary_search(&row.track_id).is_ok();
+        if !dirty {
+            for (offset, size) in offsets.iter_mut().zip(old) {
+                *offset += size;
+            }
+            continue;
+        }
+        let sizes = |s: &TimelineViewSnapshot| {
+            [
+                s.dopesheet_keys.len(),
+                s.summary_keys.len(),
+                s.density_spans.len(),
+                s.clips.len(),
+                s.clip_media_segments.len(),
+                s.crossfades.len(),
+                s.markers.len(),
+            ]
+        };
+        let before = sizes(snapshot);
         let entry = tree
             .get(row.track_id)
             .ok_or(CoreError::InvalidHandle("track"))?;
@@ -207,6 +271,91 @@ pub(super) fn project(
                     );
                 }
             }
+        }
+        let after = sizes(snapshot);
+        let added = core::array::from_fn(|i| after[i] - before[i]);
+        if partial {
+            use super::snapshot::replace_tail;
+            replace_tail(&mut snapshot.dopesheet_keys, offsets[0], old[0], before[0]);
+            replace_tail(&mut snapshot.summary_keys, offsets[1], old[1], before[1]);
+            replace_tail(&mut snapshot.density_spans, offsets[2], old[2], before[2]);
+            replace_tail(&mut snapshot.clips, offsets[3], old[3], before[3]);
+            replace_tail(
+                &mut snapshot.clip_media_segments,
+                offsets[4],
+                old[4],
+                before[4],
+            );
+            replace_tail(&mut snapshot.crossfades, offsets[5], old[5], before[5]);
+            replace_tail(&mut snapshot.markers, offsets[6], old[6], before[6]);
+            media_changed |= added[3] != 0 || old[3] != 0;
+            snapshot.row_sizes[index] = added;
+        } else {
+            snapshot.row_sizes.push(added);
+        }
+        for (offset, size) in offsets.iter_mut().zip(added) {
+            *offset += size;
+        }
+    }
+    if media_changed {
+        let mut start = 0;
+        for clip in &mut snapshot.clips {
+            clip.media_segment_start = start;
+            start += clip.media_segment_len;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn restyle(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    out: &mut TimelineViewSnapshot,
+    selection: bool,
+) -> Result<()> {
+    for key in &mut out.dopesheet_keys {
+        key.hovered = input.overlay.hovered_key == Some((key.track_id, key.key_id));
+        if selection {
+            key.selected = input.key_selected(key.track_id, key.key_id);
+        }
+    }
+    for clip in &mut out.clips {
+        clip.hovered = input.overlay.hovered_clip == Some(clip.clip_id);
+        if selection {
+            clip.selected = input.overlay.selected_clips.contains(&clip.clip_id);
+        }
+    }
+    if selection {
+        for row in &mut out.visible_rows {
+            row.selected = input.overlay.selected_tracks.contains(&row.track_id);
+        }
+        for marker in &mut out.markers {
+            marker.selected = input.overlay.selected_markers.contains(&marker.marker_id);
+        }
+        // Only selected owners can contribute to the flags of an existing summary tick.
+        for summary in &mut out.summary_keys {
+            let mut count = 0;
+            for track in input.rows.summary(summary.group_track_id) {
+                if input.selected_keys(track).is_empty() {
+                    continue;
+                }
+                let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+                if let Some(keys) =
+                    key_series(doc, input, track, entry.kind(), &mut out.scratch_key_order)?
+                {
+                    let start = partition(keys.in_window(input.window), |i| {
+                        keys.tick(i) < summary.tick
+                    });
+                    for i in start..keys.in_window(input.window).end {
+                        if keys.tick(i) != summary.tick {
+                            break;
+                        }
+                        count += usize::from(input.key_selected(track, keys.id(i)));
+                    }
+                }
+            }
+            summary.all_selected = count == summary.key_count;
+            summary.any_selected = count != 0;
         }
     }
     Ok(())
@@ -391,21 +540,18 @@ fn project_group(
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     snapshot.scratch_ticks.clear();
-    for track in input
-        .overlay
-        .track_visibility()
-        .summary_rows(doc, row.track_id)
-    {
+    for track in input.rows.summary(row.track_id) {
+        let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
         if let Some(keys) = key_series(
             doc,
             input,
-            track.id,
-            track.entry.kind(),
+            track,
+            entry.kind(),
             &mut snapshot.scratch_key_order,
         )? {
             collect_buckets(
                 input,
-                track.id,
+                track,
                 keys,
                 keys.in_window(input.window),
                 &mut snapshot.scratch_ticks,

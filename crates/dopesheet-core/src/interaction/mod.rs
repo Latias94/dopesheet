@@ -17,9 +17,10 @@ pub mod visibility;
 pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit};
 pub use input::{
-    CursorHint, EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, InputChanges,
-    InputOutcome, LeaseEvent, Modifiers, PointerButton, ShiftClickBehavior, TimelineInput,
-    TimelineKey,
+    ArrowStepMode, CursorHint, DragModifier, EditCapabilities, EditPolicy, FrameKeyBehavior,
+    GestureCancellation, GestureKind, InputChanges, InputOutcome, InteractionProfile, LeaseEvent,
+    MarqueeTargetMask, Modifiers, PlayheadHitMode, PointerButton, ShiftClickBehavior,
+    SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
 };
 pub use ops::*;
 pub use playback::{LoopMode, PlayState, PlaybackController};

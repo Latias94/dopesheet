@@ -9,6 +9,7 @@ use crate::transaction::{
 use crate::view::{RetimeCageBounds, ViewMode, ViewOverlayInput, YAxisMode};
 
 use super::super::{CageHandle, ClipEdge, HandleSide, HitTarget, HitTest, SelectionSet};
+use super::projection::begin_immediate as begin;
 use super::*;
 
 fn lock(doc: &mut TimelineDoc, track: TrackId) {

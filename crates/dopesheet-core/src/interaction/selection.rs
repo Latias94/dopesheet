@@ -215,6 +215,7 @@ fn survivor(survivors: &[(KeyId, KeyId)], key: KeyId) -> KeyId {
 
 use crate::view::SelectionRectPx;
 
+use super::MarqueeTargetMask as Targets;
 use super::geometry::{Geometry, Point, editable, selection_rect, tick_bounds};
 use crate::model::preview::EPHEMERAL_KEY;
 
@@ -264,6 +265,7 @@ pub(super) struct Marquee {
     candidate: SelectionSet,
     include_locked: bool,
     hits: SelectionSet,
+    targets: super::MarqueeTargetMask,
 }
 
 impl Marquee {
@@ -274,8 +276,9 @@ impl Marquee {
         row: Option<TrackId>,
         intent: SelectionIntent,
         include_locked: bool,
+        targets: super::MarqueeTargetMask,
     ) -> Self {
-        let (mut keys, mut clips) = (0, 0);
+        let (mut keys, mut clips, mut markers) = (0, 0, 0);
         for (track, entry) in geometry
             .rows()
             .filter(|&(track, _)| include_locked || editable(geometry.doc, track))
@@ -283,9 +286,12 @@ impl Marquee {
             keys += geometry.keys(track, entry).len();
             if let TrackKind::Clip(index) = entry.kind() {
                 clips += index.clips().len();
+            } else if let TrackKind::Marker(index) = entry.kind() {
+                markers += index.markers().len();
             }
         }
         Self {
+            targets,
             baseline: selection.clone(),
             origin,
             row,
@@ -296,11 +302,13 @@ impl Marquee {
                 let mut candidate = selection.clone();
                 candidate.keys.reserve(keys);
                 candidate.clips.reserve(clips);
+                candidate.markers.reserve(markers);
                 candidate
             },
             hits: SelectionSet {
                 keys: Vec::with_capacity(keys),
                 clips: Vec::with_capacity(clips),
+                markers: Vec::with_capacity(markers),
                 ..SelectionSet::default()
             },
         }
@@ -309,6 +317,7 @@ impl Marquee {
     pub fn reserve_selection(&self, selection: &mut SelectionSet) {
         selection.keys.reserve(self.hits.keys.capacity());
         selection.clips.reserve(self.hits.clips.capacity());
+        selection.markers.reserve(self.hits.markers.capacity());
     }
 
     pub fn update(
@@ -325,10 +334,7 @@ impl Marquee {
         if !self.moved {
             return (rect, false);
         }
-        let geometry = Geometry {
-            visibility: geometry.visibility.with_selection(&self.baseline),
-            ..geometry
-        };
+
         self.hits.clear();
         let panes = geometry.viewport.pane_y_ranges();
         let (min, max) = tick_bounds(
@@ -349,26 +355,43 @@ impl Marquee {
                 let center = f64::midpoint(top, bottom);
                 (f64::from(pane.0)..f64::from(pane.1)).contains(&center) && y_inside(center)
             });
-            let axis = panes.graph.map(|_| geometry.axis(track, None));
-            for key in geometry.keys(track, entry).within(min, max) {
-                let x = geometry.x(key.tick);
-                let graph_key =
-                    panes
-                        .graph
-                        .zip(axis)
-                        .zip(key.value)
-                        .is_some_and(|((pane, axis), value)| {
+            if self.targets.contains(Targets::KEYS) {
+                let axis = panes.graph.map(|_| geometry.axis(track, None));
+                for key in geometry.keys(track, entry).within(min, max) {
+                    let x = geometry.x(key.tick);
+                    let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
+                        |((pane, axis), value)| {
                             let y = geometry.y(value, axis, pane);
                             (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
-                        });
-                if key.id != EPHEMERAL_KEY
-                    && (row_key || graph_key)
-                    && (f64::from(rect.min_x)..=f64::from(rect.max_x)).contains(&x)
-                {
-                    self.hits.keys.push((track, key.id));
+                        },
+                    );
+                    if key.id != EPHEMERAL_KEY
+                        && (row_key || graph_key)
+                        && (f64::from(rect.min_x)..=f64::from(rect.max_x)).contains(&x)
+                    {
+                        self.hits.keys.push((track, key.id));
+                    }
                 }
             }
-            if let TrackKind::Clip(index) = entry.kind()
+            if self.targets.contains(Targets::MARKERS)
+                && row_key
+                && let TrackKind::Marker(index) = entry.kind()
+            {
+                let first = index.max_end().partition_point(|&end| end < min);
+                for &id in &index.markers()[first..] {
+                    let Some(marker) = geometry.doc.marker(id) else {
+                        continue;
+                    };
+                    if geometry.x(marker.range.start()) > f64::from(rect.max_x) {
+                        break;
+                    }
+                    if geometry.x(marker.range.end()) >= f64::from(rect.min_x) {
+                        self.hits.markers.push(id);
+                    }
+                }
+            }
+            if self.targets.contains(Targets::CLIPS)
+                && let TrackKind::Clip(index) = entry.kind()
                 && row_y.is_some_and(|(pane, top, bottom)| {
                     top.max(f64::from(pane.0)) <= f64::from(rect.max_y)
                         && bottom.min(f64::from(pane.1)) >= f64::from(rect.min_y)
@@ -397,6 +420,7 @@ impl Marquee {
             let toggle = self.intent == SelectionIntent::Toggle;
             merge(&mut candidate.keys, &self.hits.keys, toggle);
             merge(&mut candidate.clips, &self.hits.clips, toggle);
+            merge(&mut candidate.markers, &self.hits.markers, toggle);
         }
         let changed = selection != candidate;
         if changed {

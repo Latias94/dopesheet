@@ -38,6 +38,13 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    pub fn graph_keys(self, id: TrackId, entry: &'a TrackEntry) -> TrackKeys<'a> {
+        match self.keys(id, entry) {
+            TrackKeys::Preview(track) => TrackKeys::Survivors(track.projected()),
+            other => other,
+        }
+    }
+
     pub fn x(self, tick: Tick) -> f64 {
         self.viewport.tick_to_x_f64(tick.into())
     }
@@ -161,6 +168,7 @@ impl ValueAxis {
 pub(super) enum TrackKeys<'a> {
     Curve(&'a CurveTrack),
     Preview(&'a PreviewCurveTrack),
+    Survivors(&'a crate::model::preview::ProjectedCurveTrack),
     Timed(&'a [Tick], &'a [KeyId]),
 }
 
@@ -176,6 +184,7 @@ impl TrackKeys<'_> {
         match self {
             Self::Curve(curve) => curve.times().len(),
             Self::Preview(curve) => curve.gesture_keys().len(),
+            Self::Survivors(curve) => curve.dense_to_key().len(),
             Self::Timed(times, _) => times.len(),
         }
     }
@@ -190,6 +199,7 @@ impl TrackKeys<'_> {
             Self::Curve(curve) => curve.times(),
             Self::Timed(times, _) => times,
             Self::Preview(_) => &[],
+            Self::Survivors(curve) => curve.samples().times(),
         };
         let indices = if matches!(self, Self::Preview(_)) {
             0..self.len()
@@ -206,6 +216,11 @@ impl TrackKeys<'_> {
                 id: curve.dense_to_key()[index],
                 tick: curve.times()[index],
                 value: Some(curve.values()[index]),
+            },
+            Self::Survivors(curve) => KeyPoint {
+                id: curve.dense_to_key()[index],
+                tick: curve.samples().times()[index],
+                value: Some(curve.samples().values()[index]),
             },
             Self::Preview(curve) => {
                 let key = curve.gesture_keys()[index];
