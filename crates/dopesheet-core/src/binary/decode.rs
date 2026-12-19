@@ -11,8 +11,8 @@ use crate::id::{
     RawSlotId, ScalarCurveRef, SlotKey, TrackId, TransitionId,
 };
 use crate::model::dto::{
-    ArenaDto, CurveTrackDto, DiscreteTrackDto, LegacyClipDto, LegacyTransitionDto, QuatTrackDto,
-    TimebaseDto, TimelineDocDto, TrackDto, TrackKindDto, try_from_dto_with_work_budget,
+    ArenaDto, ClipDtoV2, CurveTrackDto, DiscreteTrackDto, QuatTrackDto, TimebaseDto,
+    TimelineDocDto, TrackDto, TrackKindDto, TransitionDtoV2, try_from_dto_with_work_budget,
 };
 use crate::model::{
     ChannelGroup, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, Marker, TargetBinding,
@@ -22,7 +22,13 @@ use crate::time::{
     FrameRate, SmallGrouping, TempoCurve, TempoPoint, Tick, TickRange, TimeSigChange,
 };
 
-use super::{DSBIN_HEADER_LEN, DecodeLimits, inspect_header};
+use super::{
+    COMPOSITION, CORE, DSBIN_HEADER_LEN, DecodeLimits, FADES, HAS_COMPOSITION, HAS_FADES,
+    HAS_TRANSITIONS, REQUIRED, TRANSITIONS, inspect_header,
+};
+use crate::model::{
+    ClipFades, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection, TransitionEnvelope,
+};
 
 pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<TimelineDoc> {
     if bytes.len() > limits.max_input_bytes {
@@ -31,9 +37,95 @@ pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Resu
             available: limits.max_input_bytes,
         });
     }
-    let _header = inspect_header(bytes)?;
-    let mut r = Reader::new(&bytes[DSBIN_HEADER_LEN..], limits);
+    let header = inspect_header(bytes)?;
+    let payload = &bytes[DSBIN_HEADER_LEN..];
+    match header.version {
+        1 => read_core(Reader::new(payload, limits), None),
+        2 => read_sections(Reader::new(payload, limits)),
+        _ => Err(CoreError::InvariantViolation("unsupported dsbin version")),
+    }
+}
 
+fn spend(limits: &mut DecodeLimits, units: usize) -> Result<()> {
+    let remaining = limits.max_validation_work_units;
+    limits.max_validation_work_units =
+        remaining
+            .checked_sub(units as u64)
+            .ok_or(CoreError::CapacityExceeded {
+                required: units,
+                available: usize::try_from(remaining).unwrap_or(usize::MAX),
+            })?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Sections<'a> {
+    fades: Option<&'a [u8]>,
+    transitions: Option<&'a [u8]>,
+    composition: Option<&'a [u8]>,
+}
+
+fn read_sections(mut r: Reader<'_>) -> Result<TimelineDoc> {
+    let mut sections = Sections::default();
+    let mut core = None;
+    let max = r.limits.max_sections();
+    let mut count = 0;
+    while !r.is_eof() {
+        count += 1;
+        if count > max {
+            return Err(CoreError::CapacityExceeded {
+                required: count,
+                available: max,
+            });
+        }
+        spend(&mut r.limits, 1)?;
+        let tag = r.read_u16()?;
+        let flags = r.read_u16()?;
+        if flags & !REQUIRED != 0 {
+            return Err(CoreError::InvariantViolation(
+                "reserved dsbin section flags",
+            ));
+        }
+        let len = r.read_len()?;
+        let data = r.take(len)?;
+        let slot = match tag {
+            CORE => &mut core,
+            FADES => &mut sections.fades,
+            TRANSITIONS => &mut sections.transitions,
+            COMPOSITION => &mut sections.composition,
+            _ if flags == 0 => {
+                spend(&mut r.limits, len)?;
+                continue;
+            }
+            _ => {
+                return Err(CoreError::InvariantViolation(
+                    "unknown required dsbin section",
+                ));
+            }
+        };
+        if flags != REQUIRED || slot.replace(data).is_some() {
+            return Err(CoreError::InvariantViolation(
+                "optional or duplicate singleton section",
+            ));
+        }
+    }
+    let data = core.ok_or(CoreError::InvariantViolation("missing dsbin Core"))?;
+    read_core(Reader::new(data, r.limits), Some(sections))
+}
+
+fn read_core<'a>(mut r: Reader<'a>, sections: Option<Sections<'a>>) -> Result<TimelineDoc> {
+    let legacy = sections.is_none();
+    if let Some(ref sections) = sections {
+        let expected = (u8::from(sections.fades.is_some()) * HAS_FADES)
+            | (u8::from(sections.transitions.is_some()) * HAS_TRANSITIONS)
+            | (u8::from(sections.composition.is_some()) * HAS_COMPOSITION);
+        if r.read_u8()? != expected {
+            return Err(CoreError::InvariantViolation(
+                "dsbin section manifest mismatch",
+            ));
+        }
+    }
+    let limits = r.limits;
     let doc_id = DocId(r.read_u64()?);
     let history_head = HistoryHeadId(r.read_u64()?);
     let publish_rev = r.read_u64()?;
@@ -42,8 +134,10 @@ pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Resu
     let timebase = read_timebase(&mut r)?;
     let tracks = read_arena(&mut r, ArenaKind::Tracks, read_track)?;
     let root_tracks = read_slot_vec(&mut r, limits.max_tracks)?;
-    let clips = read_arena(&mut r, ArenaKind::Clips, read_clip)?;
-    let transitions = read_arena(&mut r, ArenaKind::Transitions, read_transition)?;
+    let clips = read_arena(&mut r, ArenaKind::Clips, |r| read_clip(r, legacy))?;
+    let transitions = read_arena(&mut r, ArenaKind::Transitions, |r| {
+        read_transition(r, legacy)
+    })?;
     let markers = read_arena(&mut r, ArenaKind::Markers, read_marker)?;
     let link_groups = read_arena(&mut r, ArenaKind::LinkGroups, |r| {
         read_slot_vec(r, limits.max_total_clips)
@@ -56,7 +150,11 @@ pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Resu
         ));
     }
 
-    let dto = TimelineDocDto {
+    let mut dto = TimelineDocDto {
+        schema_version: None,
+        layer_order_policy: None,
+        layer_stack_direction: None,
+        explicit_layer_order: None,
         doc_id,
         history_head,
         publish_rev,
@@ -70,7 +168,48 @@ pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Resu
         link_groups,
         channel_groups,
     };
-    try_from_dto_with_work_budget(dto, Some(limits.max_validation_work_units))
+    if let Some(sections) = sections {
+        dto.schema_version = Some(2);
+        let mut policy = LayerOrderPolicy::TrackTreePreorder;
+        let mut direction = LayerStackDirection::TopDown;
+        let mut order = Vec::new();
+        // Reuse the same reader counters across all bounded section windows.
+        if let Some(data) = sections.composition {
+            r.window(data)?;
+            policy = match r.read_u8()? {
+                0 => LayerOrderPolicy::TrackTreePreorder,
+                1 => LayerOrderPolicy::Explicit,
+                2 => LayerOrderPolicy::LegacySlotOrder,
+                _ => return Err(CoreError::InvariantViolation("invalid layer order tag")),
+            };
+            if r.read_bool()? {
+                direction = LayerStackDirection::BottomUp;
+            }
+            order = read_slot_vec(&mut r, limits.max_tracks)?;
+            r.charge_memory(order.len().saturating_mul(64))?;
+        }
+        dto.layer_order_policy = Some(policy);
+        dto.layer_stack_direction = Some(direction);
+        dto.explicit_layer_order = Some(order);
+        r.envelopes(sections.fades, &mut dto.clips.live, |r, c| {
+            c.fades = Some(ClipFades {
+                incoming: r.optional_fade()?,
+                outgoing: r.optional_fade()?,
+            });
+            Ok(())
+        })?;
+        r.envelopes(sections.transitions, &mut dto.transitions.live, |r, e| {
+            e.envelope = Some(TransitionEnvelope {
+                phase: r.fade()?,
+                rising_clip: r.read_slot()?,
+            });
+            Ok(())
+        })?;
+        if !r.is_eof() {
+            return Err(CoreError::InvariantViolation("trailing section bytes"));
+        }
+    }
+    try_from_dto_with_work_budget(dto, Some(r.limits.max_validation_work_units))
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +231,66 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn window(&mut self, data: &'a [u8]) -> Result<()> {
+        if !self.is_eof() {
+            return Err(CoreError::InvariantViolation("trailing section bytes"));
+        }
+        self.data = data;
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn envelopes<K: SlotKey, T>(
+        &mut self,
+        data: Option<&'a [u8]>,
+        items: &mut [(K, T)],
+        mut read: impl FnMut(&mut Self, &mut T) -> Result<()>,
+    ) -> Result<()> {
+        if items.is_empty() && data.is_none() {
+            return Ok(());
+        }
+        self.window(data.ok_or(CoreError::InvariantViolation("missing envelope section"))?)?;
+        if self.read_len()? != items.len() {
+            return Err(CoreError::InvariantViolation("invalid envelope count"));
+        }
+        spend(&mut self.limits, items.len())?;
+        for (id, item) in items {
+            if self.read_slot::<K>()? != *id {
+                return Err(CoreError::InvariantViolation("invalid envelope owner"));
+            }
+            read(self, item)?;
+        }
+        Ok(())
+    }
+
+    fn optional_fade(&mut self) -> Result<Option<FadeEnvelope>> {
+        self.read_bool()?.then(|| self.fade()).transpose()
+    }
+
+    fn fade(&mut self) -> Result<FadeEnvelope> {
+        let start = Tick(self.read_i64()?);
+        let duration = Tick(self.read_i64()?);
+        let curve = match self.read_u8()? {
+            0 => FadeCurve::Linear,
+            1 => FadeCurve::SmoothStep,
+            2 => FadeCurve::CubicBezier {
+                x1: self.read_f64()?,
+                y1: self.read_f64()?,
+                x2: self.read_f64()?,
+                y2: self.read_f64()?,
+            },
+            3 => FadeCurve::Exponential {
+                exponent: self.read_f64()?,
+            },
+            _ => return Err(CoreError::InvariantViolation("invalid fade curve tag")),
+        };
+        Ok(FadeEnvelope {
+            start,
+            duration,
+            curve,
+        })
+    }
+
     fn new(data: &'a [u8], limits: DecodeLimits) -> Self {
         Self {
             data,
@@ -857,7 +1056,7 @@ fn read_discrete_track(r: &mut Reader<'_>) -> Result<DiscreteTrackDto> {
     })
 }
 
-fn read_clip(r: &mut Reader<'_>) -> Result<LegacyClipDto> {
+fn read_clip(r: &mut Reader<'_>, legacy: bool) -> Result<ClipDtoV2> {
     let id: ClipId = r.read_slot()?;
     let start = Tick(r.read_i64()?);
     let duration = Tick(r.read_i64()?);
@@ -876,15 +1075,16 @@ fn read_clip(r: &mut Reader<'_>) -> Result<LegacyClipDto> {
         1 => ClipTimeWarp::Curve(ScalarCurveRef(r.read_slot()?)),
         _ => return Err(CoreError::InvariantViolation("invalid clip time warp tag")),
     };
-    let fade_in = Tick(r.read_i64()?);
-    let fade_out = Tick(r.read_i64()?);
+    let fade_in = legacy.then(|| r.read_i64().map(Tick)).transpose()?;
+    let fade_out = legacy.then(|| r.read_i64().map(Tick)).transpose()?;
     let link_group: Option<LinkGroupId> = match r.read_u8()? {
         0 => None,
         1 => Some(r.read_slot()?),
         _ => return Err(CoreError::InvariantViolation("invalid option discriminant")),
     };
     let payload = PayloadId(r.read_u64()?);
-    Ok(LegacyClipDto {
+    Ok(ClipDtoV2 {
+        fades: None,
         id,
         start,
         duration,
@@ -901,21 +1101,26 @@ fn read_clip(r: &mut Reader<'_>) -> Result<LegacyClipDto> {
     })
 }
 
-fn read_transition(r: &mut Reader<'_>) -> Result<LegacyTransitionDto> {
+fn read_transition(r: &mut Reader<'_>, legacy: bool) -> Result<TransitionDtoV2> {
     let id: TransitionId = r.read_slot()?;
     let track: TrackId = r.read_slot()?;
     let left_clip: ClipId = r.read_slot()?;
     let right_clip: ClipId = r.read_slot()?;
-    let curve = match r.read_u8()? {
-        0 => TransitionCurve::Linear,
-        1 => TransitionCurve::SmoothStep,
-        _ => {
-            return Err(CoreError::InvariantViolation(
-                "invalid transition curve tag",
-            ));
-        }
+    let curve = if legacy {
+        Some(match r.read_u8()? {
+            0 => TransitionCurve::Linear,
+            1 => TransitionCurve::SmoothStep,
+            _ => {
+                return Err(CoreError::InvariantViolation(
+                    "invalid transition curve tag",
+                ));
+            }
+        })
+    } else {
+        None
     };
-    Ok(LegacyTransitionDto {
+    Ok(TransitionDtoV2 {
+        envelope: None,
         id,
         track,
         left_clip,

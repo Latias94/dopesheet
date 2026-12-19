@@ -1,3 +1,10 @@
+use crate::eval::subsequence::{
+    ChannelSelector, CompiledSubSequencePlan, InstanceSelector, LogicalSubSequenceBinding,
+    SubSequenceBudgets,
+};
+use crate::eval::{EvalPolicy, ZeroWeightEventPolicy};
+use crate::model::{LayerOrderPolicy, LayerStackDirection};
+
 use alloc::vec::Vec;
 
 use crate::eval::{
@@ -441,6 +448,455 @@ fn rational_conversion_preserves_wide_fractional_source_and_reports_overflow() {
             SubSequenceConfig::default(),
             &mut samples
         ),
+        Err(CoreError::ArithmeticOverflow)
+    );
+}
+#[test]
+fn nested_tree_order_controls_clips_curves_and_simultaneous_events() {
+    let mut root = doc(10, 10);
+    let rt = track(&mut root);
+    root.add_clip(rt, clip(0, 100, 0)).unwrap();
+    let mut child = doc(11, 10);
+    let a = track(&mut child);
+    let b = track(&mut child);
+    child.add_clip(a, clip(0, 100, 0)).unwrap();
+    child.add_clip(b, clip(0, 100, 0)).unwrap();
+    let curve_a = scalar(&mut child, None, 1.0);
+    let curve_b = scalar(&mut child, None, 2.0);
+    let events_a = add_events(&mut child, &[1]);
+    let events_b = add_events(&mut child, &[1]);
+    child.move_track(b, None, Some(a)).unwrap();
+    child.move_track(curve_b, None, Some(curve_a)).unwrap();
+    child.move_track(events_b, None, Some(events_a)).unwrap();
+    let leaf = doc(12, 10);
+    let check = |child: &TimelineDoc, reverse: bool| {
+        let refs = [
+            (root.doc_id(), SEQUENCE, child),
+            (child.doc_id(), SEQUENCE, &leaf),
+        ];
+        let resolver = Resolver(&refs);
+        let mut samples = Vec::new();
+        sample_subsequence_clips(
+            &root,
+            &resolver,
+            &[rt],
+            t(10),
+            SubSequenceConfig::default(),
+            &mut samples,
+        )
+        .unwrap();
+        let nested: Vec<_> = samples
+            .iter()
+            .filter(|s| s.depth == 2)
+            .map(|s| s.parent_track)
+            .collect();
+        assert_eq!(nested, if reverse { [b, a] } else { [a, b] });
+        let mut out = [0.0];
+        evaluate_subsequence_curves(
+            &root,
+            &resolver,
+            &[rt],
+            &[bind(curve_a)[0], bind(curve_b)[0]],
+            t(10),
+            SubSequenceConfig::default(),
+            &[0.0],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out[0].to_bits(),
+            if reverse { 1.0_f64 } else { 2.0_f64 }.to_bits()
+        );
+        let mut hits = Vec::new();
+        sample_subsequence_events(
+            &root,
+            &resolver,
+            &[rt],
+            advance(0, 2),
+            SubSequenceConfig::default(),
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(
+            [hits[0].event.track_id, hits[1].event.track_id],
+            if reverse {
+                [events_b, events_a]
+            } else {
+                [events_a, events_b]
+            }
+        );
+    };
+    check(&child, true);
+    child
+        .set_layer_order_policy(LayerOrderPolicy::LegacySlotOrder)
+        .unwrap();
+    check(&child, false);
+    child
+        .set_explicit_layer_order(alloc::vec![b, a, curve_b, curve_a, events_b, events_a])
+        .unwrap();
+    child.move_track(a, None, Some(b)).unwrap();
+    check(&child, true);
+    child
+        .set_layer_stack_direction(LayerStackDirection::BottomUp)
+        .unwrap();
+    check(&child, false);
+}
+
+#[test]
+fn rational_chain_is_step_invariant_in_both_directions() {
+    for rates in [[3, 1, 3], [6, 9, 15]] {
+        for mode in [
+            ClipLoopMode::Clamp,
+            ClipLoopMode::Loop,
+            ClipLoopMode::PingPong,
+        ] {
+            for warp in [
+                None,
+                Some(crate::curve::Interpolation::Linear),
+                Some(crate::curve::Interpolation::Easing(
+                    crate::curve::EasingSpec::default(),
+                )),
+            ] {
+                let mut root = doc(1, rates[0]);
+                let mut middle = doc(2, rates[1]);
+                let mut leaf = doc(3, rates[2]);
+                let rt = track(&mut root);
+                let mt = track(&mut middle);
+                let mut outer = clip(0, 20, 0);
+                if let Some(interpolation) = warp {
+                    let mut curve = CurveTrack::default();
+                    for i in [0, 20] {
+                        curve
+                            .insert_key(CurveKey::new(
+                                Tick(i),
+                                i as f64,
+                                crate::curve::KeyTangent {
+                                    interpolation,
+                                    ..linear()
+                                },
+                            ))
+                            .unwrap();
+                    }
+                    outer.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(
+                        root.add_track(None, TrackKind::Curve(curve)).unwrap(),
+                    ));
+                }
+                root.add_clip(rt, outer).unwrap();
+                let mut inner = clip(0, 40, 0);
+                inner.loop_mode = mode;
+                if mode != ClipLoopMode::Clamp {
+                    inner.available_range = Some(range(0, 2));
+                }
+                middle.add_clip(mt, inner).unwrap();
+                for _ in 0..2 {
+                    add_events(&mut leaf, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+                }
+                let channel = scalar(&mut leaf, None, 9.0);
+                let refs = [
+                    (root.doc_id(), SEQUENCE, &middle),
+                    (middle.doc_id(), SEQUENCE, &leaf),
+                ];
+                let resolver = Resolver(&refs);
+                let plan = CompiledSubSequencePlan::compile(
+                    &root,
+                    &resolver,
+                    &[rt],
+                    &[bind(channel)[0].into()],
+                    EvalPolicy::playback(),
+                    SubSequenceBudgets::default(),
+                )
+                .unwrap();
+                let mut ws = plan.workspace().unwrap();
+                let mut out = [0.0];
+                let mut sample = || {
+                    plan.evaluate_curves(t(4), &[0.0], &mut out, &mut ws)
+                        .unwrap();
+                    assert_eq!(out[0].to_bits(), 9.0_f64.to_bits());
+                    let hits = plan.sample_events(advance(0, 13), &mut ws).unwrap();
+                    assert_ne!(hits, []);
+                };
+                sample();
+                assert_eq!(allocation_counter::measure(sample).bytes_total, 0);
+                let mut step = |from, to| {
+                    plan.sample_events(advance(from, to - from), &mut ws)
+                        .unwrap()
+                        .to_vec()
+                };
+                let nonlinear = matches!(warp, Some(crate::curve::Interpolation::Easing(_)));
+                for (a, b, c) in [(0, 1, 2), (2, 1, 0), (0, 6, 13), (13, 6, 0)] {
+                    let whole = step(a, c);
+                    if !nonlinear || b == 6 {
+                        assert_ne!(whole, []);
+                    }
+                    let mut split = step(a, b);
+                    split.extend(step(b, c));
+                    assert_eq!(
+                        whole, split,
+                        "rates={rates:?} loop={mode:?} warp={warp:?} step={a},{b},{c}"
+                    );
+                }
+                if !nonlinear && rates[0] == 3 {
+                    let first = step(0, 1);
+                    assert_eq!(first.len(), 2);
+                    assert!(
+                        first.iter().all(|h| h.event.timeline_time == t(1)
+                            && event_tick(h.event.kind) == Tick(1))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_slots_and_path_selectors_preserve_bits_without_allocating() {
+    let mut root = doc(1, 10);
+    let mut a = doc(2, 10);
+    let mut b = doc(3, 10);
+    let ta = scalar(&mut a, None, 11.0);
+    let tb = scalar(&mut b, None, 22.0);
+    assert_eq!(ta, tb);
+    add_events(&mut a, &[0, 1, 2]);
+    add_events(&mut b, &[0, 1, 2]);
+    let mut paths = Vec::new();
+    let mut roots = Vec::new();
+    for payload in [SEQUENCE, PayloadId(43), SEQUENCE] {
+        let rt = track(&mut root);
+        roots.push(rt);
+        let mut c = clip(0, 20, 0);
+        c.payload = payload;
+        c.set_legacy_fade_in(Tick(11)).unwrap();
+        paths.push(root.add_clip(rt, c).unwrap());
+    }
+    let refs = [
+        (root.doc_id(), SEQUENCE, &a),
+        (root.doc_id(), PayloadId(43), &b),
+    ];
+    let resolver = Resolver(&refs);
+    let bindings = [
+        LogicalSubSequenceBinding {
+            instance: InstanceSelector::InstancePath(alloc::vec![paths[0]]),
+            channel: ChannelSelector::ScopedTrack {
+                doc: a.doc_id(),
+                track: ta,
+            },
+            output_slot: 0,
+        },
+        LogicalSubSequenceBinding {
+            instance: InstanceSelector::Asset(SubSequenceRef {
+                scope_doc_id: root.doc_id(),
+                target_key: PayloadId(43),
+            }),
+            channel: ChannelSelector::LegacyTrack(tb),
+            output_slot: 1,
+        },
+    ];
+    let budgets = SubSequenceBudgets {
+        max_hits: 16,
+        ..SubSequenceBudgets::default()
+    };
+    let plan = CompiledSubSequencePlan::compile(
+        &root,
+        &resolver,
+        &roots,
+        &bindings,
+        EvalPolicy::playback(),
+        budgets,
+    )
+    .unwrap();
+    let mut workspace = plan.workspace().unwrap();
+    let base = [0.0, 0.0, 3.0, -0.0, f64::from_bits(0x7ff8_0000_0000_0001)];
+    let mut out = [0.0; 5];
+    let mut run = || {
+        plan.evaluate_curves(t(2), &base, &mut out, &mut workspace)
+            .unwrap();
+        assert_eq!(
+            out.map(f64::to_bits),
+            [2.0, 4.0, 3.0, -0.0, base[4]].map(f64::to_bits)
+        );
+        let hits = plan.sample_events(advance(0, 2), &mut workspace).unwrap();
+        assert_eq!(hits.len(), 6);
+        assert_eq!(hits[0].instance_path.clips(), [paths[0]]);
+        assert_eq!(hits[2].instance_path.clips(), [paths[2]]);
+        assert_ne!(hits[0].instance_path, hits[2].instance_path);
+    };
+    run();
+    let allocation = allocation_counter::measure(|| {
+        for _ in 0..20 {
+            run();
+        }
+    });
+    assert_eq!(allocation.bytes_total, 0);
+    let cold = EvalInterval {
+        include_start_closed: true,
+        ..advance(0, 1)
+    };
+    assert_eq!(plan.sample_events(cold, &mut workspace).unwrap().len(), 6);
+    let skip = EvalPolicy {
+        zero_weight_events: ZeroWeightEventPolicy::SkipZeroGain,
+        ..EvalPolicy::playback()
+    };
+    let filtered =
+        CompiledSubSequencePlan::compile(&root, &resolver, &roots, &bindings, skip, budgets)
+            .unwrap();
+    assert_eq!(
+        filtered.sample_events(cold, &mut workspace).unwrap().len(),
+        3
+    );
+    let mut small = crate::eval::subsequence::SubSequenceWorkspace::new(SubSequenceBudgets {
+        max_hits: 1,
+        ..budgets
+    })
+    .unwrap();
+    assert!(matches!(
+        plan.sample_events(cold, &mut small),
+        Err(CoreError::CapacityExceeded { .. })
+    ));
+    assert_eq!(plan.sample_events(advance(4, 1), &mut small).unwrap(), []);
+}
+#[test]
+fn compiled_target_bindings_obey_ancestor_filters_solo_and_budgets() {
+    use crate::eval::LockEvalBehavior;
+    use crate::id::{BindingSlotId, ChannelPathId};
+    use crate::model::{TargetBinding, TrackFlags, TrackProperties};
+    let mut root = doc(10, 6);
+    let rt = track(&mut root);
+    root.add_clip(rt, clip(0, 5, 0)).unwrap();
+    let mut child = doc(11, 6);
+    let group = child.add_track(None, TrackKind::Group).unwrap();
+    let solo = scalar(&mut child, Some(group), 5.0);
+    let other = scalar(&mut child, None, 9.0);
+    let muted = scalar(&mut child, None, 12.0);
+    let target = TargetBinding {
+        slot: BindingSlotId(77),
+        channel: ChannelPathId(12),
+    };
+    super::flags(&mut child, group, TrackFlags::SOLO | TrackFlags::LOCKED);
+    for (id, flags) in [
+        (solo, TrackFlags::default()),
+        (other, TrackFlags::default()),
+        (muted, TrackFlags::MUTE),
+    ] {
+        child
+            .set_track_properties(
+                id,
+                TrackProperties {
+                    binding: Some(target),
+                    flags,
+                    ..TrackProperties::default()
+                },
+            )
+            .unwrap();
+    }
+    let bindings = [LogicalSubSequenceBinding {
+        instance: InstanceSelector::AnyInstance,
+        channel: ChannelSelector::TargetBinding(target),
+        output_slot: 0,
+    }];
+    let refs = [(root.doc_id(), SEQUENCE, &child)];
+    let resolver = Resolver(&refs);
+    let budgets = SubSequenceBudgets {
+        max_hits: 0,
+        ..SubSequenceBudgets::default()
+    };
+    let compile = |policy, budgets| {
+        CompiledSubSequencePlan::compile(&root, &resolver, &[rt], &bindings, policy, budgets)
+    };
+    let locked = EvalPolicy {
+        lock: LockEvalBehavior::SelfAndAncestors,
+        ..EvalPolicy::playback()
+    };
+    for (policy, value) in [
+        (EvalPolicy::playback(), 5.0_f64),
+        (locked, 9.0),
+        (EvalPolicy::raw(), 12.0),
+    ] {
+        let plan = compile(policy, budgets).unwrap();
+        let mut out = [0.0];
+        plan.evaluate_curves(t(1), &[3.0], &mut out, &mut plan.workspace().unwrap())
+            .unwrap();
+        assert_eq!(out[0].to_bits(), value.to_bits());
+    }
+    for tight in [
+        SubSequenceBudgets {
+            max_instances: 1,
+            ..budgets
+        },
+        SubSequenceBudgets {
+            max_instructions: 1,
+            ..budgets
+        },
+    ] {
+        assert!(matches!(
+            compile(EvalPolicy::raw(), tight),
+            Err(CoreError::CapacityExceeded { .. })
+        ));
+    }
+    let plan = compile(
+        EvalPolicy::raw(),
+        SubSequenceBudgets {
+            max_nodes: 1,
+            ..budgets
+        },
+    )
+    .unwrap();
+    let mut out = [0.0];
+    assert!(matches!(
+        plan.evaluate_curves(t(1), &[3.0], &mut out, &mut plan.workspace().unwrap()),
+        Err(CoreError::CapacityExceeded { .. })
+    ));
+    assert_eq!(out[0].to_bits(), 3.0_f64.to_bits());
+}
+
+#[test]
+fn exact_order_precedes_quantization_and_checked_overflow() {
+    let mut root = doc(10, 1);
+    let mut slower = doc(11, 1_i64 << 60);
+    let mut faster = doc(12, (1_i64 << 60) + 1);
+    let mut tracks = Vec::new();
+    // Both events project into the same Q64.64 bucket. The faster child
+    // must win even though the slower child is discovered first.
+    for key in [SEQUENCE, PayloadId(43)] {
+        let rt = track(&mut root);
+        tracks.push(rt);
+        let mut c = clip(0, 1, 0);
+        c.payload = key;
+        c.time_warp = ClipTimeWarp::Linear(32.0);
+        root.add_clip(rt, c).unwrap();
+    }
+    add_events(&mut slower, &[1]);
+    add_events(&mut faster, &[1]);
+    let refs = [
+        (root.doc_id(), SEQUENCE, &slower),
+        (root.doc_id(), PayloadId(43), &faster),
+    ];
+    let resolver = Resolver(&refs);
+    let plan = CompiledSubSequencePlan::compile(
+        &root,
+        &resolver,
+        &tracks,
+        &[],
+        EvalPolicy::playback(),
+        SubSequenceBudgets::default(),
+    )
+    .unwrap();
+    let mut ws = plan.workspace().unwrap();
+    for (start, delta, expected) in [
+        (0, 1, [faster.doc_id(), slower.doc_id()]),
+        (1, -1, [slower.doc_id(), faster.doc_id()]),
+    ] {
+        let interval = EvalInterval {
+            start: TickReal(start),
+            delta: TickReal(delta),
+            ..EvalInterval::default()
+        };
+        let hits = plan.sample_events(interval, &mut ws).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].event.timeline_time, hits[1].event.timeline_time);
+        assert_eq!([hits[0].doc_id, hits[1].doc_id], expected);
+    }
+    assert_eq!(
+        plan.sample_events(advance(0, 1), &mut ws),
         Err(CoreError::ArithmeticOverflow)
     );
 }

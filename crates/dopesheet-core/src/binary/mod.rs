@@ -24,7 +24,19 @@ use crate::model::TimelineDoc;
 pub const DSBIN_MAGIC: [u8; 4] = *b"DSBT";
 
 /// Current `.dsbin` wire format version.
-pub const DSBIN_VERSION: u16 = 1;
+pub const DSBIN_VERSION: u16 = 2;
+
+// Core starts with a presence mask, then the v1 field order excluding
+// legacy fade durations and transition curves. Each companion section
+// has one generational owner + value per live entry, in Core order.
+const CORE: u16 = 1;
+const FADES: u16 = 2;
+const TRANSITIONS: u16 = 3;
+const COMPOSITION: u16 = 4;
+const REQUIRED: u16 = 1;
+const HAS_FADES: u8 = 1;
+const HAS_TRANSITIONS: u8 = 2;
+const HAS_COMPOSITION: u8 = 4;
 
 /// Fixed byte length of the `.dsbin` envelope header.
 pub const DSBIN_HEADER_LEN: usize = 16;
@@ -64,6 +76,14 @@ pub struct DecodeLimits {
 }
 
 impl DecodeLimits {
+    /// Empty sections also consume work. Keep the host limits layout
+    /// compatible with the C and wasm adapters.
+    pub fn max_sections(&self) -> usize {
+        (self.max_input_bytes / 8)
+            .min(1024)
+            .min(usize::try_from(self.max_validation_work_units).unwrap_or(usize::MAX))
+    }
+
     /// Applies both budgets. A zero limit never grants any capacity.
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
@@ -110,7 +130,7 @@ pub fn inspect_header(bytes: &[u8]) -> Result<DsbinHeader> {
         return Err(CoreError::InvariantViolation("invalid dsbin magic"));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != DSBIN_VERSION {
+    if !matches!(version, 1 | DSBIN_VERSION) {
         return Err(CoreError::InvariantViolation("unsupported dsbin version"));
     }
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
@@ -139,7 +159,7 @@ pub fn inspect_header(bytes: &[u8]) -> Result<DsbinHeader> {
     })
 }
 
-/// Encodes a canonical [`TimelineDoc`] into a newly allocated `.dsbin` v1 byte buffer.
+/// Encodes a canonical [`TimelineDoc`] into a newly allocated `.dsbin` v2 byte buffer.
 pub fn encode_doc(doc: &TimelineDoc) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     encode_doc_into(doc, &mut out)?;
@@ -148,15 +168,23 @@ pub fn encode_doc(doc: &TimelineDoc) -> Result<Vec<u8>> {
 
 /// Encodes a canonical [`TimelineDoc`] into a caller-provided reusable buffer (cleared first).
 pub fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()> {
-    encode::encode_doc_into(doc, out)
+    encode::encode_doc_into(doc, out, DSBIN_VERSION)
 }
 
-/// Decodes and validates a `.dsbin` v1 byte slice using [`DecodeLimits::default()`].
+/// Emits a v1 archive only if migrating it back preserves the entire document.
+pub fn encode_doc_v1_compatible(doc: &TimelineDoc) -> Result<Vec<u8>> {
+    doc.validate_legacy_envelopes()?;
+    let mut out = Vec::new();
+    encode::encode_doc_into(doc, &mut out, 1)?;
+    Ok(out)
+}
+
+/// Decodes and validates a `.dsbin` v1 or v2 byte slice using [`DecodeLimits::default()`].
 pub fn decode_doc(bytes: &[u8]) -> Result<TimelineDoc> {
     decode_doc_with_limits(bytes, DecodeLimits::default())
 }
 
-/// Decodes and validates a `.dsbin` v1 byte slice under explicit host [`DecodeLimits`].
+/// Decodes and validates a `.dsbin` v1 or v2 byte slice under explicit host [`DecodeLimits`].
 ///
 /// Fails atomically before returning any document when input framing, CRC-32, resource limits,
 /// or canonical document invariants are violated.
