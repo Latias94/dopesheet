@@ -7,8 +7,8 @@ use crate::curve::{
 use crate::error::{CoreError, Result};
 use crate::id::SlotKey;
 use crate::model::dto::{
-    ArenaDto, CurveTrackDto, DiscreteTrackDto, LegacyClipDto, LegacyTransitionDto, QuatTrackDto,
-    TimebaseDto, TimelineDocDto, TrackDto, TrackKindDto,
+    ArenaDto, ClipDtoV2, CurveTrackDto, DiscreteTrackDto, QuatTrackDto, TimebaseDto,
+    TimelineDocDto, TrackDto, TrackKindDto, TransitionDtoV2,
 };
 use crate::model::{
     ChannelGroup, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, Marker, TargetBinding,
@@ -16,15 +16,38 @@ use crate::model::{
 };
 use crate::time::{TempoCurve, TempoPoint, Tick, TickRange, TimeSigChange};
 
-use super::{DSBIN_HEADER_LEN, DSBIN_MAGIC, DSBIN_VERSION, crc32};
+use super::{
+    COMPOSITION, CORE, DSBIN_HEADER_LEN, DSBIN_MAGIC, FADES, HAS_COMPOSITION, HAS_FADES,
+    HAS_TRANSITIONS, REQUIRED, TRANSITIONS, crc32,
+};
+use crate::model::{FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection};
 
-pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()> {
-    doc.validate_legacy_envelopes()?;
+pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>, version: u16) -> Result<()> {
+    let legacy = version == 1;
     let dto = TimelineDocDto::from(doc);
     out.clear();
     out.resize(DSBIN_HEADER_LEN, 0);
 
     let mut w = Writer { out };
+    let mut mask = 0;
+    if !dto.clips.live.is_empty() {
+        mask |= HAS_FADES;
+    }
+    if !dto.transitions.live.is_empty() {
+        mask |= HAS_TRANSITIONS;
+    }
+    if doc.layer_order_policy() != LayerOrderPolicy::TrackTreePreorder
+        || doc.layer_stack_direction() != LayerStackDirection::TopDown
+    {
+        mask |= HAS_COMPOSITION;
+    }
+    let core = if legacy {
+        None
+    } else {
+        let start = w.begin(CORE);
+        w.write_u8(mask);
+        Some(start)
+    };
     w.write_u64(dto.doc_id.0);
     w.write_u64(dto.history_head.0);
     w.write_u64(dto.publish_rev);
@@ -34,11 +57,11 @@ pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()
     write_arena(&mut w, &dto.tracks, write_track)?;
     write_slot_slice(&mut w, &dto.root_tracks)?;
     write_arena(&mut w, &dto.clips, |w, clip| {
-        write_clip(w, clip);
+        write_clip(w, clip, legacy);
         Ok(())
     })?;
     write_arena(&mut w, &dto.transitions, |w, edge| {
-        write_transition(w, edge);
+        write_transition(w, edge, legacy);
         Ok(())
     })?;
     write_arena(&mut w, &dto.markers, write_marker)?;
@@ -50,12 +73,52 @@ pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()
         Ok(())
     })?;
 
+    if let Some(start) = core {
+        w.finish(start)?;
+        if mask & HAS_FADES != 0 {
+            let start = w.begin(FADES);
+            w.write_len(dto.clips.live.len())?;
+            for (id, clip) in &dto.clips.live {
+                w.write_slot(*id);
+                let fades = clip.fades.expect("canonical clip");
+                for fade in [fades.incoming, fades.outgoing] {
+                    w.write_bool(fade.is_some());
+                    if let Some(fade) = fade {
+                        w.envelope(fade);
+                    }
+                }
+            }
+            w.finish(start)?;
+        }
+        if mask & HAS_TRANSITIONS != 0 {
+            let start = w.begin(TRANSITIONS);
+            w.write_len(dto.transitions.live.len())?;
+            for (id, edge) in &dto.transitions.live {
+                w.write_slot(*id);
+                let envelope = edge.envelope.expect("canonical transition");
+                w.envelope(envelope.phase);
+                w.write_slot(envelope.rising_clip);
+            }
+            w.finish(start)?;
+        }
+        if mask & HAS_COMPOSITION != 0 {
+            let start = w.begin(COMPOSITION);
+            w.write_u8(match doc.layer_order_policy() {
+                LayerOrderPolicy::TrackTreePreorder => 0,
+                LayerOrderPolicy::Explicit => 1,
+                LayerOrderPolicy::LegacySlotOrder => 2,
+            });
+            w.write_bool(doc.layer_stack_direction() == LayerStackDirection::BottomUp);
+            write_slot_slice(&mut w, doc.explicit_layer_order())?;
+            w.finish(start)?;
+        }
+    }
     let payload_len = out.len() - DSBIN_HEADER_LEN;
     let payload_len_u32 = u32::try_from(payload_len).map_err(|_| CoreError::ArithmeticOverflow)?;
     let checksum = crc32::crc32(&out[DSBIN_HEADER_LEN..]);
 
     out[0..4].copy_from_slice(&DSBIN_MAGIC);
-    out[4..6].copy_from_slice(&DSBIN_VERSION.to_le_bytes());
+    out[4..6].copy_from_slice(&version.to_le_bytes());
     out[6..8].copy_from_slice(&0u16.to_le_bytes());
     out[8..12].copy_from_slice(&payload_len_u32.to_le_bytes());
     out[12..16].copy_from_slice(&checksum.to_le_bytes());
@@ -67,6 +130,37 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    fn begin(&mut self, tag: u16) -> usize {
+        self.write_u16(tag);
+        self.write_u16(REQUIRED);
+        self.write_u32(0);
+        self.out.len()
+    }
+    fn finish(&mut self, start: usize) -> Result<()> {
+        let len =
+            u32::try_from(self.out.len() - start).map_err(|_| CoreError::ArithmeticOverflow)?;
+        self.out[start - 4..start].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+    fn envelope(&mut self, fade: FadeEnvelope) {
+        self.write_i64(fade.start.0);
+        self.write_i64(fade.duration.0);
+        match fade.curve {
+            FadeCurve::Linear => self.write_u8(0),
+            FadeCurve::SmoothStep => self.write_u8(1),
+            FadeCurve::CubicBezier { x1, y1, x2, y2 } => {
+                self.write_u8(2);
+                for v in [x1, y1, x2, y2] {
+                    self.write_f64(v);
+                }
+            }
+            FadeCurve::Exponential { exponent } => {
+                self.write_u8(3);
+                self.write_f64(exponent);
+            }
+        }
+    }
+
     #[inline]
     fn write_u8(&mut self, v: u8) {
         self.out.push(v);
@@ -513,7 +607,7 @@ fn write_discrete_track(w: &mut Writer<'_>, discrete: &DiscreteTrackDto) -> Resu
     write_high_water(w, &discrete.key_high_water)
 }
 
-fn write_clip(w: &mut Writer<'_>, clip: &LegacyClipDto) {
+fn write_clip(w: &mut Writer<'_>, clip: &ClipDtoV2, legacy: bool) {
     w.write_slot(clip.id);
     w.write_i64(clip.start.0);
     w.write_i64(clip.duration.0);
@@ -537,8 +631,11 @@ fn write_clip(w: &mut Writer<'_>, clip: &LegacyClipDto) {
             w.write_slot(curve_ref.track_id());
         }
     }
-    w.write_i64(clip.fade_in.0);
-    w.write_i64(clip.fade_out.0);
+    if legacy {
+        let fades = clip.fades.expect("validated v1 clip");
+        w.write_i64(fades.legacy_fade_in().0);
+        w.write_i64(fades.legacy_fade_out(clip.duration).0);
+    }
     match clip.link_group {
         None => w.write_u8(0),
         Some(group) => {
@@ -549,15 +646,24 @@ fn write_clip(w: &mut Writer<'_>, clip: &LegacyClipDto) {
     w.write_u64(clip.payload.0);
 }
 
-fn write_transition(w: &mut Writer<'_>, edge: &LegacyTransitionDto) {
+fn write_transition(w: &mut Writer<'_>, edge: &TransitionDtoV2, legacy: bool) {
     w.write_slot(edge.id);
     w.write_slot(edge.track);
     w.write_slot(edge.left_clip);
     w.write_slot(edge.right_clip);
-    w.write_u8(match edge.curve {
-        TransitionCurve::Linear => 0,
-        TransitionCurve::SmoothStep => 1,
-    });
+    if !legacy {
+        return;
+    }
+    w.write_u8(
+        match edge
+            .envelope
+            .and_then(|e| e.legacy_curve())
+            .expect("validated v1 transition")
+        {
+            TransitionCurve::Linear => 0,
+            TransitionCurve::SmoothStep => 1,
+        },
+    );
 }
 
 fn write_marker(w: &mut Writer<'_>, marker: &Marker) -> Result<()> {

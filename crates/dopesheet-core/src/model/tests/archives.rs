@@ -325,3 +325,130 @@ fn v02_archive_roundtrip_preserves_modifier_loop_and_hermite_schema() {
     };
     assert!(TimelineDoc::try_from(malformed).is_err());
 }
+#[test]
+fn legacy_schema_rejects_mixed_fields_and_unknown_versions() {
+    let original: Value = serde_json::from_str(include_str!("fixtures/v0.1.json")).unwrap();
+    let doc: TimelineDoc = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(doc.layer_order_policy(), LayerOrderPolicy::LegacySlotOrder);
+    for (key, value) in [
+        ("schema_version", json!(1)),
+        ("schema_version", json!(3)),
+        ("schema_version", Value::Null),
+        ("layer_order_policy", json!("TrackTreePreorder")),
+        ("layer_stack_direction", json!("BottomUp")),
+        ("explicit_layer_order", json!([])),
+    ] {
+        let mut bad = original.clone();
+        bad[key] = value;
+        assert!(serde_json::from_value::<TimelineDoc>(bad).is_err());
+    }
+    let mut mixed = original;
+    mixed["clips"]["live"][0][1]["fades"] = json!({"incoming":null,"outgoing":null});
+    assert!(serde_json::from_value::<TimelineDoc>(mixed).is_err());
+    let mut v2 = serde_json::to_value(&doc).unwrap();
+    assert_eq!(v2["schema_version"], 2);
+    assert!(v2["clips"]["live"][0][1].get("fade_in").is_none());
+    v2["clips"]["live"][0][1]["fade_in"] = json!(1);
+    assert!(serde_json::from_value::<TimelineDoc>(v2).is_err());
+}
+
+#[test]
+fn v2_directed_transition_and_layer_order_survive_json() {
+    use crate::model::{FadeCurve, FadeEnvelope, LayerStackDirection};
+    let mut doc = TimelineDoc::new(DocId(3));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let phase = FadeEnvelope {
+        start: Tick(-20),
+        duration: Tick(45),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    };
+    let mut left = clip(0, 100);
+    left.fades.incoming = Some(phase);
+    let a = doc.add_clip(track, left).unwrap();
+    let b = doc.add_clip(track, clip(80, 180)).unwrap();
+    let edge = doc.crossfade(track, a, b).unwrap().id;
+    let envelope = TransitionEnvelope {
+        phase,
+        rising_clip: a,
+    };
+    doc.set_transition_envelope(edge, envelope).unwrap();
+    doc.set_explicit_layer_order(vec![group, track]).unwrap();
+    doc.set_layer_stack_direction(LayerStackDirection::BottomUp)
+        .unwrap();
+    let json = serde_json::to_string(&doc).unwrap();
+    let restored: TimelineDoc = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.transition(edge).unwrap().envelope, envelope);
+    assert_eq!(restored.clip(a).unwrap().fades.incoming, Some(phase));
+    assert_eq!(restored.explicit_layer_order(), [group, track]);
+    assert_eq!(
+        restored.layer_stack_direction(),
+        LayerStackDirection::BottomUp
+    );
+    #[cfg(feature = "binary")]
+    {
+        let bounded =
+            TimelineDoc::from_json_str_with_limits(&json, &crate::binary::DecodeLimits::default())
+                .unwrap();
+        assert_eq!(serde_json::to_string(&bounded).unwrap(), json);
+    }
+    let value = serde_json::to_value(&doc).unwrap();
+    let mut mixed = value.clone();
+    mixed["transitions"]["live"][0][1]["curve"] = json!("Linear");
+    assert!(serde_json::from_value::<TimelineDoc>(mixed).is_err());
+    let mut bad = value.clone();
+    bad["transitions"]["live"][0][1]["envelope"]["rising_clip"]["generation"] = json!(999);
+    assert!(serde_json::from_value::<TimelineDoc>(bad).is_err());
+    let mut duplicate = value;
+    duplicate["explicit_layer_order"][1] = json!(group);
+    assert!(serde_json::from_value::<TimelineDoc>(duplicate).is_err());
+}
+
+#[cfg(feature = "binary")]
+#[test]
+fn bounded_json_applies_raw_and_canonical_limits() {
+    use crate::binary::DecodeLimits;
+    let fixture = include_bytes!("fixtures/v0.1.json");
+    let limits = DecodeLimits::default();
+    let migrated = TimelineDoc::from_json_slice_with_limits(fixture, &limits).unwrap();
+    let v2 = serde_json::to_string(&migrated).unwrap();
+    let restored = TimelineDoc::from_json_str_with_limits(&v2, &limits).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), v2);
+    for tight in [
+        DecodeLimits {
+            max_input_bytes: fixture.len() - 1,
+            ..limits
+        },
+        DecodeLimits {
+            max_peak_memory_bytes: 64,
+            ..limits
+        },
+        DecodeLimits {
+            max_total_clips: 0,
+            ..limits
+        },
+        DecodeLimits {
+            max_tracks: 3,
+            ..limits
+        },
+        DecodeLimits {
+            max_total_keys: 0,
+            ..limits
+        },
+        DecodeLimits {
+            max_validation_work_units: 1,
+            ..limits
+        },
+    ] {
+        assert!(matches!(
+            TimelineDoc::from_json_slice_with_limits(fixture, &tight),
+            Err(CoreError::CapacityExceeded { .. })
+        ));
+    }
+    assert!(TimelineDoc::from_json_str_with_limits(&(v2 + "{}"), &limits).is_err());
+}

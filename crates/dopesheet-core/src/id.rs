@@ -270,6 +270,67 @@ pub struct SubSequenceBinding {
     pub output_slot: usize,
 }
 
+/// Match a reference in its parent scope or one exact root-relative clip path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InstanceSelector {
+    Asset(SubSequenceRef),
+    InstancePath(Vec<ClipId>),
+    AnyInstance,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ChannelSelector {
+    TargetBinding(crate::model::TargetBinding),
+    ScopedTrack { doc: DocId, track: TrackId },
+    LegacyTrack(TrackId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LogicalSubSequenceBinding {
+    pub instance: InstanceSelector,
+    pub channel: ChannelSelector,
+    pub output_slot: usize,
+}
+
+impl From<SubSequenceBinding> for LogicalSubSequenceBinding {
+    fn from(binding: SubSequenceBinding) -> Self {
+        Self {
+            instance: InstanceSelector::AnyInstance,
+            channel: ChannelSelector::LegacyTrack(binding.child_track),
+            output_slot: binding.output_slot,
+        }
+    }
+}
+
+/// Full generational path. Identity survives recompilation and sibling reordering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct InstancePathId {
+    pub root: DocId,
+    clips: [ClipId; 16],
+    depth: u8,
+}
+
+impl InstancePathId {
+    pub(crate) fn new(root: DocId) -> Self {
+        Self {
+            root,
+            clips: [ClipId::from_raw(0, 0); 16],
+            depth: 0,
+        }
+    }
+    pub(crate) fn child(mut self, clip: ClipId) -> Self {
+        self.clips[usize::from(self.depth)] = clip;
+        self.depth += 1;
+        self
+    }
+    pub fn clips(&self) -> &[ClipId] {
+        &self.clips[..usize::from(self.depth)]
+    }
+}
+
 /// Limits recursive sequence evaluation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

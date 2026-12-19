@@ -393,7 +393,7 @@ fn hostile_framing_crc_and_limit_checks_fail_atomically() {
 
     // Unsupported version.
     let mut bad_ver = valid.clone();
-    bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+    bad_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
     assert!(matches!(
         decode_doc(&bad_ver),
         Err(CoreError::InvariantViolation(_))
@@ -612,5 +612,205 @@ proptest! {
         prop_assert_eq!(a.intersect(a), a);
         prop_assert_eq!(a.intersect(zero), zero);
         prop_assert_eq!(a.intersect(b).intersect(c), a.intersect(b.intersect(c)));
+    }
+}
+
+#[test]
+fn frozen_v1_archive_migrates_and_reencodes_exactly() {
+    // v1 empty document, DocId 42, default tempo and meter.
+    const GOLDEN: &[u8] = &[
+        68, 83, 66, 84, 1, 0, 0, 0, 162, 0, 0, 0, 171, 16, 167, 157, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 154, 14, 42, 0, 0, 0,
+        0, 60, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 94, 64,
+        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ];
+    let doc = decode_doc(GOLDEN).unwrap();
+    assert_eq!(
+        doc.layer_order_policy(),
+        crate::LayerOrderPolicy::LegacySlotOrder
+    );
+    assert_eq!(super::encode_doc_v1_compatible(&doc).unwrap(), GOLDEN);
+    let migrated = decode_doc(&encode_doc(&doc).unwrap()).unwrap();
+    assert_eq!(super::encode_doc_v1_compatible(&migrated).unwrap(), GOLDEN);
+    assert!(super::encode_doc_v1_compatible(&TimelineDoc::new(DocId(42))).is_err());
+}
+fn reframe(mut bytes: Vec<u8>) -> Vec<u8> {
+    let len = (bytes.len() - DSBIN_HEADER_LEN) as u32;
+    bytes[8..12].copy_from_slice(&len.to_le_bytes());
+    let crc = super::crc32::crc32(&bytes[DSBIN_HEADER_LEN..]);
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn tagged_sections_are_bounded_exact_and_never_downgrade() {
+    let doc = TimelineDoc::new(DocId(3));
+    let bytes = encode_doc(&doc).unwrap();
+    let header = &bytes[..16];
+    let core = &bytes[16..];
+    let optional = [99, 0, 0, 0, 2, 0, 0, 0, 7, 8];
+    let mut required = optional;
+    required[2] = 1;
+    let extra = reframe([header, &optional, core].concat());
+    let restored = decode_doc(&extra).unwrap();
+    assert_eq!(encode_doc(&restored).unwrap(), bytes);
+    for payload in [
+        optional.to_vec(),
+        [core, core].concat(),
+        [core, &required].concat(),
+        [core, &[0]].concat(),
+    ] {
+        assert!(decode_doc(&reframe([header, &payload].concat())).is_err());
+    }
+    for (offset, delta) in [(18, 1), (18, 2), (20, 1), (20, 255), (24, 4)] {
+        let mut bad = bytes.clone();
+        bad[offset] = bad[offset].wrapping_add(delta);
+        assert!(decode_doc(&reframe(bad)).is_err());
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    trailing[20] += 1;
+    assert!(decode_doc(&reframe(trailing)).is_err());
+    let limits = DecodeLimits {
+        max_validation_work_units: 4,
+        ..DecodeLimits::default()
+    };
+    assert!(decode_doc_with_limits(&extra, limits).is_err());
+    let empty = [99, 0, 0, 0, 0, 0, 0, 0];
+    let flooded = reframe([bytes.as_slice(), &empty.repeat(1024)].concat());
+    assert!(matches!(
+        decode_doc(&flooded),
+        Err(CoreError::CapacityExceeded { .. })
+    ));
+    let mut legacy = doc;
+    legacy
+        .set_layer_order_policy(crate::LayerOrderPolicy::LegacySlotOrder)
+        .unwrap();
+    let mut mislabeled = super::encode_doc_v1_compatible(&legacy).unwrap();
+    mislabeled[4] = 2;
+    assert!(decode_doc(&mislabeled).is_err());
+}
+
+#[test]
+fn all_envelope_domains_and_explicit_composition_round_trip() {
+    use crate::model::{
+        ClipFades, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
+        TransitionEnvelope,
+    };
+    let mut doc = TimelineDoc::new(DocId(88));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut add = |start| {
+        doc.add_clip(
+            track,
+            Clip::new(
+                TickRange::try_new(Tick(start), Tick(100)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(9),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let a = add(0);
+    let b = add(60);
+    let edge = doc.crossfade(track, a, b).unwrap().id;
+    doc.set_layer_order_policy(LayerOrderPolicy::LegacySlotOrder)
+        .unwrap();
+    let legacy = super::encode_doc_v1_compatible(&doc).unwrap();
+    let restored = decode_doc(&legacy).unwrap();
+    assert_eq!(
+        restored.transition(edge).unwrap().envelope,
+        doc.transition(edge).unwrap().envelope
+    );
+    let fade = |curve| FadeEnvelope {
+        start: Tick(-8),
+        duration: Tick(110),
+        curve,
+    };
+    let envelope = TransitionEnvelope {
+        phase: fade(FadeCurve::SmoothStep),
+        rising_clip: a,
+    };
+    doc.set_transition_envelope(edge, envelope).unwrap();
+    assert!(super::encode_doc_v1_compatible(&doc).is_err());
+    for (id, incoming, outgoing) in [
+        (a, FadeCurve::Linear, FadeCurve::SmoothStep),
+        (
+            b,
+            FadeCurve::CubicBezier {
+                x1: 0.1,
+                y1: 0.4,
+                x2: 0.7,
+                y2: 0.9,
+            },
+            FadeCurve::Exponential { exponent: 2.5 },
+        ),
+    ] {
+        let mut clip = doc.clip(id).unwrap().clone();
+        clip.fades = ClipFades {
+            incoming: Some(fade(incoming)),
+            outgoing: Some(fade(outgoing)),
+        };
+        doc.replace_clip(track, id, clip).unwrap();
+    }
+    assert!(super::encode_doc_v1_compatible(&doc).is_err());
+    doc.set_explicit_layer_order(vec![group, track]).unwrap();
+    doc.set_layer_stack_direction(LayerStackDirection::BottomUp)
+        .unwrap();
+    let bytes = encode_doc(&doc).unwrap();
+    let decoded = decode_doc(&bytes).unwrap();
+    assert_eq!(decoded.layer_order_policy(), LayerOrderPolicy::Explicit);
+    assert_eq!(
+        decoded.layer_stack_direction(),
+        LayerStackDirection::BottomUp
+    );
+    assert_eq!(decoded.explicit_layer_order(), [group, track]);
+    assert_eq!(decoded.transition(edge).unwrap().envelope, envelope);
+    for id in [a, b] {
+        assert_eq!(decoded.clip(id).unwrap().fades, doc.clip(id).unwrap().fades);
+    }
+    assert_eq!(encode_doc(&decoded).unwrap(), bytes);
+    let mut offset = 16;
+    while offset < bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start = offset + 8;
+        let end = start + len;
+        let mut duplicate = bytes.clone();
+        duplicate.extend_from_slice(&bytes[offset..end]);
+        assert!(decode_doc(&reframe(duplicate)).is_err());
+        let mut missing = bytes.clone();
+        missing.drain(offset..end);
+        assert!(decode_doc(&reframe(missing)).is_err());
+        match bytes[offset] {
+            2 | 3 => {
+                let mut stale = bytes.clone();
+                stale[start + 8] ^= 1;
+                assert!(decode_doc(&reframe(stale)).is_err());
+                let mut bad = bytes.clone();
+                if bytes[offset] == 3 {
+                    bad[end - 1] ^= 1;
+                } else {
+                    bad[end - 8..end].copy_from_slice(&f64::NAN.to_le_bytes());
+                }
+                assert!(decode_doc(&reframe(bad)).is_err());
+            }
+            4 => {
+                let mut bad = bytes.clone();
+                bad.copy_within(end - 8..end, end - 16);
+                assert!(decode_doc(&reframe(bad)).is_err());
+            }
+            _ => {}
+        }
+        offset = end;
     }
 }
