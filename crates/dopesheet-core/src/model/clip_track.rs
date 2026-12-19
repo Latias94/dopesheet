@@ -154,6 +154,35 @@ impl Clip {
         Ok(())
     }
 
+    /// Resize a fade while preserving its curve and phase. An aligned outgoing
+    /// fade stays anchored to the tail. A zero duration removes the fade.
+    pub fn set_fade_duration(&mut self, incoming: bool, duration: Tick) -> Result<()> {
+        let slot = if incoming {
+            &mut self.fades.incoming
+        } else {
+            &mut self.fades.outgoing
+        };
+        if duration == Tick::ZERO {
+            *slot = None;
+            return Ok(());
+        }
+        let mut fade = slot.unwrap_or(crate::FadeEnvelope {
+            start: if incoming { Tick::ZERO } else { self.duration },
+            duration: Tick::ZERO,
+            curve: crate::FadeCurve::Linear,
+        });
+        if !incoming && fade.start.checked_add(fade.duration) == Some(self.duration) {
+            fade.start = self
+                .duration
+                .checked_sub(duration)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+        }
+        fade.duration = duration;
+        fade.validate()?;
+        *slot = Some(fade);
+        Ok(())
+    }
+
     pub fn set_legacy_fade_in(&mut self, duration: Tick) -> Result<()> {
         self.fades.incoming =
             ClipFades::from_legacy_durations(self.duration, duration, Tick::ZERO)?.incoming;

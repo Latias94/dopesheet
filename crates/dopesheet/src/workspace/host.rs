@@ -28,6 +28,8 @@ const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
 pub struct TimelinePaneView {
     session: TimelineSession,
     snapshot: TimelineViewSnapshot,
+    graph_rows: Vec<VisibleTrackRow>,
+    graph_scroll: f32,
     consumed_publish_rev: u64,
     links: Option<(LinkGroupId, PaneLinkPolicy)>,
     last_link: Option<(SessionId, u64)>,
@@ -35,6 +37,15 @@ pub struct TimelinePaneView {
 }
 
 impl TimelinePaneView {
+    /// Graph-only snapshots omit sheet geometry. Keep their header rows per pane.
+    pub fn header_rows(&self) -> &[VisibleTrackRow] {
+        if self.session.viewport.pane_y_ranges().dopesheet.is_none() {
+            &self.graph_rows
+        } else {
+            &self.snapshot.visible_rows
+        }
+    }
+
     pub fn consumed_publish_rev(&self) -> u64 {
         self.consumed_publish_rev
     }
@@ -162,6 +173,10 @@ impl MultiViewHost {
         &self.history
     }
 
+    pub fn set_history_limits(&mut self, limits: crate::HistoryLimits) {
+        self.history.set_limits(limits);
+    }
+
     pub fn pane_ids(&self) -> impl ExactSizeIterator<Item = SessionId> + '_ {
         self.panes.keys().copied()
     }
@@ -219,6 +234,8 @@ impl MultiViewHost {
             TimelinePaneView {
                 session,
                 snapshot: TimelineViewSnapshot::default(),
+                graph_rows: Vec::new(),
+                graph_scroll: 0.,
                 consumed_publish_rev: self.doc.publish_rev(),
                 links: None,
                 last_link: None,
@@ -522,6 +539,17 @@ impl MultiViewHost {
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
         let pane = self.pane(id).ok_or(MISSING_PANE)?;
+        if let Some(cmd) = outcome.history_command {
+            self.ensure_editable(id)?;
+            let receipt = match cmd {
+                TimelineCommand::Undo => self.undo()?,
+                TimelineCommand::Redo => self.redo()?,
+                _ => return Err(CoreError::EditRejected("invalid history command")),
+            };
+            outcome.history_command = None;
+            outcome.changes.document_changed |= receipt.is_some();
+            return Ok(receipt);
+        }
         if outcome.commit_proposal.is_none() && outcome.nle_plan.is_none() {
             return Ok(None);
         }
@@ -767,13 +795,33 @@ impl MultiViewHost {
         if reset {
             pane.snapshot.clear();
         }
-        let layers = update_view_snapshot_with_changes(
+        let previous = pane.snapshot.view_stamp;
+        let mut layers = update_view_snapshot_with_changes(
             &mut self.doc,
             &pane.session,
             &mut pane.snapshot,
             self.publications.scopes(count),
         )?
         .layers;
+        // Graph scrolling affects only the outliner. Core also classifies row
+        // selection as a style change, so propagate it to packed header buffers.
+        let graph_only = pane.session.viewport.pane_y_ranges().dopesheet.is_none();
+        let scroll = pane.session.viewport.scroll_y_px;
+        let selection_changed = previous.map(|stamp| stamp.view.selection)
+            != pane.snapshot.view_stamp.map(|stamp| stamp.view.selection);
+        if graph_only && (layers.rows || scroll.to_bits() != pane.graph_scroll.to_bits()) {
+            pane.session
+                .project_track_rows(&self.doc, &mut pane.graph_rows)?;
+            pane.graph_scroll = scroll;
+            layers.rows = true;
+        } else if selection_changed && !layers.rows {
+            if graph_only {
+                for row in &mut pane.graph_rows {
+                    row.selected = pane.session.selection.tracks.contains(&row.track_id);
+                }
+            }
+            layers.rows = true;
+        }
         pane.consumed_publish_rev = self.doc.publish_rev();
         Ok((layers, &pane.snapshot))
     }

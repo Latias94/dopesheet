@@ -21,7 +21,7 @@ impl InstanceId {
         Self(next_identity(&NEXT).expect("document instance identities exhausted"))
     }
 
-    pub(crate) const fn as_u64(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
     }
 }

@@ -39,6 +39,7 @@ use dopesheet::{
     CoreError, DocId, DopesheetWorkspace, FLICKS_PER_SECOND, FrameRate, HistoryHeadId, KeyId,
     PayloadId, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal, TrackId,
 };
+use dopesheet::{EditCapabilities, UpdatedLayers};
 use js_sys::{Float32Array, Uint8Array, Uint32Array};
 use wasm_bindgen::prelude::*;
 
@@ -58,13 +59,16 @@ const WAVE: CurveModifier = CurveModifier::Wave {
     range: None,
 };
 
+/// Rust alias for the studio exported to JavaScript as `WasmStudio`.
+pub use WasmStudio as DopesheetStudio;
+
 /// Single-view timeline editor and reusable snapshot bridge for JavaScript.
 #[derive(Debug)]
 #[wasm_bindgen]
 pub struct WasmStudio {
     workspace: DopesheetWorkspace,
     buffers: SnapshotBuffers,
-    row_scratch: Vec<VisibleTrackRow>,
+    dirty: UpdatedLayers,
     metrics: DocumentMetrics,
     initialization_error: Option<CoreError>,
     active_button: Option<(u8, PointerButton)>,
@@ -154,7 +158,7 @@ impl WasmStudio {
         Ok(())
     }
 
-    /// Button numbers follow `PointerEvent.button`. Alt-primary starts a pan.
+    /// Button numbers follow `PointerEvent.button`. Middle pans and Alt-primary retains its edit modifiers.
     pub fn pointer_down(
         &mut self,
         x: f32,
@@ -165,7 +169,7 @@ impl WasmStudio {
         alt: bool,
     ) -> Result<bool, JsValue> {
         let pointer_px = point(x, y)?;
-        let mapped = pointer_button(button, alt)?;
+        let mapped = pointer_button(button)?;
         if self.active_button.is_some() {
             return Ok(false);
         }
@@ -232,7 +236,7 @@ impl WasmStudio {
             .needs_redraw)
     }
 
-    /// Applies CSS-pixel wheel deltas. Shift anchors vertical zoom to the graph pane.
+    /// Applies CSS-pixel wheel deltas. Ctrl zooms time, Alt zooms graph values and Shift pans time.
     #[allow(clippy::too_many_arguments)]
     pub fn wheel(
         &mut self,
@@ -241,31 +245,15 @@ impl WasmStudio {
         dx: f32,
         dy: f32,
         shift: bool,
-        _ctrl: bool,
-        _alt: bool,
+        ctrl: bool,
+        alt: bool,
     ) -> Result<bool, JsValue> {
-        let mut pointer_px = point(x, y)?;
-        point(dx, dy)?;
-        let modifiers = if shift {
-            let Some((top, bottom)) = self.workspace.session().viewport.pane_y_ranges().graph
-            else {
-                return Ok(false);
-            };
-            if !(top..bottom).contains(&y) {
-                pointer_px.1 = top.midpoint(bottom);
-            }
-            modifiers(false, false, true)
-        } else {
-            modifiers(false, dy != 0.0, false)
-        };
-        Ok(self
-            .dispatch(TimelineInput::Wheel {
-                delta_x: dx,
-                delta_y: -dy,
-                pointer_px,
-                modifiers,
-            })?
-            .needs_redraw)
+        let input = self.workspace.session().wheel_input(
+            point(x, y)?,
+            point(dx, dy)?,
+            modifiers(shift, ctrl, alt),
+        );
+        Ok(self.dispatch(input)?.needs_redraw)
     }
 
     /// Handles a `KeyboardEvent.code`. Hosts may map Command to `ctrl`.
@@ -276,34 +264,16 @@ impl WasmStudio {
         ctrl: bool,
         alt: bool,
     ) -> Result<bool, JsValue> {
-        match code {
-            "KeyZ" if ctrl && !alt => {
-                if shift {
-                    self.redo()?;
-                } else {
-                    self.undo()?;
-                }
-                return Ok(true);
-            }
-            "KeyY" if ctrl && !alt => {
-                self.redo()?;
-                return Ok(true);
-            }
-            "KeyF" if !ctrl && !alt => {
-                if shift {
-                    self.frame_selection()?;
-                } else {
-                    self.fit_all()?;
-                }
-                return Ok(true);
-            }
-            "Escape" => return self.cancel_interaction(),
-            _ => {}
-        }
-        if ctrl || alt {
-            return Ok(false);
-        }
         let key = match code {
+            "Escape" => return self.cancel_interaction(),
+            "KeyZ" => TimelineKey::KeyZ,
+            "KeyY" => TimelineKey::KeyY,
+            _ if ctrl || alt => return Ok(false),
+            "KeyF" if !shift => {
+                self.fit_all()?;
+                return Ok(true);
+            }
+            "KeyF" => TimelineKey::KeyF,
             "Delete" | "Backspace" => TimelineKey::Delete,
             "Space" => TimelineKey::Space,
             "ArrowLeft" => TimelineKey::Left,
@@ -321,13 +291,33 @@ impl WasmStudio {
     }
 
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<(), JsValue> {
+        if !self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            return Ok(());
+        }
         self.workspace.step_playback(dt_secs).map_err(js_error)?;
         Ok(())
     }
     pub fn toggle_play(&mut self) {
-        self.workspace.editor().toggle_playback();
+        if self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            self.workspace.editor().toggle_playback();
+        }
     }
     pub fn stop_playback(&mut self) {
+        if !self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            return;
+        }
         self.refresh_metrics();
         let playback = &mut self.workspace.session_mut().playback;
         let start = playback
@@ -340,6 +330,13 @@ impl WasmStudio {
     }
 
     pub fn set_loop_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
+        if !self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            return Err(js_error("transport disabled"));
+        }
         self.refresh_metrics();
         let loop_mode = if enabled {
             let range = self
@@ -455,6 +452,13 @@ impl WasmStudio {
         shift: bool,
         ctrl: bool,
     ) -> Result<(), JsValue> {
+        if !self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::SELECTION)
+        {
+            return Err(js_error("selection disabled"));
+        }
         let track = TrackId::from_raw(index, generation);
         if self.workspace.doc().track(track).is_none() {
             return Err(js_error(CoreError::InvalidHandle("track")));
@@ -522,8 +526,12 @@ impl WasmStudio {
             .is_some())
     }
     pub fn can_process_selection(&self) -> bool {
-        self.selected_curve()
-            .is_some_and(|id| self.workspace.doc().ensure_track_editable(id).is_ok())
+        self.workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::KEY_EDIT)
+            && self
+                .selected_curve()
+                .is_some_and(|id| self.workspace.doc().ensure_track_editable(id).is_ok())
     }
 
     pub fn simplify_selected_track(&mut self, max_error: f64) -> Result<bool, JsValue> {
@@ -641,7 +649,7 @@ impl WasmStudio {
         self.demo_loop = None;
         self.metrics = DocumentMetrics::read(self.workspace.doc());
         self.buffers.clear();
-        self.row_scratch.clear();
+        self.dirty = UpdatedLayers::default();
         self.stop_playback();
         // Imported documents can have a different rate from the demo.
         if matches!(viewport.ruler_mode, RulerMode::Smpte { .. }) {
@@ -657,6 +665,51 @@ impl WasmStudio {
     }
 
     pub fn rebuild_snapshot(&mut self) -> Result<SnapshotStats, JsValue> {
+        self.project(true)
+    }
+
+    /// Project changes since the last snapshot and repack only affected layers.
+    /// Read `dirty_ranges` before the next update to synchronize retained arrays.
+    pub fn update_snapshot(&mut self) -> Result<SnapshotStats, JsValue> {
+        self.project(false)
+    }
+
+    /// Low/high u32 pairs for instance, document, history head, publication,
+    /// preview sequence, preview owner and lease sequence. Empty before projection.
+    pub fn snapshot_identity(&self) -> Vec<u32> {
+        let Some(id) = self.workspace.snapshot().identity else {
+            return Vec::new();
+        };
+        let (owner, lease) = match id.read_view {
+            ReadView::Preview(lease) => (lease.owner.0, lease.lease_seq),
+            _ => (0, 0),
+        };
+        [
+            id.instance_id.as_u64(),
+            id.doc_id.0,
+            id.history_head.0,
+            id.publish_rev,
+            id.preview_seq,
+            owner,
+            lease,
+        ]
+        .into_iter()
+        .flat_map(u64_words)
+        .collect()
+    }
+
+    /// Bits 0 through 5 represent ruler, rows, geometry, curves, playhead and overlay.
+    pub fn dirty_layers_mask(&self) -> u32 {
+        let layers = self.dirty;
+        u32::from(layers.ruler)
+            | (u32::from(layers.rows) << 1)
+            | (u32::from(layers.geometry) << 2)
+            | (u32::from(layers.curves) << 3)
+            | (u32::from(layers.playhead) << 4)
+            | (u32::from(layers.overlay) << 5)
+    }
+
+    fn project(&mut self, force: bool) -> Result<SnapshotStats, JsValue> {
         if let Some(error) = &self.initialization_error {
             return Err(js_error(error));
         }
@@ -666,15 +719,16 @@ impl WasmStudio {
         let started = performance_now();
 
         self.refresh_metrics();
-        self.buffers.clear();
-        self.workspace
-            .project_track_rows(&mut self.row_scratch)
-            .map_err(js_error)?;
-        self.workspace.update_snapshot().map_err(js_error)?;
+        let updated = self.workspace.update_snapshot().map_err(js_error)?.0;
+        let layers = if force { UpdatedLayers::ALL } else { updated };
         let snapshot = self.workspace.snapshot();
         let doc = self.workspace.doc();
-        self.buffers.pack_rows(doc, &self.row_scratch);
-        self.buffers.pack(doc, snapshot);
+        self.buffers.clear_layers(layers);
+        if layers.rows {
+            self.buffers.pack_rows(doc, self.workspace.header_rows());
+        }
+        self.buffers.pack(doc, snapshot, layers);
+        self.dirty = layers;
 
         let session = self.workspace.session();
         let mut readout = StackLabel::new();
@@ -788,7 +842,7 @@ impl WasmStudio {
             metrics: DocumentMetrics::read(&doc),
             workspace: studio_workspace(doc, viewport),
             buffers: SnapshotBuffers::default(),
-            row_scratch: Vec::new(),
+            dirty: UpdatedLayers::default(),
             initialization_error: None,
             active_button: None,
             cursor: CursorHint::Default,
@@ -1003,11 +1057,11 @@ fn point(x: f32, y: f32) -> Result<(f32, f32), JsValue> {
     }
 }
 
-fn pointer_button(button: u8, alt: bool) -> Result<PointerButton, JsValue> {
-    match (button, alt) {
-        (0, false) => Ok(PointerButton::Primary),
-        (0, true) | (1, _) => Ok(PointerButton::Middle),
-        (2, _) => Ok(PointerButton::Secondary),
+fn pointer_button(button: u8) -> Result<PointerButton, JsValue> {
+    match button {
+        0 => Ok(PointerButton::Primary),
+        1 => Ok(PointerButton::Middle),
+        2 => Ok(PointerButton::Secondary),
         _ => Err(js_error(CoreError::NonFiniteOrOutOfDomain(
             "pointer button",
         ))),
@@ -1025,20 +1079,55 @@ fn modifiers(shift: bool, ctrl: bool, alt: bool) -> Modifiers {
 
 // Each declaration ties one Rust buffer to its element count, stride, and copy API.
 macro_rules! snapshot_buffers {
-    ($($field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
+    ($($id:literal $layer:ident $field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
         #[derive(Debug, Default)]
         struct SnapshotBuffers {
             $($field: Vec<$element>,)*
         }
 
         impl SnapshotBuffers {
-            fn clear(&mut self) {
-                $(self.$field.clear();)*
+            fn clear(&mut self) { self.clear_layers(UpdatedLayers::ALL); }
+
+            fn clear_layers(&mut self, layers: UpdatedLayers) {
+                $(if layers.$layer { self.$field.clear(); })*
             }
         }
 
         #[wasm_bindgen]
         impl WasmStudio {
+            /// Triples of buffer id, first element and replacement length.
+            /// Zero length means the previous contents were removed.
+            pub fn dirty_ranges(&self) -> Vec<u32> {
+                let mut ranges = Vec::new();
+                $(if self.dirty.$layer {
+                    ranges.extend([$id, 0, self.buffers.$field.len() as u32]);
+                })*
+                ranges
+            }
+
+            pub fn buffer_name(&self, id: u32) -> Option<String> {
+                match id {
+                    $($id => Some(stringify!($field).to_owned()),)*
+                    _ => None,
+                }
+            }
+
+            /// Copy a checked element range to the prefix of a matching typed array.
+            /// Invalid ranges, types and undersized destinations leave the array untouched.
+            pub fn copy_range_into(&self, id: u32, start: usize, len: usize, dst: &JsValue) -> usize {
+                let Some(end) = start.checked_add(len) else { return 0 };
+                match id {
+                    $($id => {
+                        let Some(source) = self.buffers.$field.get(start..end) else { return 0 };
+                        let Some(array) = dst.dyn_ref::<$array>() else { return 0 };
+                        if len > array.length() as usize { return 0; }
+                        array.subarray(0, len as u32).copy_from(source);
+                        len
+                    },)*
+                    _ => 0,
+                }
+            }
+
             $(
                 /// Number of elements in this buffer from the last rebuild.
                 pub fn $len(&self) -> usize { self.buffers.$field.len() }
@@ -1069,42 +1158,42 @@ macro_rules! snapshot_buffers {
 }
 
 snapshot_buffers! {
-    rows: f32, Float32Array, 2, rows_len, rows_stride, copy_rows_into;
-    row_data: u32, Uint32Array, 8, row_data_len, row_data_stride, copy_row_data_into;
-    track_names: u8, Uint8Array, 1, track_names_len, track_names_stride, copy_track_names_into;
-    keys_xy: f32, Float32Array, 2, keys_xy_len, keys_xy_stride, copy_keys_xy_into;
-    key_ids: u32, Uint32Array, 8, key_ids_len, key_ids_stride, copy_key_ids_into;
-    summary_keys: f32, Float32Array, 2, summary_keys_len, summary_keys_stride, copy_summary_keys_into;
-    summary_data: u32, Uint32Array, 6, summary_data_len, summary_data_stride, copy_summary_data_into;
-    density_spans: f32, Float32Array, 4, density_spans_len, density_spans_stride, copy_density_spans_into;
-    density_data: u32, Uint32Array, 3, density_data_len, density_data_stride, copy_density_data_into;
-    curve_lines: f32, Float32Array, 8, curve_lines_len, curve_lines_stride, copy_curve_lines_into;
-    curve_data: u32, Uint32Array, 6, curve_data_len, curve_data_stride, copy_curve_data_into;
-    polyline_points: f32, Float32Array, 2, polyline_points_len, polyline_points_stride, copy_polyline_points_into;
-    m4_strips: u32, Uint32Array, 4, m4_strips_len, m4_strips_stride, copy_m4_strips_into;
-    m4_points: f32, Float32Array, 2, m4_points_len, m4_points_stride, copy_m4_points_into;
-    graph_keys: f32, Float32Array, 2, graph_keys_len, graph_keys_stride, copy_graph_keys_into;
-    graph_key_ids: u32, Uint32Array, 6, graph_key_ids_len, graph_key_ids_stride, copy_graph_key_ids_into;
-    tangent_handles: f32, Float32Array, 4, tangent_handles_len, tangent_handles_stride, copy_tangent_handles_into;
-    tangent_data: u32, Uint32Array, 6, tangent_data_len, tangent_data_stride, copy_tangent_data_into;
-    clips: f32, Float32Array, 4, clips_len, clips_stride, copy_clips_into;
-    clip_data: u32, Uint32Array, 12, clip_data_len, clip_data_stride, copy_clip_data_into;
-    clip_labels: u8, Uint8Array, 1, clip_labels_len, clip_labels_stride, copy_clip_labels_into;
-    media_segments: f32, Float32Array, 2, media_segments_len, media_segments_stride, copy_media_segments_into;
-    media_segment_data: u32, Uint32Array, 11, media_segment_data_len, media_segment_data_stride, copy_media_segment_data_into;
-    crossfades: f32, Float32Array, 4, crossfades_len, crossfades_stride, copy_crossfades_into;
-    crossfade_data: u32, Uint32Array, 5, crossfade_data_len, crossfade_data_stride, copy_crossfade_data_into;
-    markers: f32, Float32Array, 3, markers_len, markers_stride, copy_markers_into;
-    marker_data: u32, Uint32Array, 11, marker_data_len, marker_data_stride, copy_marker_data_into;
-    marker_labels: u8, Uint8Array, 1, marker_labels_len, marker_labels_stride, copy_marker_labels_into;
-    ruler_ticks: f32, Float32Array, 3, ruler_ticks_len, ruler_ticks_stride, copy_ruler_ticks_into;
-    ruler_data: u32, Uint32Array, 5, ruler_data_len, ruler_data_stride, copy_ruler_data_into;
-    ruler_labels: u8, Uint8Array, 1, ruler_labels_len, ruler_labels_stride, copy_ruler_labels_into;
-    playhead_x: f32, Float32Array, 1, playhead_x_len, playhead_x_stride, copy_playhead_x_into;
-    loop_range: f32, Float32Array, 2, loop_range_len, loop_range_stride, copy_loop_range_into;
-    snap_guides: f32, Float32Array, 1, snap_guides_len, snap_guides_stride, copy_snap_guides_into;
-    snap_guide_data: u32, Uint32Array, 3, snap_guide_data_len, snap_guide_data_stride, copy_snap_guide_data_into;
-    marquee_rect: f32, Float32Array, 4, marquee_rect_len, marquee_rect_stride, copy_marquee_rect_into;
+    0 rows rows: f32, Float32Array, 2, rows_len, rows_stride, copy_rows_into;
+    1 rows row_data: u32, Uint32Array, 8, row_data_len, row_data_stride, copy_row_data_into;
+    2 rows track_names: u8, Uint8Array, 1, track_names_len, track_names_stride, copy_track_names_into;
+    3 geometry keys_xy: f32, Float32Array, 2, keys_xy_len, keys_xy_stride, copy_keys_xy_into;
+    4 geometry key_ids: u32, Uint32Array, 8, key_ids_len, key_ids_stride, copy_key_ids_into;
+    5 geometry summary_keys: f32, Float32Array, 2, summary_keys_len, summary_keys_stride, copy_summary_keys_into;
+    6 geometry summary_data: u32, Uint32Array, 6, summary_data_len, summary_data_stride, copy_summary_data_into;
+    7 geometry density_spans: f32, Float32Array, 4, density_spans_len, density_spans_stride, copy_density_spans_into;
+    8 geometry density_data: u32, Uint32Array, 3, density_data_len, density_data_stride, copy_density_data_into;
+    9 curves curve_lines: f32, Float32Array, 8, curve_lines_len, curve_lines_stride, copy_curve_lines_into;
+    10 geometry curve_data: u32, Uint32Array, 6, curve_data_len, curve_data_stride, copy_curve_data_into;
+    11 curves polyline_points: f32, Float32Array, 2, polyline_points_len, polyline_points_stride, copy_polyline_points_into;
+    12 curves m4_strips: u32, Uint32Array, 4, m4_strips_len, m4_strips_stride, copy_m4_strips_into;
+    13 curves m4_points: f32, Float32Array, 2, m4_points_len, m4_points_stride, copy_m4_points_into;
+    14 geometry graph_keys: f32, Float32Array, 2, graph_keys_len, graph_keys_stride, copy_graph_keys_into;
+    15 geometry graph_key_ids: u32, Uint32Array, 6, graph_key_ids_len, graph_key_ids_stride, copy_graph_key_ids_into;
+    16 geometry tangent_handles: f32, Float32Array, 4, tangent_handles_len, tangent_handles_stride, copy_tangent_handles_into;
+    17 geometry tangent_data: u32, Uint32Array, 6, tangent_data_len, tangent_data_stride, copy_tangent_data_into;
+    18 geometry clips: f32, Float32Array, 4, clips_len, clips_stride, copy_clips_into;
+    19 geometry clip_data: u32, Uint32Array, 12, clip_data_len, clip_data_stride, copy_clip_data_into;
+    20 geometry clip_labels: u8, Uint8Array, 1, clip_labels_len, clip_labels_stride, copy_clip_labels_into;
+    21 geometry media_segments: f32, Float32Array, 2, media_segments_len, media_segments_stride, copy_media_segments_into;
+    22 geometry media_segment_data: u32, Uint32Array, 11, media_segment_data_len, media_segment_data_stride, copy_media_segment_data_into;
+    23 geometry crossfades: f32, Float32Array, 4, crossfades_len, crossfades_stride, copy_crossfades_into;
+    24 geometry crossfade_data: u32, Uint32Array, 5, crossfade_data_len, crossfade_data_stride, copy_crossfade_data_into;
+    25 geometry markers: f32, Float32Array, 3, markers_len, markers_stride, copy_markers_into;
+    26 geometry marker_data: u32, Uint32Array, 11, marker_data_len, marker_data_stride, copy_marker_data_into;
+    27 geometry marker_labels: u8, Uint8Array, 1, marker_labels_len, marker_labels_stride, copy_marker_labels_into;
+    28 ruler ruler_ticks: f32, Float32Array, 3, ruler_ticks_len, ruler_ticks_stride, copy_ruler_ticks_into;
+    29 ruler ruler_data: u32, Uint32Array, 5, ruler_data_len, ruler_data_stride, copy_ruler_data_into;
+    30 ruler ruler_labels: u8, Uint8Array, 1, ruler_labels_len, ruler_labels_stride, copy_ruler_labels_into;
+    31 playhead playhead_x: f32, Float32Array, 1, playhead_x_len, playhead_x_stride, copy_playhead_x_into;
+    32 overlay loop_range: f32, Float32Array, 2, loop_range_len, loop_range_stride, copy_loop_range_into;
+    33 overlay snap_guides: f32, Float32Array, 1, snap_guides_len, snap_guides_stride, copy_snap_guides_into;
+    34 overlay snap_guide_data: u32, Uint32Array, 3, snap_guide_data_len, snap_guide_data_stride, copy_snap_guide_data_into;
+    35 overlay marquee_rect: f32, Float32Array, 4, marquee_rect_len, marquee_rect_stride, copy_marquee_rect_into;
 }
 
 impl SnapshotBuffers {
@@ -1151,11 +1240,24 @@ impl SnapshotBuffers {
         }
     }
 
-    fn pack(&mut self, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot) {
-        self.pack_keys(snapshot);
-        self.pack_graph(snapshot);
-        self.pack_media(doc, snapshot);
-        self.pack_ruler(doc.timebase(), snapshot);
+    fn pack(&mut self, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot, layers: UpdatedLayers) {
+        if layers.geometry {
+            self.pack_keys(snapshot);
+            self.pack_media(doc, snapshot);
+            self.pack_graph_styles(snapshot);
+        }
+        if layers.curves || layers.geometry {
+            self.pack_graph(snapshot, layers);
+        }
+        if layers.ruler {
+            self.pack_ruler(doc.timebase(), snapshot);
+        }
+        if layers.playhead {
+            self.playhead_x.push(snapshot.playhead_x_px);
+        }
+        if layers.overlay {
+            self.pack_overlay(snapshot);
+        }
     }
 
     fn pack_keys(&mut self, snapshot: &TimelineViewSnapshot) {
@@ -1197,7 +1299,7 @@ impl SnapshotBuffers {
         }
     }
 
-    fn pack_graph(&mut self, snapshot: &TimelineViewSnapshot) {
+    fn pack_graph(&mut self, snapshot: &TimelineViewSnapshot, layers: UpdatedLayers) {
         for &segment in &snapshot.curve_segments {
             let (track, selected, kind, points, start, len) = match segment {
                 VisibleCurveSegment::Line {
@@ -1233,9 +1335,22 @@ impl SnapshotBuffers {
                 } => (track_id, selected, 3, [[0.0; 2]; 4], point_start, point_len),
             };
             let [ti, tg] = id_words(track.raw());
-            self.curve_lines.extend(points.into_iter().flatten());
-            self.curve_data
-                .extend([ti, tg, kind, u32::from(selected), start as u32, len as u32]);
+            if layers.curves {
+                self.curve_lines.extend(points.into_iter().flatten());
+            }
+            if layers.geometry {
+                self.curve_data.extend([
+                    ti,
+                    tg,
+                    kind,
+                    u32::from(selected),
+                    start as u32,
+                    len as u32,
+                ]);
+            }
+        }
+        if !layers.curves {
+            return;
         }
         self.polyline_points
             .extend(snapshot.polyline_points.iter().flatten().copied());
@@ -1246,6 +1361,9 @@ impl SnapshotBuffers {
         }
         self.m4_points
             .extend(snapshot.m4_points.iter().flatten().copied());
+    }
+
+    fn pack_graph_styles(&mut self, snapshot: &TimelineViewSnapshot) {
         for key in &snapshot.graph_keys {
             let [ti, tg] = id_words(key.track_id.raw());
             let [ki, kg] = id_words(key.key_id.raw());
@@ -1379,7 +1497,9 @@ impl SnapshotBuffers {
             let [offset, len] = push_label(&mut self.ruler_labels, label.as_str());
             self.ruler_data.extend([lo, hi, tier, offset, len]);
         }
-        self.playhead_x.push(snapshot.playhead_x_px);
+    }
+
+    fn pack_overlay(&mut self, snapshot: &TimelineViewSnapshot) {
         if let Some((x0, x1)) = snapshot.loop_range_x_px {
             self.loop_range.extend([x0, x1]);
         }
@@ -1705,6 +1825,183 @@ fn seconds(value: f64) -> Tick {
 
 fn range(start: f64, duration: f64) -> dopesheet::Result<TickRange> {
     TickRange::try_new(seconds(start), seconds(duration))
+}
+
+/// Reusable compiled scalar player bound to the studio publication at compile time.
+#[derive(Debug)]
+#[wasm_bindgen]
+pub struct WasmCurvePlan {
+    plan: dopesheet::eval::CompiledCurvePlan,
+    scratch: dopesheet::eval::PlaybackScratch,
+}
+
+#[wasm_bindgen]
+impl WasmCurvePlan {
+    /// The signed floor tick and unsigned fractional limb are JavaScript `BigInt` values.
+    /// Pass zero for the fractional limb to sample an integer tick.
+    pub fn evaluate(
+        &mut self,
+        studio: &WasmStudio,
+        tick: i64,
+        fraction: u64,
+        base: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), JsValue> {
+        let time = TickReal((i128::from(tick) << 64) | i128::from(fraction));
+        self.plan
+            .evaluate(
+                studio.workspace.doc(),
+                dopesheet::eval::PlaybackParams::new(time),
+                &mut self.scratch,
+                base,
+                out,
+            )
+            .map_err(js_error)
+    }
+}
+
+#[wasm_bindgen]
+impl WasmStudio {
+    /// Each request contains track index, generation, slot and blend (0 override, 1 additive).
+    /// Supply one weight per request. Duplicate slots retain request order.
+    pub fn compile_curve_plan(
+        &self,
+        requests: &[u32],
+        weights: &[f64],
+        slots: usize,
+    ) -> Result<WasmCurvePlan, JsValue> {
+        use dopesheet::eval::{BlendMode, CompiledCurvePlan, CurveEvalRequest, PlaybackScratch};
+        let (records, tail) = requests.as_chunks::<4>();
+        if !tail.is_empty() || records.len() != weights.len() {
+            return Err(js_error("invalid curve request layout"));
+        }
+        let requests = records
+            .iter()
+            .zip(weights)
+            .map(|(&[index, generation, slot, blend], &weight)| {
+                Ok(CurveEvalRequest {
+                    track: TrackId::from_raw(index, generation),
+                    slot: slot as usize,
+                    weight,
+                    blend: match blend {
+                        0 => BlendMode::Override,
+                        1 => BlendMode::Additive,
+                        _ => return Err(js_error("invalid curve blend")),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        let plan =
+            CompiledCurvePlan::compile(self.workspace.doc(), &requests, slots).map_err(js_error)?;
+        let mut scratch = PlaybackScratch::new();
+        scratch.prepare(&plan.requirements()).map_err(js_error)?;
+        Ok(WasmCurvePlan { plan, scratch })
+    }
+
+    pub fn edit_capabilities(&self) -> u16 {
+        self.workspace.edit_capabilities().bits()
+    }
+
+    /// Bits 0..9 enable selection, transport, keys, tangents, clips, markers,
+    /// hierarchy, track properties, history and clipboard respectively.
+    pub fn set_edit_capabilities(&mut self, bits: u16) -> Result<(), JsValue> {
+        let caps =
+            EditCapabilities::from_bits(bits).ok_or_else(|| js_error("unknown capability"))?;
+        self.workspace
+            .set_edit_capabilities(caps)
+            .map_err(js_error)?;
+        if self.workspace.captured_button().is_none() {
+            self.active_button = None;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_collapsed(&mut self, index: u32, generation: u32) -> Result<bool, JsValue> {
+        self.workspace
+            .toggle_collapsed(TrackId::from_raw(index, generation))
+            .map_err(js_error)
+    }
+
+    pub fn set_interaction_profile(
+        &mut self,
+        drag_threshold: f32,
+        zoom_sensitivity: f32,
+        pan_scale: f32,
+        ruler_only: bool,
+        shift_axis_lock: bool,
+    ) -> Result<(), JsValue> {
+        use dopesheet::interaction::PlayheadHitMode;
+        if ![drag_threshold, zoom_sensitivity, pan_scale]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+        {
+            return Err(js_error("invalid interaction profile"));
+        }
+        let profile = &mut self.workspace.session_mut().profile;
+        profile.drag_threshold_px = drag_threshold;
+        profile.wheel_zoom_sensitivity = zoom_sensitivity;
+        profile.wheel_pan_px_per_line = pan_scale;
+        profile.playhead_hit_mode = if ruler_only {
+            PlayheadHitMode::RulerOnly
+        } else {
+            PlayheadHitMode::GlobalPriority
+        };
+        profile.shift_axis_lock = shift_axis_lock;
+        Ok(())
+    }
+
+    /// Arrow modes are frame (0), fixed positive tick count (1), beat (2) and next key (3).
+    pub fn set_arrow_step(&mut self, mode: u8, ticks: i64) -> Result<(), JsValue> {
+        use dopesheet::interaction::ArrowStepMode;
+        self.workspace.session_mut().profile.arrow_step_mode = match mode {
+            0 => ArrowStepMode::Frame,
+            1 if ticks > 0 => ArrowStepMode::Tick(Tick(ticks)),
+            2 => ArrowStepMode::Beat,
+            3 => ArrowStepMode::NextKey,
+            _ => return Err(js_error("invalid arrow step")),
+        };
+        Ok(())
+    }
+
+    /// Tie breaks are earlier (0), later (1) and drag direction (2).
+    pub fn set_snap_policy(
+        &mut self,
+        time: bool,
+        value: bool,
+        priority_first: bool,
+        tie_break: u8,
+        acquire_px: f32,
+        release_px: f32,
+    ) -> Result<(), JsValue> {
+        use dopesheet::interaction::{HysteresisPolicy, SnapRanking, SnapTieBreak};
+        if !acquire_px.is_finite()
+            || !release_px.is_finite()
+            || acquire_px < 0.
+            || release_px < acquire_px
+        {
+            return Err(js_error("invalid snap radii"));
+        }
+        let session = self.workspace.session_mut();
+        let policy = &mut session.profile.snap_policy;
+        policy.tie_break = match tie_break {
+            0 => SnapTieBreak::Earlier,
+            1 => SnapTieBreak::Later,
+            2 => SnapTieBreak::DragDirection,
+            _ => return Err(js_error("invalid snap tie break")),
+        };
+        policy.ranking = if priority_first {
+            SnapRanking::PriorityThenDistance
+        } else {
+            SnapRanking::DistanceThenPriority
+        };
+        policy.hysteresis = HysteresisPolicy {
+            acquire_px,
+            release_px,
+        };
+        session.snap_config.enabled_time = time;
+        session.snap_config.enabled_value = value;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

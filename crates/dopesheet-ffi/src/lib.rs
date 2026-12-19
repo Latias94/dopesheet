@@ -6,6 +6,33 @@
 //! follow the documented input and error rules.
 
 mod error;
+mod plan;
+pub use plan::*;
+
+fn curve_requests(requests: &[DsCurveEvalRequest]) -> Result<Vec<CurveEvalRequest>> {
+    requests
+        .iter()
+        .map(|req| {
+            check_slot::<f64>(req.slot)?;
+            let blend = match req.blend {
+                0 => BlendMode::Override,
+                1 => BlendMode::Additive,
+                _ => {
+                    return Err(Error::new(
+                        DS_STATUS_INVALID_ARGUMENT,
+                        "unknown curve blend mode",
+                    ));
+                }
+            };
+            Ok(CurveEvalRequest {
+                track: req.track.into(),
+                slot: req.slot,
+                weight: req.weight,
+                blend,
+            })
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests;
@@ -564,28 +591,7 @@ pub unsafe extern "C" fn ds_curve_batch_compile(
         check_pointer(out_batch, "out_batch")?;
         // SAFETY: The caller provides an initialized array or zero requests.
         let requests = unsafe { input_slice(reqs, req_len, "reqs")? };
-        let requests = requests
-            .iter()
-            .map(|req| {
-                check_slot::<f64>(req.slot)?;
-                let blend = match req.blend {
-                    0 => BlendMode::Override,
-                    1 => BlendMode::Additive,
-                    _ => {
-                        return Err(Error::new(
-                            DS_STATUS_INVALID_ARGUMENT,
-                            "unknown curve blend mode",
-                        ));
-                    }
-                };
-                Ok(CurveEvalRequest {
-                    track: req.track.into(),
-                    slot: req.slot,
-                    weight: req.weight,
-                    blend,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let requests = curve_requests(requests)?;
         let mut compiled = CompiledCurveBatch::new();
         // SAFETY: The caller keeps the checked document live and shared for the call.
         compiled.compile_into(unsafe { &(*doc).0 }, &requests)?;

@@ -4,9 +4,9 @@
 //! # Features
 //!
 //! - `eval`: Re-exports the slim `no_std + alloc` runtime kernel from [`dopesheet_core`].
-//! - `edit` *(default)*: Enables [`DopesheetWorkspace`], [`MultiViewHost`], [`TimelinePaneView`],
-//!   and stack-allocated label formatting in [`mod@format`].
-//! - `binary`: Enables the zero-dependency `.dsbin` v1 binary codec (`binary`).
+//! - `edit` *(default)*: Enables `DopesheetWorkspace`, `MultiViewHost`, `TimelinePaneView`,
+//!   and stack-allocated label formatting in `format`.
+//! - `binary`: Enables the zero-dependency `.dsbin` v2 binary codec with v1 decoding.
 //! - `std` *(default)*: Standard-library support.
 //! - `serde`: Validated JSON / serde persistence DTOs.
 //! - `gltf`: Zero-new-dependency glTF 2.0 `CUBICSPLINE` animation import/export (`gltf`).

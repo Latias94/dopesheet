@@ -89,7 +89,7 @@ fn projects_the_complete_studio_and_reuses_dense_buffers() {
     assert_eq!(studio.buffers.m4_points.as_ptr(), points);
     assert!(
         studio
-            .wheel(500.0, 500.0, 0.0, -32.0, false, false, false)
+            .wheel(500.0, 500.0, 0.0, -32.0, false, true, false)
             .unwrap()
     );
     assert_eq!(studio.rebuild_snapshot().unwrap().m4_strips, 1);
@@ -140,7 +140,9 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
         lap: i64::MIN,
         reversed: true,
     });
-    studio.buffers.pack(studio.workspace.doc(), &snapshot);
+    studio
+        .buffers
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
     assert_eq!(studio.buffers.keys_xy, [12.5, 32.0]);
     assert_eq!(
         &studio.buffers.key_ids[..4],
@@ -260,7 +262,7 @@ fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
     let before = studio.workspace.session().viewport;
     assert!(
         studio
-            .pointer_down(250.0, 420.0, 0, false, false, true)
+            .pointer_down(250.0, 420.0, 1, false, false, false)
             .unwrap()
     );
     assert!(
@@ -270,13 +272,13 @@ fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
     );
     assert!(
         studio
-            .pointer_up(360.0, 420.0, 0, false, false, false)
+            .pointer_up(360.0, 420.0, 1, false, false, false)
             .unwrap()
     );
     assert!(studio.workspace.session().viewport.time_min < before.time_min);
     assert!(
         studio
-            .wheel(500.0, 400.0, 0.0, -30.0, true, false, false)
+            .wheel(500.0, 400.0, 0.0, -30.0, false, false, true)
             .unwrap()
     );
     let after = studio.workspace.session().viewport;
@@ -510,4 +512,113 @@ fn imports_shift_padding_at_tick_limits() {
             viewport.time_min <= Tick(lo).into() && viewport.time_max().unwrap() >= Tick(hi).into()
         );
     }
+}
+
+#[test]
+fn incremental_playback_only_replaces_the_playhead_buffer() {
+    let (mut studio, _) = small_studio();
+    assert_eq!(studio.snapshot_identity(), [] as [u32; 0]);
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.dirty_layers_mask(), 63);
+    let identity = studio.snapshot_identity();
+    assert_eq!(identity.len(), 14);
+    let old_keys = studio.buffers.keys_xy.clone();
+    studio.workspace.editor().seek(Tick(1).into());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.dirty_layers_mask(), 16);
+    assert_eq!(studio.dirty_ranges(), [31, 0, 1]);
+    assert_eq!(studio.buffers.keys_xy, old_keys);
+    assert_eq!(studio.snapshot_identity(), identity);
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.dirty_ranges(), [] as [u32; 0]);
+    studio.rebuild_snapshot().unwrap();
+    assert_eq!(studio.dirty_layers_mask(), 63);
+}
+
+#[test]
+fn compiled_player_preserves_large_ticks_subticks_and_unbound_slots() {
+    let mut doc = TimelineDoc::new(DocId(u64::MAX));
+    let start = (1_i64 << 54) + 1;
+    let mut curve = CurveTrack::default();
+    for i in [0, 1] {
+        curve
+            .insert_key(CurveKey::new(
+                Tick(start + i),
+                i as f64,
+                KeyTangent {
+                    interpolation: Interpolation::Linear,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+    }
+    let id = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let [index, generation] = id_words(id.raw());
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    let mut plan = studio
+        .compile_curve_plan(
+            &[index, generation, 0, 0, index, generation, 0, 1],
+            &[1., 0.5],
+            2,
+        )
+        .unwrap();
+    for (tick, fraction, expected) in [(start, 0, 0.), (start, 1 << 63, 0.75), (start + 1, 0, 1.5)]
+    {
+        for sentinel in [-777., 999.] {
+            let mut out = [sentinel; 2];
+            plan.evaluate(&studio, tick, fraction, &[2., -0.], &mut out)
+                .unwrap();
+            assert_eq!(out[0], expected);
+            assert_eq!(out[1].to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+    studio.workspace.doc_mut().remove_track(id).unwrap();
+    assert!(
+        plan.evaluate(&studio, start, 0, &[0.; 2], &mut [0.; 2])
+            .is_err()
+    );
+}
+
+#[test]
+fn browser_profile_and_modifiers_reach_the_session() {
+    let (mut studio, track) = small_studio();
+    assert_eq!(pointer_button(0).unwrap(), PointerButton::Primary);
+    studio
+        .set_interaction_profile(5., 0.02, 2., true, true)
+        .unwrap();
+    studio
+        .set_snap_policy(false, true, true, 1, 3., 4.)
+        .unwrap();
+    assert!(!studio.workspace.session().snap_config.enabled_time);
+    assert!(studio.workspace.session().snap_config.enabled_value);
+    studio
+        .set_edit_capabilities(EditCapabilities::playback_only().bits())
+        .unwrap();
+    let [i, g] = id_words(track.raw());
+    assert!(studio.select_track(i, g, false, false).is_err());
+    studio.set_arrow_step(1, 5).unwrap();
+    studio.key_down("ArrowRight", false, false, false).unwrap();
+    assert_eq!(studio.playhead_tick(), 5);
+}
+
+#[test]
+fn graph_only_outliner_refreshes_scroll_and_selection_without_repacking_curves() {
+    let mut studio = DopesheetStudio::new_studio_demo(900., 180.);
+    studio.set_view_mode(1).unwrap();
+    studio.update_snapshot().unwrap();
+    let first = studio.buffers.row_data[0];
+    assert!(studio.scroll_tracks(64.).unwrap());
+    studio.update_snapshot().unwrap();
+    let row = &studio.buffers.row_data;
+    assert_ne!(row[0], first);
+    assert_eq!(studio.dirty_layers_mask() & 0b1010, 0b0010);
+    let (index, generation) = (row[0], row[1]);
+    studio
+        .select_track(index, generation, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffers.row_data[4] & 1, 1);
+    let selected = studio.buffers.row_data.clone();
+    studio.rebuild_snapshot().unwrap();
+    assert_eq!(selected, studio.buffers.row_data);
 }

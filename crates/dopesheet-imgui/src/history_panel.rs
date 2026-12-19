@@ -16,7 +16,8 @@ impl TimelineHistoryPanel {
     /// Shows a workspace's history in the current window. Returns whether a jump occurred.
     pub fn show(&self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
         let _disabled = ui.begin_disabled_with_cond(
-            ws.edit_policy() == dopesheet::interaction::EditPolicy::ReadOnly,
+            !ws.edit_capabilities()
+                .contains(dopesheet::EditCapabilities::HISTORY),
         );
         let rendered_stamp = ws.stamp();
         let position = history_rows(ui, id, ws.doc(), ws.history());

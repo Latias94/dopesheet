@@ -297,6 +297,30 @@ fn inspector_field_edits_preserve_raw_ticks_tangents_and_curve_warp() {
     raw.time_warp = curve_warp;
     raw.warp_phase_offset = Tick(11);
     let id = ws.doc_mut().add_clip(clip_track, raw).unwrap();
+    let phase = dopesheet::FadeEnvelope {
+        start: Tick(-5),
+        duration: Tick(25),
+        curve: dopesheet::FadeCurve::Exponential { exponent: 2. },
+    };
+    assert!(
+        apply_clip_field_edit(
+            &mut ws,
+            id,
+            ClipFieldEdit::FadeEnvelope {
+                incoming: true,
+                envelope: phase
+            }
+        )
+        .unwrap()
+    );
+    assert!(apply_clip_field_edit(&mut ws, id, ClipFieldEdit::FadeIn(Tick(30))).unwrap());
+    assert_eq!(
+        ws.doc().clip(id).unwrap().fades.incoming,
+        Some(dopesheet::FadeEnvelope {
+            duration: Tick(30),
+            ..phase
+        })
+    );
     assert!(apply_clip_field_edit(&mut ws, id, ClipFieldEdit::FadeOut(Tick(17))).unwrap());
     let head = ws.doc().history_head();
     assert!(matches!(
@@ -899,6 +923,10 @@ fn playback_then_ruler_seek_keeps_both_intervals_in_read_only_mode() {
     ws.editor().play();
     imgui.frame(|ui| {
         let out = widget.show(ui, "transport", &mut ws, &config).unwrap();
+        assert!(out.updated_layers.playhead);
+        assert_eq!(out.view_stamp, ws.snapshot().view_stamp);
+        assert_eq!(out.snapshot_identity, ws.snapshot().identity);
+        assert_eq!(out.change_cursor, ws.doc().publish_rev());
         assert_eq!(out.playback_intervals.len(), 2);
         let advance = out.playback_intervals[0];
         let seek = out.playback_intervals[1];

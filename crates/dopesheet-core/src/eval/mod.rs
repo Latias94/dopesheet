@@ -1,6 +1,6 @@
 //! Runtime evaluation with caller-owned cursors and reusable output buffers.
 
-mod playback;
+pub mod playback;
 pub mod policy;
 
 pub use crate::id::{PlanId, PreviewStamp, PublicationStamp};
@@ -40,9 +40,11 @@ pub use rotation_eval::{
     evaluate_euler_group_to_quat, evaluate_quat_at,
 };
 pub use subsequence::{
-    SubSequenceBinding, SubSequenceClipSample, SubSequenceConfig, SubSequenceEventHit,
-    SubSequenceRef, SubSequenceResolver, evaluate_subsequence_curves, sample_subsequence_clips,
-    sample_subsequence_events,
+    ChannelSelector, CompiledSubSequencePlan, InstancePathId, InstanceSelector,
+    LogicalSubSequenceBinding, SubSequenceBinding, SubSequenceBudgets, SubSequenceClipSample,
+    SubSequenceConfig, SubSequenceEventHit, SubSequenceRef, SubSequenceResolver,
+    SubSequenceWorkspace, evaluate_logical_subsequence_curves, evaluate_subsequence_curves,
+    sample_subsequence_clips, sample_subsequence_events,
 };
 
 use alloc::vec::Vec;

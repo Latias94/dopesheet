@@ -1056,7 +1056,8 @@ proptest! {
                 let key = KeyTangent { interpolation: Interpolation::Easing(spec), ..KeyTangent::default() };
                 let bounds = span_value_bounds_subinterval(Tick(0), 1.0, &key, Tick(1), -2.0, &key, lo, hi);
                 for i in 0..=16 {
-                    let s = lo + (hi - lo) * f64::from(i) / 16.0;
+                    // Preserve the exact upper endpoint even near the steep end of Circ easing.
+                    let s = super::bezier::lerp(lo, hi, f64::from(i) / 16.0);
                     let value = 1.0 - 3.0 * eval_easing(spec, s);
                     prop_assert!(value >= bounds.min_v - 1e-13 && value <= bounds.max_v + 1e-13);
                 }

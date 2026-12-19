@@ -12,7 +12,7 @@ use dopesheet::interaction::{
     plan_duplicate_keys, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
     plan_set_key_tangents,
 };
-use dopesheet::interaction::{CurveSettings, EditPolicy, plan_set_curve_settings};
+use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_curve_settings};
 use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
 use dopesheet::model::{TimelineDoc, TrackKind};
 use dopesheet::transaction::EditOutcome;
@@ -187,8 +187,14 @@ impl ContextMenuState {
         let keys = &locked.keys;
         let reject = KeyCollisionPolicy::Reject;
         let (outcome, label) = match action {
+            Action::Select if !view.edit_capabilities().contains(Caps::SELECTION) => {
+                return Err(CoreError::EditRejected("selection disabled"));
+            }
             Action::Select => return Ok(select(&mut view.session_mut().selection, locked.item)),
             Action::Copy => {
+                if !view.edit_capabilities().contains(Caps::CLIPBOARD) {
+                    return Err(CoreError::EditRejected("clipboard disabled"));
+                }
                 locked.validate_keys(doc)?;
                 self.clipboard = Some(plan_copy_keys(doc, keys)?);
                 return Ok(false);
@@ -329,7 +335,7 @@ impl ContextMenuState {
             entry.kind(),
             can_paste,
             scalar_keys,
-            view.edit_policy() == EditPolicy::ReadOnly,
+            view.edit_capabilities(),
         );
         action.map_or(Ok(false), |action| self.dispatch_to_view(view, action))
     }
@@ -480,7 +486,7 @@ fn menu(
     kind: &TrackKind,
     can_paste: bool,
     scalar_keys: bool,
-    read_only: bool,
+    caps: Caps,
 ) -> Option<ContextMenuAction> {
     use ContextMenuAction as Action;
 
@@ -489,13 +495,10 @@ fn menu(
         MenuItem::Clip(..) => "Select Clip",
         MenuItem::Track(_) => "Select Track",
     };
-    if ui.menu_item(select_label) {
+    if caps.contains(Caps::SELECTION) && ui.menu_item(select_label) {
         return Some(Action::Select);
     }
-    if read_only {
-        return (!locked.keys.keys.is_empty() && ui.menu_item("Copy")).then_some(Action::Copy);
-    }
-    if scalar_keys {
+    if scalar_keys && caps.contains(Caps::TANGENT_EDIT) {
         ui.separator();
         if let Some(_menu) = ui.begin_menu("Key Interpolation") {
             for (label, interp) in INTERPOLATIONS {
@@ -511,6 +514,12 @@ fn menu(
                 }
             }
         }
+    }
+    if !caps.contains(Caps::KEY_EDIT) {
+        return (caps.contains(Caps::CLIPBOARD)
+            && !locked.keys.keys.is_empty()
+            && ui.menu_item("Copy"))
+        .then_some(Action::Copy);
     }
     if let TrackKind::Curve(curve) = kind
         && let Some(_menu) = ui.begin_menu("Track Extrapolation")
@@ -545,8 +554,16 @@ fn menu(
     ui.separator();
     let has_keys = !locked.keys.keys.is_empty();
     for (label, enabled, action) in [
-        ("Copy", has_keys, Action::Copy),
-        ("Paste (At Playhead)", can_paste, Action::PasteAtPlayhead),
+        (
+            "Copy",
+            has_keys && caps.contains(Caps::CLIPBOARD),
+            Action::Copy,
+        ),
+        (
+            "Paste (At Playhead)",
+            can_paste && caps.contains(Caps::CLIPBOARD),
+            Action::PasteAtPlayhead,
+        ),
         ("Duplicate", has_keys, Action::Duplicate),
         ("Mirror Time", has_keys, Action::MirrorTime),
         ("Mirror Value", scalar_keys, Action::MirrorValue),

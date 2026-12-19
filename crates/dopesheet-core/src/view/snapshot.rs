@@ -68,7 +68,16 @@ pub struct ViewUpdate<'a> {
 }
 
 impl UpdatedLayers {
-    const ALL: Self = Self {
+    pub fn or_assign(&mut self, other: Self) {
+        self.ruler |= other.ruler;
+        self.rows |= other.rows;
+        self.geometry |= other.geometry;
+        self.curves |= other.curves;
+        self.playhead |= other.playhead;
+        self.overlay |= other.overlay;
+    }
+
+    pub const ALL: Self = Self {
         ruler: true,
         rows: true,
         geometry: true,

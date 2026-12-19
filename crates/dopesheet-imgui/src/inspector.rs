@@ -2,7 +2,7 @@ use dear_imgui_rs::{DragFlags, Id, NumericFormat, Ui};
 use dopesheet::DocumentStamp;
 use dopesheet::curve::{Interpolation, TangentMode};
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditPolicy, plan_update_clip, plan_update_curve_key};
+use dopesheet::interaction::{EditCapabilities as Caps, plan_update_clip, plan_update_curve_key};
 use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
 use dopesheet::time::Tick;
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, TrackId};
@@ -33,6 +33,10 @@ pub enum ClipFieldEdit {
     LoopMode(ClipLoopMode),
     FadeIn(Tick),
     FadeOut(Tick),
+    FadeEnvelope {
+        incoming: bool,
+        envelope: dopesheet::FadeEnvelope,
+    },
     LinearSpeed(f64),
     ConvertToLinear,
 }
@@ -118,8 +122,16 @@ fn apply_clip(view: &mut TimelineEditor<'_>, id: ClipId, edit: ClipFieldEdit) ->
         ClipFieldEdit::Duration(value) => clip.duration = value,
         ClipFieldEdit::SourceIn(value) => clip.source_in = value,
         ClipFieldEdit::LoopMode(value) => clip.loop_mode = value,
-        ClipFieldEdit::FadeIn(value) => clip.set_legacy_fade_in(value)?,
-        ClipFieldEdit::FadeOut(value) => clip.set_legacy_fade_out(value)?,
+        ClipFieldEdit::FadeIn(value) => clip.set_fade_duration(true, value)?,
+        ClipFieldEdit::FadeOut(value) => clip.set_fade_duration(false, value)?,
+        ClipFieldEdit::FadeEnvelope { incoming, envelope } => {
+            envelope.validate()?;
+            if incoming {
+                clip.fades.incoming = Some(envelope);
+            } else {
+                clip.fades.outgoing = Some(envelope);
+            }
+        }
         ClipFieldEdit::LinearSpeed(speed) => {
             let ClipTimeWarp::Linear(value) = &mut clip.time_warp else {
                 return Err(CoreError::EditRejected(
@@ -172,7 +184,8 @@ impl TimelineInspector {
         let _width = ui.push_item_width((ui.content_region_avail()[0] * 0.56).max(1.0));
         let doc = view.doc();
         let stamp = doc.stamp();
-        if view.edit_policy() == EditPolicy::ReadOnly {
+        let caps = view.edit_capabilities();
+        if !caps.intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::CLIP_EDIT) {
             self.pending = None;
         }
         let selection = &view.session().selection;
@@ -196,11 +209,8 @@ impl TimelineInspector {
             let _key_slot = ui.push_id(id.index() as i32);
             let _key_generation = ui.push_id(id.generation() as i32);
             ui.text("Curve Key");
-            let _disabled = ui.begin_disabled_with_cond(
-                view.edit_policy() == EditPolicy::ReadOnly
-                    || doc.ensure_track_editable(track).is_err(),
-            );
-            draw_key_fields(&mut fields, key).map(|edit| (track, id, edit))
+            let _disabled = ui.begin_disabled_with_cond(doc.ensure_track_editable(track).is_err());
+            draw_key_fields(&mut fields, key, caps).map(|edit| (track, id, edit))
         });
         let clip_edit = clip.and_then(|(track, clip)| {
             let _clip = ui.push_id("clip");
@@ -208,8 +218,7 @@ impl TimelineInspector {
             let _generation = ui.push_id(clip.id.generation() as i32);
             ui.text("Clip");
             let _disabled = ui.begin_disabled_with_cond(
-                view.edit_policy() == EditPolicy::ReadOnly
-                    || doc.ensure_track_editable(track).is_err(),
+                !caps.contains(Caps::CLIP_EDIT) || doc.ensure_track_editable(track).is_err(),
             );
             draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
         });
@@ -303,13 +312,28 @@ impl NumericFields<'_> {
     }
 }
 
-fn draw_key_fields(fields: &mut NumericFields<'_>, key: CurveKey) -> Option<KeyFieldEdit> {
+fn draw_key_fields(
+    fields: &mut NumericFields<'_>,
+    key: CurveKey,
+    caps: Caps,
+) -> Option<KeyFieldEdit> {
     use KeyFieldEdit as Edit;
     let ui = fields.ui;
+    let key_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::KEY_EDIT));
     let mut edit = fields.tick("Tick", key.tick).map(Edit::Tick);
+    edit = fields
+        .float("Value", key.value, 0.01)
+        .map(Edit::Value)
+        .or(edit);
+    drop(key_disabled);
+    let tangents_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT));
     for (label, value, speed, field) in [
-        ("Value", key.value, 0.01, Edit::Value as fn(f64) -> Edit),
-        ("In dt (ticks)", key.tangent.in_dt, 1_000_000.0, Edit::InDt),
+        (
+            "In dt (ticks)",
+            key.tangent.in_dt,
+            1_000_000.0,
+            Edit::InDt as fn(f64) -> Edit,
+        ),
         ("In dv", key.tangent.in_dv, 0.01, Edit::InDv),
         (
             "Out dt (ticks)",
@@ -321,6 +345,8 @@ fn draw_key_fields(fields: &mut NumericFields<'_>, key: CurveKey) -> Option<KeyF
     ] {
         edit = fields.float(label, value, speed).map(field).or(edit);
     }
+    drop(tangents_disabled);
+    let key_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::KEY_EDIT));
     if let Some(value) = key.pre_value {
         edit = fields
             .float("Pre-value", value, 0.01)
@@ -331,6 +357,8 @@ fn draw_key_fields(fields: &mut NumericFields<'_>, key: CurveKey) -> Option<KeyF
     if ui.checkbox("Separate incoming value", &mut has_pre_value) {
         edit = Some(Edit::PreValue(has_pre_value.then_some(key.value)));
     }
+    drop(key_disabled);
+    let _disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT));
     let interp = key.tangent.interpolation;
     let custom;
     let fallback = if let Interpolation::Easing(spec) = interp {
@@ -359,10 +387,29 @@ fn draw_clip_fields(
         ("Start (ticks)", clip.start, Edit::Start as fn(Tick) -> Edit),
         ("Duration", clip.duration, Edit::Duration),
         ("Source in", clip.source_in, Edit::SourceIn),
-        ("Fade in", clip.fade_in_duration(), Edit::FadeIn),
-        ("Fade out", clip.fade_out_duration(), Edit::FadeOut),
+        (
+            "Fade in",
+            clip.fades.incoming.map_or(Tick::ZERO, |fade| fade.duration),
+            Edit::FadeIn,
+        ),
+        (
+            "Fade out",
+            clip.fades.outgoing.map_or(Tick::ZERO, |fade| fade.duration),
+            Edit::FadeOut,
+        ),
     ] {
         edit = fields.tick(label, value).map(field).or(edit);
+    }
+    for (incoming, label, fade) in [
+        (true, "In curve", clip.fades.incoming),
+        (false, "Out curve", clip.fades.outgoing),
+    ] {
+        if let Some(fade) = fade {
+            let _scope = ui.push_id(label);
+            if let Some(envelope) = fade_fields(fields, label, fade) {
+                edit = Some(Edit::FadeEnvelope { incoming, envelope });
+            }
+        }
     }
     edit = choice(
         ui,
@@ -417,4 +464,65 @@ fn choice<T: Copy + PartialEq>(
         }
     }
     None
+}
+
+fn fade_fields(
+    fields: &mut NumericFields<'_>,
+    label: &str,
+    mut fade: dopesheet::FadeEnvelope,
+) -> Option<dopesheet::FadeEnvelope> {
+    use dopesheet::FadeCurve::{CubicBezier, Exponential, Linear, SmoothStep};
+    let original = fade;
+    let kind = match fade.curve {
+        Linear => 0,
+        SmoothStep => 1,
+        CubicBezier { .. } => 2,
+        Exponential { .. } => 3,
+    };
+    if let Some(next) = choice(
+        fields.ui,
+        label,
+        kind,
+        &[
+            ("Linear", 0),
+            ("SmoothStep", 1),
+            ("CubicBezier", 2),
+            ("Exponential", 3),
+        ],
+        "",
+    ) && next != kind
+    {
+        fade.curve = match next {
+            0 => Linear,
+            1 => SmoothStep,
+            2 => CubicBezier {
+                x1: 0.25,
+                y1: 0.,
+                x2: 0.75,
+                y2: 1.,
+            },
+            _ => Exponential { exponent: 2. },
+        };
+    }
+    if let Some(start) = fields.tick("Start tick", fade.start) {
+        fade.start = start;
+    }
+    match &mut fade.curve {
+        CubicBezier { x1, y1, x2, y2 } => {
+            for (axis, value) in [("X1", x1), ("Y1", y1), ("X2", x2), ("Y2", y2)] {
+                if let Some(next) = fields.float(axis, *value, 0.01) {
+                    *value = next.clamp(0., 1.);
+                }
+            }
+        }
+        Exponential { exponent } => {
+            if let Some(next) = fields.float("Exponent", *exponent, 0.01)
+                && next > 0.
+            {
+                *exponent = next;
+            }
+        }
+        _ => {}
+    }
+    (fade != original).then_some(fade)
 }

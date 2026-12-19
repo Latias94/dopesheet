@@ -908,6 +908,23 @@ impl TimelineSession {
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
         self.check_document(doc)?;
+        if let Some(command) = outcome.history_command {
+            if !self.capabilities.contains(Caps::HISTORY) {
+                return Err(CoreError::EditRejected("history disabled"));
+            }
+            let before = BeforeInput::capture(self, doc);
+            let receipt = match command {
+                TimelineCommand::Undo => history.undo(doc)?,
+                TimelineCommand::Redo => history.redo(doc)?,
+                _ => return Err(CoreError::EditRejected("invalid history command")),
+            };
+            outcome.history_command = None;
+            if receipt.is_some() {
+                self.reconcile_publication(doc, receipt.as_slice(), false)?;
+            }
+            before.finish(self, doc, outcome);
+            return Ok(receipt);
+        }
         if outcome.commit_proposal.is_none() && outcome.nle_plan.is_none() {
             return Ok(None);
         }
@@ -1873,6 +1890,28 @@ impl TimelineSession {
         Ok(())
     }
 
+    /// Convert logical scroll pixels (positive right/down) to the core wheel convention.
+    pub fn wheel_input(
+        &self,
+        pointer_px: Point,
+        delta: Point,
+        modifiers: Modifiers,
+    ) -> TimelineInput {
+        let zoom = modifiers.toggle()
+            || (modifiers.alt
+                && self
+                    .viewport
+                    .pane_y_ranges()
+                    .graph
+                    .is_some_and(|pane| in_pane(pointer_px.1, pane)));
+        TimelineInput::Wheel {
+            pointer_px,
+            delta_x: delta.0,
+            delta_y: if zoom { -delta.1 } else { delta.1 },
+            modifiers,
+        }
+    }
+
     fn key_down(
         &mut self,
         doc: &TimelineDoc,
@@ -1882,6 +1921,14 @@ impl TimelineSession {
     ) -> Result<()> {
         use TimelineCommand as Cmd;
         let cmd = match key {
+            TimelineKey::KeyZ | TimelineKey::KeyY if modifiers.toggle() && !modifiers.alt => {
+                if key == TimelineKey::KeyY || modifiers.shift {
+                    Cmd::Redo
+                } else {
+                    Cmd::Undo
+                }
+            }
+            TimelineKey::KeyZ | TimelineKey::KeyY => return Ok(()),
             TimelineKey::Space => Cmd::TogglePlayback,
             TimelineKey::Left => Cmd::StepBackward,
             TimelineKey::Right => Cmd::StepForward,
@@ -1938,6 +1985,12 @@ impl TimelineSession {
         };
         match cmd {
             Cancel => return Ok(()),
+            TimelineCommand::Undo | TimelineCommand::Redo => {
+                if !self.capabilities.contains(Caps::HISTORY) {
+                    return Ok(());
+                }
+                outcome.history_command = Some(cmd);
+            }
             FrameAll => {
                 self.frame_all(doc)?;
             }

@@ -4,7 +4,7 @@ use dopesheet::curve::{
     plan_simplify_curve, plan_smooth_curve,
 };
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{CurveSettings, EditPolicy, plan_set_curve_settings};
+use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_curve_settings};
 use dopesheet::interaction::{
     HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet,
     TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys, plan_mirror_keys,
@@ -200,6 +200,9 @@ impl ContextMenuState {
         let collision_policy = target.session().key_collision_policy;
         let (outcome, label) = match action {
             ContextAction::Copy => {
+                if !target.edit_capabilities().contains(Caps::CLIPBOARD) {
+                    return Err(CoreError::EditRejected("clipboard disabled"));
+                }
                 self.clipboard = Some(plan_copy_keys(doc, &locked.selection()?)?);
                 return Ok(false);
             }
@@ -299,15 +302,12 @@ impl ContextMenuState {
             ui.label("No key authoring commands for this track");
             return None;
         }
-        if session.edit_policy() == EditPolicy::ReadOnly {
-            return (target.key.is_some() && ui.button("Copy").clicked())
-                .then_some(ContextAction::Copy);
-        }
+        let caps = session.edit_capabilities();
         let mut action = None;
         if let Some(entry) = doc.track(target.track) {
             ui.strong(&entry.properties().name);
         }
-        if scalar && target.key.is_some() {
+        if scalar && target.key.is_some() && caps.contains(Caps::TANGENT_EDIT) {
             ui.menu_button("Interpolation", |ui| {
                 for (label, interpolation) in [
                     ("Constant", Interpolation::Constant),
@@ -365,7 +365,7 @@ impl ContextMenuState {
                 }
             });
         }
-        if scalar {
+        if scalar && caps.contains(Caps::KEY_EDIT) {
             ui.menu_button("Extrapolation", |ui| {
                 for (pre, label) in [(true, "Before"), (false, "After")] {
                     ui.menu_button(label, |ui| {
@@ -391,12 +391,21 @@ impl ContextMenuState {
             });
         }
         ui.separator();
-        ui.add_enabled_ui(target.key.is_some(), |ui| {
-            command(ui, &mut action, "Copy key", ContextAction::Copy);
-        });
-        ui.add_enabled_ui(self.clipboard.is_some(), |ui| {
-            command(ui, &mut action, "Paste at hit", ContextAction::Paste);
-        });
+        ui.add_enabled_ui(
+            target.key.is_some() && caps.contains(Caps::CLIPBOARD),
+            |ui| {
+                command(ui, &mut action, "Copy key", ContextAction::Copy);
+            },
+        );
+        ui.add_enabled_ui(
+            self.clipboard.is_some() && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
+            |ui| {
+                command(ui, &mut action, "Paste at hit", ContextAction::Paste);
+            },
+        );
+        if !caps.contains(Caps::KEY_EDIT) {
+            return action;
+        }
         let playhead = session
             .playback
             .playhead

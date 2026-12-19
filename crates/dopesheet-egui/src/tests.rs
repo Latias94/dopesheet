@@ -1589,6 +1589,10 @@ fn playback_then_ruler_seek_preserves_both_intervals_in_read_only_mode() {
         press(point, PointerButton::Primary, true, Modifiers::NONE),
         Modifiers::NONE,
     );
+    assert!(out.updated_layers.playhead);
+    assert_eq!(out.view_stamp, ws.snapshot().view_stamp);
+    assert_eq!(out.snapshot_identity, ws.snapshot().identity);
+    assert_eq!(out.change_cursor, ws.doc().publish_rev());
     assert_eq!(out.playback_intervals.len(), 2);
     let advance = out.playback_intervals[0];
     let seek = out.playback_intervals[1];

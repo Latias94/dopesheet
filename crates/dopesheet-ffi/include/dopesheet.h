@@ -45,6 +45,8 @@ extern "C" {
  */
 
 typedef struct DsDoc DsDoc;
+typedef struct DsCurvePlan DsCurvePlan;
+typedef struct DsPlaybackScratch DsPlaybackScratch;
 typedef struct DsCurveBatch DsCurveBatch;
 typedef struct DsQuatBatch DsQuatBatch;
 
@@ -190,6 +192,41 @@ DsStatus ds_curve_batch_compile(const DsDoc *doc, const DsCurveEvalRequest *reqs
 DsStatus ds_curve_batch_eval(DsCurveBatch *batch, const DsDoc *doc, int64_t tick,
                               const double *base_values, double *out_values, size_t slot_len);
 void ds_curve_batch_free(DsCurveBatch *batch);
+
+/* Plans share immutable document publications across threads. Each concurrent
+ * player owns one exclusive scratch. Prepare before evaluation or after changing
+ * plans. Release handles once, after joining readers. Both destroy calls accept NULL.
+ * Scratch bytes include the output staging buffer. Evaluation accepts identical
+ * or disjoint buffers and copies extra slots from base, as for scalar batches. */
+typedef struct DsPlaybackRequirements {
+    size_t sources, writes, controls, output_slots, scratch_bytes;
+} DsPlaybackRequirements;
+
+/* OR flags with PLAYBACK. Choose at most one mute, scope and lock option. */
+enum {
+    DS_EVAL_PLAYBACK = 0,
+    DS_EVAL_IGNORE_MUTE = 1,
+    DS_EVAL_MUTE_SELF_ONLY = 2,
+    DS_EVAL_IGNORE_SOLO = 4,
+    DS_EVAL_DOCUMENT_SOLO = 8,
+    DS_EVAL_SOLO_SELF_ONLY = 16,
+    DS_EVAL_SOLO_FLAGGED = 32,
+    DS_EVAL_EXCLUDE_LOCKED = 64,
+    DS_EVAL_LOCK_ANCESTORS_ONLY = 128,
+    DS_EVAL_RAW = DS_EVAL_IGNORE_MUTE | DS_EVAL_IGNORE_SOLO
+};
+
+DsStatus ds_curve_plan_compile_with_policy(const DsDoc *doc, const DsCurveEvalRequest *reqs,
+                                           size_t req_len, size_t output_slots, uint32_t flags,
+                                           DsCurvePlan **out_plan);
+DsStatus ds_curve_plan_requirements(const DsCurvePlan *plan, DsPlaybackRequirements *out);
+void ds_curve_plan_destroy(DsCurvePlan *plan);
+DsPlaybackScratch *ds_playback_scratch_create(void);
+DsStatus ds_playback_scratch_prepare(DsPlaybackScratch *scratch, const DsCurvePlan *plan);
+void ds_playback_scratch_destroy(DsPlaybackScratch *scratch);
+DsStatus ds_curve_plan_evaluate(const DsCurvePlan *plan, const DsDoc *doc,
+                                DsPlaybackScratch *scratch, int64_t tick,
+                                const double *base, double *out, size_t slot_len);
 
 /*
  * Each quaternion slot contains four consecutive doubles in x, y, z, w order.

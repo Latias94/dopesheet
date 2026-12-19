@@ -2,7 +2,7 @@ use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Ui};
 use dopesheet::DocumentStamp;
 use dopesheet::TrackId;
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditPolicy, SelectionIntent, plan_toggle_track_flag};
+use dopesheet::interaction::{EditCapabilities as Caps, SelectionIntent, plan_toggle_track_flag};
 use dopesheet::model::{TimelineDoc, TrackFlags, UnitTag};
 use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
 
@@ -95,7 +95,8 @@ fn track_row(
 ) -> Option<RowAction> {
     let doc = ws.doc();
     let track = row.track_id;
-    let editable = ws.edit_policy() == EditPolicy::Editable;
+    let caps = ws.edit_capabilities();
+    let editable = caps.contains(Caps::HIERARCHY);
     let entry = doc.track(track)?;
     let props = entry.properties();
     let theme = panel.theme;
@@ -154,7 +155,9 @@ fn track_row(
     }
     if flags_start > start + 1.0 {
         ui.set_cursor_screen_pos(panel.point([start, top]));
-        if ui.invisible_button("##select", [flags_start - start, row.height_px]) {
+        if ui.invisible_button("##select", [flags_start - start, row.height_px])
+            && caps.contains(Caps::SELECTION)
+        {
             action = Some(RowAction::Select(track));
         }
         if !props.name.is_empty() {
@@ -257,8 +260,9 @@ fn track_row(
                 && entry
                     .parent()
                     .is_none_or(|p| doc.ensure_track_editable(p).is_ok());
-            let _disabled =
-                ui.begin_disabled_with_cond(!editable || (row.effective_locked && !unlock));
+            let _disabled = ui.begin_disabled_with_cond(
+                !caps.contains(Caps::TRACK_PROPERTIES) || (row.effective_locked && !unlock),
+            );
             let x = flags_start + index as f32 * 19.0;
             let button_height = row.height_px.min(20.0);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));

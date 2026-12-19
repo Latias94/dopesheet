@@ -3,6 +3,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #define CHECK(condition)                                                       \
     do {                                                                       \
@@ -61,6 +66,7 @@ static DsDoc *round_trip(const DsDoc *doc)
 
     CHECK(ds_doc_encode_dsbin(doc, &bytes, &len) == DS_STATUS_OK);
     CHECK(bytes != NULL && len > 16);
+    CHECK(bytes[4] == 2 && bytes[5] == 0);
     limits.max_input_bytes = len;
 
     CHECK(ds_doc_decode_dsbin(bytes, len - 1, &limits, &decoded) == DS_STATUS_INVALID_DATA);
@@ -176,6 +182,66 @@ static void check_quat_batch(DsDoc *doc, const DsDoc *other, DsTrackId track, in
     ds_quat_batch_free(batch);
 }
 
+typedef struct Player {
+    const DsCurvePlan *plan;
+    const DsDoc *doc;
+    int64_t tick;
+    double expected;
+} Player;
+
+#ifdef _WIN32
+static DWORD WINAPI play(void *context)
+#else
+static void *play(void *context)
+#endif
+{
+    Player *p = context;
+    DsPlaybackScratch *scratch = ds_playback_scratch_create();
+    double base[] = {0.0, -0.0};
+    double out[2];
+    int i;
+    CHECK(scratch != NULL);
+    CHECK(ds_playback_scratch_prepare(scratch, p->plan) == DS_STATUS_OK);
+    for (i = 0; i < 100; ++i) {
+        out[0] = i % 2 ? -777.0 : 999.0;
+        CHECK(ds_curve_plan_evaluate(p->plan, p->doc, scratch, p->tick, base, out, 2) == DS_STATUS_OK);
+        check_near(out[0], p->expected);
+        CHECK(out[1] == 0.0 && signbit(out[1]));
+    }
+    ds_playback_scratch_destroy(scratch);
+    return 0;
+}
+
+static void check_shared_plan(const DsDoc *doc, DsTrackId track, int64_t start)
+{
+    const DsCurveEvalRequest requests[] = {
+        {track, 0, 1.0, DS_CURVE_BLEND_OVERRIDE},
+        {track, 0, 0.5, DS_CURVE_BLEND_ADDITIVE}
+    };
+    DsCurvePlan *plan = NULL;
+    DsPlaybackRequirements req;
+    CHECK(ds_curve_plan_compile_with_policy(doc, requests, 2, 2, UINT32_MAX, &plan)
+          == DS_STATUS_INVALID_ARGUMENT && plan == NULL);
+    CHECK(ds_curve_plan_compile_with_policy(doc, requests, 2, 2, DS_EVAL_RAW, &plan) == DS_STATUS_OK);
+    CHECK(ds_curve_plan_requirements(plan, &req) == DS_STATUS_OK);
+    CHECK(req.output_slots == 2 && req.writes == 2 && req.scratch_bytes > 0);
+    Player a = {plan, doc, start, 3.0};
+    Player b = {plan, doc, start + 10, 6.0};
+#ifdef _WIN32
+    HANDLE worker = CreateThread(NULL, 0, play, &a, 0, NULL);
+    CHECK(worker != NULL);
+    play(&b);
+    CHECK(WaitForSingleObject(worker, INFINITE) == WAIT_OBJECT_0);
+    CHECK(CloseHandle(worker));
+#else
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, play, &a) == 0);
+    play(&b);
+    CHECK(pthread_join(worker, NULL) == 0);
+#endif
+    ds_curve_plan_destroy(plan);
+}
+
 int main(void)
 {
     const uint64_t doc_id = UINT64_C(0xfedcba9876543210);
@@ -217,6 +283,7 @@ int main(void)
     CHECK(ds_eval_quat_at(decoded, quat, start + 10, rotation) == DS_STATUS_OK);
     check_quat(rotation, quarter_turn);
     check_curve_batch(decoded, curve, start + 10);
+    check_shared_plan(decoded, curve, start);
     check_duplicate_overrides(decoded, curve, start + 10);
     check_quat_batch(decoded, doc, quat, start + 20);
 

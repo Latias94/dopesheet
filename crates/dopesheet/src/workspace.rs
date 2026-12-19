@@ -27,6 +27,7 @@ use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack};
 use crate::view::{
     RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, Viewport2D, VisibleTrackRow,
 };
+use crate::{EditCapabilities, HistoryLimits, InteractionProfile, TimelineCommand};
 use alloc::vec::Vec;
 
 /// Single-view workspace. The one pane lives for the entire workspace lifetime.
@@ -79,6 +80,37 @@ impl DopesheetWorkspace {
         self.host.history()
     }
 
+    pub const fn history_limits(&self) -> HistoryLimits {
+        self.history().limits()
+    }
+
+    pub fn set_history_limits(&mut self, limits: HistoryLimits) {
+        self.host.set_history_limits(limits);
+    }
+
+    pub fn edit_capabilities(&self) -> EditCapabilities {
+        self.session().edit_capabilities()
+    }
+
+    pub fn set_edit_capabilities(
+        &mut self,
+        capabilities: EditCapabilities,
+    ) -> Result<GestureCancellation> {
+        self.host.set_edit_capabilities(self.id, capabilities)
+    }
+
+    pub fn interaction_profile(&self) -> InteractionProfile {
+        self.session().profile
+    }
+
+    pub fn set_interaction_profile(&mut self, profile: InteractionProfile) {
+        self.session_mut().profile = profile;
+    }
+
+    pub fn execute_command(&mut self, command: TimelineCommand) -> PlanResult<InputOutcome> {
+        self.editor().execute_command(command)
+    }
+
     fn pane(&self) -> &TimelinePaneView {
         self.host.pane(self.id).expect("permanent workspace pane")
     }
@@ -92,6 +124,10 @@ impl DopesheetWorkspace {
             .pane_mut(self.id)
             .expect("permanent workspace pane")
             .session_mut()
+    }
+
+    pub fn header_rows(&self) -> &[VisibleTrackRow] {
+        self.pane().header_rows()
     }
 
     pub fn snapshot(&self) -> &TimelineViewSnapshot {
@@ -259,13 +295,15 @@ impl DopesheetWorkspace {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        (self.edit_policy() == EditPolicy::Editable)
+        self.edit_capabilities()
+            .contains(EditCapabilities::HISTORY)
             .then(|| self.host.undo_label())
             .flatten()
     }
 
     pub fn redo_label(&self) -> Option<&str> {
-        (self.edit_policy() == EditPolicy::Editable)
+        self.edit_capabilities()
+            .contains(EditCapabilities::HISTORY)
             .then(|| self.host.redo_label())
             .flatten()
     }
@@ -289,7 +327,7 @@ impl DopesheetWorkspace {
 
     /// Copies the currently selected keys into a value-owned [`KeyClipboard`].
     pub fn copy_selection(&self) -> Result<KeyClipboard> {
-        plan_copy_keys(self.doc(), &self.session().selection)
+        self.host.copy_selection_from(self.id)
     }
 
     /// Pastes a [`KeyClipboard`] into the document in one atomic undoable edit.
@@ -298,8 +336,8 @@ impl DopesheetWorkspace {
         clipboard: &KeyClipboard,
         options: PasteOptions<'_>,
     ) -> Result<bool> {
-        let outcome = plan_paste_keys(self.doc(), clipboard, options)?;
-        Ok(self.apply_outcome(outcome, "Paste keys")?.is_some())
+        let (host, id) = self.parts_mut();
+        Ok(host.paste_keys_from(id, clipboard, options)?.is_some())
     }
 
     /// Duplicates the current key selection at a signed tick `offset` in one undoable edit.
@@ -591,6 +629,15 @@ impl TimelineEditor<'_> {
         self.parts().0.history()
     }
 
+    pub fn edit_capabilities(&self) -> EditCapabilities {
+        self.session().edit_capabilities()
+    }
+
+    pub fn execute_command(&mut self, command: TimelineCommand) -> PlanResult<InputOutcome> {
+        let (host, id) = self.parts_mut();
+        host.execute_command(id, command)
+    }
+
     pub fn session(&self) -> &TimelineSession {
         self.pane().session()
     }
@@ -601,6 +648,10 @@ impl TimelineEditor<'_> {
         host.pane_mut(id)
             .expect("editor requires a live pane")
             .session_mut()
+    }
+
+    pub fn header_rows(&self) -> &[VisibleTrackRow] {
+        self.pane().header_rows()
     }
 
     pub fn snapshot(&self) -> &TimelineViewSnapshot {
@@ -795,13 +846,15 @@ impl TimelineEditor<'_> {
     }
 
     pub fn undo_label(&self) -> Option<&str> {
-        (self.edit_policy() == EditPolicy::Editable)
+        self.edit_capabilities()
+            .contains(EditCapabilities::HISTORY)
             .then(|| self.parts().0.undo_label())
             .flatten()
     }
 
     pub fn redo_label(&self) -> Option<&str> {
-        (self.edit_policy() == EditPolicy::Editable)
+        self.edit_capabilities()
+            .contains(EditCapabilities::HISTORY)
             .then(|| self.parts().0.redo_label())
             .flatten()
     }
@@ -1367,6 +1420,72 @@ mod tests {
         );
         assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 5);
         assert!(ws.mirror_selection(MirrorAxis::Value(0.0)).unwrap());
+    }
+
+    #[test]
+    fn workspace_profile_history_and_clipboard_follow_pane_capabilities() {
+        let (doc, track, keys) = fixture();
+        let mut workspace = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+        workspace.set_interaction_profile(InteractionProfile {
+            drag_threshold_px: 6.,
+            ..Default::default()
+        });
+        assert_eq!(workspace.interaction_profile().drag_threshold_px, 6.);
+        workspace.set_history_limits(HistoryLimits {
+            max_entries: 1,
+            ..Default::default()
+        });
+        assert_eq!(workspace.history_limits().max_entries, 1);
+        workspace
+            .session_mut()
+            .selection
+            .keys
+            .push((track, keys[0]));
+        let clipboard = workspace.copy_selection().unwrap();
+        let options = || PasteOptions {
+            time_mode: crate::interaction::PasteTimeMode::Offset(Tick(50)),
+            ..Default::default()
+        };
+        assert!(workspace.paste_keys(&clipboard, options()).unwrap());
+        workspace
+            .set_edit_capabilities(EditCapabilities::KEY_EDIT)
+            .unwrap();
+        assert!(workspace.copy_selection().is_err());
+        assert!(workspace.paste_keys(&clipboard, options()).is_err());
+        assert!(!workspace.can_undo());
+        assert!(
+            !workspace
+                .execute_command(TimelineCommand::Undo)
+                .unwrap()
+                .consumed
+        );
+        workspace
+            .set_edit_capabilities(EditCapabilities::HISTORY)
+            .unwrap();
+        let command = |shift| TimelineInput::KeyDown {
+            key: TimelineKey::KeyZ,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift,
+                ..Default::default()
+            },
+        };
+        assert!(
+            workspace
+                .dispatch_input(command(false))
+                .unwrap()
+                .changes
+                .document_changed
+        );
+        assert!(workspace.can_redo());
+        assert!(
+            workspace
+                .dispatch_input(command(true))
+                .unwrap()
+                .changes
+                .document_changed
+        );
+        assert!(workspace.can_undo());
     }
 
     fn fixture() -> (TimelineDoc, TrackId, [KeyId; 3]) {

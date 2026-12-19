@@ -1,5 +1,5 @@
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditPolicy, plan_update_clip, plan_update_curve_key};
+use dopesheet::interaction::{EditCapabilities as Caps, plan_update_clip, plan_update_curve_key};
 use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, TimelineDoc};
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
@@ -15,6 +15,13 @@ enum SelectedItem {
 }
 
 impl SelectedItem {
+    fn capability(self) -> Caps {
+        match self {
+            Self::Key(..) => Caps::KEY_EDIT,
+            Self::Clip(..) => Caps::CLIP_EDIT,
+        }
+    }
+
     fn track(self) -> TrackId {
         match self {
             Self::Key(track, _) | Self::Clip(track, _) => track,
@@ -84,8 +91,12 @@ impl Field {
                     Self::Start => Ok(Number::Ticks(clip.start)),
                     Self::Duration => Ok(Number::Ticks(clip.duration)),
                     Self::SourceIn => Ok(Number::Ticks(clip.source_in)),
-                    Self::FadeIn => Ok(Number::Ticks(clip.fade_in_duration())),
-                    Self::FadeOut => Ok(Number::Ticks(clip.fade_out_duration())),
+                    Self::FadeIn => Ok(Number::Ticks(
+                        clip.fades.incoming.map_or(Tick::ZERO, |fade| fade.duration),
+                    )),
+                    Self::FadeOut => Ok(Number::Ticks(
+                        clip.fades.outgoing.map_or(Tick::ZERO, |fade| fade.duration),
+                    )),
                     Self::Speed => match clip.time_warp {
                         ClipTimeWarp::Linear(speed) => Ok(Number::Scalar(speed)),
                         ClipTimeWarp::Curve(_) => Err(CoreError::EditRejected(
@@ -126,8 +137,10 @@ impl Field {
                     (Self::Start, Number::Ticks(value)) => clip.start = value,
                     (Self::Duration, Number::Ticks(value)) => clip.duration = value,
                     (Self::SourceIn, Number::Ticks(value)) => clip.source_in = value,
-                    (Self::FadeIn, Number::Ticks(value)) => clip.set_legacy_fade_in(value)?,
-                    (Self::FadeOut, Number::Ticks(value)) => clip.set_legacy_fade_out(value)?,
+                    (Self::FadeIn, Number::Ticks(value)) => clip.set_fade_duration(true, value)?,
+                    (Self::FadeOut, Number::Ticks(value)) => {
+                        clip.set_fade_duration(false, value)?;
+                    }
                     (Self::Speed, Number::Scalar(value))
                         if matches!(clip.time_warp, ClipTimeWarp::Linear(_)) =>
                     {
@@ -221,7 +234,7 @@ impl TimelineInspector {
         let item = SelectedItem::from_selection(target);
         let mut changed = false;
         if let Some(draft) = &self.draft {
-            if target.edit_policy() == EditPolicy::ReadOnly
+            if !target.edit_capabilities().contains(draft.item.capability())
                 || target.doc().validate_stamp(draft.stamp).is_err()
                 || ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
             {
@@ -251,9 +264,9 @@ impl TimelineInspector {
             SelectedItem::Key(_, _) => "Keyframe · Time in ticks",
             SelectedItem::Clip(_, _) => "Clip · Times in ticks",
         });
-        let locked = target.edit_policy() == EditPolicy::ReadOnly
+        let locked = !target.edit_capabilities().contains(item.capability())
             || target.doc().locking_track(item.track())?.is_some();
-        if target.edit_policy() == EditPolicy::ReadOnly {
+        if !target.edit_capabilities().contains(item.capability()) {
             ui.weak("Read only");
         } else if locked {
             ui.weak("Track is locked");
@@ -291,8 +304,25 @@ impl TimelineInspector {
                                     .doc()
                                     .clip(id)
                                     .ok_or(CoreError::InvalidHandle("clip"))?;
+                                let mut fades = clip.fades;
                                 let mut mode = clip.loop_mode;
                                 let warp = clip.time_warp;
+                                let before = fades;
+                                for (label, slot) in [
+                                    ("In curve", &mut fades.incoming),
+                                    ("Out curve", &mut fades.outgoing),
+                                ] {
+                                    if let Some(fade) = slot {
+                                        fade_fields(ui, label, fade, width);
+                                    }
+                                }
+                                if before != fades {
+                                    self.commit(target)?;
+                                    replace_clip(target, track, id, "Edit fade", |clip| {
+                                        clip.fades = fades;
+                                    })?;
+                                    edited = true;
+                                }
                                 ui.label("Loop mode");
                                 ComboBox::from_id_salt("loop-mode")
                                     .width(width - 12.0)
@@ -462,4 +492,62 @@ fn replace_clip(
     update(&mut clip);
     target.apply_outcome(plan_update_clip(target.doc(), id, clip)?, label)?;
     Ok(())
+}
+
+fn fade_fields(ui: &mut Ui, label: &str, fade: &mut dopesheet::FadeEnvelope, width: f32) {
+    use dopesheet::FadeCurve::{CubicBezier, Exponential, Linear, SmoothStep};
+    let name = match fade.curve {
+        Linear => "Linear",
+        SmoothStep => "SmoothStep",
+        CubicBezier { .. } => "CubicBezier",
+        Exponential { .. } => "Exponential",
+    };
+    ui.label(label);
+    ComboBox::from_id_salt(label)
+        .width(width - 12.)
+        .selected_text(name)
+        .show_ui(ui, |ui| {
+            for (option, curve) in [
+                ("Linear", Linear),
+                ("SmoothStep", SmoothStep),
+                (
+                    "CubicBezier",
+                    CubicBezier {
+                        x1: 0.25,
+                        y1: 0.,
+                        x2: 0.75,
+                        y2: 1.,
+                    },
+                ),
+                ("Exponential", Exponential { exponent: 2. }),
+            ] {
+                if ui.selectable_label(name == option, option).clicked() && name != option {
+                    fade.curve = curve;
+                }
+            }
+        });
+    ui.end_row();
+    ui.label("Start tick");
+    ui.add(egui::DragValue::new(&mut fade.start.0).speed(1.));
+    ui.end_row();
+    match &mut fade.curve {
+        CubicBezier { x1, y1, x2, y2 } => {
+            for (axis, value) in [("X1", x1), ("Y1", y1), ("X2", x2), ("Y2", y2)] {
+                ui.label(axis);
+                ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0));
+                ui.end_row();
+            }
+        }
+        Exponential { exponent } => {
+            ui.label("Exponent");
+            ui.add(
+                egui::DragValue::new(exponent)
+                    .speed(0.01)
+                    .range(f64::MIN_POSITIVE..=f64::MAX)
+                    .clamp_existing_to_range(false),
+            );
+            ui.end_row();
+        }
+        _ => {}
+    }
 }

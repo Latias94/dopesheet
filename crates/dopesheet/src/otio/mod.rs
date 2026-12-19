@@ -16,6 +16,12 @@ use serde_json::Value;
 use crate::nle::SplitRecord;
 use crate::{ClipId, CoreError, DocId, SubSequenceRef, Tick, TrackId, model::TimelineDoc};
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct DissolveEnvelope {
+    phase: crate::FadeEnvelope,
+    rising_left: bool,
+}
+
 mod export;
 mod import;
 mod time;
@@ -79,6 +85,8 @@ pub struct OtioMetadata {
     pub timeline_name: String,
     pub global_start_time: Option<Value>,
     pub media: BTreeMap<ClipId, OtioClipMetadata>,
+    /// Cumulative presentation-time offset from the original unsplit clip.
+    pub original_local_offsets: BTreeMap<ClipId, Tick>,
     pub track_kinds: BTreeMap<TrackId, String>,
     clip_properties: BTreeMap<ClipId, ClipProperties>,
     child_documents: BTreeMap<DocId, OtioMetadata>,
@@ -128,6 +136,19 @@ impl OtioMetadata {
         for fragment in [record.left, record.right] {
             inherit(&mut self.media, record.original, fragment);
             inherit(&mut self.clip_properties, record.original, fragment);
+        }
+        let offset = self
+            .original_local_offsets
+            .get(&record.original)
+            .copied()
+            .unwrap_or(Tick::ZERO);
+        self.original_local_offsets
+            .entry(record.left)
+            .or_insert(offset);
+        if let Some(right) = offset.checked_add(record.original_local_offset) {
+            self.original_local_offsets
+                .entry(record.right)
+                .or_insert(right);
         }
         inherit(&mut self.fade_ins, record.original, record.left);
         inherit(&mut self.fade_outs, record.original, record.right);

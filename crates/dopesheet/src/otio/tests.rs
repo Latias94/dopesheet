@@ -880,3 +880,75 @@ fn otio_bundle_rejects_cycles_and_bounds_nesting() {
         }
     ));
 }
+
+#[test]
+fn split_fade_phase_and_cumulative_lineage_survive_interchange() {
+    let raw = timeline(vec![clip(0, 10, vec![])]);
+    let (mut doc, report) = import_otio_json(&raw.to_string(), DocId(90)).unwrap();
+    let mut meta = report.metadata;
+    let (track, clips) = clip_track(&doc);
+    let mut id = clips.clips()[0];
+    let mut original = doc.clip(id).unwrap().clone();
+    original.fades.incoming = Some(crate::FadeEnvelope {
+        start: Tick::ZERO,
+        duration: seconds(6),
+        curve: crate::FadeCurve::SmoothStep,
+    });
+    doc.replace_clip(track, id, original).unwrap();
+    for cut in [2, 3] {
+        let plan = plan_split(&doc, id, seconds(cut))
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        apply_plan(&mut doc, &plan).unwrap();
+        meta.propagate_splits(&plan.splits);
+        id = plan.splits[0].right;
+    }
+    assert_eq!(meta.original_local_offsets[&id], seconds(3));
+    let (json, report) = export_otio_json_with_metadata(&doc, &meta).unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::UnsupportedEffect && d.message.contains("phase"))
+    );
+    let (restored, report) = import_otio_json(&json, DocId(91)).unwrap();
+    let ids = clip_track(&restored).1.clips();
+    assert_eq!(ids.len(), 3);
+    for (&before, &after) in doc.clip_track(track).unwrap().clips().iter().zip(ids) {
+        assert_eq!(
+            restored.clip(after).unwrap().fades,
+            doc.clip(before).unwrap().fades
+        );
+        assert_eq!(
+            report.metadata.original_local_offsets[&after],
+            meta.original_local_offsets[&before]
+        );
+    }
+}
+
+#[test]
+fn reversed_transition_restores_the_rising_side_by_position() {
+    let raw = timeline(vec![clip(2, 8, vec![]), dissolve(1, 2), clip(4, 8, vec![])]);
+    let (mut doc, report) = import_otio_json(&raw.to_string(), DocId(92)).unwrap();
+    let (track, clips) = clip_track(&doc);
+    let left = clips.clips()[0];
+    let edge = doc.crossfade(track, left, clips.clips()[1]).unwrap();
+    let mut envelope = edge.envelope;
+    envelope.rising_clip = left;
+    envelope.phase.start = seconds(-1);
+    doc.set_transition_envelope(edge.id, envelope).unwrap();
+    let (json, report) = export_otio_json_with_metadata(&doc, &report.metadata).unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::UnsupportedTransition)
+    );
+    let (restored, _) = import_otio_json(&json, DocId(93)).unwrap();
+    let (track, clips) = clip_track(&restored);
+    let ids = clips.clips();
+    let saved = restored.crossfade(track, ids[0], ids[1]).unwrap().envelope;
+    assert_eq!(saved.rising_clip, ids[0]);
+    assert_eq!(saved.phase, envelope.phase);
+}

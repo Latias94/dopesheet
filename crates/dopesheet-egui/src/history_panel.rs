@@ -77,7 +77,10 @@ impl TimelineHistoryPanel {
         ui.push_id(
             ("history", stamp.instance_id, target.session().id()),
             |ui| {
-                if target.edit_policy() == dopesheet::interaction::EditPolicy::ReadOnly {
+                if !target
+                    .edit_capabilities()
+                    .contains(dopesheet::EditCapabilities::HISTORY)
+                {
                     ui.disable();
                 }
                 ScrollArea::vertical()

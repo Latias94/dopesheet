@@ -106,7 +106,7 @@ struct Importer<'a> {
 enum Item<'a> {
     Clip(ClipItem<'a>),
     Gap(Tick),
-    Transition(Offsets, TransitionCurve),
+    Transition(Offsets, TransitionCurve, Option<super::DissolveEnvelope>),
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +126,7 @@ struct TrackItem<'a> {
 
 impl Item<'_> {
     fn transition(self) -> Option<(Offsets, TransitionCurve)> {
-        if let Self::Transition(offsets, curve) = self {
+        if let Self::Transition(offsets, curve, _) = self {
             Some((offsets, curve))
         } else {
             None
@@ -287,10 +287,29 @@ impl<'a> Importer<'a> {
                             overlap_duration(outgoing.filter(|_| !outgoing_clip), path)?,
                         )
                         .map_err(|error| core_error(path, error))?;
+                    let extra = extension(clip);
+                    if let Some(fades) = extra.get("fades") {
+                        clip_item.fades = serde_json::from_value(fades.clone())
+                            .map_err(|_| invalid(path, "invalid fade envelopes"))?;
+                        clip_item
+                            .fades
+                            .validate()
+                            .map_err(|error| core_error(path, error))?;
+                    }
                     let clip_id = self
                         .doc
                         .add_clip(id, clip_item)
                         .map_err(|error| core_error(path, error))?;
+                    if let Some(offset) = extra.get("original_local_offset") {
+                        let ticks = offset
+                            .as_i64()
+                            .filter(|v| *v >= 0)
+                            .ok_or_else(|| invalid(path, "invalid split offset"))?;
+                        self.report
+                            .metadata
+                            .original_local_offsets
+                            .insert(clip_id, Tick(ticks));
+                    }
                     if let Some((offsets, curve)) = incoming {
                         if let Some(left) = previous_clip {
                             let edge = self.doc.crossfade(id, left, clip_id).ok_or_else(|| {
@@ -302,9 +321,18 @@ impl<'a> Importer<'a> {
                                 .entry(left)
                                 .or_default()
                                 .insert(clip_id, offsets);
-                            self.doc
-                                .set_transition_curve(edge.id, curve)
-                                .map_err(|error| core_error(path, error))?;
+                            if let Some(Item::Transition(_, _, Some(saved))) =
+                                previous.map(|item| item.item)
+                            {
+                                let envelope = crate::TransitionEnvelope {
+                                    phase: saved.phase,
+                                    rising_clip: if saved.rising_left { left } else { clip_id },
+                                };
+                                self.doc.set_transition_envelope(edge.id, envelope)
+                            } else {
+                                self.doc.set_transition_curve(edge.id, curve)
+                            }
+                            .map_err(|error| core_error(path, error))?;
                         } else {
                             self.report.metadata.fade_ins.insert(clip_id, offsets);
                             self.fade_curve_diagnostic(curve, path);
@@ -448,7 +476,14 @@ impl<'a> Importer<'a> {
                             "approximated transition as a dissolve",
                         );
                     }
-                    Item::Transition(offsets, curve)
+                    let envelope = extension(value)
+                        .get("envelope")
+                        .map(|raw| {
+                            serde_json::from_value(raw.clone())
+                                .map_err(|_| invalid(&path, "invalid transition envelope"))
+                        })
+                        .transpose()?;
+                    Item::Transition(offsets, curve, envelope)
                 }
                 other => {
                     self.unsupported(

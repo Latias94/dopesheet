@@ -123,20 +123,11 @@ impl CanvasInput {
             self.cancel(ws, out)?;
         }
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
-        if hovered && wheel != (0.0, 0.0) {
-            // Pan/scroll moves the contents with the wheel. Zoom uses the positive wheel sign.
-            let scroll =
-                if modifiers.ctrl || modifiers.command || (modifiers.alt && !modifiers.shift) {
-                    1.0
-                } else {
-                    -1.0
-                };
-            out.accept(&ws.dispatch_input(TimelineInput::Wheel {
-                delta_x: -wheel.0 * 40.0,
-                delta_y: scroll * wheel.1 * 40.0,
-                pointer_px,
-                modifiers,
-            })?);
+        if hovered && self.grabbed.is_none() && wheel != (0.0, 0.0) {
+            let input =
+                ws.session()
+                    .wheel_input(pointer_px, (-wheel.0 * 40., -wheel.1 * 40.), modifiers);
+            out.accept(&ws.dispatch_input(input)?);
         }
         if (hovered || self.keyboard)
             && !io.want_text_input()
@@ -155,16 +146,6 @@ impl CanvasInput {
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let pressed = |key| ui.is_key_pressed_with_repeat(key, false);
-        if ws.edit_policy() == dopesheet::interaction::EditPolicy::Editable
-            && (modifiers.ctrl || modifiers.command)
-            && self.grabbed.is_none()
-        {
-            if pressed(Key::Y) || (modifiers.shift && pressed(Key::Z)) {
-                out.needs_redraw |= ws.redo()?.is_some();
-            } else if pressed(Key::Z) {
-                out.needs_redraw |= ws.undo()?.is_some();
-            }
-        }
         for (key, mapped) in [
             (Key::Space, TimelineKey::Space),
             (Key::Escape, TimelineKey::Escape),
@@ -173,6 +154,8 @@ impl CanvasInput {
             (Key::Home, TimelineKey::Home),
             (Key::End, TimelineKey::End),
             (Key::F, TimelineKey::KeyF),
+            (Key::Z, TimelineKey::KeyZ),
+            (Key::Y, TimelineKey::KeyY),
             (Key::LeftArrow, TimelineKey::Left),
             (Key::RightArrow, TimelineKey::Right),
         ] {

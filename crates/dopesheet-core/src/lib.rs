@@ -6,8 +6,8 @@
 //! - `eval`: Slim shipping runtime (`time`, `id`, `model`, `curve`, `eval`) with compiled
 //!   scalar/quaternion/group batches, non-destructive [`curve::CurveModifier`] stacks, clip
 //!   loops/warps, and [`SubSequenceResolver`] composition.
-//! - `binary`: Zero-dependency `.dsbin` v1 binary archive codec (`binary`) with CRC-32 framing
-//!   and bounded [`binary::DecodeLimits`].
+//! - `binary`: Zero-dependency `.dsbin` v2 codec with v1 decoding, CRC-32 framing,
+//!   and bounded `binary::DecodeLimits`.
 //! - `edit` *(default)*: Full authoring kernel adding `time::ruler`, `curve::process`,
 //!   `model::envelope` (4-ary M4 pyramid), `nle`, `transaction`, `interaction`, and `view`.
 //! - `std` *(default)*: Enables `std::error::Error` and standard-library conveniences.
@@ -82,10 +82,11 @@ pub mod view;
 
 pub use error::{CoreError, CoreError as DopesheetError, Result};
 pub use id::{
-    BindingSlotId, ChannelGroupId, ChannelPathId, ClipId, DocId, DocumentStamp, HistoryHeadId,
-    InstanceId, KeyId, LeaseId, LinkGroupId, MarkerId, PayloadId, PlanId, PreviewStamp,
-    PublicationStamp, ScalarCurveRef, SessionId, SlotArena, SubSequenceBinding, SubSequenceConfig,
-    SubSequenceRef, SubSequenceResolver, TrackId, TransitionId,
+    BindingSlotId, ChannelGroupId, ChannelPathId, ChannelSelector, ClipId, DocId, DocumentStamp,
+    HistoryHeadId, InstanceId, InstancePathId, InstanceSelector, KeyId, LeaseId, LinkGroupId,
+    LogicalSubSequenceBinding, MarkerId, PayloadId, PlanId, PreviewStamp, PublicationStamp,
+    ScalarCurveRef, SessionId, SlotArena, SubSequenceBinding, SubSequenceConfig, SubSequenceRef,
+    SubSequenceResolver, TrackId, TransitionId,
 };
 pub use model::{
     ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
@@ -95,3 +96,17 @@ pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,
     TimeSigChange, TimeSigMap, Timebase,
 };
+
+#[cfg(feature = "edit")]
+pub use interaction::{
+    EditCapabilities, InteractionProfile, SnapPolicy, SnapScope, TimelineCommand,
+    TrackVisibilityScope,
+};
+#[cfg(feature = "edit")]
+pub use model::preview::PreviewLimits;
+#[cfg(feature = "edit")]
+pub use nle::{CrossfadeEditPolicy, FadeSplitPolicy, NleEditOptions};
+#[cfg(feature = "edit")]
+pub use transaction::{ChangeScope, ChangeSet, HistoryLimits, OversizedEntryPolicy, PreparedEdit};
+#[cfg(feature = "edit")]
+pub use view::{ExpandedRowIndex, FilterWorkspace, ProjectionDamage, UpdatedLayers, ViewUpdate};

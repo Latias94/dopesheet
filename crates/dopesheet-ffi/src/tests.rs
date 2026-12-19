@@ -235,3 +235,97 @@ fn c_decode_budgets_preserve_zero_and_wide_work_limits() {
     );
     assert_eq!(core.intersect(DecodeLimits::default()).max_input_bytes, 0);
 }
+
+#[test]
+fn archived_muted_curve_has_shared_plan_and_independent_players() {
+    use dopesheet_core::model::{TrackFlags, TrackProperties};
+    let mut source = DsDoc(TimelineDoc::new(DocId(81)));
+    let mut track = DsTrackId {
+        index: 0,
+        generation: 0,
+    };
+    // SAFETY: All inputs are live, outputs are exclusive locals and the archive
+    // remains owned until decode completes. Scoped readers join before destruction.
+    unsafe {
+        assert_eq!(
+            ds_doc_add_curve_track(&mut source, 5.0, &mut track),
+            DS_STATUS_OK
+        );
+        source
+            .0
+            .set_track_properties(
+                track.into(),
+                TrackProperties {
+                    flags: TrackFlags::MUTE,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut bytes = ptr::null_mut();
+        let mut len = 0;
+        assert_eq!(
+            ds_doc_encode_dsbin(&source, &mut bytes, &mut len),
+            DS_STATUS_OK
+        );
+        assert_eq!(&slice::from_raw_parts(bytes, len)[..6], b"DSBT\x02\x00");
+        let mut decoded = ptr::null_mut();
+        assert_eq!(
+            ds_doc_decode_dsbin(bytes, len, ptr::null(), &mut decoded),
+            DS_STATUS_OK
+        );
+        ds_bytes_free(bytes, len);
+        let doc = &*decoded;
+        let request = DsCurveEvalRequest {
+            track,
+            slot: 0,
+            weight: 1.,
+            blend: 0,
+        };
+        for (flags, expected) in [(DS_EVAL_PLAYBACK, 3.), (DS_EVAL_RAW, 5.)] {
+            let mut handle = ptr::null_mut();
+            assert_eq!(
+                ds_curve_plan_compile_with_policy(doc, &request, 1, 2, flags, &mut handle),
+                DS_STATUS_OK
+            );
+            let plan = &*handle;
+            std::thread::scope(|scope| {
+                for tick in [i64::MIN, 0, i64::MAX] {
+                    scope.spawn(move || {
+                        let player = ds_playback_scratch_create();
+                        let mut slots = [3., -0.];
+                        assert_eq!(
+                            ds_curve_plan_evaluate(
+                                plan,
+                                doc,
+                                player,
+                                tick,
+                                slots.as_ptr(),
+                                slots.as_mut_ptr(),
+                                2
+                            ),
+                            DS_STATUS_CAPACITY_EXCEEDED
+                        );
+                        assert_eq!(ds_playback_scratch_prepare(player, plan), DS_STATUS_OK);
+                        assert_eq!(
+                            ds_curve_plan_evaluate(
+                                plan,
+                                doc,
+                                player,
+                                tick,
+                                slots.as_ptr(),
+                                slots.as_mut_ptr(),
+                                2
+                            ),
+                            DS_STATUS_OK
+                        );
+                        assert_eq!(slots[0], expected);
+                        assert_eq!(slots[1].to_bits(), (-0.0_f64).to_bits());
+                        ds_playback_scratch_destroy(player);
+                    });
+                }
+            });
+            ds_curve_plan_destroy(handle);
+        }
+        ds_doc_free(decoded);
+    }
+}

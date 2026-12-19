@@ -53,10 +53,25 @@ pub struct TimelineWidgetOutput {
     /// Traversals and seeks in input order, including multiple events per frame.
     pub playback_intervals: dopesheet::PlaybackIntervals,
     pub changes: InputChanges,
+    /// Union of all layers projected during this frame.
+    pub updated_layers: dopesheet::UpdatedLayers,
+    pub view_stamp: Option<dopesheet::view::ViewStamp>,
+    pub snapshot_identity: Option<dopesheet::view::SnapshotIdentity>,
+    /// Publication consumed by the last successful projection.
+    pub change_cursor: u64,
     pub captured_button: Option<dopesheet::interaction::PointerButton>,
 }
 
 impl TimelineWidgetOutput {
+    fn project(&mut self, editor: &mut TimelineEditor<'_>) -> dopesheet::Result<()> {
+        let (layers, snapshot) = editor.update_snapshot()?;
+        self.updated_layers.or_assign(layers);
+        self.view_stamp = snapshot.view_stamp;
+        self.snapshot_identity = snapshot.identity;
+        self.change_cursor = snapshot.identity.map_or(0, |id| id.publish_rev);
+        Ok(())
+    }
+
     pub(crate) fn accept(&mut self, outcome: &InputOutcome) {
         self.needs_redraw |= outcome.needs_redraw;
         self.needs_tick = outcome.needs_tick;
@@ -78,7 +93,6 @@ pub struct TimelineWidget {
     split_ratio: Option<f32>,
     previous_loop: Option<TickRange>,
     filter_scratch: dopesheet::view::TrackFilter,
-    row_scratch: Vec<dopesheet::view::VisibleTrackRow>,
 }
 
 impl TimelineWidget {
@@ -227,6 +241,10 @@ impl TimelineWidget {
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let mut toolbar = Toolbar::new(ui);
+        let transport = ui.begin_disabled_with_cond(
+            !ws.edit_capabilities()
+                .contains(dopesheet::EditCapabilities::TRANSPORT),
+        );
         let playing = ws.session().playback.state == PlayState::Playing;
         toolbar.item(60.0);
         if toggle(
@@ -268,6 +286,7 @@ impl TimelineWidget {
             ws.set_playback(playback);
             out.needs_redraw = true;
         }
+        drop(transport);
         toolbar.item(118.0);
         let mut readout = StackLabel::<64>::new();
         format_playhead_readout(
@@ -284,17 +303,21 @@ impl TimelineWidget {
         toolbar.item(50.0);
         history_button(ui, ws, false, out)?;
         self.view_controls(&mut toolbar, ws, out)?;
-        toolbar.item(50.0);
-        let snap = ws.session().snap_config.enabled_time || ws.session().snap_config.enabled_value;
-        if toggle(ui, "Snap", snap, 50.0, "Toggle time and value snapping") {
-            let config = &mut ws.session_mut().snap_config;
-            config.enabled_time = !snap;
-            config.enabled_value = !snap;
-            out.needs_redraw = true;
+        let snap = &mut ws.session_mut().snap_config;
+        for (label, enabled) in [
+            ("Time Snap", &mut snap.enabled_time),
+            ("Value Snap", &mut snap.enabled_value),
+        ] {
+            toolbar.item(84.0);
+            if toggle(ui, label, *enabled, 84.0, label) {
+                *enabled = !*enabled;
+                out.needs_redraw = true;
+            }
         }
         toolbar.item(60.0);
         let disabled = ui.begin_disabled_with_cond(
-            ws.edit_policy() == dopesheet::interaction::EditPolicy::ReadOnly,
+            !ws.edit_capabilities()
+                .contains(dopesheet::EditCapabilities::KEY_EDIT),
         );
         let cage = ws.session().retime_cage_enabled;
         if toggle(
@@ -457,9 +480,8 @@ impl TimelineWidget {
                 out.needs_redraw |= changed;
                 out.changes.viewport_changed |= changed;
             }
-            ws.project_track_rows(&mut self.row_scratch)?;
         }
-        ws.update_snapshot()?;
+        out.project(ws)?;
         let row_action = ui.with_window_draw_list(|draw| {
             let canvas = Canvas {
                 draw,
@@ -480,7 +502,7 @@ impl TimelineWidget {
                     Canvas { origin, ..canvas },
                     headers,
                     ws,
-                    &self.row_scratch,
+                    ws.header_rows(),
                 );
                 ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
                 ui.dummy([0.0, 0.0]);
@@ -489,10 +511,15 @@ impl TimelineWidget {
                 None
             }
         });
+        let mut changed = false;
         if let Some(action) = row_action {
-            out.needs_redraw |= apply_row_action(ws, action)?;
+            changed |= apply_row_action(ws, action)?;
         }
-        out.needs_redraw |= self.context_menu.show_popup(ui, ws)?;
+        changed |= self.context_menu.show_popup(ui, ws)?;
+        if changed {
+            out.project(ws)?;
+            out.needs_redraw = true;
+        }
         Ok(())
     }
 }
@@ -529,7 +556,13 @@ fn history_button(
         clicked
     };
     if clicked {
-        out.needs_redraw |= if undo { ws.undo()? } else { ws.redo()? }.is_some();
+        use dopesheet::TimelineCommand;
+        let command = if undo {
+            TimelineCommand::Undo
+        } else {
+            TimelineCommand::Redo
+        };
+        out.accept(&ws.execute_command(command)?);
     }
     Ok(())
 }

@@ -37,6 +37,8 @@ pub enum TimelineKey {
     Home,
     End,
     KeyF,
+    KeyZ,
+    KeyY,
 }
 
 /// Positions and wheel deltas use logical pixels in the viewport's canvas coordinates.
@@ -94,6 +96,8 @@ pub struct InputOutcome {
     pub lease_event: Option<LeaseEvent>,
     pub commit_proposal: Option<CommitProposal>,
     pub nle_plan: Option<EditPlan>,
+    /// Undo or redo requested from the host that owns the history stack.
+    pub history_command: Option<TimelineCommand>,
     pub playback_interval: Option<EvalInterval>,
 }
 
@@ -232,6 +236,18 @@ mask!(
 mask!(MarqueeTargetMask, KEYS = 0, CLIPS = 1, MARKERS = 2);
 
 impl EditCapabilities {
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if bits & !Self::full().0 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
     pub const fn full() -> Self {
         Self((1 << 10) - 1)
     }
@@ -430,6 +446,8 @@ pub enum TimelineCommand {
     FrameVisible,
     FrameSelectionOrAll,
     ToggleLoop,
+    Undo,
+    Redo,
 }
 
 impl From<SnapTrackScope> for super::TrackVisibilityScope<'_> {

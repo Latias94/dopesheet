@@ -56,13 +56,15 @@ enum TrackMetadataJson {
 #[derive(Serialize)]
 struct TransitionDopesheetMeta {
     curve: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    envelope: Option<super::DissolveEnvelope>,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TransitionMetadataJson {
     Empty(EmptyObj),
-    SmoothStep { dopesheet: TransitionDopesheetMeta },
+    Extended { dopesheet: TransitionDopesheetMeta },
 }
 
 #[derive(Serialize)]
@@ -487,6 +489,7 @@ struct ClipPlan<'a> {
 
 #[derive(Clone, Copy)]
 struct Transition {
+    envelope: Option<super::DissolveEnvelope>,
     offsets: Offsets,
     curve: TransitionCurve,
 }
@@ -699,18 +702,44 @@ impl<'a> Exporter<'a, '_> {
                 after: sub(duration, before, &path)?,
             }
         };
+        let phase = edge.envelope.phase;
+        let rising_left = edge.envelope.rising_clip == left.id;
+        let extended = rising_left
+            || phase.start != Tick::ZERO
+            || phase.duration != duration
+            || edge.envelope.legacy_curve().is_none();
+        if extended {
+            self.warn(DiagnosticKind::UnsupportedTransition, &format!("track {track:?}"),
+                "OTIO dissolve approximates a reversed, non-linear or phase-shifted transition. Exact envelope stored in dopesheet metadata");
+        }
         Ok(Some(Transition {
+            envelope: extended.then_some(super::DissolveEnvelope { phase, rising_left }),
             offsets,
             curve: edge.curve(),
         }))
     }
 
     fn fade(&mut self, clip: &Clip, crossfade: bool, incoming: bool) -> Option<Transition> {
+        let fade = if incoming {
+            clip.fades.incoming
+        } else {
+            clip.fades.outgoing
+        }?;
+        let aligned = if incoming {
+            fade.start == Tick::ZERO
+        } else {
+            fade.start.checked_add(fade.duration) == Some(clip.duration)
+        };
+        if !aligned || fade.duration > clip.duration || fade.curve != crate::FadeCurve::Linear {
+            self.warn(DiagnosticKind::UnsupportedEffect, &format!("clip {:?}", clip.id),
+                "OTIO linear dissolve approximates a non-linear or phase-shifted fade. Exact envelope stored in dopesheet metadata");
+        }
         let duration = if incoming {
             clip.fade_in_duration()
         } else {
             clip.fade_out_duration()
-        };
+        }
+        .min(clip.duration);
         if duration == Tick::ZERO {
             return None;
         }
@@ -752,6 +781,7 @@ impl<'a> Exporter<'a, '_> {
                 }
             });
         Some(Transition {
+            envelope: None,
             offsets,
             curve: TransitionCurve::Linear,
         })
@@ -858,7 +888,12 @@ impl<'a> Exporter<'a, '_> {
         let Some(duration) = plan.cut_end.checked_sub(plan.cut_start) else {
             return Err(core_error(&path(), crate::CoreError::ArithmeticOverflow));
         };
+        let offset = self
+            .metadata
+            .and_then(|meta| meta.original_local_offsets.get(&clip_id))
+            .copied();
         if self.metadata.is_none()
+            && clip.fades == crate::ClipFades::none()
             && self.bundle.is_none()
             && matches!(clip.time_warp, ClipTimeWarp::Linear(1.0))
         {
@@ -903,7 +938,7 @@ impl<'a> Exporter<'a, '_> {
                 source_range: Some(range),
                 effects,
                 markers,
-                metadata: clip_metadata(clip, properties, anchor, content.origin)?,
+                metadata: clip_metadata(clip, properties, offset, anchor, content.origin)?,
             })));
         }
 
@@ -960,7 +995,7 @@ impl<'a> Exporter<'a, '_> {
             media_references,
             active_media_reference_key: active,
             markers,
-            metadata: clip_metadata(clip, properties, anchor, None)?,
+            metadata: clip_metadata(clip, properties, offset, anchor, None)?,
         })))
     }
 
@@ -1064,7 +1099,15 @@ impl<'a> Exporter<'a, '_> {
 
     fn transition(&mut self, transition: Transition, path: impl Fn() -> String) -> TransitionJson {
         let metadata = match transition.curve {
-            TransitionCurve::Linear => TransitionMetadataJson::Empty(EmptyObj {}),
+            TransitionCurve::Linear => match transition.envelope {
+                None => TransitionMetadataJson::Empty(EmptyObj {}),
+                Some(envelope) => TransitionMetadataJson::Extended {
+                    dopesheet: TransitionDopesheetMeta {
+                        curve: "linear",
+                        envelope: Some(envelope),
+                    },
+                },
+            },
             TransitionCurve::SmoothStep => {
                 let p = path();
                 self.warn(
@@ -1072,9 +1115,10 @@ impl<'a> Exporter<'a, '_> {
                     &p,
                     "OTIO dissolve is linear; stored smooth-step in dopesheet metadata",
                 );
-                TransitionMetadataJson::SmoothStep {
+                TransitionMetadataJson::Extended {
                     dopesheet: TransitionDopesheetMeta {
                         curve: "smooth_step",
+                        envelope: transition.envelope,
                     },
                 }
             }
@@ -1215,13 +1259,15 @@ fn unit_source(clip: &Clip, lead: Tick, path: impl Fn() -> String) -> Result<Tic
 fn clip_metadata(
     clip: &Clip,
     properties: Option<&ClipProperties>,
+    offset: Option<Tick>,
     anchor: Option<WarpAnchor>,
     origin: Option<RationalTimeJson>,
 ) -> Result<ClipMetadataJson> {
     let saved = properties
         .and_then(|properties| properties.metadata.as_ref())
         .and_then(Value::as_object);
-    if saved.is_none_or(Map::is_empty) {
+    let fades = (clip.fades != crate::ClipFades::none()).then_some(clip.fades);
+    if saved.is_none_or(Map::is_empty) && fades.is_none() && offset.is_none() {
         let base = ClipDopesheetMeta {
             source_rate: clip.source_rate,
             payload: clip.payload.0,
@@ -1246,6 +1292,16 @@ fn clip_metadata(
     let rate = serde_json::to_value(clip.source_rate).map_err(super::OtioError::Json)?;
     extension.insert("source_rate".into(), rate);
     extension.insert("payload".into(), Value::from(clip.payload.0));
+    extension.remove("fades");
+    if let Some(fades) = fades {
+        extension.insert(
+            "fades".into(),
+            serde_json::to_value(fades).map_err(super::OtioError::Json)?,
+        );
+    }
+    if let Some(offset) = offset {
+        extension.insert("original_local_offset".into(), Value::from(offset.0));
+    }
     extension.remove("warp_anchor");
     if let Some(anchor) = anchor {
         let value = serde_json::to_value(anchor).map_err(super::OtioError::Json)?;
