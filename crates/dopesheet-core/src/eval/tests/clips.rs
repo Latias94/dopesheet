@@ -227,6 +227,64 @@ fn warmed_clips_use_a_single_crossfade_and_the_canonical_source_map() {
 }
 
 #[test]
+fn phased_fades_and_reversed_transitions_sample_without_allocating() {
+    use crate::{ClipFades, FadeCurve, FadeEnvelope, TransitionEnvelope};
+
+    let mut doc = TimelineDoc::new(DocId(12));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let phase = FadeEnvelope {
+        start: Tick(-10),
+        duration: Tick(40),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    };
+    let mut clip = Clip::new(range(0, 30), Tick::ZERO, FrameRate::FPS_60, PayloadId(1)).unwrap();
+    clip.fades = ClipFades {
+        incoming: Some(phase),
+        outgoing: Some(phase),
+    };
+    let a = doc.add_clip(track, clip).unwrap();
+    let b = doc
+        .add_clip(
+            track,
+            Clip::new(range(20, 30), Tick::ZERO, FrameRate::FPS_60, PayloadId(2)).unwrap(),
+        )
+        .unwrap();
+    let transition = doc.crossfade(track, a, b).unwrap().id;
+    doc.set_transition_envelope(
+        transition,
+        TransitionEnvelope {
+            phase,
+            rising_clip: a,
+        },
+    )
+    .unwrap();
+    let mut hits = Vec::with_capacity(2);
+    sample_clips(&doc, track, t(25), &mut hits).unwrap();
+    let allocation = allocation_counter::measure(|| {
+        for _ in 0..16 {
+            for (tick, expected) in [(0, 0.0625), (10, 0.25), (15, 0.140_625)] {
+                sample_clips(&doc, track, t(tick), &mut hits).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].blend_weight, expected);
+            }
+            // The transition replaces the two clip fades. The earlier clip rises.
+            sample_clips(&doc, track, t(25), &mut hits).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].clip_id, a);
+            assert_eq!(hits[0].blend_weight, 0.140_625);
+            assert_eq!(hits[1].blend_weight, 0.859_375);
+        }
+    });
+    assert_eq!(allocation.count_total, 0);
+    assert_eq!(allocation.bytes_total, 0);
+}
+
+#[test]
 fn nested_clip_crossfade_uses_true_overlap_intersection() {
     let mut doc = TimelineDoc::new(DocId(11));
     let track = doc

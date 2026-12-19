@@ -102,7 +102,11 @@ impl FadeEnvelope {
     }
 
     pub fn shift_checked(&self, consumed_local: Tick) -> Result<Self> {
-        let start = i64::try_from(self.start.diff_i128(consumed_local))
+        self.shift_wide(i128::from(consumed_local.0))
+    }
+
+    pub(crate) fn shift_wide(&self, consumed_local: i128) -> Result<Self> {
+        let start = i64::try_from(i128::from(self.start.0) - consumed_local)
             .map_err(|_| CoreError::ArithmeticOverflow)?;
         Ok(Self {
             start: Tick(start),

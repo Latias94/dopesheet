@@ -5,8 +5,8 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, LinkGroupId, TrackId};
-use crate::model::doc::edit::{clip_id_at, clip_overlaps, link_id_at};
-use crate::model::{Clip, Marker, TimelineDoc, TransitionCurve};
+use crate::model::doc::edit::{apply, clip_id_at, link_id_at};
+use crate::model::{Clip, Marker, TimelineDoc};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
 
@@ -14,7 +14,10 @@ use super::geometry::{
     BoundaryEvents, FeasibilityScratch, GeometryResult, Motion, MotionKind, PreparedTrack,
     TrackMotion, connected_side,
 };
-use super::{ConstraintBlocker, EditFeasibility, EditPlan, PlanOutcome, PlanResult, SplitRecord};
+use super::{
+    ConstraintBlocker, CrossfadeEditPolicy, EditFeasibility, EditPlan, FadePlacement,
+    NleEditOptions, PlanOutcome, PlanResult, SplitRecord, project_clip_fades_for_placement,
+};
 
 #[derive(Debug)]
 pub(super) enum MarkerEdit {
@@ -26,6 +29,7 @@ pub(super) enum MarkerEdit {
 pub(super) struct Draft<'a> {
     pub doc: &'a TimelineDoc,
     pub splits: Vec<SplitRecord>,
+    options: NleEditOptions,
     tracks: BTreeMap<TrackId, TrackMotion>,
     new_clips: Vec<(TrackId, ClipId)>,
     right_groups: Vec<Vec<ClipId>>,
@@ -35,9 +39,10 @@ pub(super) struct Draft<'a> {
 }
 
 impl<'a> Draft<'a> {
-    pub fn new(doc: &'a TimelineDoc) -> Self {
+    pub fn new(doc: &'a TimelineDoc, options: NleEditOptions) -> Self {
         Self {
             doc,
+            options,
             splits: Vec::new(),
             tracks: BTreeMap::new(),
             new_clips: Vec::new(),
@@ -53,16 +58,25 @@ impl<'a> Draft<'a> {
     }
 
     pub fn put(&mut self, owner: TrackId, clip: Clip, kind: MotionKind) -> Result<()> {
+        let motion = Motion::new(clip, kind, self.options);
         let track = self.track_mut(owner)?;
-        track.changed.insert(clip.id);
-        track.clips.insert(clip.id, Motion { clip, kind });
+        track.changed.insert(motion.clip.id);
+        track.clips.insert(motion.clip.id, motion);
         Ok(())
     }
 
-    pub fn add(&mut self, track: TrackId, mut clip: Clip, kind: MotionKind) -> Result<ClipId> {
+    pub fn add(
+        &mut self,
+        track: TrackId,
+        mut clip: Clip,
+        kind: MotionKind,
+        origin: Option<ClipId>,
+    ) -> Result<ClipId> {
         let id = clip_id_at(self.doc, self.new_clips.len())?;
         clip.id = id;
-        self.put(track, clip, kind)?;
+        let mut motion = Motion::new(clip, kind, self.options);
+        motion.origin = origin.unwrap_or(id);
+        self.track_mut(track)?.clips.insert(id, motion);
         self.new_clips.push((track, id));
         Ok(id)
     }
@@ -84,6 +98,46 @@ impl<'a> Draft<'a> {
     pub fn marker(&mut self, track: TrackId, edit: MarkerEdit) {
         self.check_lock(track);
         self.markers.push((track, edit));
+    }
+
+    pub fn fragment(&self, clip: &Clip, start: Tick, end: Tick) -> GeometryResult<Clip> {
+        // A ripple can separate the two participants entirely. Check each cut
+        // against the committed layout before looking for surviving overlaps.
+        if self.options.crossfade_edit == CrossfadeEditPolicy::RejectInsideTransition {
+            let owner = self.doc.clip_owner(clip.id).expect("committed clip");
+            let track = self.doc.clip_track(owner).expect("committed clip track");
+            for tick in [start, end] {
+                if tick > clip.start
+                    && tick.diff_i128(clip.start) < i128::from(clip.duration.0)
+                    && track.query_active_indices(tick).any(|index| {
+                        let other = track.clips()[index];
+                        other != clip.id
+                            && self.doc.clip(other).is_some_and(|peer| peer.start < tick)
+                    })
+                {
+                    return Err(ConstraintBlocker::SplitInsideTransition(clip.id));
+                }
+            }
+        }
+        let duration = end
+            .checked_sub(start)
+            .filter(|d| *d > Tick::ZERO)
+            .ok_or(ConstraintBlocker::MinClipDuration)?;
+        let phase = i128::from(clip.warp_phase_offset.0) + start.diff_i128(clip.start);
+        let mut cropped = clip.clone();
+        cropped.warp_phase_offset =
+            Tick(i64::try_from(phase).map_err(|_| ConstraintBlocker::WarpBoundsExceeded(clip.id))?);
+        cropped.start = start;
+        cropped.duration = duration;
+        cropped.fades = project_clip_fades_for_placement(
+            clip,
+            cropped
+                .range()
+                .map_err(|_| ConstraintBlocker::TimelineFloor)?,
+            FadePlacement::Fragment,
+            self.options.fade_split,
+        )?;
+        Ok(cropped)
     }
 
     pub fn block(&mut self, blocker: ConstraintBlocker) {
@@ -110,13 +164,7 @@ impl<'a> Draft<'a> {
                             .clip(id)
                             .ok_or(CoreError::InvalidHandle("clip"))?
                             .clone();
-                        Ok((
-                            id,
-                            Motion {
-                                clip,
-                                kind: MotionKind::Fixed,
-                            },
-                        ))
+                        Ok((id, Motion::new(clip, MotionKind::Fixed, self.options)))
                     })
                     .collect::<Result<_>>()?;
                 Ok(entry.insert(TrackMotion {
@@ -135,6 +183,15 @@ impl<'a> Draft<'a> {
     }
 
     pub fn validate_span(&self, first: i64, last: i64) -> GeometryResult<()> {
+        self.validate_with(first, last, |_, _, _, _| {})
+    }
+
+    fn validate_with(
+        &self,
+        first: i64,
+        last: i64,
+        mut transition: impl FnMut(TrackId, ClipId, ClipId, crate::TransitionEnvelope),
+    ) -> GeometryResult<()> {
         if let Some(blocker) = self.blocked {
             return Err(blocker);
         }
@@ -146,7 +203,9 @@ impl<'a> Draft<'a> {
             return Err(ConstraintBlocker::MinClipDuration);
         }
         for (&id, track) in &self.tracks {
-            track.validate_span(self.doc, id, first, last)?;
+            track.validate_span(self.doc, id, first, last, |a, b, envelope| {
+                transition(id, a, b, envelope);
+            })?;
         }
         for (_, edit) in &self.markers {
             if let MarkerEdit::Shift(marker) = edit {
@@ -230,7 +289,10 @@ impl<'a> Draft<'a> {
     }
 
     pub fn plan(self, delta: i64) -> PlanResult<PlanOutcome> {
-        self.validate_span(delta, delta)?;
+        let mut transitions = Vec::new();
+        self.validate_with(delta, delta, |track, left, right, envelope| {
+            transitions.push((track, left, right, envelope));
+        })?;
         let mut ops = Vec::new();
         let mut affected = BTreeSet::new();
         // Allocation order matches the model's free stack, including pre-existing vacant slots.
@@ -259,86 +321,36 @@ impl<'a> Draft<'a> {
         for clips in self.right_groups {
             ops.push(EditOp::AddLinkGroup { clips });
         }
-        if !self.splits.is_empty() {
-            let mut origin = BTreeMap::new();
-            for split in &self.splits {
-                let root = origin
-                    .get(&split.original)
-                    .copied()
-                    .unwrap_or(split.original);
-                origin.insert(split.right, root);
-            }
-            for (&track, motion) in &self.tracks {
-                let mut intervals = Vec::with_capacity(motion.clips.len());
-                for (&id, candidate) in &motion.clips {
-                    intervals.push((id, candidate.range_at(delta)?));
+        // Staging preserves IDs on pair reversal. A newly split pair gets an ID only
+        // after all tracks have been rebuilt, including any recycled transition slots.
+        // Resolve those IDs once with the canonical allocator on an isolated snapshot.
+        let mut layout = None;
+        for (track, left, right, envelope) in transitions {
+            let existing = self
+                .doc
+                .crossfade(track, left, right)
+                .or_else(|| self.doc.crossfade(track, right, left));
+            let transition = if let Some(edge) = existing {
+                edge.id
+            } else {
+                if layout.is_none() {
+                    let mut snapshot = self.doc.clone();
+                    apply(&mut snapshot, &ops, &[])?;
+                    layout = Some(snapshot);
                 }
-                let overlaps = clip_overlaps(motion.policy, intervals)?;
-                for (left, right) in overlaps {
-                    if self.doc.crossfade(track, left, right).is_some()
-                        || self.doc.crossfade(track, right, left).is_some()
-                    {
-                        continue;
-                    }
-                    let orig_left = origin.get(&left).copied().unwrap_or(left);
-                    let orig_right = origin.get(&right).copied().unwrap_or(right);
-                    if orig_left == orig_right {
-                        continue;
-                    }
-                    let Some(edge) = self
-                        .doc
-                        .crossfade(track, orig_left, orig_right)
-                        .or_else(|| self.doc.crossfade(track, orig_right, orig_left))
-                    else {
-                        continue;
-                    };
-                    if edge.curve() == TransitionCurve::Linear {
-                        continue;
-                    }
-                    let old_left = self
-                        .doc
-                        .clip(edge.left_clip)
-                        .ok_or(CoreError::InvalidHandle("clip"))?
-                        .range()?;
-                    let old_right = self
-                        .doc
-                        .clip(edge.right_clip)
-                        .ok_or(CoreError::InvalidHandle("clip"))?
-                        .range()?;
-                    let Some(old_overlap) = old_left.intersection(old_right) else {
-                        continue;
-                    };
-                    let left_motion = &motion.clips[&left];
-                    let right_motion = &motion.clips[&right];
-                    let pre_overlap = left_motion.clip.range().ok().and_then(|a| {
-                        right_motion
-                            .clip
-                            .range()
-                            .ok()
-                            .and_then(|b| a.intersection(b))
-                    });
-                    let final_overlap = left_motion
-                        .range_at(delta)?
-                        .intersection(right_motion.range_at(delta)?);
-                    let expected_final = if delta != 0
-                        && left_motion.kind == MotionKind::Shift
-                        && right_motion.kind == MotionKind::Shift
-                    {
-                        old_overlap.checked_add(Tick(delta))
-                    } else {
-                        Some(old_overlap)
-                    };
-                    if pre_overlap == Some(old_overlap) && final_overlap == expected_final {
-                        ops.push(EditOp::SetCrossfadeCurve {
-                            track,
-                            left,
-                            right,
-                            curve: edge.curve(),
-                        });
-                        affected.insert(track);
-                    }
-                }
-            }
+                layout
+                    .as_ref()
+                    .and_then(|doc| doc.crossfade(track, left, right))
+                    .ok_or(CoreError::InvariantViolation(
+                        "missing projected transition",
+                    ))?
+                    .id
+            };
+            ops.push(EditOp::SetTransitionEnvelope {
+                transition,
+                envelope,
+            });
+            affected.insert(track);
         }
         for (track, edit) in self.markers {
             ops.push(match edit {
@@ -397,38 +409,6 @@ pub(super) fn with_linked(
 
 pub(super) fn owner_of(doc: &TimelineDoc, id: ClipId) -> Result<TrackId> {
     doc.clip_owner(id).ok_or(CoreError::InvalidHandle("clip"))
-}
-
-pub(super) fn placement_clip(clip: &Clip, start: Tick, end: Tick) -> GeometryResult<Clip> {
-    let duration = end
-        .checked_sub(start)
-        .filter(|d| *d > Tick::ZERO)
-        .ok_or(ConstraintBlocker::MinClipDuration)?;
-    let phase = i128::from(clip.warp_phase_offset.0) + start.diff_i128(clip.start);
-    let mut cropped = clip.clone();
-    cropped.warp_phase_offset =
-        Tick(i64::try_from(phase).map_err(|_| ConstraintBlocker::WarpBoundsExceeded(clip.id))?);
-    cropped.start = start;
-    cropped.duration = duration;
-    let fade_in = if start == clip.start {
-        clip.fade_in_duration().min(duration)
-    } else {
-        Tick::ZERO
-    };
-    let fade_out = if end
-        == clip
-            .range()
-            .map_err(|_| ConstraintBlocker::TimelineFloor)?
-            .end()
-    {
-        clip.fade_out_duration().min(duration)
-    } else {
-        Tick::ZERO
-    };
-    cropped
-        .set_legacy_fades(fade_in, fade_out)
-        .map_err(|_| ConstraintBlocker::MinClipDuration)?;
-    Ok(cropped)
 }
 
 fn validate_shift_marker(marker: &Marker, delta: i64) -> GeometryResult<TickRange> {

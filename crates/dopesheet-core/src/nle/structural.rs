@@ -9,11 +9,11 @@ use crate::id::{ClipId, LinkGroupId, TrackId};
 use crate::model::{Clip, TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange};
 
-use super::draft::{Draft, MarkerEdit, owner_of, placement_clip, require_nonempty, with_linked};
+use super::draft::{Draft, MarkerEdit, owner_of, require_nonempty, with_linked};
 use super::geometry::MotionKind;
 use super::{
-    ConstraintBlocker, EditFeasibility, MarkerRipplePolicy, PlanOutcome, PlanResult, RippleOptions,
-    SpanningClipPolicy, SplitRecord,
+    ConstraintBlocker, EditFeasibility, MarkerRipplePolicy, NleEditOptions, PlanOutcome,
+    PlanResult, RippleOptions, SpanningClipPolicy, SplitRecord,
 };
 
 fn validate_scope_track(doc: &TimelineDoc, track: TrackId) -> Result<()> {
@@ -36,7 +36,25 @@ pub fn ripple_feasibility(
     pivot: Tick,
     options: RippleOptions,
 ) -> PlanResult<EditFeasibility> {
-    Ok(ripple(doc, tracks, pivot, options)?.feasibility())
+    ripple_feasibility_with_options(doc, tracks, pivot, options, NleEditOptions::default())
+}
+
+pub fn ripple_feasibility_with_options(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    pivot: Tick,
+    options: RippleOptions,
+    edit_options: NleEditOptions,
+) -> PlanResult<EditFeasibility> {
+    match ripple(doc, tracks, pivot, options, edit_options) {
+        Ok(draft) => Ok(draft.feasibility()),
+        Err(super::PlanError::Blocked(blocker)) => Ok(EditFeasibility {
+            contiguous_delta_range: (0, 0),
+            min_blocker: Some(blocker),
+            max_blocker: Some(blocker),
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 /// Plans an exact timeline displacement. For continuous drags clamp with [`ripple_feasibility`].
@@ -49,6 +67,56 @@ pub fn plan_ripple(
     pivot: Tick,
     delta: i64,
     options: RippleOptions,
+) -> PlanResult<PlanOutcome> {
+    plan_ripple_with_options(
+        doc,
+        tracks,
+        pivot,
+        delta,
+        options,
+        NleEditOptions::default(),
+    )
+}
+
+pub fn check_ripple(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    pivot: Tick,
+    delta: i64,
+    options: RippleOptions,
+) -> PlanResult<()> {
+    check_ripple_with_options(
+        doc,
+        tracks,
+        pivot,
+        delta,
+        options,
+        NleEditOptions::default(),
+    )
+}
+
+pub fn check_ripple_with_options(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    pivot: Tick,
+    delta: i64,
+    options: RippleOptions,
+    edit_options: NleEditOptions,
+) -> PlanResult<()> {
+    if delta == 0 {
+        return plan_ripple_with_options(doc, tracks, pivot, delta, options, edit_options)
+            .map(drop);
+    }
+    Ok(ripple(doc, tracks, pivot, options, edit_options)?.validate_span(delta, delta)?)
+}
+
+pub fn plan_ripple_with_options(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    pivot: Tick,
+    delta: i64,
+    options: RippleOptions,
+    edit_options: NleEditOptions,
 ) -> PlanResult<PlanOutcome> {
     if delta == 0 {
         let scope = Scope::new(doc, tracks)?;
@@ -66,7 +134,7 @@ pub fn plan_ripple(
         })?;
         return Ok(PlanOutcome::NoChange);
     }
-    ripple(doc, tracks, pivot, options)?.plan(delta)
+    ripple(doc, tracks, pivot, options, edit_options)?.plan(delta)
 }
 
 fn ripple<'a>(
@@ -74,9 +142,10 @@ fn ripple<'a>(
     tracks: &[TrackId],
     pivot: Tick,
     options: RippleOptions,
+    edit_options: NleEditOptions,
 ) -> PlanResult<Draft<'a>> {
     let scope = Scope::new(doc, tracks)?;
-    let mut draft = Draft::new(doc);
+    let mut draft = Draft::new(doc, edit_options);
     for &track in scope.selected.iter() {
         draft.check_lock(track);
     }
@@ -134,20 +203,46 @@ fn ripple<'a>(
 
 /// Checks whether the fixed split request fits before building its transaction.
 pub fn check_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResult<()> {
-    Ok(split(doc, clip, cut_tick)?.validate_span(0, 0)?)
+    check_split_with_options(doc, clip, cut_tick, NleEditOptions::default())
+}
+
+pub fn check_split_with_options(
+    doc: &TimelineDoc,
+    clip: ClipId,
+    cut_tick: Tick,
+    edit_options: NleEditOptions,
+) -> PlanResult<()> {
+    Ok(split(doc, clip, cut_tick, edit_options)?.validate_span(0, 0)?)
 }
 
 /// Splits linked members spanning `cut_tick`. Members outside the cut stay in the old group.
 /// Each left fragment keeps its original handle. All right fragments of a group share one new ID.
 /// Fragments preserve the unfolded source map, including the loop lap and direction at the cut.
 pub fn plan_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResult<PlanOutcome> {
-    split(doc, clip, cut_tick)?.plan(0)
+    plan_split_with_options(doc, clip, cut_tick, NleEditOptions::default())
 }
 
-pub use plan_split as plan_slice;
+pub fn plan_split_with_options(
+    doc: &TimelineDoc,
+    clip: ClipId,
+    cut_tick: Tick,
+    edit_options: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    split(doc, clip, cut_tick, edit_options)?.plan(0)
+}
 
-fn split(doc: &TimelineDoc, id: ClipId, cut: Tick) -> PlanResult<Draft<'_>> {
-    let mut draft = Draft::new(doc);
+pub use check_split as check_slice;
+pub use check_split_with_options as check_slice_with_options;
+pub use plan_split as plan_slice;
+pub use plan_split_with_options as plan_slice_with_options;
+
+fn split(
+    doc: &TimelineDoc,
+    id: ClipId,
+    cut: Tick,
+    edit_options: NleEditOptions,
+) -> PlanResult<Draft<'_>> {
+    let mut draft = Draft::new(doc, edit_options);
     let clip = draft.clip(id)?;
     if !spans(clip, cut)? {
         return Err(ConstraintBlocker::MinClipDuration.into());
@@ -158,15 +253,6 @@ fn split(doc: &TimelineDoc, id: ClipId, cut: Tick) -> PlanResult<Draft<'_>> {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
             let owner = owner_of(doc, member)?;
-            let track = doc.clip_track(owner)?;
-            // At the overlap start, equal starts could reverse the fade by ID order.
-            // Inside it, splitting would restart the progress function.
-            for index in track.query_active_indices(cut) {
-                let other = draft.clip(track.clips()[index])?;
-                if other.id != member && other.start <= cut {
-                    return Err(ConstraintBlocker::SplitInsideTransition(member).into());
-                }
-            }
             split_clip(
                 &mut draft,
                 owner,
@@ -182,18 +268,41 @@ fn split(doc: &TimelineDoc, id: ClipId, cut: Tick) -> PlanResult<Draft<'_>> {
 }
 
 pub fn check_overwrite(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<()> {
-    Ok(overwrite(doc, track, clip)?.validate_span(0, 0)?)
+    check_overwrite_with_options(doc, track, clip, NleEditOptions::default())
+}
+
+pub fn check_overwrite_with_options(
+    doc: &TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<()> {
+    Ok(overwrite(doc, track, clip, edit_options)?.validate_span(0, 0)?)
 }
 
 /// Replaces the destination interval on one track, preserving each unaffected source window.
 /// Linked peers on other tracks keep their placement and original group.
 pub fn plan_overwrite(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<PlanOutcome> {
-    overwrite(doc, track, clip)?.plan(0)
+    plan_overwrite_with_options(doc, track, clip, NleEditOptions::default())
 }
 
-fn overwrite<'a>(doc: &'a TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<Draft<'a>> {
+pub fn plan_overwrite_with_options(
+    doc: &TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    overwrite(doc, track, clip, edit_options)?.plan(0)
+}
+
+fn overwrite<'a>(
+    doc: &'a TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<Draft<'a>> {
     let range = input_range(doc, clip)?;
-    let mut draft = Draft::new(doc);
+    let mut draft = Draft::new(doc, edit_options);
     let mut right_groups = RightGroups::new();
     for &id in doc.clip_track(track)?.clips() {
         let current = draft.clip(id)?;
@@ -209,24 +318,47 @@ fn overwrite<'a>(doc: &'a TimelineDoc, track: TrackId, clip: &Clip) -> PlanResul
             )?;
         }
     }
-    draft.add(track, clip.clone(), MotionKind::Fixed)?;
+    draft.add(track, clip.clone(), MotionKind::Fixed, None)?;
     finish_groups(&mut draft, right_groups)?;
     Ok(draft)
 }
 
 pub fn check_insert(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<()> {
-    let (draft, shift) = insert(doc, track, clip)?;
+    check_insert_with_options(doc, track, clip, NleEditOptions::default())
+}
+
+pub fn check_insert_with_options(
+    doc: &TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<()> {
+    let (draft, shift) = insert(doc, track, clip, edit_options)?;
     Ok(draft.validate_span(shift, shift)?)
 }
 
 /// Opens space on the destination track and its linked clips, splitting any clip at the pivot.
 /// Marker positions remain fixed.
 pub fn plan_insert(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<PlanOutcome> {
-    let (draft, shift) = insert(doc, track, clip)?;
+    plan_insert_with_options(doc, track, clip, NleEditOptions::default())
+}
+
+pub fn plan_insert_with_options(
+    doc: &TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    let (draft, shift) = insert(doc, track, clip, edit_options)?;
     draft.plan(shift)
 }
 
-fn insert<'a>(doc: &'a TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<(Draft<'a>, i64)> {
+fn insert<'a>(
+    doc: &'a TimelineDoc,
+    track: TrackId,
+    clip: &Clip,
+    edit_options: NleEditOptions,
+) -> PlanResult<(Draft<'a>, i64)> {
     let range = input_range(doc, clip)?;
     doc.clip_track(track)?;
     let mut draft = ripple(
@@ -237,8 +369,9 @@ fn insert<'a>(doc: &'a TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<(
             spanning: SpanningClipPolicy::AutoSplit,
             ..RippleOptions::default()
         },
+        edit_options,
     )?;
-    draft.add(track, clip.clone(), MotionKind::Fixed)?;
+    draft.add(track, clip.clone(), MotionKind::Fixed, None)?;
     Ok((draft, range.duration().0))
 }
 
@@ -248,7 +381,17 @@ pub fn check_ripple_delete(
     range: TickRange,
     markers: MarkerRipplePolicy,
 ) -> PlanResult<()> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, markers)?;
+    check_ripple_delete_with_options(doc, tracks, range, markers, NleEditOptions::default())
+}
+
+pub fn check_ripple_delete_with_options(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    range: TickRange,
+    markers: MarkerRipplePolicy,
+    edit_options: NleEditOptions,
+) -> PlanResult<()> {
+    let (draft, shift) = ripple_delete(doc, tracks, range, markers, edit_options)?;
     Ok(draft.validate_span(shift, shift)?)
 }
 
@@ -261,7 +404,17 @@ pub fn plan_ripple_delete(
     range: TickRange,
     markers: MarkerRipplePolicy,
 ) -> PlanResult<PlanOutcome> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, markers)?;
+    plan_ripple_delete_with_options(doc, tracks, range, markers, NleEditOptions::default())
+}
+
+pub fn plan_ripple_delete_with_options(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    range: TickRange,
+    markers: MarkerRipplePolicy,
+    edit_options: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    let (draft, shift) = ripple_delete(doc, tracks, range, markers, edit_options)?;
     draft.plan(shift)
 }
 
@@ -270,10 +423,11 @@ fn ripple_delete<'a>(
     tracks: &[TrackId],
     range: TickRange,
     markers: MarkerRipplePolicy,
+    edit_options: NleEditOptions,
 ) -> PlanResult<(Draft<'a>, i64)> {
     require_nonempty(range)?;
     let scope = Scope::new(doc, tracks)?;
-    let mut draft = Draft::new(doc);
+    let mut draft = Draft::new(doc, edit_options);
     for &track in scope.selected.iter() {
         draft.check_lock(track);
     }
@@ -366,11 +520,11 @@ fn cut_overlap(
         )?,
         (true, false) => draft.put(
             track,
-            placement_clip(clip, clip.start, cut.start())?,
+            draft.fragment(clip, clip.start, cut.start())?,
             MotionKind::Fixed,
         )?,
         (false, true) => {
-            let right = placement_clip(clip, cut.end(), end)?;
+            let right = draft.fragment(clip, cut.end(), end)?;
             if let Some(group) = clip.link_group.filter(|_| divided) {
                 move_to_right_group(draft, track, right, right_motion, group, groups)?;
             } else {
@@ -407,10 +561,10 @@ fn split_clip(
     right_motion: MotionKind,
     groups: &mut RightGroups,
 ) -> PlanResult<()> {
-    let left = placement_clip(clip, clip.start, left_end)?;
-    let mut right = placement_clip(clip, right_start, clip.range()?.end())?;
+    let left = draft.fragment(clip, clip.start, left_end)?;
+    let mut right = draft.fragment(clip, right_start, clip.range()?.end())?;
     right.link_group = None;
-    let right = draft.add(track, right, right_motion)?;
+    let right = draft.add(track, right, right_motion, Some(clip.id))?;
     draft.put(track, left, MotionKind::Fixed)?;
     if let Some(group) = clip.link_group {
         groups.entry(group).or_default().push(right);
@@ -420,6 +574,9 @@ fn split_clip(
         left: clip.id,
         right,
         cut_tick: left_end,
+        original_local_offset: right_start
+            .checked_sub(clip.start)
+            .ok_or(ConstraintBlocker::MinClipDuration)?,
         old_link_group: clip.link_group,
         right_link_group: None,
     });

@@ -20,14 +20,62 @@ mod geometry;
 mod operations;
 mod structural;
 
-pub use operations::{
-    TrimEdge, move_feasibility, plan_move, plan_roll, plan_slide, plan_slip, plan_trim,
-    roll_feasibility, slide_feasibility, slip_feasibility, trim_feasibility,
+pub use geometry::{
+    FadePlacement, project_clip_fades_for_placement, project_transition_envelope_for_placement,
 };
-pub use structural::{
-    check_insert, check_overwrite, check_ripple_delete, check_split, plan_insert, plan_overwrite,
-    plan_ripple, plan_ripple_delete, plan_slice, plan_split, ripple_feasibility,
-};
+pub use operations::*;
+pub use structural::*;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FadeSplitPolicy {
+    #[default]
+    PreserveEnvelopePhase,
+    RefitToClipBounds,
+    RejectInsideFade,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CrossfadeEditPolicy {
+    #[default]
+    PreserveEnvelopePhase,
+    RefitOverlap,
+    RejectInsideTransition,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NleEditOptions {
+    pub fade_split: FadeSplitPolicy,
+    pub crossfade_edit: CrossfadeEditPolicy,
+}
+
+impl NleEditOptions {
+    pub const fn preserve_phase() -> Self {
+        Self {
+            fade_split: FadeSplitPolicy::PreserveEnvelopePhase,
+            crossfade_edit: CrossfadeEditPolicy::PreserveEnvelopePhase,
+        }
+    }
+
+    pub const fn refit_legacy() -> Self {
+        Self {
+            fade_split: FadeSplitPolicy::RefitToClipBounds,
+            crossfade_edit: CrossfadeEditPolicy::RefitOverlap,
+        }
+    }
+
+    pub const fn strict_reject() -> Self {
+        Self {
+            fade_split: FadeSplitPolicy::RejectInsideFade,
+            crossfade_edit: CrossfadeEditPolicy::RejectInsideTransition,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FadeSide {
+    Incoming,
+    Outgoing,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SpanningClipPolicy {
@@ -74,6 +122,14 @@ pub enum ConstraintBlocker {
     LockedTrack(TrackId),
     SpanningClipBlocked(ClipId),
     SplitInsideTransition(ClipId),
+    InsideFade {
+        clip: ClipId,
+        side: FadeSide,
+        tick: Tick,
+    },
+    FadePhaseOverflow {
+        clip: ClipId,
+    },
     WarpBoundsExceeded(ClipId),
 }
 
@@ -99,6 +155,15 @@ impl fmt::Display for ConstraintBlocker {
             Self::LockedTrack(track) => write!(f, "track is locked: {track:?}"),
             Self::SpanningClipBlocked(id) => write!(f, "clip spans the ripple pivot: {id:?}"),
             Self::SplitInsideTransition(id) => write!(f, "split is inside a crossfade for {id:?}"),
+            Self::InsideFade { clip, side, tick } => {
+                write!(
+                    f,
+                    "edit at {tick:?} is inside the {side:?} fade for {clip:?}"
+                )
+            }
+            Self::FadePhaseOverflow { clip } => {
+                write!(f, "fade phase exceeds tick bounds for {clip:?}")
+            }
             Self::WarpBoundsExceeded(id) => {
                 write!(f, "source warp exceeds its representable bounds for {id:?}")
             }
@@ -156,6 +221,8 @@ pub struct SplitRecord {
     pub left: ClipId,
     pub right: ClipId,
     pub cut_tick: Tick,
+    /// Start of the right fragment in the original clip, before any ripple displacement.
+    pub original_local_offset: Tick,
     pub old_link_group: Option<LinkGroupId>,
     pub right_link_group: Option<LinkGroupId>,
 }

@@ -11,9 +11,134 @@ use crate::model::doc::edit::clip_overlaps;
 use crate::model::{Clip, ClipPlacementPolicy, ClipTimeWarp, CurveTrack, TimelineDoc};
 use crate::time::{Tick, TickRange};
 
-use super::ConstraintBlocker;
+use super::{ConstraintBlocker, CrossfadeEditPolicy, FadeSide, FadeSplitPolicy, NleEditOptions};
+use crate::{ClipFades, FadeEnvelope, TransitionEnvelope};
 
 pub(super) type GeometryResult<T> = core::result::Result<T, ConstraintBlocker>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FadePlacement {
+    /// A retained interval in the original timeline, before any ripple shift.
+    Fragment,
+    /// Keep both authored edges, including when revealing previously hidden material.
+    Trim,
+    /// Rigid timeline movement or a source-only slip.
+    Rigid,
+}
+
+/// Allocation-free projection from the gesture's original clip, never from a prior preview.
+pub fn project_clip_fades_for_placement(
+    clip: &Clip,
+    placement: TickRange,
+    kind: FadePlacement,
+    policy: FadeSplitPolicy,
+) -> core::result::Result<ClipFades, ConstraintBlocker> {
+    if placement.is_empty() {
+        return Err(ConstraintBlocker::MinClipDuration);
+    }
+    let original = clip.range().map_err(|_| ConstraintBlocker::TimelineFloor)?;
+    if kind == FadePlacement::Rigid || original == placement {
+        return Ok(clip.fades);
+    }
+    let consumed = placement.start().diff_i128(clip.start);
+    let project = |fade: FadeEnvelope, side: FadeSide| -> GeometryResult<Option<FadeEnvelope>> {
+        match policy {
+            FadeSplitPolicy::RejectInsideFade => {
+                let start = i128::from(fade.start.0);
+                let end = start + i128::from(fade.duration.0);
+                for (tick, previous) in [
+                    (placement.start(), original.start()),
+                    (placement.end(), original.end()),
+                ] {
+                    let local = tick.diff_i128(clip.start);
+                    if tick != previous && start < local && local < end {
+                        return Err(ConstraintBlocker::InsideFade {
+                            clip: clip.id,
+                            side,
+                            tick,
+                        });
+                    }
+                }
+            }
+            FadeSplitPolicy::RefitToClipBounds => {
+                let outer = match side {
+                    FadeSide::Incoming => placement.start() == original.start(),
+                    FadeSide::Outgoing => placement.end() == original.end(),
+                };
+                if kind == FadePlacement::Fragment && !outer {
+                    return Ok(None);
+                }
+                let duration = fade.duration.min(placement.duration());
+                let start = match side {
+                    FadeSide::Incoming => Tick::ZERO,
+                    FadeSide::Outgoing => Tick(placement.duration().0 - duration.0),
+                };
+                return Ok(Some(FadeEnvelope {
+                    start,
+                    duration,
+                    ..fade
+                }));
+            }
+            FadeSplitPolicy::PreserveEnvelopePhase => {}
+        }
+        fade.shift_wide(consumed)
+            .map(Some)
+            .map_err(|_| ConstraintBlocker::FadePhaseOverflow { clip: clip.id })
+    };
+    Ok(ClipFades {
+        incoming: match clip.fades.incoming {
+            Some(fade) => project(fade, FadeSide::Incoming)?,
+            None => None,
+        },
+        outgoing: match clip.fades.outgoing {
+            Some(fade) => project(fade, FadeSide::Outgoing)?,
+            None => None,
+        },
+    })
+}
+
+/// Projects a surviving overlap. Supply the common timeline translation separately
+/// from the crop, and the descendant of the original rising clip in the final pair.
+pub fn project_transition_envelope_for_placement(
+    envelope: TransitionEnvelope,
+    original: TickRange,
+    placement: TickRange,
+    translation: Tick,
+    rising_clip: ClipId,
+    policy: CrossfadeEditPolicy,
+) -> core::result::Result<TransitionEnvelope, ConstraintBlocker> {
+    if placement.is_empty() {
+        return Err(ConstraintBlocker::MinClipDuration);
+    }
+    let consumed = placement.start().diff_i128(original.start()) - i128::from(translation.0);
+    let duration = placement.duration();
+    let phase = if consumed == 0 && duration == original.duration() {
+        envelope.phase
+    } else if policy == CrossfadeEditPolicy::RefitOverlap {
+        FadeEnvelope {
+            start: Tick::ZERO,
+            duration,
+            ..envelope.phase
+        }
+    } else {
+        if policy == CrossfadeEditPolicy::RejectInsideTransition
+            && [consumed, consumed + i128::from(duration.0)]
+                .into_iter()
+                .any(|edge| edge > 0 && edge < i128::from(original.duration().0))
+        {
+            return Err(ConstraintBlocker::SplitInsideTransition(
+                envelope.rising_clip,
+            ));
+        }
+        envelope
+            .phase
+            .shift_wide(consumed)
+            .map_err(|_| ConstraintBlocker::FadePhaseOverflow {
+                clip: envelope.rising_clip,
+            })?
+    };
+    Ok(TransitionEnvelope { phase, rising_clip })
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum MotionKind {
@@ -29,9 +154,20 @@ pub(super) enum MotionKind {
 pub(super) struct Motion {
     pub clip: Clip,
     pub kind: MotionKind,
+    pub origin: ClipId,
+    pub options: NleEditOptions,
 }
 
 impl Motion {
+    pub fn new(clip: Clip, kind: MotionKind, options: NleEditOptions) -> Self {
+        Self {
+            origin: clip.id,
+            clip,
+            kind,
+            options,
+        }
+    }
+
     fn moves_start(&self) -> bool {
         matches!(self.kind, MotionKind::Head | MotionKind::Shift)
     }
@@ -99,10 +235,80 @@ impl Motion {
                 .ok_or(ConstraintBlocker::WarpBoundsExceeded(clip.id))?;
         }
         if matches!(self.kind, MotionKind::Head | MotionKind::Tail) {
-            clip.refit_legacy_fades(&self.clip)
-                .map_err(|_| ConstraintBlocker::MinClipDuration)?;
+            clip.fades = project_clip_fades_for_placement(
+                &self.clip,
+                range,
+                FadePlacement::Trim,
+                self.options.fade_split,
+            )?;
         }
         Ok(clip)
+    }
+
+    pub fn transition_at(
+        &self,
+        other: &Self,
+        doc: &TimelineDoc,
+        track: TrackId,
+        delta: i64,
+    ) -> GeometryResult<Option<TransitionEnvelope>> {
+        let Some(edge) = doc
+            .crossfade(track, self.origin, other.origin)
+            .or_else(|| doc.crossfade(track, other.origin, self.origin))
+        else {
+            return Ok(None);
+        };
+        let Some(overlap) = self.range_at(delta)?.intersection(other.range_at(delta)?) else {
+            return Ok(None);
+        };
+        let original = doc
+            .clip(self.origin)
+            .and_then(|clip| clip.range().ok())
+            .and_then(|a| a.intersection(doc.clip(other.origin)?.range().ok()?))
+            .ok_or(ConstraintBlocker::OverlapExceeded(track))?;
+        let rising = if edge.rising_clip() == self.origin {
+            self.clip.id
+        } else {
+            other.clip.id
+        };
+        // Rolls and slides translate both boundaries of the same transition.
+        let both_shift = self.kind == MotionKind::Shift && other.kind == MotionKind::Shift;
+        let moves_together = (self.moves_end() && other.moves_start()
+            || other.moves_end() && self.moves_start())
+            && overlap.duration() == original.duration()
+            && overlap.start().diff_i128(original.start()) == i128::from(delta);
+        let translation = if both_shift || moves_together {
+            Tick(delta)
+        } else {
+            Tick::ZERO
+        };
+        if self.origin == self.clip.id
+            && other.origin == other.clip.id
+            && original.duration() == overlap.duration()
+            && overlap.start().diff_i128(original.start()) == i128::from(translation.0)
+        {
+            return Ok(None);
+        }
+        let projected = project_transition_envelope_for_placement(
+            edge.envelope,
+            original,
+            overlap,
+            translation,
+            rising,
+            self.options.crossfade_edit,
+        )
+        .map_err(|blocker| match blocker {
+            ConstraintBlocker::SplitInsideTransition(_) => {
+                let edited = if self.kind == MotionKind::Fixed {
+                    other.origin
+                } else {
+                    self.origin
+                };
+                ConstraintBlocker::SplitInsideTransition(edited)
+            }
+            other => other,
+        })?;
+        Ok(Some(projected))
     }
 }
 
@@ -120,6 +326,7 @@ impl TrackMotion {
         track: TrackId,
         first: i64,
         last: i64,
+        mut transition: impl FnMut(ClipId, ClipId, TransitionEnvelope),
     ) -> GeometryResult<()> {
         let mut intervals = Vec::with_capacity(self.clips.len());
         for (&id, clip) in &self.clips {
@@ -134,6 +341,12 @@ impl TrackMotion {
         for (left, right) in overlaps {
             let a = &self.clips[&left];
             let b = &self.clips[&right];
+            if let Some(envelope) = a.transition_at(b, doc, track, first)? {
+                transition(left, right, envelope);
+            }
+            if last != first {
+                a.transition_at(b, doc, track, last)?;
+            }
             let margin = |delta| -> GeometryResult<i64> {
                 let a = a.range_at(delta)?;
                 let b = b.range_at(delta)?;
@@ -339,7 +552,9 @@ impl<'a> PreparedTrack<'a> {
             for item in &rigid_sorted {
                 let entry = &clips[item.clip_idx];
                 let max_ov = entry.motion.clip.duration.0.min(max_stationary_dur);
-                if !clip_guaranteed_handle_safe(&entry.motion.clip, entry.warp, max_ov) {
+                if !clip_guaranteed_handle_safe(&entry.motion.clip, entry.warp, max_ov)
+                    || transition_needs_probes(doc, track_id, entry.motion)
+                {
                     handle_sensitive_rigid.push(item.clip_idx);
                 }
             }
@@ -443,6 +658,14 @@ impl<'a> PreparedTrack<'a> {
         let mut moving = Vec::new();
         for entry in &self.clips {
             let m = entry.motion;
+            if matches!(m.kind, MotionKind::Head | MotionKind::Tail)
+                && m.options.fade_split == FadeSplitPolicy::RejectInsideFade
+            {
+                for fade in m.clip.fades.incoming.iter().chain(&m.clip.fades.outgoing) {
+                    let start = i128::from(m.clip.start.0) + i128::from(fade.start.0);
+                    fixed.extend([start, start + i128::from(fade.duration.0)]);
+                }
+            }
             for (value, moves) in [
                 (i128::from(m.clip.start.0), m.moves_start()),
                 (m.end_at_zero(), m.moves_end()),
@@ -718,6 +941,11 @@ impl<'a> PreparedTrack<'a> {
             {
                 continue;
             }
+            a.motion
+                .transition_at(b.motion, doc, self.track_id, first)?;
+            if first != last {
+                a.motion.transition_at(b.motion, doc, self.track_id, last)?;
+            }
             let margin = |delta| -> GeometryResult<i64> {
                 let a = a.motion.range_at(delta)?;
                 let b = b.motion.range_at(delta)?;
@@ -962,6 +1190,31 @@ fn first_overlap_deltas(fixed: &[(i128, i128)], moving: &[(i128, i128)]) -> (i64
         min_legal.clamp(min_i64, 0) as i64,
         max_legal.clamp(0, max_i64) as i64,
     )
+}
+
+// A relative shift can crop an existing overlap. A zero phase origin always
+// fits because both overlap starts lie within the same stationary clip.
+fn transition_needs_probes(doc: &TimelineDoc, track: TrackId, motion: &Motion) -> bool {
+    let policy = motion.options.crossfade_edit;
+    if policy == CrossfadeEditPolicy::RefitOverlap {
+        return false;
+    }
+    let Some(original) = doc.clip(motion.origin) else {
+        return false;
+    };
+    let index = doc.clip_track(track).expect("validated clip track");
+    let range = original.range().expect("validated placement");
+    index
+        .intersecting_indices(range.start().into(), range.end().into())
+        .any(|i| {
+            let other = index.clips()[i];
+            doc.crossfade(track, motion.origin, other)
+                .or_else(|| doc.crossfade(track, other, motion.origin))
+                .is_some_and(|edge| {
+                    policy == CrossfadeEditPolicy::RejectInsideTransition
+                        || edge.envelope.phase.start != Tick::ZERO
+                })
+        })
 }
 
 fn clip_guaranteed_handle_safe(clip: &Clip, warp: Option<&CurveTrack>, max_ov: i64) -> bool {
