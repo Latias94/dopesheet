@@ -8,6 +8,11 @@ use crate::time::{FrameRate, TickRange};
 
 use super::*;
 
+#[path = "local_preview_tests.rs"]
+mod local_preview;
+#[path = "sparse_history_tests.rs"]
+mod sparse_history;
+
 fn key(tick: i64, value: f64) -> CurveKey {
     CurveKey::new(
         Tick(tick),

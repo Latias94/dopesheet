@@ -26,7 +26,7 @@ pub use crate::DocumentStamp;
 /// A structural edit or an explicitly unchanged NLE request.
 pub type PlanOutcome = EditOutcome<crate::nle::EditPlan>;
 pub use edit::RestoreEdit;
-pub use history::{HistoryEntrySummary, HistoryStack};
+pub use history::{HistoryEntrySummary, HistoryLimits, HistoryStack, OversizedEntryPolicy};
 
 /// Canonical mutations. Inserts allocate the same handles as the corresponding document APIs.
 #[derive(Clone, Debug)]
@@ -377,35 +377,131 @@ impl AppliedDelta {
 /// Clip placement and warp dependencies are checked against the final layout of the transaction.
 pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<EditOutcome<AppliedDelta>> {
     doc.validate_stamp(delta.stamp)?;
-    if delta.forward_ops.is_empty() {
-        return Ok(EditOutcome::NoChange);
-    }
-    let before_stamp = doc.publication_stamp();
-    let Some((inverse, dirty_tracks, mut changes)) =
-        edit::apply(doc, &delta.forward_ops, &delta.dirty_tracks)?
-    else {
-        return Ok(EditOutcome::NoChange);
-    };
-    changes.selection.clone_from(&delta.selection);
-    let receipt = ApplyReceipt {
-        before_stamp,
-        after_stamp: doc.publication_stamp(),
-        changes,
-        stamp: doc.stamp(),
-        old_head: delta.stamp.history_head,
-        new_head: doc.history_head(),
-        publish_rev: doc.publish_rev(),
-        dirty_tracks: dirty_tracks.clone(),
-        selection: delta.selection.clone(),
-    };
-    let delta = EditDelta {
+    doc.apply_owned(EditDelta {
         stamp: delta.stamp,
         forward_ops: delta.forward_ops.clone(),
-        inverse_ops: vec![EditOp::Restore(inverse)],
-        dirty_tracks,
+        inverse_ops: Vec::new(),
+        dirty_tracks: delta.dirty_tracks.clone(),
         selection: delta.selection.clone(),
+    })
+}
+
+/// An opaque single-use transaction validated against a specific publication.
+#[derive(Debug)]
+pub struct PreparedEdit {
+    before: PublicationStamp,
+    preview: Option<crate::id::PreviewStamp>,
+    delta: EditDelta,
+    staged: edit::StagedEdit,
+}
+
+pub(crate) fn prepare(
+    doc: &TimelineDoc,
+    mut delta: EditDelta,
+    preview: Option<crate::id::PreviewStamp>,
+) -> Result<EditOutcome<PreparedEdit>> {
+    doc.validate_stamp(delta.stamp)?;
+    let Some(staged) = edit::prepare(doc, &delta.forward_ops, &delta.dirty_tracks)? else {
+        return Ok(EditOutcome::NoChange);
     };
+    delta.inverse_ops = Vec::new();
+    Ok(EditOutcome::Changed(PreparedEdit {
+        before: doc.publication_stamp(),
+        preview,
+        delta,
+        staged,
+    }))
+}
+
+pub(crate) fn publish(
+    doc: &mut TimelineDoc,
+    edit: PreparedEdit,
+) -> Result<EditOutcome<AppliedDelta>> {
+    let PreparedEdit {
+        before,
+        preview,
+        mut delta,
+        staged,
+    } = edit;
+    before.validate(doc.publication_stamp())?;
+    if let Some(stamp) = preview
+        && doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq))
+    {
+        return Err(CoreError::EditRejected("StalePreparedEdit"));
+    }
+    let (inverse, mut changes) = staged.publish(doc, preview.is_some())?;
+    delta.dirty_tracks = changes.tracks.iter().map(|c| c.track).collect();
+    delta.inverse_ops = vec![EditOp::Restore(inverse)];
+    changes.selection.clone_from(&delta.selection);
+    let receipt = receipt(doc, before, changes);
     Ok(EditOutcome::Changed(AppliedDelta { receipt, delta }))
+}
+
+fn receipt(doc: &TimelineDoc, before_stamp: PublicationStamp, changes: ChangeSet) -> ApplyReceipt {
+    ApplyReceipt {
+        before_stamp,
+        after_stamp: doc.publication_stamp(),
+        stamp: doc.stamp(),
+        old_head: before_stamp.document.history_head,
+        new_head: doc.history_head(),
+        publish_rev: doc.publish_rev(),
+        dirty_tracks: changes.tracks.iter().map(|c| c.track).collect(),
+        selection: changes.selection.clone(),
+        changes,
+    }
+}
+
+pub(crate) fn same_key(a: CurveKey, b: CurveKey) -> bool {
+    a == b
+        && a.value.to_bits() == b.value.to_bits()
+        && a.pre_value.map(f64::to_bits) == b.pre_value.map(f64::to_bits)
+        && tangent_bits(a) == tangent_bits(b)
+}
+
+fn tangent_bits(key: CurveKey) -> [u64; 4] {
+    let t = key.tangent;
+    [t.in_dt, t.in_dv, t.out_dt, t.out_dv].map(f64::to_bits)
+}
+
+// A sorted identity map of N distinct live handles covers N keys even when
+// slot order differs from dense order. Other maps take the general validator.
+fn stable_changes(
+    curve: &crate::model::CurveTrack,
+    edit: &crate::model::preview::ProposedCurveEdit,
+) -> Result<Option<Vec<(KeyId, CurveKey)>>> {
+    let ids = curve.dense_to_key();
+    if !edit.inserted_keys.is_empty()
+        || edit.keys.len() != ids.len()
+        || edit.survivor_map.len() != ids.len()
+    {
+        return Ok(None);
+    }
+    let mut changes = Vec::new();
+    let mut previous = None;
+    let mut last_tick = None;
+    for ((&(id, key), &expected), &(source, survivor)) in
+        edit.keys.iter().zip(ids).zip(&edit.survivor_map)
+    {
+        if id != expected
+            || source != survivor
+            || previous.is_some_and(|p| source <= p)
+            || curve.dense_index(source).is_none()
+        {
+            return Ok(None);
+        }
+        if last_tick.is_some_and(|t| t >= key.tick) {
+            return Err(CoreError::EditRejected(
+                "proposal keys must be strictly ordered",
+            ));
+        }
+        previous = Some(source);
+        last_tick = Some(key.tick);
+        if !same_key(curve.key(id).expect("live key"), key) {
+            crate::model::preview::validate_curve_key(key)?;
+            changes.push((id, key));
+        }
+    }
+    Ok(Some(changes))
 }
 
 /// Converts a controlled gesture into one transaction with the projected keys and selection map.
@@ -421,6 +517,17 @@ pub fn delta_from_commit_proposal(
         let track = doc.curve_track(edit.track)?;
         if !tracks.insert(edit.track) {
             return Err(CoreError::EditRejected("duplicate proposal track"));
+        }
+        if let Some(changes) = stable_changes(track, edit)? {
+            let track = edit.track;
+            let op = match changes.as_slice() {
+                [] => continue,
+                &[(id, key)] => EditOp::UpdateCurveKey { track, id, key },
+                _ => EditOp::UpdateCurveKeys { track, changes },
+            };
+            delta.forward_ops.push(op);
+            delta.dirty_tracks.push(track);
+            continue;
         }
         let survivors: BTreeSet<_> = edit.keys.iter().map(|&(id, _)| id).collect();
         let mut sources = BTreeSet::new();
@@ -464,7 +571,9 @@ pub fn delta_from_commit_proposal(
                 .keys
                 .iter()
                 .zip(track.dense_to_key())
-                .all(|(&(id, key), &original)| id == original && track.key(id) == Some(key))
+                .all(|(&(id, key), &original)| {
+                    id == original && track.key(id).is_some_and(|old| same_key(old, key))
+                })
         {
             if edit.inserted_keys.is_empty() {
                 continue;

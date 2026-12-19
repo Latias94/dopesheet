@@ -1,14 +1,18 @@
 //! Document-owned leases and allocation-free projection of warmed scalar gestures.
 
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 use crate::curve::{
     CurveSmoothMode, EasingDir, Interpolation, KeyTangent, SpanValueBounds, TangentMode,
     TangentScratch, lerp, range_bounds_with_modifiers, recalc_tangents_with_scratch,
 };
 use crate::error::{CoreError, Result};
-use crate::id::{DocumentStamp, KeyId, LeaseId, SessionId, TrackId};
+use crate::id::{DocumentStamp, InstanceId, KeyId, LeaseId, PreviewStamp, SessionId, TrackId};
 use crate::time::{Tick, TickReal};
+use crate::transaction::{EditDelta, EditOp, TimeDamage, same_key};
 
 use super::{
     CurveKey, CurveSamples, CurveTrack, PreValues, TimelineDoc, TrackKind,
@@ -47,6 +51,114 @@ pub struct PreviewKey {
     pub current: CurveKey,
 }
 
+/// Budget for retained local mirrors (including full projection scratch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewLimits {
+    pub max_mirror_bytes: usize,
+    pub auto_tangent_local_limit: usize,
+}
+
+impl Default for PreviewLimits {
+    fn default() -> Self {
+        Self {
+            max_mirror_bytes: 128 * 1024 * 1024,
+            auto_tangent_local_limit: 256,
+        }
+    }
+}
+
+/// Explicit tangent writes use the default. Enable recalculation for automatic handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalEditIntent {
+    pub collision_policy: KeyCollisionPolicy,
+    pub recalculate_tangents: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewTrackDamage {
+    pub track: TrackId,
+    pub track_preview_rev: u64,
+    pub before: TimeDamage,
+    pub after: TimeDamage,
+    pub full_projection: bool,
+}
+
+#[derive(Debug)]
+pub struct PreviewChangeScope {
+    pub stamp: PreviewStamp,
+    pub dirty_tracks: Vec<PreviewTrackDamage>,
+}
+
+#[derive(Debug, Default)]
+struct LocalSelection {
+    selected: Vec<usize>,
+    pre_indices: Vec<usize>,
+    // Dense windows include fixed boundary keys for the tangent solver.
+    windows: Vec<core::ops::Range<usize>>,
+    auto: bool,
+    force_full: bool,
+    promoted: bool,
+    staged_full: bool,
+    sorted: Vec<CurveKey>,
+    edited: Vec<usize>,
+}
+
+impl LocalSelection {
+    fn capture(
+        &mut self,
+        curve: &CurveTrack,
+        selected: Vec<usize>,
+        auto: bool,
+        limit: usize,
+        warp: bool,
+    ) {
+        if !auto && self.auto {
+            self.sorted = Vec::new();
+            self.edited = Vec::new();
+        }
+        self.auto = auto;
+        self.force_full = warp || (auto && curve.cyclic_handles);
+        self.promoted = false;
+        self.staged_full = false;
+        self.windows.clear();
+        let n = curve.times.len();
+        let radius = if auto { 2 } else { 0 };
+        for &i in &selected {
+            let mut start = i.saturating_sub(radius);
+            let mut end = (i + radius + 1).min(n);
+            if auto && curve.smooth_mode == CurveSmoothMode::ContinuousAccel && !self.force_full {
+                // Include the entire connected automatic chain and its fixed boundaries.
+                while start > 0 && auto_continuous(curve.key_at(start)) && end - start <= limit {
+                    start -= 1;
+                }
+                while end < n && auto_continuous(curve.key_at(end - 1)) && end - start <= limit {
+                    end += 1;
+                }
+                self.force_full |= end - start > limit;
+            }
+            if let Some(last) = self.windows.last_mut()
+                && start <= last.end
+            {
+                last.start = last.start.min(start);
+                last.end = last.end.max(end);
+            } else {
+                self.windows.push(start..end);
+            }
+        }
+        if auto {
+            self.force_full |= self
+                .windows
+                .iter()
+                .map(core::ops::Range::len)
+                .sum::<usize>()
+                > limit;
+            reserve(&mut self.sorted, n);
+            reserve(&mut self.edited, n);
+        }
+        self.selected = selected;
+    }
+}
+
 /// One curve's full gesture buffer and its eval projection, with reusable sort and staging storage.
 #[derive(Debug, Default)]
 pub struct PreviewCurveTrack {
@@ -56,6 +168,9 @@ pub struct PreviewCurveTrack {
     staged: Vec<CurveKey>,
     order: Vec<usize>,
     projected: ProjectedCurveTrack,
+    synced: Option<(InstanceId, u64)>,
+    local: LocalSelection,
+    track_preview_rev: u64,
     breakdown: Option<BreakdownKnot>,
     tangent_recalc: TangentRecalc,
 }
@@ -211,6 +326,7 @@ impl PreviewCurveTrack {
     }
 
     fn capture(&mut self, track: TrackId, curve: &CurveTrack) {
+        self.synced = None;
         self.track = Some(track);
         self.default_value = curve.default_value();
         self.breakdown = None;
@@ -230,6 +346,209 @@ impl PreviewCurveTrack {
         self.sort_projection_indices();
     }
 
+    pub const fn track_preview_rev(&self) -> u64 {
+        self.track_preview_rev
+    }
+
+    pub const fn is_full_projection(&self) -> bool {
+        self.synced.is_none() || self.local.promoted
+    }
+
+    fn write_slot(&mut self, i: usize, key: CurveKey) {
+        let projected = &mut self.projected;
+        projected.times[i] = key.tick;
+        projected.values[i] = key.value;
+        projected.tangents[i] = key.tangent;
+        if let Some(value) = key.pre_value {
+            let index = self.local.pre_indices[i];
+
+            projected.pre_values[index].1 = value;
+        }
+        projected.envelope.invalidate_spans(i.saturating_sub(1), i);
+        self.keys[i].current = key;
+    }
+
+    fn finish_local(&mut self, published: Option<u64>) {
+        if self.local.promoted {
+            self.synced = None;
+            return;
+        }
+        let mut changed = false;
+        for w in 0..self.local.windows.len() {
+            for i in self.local.windows[w].clone() {
+                if same_key(self.keys[i].begin, self.keys[i].current) {
+                    continue;
+                }
+                if published.is_some() {
+                    changed = true;
+                    self.keys[i].begin = self.keys[i].current;
+                } else {
+                    self.write_slot(i, self.keys[i].begin);
+                }
+            }
+        }
+        if changed
+            && let Some(rev) = published
+            && let Some((_, synced)) = &mut self.synced
+        {
+            *synced = rev;
+        }
+    }
+
+    fn stage_local(
+        &mut self,
+        curve: &CurveTrack,
+        policy: KeyCollisionPolicy,
+        force_full: bool,
+        mut transform: impl FnMut(PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
+    ) -> Result<()> {
+        let selected = &self.local.selected;
+        let mut full = force_full || self.local.force_full || self.local.promoted;
+        for window in &self.local.windows {
+            for i in window.clone() {
+                self.staged[i] = self.keys[i].begin;
+            }
+        }
+        for (j, &i) in selected.iter().enumerate() {
+            let key = self.keys[i];
+            let previous = i.checked_sub(1).map(|p| self.keys[p].begin);
+            let next = transform(key, previous)?;
+            next.validate()?;
+            // Adjacent selected keys move simultaneously. Only fixed neighbors
+            // and the already staged predecessor constrain this slot.
+            let left = if j > 0 && selected[j - 1] + 1 == i {
+                Some(self.staged[i - 1])
+            } else {
+                previous
+            };
+            full |= left.is_some_and(|k| k.tick >= next.tick)
+                || (selected.get(j + 1) != Some(&(i + 1))
+                    && self
+                        .keys
+                        .get(i + 1)
+                        .is_some_and(|k| k.begin.tick <= next.tick))
+                || next.pre_value.is_some() != key.begin.pre_value.is_some();
+            self.staged[i] = next;
+        }
+        self.local.staged_full = full;
+        if full {
+            let mut moving = selected.iter().copied().peekable();
+            for (i, key) in self.keys.iter().enumerate() {
+                if moving.peek() == Some(&i) {
+                    moving.next();
+                } else {
+                    self.staged[i] = key.begin;
+                }
+            }
+            self.sort_staged(policy)?;
+            if self.local.auto {
+                self.recalculate_projection(curve, policy)?;
+            }
+        } else if self.local.auto {
+            let mut moving = selected.iter().copied().peekable();
+            for window in &self.local.windows {
+                self.local.edited.clear();
+                while let Some(&i) = moving.peek()
+                    && i < window.end
+                {
+                    self.local.edited.push(i - window.start);
+                    moving.next();
+                }
+                let edited = self.local.edited.iter().copied();
+                self.tangent_recalc.run(
+                    &mut self.staged[window.clone()],
+                    edited,
+                    curve.smooth_mode,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recalculate_projection(
+        &mut self,
+        curve: &CurveTrack,
+        policy: KeyCollisionPolicy,
+    ) -> Result<()> {
+        let local = &mut self.local;
+        local.sorted.clear();
+        local.edited.clear();
+        for group in self
+            .order
+            .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
+        {
+            let (_, key) = project_group(&self.keys, &self.staged, group, policy);
+            if group
+                .iter()
+                .any(|i| local.selected.binary_search(i).is_ok())
+            {
+                local.edited.push(local.sorted.len());
+            }
+            local.sorted.push(key);
+        }
+        self.tangent_recalc.run(
+            &mut local.sorted,
+            local.edited.iter().copied(),
+            curve.smooth_mode,
+            curve.cyclic_handles,
+        )?;
+        let mut remaining = self.order.as_slice();
+        for key in &local.sorted {
+            let count = remaining
+                .iter()
+                .take_while(|&&i| self.staged[i].tick == key.tick)
+                .count();
+            let (group, tail) = remaining.split_at(count);
+            remaining = tail;
+            let (i, _) = project_group(&self.keys, &self.staged, group, policy);
+            self.staged[i] = *key;
+            if policy == KeyCollisionPolicy::DualValuedKnot {
+                self.staged[group[0]].tangent.in_dt = key.tangent.in_dt;
+                self.staged[group[0]].tangent.in_dv = key.tangent.in_dv;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_local(
+        &mut self,
+        policy: KeyCollisionPolicy,
+        seq: u64,
+    ) -> Option<PreviewTrackDamage> {
+        let mut before = TimeDamage::None;
+        let mut after = TimeDamage::None;
+        if self.local.staged_full {
+            self.local.promoted = true;
+            self.publish(policy);
+            before = TimeDamage::WholeTrack;
+            after = TimeDamage::WholeTrack;
+        } else {
+            for w in 0..self.local.windows.len() {
+                for i in self.local.windows[w].clone() {
+                    let old = self.keys[i].current;
+                    let next = self.staged[i];
+                    if !same_key(old, next) {
+                        before.include(TimeDamage::Point(old.tick));
+                        after.include(TimeDamage::Point(next.tick));
+                        self.write_slot(i, next);
+                    }
+                }
+            }
+        }
+        if before == TimeDamage::None {
+            return None;
+        }
+        self.track_preview_rev = seq;
+        Some(PreviewTrackDamage {
+            track: self.track.expect("leased track"),
+            track_preview_rev: seq,
+            before,
+            after,
+            full_projection: self.local.promoted,
+        })
+    }
+
     fn stage(
         &mut self,
         policy: KeyCollisionPolicy,
@@ -238,12 +557,13 @@ impl PreviewCurveTrack {
         if self.breakdown.is_some() {
             return Err(CoreError::EditRejected("lease is a breakdown scrub"));
         }
-        self.staged.clear();
+        self.staged
+            .resize_with(self.keys.len(), || self.keys[0].begin);
         let mut previous = None;
-        for &key in &self.keys {
+        for (slot, &key) in self.staged.iter_mut().zip(&self.keys) {
             let current = transform(key, previous)?;
             current.validate()?;
-            self.staged.push(current);
+            *slot = current;
             previous = Some(key.begin);
         }
         self.sort_staged(policy)
@@ -298,7 +618,7 @@ impl PreviewCurveTrack {
                 .staged
                 .iter()
                 .zip(&self.keys)
-                .any(|(next, key)| *next != key.current)
+                .any(|(next, key)| !same_key(*next, key.current))
     }
 
     fn publish(&mut self, policy: KeyCollisionPolicy) {
@@ -317,27 +637,8 @@ impl PreviewCurveTrack {
             .order
             .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
         {
-            let first = group[0];
-            let last = group[group.len() - 1];
-            let stationary = |index: usize| self.staged[index].tick == self.keys[index].begin.tick;
-            let survivor = match policy {
-                KeyCollisionPolicy::OverwriteExisting => group
-                    .iter()
-                    .copied()
-                    .rfind(|&i| !stationary(i))
-                    .unwrap_or(last),
-                KeyCollisionPolicy::KeepExisting => group
-                    .iter()
-                    .copied()
-                    .find(|&i| stationary(i))
-                    .unwrap_or(first),
-                KeyCollisionPolicy::Reject | KeyCollisionPolicy::DualValuedKnot => last,
-            };
+            let (survivor, key) = project_group(&self.keys, &self.staged, group, policy);
             let id = self.keys[survivor].id;
-            let mut key = self.staged[survivor];
-            if policy == KeyCollisionPolicy::DualValuedKnot && first != last {
-                key = merge_curve_knot(self.staged[first], key);
-            }
             self.projected.push(id, key);
             self.projected
                 .survivor_map
@@ -362,6 +663,36 @@ impl PreviewCurveTrack {
     }
 }
 
+fn project_group(
+    keys: &[PreviewKey],
+    staged: &[CurveKey],
+    group: &[usize],
+    policy: KeyCollisionPolicy,
+) -> (usize, CurveKey) {
+    let first = group[0];
+    let last = group[group.len() - 1];
+    let stationary = |index: usize| staged[index].tick == keys[index].begin.tick;
+    let survivor = match policy {
+        KeyCollisionPolicy::OverwriteExisting => group
+            .iter()
+            .copied()
+            .rfind(|&i| !stationary(i))
+            .unwrap_or(last),
+        KeyCollisionPolicy::KeepExisting => group
+            .iter()
+            .copied()
+            .find(|&i| stationary(i))
+            .unwrap_or(first),
+        KeyCollisionPolicy::Reject | KeyCollisionPolicy::DualValuedKnot => last,
+    };
+
+    let mut key = staged[survivor];
+    if policy == KeyCollisionPolicy::DualValuedKnot && first != last {
+        key = merge_curve_knot(staged[first], key);
+    }
+    (survivor, key)
+}
+
 pub(crate) fn merge_curve_knot(earliest: CurveKey, mut latest: CurveKey) -> CurveKey {
     latest.pre_value = Some(earliest.pre_value.unwrap_or(earliest.value));
     latest.tangent.in_dt = earliest.tangent.in_dt;
@@ -381,6 +712,11 @@ struct ActivePreview {
 pub struct PreviewWorkspace {
     active: Option<ActivePreview>,
     tracks: Vec<PreviewCurveTrack>,
+    mirror_slots: BTreeMap<TrackId, usize>,
+    mirror_bytes: usize,
+    limits: PreviewLimits,
+    scope: Option<PreviewChangeScope>,
+    publishing: Option<u64>,
 }
 
 impl PreviewWorkspace {
@@ -389,7 +725,48 @@ impl PreviewWorkspace {
     }
 
     pub(super) fn invalidate(&mut self) {
+        if self.scope.take().is_some() {
+            let published = self.publishing.take();
+            for preview in &mut self.tracks[..self.active.expect("local preview").tracks] {
+                preview.finish_local(published);
+            }
+        }
         self.active = None;
+    }
+
+    pub const fn limits(&self) -> PreviewLimits {
+        self.limits
+    }
+
+    pub fn set_limits(&mut self, limits: PreviewLimits) -> Result<()> {
+        if self.active.is_some() {
+            return Err(CoreError::LeaseAlreadyActive);
+        }
+        if limits.max_mirror_bytes < self.limits.max_mirror_bytes {
+            self.tracks = Vec::new();
+            self.mirror_slots.clear();
+            self.mirror_bytes = 0;
+        }
+        self.limits = limits;
+        Ok(())
+    }
+
+    pub fn change_scope(&self) -> Option<&PreviewChangeScope> {
+        self.scope.as_ref()
+    }
+
+    pub(super) fn mark_publishing(&mut self, rev: u64) {
+        if self.scope.is_some() {
+            self.publishing = Some(rev);
+        }
+    }
+
+    fn require_full(&mut self) {
+        if self.scope.take().is_some() {
+            for preview in &mut self.tracks[..self.active.expect("validated lease").tracks] {
+                preview.synced = None;
+            }
+        }
     }
 
     fn active_tracks(&self) -> &[PreviewCurveTrack] {
@@ -397,9 +774,44 @@ impl PreviewWorkspace {
     }
 
     fn track_index(&self, id: TrackId) -> Option<usize> {
+        if let Some(&index) = self.mirror_slots.get(&id) {
+            return (index < self.active_tracks().len()).then_some(index);
+        }
         self.active_tracks()
             .iter()
             .position(|preview| preview.track == Some(id))
+    }
+
+    fn select_mirrors(&mut self, targets: &[(TrackId, Vec<KeyId>)], required: usize) {
+        if self.mirror_slots.is_empty() {
+            self.tracks.clear();
+        }
+        for (slot, (track, _)) in targets.iter().enumerate() {
+            let index = if let Some(&index) = self.mirror_slots.get(track) {
+                let cached = &self.tracks[index];
+                self.mirror_bytes -= mirror_budget(cached.keys.len(), cached.local.auto);
+                index
+            } else {
+                self.tracks.push(PreviewCurveTrack {
+                    track: Some(*track),
+                    ..PreviewCurveTrack::default()
+                });
+                self.tracks.len() - 1
+            };
+            if index != slot {
+                self.tracks.swap(index, slot);
+                let displaced = self.tracks[index].track.expect("cached track");
+                self.mirror_slots.insert(displaced, index);
+            }
+            self.mirror_slots.insert(*track, slot);
+        }
+        while self.mirror_bytes > self.limits.max_mirror_bytes - required {
+            let cached = self.tracks.pop().expect("inactive mirror");
+            self.mirror_slots
+                .remove(&cached.track.expect("cached track"));
+            self.mirror_bytes -= mirror_budget(cached.keys.len(), cached.local.auto);
+        }
+        self.mirror_bytes += required;
     }
 
     fn prewarm(&mut self, track_index: usize, keys: usize) {
@@ -469,11 +881,211 @@ impl TimelineDoc {
         for &track in tracks {
             self.curve_track(track)?;
         }
+        if !self.preview.mirror_slots.is_empty() {
+            if self.preview.active.is_some() {
+                return Err(CoreError::LeaseAlreadyActive);
+            }
+            self.preview.mirror_slots.clear();
+            self.preview.mirror_bytes = 0;
+        }
         for (i, &track) in tracks.iter().enumerate() {
             let keys = self.curve_track(track)?.times().len();
             self.preview.prewarm(i, keys);
         }
         Ok(())
+    }
+
+    /// Captures a sorted selection over revision-bound mirrors. Only cold tracks
+    /// copy their samples. Scratch for promotion is reserved before Live begins.
+    pub fn begin_local_lease(
+        &mut self,
+        owner: SessionId,
+        targets: &[(TrackId, Vec<KeyId>)],
+        intent: LocalEditIntent,
+    ) -> Result<LeaseId> {
+        if self.preview.active.is_some() {
+            return Err(CoreError::LeaseAlreadyActive);
+        }
+        if targets.is_empty() {
+            return Err(CoreError::EditRejected("empty local selection"));
+        }
+        let seq = self.next_preview_seq()?;
+        let limits = self.preview.limits;
+        let mut seen = BTreeSet::new();
+        let mut required = 0usize;
+        let mut selections = Vec::with_capacity(targets.len());
+        for (track, ids) in targets {
+            if ids.is_empty() || !seen.insert(*track) {
+                return Err(CoreError::EditRejected("empty or duplicate preview track"));
+            }
+            self.ensure_track_editable(*track)?;
+            let curve = self.curve_track(*track)?;
+            required = required.saturating_add(mirror_budget(
+                curve.times.len(),
+                intent.recalculate_tangents,
+            ));
+            if required > limits.max_mirror_bytes {
+                return Err(CoreError::CapacityExceeded {
+                    required,
+                    available: limits.max_mirror_bytes,
+                });
+            }
+            let mut selected = ids
+                .iter()
+                .map(|&id| curve.keys.require(id))
+                .collect::<Result<Vec<_>>>()?;
+            selected.sort_unstable();
+            if selected.windows(2).any(|w| w[0] == w[1]) {
+                return Err(CoreError::EditRejected("duplicate selected key"));
+            }
+            selections.push(selected);
+        }
+        let instance = self.instance_id();
+        let workspace = &mut self.preview;
+        // Partition by requested order so all existing read paths can use the active prefix.
+        workspace.select_mirrors(targets, required);
+        for (i, ((track, _), selected)) in targets.iter().zip(selections).enumerate() {
+            let entry = self.tracks.get(*track).expect("validated track");
+            let TrackKind::Curve(curve) = entry.kind() else {
+                unreachable!()
+            };
+            let identity = Some((instance, entry.revision()));
+            let preview = &mut workspace.tracks[i];
+            if preview.synced != identity {
+                *preview = PreviewCurveTrack::default();
+                preview.prewarm(curve.times.len());
+                preview.capture(*track, curve);
+                preview.staged.extend(preview.keys.iter().map(|k| k.begin));
+                if !curve.pre_values.is_empty() {
+                    preview
+                        .local
+                        .pre_indices
+                        .resize(curve.times.len(), usize::MAX);
+                    for (index, &(id, _)) in curve.pre_values.iter().enumerate() {
+                        preview.local.pre_indices
+                            [curve.dense_index(id).expect("live incoming key")] = index;
+                    }
+                }
+                preview.synced = identity;
+            }
+            if intent.recalculate_tangents {
+                preview.tangent_recalc.reserve(curve.times.len());
+            } else if preview.local.auto {
+                preview.tangent_recalc = TangentRecalc::default();
+            }
+            preview.local.capture(
+                curve,
+                selected,
+                intent.recalculate_tangents,
+                limits.auto_tangent_local_limit,
+                self.warp_dependents.contains_key(track),
+            );
+            preview.track_preview_rev = seq;
+        }
+        let lease = LeaseId {
+            instance_id: instance,
+            doc_id: self.doc_id,
+            owner,
+            lease_seq: seq,
+            base_head: self.history_head,
+        };
+        workspace.active = Some(ActivePreview {
+            lease,
+            tracks: targets.len(),
+            policy: intent.collision_policy,
+        });
+        workspace.scope = Some(PreviewChangeScope {
+            stamp: PreviewStamp {
+                lease,
+                preview_seq: seq,
+            },
+            dirty_tracks: Vec::with_capacity(targets.len()),
+        });
+        self.preview_seq = seq;
+        Ok(lease)
+    }
+
+    /// Transform selected keys only, in target and then dense Begin order.
+    pub fn update_local_lease(
+        &mut self,
+        lease: LeaseId,
+        mut transform: impl FnMut(TrackId, PreviewKey) -> Result<CurveKey>,
+    ) -> Result<()> {
+        self.update_local(lease, false, |track, key, _| transform(track, key))
+    }
+
+    pub fn scale_local_lease(&mut self, lease: LeaseId, pivot: Tick, factor: f64) -> Result<()> {
+        if !factor.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("gesture scale"));
+        }
+        self.update_local(lease, factor < 0.0, |_, key, previous| {
+            scale_curve_key(key.begin, previous, pivot, factor)
+        })
+    }
+
+    fn update_local(
+        &mut self,
+        lease: LeaseId,
+        force_full: bool,
+        mut transform: impl FnMut(TrackId, PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
+    ) -> Result<()> {
+        self.validate_lease(lease)?;
+        let seq = self.next_preview_seq()?;
+        let active = self.preview.active.expect("validated lease");
+        let scope = self
+            .preview
+            .scope
+            .as_mut()
+            .ok_or(CoreError::EditRejected("expected local lease"))?;
+        let tracks = &mut self.preview.tracks[..active.tracks];
+        for preview in &mut *tracks {
+            let id = preview.track.expect("leased track");
+            let TrackKind::Curve(curve) = self.tracks.get(id).expect("leased track").kind() else {
+                unreachable!()
+            };
+            preview.stage_local(curve, active.policy, force_full, |k, p| transform(id, k, p))?;
+        }
+        scope.dirty_tracks.clear();
+        for preview in tracks {
+            if let Some(damage) = preview.publish_local(active.policy, seq) {
+                scope.dirty_tracks.push(damage);
+            }
+        }
+        scope.stamp.preview_seq = seq;
+        self.preview_seq = seq;
+        Ok(())
+    }
+
+    pub(crate) fn preview_delta(&self, lease: LeaseId) -> Result<EditDelta> {
+        self.validate_lease(lease)?;
+        if self.preview.scope.is_none()
+            || self
+                .preview
+                .active_tracks()
+                .iter()
+                .any(|p| p.local.promoted)
+        {
+            return crate::transaction::delta_from_commit_proposal(self, &self.proposal());
+        }
+        let mut delta = EditDelta::new(self, Vec::new());
+        for preview in self.preview.active_tracks() {
+            let track = preview.track.expect("active track");
+            self.ensure_track_editable(track)?;
+            let changes: Vec<_> = preview
+                .local
+                .windows
+                .iter()
+                .flat_map(|w| &preview.keys[w.clone()])
+                .filter(|k| !same_key(k.begin, k.current))
+                .map(|k| (k.id, k.current))
+                .collect();
+            if !changes.is_empty() {
+                delta
+                    .forward_ops
+                    .push(EditOp::UpdateCurveKeys { track, changes });
+            }
+        }
+        Ok(delta)
     }
 
     pub fn begin_lease(
@@ -565,7 +1177,7 @@ impl TimelineDoc {
             changed |= preview
                 .keys
                 .iter()
-                .any(|key| key.id == EPHEMERAL_KEY || key.begin != key.current);
+                .any(|key| key.id == EPHEMERAL_KEY || !same_key(key.begin, key.current));
         }
         self.preview_seq = seq;
         Ok(changed)
@@ -611,6 +1223,12 @@ impl TimelineDoc {
     /// Ends a lease and returns a proposal tied to its Begin history head.
     pub fn commit_lease(&mut self, lease: LeaseId) -> Result<CommitProposal> {
         self.validate_lease(lease)?;
+        let proposal = self.proposal();
+        self.invalidate_preview()?;
+        Ok(proposal)
+    }
+
+    fn proposal(&self) -> CommitProposal {
         let curves = self
             .preview
             .active_tracks()
@@ -640,11 +1258,10 @@ impl TimelineDoc {
                 }
             })
             .collect();
-        self.invalidate_preview()?;
-        Ok(CommitProposal {
+        CommitProposal {
             stamp: self.stamp(),
             curves,
-        })
+        }
     }
 
     /// Cancels only the matching lease. A stale cancellation leaves the document untouched.
@@ -765,6 +1382,8 @@ impl TimelineDoc {
         let preview = &mut self.preview.tracks[index];
         preview.stage(policy, transform)?;
         preview.publish(policy);
+        preview.track_preview_rev = seq;
+        self.preview.require_full();
         self.preview_seq = seq;
         Ok(())
     }
@@ -786,7 +1405,9 @@ impl TimelineDoc {
         if tracks.iter().any(PreviewCurveTrack::staged_changed) {
             for preview in tracks {
                 preview.publish(active.policy);
+                preview.track_preview_rev = seq;
             }
+            self.preview.require_full();
             self.preview_seq = seq;
         }
         Ok(())
@@ -1136,4 +1757,17 @@ fn reserve<T>(items: &mut Vec<T>, capacity: usize) {
     if items.capacity() < capacity {
         items.reserve(capacity - items.len());
     }
+}
+
+// Conservative per-key reservation includes both dense views, sorted indices,
+// sparse incoming values and envelope levels. Automatic edits also reserve
+// the full solver workspace for zero-allocation promotion.
+fn mirror_budget(keys: usize, auto: bool) -> usize {
+    let bytes = size_of::<PreviewKey>()
+        + size_of::<CurveKey>()
+        + size_of::<KeyTangent>()
+        + size_of::<(Tick, f64, KeyId, (KeyId, f64), (KeyId, KeyId), usize)>()
+        + 64
+        + if auto { size_of::<CurveKey>() + 256 } else { 0 };
+    2048usize.saturating_add(keys.saturating_mul(bytes))
 }
