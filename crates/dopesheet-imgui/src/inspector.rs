@@ -1,13 +1,14 @@
 use dear_imgui_rs::{DragFlags, Id, NumericFormat, Ui};
+use dopesheet::DocumentStamp;
 use dopesheet::curve::{Interpolation, TangentMode};
 use dopesheet::error::{CoreError, Result};
-use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc, TrackKind};
+use dopesheet::interaction::{EditPolicy, plan_update_clip, plan_update_curve_key};
+use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
 use dopesheet::time::Tick;
-use dopesheet::transaction::{EditDelta, EditOp};
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, TimelinePaneView, TrackId};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, TrackId};
 
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
-use crate::view_access::{DocumentStamp, ViewAccess, unlocked_track};
+use dopesheet::TimelineEditor;
 
 /// One authored field of a scalar key. Horizontal handles are expressed in ticks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +44,7 @@ pub fn apply_key_field_edit(
     id: KeyId,
     edit: KeyFieldEdit,
 ) -> Result<bool> {
-    apply_key(&mut ViewAccess::Workspace(ws), track, id, edit)
+    apply_key(&mut TimelineEditor::Workspace(ws), track, id, edit)
 }
 
 /// Reads the canonical clip, replaces one field and records one undo entry if it changed.
@@ -52,17 +53,17 @@ pub fn apply_clip_field_edit(
     id: ClipId,
     edit: ClipFieldEdit,
 ) -> Result<bool> {
-    apply_clip(&mut ViewAccess::Workspace(ws), id, edit)
+    apply_clip(&mut TimelineEditor::Workspace(ws), id, edit)
 }
 
 fn apply_key(
-    view: &mut ViewAccess<'_>,
+    view: &mut TimelineEditor<'_>,
     track: TrackId,
     id: KeyId,
     edit: KeyFieldEdit,
 ) -> Result<bool> {
     let doc = view.doc();
-    unlocked_track(doc, track)?;
+    doc.ensure_track_editable(track)?;
     let original = doc
         .curve_track(track)?
         .key(id)
@@ -82,60 +83,60 @@ fn apply_key(
     if key == original {
         return Ok(false);
     }
-    let delta = EditDelta::new(doc, vec![EditOp::UpdateCurveKey { track, id, key }]);
-    view.apply_edit(&delta, "Edit key field")?;
-    Ok(true)
+    let outcome = if matches!(
+        edit,
+        KeyFieldEdit::TangentMode(_) | KeyFieldEdit::Interpolation(_)
+    ) {
+        use dopesheet::interaction::{SelectionIntent, SelectionSet, plan_set_key_tangents};
+        let mut selected = SelectionSet::default();
+        selected.select_key(track, id, SelectionIntent::Replace);
+        plan_set_key_tangents(
+            doc,
+            &selected,
+            Some(key.tangent.interpolation),
+            Some(key.tangent.tangent_mode),
+            true,
+        )?
+    } else {
+        plan_update_curve_key(doc, track, id, key)?
+    };
+    Ok(view.apply_outcome(outcome, "Edit key field")?.is_some())
 }
 
-fn apply_clip(view: &mut ViewAccess<'_>, id: ClipId, edit: ClipFieldEdit) -> Result<bool> {
+fn apply_clip(view: &mut TimelineEditor<'_>, id: ClipId, edit: ClipFieldEdit) -> Result<bool> {
     let doc = view.doc();
-    let track = clip_track(doc, id).ok_or(CoreError::InvalidHandle("inspector clip track"))?;
-    unlocked_track(doc, track)?;
+    let track = doc
+        .clip_owner(id)
+        .ok_or(CoreError::InvalidHandle("inspector clip track"))?;
+    doc.ensure_track_editable(track)?;
     let mut clip = doc
         .clip(id)
         .ok_or(CoreError::InvalidHandle("inspector clip"))?
         .clone();
-    let changed = match edit {
-        ClipFieldEdit::Start(value) => replace_field(&mut clip.start, value),
-        ClipFieldEdit::Duration(value) => replace_field(&mut clip.duration, value),
-        ClipFieldEdit::SourceIn(value) => replace_field(&mut clip.source_in, value),
-        ClipFieldEdit::LoopMode(value) => replace_field(&mut clip.loop_mode, value),
-        ClipFieldEdit::FadeIn(value) => replace_field(&mut clip.fade_in, value),
-        ClipFieldEdit::FadeOut(value) => replace_field(&mut clip.fade_out, value),
+    match edit {
+        ClipFieldEdit::Start(value) => clip.start = value,
+        ClipFieldEdit::Duration(value) => clip.duration = value,
+        ClipFieldEdit::SourceIn(value) => clip.source_in = value,
+        ClipFieldEdit::LoopMode(value) => clip.loop_mode = value,
+        ClipFieldEdit::FadeIn(value) => clip.fade_in = value,
+        ClipFieldEdit::FadeOut(value) => clip.fade_out = value,
         ClipFieldEdit::LinearSpeed(speed) => {
             let ClipTimeWarp::Linear(value) = &mut clip.time_warp else {
                 return Err(CoreError::EditRejected(
                     "convert the curve warp before editing speed",
                 ));
             };
-            replace_field(value, speed)
+            *value = speed;
         }
         ClipFieldEdit::ConvertToLinear => {
-            if !matches!(clip.time_warp, ClipTimeWarp::Curve(_)) {
-                return Ok(false);
+            if matches!(clip.time_warp, ClipTimeWarp::Curve(_)) {
+                clip.time_warp = ClipTimeWarp::Linear(1.);
             }
-            replace_field(&mut clip.time_warp, ClipTimeWarp::Linear(1.0))
         }
-    };
-    if !changed {
-        return Ok(false);
     }
-    let delta = EditDelta::new(doc, vec![EditOp::ReplaceClip { track, id, clip }]);
-    view.apply_edit(&delta, "Edit clip field")?;
-    Ok(true)
-}
-
-fn clip_track(doc: &TimelineDoc, clip: ClipId) -> Option<TrackId> {
-    doc.tracks().find_map(|(track, entry)| match entry.kind() {
-        TrackKind::Clip(clips) if clips.clips().contains(&clip) => Some(track),
-        _ => None,
-    })
-}
-
-fn replace_field<T: PartialEq>(field: &mut T, value: T) -> bool {
-    let changed = *field != value;
-    *field = value;
-    changed
+    Ok(view
+        .apply_outcome(plan_update_clip(doc, id, clip)?, "Edit clip field")?
+        .is_some())
 }
 
 /// Shows authored fields for the first selected scalar key and first selected clip.
@@ -152,7 +153,7 @@ impl TimelineInspector {
 
     /// Renders the inspector and returns whether a field committed into workspace history.
     pub fn show(&mut self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_view(ui, id, &mut ViewAccess::Workspace(ws))
+        self.show_view(ui, id, &mut TimelineEditor::Workspace(ws))
     }
 
     /// Renders the inspector for a pane selection and commits through the shared host history.
@@ -161,16 +162,19 @@ impl TimelineInspector {
         ui: &Ui,
         id: &str,
         host: &mut MultiViewHost,
-        pane: &mut TimelinePaneView,
+        pane: SessionId,
     ) -> Result<bool> {
-        self.show_view(ui, id, &mut ViewAccess::Pane(host, pane))
+        self.show_view(ui, id, &mut host.editor(pane)?)
     }
 
-    fn show_view(&mut self, ui: &Ui, id: &str, view: &mut ViewAccess<'_>) -> Result<bool> {
+    fn show_view(&mut self, ui: &Ui, id: &str, view: &mut TimelineEditor<'_>) -> Result<bool> {
         let _scope = ui.push_id(id);
         let _width = ui.push_item_width((ui.content_region_avail()[0] * 0.56).max(1.0));
         let doc = view.doc();
-        let stamp = DocumentStamp::new(doc);
+        let stamp = doc.stamp();
+        if view.edit_policy() == EditPolicy::ReadOnly {
+            self.pending = None;
+        }
         let selection = &view.session().selection;
         let key = selection
             .keys
@@ -179,7 +183,7 @@ impl TimelineInspector {
         let clip = selection
             .clips
             .iter()
-            .find_map(|&id| Some((clip_track(doc, id)?, doc.clip(id)?)));
+            .find_map(|&id| Some((doc.clip_owner(id)?, doc.clip(id)?)));
         let mut fields = NumericFields {
             ui,
             stamp,
@@ -192,7 +196,10 @@ impl TimelineInspector {
             let _key_slot = ui.push_id(id.index() as i32);
             let _key_generation = ui.push_id(id.generation() as i32);
             ui.text("Curve Key");
-            let _disabled = ui.begin_disabled_with_cond(unlocked_track(doc, track).is_err());
+            let _disabled = ui.begin_disabled_with_cond(
+                view.edit_policy() == EditPolicy::ReadOnly
+                    || doc.ensure_track_editable(track).is_err(),
+            );
             draw_key_fields(&mut fields, key).map(|edit| (track, id, edit))
         });
         let clip_edit = clip.and_then(|(track, clip)| {
@@ -200,7 +207,10 @@ impl TimelineInspector {
             let _slot = ui.push_id(clip.id.index() as i32);
             let _generation = ui.push_id(clip.id.generation() as i32);
             ui.text("Clip");
-            let _disabled = ui.begin_disabled_with_cond(unlocked_track(doc, track).is_err());
+            let _disabled = ui.begin_disabled_with_cond(
+                view.edit_policy() == EditPolicy::ReadOnly
+                    || doc.ensure_track_editable(track).is_err(),
+            );
             draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
         });
         if key.is_none() && clip.is_none() {
@@ -216,7 +226,7 @@ impl TimelineInspector {
         }
         // A new field can gain focus in the same frame an earlier field commits.
         self.pending = fields.next.map(|draft| NumericDraft {
-            stamp: DocumentStamp::new(view.doc()),
+            stamp: view.doc().stamp(),
             ..draft
         });
         Ok(changed)

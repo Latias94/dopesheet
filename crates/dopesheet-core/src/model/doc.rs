@@ -7,7 +7,7 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ChannelGroupId, ClipId, DocId, HistoryHeadId, InstanceId, LinkGroupId, MarkerId,
+    ChannelGroupId, ClipId, DocId, DocumentStamp, HistoryHeadId, InstanceId, LinkGroupId, MarkerId,
     ScalarCurveRef, SlotArena, TrackId, TransitionId,
 };
 use crate::time::{FrameRate, TempoPoint, Tick, TickRange, TickReal, Timebase};
@@ -25,6 +25,38 @@ use super::{
 
 pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
 
+/// Runtime watermarks. Each affected tier receives the publication revision, including on restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocumentRevisions {
+    pub structure: u64,
+    pub data: u64,
+    pub timebase: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Effects {
+    structure: bool,
+    data: bool,
+    timebase: bool,
+}
+impl Effects {
+    const STRUCTURE: Self = Self {
+        structure: true,
+        data: false,
+        timebase: false,
+    };
+    const DATA: Self = Self {
+        structure: false,
+        data: true,
+        timebase: false,
+    };
+    const TIMEBASE: Self = Self {
+        structure: false,
+        data: false,
+        timebase: true,
+    };
+}
+
 /// The canonical state of one logical document. All writes publish through document methods.
 #[derive(Debug)]
 pub struct TimelineDoc {
@@ -34,14 +66,17 @@ pub struct TimelineDoc {
     // An exact restore identifies its canonical contents separately from its publication head.
     #[cfg(feature = "edit")]
     restored_from: Option<HistoryHeadId>,
+    pub(super) revisions: DocumentRevisions,
     pub(super) publish_rev: u64,
     pub(super) preview_seq: u64,
     pub(super) timebase: Timebase,
     pub(super) tracks: SlotArena<TrackId, TrackEntry>,
     pub(super) solo_track_count: u32,
     pub(super) root_tracks: Vec<TrackId>,
+    pub(super) clip_owners: Vec<Option<TrackId>>,
     pub(super) clips: SlotArena<ClipId, Clip>,
     pub(super) transitions: SlotArena<TransitionId, CrossfadeEdge>,
+    pub(super) marker_owners: Vec<Option<TrackId>>,
     pub(super) markers: SlotArena<MarkerId, Marker>,
     pub(super) link_groups: SlotArena<LinkGroupId, LinkGroup>,
     pub(super) channel_groups: SlotArena<ChannelGroupId, ChannelGroup>,
@@ -71,14 +106,17 @@ impl Clone for TimelineDoc {
             history_head: self.history_head,
             #[cfg(feature = "edit")]
             restored_from: self.restored_from,
+            revisions: self.revisions,
             publish_rev: self.publish_rev,
             preview_seq: self.preview_seq,
             timebase: self.timebase.clone(),
             tracks: self.tracks.clone(),
             solo_track_count: self.solo_track_count,
             root_tracks: self.root_tracks.clone(),
+            clip_owners: self.clip_owners.clone(),
             clips: self.clips.clone(),
             transitions: self.transitions.clone(),
+            marker_owners: self.marker_owners.clone(),
             markers: self.markers.clone(),
             link_groups: self.link_groups.clone(),
             channel_groups: self.channel_groups.clone(),
@@ -100,14 +138,17 @@ impl TimelineDoc {
             history_head: HistoryHeadId(0),
             #[cfg(feature = "edit")]
             restored_from: None,
+            revisions: DocumentRevisions::default(),
             publish_rev: 0,
             preview_seq: 0,
             timebase: Timebase::default(),
             tracks: SlotArena::new(),
             solo_track_count: 0,
             root_tracks: Vec::new(),
+            clip_owners: Vec::new(),
             clips: SlotArena::new(),
             transitions: SlotArena::new(),
+            marker_owners: Vec::new(),
             markers: SlotArena::new(),
             link_groups: SlotArena::new(),
             channel_groups: SlotArena::new(),
@@ -123,12 +164,46 @@ impl TimelineDoc {
         self.doc_id
     }
 
+    pub const fn stamp(&self) -> DocumentStamp {
+        DocumentStamp {
+            instance_id: self.instance_id,
+            doc_id: self.doc_id,
+            history_head: self.history_head,
+        }
+    }
+
+    pub fn validate_stamp(&self, stamp: DocumentStamp) -> Result<()> {
+        self.stamp().validate(stamp)
+    }
+
+    /// The nearest lock, starting at the track itself and walking towards the root.
+    pub fn locking_track(&self, track: TrackId) -> Result<Option<TrackId>> {
+        self.require_track(track)?;
+        Ok(core::iter::once(track)
+            .chain(self.ancestors_of(track))
+            .find(|&id| {
+                self.track(id)
+                    .is_some_and(|entry| entry.properties().flags.contains(TrackFlags::LOCKED))
+            }))
+    }
+
+    pub fn ensure_track_editable(&self, track: TrackId) -> Result<()> {
+        if let Some(id) = self.locking_track(track)? {
+            return Err(CoreError::LockedTrack(id));
+        }
+        Ok(())
+    }
+
     pub const fn instance_id(&self) -> InstanceId {
         self.instance_id
     }
 
     pub const fn history_head(&self) -> HistoryHeadId {
         self.history_head
+    }
+
+    pub const fn revisions(&self) -> DocumentRevisions {
+        self.revisions
     }
 
     pub const fn publish_rev(&self) -> u64 {
@@ -145,7 +220,7 @@ impl TimelineDoc {
 
     pub fn set_timebase(&mut self, timebase: Timebase) -> Result<()> {
         validate_timebase(&timebase)?;
-        self.publish()?;
+        self.publish(Effects::TIMEBASE)?;
         self.timebase = timebase;
         Ok(())
     }
@@ -211,7 +286,7 @@ impl TimelineDoc {
             ));
         }
         self.vacancies.tracks.next(&self.tracks)?;
-        self.publish()?;
+        self.publish(Effects::STRUCTURE)?;
         let entry = TrackEntry {
             kind,
             parent,
@@ -242,7 +317,7 @@ impl TimelineDoc {
                 "track still owns contents or is referenced",
             ));
         }
-        self.publish()?;
+        self.publish(Effects::STRUCTURE)?;
         self.siblings_mut(parent).retain(|&child| child != id);
         if was_solo {
             self.solo_track_count = self.solo_track_count.saturating_sub(1);
@@ -270,12 +345,7 @@ impl TimelineDoc {
         insert_before: Option<TrackId>,
     ) -> Result<()> {
         let old_parent = self.require_track(track)?.parent;
-        self.validate_parent(new_parent)?;
-        if let Some(parent) = new_parent
-            && (parent == track || self.ancestors_of(parent).any(|ancestor| ancestor == track))
-        {
-            return Err(CoreError::EditRejected("track hierarchy cycle"));
-        }
+        self.validate_move_parent(track, new_parent)?;
         if let Some(anchor) = insert_before
             && (anchor == track || self.require_track(anchor)?.parent != new_parent)
         {
@@ -300,7 +370,7 @@ impl TimelineDoc {
         if same_parent && old_index == new_index {
             return Ok(());
         }
-        self.publish()?;
+        self.publish(Effects::STRUCTURE)?;
         self.siblings_mut(old_parent).remove(old_index);
         self.siblings_mut(new_parent).insert(new_index, track);
         self.changed_track(track).parent = new_parent;
@@ -318,7 +388,7 @@ impl TimelineDoc {
             .flags
             .contains(TrackFlags::SOLO);
         let new_solo = properties.flags.contains(TrackFlags::SOLO);
-        self.publish()?;
+        self.publish(Effects::STRUCTURE)?;
         self.changed_track(track).properties = properties;
         match (old_solo, new_solo) {
             (false, true) => self.solo_track_count += 1,
@@ -356,7 +426,7 @@ impl TimelineDoc {
                 self.validate_crossfade_pair(left, right, Some((track, &candidate)))?;
             }
         }
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.changed_track(track).kind = TrackKind::Curve(candidate);
         Ok(result)
     }
@@ -371,7 +441,7 @@ impl TimelineDoc {
         };
         let mut quats = quats.clone();
         let result = edit(&mut quats)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.changed_track(track).kind = TrackKind::Quat(quats);
         Ok(result)
     }
@@ -386,9 +456,15 @@ impl TimelineDoc {
         };
         let mut keys = keys.clone();
         let result = edit(&mut keys)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.changed_track(track).kind = TrackKind::Discrete(keys);
         Ok(result)
+    }
+
+    /// Check the generation before indexing the owner table.
+    pub fn clip_owner(&self, id: ClipId) -> Option<TrackId> {
+        self.clip(id)?;
+        self.clip_owners[id.index() as usize]
     }
 
     pub fn clip(&self, id: ClipId) -> Option<&Clip> {
@@ -462,21 +538,37 @@ impl TimelineDoc {
         clip.id = id;
         let policy = self.clip_track(track)?.policy;
         let plan = self.plan_clip_index(track, policy, Some(id), Some(&clip))?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.update_clip_refs(None, Some(&clip));
         self.vacancies.clips.insert(&mut self.clips, clip);
+        self.clip_owners.resize(self.clips.slot_count(), None);
+        self.clip_owners[id.index() as usize] = Some(track);
         self.publish_clip_index(track, plan);
         Ok(id)
     }
 
-    pub fn replace_clip(&mut self, track: TrackId, id: ClipId, mut clip: Clip) -> Result<()> {
-        let old = self.clip_on_track(track, id)?.clone();
-        clip.id = id;
-        self.validate_clip_source_bounds(&clip)?;
+    fn replacement_index(&self, track: TrackId, id: ClipId, clip: &Clip) -> Result<ClipIndexPlan> {
+        self.clip_on_track(track, id)?;
+        self.validate_clip_source_bounds(clip)?;
         self.validate_link(clip.link_group)?;
-        let policy = self.clip_track(track)?.policy;
-        let plan = self.plan_clip_index(track, policy, Some(id), Some(&clip))?;
-        self.publish()?;
+        self.plan_clip_index(track, self.clip_track(track)?.policy, Some(id), Some(clip))
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn validate_clip_replacement(
+        &self,
+        track: TrackId,
+        id: ClipId,
+        clip: &Clip,
+    ) -> Result<()> {
+        self.replacement_index(track, id, clip).map(|_| ())
+    }
+
+    pub fn replace_clip(&mut self, track: TrackId, id: ClipId, mut clip: Clip) -> Result<()> {
+        clip.id = id;
+        let plan = self.replacement_index(track, id, &clip)?;
+        let old = self.require_clip(id)?.clone();
+        self.publish(Effects::DATA)?;
         self.update_clip_refs(Some(&old), Some(&clip));
         *self.clips.get_mut(id).expect("validated clip") = clip;
         self.publish_clip_index(track, plan);
@@ -487,7 +579,8 @@ impl TimelineDoc {
         self.clip_on_track(track, id)?;
         let policy = self.clip_track(track)?.policy;
         let plan = self.plan_clip_index(track, policy, Some(id), None)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
+        self.clip_owners[id.index() as usize] = None;
         let clip = self
             .vacancies
             .clips
@@ -504,7 +597,7 @@ impl TimelineDoc {
         policy: ClipPlacementPolicy,
     ) -> Result<()> {
         let plan = self.plan_clip_index(track, policy, None, None)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.publish_clip_index(track, plan);
         Ok(())
     }
@@ -522,13 +615,19 @@ impl TimelineDoc {
             .transition(id)
             .ok_or(CoreError::InvalidHandle("transition"))?
             .track;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.transitions
             .get_mut(id)
             .expect("validated transition")
             .curve = curve;
         self.changed_track(track);
         Ok(())
+    }
+
+    /// Check the generation before indexing the owner table.
+    pub fn marker_owner(&self, id: MarkerId) -> Option<TrackId> {
+        self.marker(id)?;
+        self.marker_owners[id.index() as usize]
     }
 
     pub fn marker(&self, id: MarkerId) -> Option<&Marker> {
@@ -539,8 +638,10 @@ impl TimelineDoc {
         let id = self.vacancies.markers.next(&self.markers)?;
         marker.id = id;
         let planned = self.plan_markers(track, id, Some(&marker))?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         self.vacancies.markers.insert(&mut self.markers, marker);
+        self.marker_owners.resize(self.markers.slot_count(), None);
+        self.marker_owners[id.index() as usize] = Some(track);
         self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(id)
     }
@@ -554,7 +655,7 @@ impl TimelineDoc {
         self.require_marker_on_track(track, id)?;
         marker.id = id;
         let planned = self.plan_markers(track, id, Some(&marker))?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         *self.markers.get_mut(id).expect("validated marker") = marker;
         self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(())
@@ -563,7 +664,8 @@ impl TimelineDoc {
     pub fn remove_marker(&mut self, track: TrackId, id: MarkerId) -> Result<Marker> {
         self.require_marker_on_track(track, id)?;
         let planned = self.plan_markers(track, id, None)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
+        self.marker_owners[id.index() as usize] = None;
         self.changed_track(track).kind = TrackKind::Marker(planned);
         Ok(self
             .vacancies
@@ -590,7 +692,7 @@ impl TimelineDoc {
             }
         }
         let id = self.vacancies.link_groups.next(&self.link_groups)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         for &member in &members {
             self.clips
                 .get_mut(member)
@@ -605,7 +707,7 @@ impl TimelineDoc {
 
     pub fn remove_link_group(&mut self, id: LinkGroupId) -> Result<LinkGroup> {
         self.validate_link(Some(id))?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         let group = self
             .vacancies
             .link_groups
@@ -627,7 +729,7 @@ impl TimelineDoc {
     pub fn add_channel_group(&mut self, group: ChannelGroup) -> Result<ChannelGroupId> {
         self.validate_channel_group(&group)?;
         self.vacancies.channel_groups.next(&self.channel_groups)?;
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         Ok(self
             .vacancies
             .channel_groups
@@ -638,7 +740,7 @@ impl TimelineDoc {
         if !self.channel_groups.contains(id) {
             return Err(CoreError::InvalidHandle("channel group"));
         }
-        self.publish()?;
+        self.publish(Effects::DATA)?;
         Ok(self
             .vacancies
             .channel_groups
@@ -660,6 +762,20 @@ impl TimelineDoc {
         self.track(track).ok_or(CoreError::InvalidHandle("track"))
     }
 
+    pub(crate) fn validate_move_parent(
+        &self,
+        track: TrackId,
+        new_parent: Option<TrackId>,
+    ) -> Result<()> {
+        self.validate_parent(new_parent)?;
+        if let Some(parent) = new_parent
+            && (parent == track || self.ancestors_of(parent).any(|ancestor| ancestor == track))
+        {
+            return Err(CoreError::EditRejected("track hierarchy cycle"));
+        }
+        Ok(())
+    }
+
     fn validate_parent(&self, parent: Option<TrackId>) -> Result<()> {
         if let Some(track) = parent
             && !matches!(self.require_track(track)?.kind(), TrackKind::Group)
@@ -669,7 +785,7 @@ impl TimelineDoc {
         Ok(())
     }
 
-    fn siblings(&self, parent: Option<TrackId>) -> &[TrackId] {
+    pub(crate) fn siblings(&self, parent: Option<TrackId>) -> &[TrackId] {
         parent.map_or_else(
             || self.root_tracks(),
             |id| self.children_of(id).expect("validated track parent"),
@@ -695,7 +811,8 @@ impl TimelineDoc {
     }
 
     fn clip_on_track(&self, track: TrackId, id: ClipId) -> Result<&Clip> {
-        if !self.clip_track(track)?.clips.contains(&id) {
+        self.clip_track(track)?;
+        if self.clip_owner(id) != Some(track) {
             return Err(CoreError::InvalidHandle("clip on track"));
         }
         self.require_clip(id)
@@ -716,6 +833,7 @@ impl TimelineDoc {
     }
 
     fn update_clip_refs(&mut self, old: Option<&Clip>, new: Option<&Clip>) {
+        let relink = old.and_then(|c| c.link_group) != new.and_then(|c| c.link_group);
         if let Some(clip) = old {
             if let ClipTimeWarp::Curve(ScalarCurveRef(track)) = clip.time_warp {
                 let dependents = self
@@ -727,7 +845,7 @@ impl TimelineDoc {
                     self.warp_dependents.remove(&track);
                 }
             }
-            if let Some(group) = clip.link_group {
+            if let Some(group) = clip.link_group.filter(|_| relink) {
                 self.link_groups
                     .get_mut(group)
                     .expect("live link group")
@@ -742,7 +860,7 @@ impl TimelineDoc {
                     .or_default()
                     .insert(clip.id);
             }
-            if let Some(group) = clip.link_group {
+            if let Some(group) = clip.link_group.filter(|_| relink) {
                 let members = &mut self
                     .link_groups
                     .get_mut(group)
@@ -846,7 +964,8 @@ impl TimelineDoc {
     }
 
     fn require_marker_on_track(&self, track: TrackId, marker: MarkerId) -> Result<()> {
-        if self.marker_ids(track)?.contains(&marker) {
+        self.marker_ids(track)?;
+        if self.marker_owner(marker) == Some(track) {
             Ok(())
         } else {
             Err(CoreError::InvalidHandle("marker on track"))
@@ -889,7 +1008,7 @@ impl TimelineDoc {
         })
     }
 
-    fn publish(&mut self) -> Result<()> {
+    fn publish(&mut self, effects: Effects) -> Result<()> {
         let head = self
             .history_head
             .0
@@ -906,6 +1025,15 @@ impl TimelineDoc {
             self.restored_from = None;
         }
         self.publish_rev = revision;
+        if effects.structure {
+            self.revisions.structure = revision;
+        }
+        if effects.data {
+            self.revisions.data = revision;
+        }
+        if effects.timebase {
+            self.revisions.timebase = revision;
+        }
         Ok(())
     }
 

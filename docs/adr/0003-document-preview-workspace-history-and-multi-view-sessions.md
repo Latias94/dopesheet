@@ -12,7 +12,7 @@
 1. **Strict Committed State vs. Document-Owned `PreviewWorkspace`**:
    - `TimelineDoc` owns committed canonical tracks/clips/markers plus an optional pre-allocated `PreviewWorkspace` (`Option<ActivePreview>`).
    - All lease operations (`begin_lease`, `update_lease`, `commit_lease`, `cancel_lease`) take short-lived `&mut TimelineDoc` borrows per call (never held across frames).
-   - A `LeaseId` binds `(doc_id: DocId, owner: SessionId, lease_seq: u64, base_head: HistoryHeadId)`.
+   - A `LeaseId` binds `(instance_id: InstanceId, doc_id: DocId, owner: SessionId, lease_seq: u64, base_head: HistoryHeadId)`.
    - Readers explicitly select `ReadView::Committed`, `ReadView::Preview(LeaseId)`, or `ReadView::ActivePreview` (falling back to `Committed` when no lease is active).
    - Any committed mutation (including external host Undo or `apply_delta`) invalidates and discards any active `PreviewWorkspace` first (bumping `preview_seq` and `history_head`), so a delayed `Cancel` from a stale view is a safe no-op and can never overwrite committed host state.
 2. **Gesture Key Buffer vs. Strictly Increasing Projected Eval View**:
@@ -21,17 +21,21 @@
      2. **Projected Eval Track**: collapses any equal-tick group deterministically by `(begin_order, key_id)` (deriving incoming `pre_value`, outgoing `value`, and exact knot value per `KeyCollisionPolicy`) into a **strictly increasing (`t[0] < t[1] < ...`)** track shared identically by 3D runtime eval, GraphEditor curves, DopeSheet, and M4 envelopes.
    - Empty tracks, single-key tracks, and all-collapsed tracks follow explicit segmentless evaluation rules (`default_value` or single-key hold).
    - Negative-scale reflection transforms keys from immutable `Begin` snapshots via integer `i128` offset rounding (`pivot + round((t_orig - pivot) * scale)` with exact identity shortcut for `scale == 1.0`), swaps `(in_handle, out_handle)` negating `dt`, remaps interval `Interpolation` ownership to the new left key, and re-canonicalizes dual-valued knots cleanly.
-3. **Branch-Safe Atomic History (`DocId` + `HistoryHeadId` + `publish_rev`)**:
-   - `TimelineDoc` maintains three distinct identity/version coordinates:
+3. **Branch-Safe Atomic History (`DocumentStamp` + `publish_rev`)**:
+   - `TimelineDoc` maintains the following runtime coordinates:
+     - `instance_id: InstanceId` identifies this live instance across clone and reload.
      - `doc_id: DocId(u64)`: unique logical document identity.
      - `history_head: HistoryHeadId(u64)`: unique per-document state identifier incremented strictly monotonically on **every** committed apply, Undo, or Redo (never reused after branching).
      - `publish_rev: u64` & `preview_seq: u64`: monotonic cache invalidation counters.
-   - `EditDelta` carries `(doc_id, expected_head, forward_ops, inverse_ops, survivor_map)`. Applying validates `doc_id == self.doc_id && expected_head == self.history_head`, pre-validates all ops and target capacities before mutating a single field, and publishes a brand-new `HistoryHeadId`.
-   - In **Controlled Mode** (`fret` / `nara`), `commit_lease` returns a `CommitProposal` without mutating committed state; the host validates and calls `doc.apply_delta` once (zero double-Undo, zero side-effect rollback leaks; host callbacks run strictly after `&mut TimelineDoc` borrow ends).
-   - In **Uncontrolled Mode**, `HistoryStack` records `(forward_ops, inverse_ops)` and synthesizes a fresh `EditDelta` stamped against the current `history_head` on every `undo()` / `redo()`.
+   - `DocumentStamp` combines instance, logical document and history head. Deltas, proposals, plans, restore edits, session bindings and history validate this identity. Deferred history jumps carry the stamp observed by the caller and validate it before synchronization or replay. A stale empty delta fails validation. A current empty delta without a restore patch returns `EditOutcome::NoChange`.
+   - `TimelineEditor::handle_input` produces controlled proposals and plans. `apply_input_outcome` accepts them once. `dispatch_input` combines both steps. Only published edits enter history, and Undo and Redo issue fresh heads.
 4. **Explicit Cache & Cursor Binding**:
    - `EvalCursor` stores `(doc_id, track_id, track_rev, preview_seq, seg_idx, CursorState)` and verifies `t` still sits inside `[times[seg_idx], times[seg_idx + 1])` before reusing `seg_idx`.
-   - `TimelineSession` persists selection strictly by stable generational IDs (`KeyId`, `ClipId`, `TrackId`, `MarkerId`), applying `survivor_map` returned on `Commit` and lazily pruning dead generations. Focus loss (`WindowBlur`) and `Esc` trigger mandatory `cancel_if_active()`.
+   - `EditPolicy::ReadOnly` cancels the local mutation while allowing selection, framing, transport and peer previews. `InputChanges` reports actual changes across synchronization and dispatch. Visibility covers filtering and collapse independently of scrolling. Preview changes compare the active lease and its sequence, so a publication without a preview leaves that flag clear. Use the final `captured_button` for pointer routing and `cancel_gesture` for explicit cancellation.
+5. **Pane ownership and publication order**
+   - `MultiViewHost` owns panes keyed by `SessionId`. `TimelineEditor` borrows a workspace or one pane. Advance shared playback once and process each traversal and seek in order.
+   - After publishing, cancel interrupted gestures before applying `SelectionRemap`. Replay `replaced_keys` for every pane in publication order, including Redo and forward jumps. Only the origin consumes `initiating_view` for surviving duplicate or paste sources, including new destinations. Skipped writes preserve their sources. Prune stale handles after the last mapping.
+   - Adoption invalidates incoming previews. `reload_doc` preserves pane IDs, preferences and reusable snapshot storage, clears gestures and selections, resets history and pauses transport. Call `reconcile_external_doc_edit` after direct document writes.
 
 ## Consequences & Trade-offs
 - **Gains**: Zero split-brain ownership between editor previews and host Undo, bit-identical preview reads across all views and 3D runtime, lossless scale-through-zero gestures, and mathematically sound branched Undo/Redo.

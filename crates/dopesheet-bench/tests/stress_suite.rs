@@ -556,9 +556,14 @@ impl EditScene {
     }
 
     fn record(&mut self, delta: &EditDelta, mutation: Mutation) {
-        let applied = apply_delta(&mut self.doc, delta).unwrap();
+        let applied = apply_delta(&mut self.doc, delta)
+            .unwrap()
+            .into_inner()
+            .expect("fixture publishes an edit");
         assert_commit(&applied, &self.doc);
-        self.history.record(applied, format!("{mutation:?}"));
+        self.history
+            .record(applied, format!("{mutation:?}"))
+            .unwrap();
     }
 
     fn live(&mut self, rng: &mut Xorshift64) {
@@ -674,6 +679,8 @@ impl EditScene {
                 ReadView::Committed,
                 BakeOptions {
                     range: Some((Tick::ZERO, Tick(144))),
+                    // Exercise the inverse of clearing the entire stack on a bounded bake.
+                    modifier_policy: dopesheet::curve::ModifierBakePolicy::ClearTrackModifiers,
                     ..BakeOptions::new(BakeStep::FixedTickStep(Tick([6, 12, 18][rng.below(3)])))
                 },
             )
@@ -763,13 +770,13 @@ impl EditScene {
                 return;
             }
             Mutation::Jump => {
-                let head = doc.history_head();
+                let head = doc.stamp();
                 let current = self.history.current_position();
                 let retained = self.history.undo_len() + self.history.redo_len();
                 if retained != 0 {
                     let other = rng.below(retained);
                     let target = other + usize::from(other >= current);
-                    let mut prior = head;
+                    let mut prior = head.history_head;
                     let receipts = self.history.jump_to(&mut self.doc, head, target).unwrap();
                     assert_eq!(receipts.len(), current.abs_diff(target));
                     for receipt in receipts {
@@ -845,7 +852,13 @@ impl EditScene {
             }
             Mutation::SplitClip if clip.duration.0 > 1 => {
                 let cut = clip.start.0 + 1 + rng.below(clip.duration.0 as usize - 1) as i64;
-                Some(plan_split(doc, id, Tick(cut)).unwrap().delta)
+                Some(
+                    plan_split(doc, id, Tick(cut))
+                        .unwrap()
+                        .into_inner()
+                        .unwrap()
+                        .delta,
+                )
             }
             Mutation::SplitClip => None,
             Mutation::Ripple => Some(
@@ -856,6 +869,8 @@ impl EditScene {
                     1 + rng.below(8) as i64,
                     RippleOptions::default(),
                 )
+                .unwrap()
+                .into_inner()
                 .unwrap()
                 .delta,
             ),
@@ -1011,10 +1026,7 @@ fn state_machine(steps: usize, checkpoint_interval: usize) {
                 new_head.0 > old_head.0 && scene.doc.publish_rev() > old_rev,
                 "seed={STATE_SEED:#x} step={step} op={mutation:?}"
             );
-            assert_eq!(
-                scene.history.current_head(),
-                Some((scene.doc.doc_id(), new_head))
-            );
+            assert_eq!(scene.history.current_head(), Some(scene.doc.stamp()));
             coverage[mutation as usize] += 1;
             if let Some(lease) = lease {
                 check_expired_preview(&mut scene.doc, scene.preview_curve, lease);

@@ -143,6 +143,22 @@ fn bench_view_snapshot_projection(c: &mut Criterion) {
         });
     }
 
+    let mut session =
+        dopesheet::interaction::TimelineSession::new(SessionId::next(), studio.viewport);
+    session.sync_document(&mut studio.doc).unwrap();
+    dopesheet::view::update_view_snapshot(&mut studio.doc, &session, &mut snapshot).unwrap();
+    group.bench_function("update_view_snapshot_pure_playback_100k", |b| {
+        let mut frame = 0;
+        b.iter(|| {
+            frame = (frame + 1) % 1200;
+            session.playback.playhead = Tick(frame * SEC / 120).into();
+            black_box(
+                dopesheet::view::update_view_snapshot(&mut studio.doc, &session, &mut snapshot)
+                    .unwrap(),
+            );
+            black_box(snapshot.playhead_x_px)
+        });
+    });
     // 2. GraphEditor modes: Raw vs Normalized vs Cyclic Extrapolation
     let mut cyclic_doc = TimelineDoc::new(DocId(115));
     let curve = build_dense_curve_track(32, 2, Extrapolation::PingPong);
@@ -254,12 +270,12 @@ fn bench_live_preview_and_interaction(c: &mut Criterion) {
         mode: ViewMode::DopeSheet,
         ..Viewport2D::default()
     };
-    let mut ws = DopesheetWorkspace::from_doc(ripple_doc, vp);
+    let mut ws = DopesheetWorkspace::from_doc(ripple_doc, vp).unwrap();
     ws.session_mut().snap_config.enabled_time = false;
     ws.session_mut().ripple_options.preview = RipplePreviewMode::LiveReflow;
     ws.session_mut().ripple_options.spanning = SpanningClipPolicy::AutoSplit;
     ws.session_mut().ripple_options.markers = MarkerRipplePolicy::RippleAll;
-    ws.session_mut().ripple_tracks = vec![video, bgm];
+    *ws.session_mut().ripple_tracks = vec![video, bgm];
     ws.rebuild_snapshot().unwrap();
     let target_bar = ws
         .snapshot()

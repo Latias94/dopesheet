@@ -8,8 +8,8 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, ScalarCurveRef, SlotArena, SlotKey, TrackId,
-    TransitionId,
+    ClipId, DocumentStamp, HistoryHeadId, KeyId, LinkGroupId, ScalarCurveRef, SlotArena, SlotKey,
+    TrackId, TransitionId,
 };
 use crate::model::{
     Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, DiscreteTrack,
@@ -18,7 +18,7 @@ use crate::model::{
 use crate::time::{TickRange, Timebase};
 use crate::transaction::EditOp;
 
-use super::TimelineDoc;
+use super::{Effects, TimelineDoc};
 
 #[path = "restore.rs"]
 mod restore;
@@ -28,40 +28,125 @@ use restore::{Changes, StatePatch};
 /// Its source state may have been reached by undoing later edits at fresh publication heads.
 #[derive(Clone, Debug)]
 pub struct RestoreEdit {
-    doc_id: DocId,
-    from: HistoryHeadId,
+    stamp: DocumentStamp,
     to: HistoryHeadId,
     patch: Arc<StatePatch>,
+    effects: Effects,
+}
+
+// Inverses carry affected tiers, never previous counters. Moves can be no-ops even
+// in a mixed transaction, so only count hierarchy changes performed by staging.
+fn publication_effects(ops: &[EditOp], hierarchy_changed: bool) -> Effects {
+    let mut effects = Effects::default();
+    for op in ops {
+        match op {
+            EditOp::Restore(restore) => effects = restore.effects,
+            EditOp::SetTimebase { .. } => effects.timebase = true,
+            EditOp::AddTrack { .. }
+            | EditOp::RemoveTrack { .. }
+            | EditOp::ReparentTrack { .. }
+            | EditOp::MoveTrack { .. } => effects.structure |= hierarchy_changed,
+            EditOp::SetTrackProperties { .. } => effects.structure = true,
+            EditOp::InsertCurveKey { .. }
+            | EditOp::UpdateCurveKey { .. }
+            | EditOp::RemoveCurveKey { .. }
+            | EditOp::SetCurveTrackKeys { .. }
+            | EditOp::ReplaceCurveRange { .. }
+            | EditOp::SetCurveSettings { .. }
+            | EditOp::SetCurveDefaultValue { .. }
+            | EditOp::AddCurveModifier { .. }
+            | EditOp::UpdateCurveModifier { .. }
+            | EditOp::RemoveCurveModifier { .. }
+            | EditOp::ReorderCurveModifiers { .. }
+            | EditOp::SetCurveModifiers { .. }
+            | EditOp::InsertQuatKey { .. }
+            | EditOp::UpdateQuatKey { .. }
+            | EditOp::InsertQuatHermiteKey { .. }
+            | EditOp::UpdateQuatHermiteKey { .. }
+            | EditOp::RemoveQuatKey { .. }
+            | EditOp::InsertDiscreteKey { .. }
+            | EditOp::UpdateDiscreteKey { .. }
+            | EditOp::RemoveDiscreteKey { .. }
+            | EditOp::AddMarker { .. }
+            | EditOp::ReplaceMarker { .. }
+            | EditOp::RemoveMarker { .. }
+            | EditOp::AddClip { .. }
+            | EditOp::ReplaceClip { .. }
+            | EditOp::RemoveClip { .. }
+            | EditOp::SetClipPolicy { .. }
+            | EditOp::SetTransitionCurve { .. }
+            | EditOp::SetCrossfadeCurve { .. }
+            | EditOp::AddLinkGroup { .. }
+            | EditOp::ReplaceLinkGroup { .. }
+            | EditOp::RemoveLinkGroup { .. }
+            | EditOp::AddChannelGroup { .. }
+            | EditOp::RemoveChannelGroup { .. } => effects.data = true,
+        }
+    }
+    effects
+}
+
+// These comparisons are sufficient validation only for exact identity. Invalid
+// ranges, stale handles and non-identical samples go through normal staging.
+fn unchanged_curve_op(doc: &TimelineDoc, op: &EditOp) -> bool {
+    match op {
+        EditOp::SetCurveTrackKeys { track, keys } => doc.curve_track(*track).is_ok_and(|curve| {
+            keys.len() == curve.times().len()
+                && keys
+                    .iter()
+                    .zip(curve.dense_to_key())
+                    .all(|(&(id, key), &current)| id == current && curve.key(id) == Some(key))
+        }),
+        EditOp::ReplaceCurveRange {
+            track,
+            min_tick,
+            max_tick,
+            keys,
+        } if min_tick <= max_tick && keys.is_empty() => {
+            doc.curve_track(*track).is_ok_and(|curve| {
+                let times = curve.times();
+                times
+                    .get(times.partition_point(|t| t < min_tick))
+                    .is_none_or(|t| t > max_tick)
+            })
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn apply(
     doc: &mut TimelineDoc,
     ops: &[EditOp],
     dirty_hint: &[TrackId],
-) -> Result<(RestoreEdit, Vec<TrackId>)> {
+) -> Result<Option<(RestoreEdit, Vec<TrackId>)>> {
+    if ops.iter().all(|op| unchanged_curve_op(doc, op)) {
+        return Ok(None);
+    }
     let from = doc.restored_from.unwrap_or(doc.history_head);
+    let mut hierarchy_changed = false;
     let (patch, restored_from) = if let [EditOp::Restore(restore)] = ops {
-        if restore.doc_id != doc.doc_id {
-            return Err(CoreError::DocumentMismatch {
-                expected: doc.doc_id,
-                actual: restore.doc_id,
-            });
+        DocumentStamp {
+            history_head: from,
+            ..doc.stamp()
         }
-        if restore.from != from {
-            return Err(CoreError::HistoryHeadMismatch {
-                expected: from,
-                actual: restore.from,
-            });
-        }
+        .validate(restore.stamp)?;
         ((*restore.patch).clone(), Some(restore.to))
-    } else if ops.is_empty() {
-        (StatePatch::empty(), Some(from))
     } else if let Some(result) = try_apply_track_local(doc, ops) {
         (result?, None)
     } else {
         let mut staged = Staging::new(doc, ops);
         for op in ops {
             staged.run(op)?;
+        }
+        // Staging starts at revision zero and routes structural edits through the model.
+        hierarchy_changed = staged.doc.revisions().structure != 0;
+        if !hierarchy_changed
+            && ops.iter().all(|op| {
+                matches!(op, EditOp::MoveTrack { .. } | EditOp::ReparentTrack { .. })
+                    || unchanged_curve_op(doc, op)
+            })
+        {
+            return Ok(None);
         }
         (staged.finish()?, None)
     };
@@ -75,7 +160,8 @@ pub(crate) fn apply(
         .collect();
     // The revision counters are checked before discarding the active lease. Everything after
     // publication preparation is an infallible swap of already validated state.
-    doc.publish()?;
+    let effects = publication_effects(ops, hierarchy_changed);
+    doc.publish(effects)?;
     doc.restored_from = restored_from;
     let inverse = patch.exchange(doc);
     for &id in &dirty {
@@ -83,15 +169,18 @@ pub(crate) fn apply(
             track.revision = doc.publish_rev;
         }
     }
-    Ok((
+    Ok(Some((
         RestoreEdit {
-            doc_id: doc.doc_id,
-            from: restored_from.unwrap_or(doc.history_head),
+            stamp: DocumentStamp {
+                history_head: restored_from.unwrap_or(doc.history_head),
+                ..doc.stamp()
+            },
             to: from,
             patch: Arc::new(inverse),
+            effects,
         },
         dirty,
-    ))
+    )))
 }
 
 pub(crate) fn clip_id_at(doc: &TimelineDoc, index: usize) -> Result<ClipId> {
@@ -122,6 +211,7 @@ struct Staging {
     clip_indexes: BTreeSet<TrackId>,
     edited_warps: BTreeSet<TrackId>,
     related_clips: BTreeSet<ClipId>,
+    related_groups: BTreeSet<LinkGroupId>,
     transition_curves: Vec<(TransitionId, TransitionCurve)>,
     crossfade_curves: Vec<(TrackId, ClipId, ClipId, TransitionCurve)>,
 }
@@ -272,6 +362,7 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                     track,
                     tick,
                     quat,
+                    interp,
                     in_tangent,
                     out_tangent,
                 } => {
@@ -280,13 +371,21 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                     else {
                         return Err(CoreError::TrackKindMismatch { track: *track });
                     };
-                    quats.insert_hermite_key(*tick, *quat, *in_tangent, *out_tangent)?;
+                    quats.write_authored_key(
+                        None,
+                        *tick,
+                        *quat,
+                        *interp,
+                        *in_tangent,
+                        *out_tangent,
+                    )?;
                 }
                 EditOp::UpdateQuatHermiteKey {
                     track,
                     id,
                     tick,
                     quat,
+                    interp,
                     in_tangent,
                     out_tangent,
                 } => {
@@ -295,7 +394,14 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                     else {
                         return Err(CoreError::TrackKindMismatch { track: *track });
                     };
-                    quats.update_hermite_key(*id, *tick, *quat, *in_tangent, *out_tangent)?;
+                    quats.write_authored_key(
+                        Some(*id),
+                        *tick,
+                        *quat,
+                        *interp,
+                        *in_tangent,
+                        *out_tangent,
+                    )?;
                 }
                 EditOp::InsertQuatKey {
                     track,
@@ -519,7 +625,13 @@ impl Staging {
                     Vec::new()
                 },
                 clips: doc.clips.clone(),
+                clip_owners: doc.clip_owners.clone(),
                 transitions: doc.transitions.clone(),
+                marker_owners: if needs_markers {
+                    doc.marker_owners.clone()
+                } else {
+                    Vec::new()
+                },
                 markers: if needs_markers {
                     doc.markers.clone()
                 } else {
@@ -541,6 +653,7 @@ impl Staging {
             clip_indexes: BTreeSet::new(),
             edited_warps: BTreeSet::new(),
             related_clips: BTreeSet::new(),
+            related_groups: BTreeSet::new(),
             transition_curves: Vec::new(),
             crossfade_curves: Vec::new(),
         }
@@ -598,24 +711,33 @@ impl Staging {
                 track,
                 tick,
                 quat,
+                interp,
                 in_tangent,
                 out_tangent,
             } => {
-                self.quat(*track)?
-                    .insert_hermite_key(*tick, *quat, *in_tangent, *out_tangent)?;
+                self.quat(*track)?.write_authored_key(
+                    None,
+                    *tick,
+                    *quat,
+                    *interp,
+                    *in_tangent,
+                    *out_tangent,
+                )?;
             }
             EditOp::UpdateQuatHermiteKey {
                 track,
                 id,
                 tick,
                 quat,
+                interp,
                 in_tangent,
                 out_tangent,
             } => {
-                self.quat(*track)?.update_hermite_key(
-                    *id,
+                self.quat(*track)?.write_authored_key(
+                    Some(*id),
                     *tick,
                     *quat,
+                    *interp,
                     *in_tangent,
                     *out_tangent,
                 )?;
@@ -709,6 +831,9 @@ impl Staging {
             }
             EditOp::ReparentTrack { track, parent } => {
                 let old = self.doc.require_track(*track)?.parent();
+                if old == *parent {
+                    return Ok(());
+                }
                 self.doc.reparent_track(*track, *parent)?;
                 self.mark_hierarchy(*track, old, false);
                 self.mark_hierarchy(*track, *parent, false);
@@ -719,7 +844,11 @@ impl Staging {
                 insert_before,
             } => {
                 let old = self.doc.require_track(*track)?.parent();
+                let before = self.doc.history_head();
                 self.doc.move_track(*track, *parent, *insert_before)?;
+                if before == self.doc.history_head() {
+                    return Ok(());
+                }
                 self.mark_hierarchy(*track, old, false);
                 self.mark_hierarchy(*track, *parent, false);
             }
@@ -795,6 +924,10 @@ impl Staging {
         let id = clip.id;
         self.update_clip_refs(None, Some(&clip));
         self.doc.vacancies.clips.insert(&mut self.doc.clips, clip);
+        self.doc
+            .clip_owners
+            .resize(self.doc.clips.slot_count(), None);
+        self.doc.clip_owners[id.index() as usize] = Some(track);
         self.clip_track_mut(track)?.clips.push(id);
         self.clip_indexes.insert(track);
         Ok(())
@@ -819,6 +952,7 @@ impl Staging {
             .remove(&mut self.doc.clips, id)
             .expect("validated clip");
         self.update_clip_refs(Some(&clip), None);
+        self.doc.clip_owners[id.index() as usize] = None;
         self.clip_track_mut(track)?.clips.retain(|&clip| clip != id);
         self.clip_indexes.insert(track);
         Ok(())
@@ -839,11 +973,15 @@ impl Staging {
 
     fn update_clip_refs(&mut self, old: Option<&Clip>, new: Option<&Clip>) {
         self.changes.clips = true;
-        for clip in old.into_iter().chain(new) {
-            if let Some(group) = clip.link_group {
-                self.changes.links = true;
-                self.related_clips
-                    .extend(self.doc.link_group(group).expect("validated group").clips());
+        let from = old.and_then(|clip| clip.link_group);
+        let to = new.and_then(|clip| clip.link_group);
+        if from != to {
+            self.changes.links = true;
+            for group in from.into_iter().chain(to) {
+                if self.related_groups.insert(group) {
+                    self.related_clips
+                        .extend(self.doc.link_group(group).expect("validated group").clips());
+                }
             }
         }
         self.doc.update_clip_refs(old, new);

@@ -45,7 +45,7 @@ impl SessionId {
     }
 }
 
-fn next_identity(counter: &AtomicU64) -> Option<u64> {
+pub(crate) fn next_identity(counter: &AtomicU64) -> Option<u64> {
     let mut current = counter.load(Ordering::Relaxed);
     loop {
         let next = current.checked_add(1)?;
@@ -56,9 +56,43 @@ fn next_identity(counter: &AtomicU64) -> Option<u64> {
     }
 }
 
+/// Process-local publication identity. Never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DocumentStamp {
+    pub instance_id: InstanceId,
+    pub doc_id: DocId,
+    pub history_head: HistoryHeadId,
+}
+
+impl DocumentStamp {
+    pub(crate) fn validate(self, actual: Self) -> crate::Result<()> {
+        use crate::CoreError;
+        if self.doc_id != actual.doc_id {
+            return Err(CoreError::DocumentMismatch {
+                expected: self.doc_id,
+                actual: actual.doc_id,
+            });
+        }
+        if self.instance_id != actual.instance_id {
+            return Err(CoreError::InstanceMismatch {
+                expected: self.instance_id,
+                actual: actual.instance_id,
+            });
+        }
+        if self.history_head != actual.history_head {
+            return Err(CoreError::HistoryHeadMismatch {
+                expected: self.history_head,
+                actual: actual.history_head,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Identity token for a document-owned preview edit lease (ADR-0003).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LeaseId {
+    pub instance_id: InstanceId,
     pub doc_id: DocId,
     pub owner: SessionId,
     pub lease_seq: u64,

@@ -113,7 +113,7 @@ fn coincident_gesture_keeps_ids_projects_two_sides_and_allocates_zero_bytes() {
         &[Tick(1), Tick(3), Tick(4)]
     );
     let proposal = doc.commit_lease(lease).unwrap();
-    assert_eq!(proposal.expected_head, head);
+    assert_eq!(proposal.stamp.history_head, head);
     assert_eq!(proposal.curves[0].keys.len(), 2);
     assert_eq!(doc.history_head(), head);
     assert!(matches!(

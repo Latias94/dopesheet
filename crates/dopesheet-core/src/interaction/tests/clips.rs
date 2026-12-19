@@ -5,7 +5,7 @@ use crate::nle::{
     ConstraintBlocker, MarkerRipplePolicy, RipplePreviewMode, SpanningClipPolicy, apply_plan,
 };
 
-use super::super::clip_gesture::{ClipAction, ClipDrag, MoveClips};
+use super::super::clip_gesture::{ClipAction, ClipDrag};
 use super::*;
 
 #[test]
@@ -59,7 +59,7 @@ fn body_drag_stops_at_the_connected_overlap_boundary_and_moves_linked_peers() {
         .nle_plan
         .unwrap();
     assert_eq!(doc.history_head(), committed);
-    apply_plan(&mut doc, &plan).unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(moving).unwrap().range().unwrap(), range(70, 100));
     assert_eq!(doc.clip(peer).unwrap().range().unwrap(), range(270, 300));
     assert!(apply_plan(&mut doc, &plan).is_err());
@@ -81,7 +81,7 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
         .unwrap()
         .nle_plan
         .unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().warp_phase_offset, Tick(15));
     view.handle_input(
         &mut doc,
@@ -99,7 +99,7 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
         .unwrap()
         .nle_plan
         .unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(105, 180));
     assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(180, 230));
     assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(20));
@@ -167,7 +167,7 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
             .unwrap();
         assert_eq!(plan.splits.len(), 1);
         assert_eq!(plan.splits[0].original, spanning);
-        apply_plan(&mut doc, &plan).unwrap();
+        apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
         for placement in placements {
             assert_eq!(
                 doc.clip(placement.clip_id).unwrap().range().unwrap(),
@@ -213,7 +213,7 @@ proptest! {
         clip(&mut doc, track, first, first + length);
         let moving = clip(&mut doc, track, start, end);
         clip(&mut doc, track, end + last_gap, end + last_gap + 10);
-        let action = ClipAction::Move(MoveClips::new(&doc, [moving]));
+        let action = ClipAction::Move(alloc::vec![moving]);
         let drag = ClipDrag::new(&doc, action, Tick(start), RipplePreviewMode::GhostOverlay).unwrap();
         prop_assert_eq!(drag.feasibility.contiguous_delta_range, (-gap, last_gap));
         prop_assert_eq!(drag.feasibility.max_blocker, Some(ConstraintBlocker::OverlapExceeded(track)));

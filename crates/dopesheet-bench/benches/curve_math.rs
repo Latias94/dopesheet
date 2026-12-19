@@ -246,6 +246,21 @@ fn bench_rotation_manifolds(c: &mut Criterion) {
     let q2 = euler_to_quat([110.0, 15.0, -85.0], EulerOrder::Zyx, AngleUnit::Degrees);
     let q3 = euler_to_quat([170.0, -40.0, 20.0], EulerOrder::Zyx, AngleUnit::Degrees);
 
+    group.bench_function("quat_cubic_hermite_with_authored_derivatives", |b| {
+        let mut u = 0.;
+        let velocity = 1. / SEC as f64;
+        b.iter(|| {
+            u = (u + 0.013) % 1.;
+            black_box(dopesheet::curve::eval_quat_hermite(
+                black_box(q1),
+                [velocity, 0., 0., 0.],
+                black_box(q2),
+                [0., -velocity, 0., 0.],
+                SEC as f64,
+                u,
+            ))
+        });
+    });
     group.bench_function("quat_slerp", |b| {
         let mut u = 0.0_f64;
         b.iter(|| {

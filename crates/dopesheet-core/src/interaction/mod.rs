@@ -13,18 +13,16 @@ pub mod session;
 pub mod snap;
 pub mod soft_select;
 
+pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit};
 pub use input::{
-    CursorHint, InputOutcome, LeaseEvent, Modifiers, PointerButton, TimelineInput, TimelineKey,
+    CursorHint, EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, InputChanges,
+    InputOutcome, LeaseEvent, Modifiers, PointerButton, ShiftClickBehavior, TimelineInput,
+    TimelineKey,
 };
-pub use ops::{
-    ClipboardTrack, DiscreteKey, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode,
-    PasteValueMode, QuantizeGrid, QuatKey, TrackMapping, plan_breakdown_tween, plan_copy_keys,
-    plan_duplicate_keys, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
-    plan_set_key_tangents,
-};
+pub use ops::*;
 pub use playback::{LoopMode, PlayState, PlaybackController};
-pub use selection::SelectionSet;
+pub use selection::{SelectionIntent, SelectionScope, SelectionSet};
 pub use session::{TimelineSession, TrackFilter};
 pub use snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions, SnapResult};
 pub use soft_select::{FalloffCurve, SoftSelectionConfig, SoftSelectionScope};

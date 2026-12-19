@@ -367,6 +367,9 @@ fn read_arena<K: SlotKey, T>(
             available: max_slots,
         });
     }
+    if matches!(kind, ArenaKind::Clips | ArenaKind::Markers) {
+        r.charge_memory(total_slots.saturating_mul(size_of::<Option<TrackId>>()))?;
+    }
     let mut vacant = r.alloc_vec(vacant_len, 8, restore_overhead)?;
     for _ in 0..vacant_len {
         vacant.push(r.read_slot()?);

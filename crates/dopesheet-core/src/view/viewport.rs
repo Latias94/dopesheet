@@ -19,7 +19,7 @@ pub enum ViewMode {
     DopeSheet,
     /// Continuous F-Curve editor with tangent handles and M4 envelopes.
     GraphEditor { y_mode: YAxisMode },
-    /// Synchronized split view (`split_ratio` in `(0.1, 0.9)` is fraction allocated to `DopeSheet`).
+    /// Synchronized split view (`split_ratio` in `(0, 1)` is fraction allocated to `DopeSheet`).
     Split { split_ratio: f32, y_mode: YAxisMode },
 }
 
@@ -64,6 +64,7 @@ pub struct Viewport2D {
     pub value_max: f64,
     /// Timeline canvas width and height in logical pixels (excluding track header column).
     pub canvas_px: (f32, f32),
+    /// Nonnegative vertical offset. Scrolling gestures clamp to the available row extent.
     pub scroll_y_px: f32,
     pub mode: ViewMode,
     pub ruler_mode: RulerMode,
@@ -87,8 +88,17 @@ impl Default for Viewport2D {
 }
 
 impl Viewport2D {
-    /// Validates finite positive canvas/time/value spans.
+    /// Checks projection, layout, and nonnegative vertical scroll.
     pub fn validate(&self) -> Result<()> {
+        self.validate_for_projection()
+    }
+
+    pub fn validate_for_projection(&self) -> Result<()> {
+        self.time_max().map(|_| ())
+    }
+
+    /// Validates the entire viewport and returns its exclusive right coordinate.
+    pub fn time_max(&self) -> Result<TickReal> {
         if !self.time_spanned.is_finite()
             || self.time_spanned <= 0.0
             || !self.value_min.is_finite()
@@ -99,30 +109,94 @@ impl Viewport2D {
             || self.canvas_px.0 <= 0.0
             || self.canvas_px.1 <= 0.0
             || !self.scroll_y_px.is_finite()
+            || self.scroll_y_px < 0.0
+            || !(self.value_max - self.value_min).is_finite()
+            || !self.layout.header_width_px.is_finite()
+            || self.layout.header_width_px < 0.0
+            || !self.layout.row_height_px.is_finite()
+            || self.layout.row_height_px <= 0.0
+            || !self.layout.ruler_height_px.is_finite()
+            || self.layout.ruler_height_px < 0.0
+            || matches!(self.mode, ViewMode::Split { split_ratio, .. } if !(split_ratio>0.0 && split_ratio<1.0))
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("Viewport2D"));
         }
-        Ok(())
-    }
-
-    /// Exclusive right time coordinate of the visible horizontal window.
-    pub fn time_max(&self) -> Result<TickReal> {
-        self.validate()?;
-        let delta = TickReal::try_from_f64(self.time_spanned)?;
+        let delta = Self::span_delta(self.time_spanned)?;
+        if delta <= TickReal::ZERO {
+            return Err(CoreError::NonFiniteOrOutOfDomain("view time span"));
+        }
         self.time_min
             .checked_add(delta)
             .ok_or(CoreError::ArithmeticOverflow)
     }
 
-    pub(crate) fn validate_layout(&self) -> Result<()> {
-        if !self.layout.row_height_px.is_finite()
-            || self.layout.row_height_px <= 0.0
-            || !self.layout.ruler_height_px.is_finite()
-            || self.layout.ruler_height_px < 0.0
-            || matches!(self.mode, ViewMode::Split { split_ratio, .. } if !split_ratio.is_finite())
-        {
-            return Err(CoreError::NonFiniteOrOutOfDomain("view layout"));
+    // The largest positive Q64.64 value rounds to exactly 2^63 as f64.
+    // Interpret that one viewport endpoint as the maximum representable span.
+    fn span_delta(span: f64) -> Result<TickReal> {
+        if span.to_bits() == (i64::MAX as f64).to_bits() {
+            Ok(TickReal(i128::MAX))
+        } else {
+            TickReal::try_from_f64(span)
         }
+    }
+
+    /// Fit a tick interval, shifting padding inward at the Q64.64 limits.
+    /// A single key receives at least one tick of horizontal extent.
+    pub fn frame_ticks(&mut self, min: Tick, max: Tick, padded: bool) -> Result<()> {
+        let width = max.diff_i128(min);
+        if width < 0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("reversed frame bounds"));
+        }
+        let limit = i64::MAX as f64;
+        if width > i128::from(i64::MAX) {
+            return Err(CoreError::ArithmeticOverflow);
+        }
+        let mut span = (width.max(1) as f64 * if padded { 1.25 } else { 1.0 }).min(limit);
+        if (span as i128) < width {
+            span = span.next_up();
+        }
+        let delta = Self::span_delta(span)?.0;
+        let spare = delta - (width << 64);
+        let left = TickReal::from_tick(min)
+            .0
+            .saturating_sub(spare / 2)
+            .min(i128::MAX - delta);
+        self.set_validated(Self {
+            time_min: TickReal(left),
+            time_spanned: span,
+            ..*self
+        })
+    }
+
+    /// Create a raw graph viewport for a scalar curve inspector.
+    pub fn for_curve_field(curve: &crate::model::CurveTrack) -> Result<Self> {
+        let (min, max) = curve
+            .values()
+            .iter()
+            .fold((0.0_f64, 1.0_f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let mut viewport = Self {
+            value_min: min - 0.15,
+            value_max: max + 0.32,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Self::default()
+        };
+        viewport.frame_ticks(
+            curve.times().first().copied().unwrap_or(Tick::ZERO),
+            curve
+                .times()
+                .last()
+                .copied()
+                .unwrap_or(Tick(FLICKS_PER_SECOND)),
+            false,
+        )?;
+        Ok(viewport)
+    }
+
+    fn set_validated(&mut self, next: Self) -> Result<()> {
+        next.validate()?;
+        *self = next;
         Ok(())
     }
 
@@ -145,7 +219,7 @@ impl Viewport2D {
             return Err(CoreError::NonFiniteOrOutOfDomain("x_px"));
         }
         let offset = (x_px / f64::from(self.canvas_px.0)) * self.time_spanned;
-        let delta = TickReal::try_from_f64(offset)?;
+        let delta = Self::span_delta(offset)?;
         self.time_min
             .checked_add(delta)
             .ok_or(CoreError::ArithmeticOverflow)
@@ -188,12 +262,15 @@ impl Viewport2D {
         let new_span = (self.time_spanned / zoom_factor).clamp(min_span_ticks, max_span_ticks);
         let shift = (self.time_spanned - new_span) * frac;
         let shift_real = TickReal::try_from_f64(shift)?;
-        self.time_min = self
+        let time_min = self
             .time_min
             .checked_add(shift_real)
             .ok_or(CoreError::ArithmeticOverflow)?;
-        self.time_spanned = new_span;
-        Ok(())
+        self.set_validated(Self {
+            time_min,
+            time_spanned: new_span,
+            ..*self
+        })
     }
 
     /// Pans horizontally by `delta_px` (positive pans viewport right / content left).
@@ -204,11 +281,11 @@ impl Viewport2D {
         }
         let delta_ticks = (f64::from(delta_px) / f64::from(self.canvas_px.0)) * self.time_spanned;
         let shift = TickReal::try_from_f64(delta_ticks)?;
-        self.time_min = self
+        let time_min = self
             .time_min
             .checked_add(shift)
             .ok_or(CoreError::ArithmeticOverflow)?;
-        Ok(())
+        self.set_validated(Self { time_min, ..*self })
     }
 
     /// Cursor-anchored vertical zoom for `GraphEditor` raw value space.
@@ -227,6 +304,9 @@ impl Viewport2D {
             || zoom_factor <= 0.0
             || !graph_height_px.is_finite()
             || graph_height_px <= 0.0
+            || !graph_top_px.is_finite()
+            || !min_value_span.is_finite()
+            || !max_value_span.is_finite()
             || min_value_span <= 0.0
             || max_value_span < min_value_span
         {
@@ -240,9 +320,12 @@ impl Viewport2D {
         let cur_span = self.value_max - self.value_min;
         let new_span = (cur_span / zoom_factor).clamp(min_value_span, max_value_span);
         let frac = (anchor_val - self.value_min) / cur_span;
-        self.value_min = anchor_val - frac * new_span;
-        self.value_max = self.value_min + new_span;
-        Ok(())
+        let value_min = anchor_val - frac * new_span;
+        self.set_validated(Self {
+            value_min,
+            value_max: value_min + new_span,
+            ..*self
+        })
     }
 
     /// Pans vertically in raw value space (`delta_px > 0` moves viewport down).
@@ -253,9 +336,11 @@ impl Viewport2D {
         }
         let dv =
             (f64::from(delta_px) / f64::from(graph_height_px)) * (self.value_max - self.value_min);
-        self.value_min -= dv;
-        self.value_max -= dv;
-        Ok(())
+        self.set_validated(Self {
+            value_min: self.value_min - dv,
+            value_max: self.value_max - dv,
+            ..*self
+        })
     }
 
     /// Computes vertical pixel extents inside the canvas below the ruler.
@@ -273,7 +358,7 @@ impl Viewport2D {
                 graph: Some((top, bottom)),
             },
             ViewMode::Split { split_ratio, .. } => {
-                let ratio = split_ratio.clamp(0.1, 0.9);
+                let ratio = split_ratio;
                 let split_y = top + (bottom - top) * ratio;
                 PaneYRanges {
                     dopesheet: Some((top, split_y)),

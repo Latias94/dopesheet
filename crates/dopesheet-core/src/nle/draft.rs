@@ -6,7 +6,7 @@ use alloc::{
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, LinkGroupId, TrackId};
 use crate::model::doc::edit::{clip_id_at, clip_overlaps, link_id_at};
-use crate::model::{Clip, Marker, TimelineDoc, TrackFlags, TransitionCurve};
+use crate::model::{Clip, Marker, TimelineDoc, TransitionCurve};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
 
@@ -14,7 +14,7 @@ use super::geometry::{
     BoundaryEvents, FeasibilityScratch, GeometryResult, Motion, MotionKind, PreparedTrack,
     TrackMotion, connected_side,
 };
-use super::{ConstraintBlocker, EditFeasibility, EditPlan, PlanResult, SplitRecord};
+use super::{ConstraintBlocker, EditFeasibility, EditPlan, PlanOutcome, PlanResult, SplitRecord};
 
 #[derive(Debug)]
 pub(super) enum MarkerEdit {
@@ -128,15 +128,8 @@ impl<'a> Draft<'a> {
         }
     }
 
-    fn check_lock(&mut self, track: TrackId) {
-        if let Some(locked) = core::iter::once(track)
-            .chain(self.doc.ancestors_of(track))
-            .find(|&id| {
-                self.doc
-                    .track(id)
-                    .is_some_and(|entry| entry.properties().flags.contains(TrackFlags::LOCKED))
-            })
-        {
+    pub(super) fn check_lock(&mut self, track: TrackId) {
+        if let Ok(Some(locked)) = self.doc.locking_track(track) {
             self.block(ConstraintBlocker::LockedTrack(locked));
         }
     }
@@ -177,8 +170,10 @@ impl<'a> Draft<'a> {
             .iter()
             .map(|(&id, track)| PreparedTrack::new(self.doc, id, track))
             .collect();
-        let events: Vec<BoundaryEvents> =
-            prepared.iter().filter_map(PreparedTrack::events).collect();
+        let mut events: Vec<BoundaryEvents> = Vec::new();
+        for track in &prepared {
+            track.collect_events(&mut events);
+        }
 
         let (mut min_bound, mut max_bound) = (
             self.edit_point_bounds
@@ -234,7 +229,7 @@ impl<'a> Draft<'a> {
         }
     }
 
-    pub fn plan(self, delta: i64) -> PlanResult<EditPlan> {
+    pub fn plan(self, delta: i64) -> PlanResult<PlanOutcome> {
         self.validate_span(delta, delta)?;
         let mut ops = Vec::new();
         let mut affected = BTreeSet::new();
@@ -362,28 +357,46 @@ impl<'a> Draft<'a> {
             });
             affected.insert(track);
         }
+        if ops.is_empty() {
+            return Ok(PlanOutcome::NoChange);
+        }
         let affected_tracks: Vec<_> = affected.into_iter().collect();
         let mut delta = EditDelta::new(self.doc, ops);
         delta.dirty_tracks.clone_from(&affected_tracks);
-        Ok(EditPlan {
-            doc_id: delta.doc_id,
-            base_head: delta.expected_head,
+        Ok(PlanOutcome::Changed(EditPlan {
+            stamp: delta.stamp,
             delta,
             splits: self.splits,
             affected_tracks,
-        })
+        }))
     }
 }
 
+/// Each clip belongs to at most one link group. Expand each group only once.
+pub(super) fn with_linked(
+    doc: &TimelineDoc,
+    seeds: impl IntoIterator<Item = ClipId>,
+) -> Result<BTreeSet<ClipId>> {
+    let mut members = BTreeSet::new();
+    for id in seeds {
+        if members.insert(id)
+            && let Some(group) = doc
+                .clip(id)
+                .ok_or(CoreError::InvalidHandle("clip"))?
+                .link_group
+        {
+            members.extend(
+                doc.link_group(group)
+                    .ok_or(CoreError::InvalidHandle("link group"))?
+                    .clips(),
+            );
+        }
+    }
+    Ok(members)
+}
+
 pub(super) fn owner_of(doc: &TimelineDoc, id: ClipId) -> Result<TrackId> {
-    doc.tracks()
-        .find_map(|(track, _)| {
-            doc.clip_track(track)
-                .ok()
-                .filter(|index| index.clips().contains(&id))
-                .map(|_| track)
-        })
-        .ok_or(CoreError::InvalidHandle("clip"))
+    doc.clip_owner(id).ok_or(CoreError::InvalidHandle("clip"))
 }
 
 pub(super) fn placement_clip(clip: &Clip, start: Tick, end: Tick) -> GeometryResult<Clip> {

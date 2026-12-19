@@ -365,6 +365,7 @@ fn modifier_and_hermite_ops_publish_atomically_in_both_staging_paths() {
             },
             EditOp::RemoveCurveModifier { track, index: 1 },
             EditOp::InsertQuatHermiteKey {
+                interp: crate::curve::QuatInterp::CubicHermite,
                 track: quat,
                 tick: Tick(0),
                 quat: [0.0, 0.0, 0.0, 1.0],
@@ -372,6 +373,7 @@ fn modifier_and_hermite_ops_publish_atomically_in_both_staging_paths() {
                 out_tangent: [0.0; 4],
             },
             EditOp::UpdateQuatHermiteKey {
+                interp: crate::curve::QuatInterp::CubicHermite,
                 track: quat,
                 id: crate::KeyId::from_raw(0, 1),
                 tick: Tick(1),
@@ -389,10 +391,12 @@ fn modifier_and_hermite_ops_publish_atomically_in_both_staging_paths() {
         let rev = doc.publish_rev();
         let delta = EditDelta::new(&doc, operations);
         let mut history = HistoryStack::default();
-        history.record(
-            apply_delta(&mut doc, &delta).unwrap(),
-            "Edit modifiers and Hermite",
-        );
+        history
+            .record(
+                apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+                "Edit modifiers and Hermite",
+            )
+            .unwrap();
         assert_eq!(doc.history_head().0, head.0 + 1);
         assert_eq!(doc.publish_rev(), rev + 1);
         assert_eq!(doc.track(track).unwrap().revision(), rev + 1);
@@ -434,7 +438,12 @@ fn baking_modifiers_replaces_samples_and_clears_stack_in_one_delta() {
     );
     let mut history = HistoryStack::default();
     let head = doc.history_head();
-    history.record(apply_delta(&mut doc, &delta).unwrap(), "Bake modifiers");
+    history
+        .record(
+            apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+            "Bake modifiers",
+        )
+        .unwrap();
     assert_eq!(doc.history_head().0, head.0 + 1);
     let baked = doc.curve_track(track).unwrap();
     assert_eq!(baked.values(), &expected);
@@ -468,7 +477,7 @@ fn baking_modifiers_replaces_samples_and_clears_stack_in_one_delta() {
     .unwrap()
     .into_delta()
     .unwrap();
-    apply_delta(&mut doc, &delta).unwrap();
+    apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     assert_eq!(doc.curve_track(empty).unwrap().values(), &[3.0; 3]);
 }
 
@@ -506,6 +515,7 @@ fn live_generation_high_water_survives_undo_and_archive_reload() {
             id: quat_key,
         },
         EditOp::InsertQuatHermiteKey {
+            interp: crate::curve::QuatInterp::CubicHermite,
             track: quat_track,
             tick: Tick(2),
             quat: identity,
@@ -537,7 +547,12 @@ fn live_generation_high_water_survives_undo_and_archive_reload() {
     ];
     let mut history = HistoryStack::default();
     let delta = EditDelta::new(&doc, deltas);
-    history.record(apply_delta(&mut doc, &delta).unwrap(), "Reuse slots");
+    history
+        .record(
+            apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+            "Reuse slots",
+        )
+        .unwrap();
     let branch = TimelineDocDto::from(&doc);
     let TrackKindDto::Curve(curve) = &branch.tracks.live[0].1.kind else {
         panic!("curve DTO")

@@ -1,15 +1,16 @@
 use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Ui};
+use dopesheet::DocumentStamp;
 use dopesheet::TrackId;
 use dopesheet::error::{CoreError, Result};
-use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind, UnitTag};
-use dopesheet::transaction::{EditDelta, EditOp};
-use dopesheet::view::{VisibleCurveSegment, VisibleTrackKind, VisibleTrackRow};
+use dopesheet::interaction::{EditPolicy, SelectionIntent, plan_toggle_track_flag};
+use dopesheet::model::{TimelineDoc, TrackFlags, UnitTag};
+use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
 
 use crate::StackLabel;
 use crate::draw::Canvas;
 use crate::theme::alpha;
-use crate::view_access::{DocumentStamp, ViewAccess, unlocked_track};
 use crate::widget::tooltip;
+use dopesheet::TimelineEditor;
 use dopesheet::format::format_unit_suffix as append_unit;
 
 const TRACK_PAYLOAD: &str = "dopesheet-track";
@@ -28,6 +29,7 @@ pub(crate) enum SiblingPlacement {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RowAction {
+    Sibling(TrackId, bool),
     Select(TrackId),
     Collapse(TrackId),
     Flag(TrackId, TrackFlags, &'static str),
@@ -38,7 +40,8 @@ pub(crate) fn track_headers(
     ui: &Ui,
     panel: Canvas<'_, '_>,
     width: f32,
-    ws: &ViewAccess<'_>,
+    ws: &TimelineEditor<'_>,
+    rows: &[VisibleTrackRow],
 ) -> Option<RowAction> {
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
@@ -64,18 +67,20 @@ pub(crate) fn track_headers(
         );
     }
     let mut action = None;
-    if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
+    if let Some((top, bottom)) = panes
+        .dopesheet
+        .or(panes.graph)
+        .filter(|(top, bottom)| top < bottom)
+    {
         let min = panel.point([0.0, top]);
         let max = panel.point([width, bottom]);
         let _clip = ui.push_clip_rect(min, max, true);
-        for &row in &ws.snapshot().visible_rows {
+        for &row in rows {
             action = track_row(ui, panel, width, row, ws).or(action);
         }
         if panes.graph.is_some() {
             panel.line([0.0, bottom], [width, bottom], theme.border, 1.0);
         }
-    } else {
-        graph_legend(ui, panel, ruler, width, ws);
     }
     panel.line([width - 0.5, 0.0], [width - 0.5, height], theme.border, 1.0);
     action
@@ -86,10 +91,11 @@ fn track_row(
     panel: Canvas<'_, '_>,
     width: f32,
     row: VisibleTrackRow,
-    ws: &ViewAccess<'_>,
+    ws: &TimelineEditor<'_>,
 ) -> Option<RowAction> {
     let doc = ws.doc();
     let track = row.track_id;
+    let editable = ws.edit_policy() == EditPolicy::Editable;
     let entry = doc.track(track)?;
     let props = entry.properties();
     let theme = panel.theme;
@@ -154,12 +160,13 @@ fn track_row(
         if !props.name.is_empty() {
             tooltip(ui, &props.name);
         }
-        if unlocked_track(doc, track).is_ok()
+        if editable
+            && !row.effective_locked
             && let Some(_source) = ui
                 .drag_drop_source_config(TRACK_PAYLOAD)
                 .condition(DragDropPayloadCond::Once)
                 .begin_payload(TrackDrag {
-                    stamp: DocumentStamp::new(doc),
+                    stamp: doc.stamp(),
                     track,
                 })
         {
@@ -179,7 +186,8 @@ fn track_row(
             } else {
                 SiblingPlacement::After
             };
-            if drop.data.stamp.validate(doc).is_ok()
+            if editable
+                && doc.validate_stamp(drop.data.stamp).is_ok()
                 && matches!(sibling_anchor(doc, source, track, placement), Ok(Some(_)))
             {
                 let y = match placement {
@@ -244,6 +252,13 @@ fn track_row(
         .enumerate()
         {
             let enabled = props.flags.contains(flag);
+            let unlock = flag == TrackFlags::LOCKED
+                && row.locked
+                && entry
+                    .parent()
+                    .is_none_or(|p| doc.ensure_track_editable(p).is_ok());
+            let _disabled =
+                ui.begin_disabled_with_cond(!editable || (row.effective_locked && !unlock));
             let x = flags_start + index as f32 * 19.0;
             let button_height = row.height_px.min(20.0);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
@@ -279,7 +294,7 @@ fn track_row(
         let index = siblings.iter().position(|&sibling| sibling == track)?;
         let previous = index.checked_sub(1).and_then(|i| siblings.get(i));
         let next = siblings.get(index + 1);
-        let locked = unlocked_track(doc, track).is_err();
+        let locked = !editable || row.effective_locked;
         for (index, (label, hint, neighbor, placement)) in [
             ("^", "Move track up", previous, SiblingPlacement::Before),
             ("v", "Move track down", next, SiblingPlacement::After),
@@ -292,10 +307,11 @@ fn track_row(
             let button_height = row.height_px.min(20.0);
             let _disabled = ui.begin_disabled_with_cond(!enabled);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
-            if ui.invisible_button(label, [17.0, button_height])
-                && let Some(&neighbor) = neighbor
-            {
-                action = Some(RowAction::Move(track, neighbor, placement));
+            if ui.invisible_button(label, [17.0, button_height]) && enabled {
+                action = Some(RowAction::Sibling(
+                    track,
+                    matches!(placement, SiblingPlacement::After),
+                ));
             }
             if enabled && ui.is_item_hovered() {
                 panel.fill(
@@ -316,110 +332,25 @@ fn track_row(
     action
 }
 
-fn graph_legend(ui: &Ui, panel: Canvas<'_, '_>, top: f32, width: f32, ws: &ViewAccess<'_>) {
-    if width < 60.0 {
-        return;
-    }
-    let mut y = top + 14.0;
-    let session = ws.session();
-    let snapshot = ws.snapshot();
-    for (id, entry) in ws.doc().tracks() {
-        if !matches!(entry.kind(), TrackKind::Curve(_))
-            || entry.properties().flags.contains(TrackFlags::HIDDEN)
-            || ws.doc().ancestors_of(id).any(|parent| {
-                session.collapsed_tracks.contains(&parent)
-                    || ws
-                        .doc()
-                        .track(parent)
-                        .is_some_and(|entry| entry.properties().flags.contains(TrackFlags::HIDDEN))
-            })
-        {
-            continue;
-        }
-        // Graph-only snapshots expose the filtered curves via their graph primitives.
-        if session.track_filter.is_active()
-            && !snapshot.curve_segments.iter().any(|segment| {
-                let track = match segment {
-                    VisibleCurveSegment::CubicBezier { track_id, .. }
-                    | VisibleCurveSegment::Line { track_id, .. }
-                    | VisibleCurveSegment::Step { track_id, .. }
-                    | VisibleCurveSegment::Polyline { track_id, .. } => *track_id,
-                };
-                track == id
-            })
-            && !snapshot.m4_strips.iter().any(|curve| curve.track_id == id)
-            && !snapshot.graph_keys.iter().any(|key| key.track_id == id)
-            && !snapshot
-                .y_axis_info
-                .normalization_ranges
-                .iter()
-                .any(|curve| curve.track_id == id)
-        {
-            continue;
-        }
-        panel.fill(
-            [12.0, y + 5.0],
-            [20.0, y + 11.0],
-            panel.theme.curve(id.index()),
-            2.0,
-        );
-        panel.text([28.0, y], panel.theme.text, &entry.properties().name);
-        y += ui.text_line_height() + 9.0;
-        if y > session.viewport.canvas_px.1 {
-            break;
-        }
-    }
-}
-
-pub(crate) fn apply_row_action(ws: &mut ViewAccess<'_>, action: RowAction) -> Result<bool> {
+pub(crate) fn apply_row_action(ws: &mut TimelineEditor<'_>, action: RowAction) -> Result<bool> {
     match action {
-        RowAction::Select(id) => {
-            let selection = &mut ws.session_mut().selection;
-            selection.clear();
-            selection.tracks.push(id);
-        }
-        RowAction::Collapse(id) => {
-            let collapsed = &mut ws.session_mut().collapsed_tracks;
-            if let Some(index) = collapsed.iter().position(|&track| track == id) {
-                collapsed.remove(index);
-            } else {
-                collapsed.push(id);
-            }
-        }
-        RowAction::Flag(track, flag, label) => {
-            if let Some(entry) = ws.doc().track(track) {
-                let mut properties = entry.properties().clone();
-                properties.flags.set(flag, !properties.flags.contains(flag));
-                let delta = EditDelta::new(
-                    ws.doc(),
-                    vec![EditOp::SetTrackProperties { track, properties }],
-                );
-                ws.apply_edit(&delta, label)?;
-            }
-        }
+        RowAction::Select(id) => Ok(ws
+            .session_mut()
+            .selection
+            .select_track(id, SelectionIntent::Replace)),
+        RowAction::Collapse(id) => ws.toggle_collapsed(id),
+        RowAction::Flag(track, flag, label) => Ok(ws
+            .apply_outcome(plan_toggle_track_flag(ws.doc(), track, flag)?, label)?
+            .is_some()),
+        RowAction::Sibling(track, forward) => Ok(ws.move_sibling(track, forward)?.is_some()),
         RowAction::Move(track, sibling, placement) => {
-            let Some(anchor) = sibling_anchor(ws.doc(), track, sibling, placement)? else {
+            let Some((parent, index)) = sibling_anchor(ws.doc(), track, sibling, placement)? else {
                 return Ok(false);
             };
-            let delta = EditDelta::new(
-                ws.doc(),
-                vec![EditOp::MoveTrack {
-                    track,
-                    parent: anchor.parent,
-                    insert_before: anchor.insert_before,
-                }],
-            );
-            ws.apply_edit(&delta, "Move track")?;
+            Ok(ws.move_track(track, parent, index)?.is_some())
         }
     }
-    Ok(true)
 }
-
-struct SiblingAnchor {
-    parent: Option<TrackId>,
-    insert_before: Option<TrackId>,
-}
-
 fn siblings(doc: &TimelineDoc, parent: Option<TrackId>) -> &[TrackId] {
     parent.map_or_else(
         || doc.root_tracks(),
@@ -432,8 +363,12 @@ fn sibling_anchor(
     track: TrackId,
     sibling: TrackId,
     placement: SiblingPlacement,
-) -> Result<Option<SiblingAnchor>> {
-    let parent = unlocked_track(doc, track)?.parent();
+) -> Result<Option<(Option<TrackId>, usize)>> {
+    doc.ensure_track_editable(track)?;
+    let parent = doc
+        .track(track)
+        .ok_or(CoreError::InvalidHandle("track"))?
+        .parent();
     let sibling_entry = doc
         .track(sibling)
         .ok_or(CoreError::InvalidHandle("sibling track"))?;
@@ -456,8 +391,5 @@ fn sibling_anchor(
     if anchor == index || anchor == index + 1 {
         return Ok(None);
     }
-    Ok(Some(SiblingAnchor {
-        parent,
-        insert_before: siblings.get(anchor).copied(),
-    }))
+    Ok(Some((parent, anchor - usize::from(index < anchor))))
 }

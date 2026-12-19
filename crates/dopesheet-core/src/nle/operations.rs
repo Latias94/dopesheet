@@ -2,9 +2,9 @@ use crate::error::CoreError;
 use crate::id::ClipId;
 use crate::model::{Clip, TimelineDoc};
 
-use super::draft::{Draft, owner_of};
+use super::draft::{Draft, owner_of, with_linked};
 use super::geometry::MotionKind;
-use super::{EditFeasibility, EditPlan, PlanResult};
+use super::{ConstraintBlocker, EditFeasibility, PlanOutcome, PlanResult};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrimEdge {
@@ -27,7 +27,11 @@ pub fn plan_trim(
     clip: ClipId,
     edge: TrimEdge,
     delta: i64,
-) -> PlanResult<EditPlan> {
+) -> PlanResult<PlanOutcome> {
+    if delta == 0 {
+        doc.ensure_track_editable(owner_of(doc, clip)?)?;
+        return Ok(PlanOutcome::NoChange);
+    }
     trim(doc, clip, edge)?.plan(delta)
 }
 
@@ -44,7 +48,11 @@ pub fn slip_feasibility(doc: &TimelineDoc, clip: ClipId) -> PlanResult<EditFeasi
 }
 
 /// Adds `delta` source ticks to `source_in` while keeping the timeline placement and phase.
-pub fn plan_slip(doc: &TimelineDoc, clip: ClipId, delta: i64) -> PlanResult<EditPlan> {
+pub fn plan_slip(doc: &TimelineDoc, clip: ClipId, delta: i64) -> PlanResult<PlanOutcome> {
+    if delta == 0 {
+        doc.ensure_track_editable(owner_of(doc, clip)?)?;
+        return Ok(PlanOutcome::NoChange);
+    }
     single_clip(doc, clip, MotionKind::Slip)?.plan(delta)
 }
 
@@ -70,33 +78,47 @@ pub fn plan_roll(
     left: ClipId,
     right: ClipId,
     delta: i64,
-) -> PlanResult<EditPlan> {
+) -> PlanResult<PlanOutcome> {
+    if delta == 0 {
+        let track = roll_track(doc, left, right)?;
+        doc.ensure_track_editable(track)?;
+        return Ok(PlanOutcome::NoChange);
+    }
     roll(doc, left, right)?.plan(delta)
 }
 
 fn roll(doc: &TimelineDoc, left: ClipId, right: ClipId) -> PlanResult<Draft<'_>> {
+    let track = roll_track(doc, left, right)?;
+    let mut edit = Draft::new(doc);
+    let a = edit.clip(left)?;
+    let b = edit.clip(right)?;
+    edit.bound_edit_point(
+        a.start.diff_i128(b.start),
+        b.range()?.end().diff_i128(a.range()?.end()),
+    );
+    edit.put(track, a.clone(), MotionKind::Tail)?;
+    edit.put(track, b.clone(), MotionKind::Head)?;
+    Ok(edit)
+}
+
+fn roll_track(doc: &TimelineDoc, left: ClipId, right: ClipId) -> PlanResult<crate::TrackId> {
     let track = owner_of(doc, left)?;
+    owner_of(doc, right)?;
     if !doc
         .clip_track(track)?
         .clips()
         .windows(2)
         .any(|pair| pair == [left, right])
     {
-        return Err(CoreError::EditRejected("roll clips must be consecutive on one track").into());
+        return Err(ConstraintBlocker::RollNotAdjacent.into());
     }
-    let mut edit = Draft::new(doc);
-    let a = edit.clip(left)?;
-    let b = edit.clip(right)?;
+    let a = doc.clip(left).ok_or(CoreError::InvalidHandle("clip"))?;
+    let b = doc.clip(right).ok_or(CoreError::InvalidHandle("clip"))?;
     let (a_end, b_end) = (a.range()?.end(), b.range()?.end());
     if b.start > a_end || a_end > b_end {
-        return Err(
-            CoreError::EditRejected("roll requires a shared edit point or a crossfade").into(),
-        );
+        return Err(ConstraintBlocker::RollNoSharedEditPoint.into());
     }
-    edit.bound_edit_point(a.start.diff_i128(b.start), b_end.diff_i128(a_end));
-    edit.put(track, a.clone(), MotionKind::Tail)?;
-    edit.put(track, b.clone(), MotionKind::Head)?;
-    Ok(edit)
+    Ok(track)
 }
 
 pub fn slide_feasibility(doc: &TimelineDoc, clip: ClipId) -> PlanResult<EditFeasibility> {
@@ -104,7 +126,11 @@ pub fn slide_feasibility(doc: &TimelineDoc, clip: ClipId) -> PlanResult<EditFeas
 }
 
 /// Moves the clip and its nearest edit points. The gaps or overlaps at those points are preserved.
-pub fn plan_slide(doc: &TimelineDoc, clip: ClipId, delta: i64) -> PlanResult<EditPlan> {
+pub fn plan_slide(doc: &TimelineDoc, clip: ClipId, delta: i64) -> PlanResult<PlanOutcome> {
+    if delta == 0 {
+        doc.ensure_track_editable(owner_of(doc, clip)?)?;
+        return Ok(PlanOutcome::NoChange);
+    }
     slide(doc, clip)?.plan(delta)
 }
 
@@ -115,17 +141,50 @@ fn slide(doc: &TimelineDoc, id: ClipId) -> PlanResult<Draft<'_>> {
         .clips()
         .windows(3)
         .find(|ids| ids[1] == id)
-        .ok_or(CoreError::EditRejected("slide needs two neighboring clips"))?;
+        .ok_or(ConstraintBlocker::SlideMissingNeighbors)?;
     let mut edit = Draft::new(doc);
     let (a, b, c): (&Clip, &Clip, &Clip) =
         (edit.clip(window[0])?, edit.clip(id)?, edit.clip(window[2])?);
     let (a_end, b_end, c_end) = (a.range()?.end(), b.range()?.end(), c.range()?.end());
     if a_end > b_end || b_end > c_end {
-        return Err(CoreError::EditRejected("slide requires ordered outer clip boundaries").into());
+        return Err(ConstraintBlocker::SlideUnorderedBoundaries.into());
     }
     edit.bound_edit_point(a.start.diff_i128(b.start), c_end.diff_i128(b_end));
     edit.put(track, a.clone(), MotionKind::Tail)?;
     edit.put(track, b.clone(), MotionKind::Shift)?;
     edit.put(track, c.clone(), MotionKind::Head)?;
     Ok(edit)
+}
+
+/// Rigid movement includes all linked peers, even across tracks.
+pub fn move_feasibility(doc: &TimelineDoc, clips: &[ClipId]) -> PlanResult<EditFeasibility> {
+    let members = with_linked(doc, clips.iter().copied())?;
+    Ok(move_draft(doc, members)?.feasibility())
+}
+
+/// Plan an exact displacement, validating linked peers even on a stationary drag.
+pub fn plan_move(doc: &TimelineDoc, clips: &[ClipId], delta: i64) -> PlanResult<PlanOutcome> {
+    let members = with_linked(doc, clips.iter().copied())?;
+    if delta == 0 {
+        for id in members {
+            doc.ensure_track_editable(owner_of(doc, id)?)?;
+        }
+        return Ok(PlanOutcome::NoChange);
+    }
+    move_draft(doc, members)?.plan(delta)
+}
+
+fn move_draft(
+    doc: &TimelineDoc,
+    members: impl IntoIterator<Item = ClipId>,
+) -> PlanResult<Draft<'_>> {
+    let mut draft = Draft::new(doc);
+    for id in members {
+        draft.put(
+            owner_of(doc, id)?,
+            draft.clip(id)?.clone(),
+            MotionKind::Shift,
+        )?;
+    }
+    Ok(draft)
 }

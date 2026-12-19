@@ -324,9 +324,11 @@ fn native_hermite_keeps_quaternion_signs_and_lazy_derivatives() {
     assert!(TimelineDoc::try_from(malformed).is_err());
     doc.edit_quat_track(id, |track| {
         track.update_key(left, Tick(0), q0, QuatInterp::Squad)?;
+        assert_eq!(track.out_tangents(), &[tangent, [0.; 4]]);
+        assert_eq!(track.dense_index(right), Some(1));
+        track.remove_key(left)?;
         assert_eq!(track.in_tangents.capacity(), 0);
         assert_eq!(track.out_tangents.capacity(), 0);
-        assert_eq!(track.dense_index(right), Some(1));
         Ok(())
     })
     .unwrap();

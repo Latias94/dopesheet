@@ -7,7 +7,7 @@ use crate::curve::{
     TangentScratch, lerp, range_bounds_with_modifiers, recalc_tangents_with_scratch,
 };
 use crate::error::{CoreError, Result};
-use crate::id::{DocId, HistoryHeadId, KeyId, LeaseId, SessionId, TrackId};
+use crate::id::{DocumentStamp, KeyId, LeaseId, SessionId, TrackId};
 use crate::time::{Tick, TickReal};
 
 use super::{
@@ -286,9 +286,19 @@ impl PreviewCurveTrack {
                 .windows(2)
                 .any(|pair| self.staged[pair[0]].tick == self.staged[pair[1]].tick)
         {
-            return Err(CoreError::EditRejected("preview contains coincident keys"));
+            return Err(CoreError::CoincidentPreviewKeys);
         }
         Ok(())
+    }
+
+    /// Distinct pointer positions can clamp to the same authored tangent or rounded tick.
+    fn staged_changed(&self) -> bool {
+        self.staged.len() != self.keys.len()
+            || self
+                .staged
+                .iter()
+                .zip(&self.keys)
+                .any(|(next, key)| *next != key.current)
     }
 
     fn publish(&mut self, policy: KeyCollisionPolicy) {
@@ -437,12 +447,19 @@ pub struct ProposedCurveEdit {
 /// A branch-bound result for the host to validate and translate into its edit transaction.
 #[derive(Debug)]
 pub struct CommitProposal {
-    pub doc_id: DocId,
-    pub expected_head: HistoryHeadId,
+    pub stamp: DocumentStamp,
     pub curves: Vec<ProposedCurveEdit>,
 }
 
 impl TimelineDoc {
+    /// Effective preview identity for input and redraw reporting. Committed-only
+    /// publications advance the cache sequence without creating a preview.
+    pub fn active_preview_stamp(&self) -> Option<(LeaseId, u64)> {
+        self.preview()
+            .active_lease()
+            .map(|lease| (lease, self.preview_seq()))
+    }
+
     pub const fn preview(&self) -> &PreviewWorkspace {
         &self.preview
     }
@@ -484,6 +501,7 @@ impl TimelineDoc {
             self.preview.tracks[i].capture(track, curve);
         }
         let lease = LeaseId {
+            instance_id: self.instance_id(),
             doc_id: self.doc_id,
             owner,
             lease_seq: seq,
@@ -554,7 +572,8 @@ impl TimelineDoc {
     }
 
     pub fn validate_lease(&self, lease: LeaseId) -> Result<()> {
-        if lease.doc_id != self.doc_id
+        if lease.instance_id != self.instance_id()
+            || lease.doc_id != self.doc_id
             || lease.base_head != self.history_head
             || self.preview.active_lease() != Some(lease)
         {
@@ -623,8 +642,7 @@ impl TimelineDoc {
             .collect();
         self.invalidate_preview()?;
         Ok(CommitProposal {
-            doc_id: self.doc_id,
-            expected_head: lease.base_head,
+            stamp: self.stamp(),
             curves,
         })
     }
@@ -765,10 +783,12 @@ impl TimelineDoc {
             let id = preview.track.expect("active preview track");
             preview.stage(active.policy, |key, previous| transform(id, key, previous))?;
         }
-        for preview in tracks {
-            preview.publish(active.policy);
+        if tracks.iter().any(PreviewCurveTrack::staged_changed) {
+            for preview in tracks {
+                preview.publish(active.policy);
+            }
+            self.preview_seq = seq;
         }
-        self.preview_seq = seq;
         Ok(())
     }
 

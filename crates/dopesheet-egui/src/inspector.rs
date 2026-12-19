@@ -1,13 +1,12 @@
 use dopesheet::error::{CoreError, Result};
-use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, TimelineDoc, TrackKind};
-use dopesheet::transaction::{EditDelta, EditOp};
-use dopesheet::{
-    ClipId, DopesheetWorkspace, KeyId, MultiViewHost, Tick, TimelinePaneView, TrackId,
-};
+use dopesheet::interaction::{EditPolicy, plan_update_clip, plan_update_curve_key};
+use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
 
-use crate::widget::EditTarget;
-use crate::{DocumentStamp, StackLabel, ensure_unlocked, format_unit_suffix, track_locked};
+use crate::{StackLabel, format_unit_suffix};
+use dopesheet::DocumentStamp;
+use dopesheet::TimelineEditor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SelectedItem {
@@ -22,7 +21,7 @@ impl SelectedItem {
         }
     }
 
-    fn from_selection(target: &EditTarget<'_>) -> Option<Self> {
+    fn from_selection(target: &TimelineEditor<'_>) -> Option<Self> {
         let selection = &target.session().selection;
         match (selection.keys.as_slice(), selection.clips.as_slice()) {
             ([(track, key)], []) => target
@@ -31,10 +30,10 @@ impl SelectedItem {
                 .ok()?
                 .key(*key)
                 .map(|_| Self::Key(*track, *key)),
-            ([], [clip]) => target.doc().tracks().find_map(|(track, entry)| {
-                matches!(entry.kind(), TrackKind::Clip(clips) if clips.clips().contains(clip))
-                    .then_some(Self::Clip(track, *clip))
-            }),
+            ([], [clip]) => target
+                .doc()
+                .clip_owner(*clip)
+                .map(|track| Self::Clip(track, *clip)),
             _ => None,
         }
     }
@@ -99,7 +98,12 @@ impl Field {
         }
     }
 
-    fn operation(self, doc: &TimelineDoc, item: SelectedItem, value: Number) -> Result<EditOp> {
+    fn operation(
+        self,
+        doc: &TimelineDoc,
+        item: SelectedItem,
+        value: Number,
+    ) -> Result<dopesheet::transaction::EditOutcome> {
         match item {
             SelectedItem::Key(track, id) => {
                 let mut key = doc
@@ -111,9 +115,9 @@ impl Field {
                     (Self::Value, Number::Scalar(value)) => key.value = value,
                     _ => return Err(CoreError::EditRejected("invalid key field")),
                 }
-                Ok(EditOp::UpdateCurveKey { track, id, key })
+                plan_update_curve_key(doc, track, id, key)
             }
-            SelectedItem::Clip(track, id) => {
+            SelectedItem::Clip(_, id) => {
                 let mut clip = doc
                     .clip(id)
                     .ok_or(CoreError::InvalidHandle("clip"))?
@@ -131,7 +135,7 @@ impl Field {
                     }
                     _ => return Err(CoreError::EditRejected("invalid clip field")),
                 }
-                Ok(EditOp::ReplaceClip { track, id, clip })
+                plan_update_clip(doc, id, clip)
             }
         }
     }
@@ -193,7 +197,7 @@ impl TimelineInspector {
 
     /// Returns whether a numeric or discrete field published a history entry.
     pub fn show(&mut self, ui: &mut Ui, workspace: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_target(ui, &mut EditTarget::Single(workspace))
+        self.show_target(ui, &mut TimelineEditor::Workspace(workspace))
     }
 
     /// Inspects the pane's selection and records edits in the shared host's history.
@@ -201,9 +205,9 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         host: &mut MultiViewHost,
-        pane: &mut TimelinePaneView,
+        pane: SessionId,
     ) -> Result<bool> {
-        self.show_target(ui, &mut EditTarget::Pane { host, pane })
+        self.show_target(ui, &mut host.editor(pane)?)
     }
 
     /// Discards an uncommitted field when the inspector is hidden.
@@ -213,12 +217,12 @@ impl TimelineInspector {
         }
     }
 
-    fn show_target(&mut self, ui: &mut Ui, target: &mut EditTarget<'_>) -> Result<bool> {
-        target.sync()?;
+    fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
         let item = SelectedItem::from_selection(target);
         let mut changed = false;
         if let Some(draft) = &self.draft {
-            if draft.stamp.validate(target.doc()).is_err()
+            if target.edit_policy() == EditPolicy::ReadOnly
+                || target.doc().validate_stamp(draft.stamp).is_err()
                 || ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
             {
                 self.cancel(ui.ctx());
@@ -247,8 +251,11 @@ impl TimelineInspector {
             SelectedItem::Key(_, _) => "Keyframe · Time in ticks",
             SelectedItem::Clip(_, _) => "Clip · Times in ticks",
         });
-        let locked = track_locked(target.doc(), item.track());
-        if locked {
+        let locked = target.edit_policy() == EditPolicy::ReadOnly
+            || target.doc().locking_track(item.track())?.is_some();
+        if target.edit_policy() == EditPolicy::ReadOnly {
+            ui.weak("Read only");
+        } else if locked {
             ui.weak("Track is locked");
         }
         let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
@@ -369,7 +376,7 @@ impl TimelineInspector {
     fn field(
         &mut self,
         ui: &mut Ui,
-        target: &mut EditTarget<'_>,
+        target: &mut TimelineEditor<'_>,
         item: SelectedItem,
         field: Field,
         width: f32,
@@ -400,7 +407,7 @@ impl TimelineInspector {
             changed |= self.commit(target)?;
             self.draft = Some(FieldDraft {
                 id,
-                stamp: DocumentStamp::capture(target.doc()),
+                stamp: target.doc().stamp(),
                 item,
                 field,
                 text,
@@ -414,22 +421,20 @@ impl TimelineInspector {
         Ok(changed)
     }
 
-    fn commit(&mut self, target: &mut EditTarget<'_>) -> Result<bool> {
+    fn commit(&mut self, target: &mut TimelineEditor<'_>) -> Result<bool> {
         let Some(draft) = self.draft.take() else {
             return Ok(false);
         };
         let doc = target.doc();
-        draft.stamp.validate(doc)?;
-        ensure_unlocked(doc, draft.item.track())?;
+        doc.validate_stamp(draft.stamp)?;
+        doc.ensure_track_editable(draft.item.track())?;
         let before = draft.field.value(doc, draft.item)?;
         let value = before.parse(&draft.text)?;
         if before == value {
             return Ok(false);
         }
         let op = draft.field.operation(doc, draft.item, value)?;
-        let delta = EditDelta::new(doc, vec![op]);
-        target.apply_edit(&delta, draft.field.label())?;
-        Ok(true)
+        Ok(target.apply_outcome(op, draft.field.label())?.is_some())
     }
 }
 
@@ -442,19 +447,19 @@ fn loop_label(mode: ClipLoopMode) -> &'static str {
 }
 
 fn replace_clip(
-    target: &mut EditTarget<'_>,
+    target: &mut TimelineEditor<'_>,
     track: TrackId,
     id: ClipId,
     label: &str,
     update: impl FnOnce(&mut Clip),
 ) -> Result<()> {
-    ensure_unlocked(target.doc(), track)?;
+    target.doc().ensure_track_editable(track)?;
     let mut clip = target
         .doc()
         .clip(id)
         .ok_or(CoreError::InvalidHandle("clip"))?
         .clone();
     update(&mut clip);
-    let delta = EditDelta::new(target.doc(), vec![EditOp::ReplaceClip { track, id, clip }]);
-    target.apply_edit(&delta, label)
+    target.apply_outcome(plan_update_clip(target.doc(), id, clip)?, label)?;
+    Ok(())
 }

@@ -4,18 +4,19 @@ use dopesheet::curve::{
     plan_simplify_curve, plan_smooth_curve,
 };
 use dopesheet::error::{CoreError, Result};
+use dopesheet::interaction::{CurveSettings, EditPolicy, plan_set_curve_settings};
 use dopesheet::interaction::{
     HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet,
     TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys, plan_mirror_keys,
     plan_paste_keys, plan_quantize_keys, plan_set_key_tangents,
 };
 use dopesheet::model::{TimelineDoc, TrackKind, preview::ReadView};
-use dopesheet::transaction::{EditDelta, EditOp, EditOutcome};
-use dopesheet::{DopesheetWorkspace, KeyId, MultiViewHost, Tick, TimelinePaneView, TrackId};
+
+use dopesheet::{DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::Ui;
 
-use crate::widget::EditTarget;
-use crate::{DocumentStamp, ensure_unlocked};
+use dopesheet::DocumentStamp;
+use dopesheet::TimelineEditor;
 
 /// Authoring commands executed against the saved right-click target.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,8 +53,8 @@ struct LockedTarget {
 
 impl LockedTarget {
     fn validate(self, doc: &TimelineDoc) -> Result<&TrackKind> {
-        self.stamp.validate(doc)?;
-        ensure_unlocked(doc, self.track)?;
+        doc.validate_stamp(self.stamp)?;
+        doc.ensure_track_editable(self.track)?;
         let kind = doc
             .track(self.track)
             .ok_or(CoreError::InvalidHandle("track"))?
@@ -139,7 +140,7 @@ impl ContextMenuState {
                 .ok_or(CoreError::ArithmeticOverflow)?
         };
         self.target = Some(LockedTarget {
-            stamp: DocumentStamp::capture(doc),
+            stamp: doc.stamp(),
             hit,
             track,
             key,
@@ -172,22 +173,22 @@ impl ContextMenuState {
         workspace: &mut DopesheetWorkspace,
         action: ContextAction,
     ) -> Result<bool> {
-        self.apply(&mut EditTarget::Single(workspace), action)
+        self.apply(&mut TimelineEditor::Workspace(workspace), action)
     }
 
     /// Executes a previously captured menu command against the shared host history.
     pub fn execute_pane(
         &mut self,
         host: &mut MultiViewHost,
-        pane: &mut TimelinePaneView,
+        pane: SessionId,
         action: ContextAction,
     ) -> Result<bool> {
-        self.apply(&mut EditTarget::Pane { host, pane }, action)
+        self.apply(&mut host.editor(pane)?, action)
     }
 
     pub(crate) fn apply(
         &mut self,
-        target: &mut EditTarget<'_>,
+        target: &mut TimelineEditor<'_>,
         action: ContextAction,
     ) -> Result<bool> {
         let locked = self
@@ -233,22 +234,16 @@ impl ContextMenuState {
                 let curve = doc.curve_track(track)?;
                 let pre_extrapolation = pre.unwrap_or(curve.pre_extrapolation);
                 let post_extrapolation = post.unwrap_or(curve.post_extrapolation);
-                if pre_extrapolation == curve.pre_extrapolation
-                    && post_extrapolation == curve.post_extrapolation
-                {
-                    return Ok(false);
-                }
                 (
-                    EditOutcome::Changed(EditDelta::new(
+                    plan_set_curve_settings(
                         doc,
-                        vec![EditOp::SetCurveSettings {
-                            track,
-                            smooth_mode: curve.smooth_mode,
+                        track,
+                        CurveSettings {
                             pre_extrapolation,
                             post_extrapolation,
-                            cyclic_handles: curve.cyclic_handles,
-                        }],
-                    )),
+                            ..CurveSettings::from(curve)
+                        },
+                    )?,
                     "Set extrapolation",
                 )
             }
@@ -277,7 +272,7 @@ impl ContextMenuState {
                 "Bake curve",
             ),
         };
-        target.apply_outcome(outcome, label)
+        Ok(target.apply_outcome(outcome, label)?.is_some())
     }
 
     pub(crate) fn menu(
@@ -303,6 +298,10 @@ impl ContextMenuState {
         if !key_track {
             ui.label("No key authoring commands for this track");
             return None;
+        }
+        if session.edit_policy() == EditPolicy::ReadOnly {
+            return (target.key.is_some() && ui.button("Copy").clicked())
+                .then_some(ContextAction::Copy);
         }
         let mut action = None;
         if let Some(entry) = doc.track(target.track) {

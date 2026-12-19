@@ -51,7 +51,9 @@ pub mod format;
 pub mod workspace;
 
 #[cfg(feature = "edit")]
-pub use workspace::{DopesheetWorkspace, MultiViewHost, TimelinePaneView};
+pub use workspace::{
+    DopesheetWorkspace, MultiViewHost, PlaybackIntervals, TimelineEditor, TimelinePaneView,
+};
 
 #[cfg(test)]
 mod tests {

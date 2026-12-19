@@ -1,7 +1,7 @@
 use alloc::vec;
 
 use crate::curve::{Interpolation, KeyTangent};
-use crate::id::{ScalarCurveRef, SessionId};
+use crate::id::{DocId, ScalarCurveRef, SessionId};
 use crate::model::preview::KeyCollisionPolicy;
 use crate::model::{ClipTimeWarp, ClipTrack, CurveTrack, DiscreteTrack, MarkerTrack, QuatTrack};
 use crate::time::{FrameRate, TickRange};
@@ -52,11 +52,11 @@ fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
     let [first_right, anchor_right] =
         [(); 2].map(|()| doc.add_track(Some(right), TrackKind::Group).unwrap());
 
-    let initial_head = doc.history_head();
+    let initial_head = doc.stamp();
     doc.move_track(second_left, Some(left), Some(moved))
         .unwrap();
     doc.move_track(moved, Some(left), None).unwrap();
-    assert_eq!(doc.history_head(), initial_head);
+    assert_eq!(doc.stamp(), initial_head);
 
     for (track, parent, anchor) in [
         (left, Some(first_left), None),
@@ -76,7 +76,7 @@ fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
             apply_delta(&mut doc, &delta),
             Err(CoreError::EditRejected(_))
         ));
-        assert_eq!(doc.history_head(), initial_head);
+        assert_eq!(doc.stamp(), initial_head);
     }
 
     let mut history = HistoryStack::default();
@@ -94,7 +94,12 @@ fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
                 insert_before,
             }],
         );
-        history.record(apply_delta(&mut doc, &delta).unwrap(), "Move track");
+        history
+            .record(
+                apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+                "Move track",
+            )
+            .unwrap();
     }
     assert_eq!(doc.root_tracks(), &[right, left]);
     assert_eq!(doc.children_of(left).unwrap(), &[first_left, second_left]);
@@ -105,7 +110,7 @@ fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
     assert_eq!(doc.track(moved).unwrap().parent(), Some(right));
 
     history.jump_to(&mut doc, initial_head, 0).unwrap_err();
-    let head = doc.history_head();
+    let head = doc.stamp();
     assert_eq!(history.jump_to(&mut doc, head, 1).unwrap().len(), 3);
     assert_eq!(doc.root_tracks(), &[left, right]);
     assert_eq!(
@@ -122,7 +127,7 @@ fn track_moves_preserve_sibling_anchors_through_undo_and_redo() {
         doc.children_of(left).unwrap(),
         &[first_left, second_left, moved]
     );
-    let head = doc.history_head();
+    let head = doc.stamp();
     assert_eq!(history.jump_to(&mut doc, head, 4).unwrap().len(), 4);
     assert_eq!(doc.root_tracks(), &[right, left]);
     assert_eq!(doc.children_of(left).unwrap(), &[first_left, second_left]);
@@ -147,15 +152,20 @@ fn history_entries_and_jumps_use_the_current_publication_head() {
                 kind: TrackKind::Group,
             }],
         );
-        history.record(apply_delta(&mut doc, &delta).unwrap(), label);
+        history
+            .record(
+                apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+                label,
+            )
+            .unwrap();
     }
-    let head = doc.history_head();
+    let head = doc.stamp();
     let receipts = history.jump_to(&mut doc, head, 1).unwrap();
     assert_eq!(receipts.len(), 2);
-    assert_eq!(receipts[0].old_head, head);
+    assert_eq!(receipts[0].old_head, head.history_head);
     assert_eq!(receipts[0].new_head, receipts[1].old_head);
-    let head = doc.history_head();
-    assert_eq!(history.current_head(), Some((doc.doc_id(), head)));
+    let head = doc.stamp();
+    assert_eq!(history.current_head(), Some(doc.stamp()));
     assert_eq!(
         (
             history.current_position(),
@@ -191,11 +201,11 @@ fn history_entries_and_jumps_use_the_current_publication_head() {
     ));
     assert_eq!(history.jump_to(&mut doc, head, 3).unwrap().len(), 2);
     assert_eq!(doc.root_tracks().len(), 4);
-    let clicked_head = doc.history_head();
+    let clicked_head = doc.stamp();
     doc.add_track(None, TrackKind::Group).unwrap();
-    let actual = doc.history_head();
+    let actual = doc.stamp();
     assert!(
-        matches!(history.jump_to(&mut doc, clicked_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual: found }) if expected == actual && found == clicked_head)
+        matches!(history.jump_to(&mut doc, clicked_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual: found }) if expected == actual.history_head && found == clicked_head.history_head)
     );
     assert!(matches!(
         history.jump_to(&mut doc, actual, 0),
@@ -224,9 +234,12 @@ fn fresh_heads_reject_foreign_and_branched_edits() {
     ));
     assert_eq!(doc.history_head(), other.history_head());
     let mut stack = HistoryStack::new(2);
-    let x = apply_delta(&mut doc, &saved_x).unwrap();
+    let x = apply_delta(&mut doc, &saved_x)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let x_head = x.receipt.new_head;
-    stack.record(x, "X");
+    stack.record(x, "X").unwrap();
     let r = stack.undo(&mut doc).unwrap().unwrap();
     assert_eq!(r.new_head.0, x_head.0 + 1);
     assert_eq!(doc.curve_track(track).unwrap().times(), []);
@@ -241,7 +254,12 @@ fn fresh_heads_reject_foreign_and_branched_edits() {
             key: key(1, 2.0),
         }],
     );
-    stack.record(apply_delta(&mut doc, &y).unwrap(), "Y");
+    stack
+        .record(
+            apply_delta(&mut doc, &y).unwrap().into_inner().unwrap(),
+            "Y",
+        )
+        .unwrap();
     assert!(matches!(
         apply_delta(&mut doc, &saved_x),
         Err(CoreError::HistoryHeadMismatch { .. })
@@ -301,7 +319,11 @@ fn late_failure_keeps_committed_state_and_live_preview_intact() {
             key: key(9, 5.0),
         }],
     );
-    let receipt = apply_delta(&mut doc, &delta).unwrap().receipt;
+    let receipt = apply_delta(&mut doc, &delta)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .receipt;
     assert_eq!(receipt.new_head.0, order.0.0 + 1);
     assert_eq!(receipt.publish_rev, order.1 + 1);
     assert_eq!(doc.preview_seq(), order.2 + 1);
@@ -327,9 +349,9 @@ fn controlled_proposal_preserves_the_dual_knot_and_has_one_publication() {
     let delta = delta_from_commit_proposal(&doc, &proposal).unwrap();
     assert_eq!(doc.history_head(), head);
     assert_eq!(doc.curve_track(track).unwrap().dense_to_key(), &[a, b]);
-    let applied = apply_delta(&mut doc, &delta).unwrap();
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     assert_eq!(applied.receipt.new_head.0, head.0 + 1);
-    assert_eq!(applied.receipt.survivor_map, [(a, b), (b, b)]);
+    assert_eq!(applied.receipt.selection.replaced_keys, [(track, a, b)]);
     assert_eq!(
         doc.curve_track(track).unwrap().key(b).unwrap().pre_value,
         Some(1.0)
@@ -340,7 +362,7 @@ fn controlled_proposal_preserves_the_dual_knot_and_has_one_publication() {
         Err(CoreError::HistoryHeadMismatch { .. })
     ));
     let mut stack = HistoryStack::default();
-    stack.record(applied, "Collapse keys");
+    stack.record(applied, "Collapse keys").unwrap();
     stack.undo(&mut doc).unwrap().unwrap();
     assert_eq!(doc.curve_track(track).unwrap().dense_to_key(), &[a, b]);
     assert_eq!(doc.curve_track(track).unwrap().key(b), Some(key(8, 8.0)));
@@ -386,7 +408,7 @@ fn transaction_validates_final_clip_layout_and_curve_dependencies_together() {
             },
         ],
     );
-    let applied = apply_delta(&mut doc, &delta).unwrap();
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     assert_eq!(applied.receipt.dirty_tracks, [warp, clips]);
     assert_eq!(applied.receipt.new_head.0, head.0 + 1);
     assert_eq!(doc.clip_track(clips).unwrap().clips(), &[bid, aid]);
@@ -461,10 +483,12 @@ fn undo_restores_hierarchy_marker_quaternion_discrete_and_link_handles() {
         ],
     );
     let mut stack = HistoryStack::default();
-    stack.record(
-        apply_delta(&mut doc, &delta).unwrap(),
-        "Remove assorted content",
-    );
+    stack
+        .record(
+            apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+            "Remove assorted content",
+        )
+        .unwrap();
     assert!(doc.clip(a).is_none());
     assert!(doc.track(empty).is_none());
     stack.undo(&mut doc).unwrap();
@@ -500,7 +524,12 @@ fn history_depth_and_external_edits_are_checked_before_restore() {
                 key: key(i, 1.0),
             }],
         );
-        history.record(apply_delta(&mut doc, &delta).unwrap(), "Insert key");
+        history
+            .record(
+                apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+                "Insert key",
+            )
+            .unwrap();
     }
     history.undo(&mut doc).unwrap().unwrap();
     assert!(history.undo(&mut doc).unwrap().is_none());
@@ -525,7 +554,7 @@ fn controlled_hosts_can_undo_two_edits_using_fresh_publication_heads() {
             key: key(0, 1.0),
         }],
     );
-    let applied_first = apply_delta(&mut doc, &first).unwrap();
+    let applied_first = apply_delta(&mut doc, &first).unwrap().into_inner().unwrap();
     let second = EditDelta::new(
         &doc,
         vec![EditOp::InsertCurveKey {
@@ -533,26 +562,41 @@ fn controlled_hosts_can_undo_two_edits_using_fresh_publication_heads() {
             key: key(1, 2.0),
         }],
     );
-    let applied_second = apply_delta(&mut doc, &second).unwrap();
+    let applied_second = apply_delta(&mut doc, &second)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let skipped = EditDelta::new(&doc, applied_first.delta().inverse_ops.clone());
     assert!(matches!(
         apply_delta(&mut doc, &skipped),
         Err(CoreError::HistoryHeadMismatch { .. })
     ));
     let undo_second = EditDelta::new(&doc, applied_second.into_delta().inverse_ops);
-    let first_again = apply_delta(&mut doc, &undo_second).unwrap();
+    let first_again = apply_delta(&mut doc, &undo_second)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(doc.curve_track(track).unwrap().times(), [Tick(0)]);
     let undo_first = EditDelta::new(&doc, applied_first.into_delta().inverse_ops);
-    let initial_again = apply_delta(&mut doc, &undo_first).unwrap();
+    let initial_again = apply_delta(&mut doc, &undo_first)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(
         initial_again.receipt.new_head.0,
         first_again.receipt.new_head.0 + 1
     );
     assert_eq!(doc.curve_track(track).unwrap().times(), []);
     let redo_first = EditDelta::new(&doc, initial_again.into_delta().inverse_ops);
-    apply_delta(&mut doc, &redo_first).unwrap();
+    apply_delta(&mut doc, &redo_first)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let redo_second = EditDelta::new(&doc, first_again.into_delta().inverse_ops);
-    apply_delta(&mut doc, &redo_second).unwrap();
+    apply_delta(&mut doc, &redo_second)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(doc.curve_track(track).unwrap().times(), [Tick(0), Tick(1)]);
 }
 
@@ -579,7 +623,11 @@ fn a_multi_op_transaction_spends_only_one_revision_and_overflow_is_atomic() {
             },
         ],
     );
-    let receipt = apply_delta(&mut doc, &delta).unwrap().receipt;
+    let receipt = apply_delta(&mut doc, &delta)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .receipt;
     assert_eq!(receipt.new_head, HistoryHeadId(u64::MAX));
     assert_eq!(receipt.publish_rev, u64::MAX);
     assert_eq!(doc.preview_seq(), u64::MAX);
@@ -620,12 +668,15 @@ fn reordering_an_overlapping_pair_retains_its_transition_identity() {
             clip: clip(6, 16),
         }],
     );
-    let applied = apply_delta(&mut doc, &delta).unwrap();
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     let edge = doc.crossfade(track, b, a).unwrap();
     assert_eq!(edge.id, id);
     assert_eq!(edge.curve, TransitionCurve::SmoothStep);
     let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
-    apply_delta(&mut doc, &inverse).unwrap();
+    apply_delta(&mut doc, &inverse)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(doc.crossfade(track, a, b).unwrap().id, id);
 }
 
@@ -651,7 +702,12 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             key: CurveKey::new(Tick(10), 1.0, KeyTangent::default()),
         }],
     );
-    history.record(apply_delta(&mut doc, &d1).unwrap(), "Insert A");
+    history
+        .record(
+            apply_delta(&mut doc, &d1).unwrap().into_inner().unwrap(),
+            "Insert A",
+        )
+        .unwrap();
     let key_a = doc.curve_track(curve).unwrap().dense_to_key()[0];
     history.undo(&mut doc).unwrap();
     assert!(doc.curve_track(curve).unwrap().dense_index(key_a).is_none());
@@ -663,7 +719,12 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             key: CurveKey::new(Tick(20), 2.0, KeyTangent::default()),
         }],
     );
-    history.record(apply_delta(&mut doc, &d2).unwrap(), "Insert B");
+    history
+        .record(
+            apply_delta(&mut doc, &d2).unwrap().into_inner().unwrap(),
+            "Insert B",
+        )
+        .unwrap();
     let key_b = doc.curve_track(curve).unwrap().dense_to_key()[0];
     assert_ne!(key_a, key_b);
     assert!(doc.curve_track(curve).unwrap().dense_index(key_a).is_none());
@@ -677,7 +738,15 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             kind: TrackKind::Group,
         }],
     );
-    history.record(apply_delta(&mut doc, &t_delta).unwrap(), "Add Track A");
+    history
+        .record(
+            apply_delta(&mut doc, &t_delta)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            "Add Track A",
+        )
+        .unwrap();
     let track_a = *doc.track_tree().roots().last().unwrap();
     history.undo(&mut doc).unwrap();
     assert!(doc.track(track_a).is_none());
@@ -688,7 +757,15 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             kind: TrackKind::Group,
         }],
     );
-    history.record(apply_delta(&mut doc, &t_delta_b).unwrap(), "Add Track B");
+    history
+        .record(
+            apply_delta(&mut doc, &t_delta_b)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            "Add Track B",
+        )
+        .unwrap();
     let track_b = *doc.track_tree().roots().last().unwrap();
     assert_ne!(track_a, track_b);
     assert!(doc.track(track_a).is_none());
@@ -701,7 +778,15 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             clip: clip(0, 10),
         }],
     );
-    history.record(apply_delta(&mut doc, &c_delta).unwrap(), "Add Clip A");
+    history
+        .record(
+            apply_delta(&mut doc, &c_delta)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            "Add Clip A",
+        )
+        .unwrap();
     let clip_a = doc.clip_track(clips).unwrap().clips()[0];
     history.undo(&mut doc).unwrap();
     assert!(doc.clip(clip_a).is_none());
@@ -712,8 +797,310 @@ fn undo_branch_never_reissues_key_track_or_clip_handles() {
             clip: clip(20, 30),
         }],
     );
-    history.record(apply_delta(&mut doc, &c_delta_b).unwrap(), "Add Clip B");
+    history
+        .record(
+            apply_delta(&mut doc, &c_delta_b)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            "Add Clip B",
+        )
+        .unwrap();
     let clip_b = doc.clip_track(clips).unwrap().clips()[0];
     assert_ne!(clip_a, clip_b);
     assert!(doc.clip(clip_a).is_none());
+}
+
+#[test]
+fn identical_publications_on_distinct_instances_reject_crossed_runtime_tokens() {
+    use crate::interaction::TimelineSession;
+    let mut doc = TimelineDoc::new(DocId(91));
+    let track = curve(&mut doc);
+    let mut peer = doc.clone();
+    let mut session = TimelineSession::new(SessionId(4), crate::view::Viewport2D::default());
+    session.sync_document(&mut doc).unwrap();
+    let lease = doc
+        .begin_lease(SessionId(4), &[track], KeyCollisionPolicy::Reject)
+        .unwrap();
+    let other = peer
+        .begin_lease(SessionId(4), &[track], KeyCollisionPolicy::Reject)
+        .unwrap();
+    assert_ne!(lease, other);
+    assert_eq!(lease.lease_seq, other.lease_seq);
+    assert!(matches!(
+        session.sync_document(&mut peer),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(peer.validate_lease(lease).is_err());
+    assert!(peer.commit_lease(lease).is_err());
+    assert!(!peer.cancel_lease(lease).unwrap());
+    let proposal = doc.commit_lease(lease).unwrap();
+    assert!(matches!(
+        delta_from_commit_proposal(&peer, &proposal),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(
+        crate::interaction::plan_commit_proposal(&doc, &proposal)
+            .unwrap()
+            .is_no_change()
+    );
+    let mut history = HistoryStack::default();
+    history.reset_to_document(&doc);
+    assert!(history.is_current(&doc));
+    assert!(!history.is_current(&peer));
+    let mut delta = EditDelta::new(
+        &doc,
+        vec![EditOp::InsertCurveKey {
+            track,
+            key: key(2, 3.0),
+        }],
+    );
+    assert!(matches!(
+        apply_delta(&mut peer, &delta),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(matches!(
+        apply_delta(&mut peer, &EditDelta::new(&doc, vec![])),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    peer.validate_lease(other).unwrap();
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    let inverse = applied.delta().inverse_ops.clone();
+    delta.rebind_to_doc(&peer);
+    let foreign = apply_delta(&mut peer, &delta)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert!(matches!(
+        history.record(foreign, "peer"),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    history.record(applied, "local").unwrap();
+    let patch = EditDelta::new(&peer, inverse);
+    assert!(matches!(
+        apply_delta(&mut peer, &patch),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    let head = peer.stamp();
+    assert_eq!(head.history_head, doc.history_head());
+    assert!(matches!(
+        history.jump_to(&mut doc, head, 0),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(matches!(
+        history.undo(&mut peer),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(matches!(
+        history.redo(&mut peer),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert!(matches!(
+        history.jump_to(&mut peer, head, 0),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    assert_eq!(history.undo_label(), Some("local"));
+    history.undo(&mut doc).unwrap().unwrap();
+    history.clear();
+    assert_eq!(history.current_head(), None);
+    assert_eq!(history.redo_len(), 0);
+    history.reset_to_document(&peer);
+    assert!(history.is_current(&peer));
+}
+
+#[test]
+fn no_publication_preserves_redo_and_peer_preview_after_stamp_validation() {
+    let mut doc = TimelineDoc::new(DocId(95));
+    let (a, b) = groups(&mut doc);
+    let stale = EditDelta::new(&doc, vec![]);
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::InsertCurveKey {
+            track: a,
+            key: key(0, 2.0),
+        }],
+    );
+    let mut history = HistoryStack::default();
+    history
+        .record(
+            apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+            "insert",
+        )
+        .unwrap();
+    history.undo(&mut doc).unwrap().unwrap();
+    let lease = doc
+        .begin_lease(SessionId(8), &[a], KeyCollisionPolicy::Reject)
+        .unwrap();
+    let before = (doc.stamp(), doc.publish_rev(), doc.preview_seq());
+    assert!(matches!(
+        apply_delta(&mut doc, &stale),
+        Err(CoreError::HistoryHeadMismatch { .. })
+    ));
+    for ops in [
+        vec![],
+        vec![EditOp::SetCurveTrackKeys {
+            track: a,
+            keys: vec![],
+        }],
+        vec![EditOp::ReplaceCurveRange {
+            track: a,
+            min_tick: Tick(-1),
+            max_tick: Tick(1),
+            keys: vec![],
+        }],
+        vec![
+            EditOp::SetCurveTrackKeys {
+                track: a,
+                keys: vec![],
+            },
+            EditOp::MoveTrack {
+                track: a,
+                parent: None,
+                insert_before: Some(b),
+            },
+        ],
+        vec![EditOp::MoveTrack {
+            track: a,
+            parent: None,
+            insert_before: Some(b),
+        }],
+        vec![EditOp::MoveTrack {
+            track: b,
+            parent: None,
+            insert_before: None,
+        }],
+    ] {
+        let delta = EditDelta::new(&doc, ops);
+        let result = apply_delta(&mut doc, &delta).unwrap();
+        assert!(result.as_ref().is_no_change());
+        assert_eq!(result.map(|v| v.receipt.new_head).into_inner(), None);
+        assert_eq!(before, (doc.stamp(), doc.publish_rev(), doc.preview_seq()));
+        doc.validate_lease(lease).unwrap();
+    }
+    let invalid = EditDelta::new(
+        &doc,
+        vec![EditOp::ReplaceCurveRange {
+            track: a,
+            min_tick: Tick(5),
+            max_tick: Tick(1),
+            keys: vec![],
+        }],
+    );
+    assert!(apply_delta(&mut doc, &invalid).is_err());
+    doc.validate_lease(lease).unwrap();
+    assert_eq!(history.redo_label(), Some("insert"));
+    history.redo(&mut doc).unwrap().unwrap();
+    let id = doc.curve_track(a).unwrap().dense_to_key()[0];
+    let identical = EditDelta::new(
+        &doc,
+        vec![EditOp::SetCurveTrackKeys {
+            track: a,
+            keys: vec![(id, key(0, 2.))],
+        }],
+    );
+    assert!(apply_delta(&mut doc, &identical).unwrap().is_no_change());
+    let value = EditOutcome::Changed(4_u32);
+    assert_eq!(value.as_ref().into_inner(), Some(&4));
+    assert_eq!(value.map(|n| n * 2).into_inner(), Some(8));
+}
+
+#[test]
+fn owner_indices_follow_arenas_and_generations_through_history() {
+    let mut doc = TimelineDoc::new(DocId(92));
+    let (_, c) = groups(&mut doc);
+    let m = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let cid = doc.add_clip(c, clip(5, 10)).unwrap();
+    let marker = Marker::new(
+        clip(1, 2).range().unwrap(),
+        PayloadId(7),
+        alloc::string::String::new(),
+    );
+    let mid = doc.add_marker(m, marker.clone()).unwrap();
+    let delta = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::RemoveClip { track: c, id: cid },
+            EditOp::RemoveMarker { track: m, id: mid },
+        ],
+    );
+    let mut history = HistoryStack::default();
+    history
+        .record(
+            apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+            "remove",
+        )
+        .unwrap();
+    assert_eq!((doc.clip_owner(cid), doc.marker_owner(mid)), (None, None));
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(
+        (doc.clip_owner(cid), doc.marker_owner(mid)),
+        (Some(c), Some(m))
+    );
+    #[cfg(feature = "binary")]
+    {
+        let restored =
+            crate::binary::decode_doc(&crate::binary::encode_doc(&doc).unwrap()).unwrap();
+        assert_eq!(
+            (restored.clip_owner(cid), restored.marker_owner(mid)),
+            (Some(c), Some(m))
+        );
+        assert!(matches!(
+            restored.validate_stamp(doc.stamp()),
+            Err(CoreError::InstanceMismatch { .. })
+        ));
+    }
+    history.redo(&mut doc).unwrap().unwrap();
+    let new_c = doc.add_clip(c, clip(1, 5)).unwrap();
+    let new_m = doc.add_marker(m, marker).unwrap();
+    assert_eq!((doc.clip_owner(cid), doc.marker_owner(mid)), (None, None));
+    assert_eq!(
+        (doc.clip_owner(new_c), doc.marker_owner(new_m)),
+        (Some(c), Some(m))
+    );
+}
+
+#[test]
+fn same_link_replacement_dirties_only_owner_and_relink_dirties_both_groups() {
+    let mut doc = TimelineDoc::new(DocId(923));
+    let [a, b, c, d] = core::array::from_fn(|_| {
+        doc.add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap()
+    });
+    let [edited, peer, target, other] = [a, b, c, d].map(|t| doc.add_clip(t, clip(0, 10)).unwrap());
+    let from = doc.add_link_group(&[edited, peer]).unwrap();
+    let to = doc.add_link_group(&[target, other]).unwrap();
+    let mut updated = doc.clip(edited).unwrap().clone();
+    updated.start = Tick(20);
+    let edit = EditDelta::new(
+        &doc,
+        vec![EditOp::ReplaceClip {
+            track: a,
+            id: edited,
+            clip: updated.clone(),
+        }],
+    );
+    let applied = apply_delta(&mut doc, &edit).unwrap().into_inner().unwrap();
+    assert_eq!(applied.receipt.dirty_tracks, [a]);
+    assert_eq!(doc.link_group(from).unwrap().clips(), [edited, peer]);
+    updated.link_group = Some(to);
+    let edit = EditDelta::new(
+        &doc,
+        vec![EditOp::ReplaceClip {
+            track: a,
+            id: edited,
+            clip: updated,
+        }],
+    );
+    let applied = apply_delta(&mut doc, &edit).unwrap().into_inner().unwrap();
+    assert_eq!(applied.receipt.dirty_tracks, [a, b, c, d]);
+    assert_eq!(doc.link_group(from).unwrap().clips(), [peer]);
+    assert_eq!(doc.link_group(to).unwrap().clips(), [edited, target, other]);
+    let mut history = HistoryStack::default();
+    history.record(applied, "relink").unwrap();
+    history.undo(&mut doc).unwrap();
+    assert_eq!(doc.link_group(from).unwrap().clips(), [edited, peer]);
+    history.redo(&mut doc).unwrap();
+    assert_eq!(doc.link_group(to).unwrap().clips(), [edited, target, other]);
 }

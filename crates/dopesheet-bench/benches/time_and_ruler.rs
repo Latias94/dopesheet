@@ -11,6 +11,14 @@ use dopesheet_bench::{SEC, build_musical_timebase, build_tempo_map, build_time_s
 fn bench_time_arithmetic(c: &mut Criterion) {
     let mut group = c.benchmark_group("time/arithmetic");
 
+    group.bench_function("step_seconds_looping_60hz", |b| {
+        let mut playback = dopesheet::interaction::PlaybackController::default();
+        playback.set_loop_range(Some(
+            dopesheet::TickRange::try_new(Tick::ZERO, Tick(5 * SEC)).unwrap(),
+        ));
+        playback.play();
+        b.iter(|| black_box(playback.step_seconds(black_box(1. / 60.), SEC).unwrap()));
+    });
     group.bench_function("tick_real_ratio_wide_span", |b| {
         let mut cursor = TickReal::from_tick(Tick(i64::MAX / 2));
         b.iter(|| {

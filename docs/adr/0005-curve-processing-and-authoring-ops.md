@@ -11,6 +11,11 @@
 
 ## Decision Outcome
 
+`EditOutcome<T>` distinguishes an unchanged request from a publishable edit or plan. Empty operations still validate the document stamp. Only `Changed(AppliedDelta)` enters history. Field planners check the track and its ancestors before editing. `plan_replace_curve_keys` preserves IDs at matching ticks and makes repeated presets idempotent.
+
+Use `estimate_bake_samples` to preview the output size and `BakeOptions::max_output_keys` to bound generation. `ModifierBakePolicy` makes the handling of modifiers on partial ranges explicit.
+
+
 1. **Indexed Bake and Resample**
    - `BakeOptions` selects inclusive tick bounds or the extent of the resolved read view. Explicit bounds on an empty curve sample its `default_value`. The generated curve includes both endpoints and uses linear interpolation between samples.
    - Frame indices use the document tick rate and exact rational frame conversion. Musical indices project through the document `TempoMap` from beat zero. Fixed steps use the interval start and checked wide tick arithmetic. Each sample is rounded independently and coincident ticks are coalesced.

@@ -59,9 +59,17 @@ fn overwrite_and_undo_restore_the_transition_curve_and_slot_order() {
     doc.set_transition_curve(edge, TransitionCurve::SmoothStep)
         .unwrap();
     let before = clip_image(&doc);
-    let edit = plan_overwrite(&doc, timeline, &media(4, 12)).unwrap();
+    let edit = plan_overwrite(&doc, timeline, &media(4, 12))
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let mut stack = HistoryStack::default();
-    stack.record(apply_plan(&mut doc, &edit).unwrap(), "Overwrite");
+    stack
+        .record(
+            apply_plan(&mut doc, &edit).unwrap().into_inner().unwrap(),
+            "Overwrite",
+        )
+        .unwrap();
     let after = clip_image(&doc);
     verify(&doc, timeline);
     assert!(doc.transition(edge).is_none());
@@ -134,9 +142,13 @@ proptest! {
             };
             prop_assert_eq!(doc.history_head(), head);
             let Ok(plan) = plan else { continue };
-            let applied = apply_plan(&mut doc, &plan).unwrap();
+            let Some(plan) = plan.into_inner() else {
+                prop_assert_eq!(clip_image(&doc), before);
+                continue;
+            };
+            let applied = apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
             prop_assert_eq!(applied.receipt.new_head.0, head.0 + 1);
-            history.record(applied, "Generated edit");
+            history.record(applied, "Generated edit").unwrap();
             verify(&doc, timeline);
             let after = clip_image(&doc);
             history.undo(&mut doc).unwrap().unwrap();

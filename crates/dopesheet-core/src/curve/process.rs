@@ -8,7 +8,7 @@ use crate::eval::{EvalCursor, evaluate_curve_at, evaluate_curve_at_view};
 use crate::id::{KeyId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{CurveKey, CurveTrack, TimelineDoc};
-use crate::time::{FrameRate, TempoMap, Tick, TickReal, Timebase};
+use crate::time::{FrameRate, TempoMap, Tick, TickReal};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
 
 use super::{
@@ -30,6 +30,16 @@ pub enum BakeStep {
     MusicalSubdivision { beats_per_step: f64 },
 }
 
+/// Track-wide modifiers cannot be removed only inside a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ModifierBakePolicy {
+    /// Reject a bake that would leave committed keys outside its bounds.
+    #[default]
+    RejectPartialRangeWithModifiers,
+    /// Explicitly clear the entire stack, including its effect outside the sampled interval.
+    ClearTrackModifiers,
+}
+
 /// Selects the sampling grid, interval and key identity policy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeOptions {
@@ -38,6 +48,9 @@ pub struct BakeOptions {
     pub range: Option<(Tick, Tick)>,
     /// Retain the existing key ID at each exact tick match, including both boundaries.
     pub preserve_key_ids: bool,
+    /// Maximum emitted keys including endpoints. None explicitly opts out.
+    pub max_output_keys: Option<usize>,
+    pub modifier_policy: ModifierBakePolicy,
 }
 
 impl BakeOptions {
@@ -47,6 +60,8 @@ impl BakeOptions {
             step,
             range: None,
             preserve_key_ids: true,
+            max_output_keys: Some(1_000_000),
+            modifier_policy: ModifierBakePolicy::RejectPartialRangeWithModifiers,
         }
     }
 }
@@ -62,30 +77,31 @@ pub fn bake_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<Vec<CurveKey>> {
-    match options.step {
-        BakeStep::FixedTickStep(step) if step <= Tick::ZERO => {
-            return Err(CoreError::NonFiniteOrOutOfDomain("bake tick step"));
-        }
-        BakeStep::MusicalSubdivision { beats_per_step } => {
-            positive_finite(beats_per_step, "bake beat step")?;
-        }
-        _ => {}
-    }
-    let source = doc.resolve_curve_track(track, view)?;
-    let times = source.samples().times();
-    let bounds = options
-        .range
-        .or_else(|| times.first().copied().zip(times.last().copied()));
-    let Some((start, end)) = bounds else {
+    let Some((start, end, grid)) = bake_grid(doc, track, view, options)? else {
         return Ok(Vec::new());
     };
-    check_bounds(start, end)?;
-
+    let source = doc.resolve_curve_track(track, view)?;
+    let count = grid.estimate(start, end)?;
+    let limit = options.max_output_keys.unwrap_or(usize::MAX);
+    if count > limit && !matches!(grid, SampleGrid::Musical { .. }) {
+        return Err(CoreError::CapacityExceeded {
+            required: count,
+            available: limit,
+        });
+    }
     let mut cursor = EvalCursor::default();
     let mut keys = Vec::new();
+    keys.try_reserve_exact(count.min(limit))
+        .map_err(|_| CoreError::ArithmeticOverflow)?;
     let mut sample = |keys: &mut Vec<CurveKey>, tick: Tick| {
         if keys.last().is_some_and(|key| key.tick >= tick) {
             return Ok(());
+        }
+        if keys.len() >= limit {
+            return Err(CoreError::CapacityExceeded {
+                required: keys.len().saturating_add(1),
+                available: limit,
+            });
         }
         let value = if matches!(source, ResolvedCurveTrack::Committed(_)) {
             evaluate_curve_at(doc, track, tick.into(), Some(&mut cursor))?
@@ -109,14 +125,33 @@ pub fn bake_curve(
 
     sample(&mut keys, start)?;
     if end > start {
-        sample_grid(
-            doc.timebase(),
-            start,
-            end,
-            options.step,
-            &mut keys,
-            &mut sample,
-        )?;
+        match grid {
+            SampleGrid::Ticks(step) => {
+                for index in 1..count - 1 {
+                    let raw = i128::from(start.0) + index as i128 * i128::from(step.0);
+                    sample(
+                        &mut keys,
+                        Tick(i64::try_from(raw).map_err(|_| CoreError::ArithmeticOverflow)?),
+                    )?;
+                }
+            }
+            SampleGrid::Frames { rate, first, stop } => {
+                for frame in first..stop {
+                    sample(
+                        &mut keys,
+                        rate.frame_to_tick(frame, doc.timebase().ticks_per_second)?,
+                    )?;
+                }
+            }
+            SampleGrid::Musical { step, first, last } => sample_musical_grid(
+                &doc.timebase().tempo_map,
+                (start, end),
+                step,
+                (first, last),
+                &mut keys,
+                &mut sample,
+            )?,
+        }
         sample(&mut keys, end)?;
     }
     Ok(keys)
@@ -132,88 +167,138 @@ pub fn resample_curve(
     bake_curve(doc, track, view, options)
 }
 
-fn sample_grid(
-    timebase: &Timebase,
-    start: Tick,
-    end: Tick,
-    step: BakeStep,
-    keys: &mut Vec<CurveKey>,
-    sample: &mut impl FnMut(&mut Vec<CurveKey>, Tick) -> Result<()>,
-) -> Result<()> {
-    let tick_step = match step {
-        BakeStep::FixedTickStep(step) => step,
-        BakeStep::FrameRate(rate) => {
-            let ticks_per_second = timebase.ticks_per_second;
-            let numerator = i128::from(ticks_per_second) * i128::from(rate.den());
-            if numerator > i128::from(rate.num()) {
-                let first = rate
-                    .tick_to_frame_floor(start, ticks_per_second)?
-                    .checked_add(1)
-                    .ok_or(CoreError::ArithmeticOverflow)?;
-                let stop = rate.tick_to_frame_ceil(end, ticks_per_second)?;
-                reserve_samples(keys, Tick(stop).diff_i128(Tick(first)))?;
-                for frame in first..stop {
-                    let tick = rate.frame_to_tick(frame, ticks_per_second)?;
-                    if tick < end {
-                        sample(keys, tick)?;
-                    }
-                }
-                return Ok(());
+/// Allocation-free upper bound including endpoints, independent of the configured cap.
+/// Musical subdivisions that round to the same tick can reduce the actual output.
+pub fn estimate_bake_samples(
+    doc: &TimelineDoc,
+    track: TrackId,
+    view: ReadView,
+    options: BakeOptions,
+) -> Result<usize> {
+    bake_grid(doc, track, view, options)?
+        .map_or(Ok(0), |(start, end, grid)| grid.estimate(start, end))
+}
+
+#[derive(Clone, Copy)]
+enum SampleGrid {
+    Ticks(Tick),
+    Frames {
+        rate: FrameRate,
+        first: i64,
+        stop: i64,
+    },
+    Musical {
+        step: f64,
+        first: i64,
+        last: i64,
+    },
+}
+
+impl SampleGrid {
+    fn estimate(self, start: Tick, end: Tick) -> Result<usize> {
+        if start == end {
+            return Ok(1);
+        }
+        let interior = end.diff_i128(start) - 1;
+        let count = match self {
+            Self::Ticks(step) => interior / i128::from(step.0),
+            Self::Frames { first, stop, .. } => i128::from(stop) - i128::from(first),
+            Self::Musical { first, last, .. } => {
+                (i128::from(last) - i128::from(first) + 1).min(interior)
             }
-            // A grid at least as dense as one frame per tick hits every integer tick.
-            Tick(1)
+        };
+        usize::try_from(count.max(0) + 2).map_err(|_| CoreError::ArithmeticOverflow)
+    }
+}
+
+fn bake_grid(
+    doc: &TimelineDoc,
+    track: TrackId,
+    view: ReadView,
+    options: BakeOptions,
+) -> Result<Option<(Tick, Tick, SampleGrid)>> {
+    match options.step {
+        BakeStep::FixedTickStep(step) if step <= Tick::ZERO => {
+            return Err(CoreError::NonFiniteOrOutOfDomain("bake tick step"));
         }
         BakeStep::MusicalSubdivision { beats_per_step } => {
+            positive_finite(beats_per_step, "bake beat step")?;
+        }
+        _ => {}
+    }
+    let source = doc.resolve_curve_track(track, view)?;
+    let times = source.samples().times();
+    let bounds = options
+        .range
+        .or_else(|| times.first().copied().zip(times.last().copied()));
+    let Some((start, end)) = bounds else {
+        return Ok(None);
+    };
+    check_bounds(start, end)?;
+
+    let timebase = doc.timebase();
+    let tps = timebase.ticks_per_second;
+    let grid = match options.step {
+        _ if start == end => SampleGrid::Ticks(Tick(1)),
+        BakeStep::FixedTickStep(step) => SampleGrid::Ticks(step),
+        BakeStep::FrameRate(rate) => {
+            if i128::from(tps) * i128::from(rate.den()) <= i128::from(rate.num()) {
+                SampleGrid::Ticks(Tick(1))
+            } else {
+                let mut first = rate
+                    .tick_to_frame_floor(start, tps)?
+                    .checked_add(1)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                let mut stop = rate.tick_to_frame_ceil(end, tps)?;
+                if first < stop && rate.frame_to_tick(first, tps)? <= start {
+                    first += 1;
+                }
+                if first < stop && rate.frame_to_tick(stop - 1, tps)? >= end {
+                    stop -= 1;
+                }
+                SampleGrid::Frames { rate, first, stop }
+            }
+        }
+        BakeStep::MusicalSubdivision {
+            beats_per_step: step,
+        } => {
             let map = &timebase.tempo_map;
             let slowest = map
                 .points()
                 .iter()
-                .map(|point| point.bpm)
+                .map(|p| p.bpm)
                 .fold(f64::INFINITY, f64::min);
-            if beats_per_step * (60.0 * timebase.ticks_per_second as f64 / slowest) < 1.0 {
-                Tick(1)
+            if step * (60.0 * tps as f64 / slowest) < 1.0 {
+                SampleGrid::Ticks(Tick(1))
             } else {
-                return sample_musical_grid(map, start, end, beats_per_step, keys, sample);
+                const MAX_EXACT_INDEX: f64 = (1_u64 << 53) as f64;
+                let first = libm::ceil(map.tick_real_to_beat(start.into())? / step);
+                let last = libm::floor(map.tick_real_to_beat(end.into())? / step);
+                if !(first.abs() <= MAX_EXACT_INDEX && last.abs() <= MAX_EXACT_INDEX) {
+                    return Err(CoreError::ArithmeticOverflow);
+                }
+                SampleGrid::Musical {
+                    step,
+                    first: first as i64,
+                    last: last as i64,
+                }
             }
         }
     };
-
-    let step = i128::from(tick_step.0);
-    let count = (end.diff_i128(start) - 1) / step;
-    reserve_samples(keys, count)?;
-    for index in 1..=count {
-        let tick = index
-            .checked_mul(step)
-            .and_then(|offset| i128::from(start.0).checked_add(offset))
-            .and_then(|tick| i64::try_from(tick).ok())
-            .ok_or(CoreError::ArithmeticOverflow)?;
-        sample(keys, Tick(tick))?;
-    }
-    Ok(())
+    Ok(Some((start, end, grid)))
 }
 
 fn sample_musical_grid(
     map: &TempoMap,
-    start: Tick,
-    end: Tick,
+    (start, end): (Tick, Tick),
     step: f64,
+    (mut index, last): (i64, i64),
     keys: &mut Vec<CurveKey>,
     sample: &mut impl FnMut(&mut Vec<CurveKey>, Tick) -> Result<()>,
 ) -> Result<()> {
-    const MAX_EXACT_INDEX: f64 = (1_u64 << 53) as f64;
-    let first = libm::ceil(map.tick_real_to_beat(start.into())? / step);
-    let last = libm::floor(map.tick_real_to_beat(end.into())? / step);
-    if !(first.abs() <= MAX_EXACT_INDEX && last.abs() <= MAX_EXACT_INDEX) {
-        return Err(CoreError::ArithmeticOverflow);
-    }
-    let (mut index, last) = (first as i64, last as i64);
     let tick_at = |index: i64| -> Result<Option<Tick>> {
         Ok(map.beat_to_tick_real(index as f64 * step)?.round_tick())
     };
-    reserve_samples(
-        keys,
-        (i128::from(last) - i128::from(index) + 1).min(end.diff_i128(start) - 1),
-    )?;
     let mut previous = start;
     while index <= last {
         let Some(tick) = tick_at(index)? else {
@@ -243,13 +328,6 @@ fn sample_musical_grid(
     Ok(())
 }
 
-fn reserve_samples(keys: &mut Vec<CurveKey>, interior_count: i128) -> Result<()> {
-    let additional =
-        usize::try_from(interior_count.max(0) + 1).map_err(|_| CoreError::ArithmeticOverflow)?;
-    keys.try_reserve_exact(additional)
-        .map_err(|_| CoreError::ArithmeticOverflow)
-}
-
 /// Plans one inclusive range replacement using the selected read view as the sample source.
 /// Exact boundary matches retain the outward handles of the committed curve.
 pub fn plan_bake_curve(
@@ -258,6 +336,7 @@ pub fn plan_bake_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     if !doc.curve_track(track)?.modifiers().is_empty() {
         return plan_bake_modifiers(doc, track, view, options);
     }
@@ -304,41 +383,57 @@ pub fn plan_bake_modifiers(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     let curve = doc.curve_track(track)?;
-    let mut delta = if curve.modifiers().is_empty() {
-        let Some(delta) = plan_bake_curve(doc, track, view, options)?.into_delta() else {
-            return Ok(EditOutcome::NoChange);
-        };
-        delta
-    } else {
-        let keys = bake_curve(doc, track, view, options)?;
-        let Some((first, last)) = keys.first().zip(keys.last()) else {
+    if curve.modifiers().is_empty() {
+        return plan_bake_curve(doc, track, view, options);
+    }
+    if options.modifier_policy == ModifierBakePolicy::RejectPartialRangeWithModifiers {
+        let samples = doc.resolve_curve_track(track, view)?.samples();
+        let range = options.range.or_else(|| {
+            samples
+                .times()
+                .first()
+                .copied()
+                .zip(samples.times().last().copied())
+        });
+        if let Some((lo, hi)) = range
+            && (curve.times().first().is_some_and(|&t| t < lo)
+                || curve.times().last().is_some_and(|&t| t > hi))
+        {
             return Err(CoreError::EditRejected(
-                "baking an empty modified curve needs a range",
+                "partial bake would clear track modifiers",
             ));
-        };
-        let bounds = (first.tick, last.tick);
-        let keys = match_ids(
-            curve,
-            key_range(curve, bounds),
-            keys,
-            options.preserve_key_ids,
-        );
-        EditDelta::new(
-            doc,
-            vec![EditOp::ReplaceCurveRange {
+        }
+    }
+    let keys = bake_curve(doc, track, view, options)?;
+    let Some((first, last)) = keys.first().zip(keys.last()) else {
+        return Err(CoreError::EditRejected(
+            "baking an empty modified curve needs a range",
+        ));
+    };
+    let bounds = (first.tick, last.tick);
+    let keys = match_ids(
+        curve,
+        key_range(curve, bounds),
+        keys,
+        options.preserve_key_ids,
+    );
+    Ok(EditOutcome::Changed(EditDelta::new(
+        doc,
+        vec![
+            EditOp::ReplaceCurveRange {
                 track,
                 min_tick: bounds.0,
                 max_tick: bounds.1,
                 keys,
-            }],
-        )
-    };
-    delta.forward_ops.push(EditOp::SetCurveModifiers {
-        track,
-        modifiers: Vec::new(),
-    });
-    Ok(EditOutcome::Changed(delta))
+            },
+            EditOp::SetCurveModifiers {
+                track,
+                modifiers: Vec::new(),
+            },
+        ],
+    )))
 }
 
 /// Plans a whole-track or subrange resample as one undoable edit.
@@ -348,6 +443,7 @@ pub fn plan_resample_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     plan_bake_curve(doc, track, view, options)
 }
 
@@ -698,6 +794,8 @@ fn fit_offsets(mut span: Span, samples: &[CurveKey], [out_dt, in_dt]: [f64; 2]) 
     fit
 }
 
+pub use plan_simplify_curve as plan_simplify_curve_bezier;
+
 /// Fits the selected committed keys and plans a single replacement. Bounds are inclusive.
 /// Every retained key keeps its ID. Pins outside the interval are already retained.
 pub fn plan_simplify_curve(
@@ -707,6 +805,7 @@ pub fn plan_simplify_curve(
     pinned: &[KeyId],
     options: SimplifyOptions,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     let curve = doc.curve_track(track)?;
     let range = selected_keys(curve, bounds)?;
     let mut indices = Vec::new();
@@ -983,6 +1082,7 @@ pub fn plan_smooth_curve(
     bounds: Option<(Tick, Tick)>,
     options: SmoothOptions,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     let curve = doc.curve_track(track)?;
     let mut keys = smooth_curve(curve, bounds, options)?;
     let mut differences = keys
@@ -1286,6 +1386,7 @@ pub fn plan_clean_redundant_keys(
     bounds: Option<(Tick, Tick)>,
     epsilon: f64,
 ) -> Result<EditOutcome> {
+    doc.ensure_track_editable(track)?;
     let curve = doc.curve_track(track)?;
     let range = selected_keys(curve, bounds)?;
     let keys = clean_redundant_keys(&read_keys(curve, range.clone()), epsilon)?;
@@ -1501,7 +1602,12 @@ mod tests {
             [EditOp::ReplaceCurveRange { .. }]
         ));
         let mut history = HistoryStack::default();
-        history.record(apply_delta(doc, &delta).unwrap(), "Process curve");
+        history
+            .record(
+                apply_delta(doc, &delta).unwrap().into_inner().unwrap(),
+                "Process curve",
+            )
+            .unwrap();
         let after = snapshot(doc, track);
         history.undo(doc).unwrap().unwrap();
         assert_eq!(snapshot(doc, track), before);
@@ -2133,7 +2239,12 @@ mod tests {
             vec![EditOp::SetCurveDefaultValue { track, value: 25.0 }],
         );
         let mut history = HistoryStack::default();
-        history.record(apply_delta(&mut doc, &delta).unwrap(), "Set default value");
+        history
+            .record(
+                apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap(),
+                "Set default value",
+            )
+            .unwrap();
         history.undo(&mut doc).unwrap().unwrap();
         let head = doc.history_head();
         let pin = doc.curve_track(track).unwrap().dense_to_key()[1];

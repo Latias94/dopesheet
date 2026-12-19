@@ -235,7 +235,7 @@ fn headless_imgui_context_renders_timeline_widget_and_curve_field() {
         },
         ..Viewport2D::default()
     };
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
     let mut widget = TimelineWidget::new();
     let mut curve_field = CurveField::new(DocId(8), CurvePreset::EaseInOut).unwrap();
 

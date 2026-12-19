@@ -1,4 +1,5 @@
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
@@ -8,13 +9,23 @@ use crate::id::{ClipId, LinkGroupId, TrackId};
 use crate::model::{Clip, TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange};
 
-use super::draft::{Draft, MarkerEdit, placement_clip, require_nonempty};
+use super::draft::{Draft, MarkerEdit, owner_of, placement_clip, require_nonempty, with_linked};
 use super::geometry::MotionKind;
 use super::{
-    ConstraintBlocker, EditFeasibility, EditPlan, MarkerRipplePolicy, PlanResult, RippleOptions,
+    ConstraintBlocker, EditFeasibility, MarkerRipplePolicy, PlanOutcome, PlanResult, RippleOptions,
     SpanningClipPolicy, SplitRecord,
 };
 
+fn validate_scope_track(doc: &TimelineDoc, track: TrackId) -> Result<()> {
+    match doc
+        .track(track)
+        .ok_or(CoreError::InvalidHandle("ripple track"))?
+        .kind()
+    {
+        TrackKind::Clip(_) | TrackKind::Marker(_) => Ok(()),
+        _ => Err(CoreError::TrackKindMismatch { track }),
+    }
+}
 type RightGroups = BTreeMap<LinkGroupId, Vec<ClipId>>;
 
 /// Computes the drag interval shared by the selected tracks, linked clips, and rippling markers.
@@ -38,10 +49,22 @@ pub fn plan_ripple(
     pivot: Tick,
     delta: i64,
     options: RippleOptions,
-) -> PlanResult<EditPlan> {
+) -> PlanResult<PlanOutcome> {
     if delta == 0 {
-        Scope::new(doc, tracks)?;
-        return Draft::new(doc).plan(0);
+        let scope = Scope::new(doc, tracks)?;
+        for &track in scope.selected.iter() {
+            doc.ensure_track_editable(track)?;
+        }
+        scope.visit_ripple_participants(
+            pivot,
+            options.spanning,
+            |_| {},
+            |id| doc.ensure_track_editable(owner_of(doc, id)?),
+        )?;
+        scope.visit_markers(pivot, None, options.markers, |track, _, _| {
+            doc.ensure_track_editable(track)
+        })?;
+        return Ok(PlanOutcome::NoChange);
     }
     ripple(doc, tracks, pivot, options)?.plan(delta)
 }
@@ -54,24 +77,19 @@ fn ripple<'a>(
 ) -> PlanResult<Draft<'a>> {
     let scope = Scope::new(doc, tracks)?;
     let mut draft = Draft::new(doc);
-    let mut seeds = BTreeSet::new();
-    for id in scope.selected_clips() {
-        let clip = draft.clip(id)?;
-        if clip.start >= pivot {
-            seeds.insert(id);
-        } else if clip.range()?.end() > pivot {
-            match options.spanning {
-                SpanningClipPolicy::Block => {
-                    draft.block(ConstraintBlocker::SpanningClipBlocked(id));
-                }
-                SpanningClipPolicy::ShiftDownstreamOnly => (),
-                SpanningClipPolicy::AutoSplit => {
-                    seeds.insert(id);
-                }
-            }
-        }
+    for &track in scope.selected.iter() {
+        draft.check_lock(track);
     }
-    let participants = scope.with_linked(seeds)?;
+    let mut participants = BTreeSet::new();
+    scope.visit_ripple_participants(
+        pivot,
+        options.spanning,
+        |id| draft.block(ConstraintBlocker::SpanningClipBlocked(id)),
+        |id| {
+            participants.insert(id);
+            Ok(())
+        },
+    )?;
     let mut split_groups = BTreeSet::new();
     for &id in &participants {
         let clip = draft.clip(id)?;
@@ -86,7 +104,7 @@ fn ripple<'a>(
     let mut right_groups = RightGroups::new();
     for id in participants {
         let clip = draft.clip(id)?;
-        let owner = scope.owner(id)?;
+        let owner = owner_of(doc, id)?;
         if spans(clip, pivot)? {
             if options.spanning == SpanningClipPolicy::AutoSplit {
                 split_clip(
@@ -122,7 +140,7 @@ pub fn check_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResul
 /// Splits linked members spanning `cut_tick`. Members outside the cut stay in the old group.
 /// Each left fragment keeps its original handle. All right fragments of a group share one new ID.
 /// Fragments preserve the unfolded source map, including the loop lap and direction at the cut.
-pub fn plan_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResult<EditPlan> {
+pub fn plan_split(doc: &TimelineDoc, clip: ClipId, cut_tick: Tick) -> PlanResult<PlanOutcome> {
     split(doc, clip, cut_tick)?.plan(0)
 }
 
@@ -134,18 +152,18 @@ fn split(doc: &TimelineDoc, id: ClipId, cut: Tick) -> PlanResult<Draft<'_>> {
     if !spans(clip, cut)? {
         return Err(ConstraintBlocker::MinClipDuration.into());
     }
-    let scope = Scope::new(doc, &[])?;
+
     let mut groups = RightGroups::new();
-    for member in scope.with_linked(BTreeSet::from([id]))? {
+    for member in with_linked(doc, [id])? {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
-            let owner = scope.owner(member)?;
+            let owner = owner_of(doc, member)?;
             let track = doc.clip_track(owner)?;
-            // A split at a transition boundary preserves the whole overlap. An interior
-            // split would subdivide its progress function and restart the crossfade.
+            // At the overlap start, equal starts could reverse the fade by ID order.
+            // Inside it, splitting would restart the progress function.
             for index in track.query_active_indices(cut) {
                 let other = draft.clip(track.clips()[index])?;
-                if other.id != member && other.start < cut {
+                if other.id != member && other.start <= cut {
                     return Err(ConstraintBlocker::SplitInsideTransition(member).into());
                 }
             }
@@ -169,7 +187,7 @@ pub fn check_overwrite(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanRe
 
 /// Replaces the destination interval on one track, preserving each unaffected source window.
 /// Linked peers on other tracks keep their placement and original group.
-pub fn plan_overwrite(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<EditPlan> {
+pub fn plan_overwrite(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<PlanOutcome> {
     overwrite(doc, track, clip)?.plan(0)
 }
 
@@ -203,7 +221,7 @@ pub fn check_insert(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResul
 
 /// Opens space on the destination track and its linked clips, splitting any clip at the pivot.
 /// Marker positions remain fixed.
-pub fn plan_insert(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<EditPlan> {
+pub fn plan_insert(doc: &TimelineDoc, track: TrackId, clip: &Clip) -> PlanResult<PlanOutcome> {
     let (draft, shift) = insert(doc, track, clip)?;
     draft.plan(shift)
 }
@@ -242,7 +260,7 @@ pub fn plan_ripple_delete(
     tracks: &[TrackId],
     range: TickRange,
     markers: MarkerRipplePolicy,
-) -> PlanResult<EditPlan> {
+) -> PlanResult<PlanOutcome> {
     let (draft, shift) = ripple_delete(doc, tracks, range, markers)?;
     draft.plan(shift)
 }
@@ -256,13 +274,16 @@ fn ripple_delete<'a>(
     require_nonempty(range)?;
     let scope = Scope::new(doc, tracks)?;
     let mut draft = Draft::new(doc);
+    for &track in scope.selected.iter() {
+        draft.check_lock(track);
+    }
     let mut seeds = BTreeSet::new();
     for id in scope.selected_clips() {
         if draft.clip(id)?.range()?.end() > range.start() {
             seeds.insert(id);
         }
     }
-    let participants = scope.with_linked(seeds)?;
+    let participants = with_linked(doc, seeds)?;
     let mut group_sides = BTreeMap::<LinkGroupId, (bool, bool, bool)>::new();
     for &id in &participants {
         let clip = draft.clip(id)?;
@@ -278,7 +299,7 @@ fn ripple_delete<'a>(
     for id in participants {
         let clip = draft.clip(id)?;
         let placement = clip.range()?;
-        let owner = scope.owner(id)?;
+        let owner = owner_of(doc, id)?;
         let (left, right, cuts_group) = clip
             .link_group
             .map_or((false, false, false), |group| group_sides[&group]);
@@ -418,37 +439,23 @@ fn finish_groups(draft: &mut Draft<'_>, right_groups: RightGroups) -> Result<()>
 
 struct Scope<'a> {
     doc: &'a TimelineDoc,
-    selected: BTreeSet<TrackId>,
-    owners: BTreeMap<ClipId, TrackId>,
+    selected: Cow<'a, [TrackId]>,
 }
 
 impl<'a> Scope<'a> {
-    fn new(doc: &'a TimelineDoc, tracks: &[TrackId]) -> Result<Self> {
-        let selected: BTreeSet<_> = tracks.iter().copied().collect();
-        for &track in &selected {
-            let entry = doc
-                .track(track)
-                .ok_or(CoreError::InvalidHandle("ripple track"))?;
-            if !matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_)) {
-                return Err(CoreError::TrackKindMismatch { track });
-            }
+    fn new(doc: &'a TimelineDoc, selected: &'a [TrackId]) -> Result<Self> {
+        let selected = if selected.windows(2).all(|w| w[0] < w[1]) {
+            Cow::Borrowed(selected)
+        } else {
+            let mut sorted = selected.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            Cow::Owned(sorted)
+        };
+        for &track in selected.iter() {
+            validate_scope_track(doc, track)?;
         }
-        let owners = doc
-            .tracks()
-            .filter_map(|(id, entry)| {
-                if let TrackKind::Clip(track) = entry.kind() {
-                    Some((id, track))
-                } else {
-                    None
-                }
-            })
-            .flat_map(|(owner, track)| track.clips().iter().map(move |&id| (id, owner)))
-            .collect();
-        Ok(Self {
-            doc,
-            selected,
-            owners,
-        })
+        Ok(Self { doc, selected })
     }
 
     fn selected_clips(&self) -> impl Iterator<Item = ClipId> + '_ {
@@ -458,30 +465,44 @@ impl<'a> Scope<'a> {
             .flat_map(|track| track.clips().iter().copied())
     }
 
-    fn owner(&self, clip: ClipId) -> Result<TrackId> {
-        self.owners
-            .get(&clip)
-            .copied()
-            .ok_or(CoreError::InvalidHandle("clip owner"))
-    }
-
-    fn with_linked(&self, mut seeds: BTreeSet<ClipId>) -> Result<BTreeSet<ClipId>> {
-        let mut groups = BTreeSet::new();
-        for &clip in &seeds {
-            let clip = self
-                .doc
-                .clip(clip)
-                .ok_or(CoreError::InvalidHandle("clip"))?;
-            groups.extend(clip.link_group);
+    fn visit_ripple_participants(
+        &self,
+        pivot: Tick,
+        spanning: SpanningClipPolicy,
+        mut blocked: impl FnMut(ClipId),
+        mut visit: impl FnMut(ClipId) -> Result<()>,
+    ) -> Result<()> {
+        let mut expanded = BTreeSet::new();
+        for id in self.selected_clips() {
+            let clip = self.doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+            if clip.start < pivot {
+                if clip.range()?.end() <= pivot {
+                    continue;
+                }
+                match spanning {
+                    SpanningClipPolicy::Block => {
+                        blocked(id);
+                        continue;
+                    }
+                    SpanningClipPolicy::ShiftDownstreamOnly => continue,
+                    SpanningClipPolicy::AutoSplit => (),
+                }
+            }
+            if let Some(group) = clip.link_group {
+                if expanded.insert(group) {
+                    let links = self
+                        .doc
+                        .link_group(group)
+                        .ok_or(CoreError::InvalidHandle("link group"))?;
+                    for &member in links.clips() {
+                        visit(member)?;
+                    }
+                }
+            } else {
+                visit(id)?;
+            }
         }
-        for group in groups {
-            let group = self
-                .doc
-                .link_group(group)
-                .ok_or(CoreError::InvalidHandle("link group"))?;
-            seeds.extend(group.clips());
-        }
-        Ok(seeds)
+        Ok(())
     }
 
     fn marker_motion(
@@ -491,16 +512,38 @@ impl<'a> Scope<'a> {
         cut: Option<TickRange>,
         policy: MarkerRipplePolicy,
     ) -> Result<()> {
+        self.visit_markers(pivot, cut, policy, |track, marker, remove| {
+            draft.marker(
+                track,
+                if remove {
+                    MarkerEdit::Remove(marker.clone())
+                } else {
+                    MarkerEdit::Shift(marker.clone())
+                },
+            );
+            Ok(())
+        })
+    }
+
+    fn visit_markers(
+        &self,
+        pivot: Tick,
+        cut: Option<TickRange>,
+        policy: MarkerRipplePolicy,
+        mut visit: impl FnMut(TrackId, &crate::model::Marker, bool) -> Result<()>,
+    ) -> Result<()> {
         if policy == MarkerRipplePolicy::Fixed {
             return Ok(());
         }
         for (id, entry) in self.doc.tracks() {
-            if policy == MarkerRipplePolicy::RippleWithTrack && !self.selected.contains(&id) {
-                continue;
-            }
             let TrackKind::Marker(markers) = entry.kind() else {
                 continue;
             };
+            if policy == MarkerRipplePolicy::RippleWithTrack
+                && self.selected.binary_search(&id).is_err()
+            {
+                continue;
+            }
             for &marker in markers.markers() {
                 let marker = self
                     .doc
@@ -508,9 +551,9 @@ impl<'a> Scope<'a> {
                     .ok_or(CoreError::InvalidHandle("marker"))?;
                 let start = marker.range.start();
                 if cut.is_some_and(|cut| cut.contains(start)) {
-                    draft.marker(id, MarkerEdit::Remove(marker.clone()));
+                    visit(id, marker, true)?;
                 } else if start >= pivot {
-                    draft.marker(id, MarkerEdit::Shift(marker.clone()));
+                    visit(id, marker, false)?;
                 }
             }
         }

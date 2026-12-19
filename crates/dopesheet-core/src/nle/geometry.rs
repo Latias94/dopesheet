@@ -407,17 +407,52 @@ impl<'a> PreparedTrack<'a> {
 
     /// Returns boundary crossing events only if this track can change source-handle
     /// or overlap geometry between integer deltas not already solved analytically.
-    pub fn events(&self) -> Option<BoundaryEvents> {
-        if self.mode == TrackEvalMode::RigidAnalytical {
-            return None;
+    pub fn collect_events(&self, out: &mut Vec<BoundaryEvents>) {
+        match self.mode {
+            TrackEvalMode::RigidAnalytical => return,
+            TrackEvalMode::RigidWithHandles => {
+                // Depth is already bounded analytically. Only a sensitive endpoint
+                // (including Slip) can invalidate a source window at a crossing.
+                let sensitive = |indices: &[usize]| {
+                    indices
+                        .iter()
+                        .flat_map(|&i| {
+                            let m = self.clips[i].motion;
+                            [i128::from(m.clip.start.0), m.end_at_zero()]
+                        })
+                        .collect()
+                };
+                if !self.handle_sensitive_stationary.is_empty() {
+                    BoundaryEvents::add(
+                        out,
+                        sensitive(&self.handle_sensitive_stationary),
+                        self.rigid_sorted
+                            .iter()
+                            .flat_map(|item| [item.start, item.end])
+                            .collect(),
+                    );
+                }
+                if !self.handle_sensitive_rigid.is_empty() {
+                    BoundaryEvents::add(
+                        out,
+                        self.stationary_sorted
+                            .iter()
+                            .flat_map(|item| [item.start, item.end])
+                            .collect(),
+                        sensitive(&self.handle_sensitive_rigid),
+                    );
+                }
+                return;
+            }
+            TrackEvalMode::LocalDynamic | TrackEvalMode::FullMerge => {}
         }
         let mut fixed = Vec::new();
         let mut moving = Vec::new();
         for entry in &self.clips {
-            let motion = entry.motion;
+            let m = entry.motion;
             for (value, moves) in [
-                (i128::from(motion.clip.start.0), motion.moves_start()),
-                (motion.end_at_zero(), motion.moves_end()),
+                (i128::from(m.clip.start.0), m.moves_start()),
+                (m.end_at_zero(), m.moves_end()),
             ] {
                 if moves {
                     moving.push(value);
@@ -426,14 +461,7 @@ impl<'a> PreparedTrack<'a> {
                 }
             }
         }
-        fixed.sort_unstable();
-        fixed.dedup();
-        moving.sort_unstable();
-        moving.dedup();
-        if fixed.is_empty() || moving.is_empty() {
-            return None;
-        }
-        Some(BoundaryEvents { fixed, moving })
+        BoundaryEvents::add(out, fixed, moving);
     }
 
     pub fn validate_span(
@@ -1014,6 +1042,29 @@ pub(super) struct BoundaryEvents {
 }
 
 impl BoundaryEvents {
+    #[cfg(test)]
+    pub(super) fn probe_width(&self) -> usize {
+        self.moving.len()
+    }
+
+    fn add(out: &mut Vec<Self>, mut fixed: Vec<i128>, mut moving: Vec<i128>) {
+        if fixed.is_empty() || moving.is_empty() {
+            return;
+        }
+        // Preserve fixed - moving while scanning only the smaller set per probe.
+        if fixed.len() < moving.len() {
+            core::mem::swap(&mut fixed, &mut moving);
+            for x in fixed.iter_mut().chain(&mut moving) {
+                *x = -*x;
+            }
+        }
+        for side in [&mut fixed, &mut moving] {
+            side.sort_unstable();
+            side.dedup();
+        }
+        out.push(Self { fixed, moving });
+    }
+
     pub fn cell_end(&self, delta: i64, direction: i64, limit: i64) -> i64 {
         let mut end = i128::from(limit);
         for &moving in &self.moving {

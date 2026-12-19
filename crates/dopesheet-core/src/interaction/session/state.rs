@@ -1,0 +1,252 @@
+//! Constant-size observations of public pane state, including in-place collection edits.
+use super::{
+    ClipId, DocumentStamp, Gesture, InputOutcome, KeyId, LeaseId, PlayState, ReadView,
+    RetimeCageBounds, RipplePreviewMode, SelectionRectPx, SnapGuide, TickRange, TickReal,
+    TimelineDoc, TimelineSession, TrackId, Viewport2D,
+};
+use crate::view::ViewRevisions;
+use core::{
+    cell::Cell,
+    ops::{Deref, DerefMut},
+    sync::atomic::AtomicU64,
+};
+
+pub(super) fn token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    crate::id::next_identity(&NEXT).expect("view identities exhausted")
+}
+
+/// A public collection that invalidates cached projections on mutable access. Dereferences
+/// to its contents. Assign through the dereference to replace the entire collection.
+#[derive(Debug)]
+pub struct Tracked<T> {
+    pub(super) value: T,
+    pub(super) version: u64,
+}
+
+impl<T> From<T> for Tracked<T> {
+    fn from(value: T) -> Self {
+        Self {
+            value,
+            version: token(),
+        }
+    }
+}
+
+impl<T: Default> Default for Tracked<T> {
+    fn default() -> Self {
+        Self::from(T::default())
+    }
+}
+
+impl<T> Deref for Tracked<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.version = token();
+        &mut self.value
+    }
+}
+
+impl<T: PartialEq<U>, U> PartialEq<U> for Tracked<T> {
+    fn eq(&self, other: &U) -> bool {
+        self.value == *other
+    }
+}
+
+impl<T> Tracked<T> {
+    pub(super) fn update(&mut self, edit: impl FnOnce(&mut T) -> bool) -> bool {
+        let changed = edit(&mut self.value);
+        if changed {
+            self.version = token();
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverlayState {
+    hover_key: Option<(TrackId, KeyId)>,
+    hover_clip: Option<ClipId>,
+    guide: Option<SnapGuide>,
+    rect: Option<SelectionRectPx>,
+    cage: Option<RetimeCageBounds>,
+    loop_range: Option<TickRange>,
+    locks: Option<LeaseId>,
+    placements: Option<(u64, i64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewState {
+    viewport: Viewport2D,
+    visibility: (u64, u64, Option<u64>),
+    selection: u64,
+    playhead: TickReal,
+    overlay: OverlayState,
+    read_view: ReadView,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Observed(Cell<Option<(ViewState, ViewRevisions)>>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CageDependencies {
+    stamp: DocumentStamp,
+    preview: Option<u64>,
+    view: ReadView,
+    viewport: Viewport2D,
+    selection: u64,
+    visibility: (u64, u64, Option<u64>),
+    enabled: bool,
+}
+
+impl TimelineSession {
+    fn visibility_versions(&self) -> (u64, u64, Option<u64>) {
+        let baseline = (self.track_filter.selected_only
+            && matches!(self.gesture, Some(Gesture::Marquee(_))))
+        .then_some(self.gesture_token);
+        (
+            self.collapsed_tracks.version,
+            self.track_filter.version,
+            baseline,
+        )
+    }
+    pub(super) fn cage_dependencies(&self, doc: &TimelineDoc) -> CageDependencies {
+        let view = self.read_view();
+        CageDependencies {
+            stamp: doc.stamp(),
+            preview: (view != ReadView::Committed).then(|| doc.preview_seq()),
+            view,
+            viewport: self.viewport,
+            selection: self.selection.version,
+            visibility: self.visibility_versions(),
+            enabled: self.retime_cage_enabled,
+        }
+    }
+
+    fn view_state(&self) -> ViewState {
+        let locks = match &self.gesture {
+            Some(Gesture::Curve(drag))
+                if drag.extremum_lock.is_some() || !drag.track_extremum_locks.is_empty() =>
+            {
+                Some(drag.lease)
+            }
+            _ => None,
+        };
+        let placements = match &self.gesture {
+            Some(Gesture::Clip { drag, .. })
+                if !drag.placements.is_empty()
+                    || (drag.mode == RipplePreviewMode::LiveReflow
+                        && !drag.marker_placements.is_empty()) =>
+            {
+                Some((self.gesture_token, drag.delta))
+            }
+            _ => None,
+        };
+        ViewState {
+            viewport: self.viewport,
+            visibility: self.visibility_versions(),
+            selection: self.selection.version,
+            playhead: self.playback.playhead,
+            read_view: self.read_view(),
+            overlay: OverlayState {
+                hover_key: self.hovered_key,
+                hover_clip: self.hovered_clip,
+                guide: self.guide,
+                rect: self.selection_rect,
+                cage: self.cage.get(),
+                loop_range: self.playback.loop_mode.range(),
+                locks,
+                placements,
+            },
+        }
+    }
+
+    /// Monotonic per-layer invalidations since construction. Direct public field edits are
+    /// observed here as well, without scanning selection contents or the track tree.
+    pub fn revisions(&self) -> ViewRevisions {
+        let next = self.view_state();
+        let (old, mut rev) = self
+            .observed
+            .0
+            .get()
+            .unwrap_or((next, ViewRevisions::default()));
+        let bump = |v: &mut u64, changed: bool| {
+            if changed {
+                *v = v.checked_add(1).expect("view revision exhausted");
+            }
+        };
+        bump(&mut rev.viewport, old.viewport != next.viewport);
+        bump(
+            &mut rev.visibility,
+            old.visibility != next.visibility
+                || (self.track_filter.selected_only && old.selection != next.selection),
+        );
+        bump(&mut rev.selection, old.selection != next.selection);
+        bump(&mut rev.playhead, old.playhead != next.playhead);
+        bump(
+            &mut rev.overlay,
+            old.overlay != next.overlay || old.read_view != next.read_view,
+        );
+        self.observed.0.set(Some((next, rev)));
+        rev
+    }
+    pub(crate) fn projection_dependencies(&self) -> ViewState {
+        ViewState {
+            playhead: TickReal::ZERO,
+            ..self.view_state()
+        }
+    }
+    pub(crate) fn runtime_token(&self) -> u64 {
+        self.runtime_token
+    }
+}
+
+pub(super) struct BeforeInput {
+    view: ViewState,
+    head: crate::HistoryHeadId,
+    preview: Option<(crate::id::LeaseId, u64)>,
+    state: PlayState,
+    loop_mode: crate::interaction::LoopMode,
+}
+
+impl BeforeInput {
+    pub(super) fn capture(session: &TimelineSession, doc: &TimelineDoc) -> Self {
+        session.revisions();
+        Self {
+            view: session.view_state(),
+            head: doc.history_head(),
+            preview: doc.active_preview_stamp(),
+            state: session.playback.state,
+            loop_mode: session.playback.loop_mode,
+        }
+    }
+    pub(super) fn finish(
+        self,
+        session: &TimelineSession,
+        doc: &TimelineDoc,
+        out: &mut InputOutcome,
+    ) {
+        let after = session.view_state();
+        session.revisions();
+        out.captured_button = session.captured_button();
+        out.changes.or_assign(crate::interaction::InputChanges {
+            document_changed: self.head != doc.history_head(),
+            selection_changed: self.view.selection != after.selection,
+            playhead_changed: self.view.playhead != after.playhead,
+            playback_changed: self.state != session.playback.state
+                || self.loop_mode != session.playback.loop_mode,
+            viewport_changed: self.view.viewport != after.viewport,
+            visibility_changed: self.view.visibility != after.visibility
+                || (session.track_filter.selected_only && self.view.selection != after.selection),
+            preview_changed: self.preview != doc.active_preview_stamp(),
+            overlay_changed: self.view.overlay != after.overlay,
+        });
+        out.needs_redraw |= !out.changes.is_empty();
+    }
+}

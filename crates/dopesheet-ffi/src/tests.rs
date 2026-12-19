@@ -152,3 +152,41 @@ fn range_checks_reject_byte_length_and_end_address_overflow() {
         DS_STATUS_INVALID_ARGUMENT,
     );
 }
+
+#[test]
+fn archive_reload_rejects_previous_runtime_identity_with_stale_status() {
+    let original = DsDoc(TimelineDoc::new(DocId(37)));
+    let bytes = encode_doc(&original.0).unwrap();
+    let loaded = DsDoc(decode_doc_with_limits(&bytes, DecodeLimits::default()).unwrap());
+    assert_eq!(original.0.doc_id(), loaded.0.doc_id());
+    assert_eq!(original.0.history_head(), loaded.0.history_head());
+    assert_eq!(
+        error::status(|| loaded
+            .0
+            .validate_stamp(original.0.stamp())
+            .map_err(Error::from)),
+        DS_STATUS_STALE_DOCUMENT
+    );
+    ds_clear_last_error();
+}
+
+#[test]
+fn c_decode_budgets_preserve_zero_and_wide_work_limits() {
+    let limits = DsDecodeLimits {
+        max_input_bytes: 0,
+        max_tracks: 1,
+        max_total_keys: 2,
+        max_total_clips: 3,
+        max_total_markers: 4,
+        max_modifiers_per_track: 5,
+        max_string_bytes: 6,
+        max_peak_memory_bytes: 7,
+        max_validation_work_units: u64::from(u32::MAX) + 1,
+    };
+    let core = DecodeLimits::from(limits);
+    assert_eq!(
+        core.max_validation_work_units,
+        limits.max_validation_work_units
+    );
+    assert_eq!(core.intersect(DecodeLimits::default()).max_input_bytes, 0);
+}

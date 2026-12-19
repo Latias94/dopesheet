@@ -1,11 +1,9 @@
 use dopesheet::curve::{Interpolation, KeyTangent, TangentMode};
 use dopesheet::error::Result;
+use dopesheet::interaction::plan_replace_curve_keys;
 use dopesheet::model::{CurveKey, CurveTrack, TrackKind};
 use dopesheet::nle::PlanResult;
-use dopesheet::transaction::{EditDelta, EditOp};
-use dopesheet::view::{
-    TimelineViewSnapshot, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode, build_view_snapshot,
-};
+use dopesheet::view::{TimelineViewSnapshot, ViewOverlayInput, Viewport2D, build_view_snapshot};
 use dopesheet::{DocId, DopesheetWorkspace, FLICKS_PER_SECOND, Tick, TrackId};
 use egui::{Id, Rect, Sense, Ui, Vec2, Window, vec2};
 
@@ -97,8 +95,8 @@ impl CurveField {
             .iter()
             .filter_map(|&id| curve.key(id))
             .collect();
-        let viewport = curve_viewport(&curve);
-        let mut workspace = DopesheetWorkspace::new(doc_id, viewport);
+        let viewport = Viewport2D::for_curve_field(&curve)?;
+        let mut workspace = DopesheetWorkspace::try_new(doc_id, viewport)?;
         workspace.session_mut().snap_config.enabled_time = false;
         workspace.session_mut().snap_config.enabled_value = false;
         let track = workspace
@@ -131,28 +129,9 @@ impl CurveField {
         } else {
             &keys
         };
-        let curve = self.curve()?;
-        if !curve
-            .dense_to_key()
-            .iter()
-            .filter_map(|&key| curve.key(key))
-            .eq(keys.iter().copied())
-        {
-            let ops = curve
-                .dense_to_key()
-                .iter()
-                .map(|&id| EditOp::RemoveCurveKey {
-                    track: self.track,
-                    id,
-                })
-                .chain(keys.iter().map(|&key| EditOp::InsertCurveKey {
-                    track: self.track,
-                    key,
-                }))
-                .collect();
-            let delta = EditDelta::new(self.workspace.doc(), ops);
-            self.workspace.apply_edit(&delta, "Curve preset")?;
-        }
+
+        let plan = plan_replace_curve_keys(self.workspace.doc(), self.track, keys)?;
+        self.workspace.apply_outcome(plan, "Curve preset")?;
         self.fit_curve()?;
         Ok(())
     }
@@ -187,7 +166,7 @@ impl CurveField {
         }
         let changed = self.workspace.doc().history_head() != head;
         if changed {
-            self.preview_viewport = curve_viewport(self.curve()?);
+            self.preview_viewport = Viewport2D::for_curve_field(self.curve()?)?;
         }
         self.draw_preview(ui, rect, hovered, &config.theme)?;
         Ok(changed)
@@ -265,7 +244,7 @@ impl CurveField {
     }
 
     fn fit_curve(&mut self) -> Result<()> {
-        self.preview_viewport = curve_viewport(self.curve()?);
+        self.preview_viewport = Viewport2D::for_curve_field(self.curve()?)?;
         self.workspace.session_mut().viewport = self.preview_viewport;
         Ok(())
     }
@@ -325,23 +304,26 @@ impl CurveField {
     }
 }
 
-fn curve_viewport(curve: &CurveTrack) -> Viewport2D {
-    let min_tick = curve.times().first().copied().unwrap_or(START);
-    let max_tick = curve.times().last().copied().unwrap_or(END);
-    let (min, max) = curve
-        .values()
-        .iter()
-        .fold((0.0_f64, 1.0_f64), |(min, max), &value| {
-            (min.min(value), max.max(value))
-        });
-    Viewport2D {
-        time_min: min_tick.into(),
-        time_spanned: (max_tick.diff_i128(min_tick) as f64).max(1.0),
-        value_min: min - 0.15,
-        value_max: max + 0.32,
-        mode: ViewMode::GraphEditor {
-            y_mode: YAxisMode::Raw,
-        },
-        ..Viewport2D::default()
+#[test]
+fn extreme_field_bounds_are_fallible_and_keep_endpoint_keys_visible() {
+    let open = |points: &[(Tick, f64)]| {
+        let mut curve = CurveTrack::default();
+        for &(tick, value) in points {
+            curve
+                .insert_key(CurveKey::new(tick, value, KeyTangent::default()))
+                .unwrap();
+        }
+        CurveField::from_curve(DocId(55), curve)
+    };
+    for tick in [Tick::MIN, Tick::MAX] {
+        for value in [-f64::MAX, f64::MAX] {
+            let field = open(&[(tick, value)]).unwrap();
+            let viewport = field.preview_viewport;
+            assert!(
+                viewport.time_min <= tick.into() && viewport.time_max().unwrap() >= tick.into()
+            );
+        }
     }
+    assert!(open(&[(Tick::MIN, 0.), (Tick::MAX, 1.)]).is_err());
+    assert!(open(&[(Tick(0), -f64::MAX), (Tick(1), f64::MAX)]).is_err());
 }

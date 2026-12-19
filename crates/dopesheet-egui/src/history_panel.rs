@@ -1,9 +1,9 @@
 use dopesheet::error::{CoreError, Result};
-use dopesheet::{DopesheetWorkspace, MultiViewHost, TimelinePaneView};
+use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
 use egui::{PointerButton, Response, RichText, ScrollArea, Ui};
 
-use crate::DocumentStamp;
-use crate::widget::EditTarget;
+use dopesheet::DocumentStamp;
+use dopesheet::TimelineEditor;
 
 #[derive(Clone, Copy, Debug)]
 struct Jump {
@@ -25,7 +25,7 @@ impl TimelineHistoryPanel {
 
     /// Shows the retained history, returning whether a jump published any steps.
     pub fn show(&mut self, ui: &mut Ui, workspace: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_target(ui, &mut EditTarget::Single(workspace))
+        self.show_target(ui, &mut TimelineEditor::Workspace(workspace))
     }
 
     /// Shows the shared history and synchronizes the originating pane after a jump.
@@ -33,9 +33,9 @@ impl TimelineHistoryPanel {
         &mut self,
         ui: &mut Ui,
         host: &mut MultiViewHost,
-        pane: &mut TimelinePaneView,
+        pane: SessionId,
     ) -> Result<bool> {
-        self.show_target(ui, &mut EditTarget::Pane { host, pane })
+        self.show_target(ui, &mut host.editor(pane)?)
     }
 
     /// Applies a deferred click from the most recently rendered history list.
@@ -44,24 +44,26 @@ impl TimelineHistoryPanel {
         let stamp = self
             .rendered
             .ok_or(CoreError::EditRejected("history has not been rendered"))?;
-        EditTarget::Single(workspace).jump_history(stamp, position)
+        workspace.doc().validate_stamp(stamp)?;
+        Ok(workspace.jump_history(stamp, position)?.is_some())
     }
 
     /// Applies a deferred history click to a controlled host.
     pub fn jump_to_pane(
         &self,
         host: &mut MultiViewHost,
-        pane: &mut TimelinePaneView,
+        pane: SessionId,
         position: usize,
     ) -> Result<bool> {
         let stamp = self
             .rendered
             .ok_or(CoreError::EditRejected("history has not been rendered"))?;
-        EditTarget::Pane { host, pane }.jump_history(stamp, position)
+        host.doc().validate_stamp(stamp)?;
+        Ok(host.editor(pane)?.jump_history(stamp, position)?.is_some())
     }
 
-    fn show_target(&mut self, ui: &mut Ui, target: &mut EditTarget<'_>) -> Result<bool> {
-        let stamp = DocumentStamp::capture(target.doc());
+    fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
+        let stamp = target.doc().stamp();
         // Pointer and keyboard input refer to the list displayed in the previous pass.
         let rendered_stamp = self.rendered.unwrap_or(stamp);
         let current = target.history().current_position();
@@ -72,43 +74,50 @@ impl TimelineHistoryPanel {
             self.pressed = None;
         }
         ui.heading("History");
-        ui.push_id(("history", stamp.instance, target.session().id()), |ui| {
-            ScrollArea::vertical()
-                .max_height(176.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (position, label, applied) in std::iter::once((0, "Start of history", true))
-                        .chain(
-                            entries
-                                .iter()
-                                .map(|entry| (entry.position, entry.label, entry.applied)),
-                        )
-                    {
-                        let text = RichText::new(label);
-                        let text = if applied { text } else { text.weak() };
-                        let response = ui
-                            .push_id(position, |ui| {
-                                ui.selectable_label(position == current, text)
-                            })
-                            .inner;
-                        if pressed && response.contains_pointer() {
-                            self.pressed = Some(Jump {
-                                stamp: rendered_stamp,
-                                position,
-                            });
+        ui.push_id(
+            ("history", stamp.instance_id, target.session().id()),
+            |ui| {
+                if target.edit_policy() == dopesheet::interaction::EditPolicy::ReadOnly {
+                    ui.disable();
+                }
+                ScrollArea::vertical()
+                    .max_height(176.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (position, label, applied) in
+                            std::iter::once((0, "Start of history", true)).chain(
+                                entries
+                                    .iter()
+                                    .map(|entry| (entry.position, entry.label, entry.applied)),
+                            )
+                        {
+                            let text = RichText::new(label);
+                            let text = if applied { text } else { text.weak() };
+                            let response = ui
+                                .push_id(position, |ui| {
+                                    ui.selectable_label(position == current, text)
+                                })
+                                .inner;
+                            if pressed && response.contains_pointer() {
+                                self.pressed = Some(Jump {
+                                    stamp: rendered_stamp,
+                                    position,
+                                });
+                            }
+                            if response.clicked() {
+                                jump = Some(self.click(&response, rendered_stamp, position));
+                            }
                         }
-                        if response.clicked() {
-                            jump = Some(self.click(&response, rendered_stamp, position));
-                        }
-                    }
-                });
-        });
+                    });
+            },
+        );
         self.rendered = Some(stamp);
         if !ui.input(|input| input.pointer.primary_down()) {
             self.pressed = None;
         }
         if let Some(jump) = jump {
-            target.jump_history(jump.stamp, jump.position)
+            target.doc().validate_stamp(jump.stamp)?;
+            Ok(target.jump_history(jump.stamp, jump.position)?.is_some())
         } else {
             Ok(false)
         }

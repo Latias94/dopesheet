@@ -1,10 +1,11 @@
 //! A view's complete input state. The host can own publication and history.
 
 use alloc::{vec, vec::Vec};
+use core::cell::Cell;
 
 use crate::curve::TangentMode;
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, DocId, HistoryHeadId, KeyId, LeaseId, MarkerId, SessionId, TrackId};
+use crate::id::{ClipId, DocumentStamp, KeyId, LeaseId, MarkerId, SessionId, TrackId};
 use crate::model::preview::{CommitProposal, EPHEMERAL_KEY, KeyCollisionPolicy, ReadView};
 use crate::model::{TimelineDoc, TrackKind};
 use crate::nle::{
@@ -12,8 +13,7 @@ use crate::nle::{
 };
 use crate::time::{Tick, TickRange, TickReal};
 use crate::transaction::{
-    ApplyReceipt, EditDelta, EditOp, HistoryStack, apply_delta, check_stamp,
-    delta_from_commit_proposal,
+    ApplyReceipt, EditDelta, EditOp, HistoryStack, apply_delta, delta_from_commit_proposal,
 };
 use crate::view::{
     RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility,
@@ -22,19 +22,25 @@ use crate::view::{
 
 pub use crate::view::TrackFilter;
 
-use super::clip_gesture::{ClipAction, ClipDrag, MoveClips};
+use super::clip_gesture::{ClipAction, ClipDrag};
 use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
 use super::geometry::{
-    Geometry, Point, editable, in_pane, locked, rounded_delta, selection_rect, shifted_time,
+    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
 };
 use super::hit::{CageHandle, ClipEdge, HitRadii, HitTarget, HitTest};
 use super::input::{
     CursorHint, InputOutcome, LeaseEvent, Modifiers, PointerButton, TimelineInput, TimelineKey,
 };
+use super::input::{
+    EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, ShiftClickBehavior,
+};
 use super::playback::{PlayState, PlaybackController};
-use super::selection::{Marquee, SelectionSet};
+use super::selection::{Marquee, SelectionIntent, SelectionScope, SelectionSet};
+pub(crate) mod state;
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
 use super::soft_select::SoftSelectionConfig;
+pub use state::Tracked;
+use state::{BeforeInput, CageDependencies, Observed};
 
 /// Independent interaction state for one view. The host assigns a unique session ID and
 /// passes the same document on each call. All positions are local to the timeline canvas.
@@ -43,24 +49,32 @@ pub struct TimelineSession {
     id: SessionId,
     pub viewport: Viewport2D,
     pub playback: PlaybackController,
-    pub selection: SelectionSet,
-    pub collapsed_tracks: Vec<TrackId>,
-    pub track_filter: TrackFilter,
+    pub selection: Tracked<SelectionSet>,
+    pub collapsed_tracks: Tracked<Vec<TrackId>>,
+    pub track_filter: Tracked<TrackFilter>,
     pub snap_config: SnapConfig,
     pub hit_radii: HitRadii,
     pub ripple_options: RippleOptions,
     /// Additional clip or marker tracks that participate in a ripple drag.
-    pub ripple_tracks: Vec<TrackId>,
+    pub ripple_tracks: Tracked<Vec<TrackId>>,
+    checked_ripple_tracks: u64,
     pub key_collision_policy: KeyCollisionPolicy,
     pub soft_selection: SoftSelectionConfig,
     pub retime_cage_enabled: bool,
     pub follow_active_preview: bool,
-    binding: Option<(DocId, HistoryHeadId)>,
+    pub shift_click_behavior: ShiftClickBehavior,
+    pub frame_key_behavior: FrameKeyBehavior,
+    policy: EditPolicy,
+    runtime_token: u64,
+    gesture_token: u64,
+    observed: Observed,
+    cage_dependencies: Cell<Option<CageDependencies>>,
+    binding: Option<DocumentStamp>,
     gesture: Option<Gesture>,
     snap: SnapEngine,
     guide: Option<SnapGuide>,
     selection_rect: Option<SelectionRectPx>,
-    cage: Option<RetimeCageBounds>,
+    cage: Cell<Option<RetimeCageBounds>>,
     hovered_key: Option<(TrackId, KeyId)>,
     hovered_clip: Option<ClipId>,
     last_pointer: Option<Point>,
@@ -85,35 +99,123 @@ enum Gesture {
 
 impl TimelineSession {
     pub fn new(id: SessionId, viewport: Viewport2D) -> Self {
-        Self {
+        let session = Self {
             id,
             viewport,
             playback: PlaybackController::default(),
-            selection: SelectionSet::default(),
-            collapsed_tracks: Vec::new(),
-            track_filter: TrackFilter::default(),
+            selection: Tracked::default(),
+            collapsed_tracks: Tracked::default(),
+            track_filter: Tracked::default(),
             snap_config: SnapConfig::default(),
             hit_radii: HitRadii::default(),
             ripple_options: RippleOptions::default(),
-            ripple_tracks: Vec::new(),
+            ripple_tracks: Tracked::default(),
+            checked_ripple_tracks: 0,
             key_collision_policy: KeyCollisionPolicy::default(),
             soft_selection: SoftSelectionConfig::default(),
             retime_cage_enabled: false,
             follow_active_preview: false,
+            shift_click_behavior: ShiftClickBehavior::default(),
+            frame_key_behavior: FrameKeyBehavior::default(),
+            policy: EditPolicy::default(),
+            runtime_token: state::token(),
+            gesture_token: 0,
+            observed: Observed::default(),
+            cage_dependencies: Cell::new(None),
             binding: None,
             gesture: None,
             snap: SnapEngine::new(),
             guide: None,
             selection_rect: None,
-            cage: None,
+            cage: Cell::new(None),
             hovered_key: None,
             hovered_clip: None,
             last_pointer: None,
-        }
+        };
+        session.revisions();
+        session
     }
 
     pub const fn id(&self) -> SessionId {
         self.id
+    }
+
+    pub fn edit_policy(&self) -> EditPolicy {
+        self.policy
+    }
+
+    /// Switching to read-only preserves navigation and selection gestures. Only a
+    /// local mutation gesture is cancelled, even when a peer owns the preview.
+    pub fn set_edit_policy(
+        &mut self,
+        doc: &mut TimelineDoc,
+        policy: EditPolicy,
+    ) -> Result<GestureCancellation> {
+        self.check_document(doc)?;
+        let mut result = GestureCancellation::default();
+        if policy == EditPolicy::ReadOnly && self.has_active_mutation() {
+            result = self.cancel_gesture(doc)?;
+        }
+        self.policy = policy;
+        Ok(result)
+    }
+
+    pub fn active_gesture(&self) -> Option<GestureKind> {
+        Some(match self.gesture.as_ref()? {
+            Gesture::Scrub => GestureKind::Scrub,
+            Gesture::Pan => GestureKind::Pan,
+            Gesture::Marquee(_) => GestureKind::Marquee,
+            Gesture::Breakdown { .. } => GestureKind::Breakdown,
+            Gesture::Curve(drag) => match drag.action {
+                CurveAction::Move { .. } => GestureKind::MoveKeys,
+                CurveAction::Tangent { .. } => GestureKind::Tangent,
+                CurveAction::Cage { .. } => GestureKind::RetimeCage,
+            },
+            Gesture::Clip { drag, .. } => match drag.action {
+                ClipAction::Move(_) => GestureKind::MoveClips,
+                ClipAction::Trim(..) => GestureKind::Trim,
+                ClipAction::Roll { .. } => GestureKind::Roll,
+                ClipAction::Ripple { .. } => GestureKind::Ripple,
+            },
+        })
+    }
+
+    pub fn has_active_mutation(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(Gesture::Curve(_) | Gesture::Clip { .. } | Gesture::Breakdown { .. })
+        )
+    }
+
+    pub fn captured_button(&self) -> Option<PointerButton> {
+        match self.gesture {
+            Some(Gesture::Pan) => Some(PointerButton::Middle),
+            None | Some(Gesture::Breakdown { .. }) => None,
+            _ => Some(PointerButton::Primary),
+        }
+    }
+
+    fn intent(&self, modifiers: Modifiers) -> SelectionIntent {
+        if modifiers.toggle()
+            || (modifiers.shift && self.shift_click_behavior == ShiftClickBehavior::Toggle)
+        {
+            SelectionIntent::Toggle
+        } else if modifiers.shift {
+            SelectionIntent::Extend
+        } else {
+            SelectionIntent::Replace
+        }
+    }
+
+    fn choose(&mut self, picked: SelectionSet, intent: SelectionIntent) {
+        self.selection.update(|set| set.choose(picked, intent));
+    }
+
+    fn require_editable(&self) -> Result<()> {
+        if self.policy == EditPolicy::ReadOnly {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
+        Ok(())
     }
 
     /// Call [`Self::sync_document`] after an external document edit before building a snapshot.
@@ -136,14 +238,15 @@ impl TimelineSession {
         at_tick: Tick,
         tangent_mode: Option<TangentMode>,
     ) -> Result<LeaseId> {
+        self.require_editable()?;
         self.sync_document(doc)?;
         if self.gesture.is_some() {
             return Err(CoreError::EditRejected(
                 "session already has an active gesture",
             ));
         }
-        if tracks.iter().any(|&track| locked(doc, track).is_some()) {
-            return Err(CoreError::EditRejected("breakdown track is locked"));
+        for &track in tracks {
+            doc.ensure_track_editable(track)?;
         }
         let lease = doc.begin_breakdown_lease(self.id, tracks, at_tick, tangent_mode)?;
         self.gesture = Some(Gesture::Breakdown {
@@ -266,7 +369,7 @@ impl TimelineSession {
             loop_range: self.playback.loop_mode.range(),
             snap_guides: self.guide.as_slice(),
             selection_rect: self.selection_rect,
-            retime_cage: self.cage,
+            retime_cage: self.cage.get(),
             ripple_ghosts,
             live_reflow_clips,
             live_reflow_clip_data,
@@ -307,23 +410,28 @@ impl TimelineSession {
     }
 
     pub fn hit_test(&self, doc: &TimelineDoc, pointer_px: Point) -> HitTarget {
-        self.oracle(doc).hit_test(pointer_px)
+        self.refresh_cage(doc);
+        self.oracle(doc, true).hit_test(pointer_px)
     }
 
     /// Resolves a canvas-local point using this pane's current projection and hit radii.
     /// Synchronize the session with the document after external edits before calling this method.
     pub fn hit_test_point(&self, doc: &TimelineDoc, point_px: (f32, f32)) -> Result<HitTarget> {
         self.check_document(doc)?;
-        self.viewport.time_max()?;
-        self.viewport.validate_layout()?;
+        self.viewport.validate_for_projection()?;
         if let ReadView::Preview(lease) = self.read_view() {
             doc.validate_lease(lease)?;
         }
         Ok(self.hit_test(doc, point_px))
     }
 
-    fn oracle<'a>(&'a self, doc: &'a TimelineDoc) -> HitTest<'a> {
-        let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), self.overlay_input());
+    fn oracle<'a>(&'a self, doc: &'a TimelineDoc, cage: bool) -> HitTest<'a> {
+        let mut overlay = self.overlay_input();
+        // A noninteractive cage must not intercept keys or empty-space marquee starts.
+        if !cage || self.policy == EditPolicy::ReadOnly {
+            overlay.retime_cage = None;
+        }
+        let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), overlay);
         oracle.radii = self.hit_radii;
         oracle
     }
@@ -340,7 +448,7 @@ impl TimelineSession {
     /// Invalidates local gesture state after host edits, including undo and redo.
     pub fn sync_document(&mut self, doc: &mut TimelineDoc) -> Result<Option<LeaseEvent>> {
         self.check_document(doc)?;
-        let stamp = (doc.doc_id(), doc.history_head());
+        let stamp = doc.stamp();
         let changed = self.binding != Some(stamp);
         let lost_lease = self
             .gesture
@@ -353,44 +461,110 @@ impl TimelineSession {
             None
         };
         if changed {
-            self.selection.prune_stale(doc);
-            self.collapsed_tracks
-                .retain(|&track| doc.track(track).is_some());
             self.hovered_key = None;
             self.hovered_clip = None;
             self.binding = Some(stamp);
+            self.selection.update(|set| set.prune_stale(doc));
+            self.collapsed_tracks.update(|tracks| {
+                let before = tracks.len();
+                tracks.retain(|&track| doc.track(track).is_some());
+                before != tracks.len()
+            });
+        }
+        if changed || self.checked_ripple_tracks != self.ripple_tracks.version {
+            self.ripple_tracks.value.retain(|&id| {
+                doc.track(id).is_some_and(|entry| {
+                    matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                })
+            });
+            self.checked_ripple_tracks = self.ripple_tracks.version;
         }
         self.refresh_cage(doc);
         Ok(cancelled)
     }
 
-    fn check_document(&self, doc: &TimelineDoc) -> Result<()> {
-        if let Some((id, _)) = self.binding
-            && id != doc.doc_id()
-        {
-            return Err(CoreError::DocumentMismatch {
-                expected: id,
-                actual: doc.doc_id(),
-            });
+    pub(crate) fn check_document(&self, doc: &TimelineDoc) -> Result<()> {
+        if let Some(stamp) = self.binding {
+            DocumentStamp {
+                history_head: doc.history_head(),
+                ..stamp
+            }
+            .validate(doc.stamp())?;
         }
         Ok(())
     }
 
     /// Cancels a local gesture. An invalidated lease cancellation is a document no-op.
     pub fn cancel_if_active(&mut self, doc: &mut TimelineDoc) -> Result<Option<LeaseEvent>> {
+        Ok(self.cancel_gesture(doc)?.lease_event)
+    }
+
+    /// Returns the interrupted gesture even when it had no lease. Cancelling a
+    /// marquee restores its still-live baseline, including primary selection.
+    pub fn cancel_gesture(&mut self, doc: &mut TimelineDoc) -> Result<GestureCancellation> {
+        self.cancel_local(doc, true)
+    }
+
+    /// Restore gesture baselines before any remap. A removed key may still
+    /// identify a survivor in the first or a later publication.
+    pub fn cancel_for_publication(&mut self, doc: &mut TimelineDoc) -> Result<GestureCancellation> {
+        self.cancel_local(doc, false)
+    }
+
+    /// Reconcile a sequence of publications, pruning only after the last map.
+    /// Multi-pane hosts can cancel all panes first via [`Self::cancel_for_publication`].
+    pub fn reconcile_publication(
+        &mut self,
+        doc: &mut TimelineDoc,
+        receipts: &[ApplyReceipt],
+        initiating: bool,
+    ) -> Result<()> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        self.cancel_for_publication(doc)?;
+        for receipt in receipts {
+            self.selection
+                .update(|set| set.apply_remap(&receipt.selection, initiating));
+        }
+        self.sync_document(doc)?;
+        Ok(())
+    }
+
+    fn cancel_local(&mut self, doc: &mut TimelineDoc, prune: bool) -> Result<GestureCancellation> {
         self.check_document(doc)?;
+        let gesture = self.active_gesture();
+        if gesture.is_none() {
+            return Ok(GestureCancellation::default());
+        }
+        let mut selection_changed = false;
         let event = if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
             doc.cancel_lease(lease)?;
             Some(LeaseEvent::Cancelled(lease))
         } else {
             None
         };
-        if let Some(Gesture::Marquee(marquee)) = self.gesture.take() {
-            self.selection = marquee.baseline;
+        if let Some(Gesture::Marquee(mut marquee)) = self.gesture.take() {
+            if prune {
+                marquee.baseline.prune_stale(doc);
+            }
+            selection_changed = self.selection.update(|set| {
+                if *set == marquee.baseline {
+                    return false;
+                }
+                *set = marquee.baseline;
+                true
+            });
         }
         self.clear_drag_overlays();
-        self.refresh_cage(doc);
-        Ok(event)
+        if prune {
+            self.refresh_cage(doc);
+        }
+        Ok(GestureCancellation {
+            gesture,
+            lease_event: event,
+            selection_changed,
+        })
     }
 
     /// Handles input in controlled mode. The host publishes proposals and plans through
@@ -400,6 +574,7 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
+        let before = BeforeInput::capture(self, doc);
         let was_active = self.gesture.is_some();
         let lease_event = self.sync_document(doc)?;
         let cancelled = was_active && self.gesture.is_none();
@@ -439,7 +614,7 @@ impl TimelineSession {
             }
             TimelineInput::PointerUp {
                 button, pointer_px, ..
-            } if self.captures(button) => {
+            } if self.captured_button() == Some(button) => {
                 if finite_point(pointer_px)
                     && Some(pointer_px) != self.last_pointer
                     && let Err(err) = self.pointer_move(doc, pointer_px, &mut outcome)
@@ -459,12 +634,13 @@ impl TimelineSession {
                 outcome.consumed = true;
                 outcome.needs_redraw = true;
             }
-            TimelineInput::KeyDown { key, .. } if self.gesture.is_none() => {
-                self.key_down(doc, key, &mut outcome)?;
+            TimelineInput::KeyDown { key, modifiers } if self.gesture.is_none() => {
+                self.key_down(doc, key, modifiers, &mut outcome)?;
             }
             _ => {}
         }
         self.refresh_cage(doc);
+        before.finish(self, doc, &mut outcome);
         outcome.needs_tick = self.playback.state == PlayState::Playing;
         Ok(outcome)
     }
@@ -503,15 +679,19 @@ impl TimelineSession {
         receipt: &ApplyReceipt,
     ) -> Result<()> {
         self.check_document(doc)?;
-        check_stamp(doc, proposal.doc_id, receipt.new_head)?;
-        if proposal.expected_head != receipt.old_head {
+        doc.validate_stamp(receipt.stamp)?;
+        doc.validate_stamp(DocumentStamp {
+            history_head: receipt.new_head,
+            ..proposal.stamp
+        })?;
+        if proposal.stamp.history_head != receipt.old_head {
             return Err(CoreError::HistoryHeadMismatch {
-                expected: proposal.expected_head,
+                expected: proposal.stamp.history_head,
                 actual: receipt.old_head,
             });
         }
-        self.selection.apply_commit(proposal);
-        self.selection.prune_stale(doc);
+        self.selection
+            .update(|set| set.apply_commit(proposal) | set.prune_stale(doc));
         self.refresh_cage(doc);
         Ok(())
     }
@@ -525,22 +705,34 @@ impl TimelineSession {
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
         self.check_document(doc)?;
+        if outcome.commit_proposal.is_none() && outcome.nle_plan.is_none() {
+            return Ok(None);
+        }
+        self.require_editable()?;
+        history.validate(doc)?;
+        let before = BeforeInput::capture(self, doc);
         let (applied, label) = if let Some(proposal) = &outcome.commit_proposal {
             let delta = delta_from_commit_proposal(doc, proposal)?;
-            let applied = apply_delta(doc, &delta)?;
-            self.accept_commit(doc, proposal, &applied.receipt)?;
+            let Some(applied) = apply_delta(doc, &delta)?.into_inner() else {
+                outcome.commit_proposal = None;
+                return Ok(None);
+            };
             outcome.commit_proposal = None;
             (applied, "Edit keys")
         } else if let Some(plan) = &outcome.nle_plan {
-            let applied = crate::nle::apply_plan(doc, plan)?;
+            let Some(applied) = crate::nle::apply_plan(doc, plan)?.into_inner() else {
+                outcome.nle_plan = None;
+                return Ok(None);
+            };
             outcome.nle_plan = None;
             (applied, "Edit timeline")
         } else {
             return Ok(None);
         };
         let receipt = applied.receipt.clone();
-        history.record(applied, label);
-        self.sync_document(doc)?;
+        history.record(applied, label)?;
+        self.reconcile_publication(doc, core::slice::from_ref(&receipt), true)?;
+        before.finish(self, doc, outcome);
         Ok(Some(receipt))
     }
 
@@ -565,7 +757,10 @@ impl TimelineSession {
             outcome.cursor = CursorHint::Grabbing;
             return Ok(());
         }
-        let hit = self.hit_test(doc, pointer);
+        self.refresh_cage(doc);
+        let hit = self
+            .oracle(doc, self.intent(modifiers) != SelectionIntent::Toggle)
+            .hit_test(pointer);
         outcome.cursor = hint(hit);
         match hit {
             HitTarget::Ruler | HitTarget::Playhead => {
@@ -576,34 +771,48 @@ impl TimelineSession {
                 self.start_marquee(doc, pointer, Some(track), modifiers);
             }
             HitTarget::Empty => self.start_marquee(doc, pointer, None, modifiers),
-            HitTarget::Marker { marker, .. } => self.selection.choose(
+            HitTarget::Marker { marker, .. } => self.choose(
                 SelectionSet {
                     markers: vec![marker],
                     ..SelectionSet::default()
                 },
-                modifiers,
+                self.intent(modifiers),
             ),
-            HitTarget::ClipEdge { track, clip, edge } => self.start_clip(
-                doc,
-                ClipStart {
-                    track,
-                    clip,
-                    edge: Some(edge),
-                    pointer,
-                    modifiers,
-                },
-            )?,
-            HitTarget::ClipBody { track, clip } => self.start_clip(
-                doc,
-                ClipStart {
-                    track,
-                    clip,
-                    edge: None,
-                    pointer,
-                    modifiers,
-                },
-            )?,
-            _ => outcome.lease_event = self.start_key(doc, hit, pointer, modifiers)?,
+            _ => {
+                // Gestures derive their drag set from the proposed selection. Roll back
+                // that choice (including its revision) if preparation rejects the drag.
+                let saved = (self.selection.value.clone(), self.selection.version);
+                let result = match hit {
+                    HitTarget::ClipEdge { track, clip, edge } => self.start_clip(
+                        doc,
+                        ClipStart {
+                            track,
+                            clip,
+                            edge: Some(edge),
+                            pointer,
+                            modifiers,
+                        },
+                    ),
+                    HitTarget::ClipBody { track, clip } => self.start_clip(
+                        doc,
+                        ClipStart {
+                            track,
+                            clip,
+                            edge: None,
+                            pointer,
+                            modifiers,
+                        },
+                    ),
+                    _ => self
+                        .start_key(doc, hit, pointer, modifiers)
+                        .map(|lease| outcome.lease_event = lease)
+                        .map_err(Into::into),
+                };
+                if let Err(err) = result {
+                    (self.selection.value, self.selection.version) = saved;
+                    return Err(err);
+                }
+            }
         }
         if let Some(gesture) = &self.gesture {
             outcome.cursor = gesture.cursor();
@@ -618,22 +827,24 @@ impl TimelineSession {
         pointer: Point,
         modifiers: Modifiers,
     ) -> Result<Option<LeaseEvent>> {
+        let intent = self.intent(modifiers);
+        let select_only = intent == SelectionIntent::Toggle || self.policy == EditPolicy::ReadOnly;
         let (action, focus, keys) = match hit {
             HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
                 let mut picked = Vec::with_capacity(keys.companion_count + 1);
-                self.oracle(doc).visit_key_stack(track, keys, |id| {
+                self.oracle(doc, true).visit_key_stack(track, keys, |id| {
                     if id != EPHEMERAL_KEY {
                         picked.push((track, id));
                     }
                 });
-                self.selection.choose(
+                self.choose(
                     SelectionSet {
                         keys: picked,
                         ..SelectionSet::default()
                     },
-                    modifiers,
+                    intent,
                 );
-                if modifiers.toggle() || !editable(doc, track) {
+                if select_only || !editable(doc, track) {
                     return Ok(None);
                 }
                 let value = doc
@@ -650,7 +861,7 @@ impl TimelineSession {
                         value,
                     },
                     track,
-                    self.curve_selection(doc, false),
+                    self.curve_selection(doc, SelectionScope::VisibleEditable),
                 )
             }
             HitTarget::SummaryKey { group_track, tick } => {
@@ -659,7 +870,9 @@ impl TimelineSession {
                     .visibility
                     .summary_rows(doc, group_track)
                     .map(|row| (row.id, row.entry))
-                    .filter(|&(track, _)| editable(doc, track))
+                    .filter(|&(track, _)| {
+                        self.policy == EditPolicy::ReadOnly || editable(doc, track)
+                    })
                     .flat_map(|(track, entry)| {
                         geometry
                             .keys(track, entry)
@@ -672,24 +885,17 @@ impl TimelineSession {
                     .iter()
                     .find(|&&(track, _)| doc.curve_track(track).is_ok())
                     .map(|&(track, _)| track);
-                self.selection.choose(
+                self.choose(
                     SelectionSet {
                         keys: picked,
                         ..SelectionSet::default()
                     },
-                    modifiers,
+                    intent,
                 );
-                let Some(focus) = focus.filter(|_| !modifiers.toggle()) else {
+                let Some(focus) = focus.filter(|_| !select_only) else {
                     return Ok(None);
                 };
-                let keys = self
-                    .curve_selection(doc, true)
-                    .into_iter()
-                    .filter(|&(track, _)| {
-                        !self.folded(doc, track)
-                            || doc.ancestors_of(track).any(|parent| parent == group_track)
-                    })
-                    .collect();
+                let keys = self.curve_selection(doc, SelectionScope::GroupSummary(group_track));
                 (
                     CurveAction::Move {
                         anchor: tick,
@@ -700,15 +906,28 @@ impl TimelineSession {
                 )
             }
             HitTarget::TangentHandle { track, key, side }
-                if key != EPHEMERAL_KEY && editable(doc, track) =>
+                if key != EPHEMERAL_KEY
+                    && doc
+                        .curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(key).is_some()) =>
             {
+                self.choose(
+                    SelectionSet {
+                        keys: vec![(track, key)],
+                        ..SelectionSet::default()
+                    },
+                    intent,
+                );
+                if select_only || !editable(doc, track) {
+                    return Ok(None);
+                }
                 (CurveAction::Tangent { side }, track, vec![(track, key)])
             }
-            HitTarget::RetimeCageHandle(handle) => {
-                let Some(bounds) = self.cage else {
+            HitTarget::RetimeCageHandle(handle) if !select_only => {
+                let Some(bounds) = self.cage.get() else {
                     return Ok(None);
                 };
-                let keys = self.curve_selection(doc, false);
+                let keys = self.curve_selection(doc, SelectionScope::VisibleEditable);
                 let Some(&(focus, _)) = keys.first() else {
                     return Ok(None);
                 };
@@ -744,24 +963,65 @@ impl TimelineSession {
         Ok(Some(LeaseEvent::Begun(lease)))
     }
 
-    fn curve_selection(&self, doc: &TimelineDoc, include_folded: bool) -> Vec<(TrackId, KeyId)> {
-        self.selection
-            .keys
-            .iter()
-            .copied()
-            .filter(|&(track, key)| {
-                editable(doc, track)
-                    && (include_folded || !self.folded(doc, track))
-                    && doc
-                        .curve_track(track)
-                        .is_ok_and(|curve| curve.dense_index(key).is_some())
-            })
-            .collect()
+    /// Resolves hard-selected scalar keys for authoring. Summary expansion penetrates
+    /// collapse only within the clicked group. Both drag and cage share this traversal.
+    fn scoped_curves<'a>(
+        &'a self,
+        doc: &'a TimelineDoc,
+        scope: SelectionScope,
+    ) -> impl Iterator<Item = (TrackId, &'a crate::model::TrackEntry)> + 'a {
+        let mut geometry = self.geometry(doc);
+        if matches!(scope, SelectionScope::GroupSummary(_)) {
+            geometry.visibility.collapsed = &[];
+        }
+        geometry.rows().filter(move |&(track, entry)| {
+            matches!(entry.kind(), TrackKind::Curve(_))
+                && editable(doc, track)
+                && self.selection.keys.iter().any(|&(id, _)| id == track)
+                && match scope {
+                    SelectionScope::GroupSummary(group) => {
+                        !doc.ancestors_of(track)
+                            .any(|p| self.collapsed_tracks.contains(&p))
+                            || doc.ancestors_of(track).any(|p| p == group)
+                    }
+                    _ => true,
+                }
+        })
     }
 
-    fn folded(&self, doc: &TimelineDoc, track: TrackId) -> bool {
-        doc.ancestors_of(track)
-            .any(|parent| self.collapsed_tracks.contains(&parent))
+    /// Collects live scalar keys in the requested scope. Gesture preparation uses
+    /// visible editable tracks, with a group exception for collapsed summaries.
+    pub fn curve_selection(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+    ) -> Vec<(TrackId, KeyId)> {
+        if scope == SelectionScope::AllSelected {
+            return self
+                .selection
+                .keys
+                .iter()
+                .copied()
+                .filter(|&(track, key)| {
+                    doc.curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(key).is_some())
+                })
+                .collect();
+        }
+        let mut keys = Vec::new();
+        for (track, entry) in self.scoped_curves(doc, scope) {
+            let TrackKind::Curve(curve) = entry.kind() else {
+                continue;
+            };
+            keys.extend(
+                self.selection
+                    .keys
+                    .iter()
+                    .copied()
+                    .filter(|&(owner, key)| owner == track && curve.dense_index(key).is_some()),
+            );
+        }
+        keys
     }
 
     fn start_marquee(
@@ -772,8 +1032,16 @@ impl TimelineSession {
         modifiers: Modifiers,
     ) {
         self.selection_rect = Some(selection_rect(pointer, pointer));
-        let marquee = Marquee::new(self.geometry(doc), &self.selection, pointer, row, modifiers);
-        marquee.reserve_selection(&mut self.selection);
+        self.gesture_token = state::token();
+        let marquee = Marquee::new(
+            self.geometry(doc),
+            &self.selection,
+            pointer,
+            row,
+            self.intent(modifiers),
+            self.policy == EditPolicy::ReadOnly,
+        );
+        marquee.reserve_selection(&mut self.selection.value);
         self.gesture = Some(Gesture::Marquee(marquee));
     }
 
@@ -785,14 +1053,22 @@ impl TimelineSession {
             pointer,
             modifiers,
         } = start;
-        self.selection.choose(
+        let intent = if edge.is_some() && modifiers.shift && !modifiers.toggle() {
+            SelectionIntent::Extend
+        } else {
+            self.intent(modifiers)
+        };
+        self.choose(
             SelectionSet {
                 clips: vec![clip],
                 ..SelectionSet::default()
             },
-            modifiers,
+            intent,
         );
-        if modifiers.toggle() || !editable(doc, track) {
+        if self.policy == EditPolicy::ReadOnly
+            || intent == SelectionIntent::Toggle
+            || !editable(doc, track)
+        {
             return Ok(());
         }
         let range = doc
@@ -829,17 +1105,18 @@ impl TimelineSession {
             };
             (action, anchor)
         } else {
-            let clips = self
-                .geometry(doc)
-                .rows()
-                .filter(|&(track, _)| editable(doc, track))
-                .flat_map(|(_, entry)| match entry.kind() {
-                    TrackKind::Clip(index) => index.clips(),
-                    _ => &[],
-                })
-                .copied()
-                .filter(|id| self.selection.clips.contains(id));
             let geometry = self.geometry(doc);
+            let visible: alloc::collections::BTreeSet<_> = geometry
+                .rows()
+                .filter(|&(track, entry)| {
+                    matches!(entry.kind(), TrackKind::Clip(_)) && editable(doc, track)
+                })
+                .map(|(track, _)| track)
+                .collect();
+            let clips = self.selection.clips.iter().copied().filter(|&id| {
+                doc.clip_owner(id)
+                    .is_some_and(|owner| visible.contains(&owner))
+            });
             let start_px = geometry.x(range.start());
             let end_px = geometry.x(range.end());
             let anchor = if f64::from(pointer.0) <= f64::midpoint(start_px, end_px) {
@@ -847,9 +1124,10 @@ impl TimelineSession {
             } else {
                 range.end()
             };
-            (ClipAction::Move(MoveClips::new(doc, clips)), anchor)
+            (ClipAction::Move(clips.collect()), anchor)
         };
         let drag = ClipDrag::new(doc, action, anchor, self.ripple_options.preview)?;
+        self.gesture_token = state::token();
         self.gesture = Some(Gesture::Clip {
             drag,
             origin: pointer,
@@ -882,12 +1160,15 @@ impl TimelineSession {
                     view,
                     visibility: TrackVisibility {
                         collapsed: &self.collapsed_tracks,
-                        filter: Some(&self.track_filter).filter(|filter| filter.is_active()),
+                        filter: Some(&*self.track_filter).filter(|filter| filter.is_active()),
                         ..TrackVisibility::default()
                     },
                 };
-                self.selection_rect = Some(marquee.update(geometry, &mut self.selection, pointer));
-                self.selection.keys.retain(|&(_, key)| key != EPHEMERAL_KEY);
+                self.selection.update(|set| {
+                    let (rect, changed) = marquee.update(geometry, set, pointer);
+                    self.selection_rect = Some(rect);
+                    changed
+                });
             }
             Some(Gesture::Curve(drag)) => {
                 self.guide = None;
@@ -990,15 +1271,15 @@ impl TimelineSession {
             Gesture::Clip { drag, .. } => outcome.nle_plan = drag.finish(doc)?,
             Gesture::Marquee(marquee) if !marquee.moved => {
                 if let Some(track) = marquee.row {
-                    self.selection.choose(
+                    self.choose(
                         SelectionSet {
                             tracks: vec![track],
                             ..SelectionSet::default()
                         },
-                        marquee.modifiers,
+                        marquee.intent,
                     );
-                } else if !marquee.modifiers.shift && !marquee.modifiers.toggle() {
-                    self.selection.clear();
+                } else if marquee.intent == SelectionIntent::Replace {
+                    self.selection.update(SelectionSet::clear);
                 }
             }
             _ => {}
@@ -1038,25 +1319,23 @@ impl TimelineSession {
         self.snap.reset();
     }
 
-    fn captures(&self, button: PointerButton) -> bool {
-        match &self.gesture {
-            Some(Gesture::Pan) => button == PointerButton::Middle,
-            Some(Gesture::Breakdown { .. }) | None => false,
-            Some(_) => button == PointerButton::Primary,
-        }
-    }
-
     fn contains(&self, pointer: Point) -> bool {
         (0.0..self.viewport.canvas_px.0).contains(&pointer.0)
             && (0.0..self.viewport.canvas_px.1).contains(&pointer.1)
     }
 
-    fn refresh_cage(&mut self, doc: &TimelineDoc) {
-        self.cage = if self.retime_cage_enabled {
-            self.cage_bounds(doc)
-        } else {
-            None
-        };
+    /// Shared by input and projection, including direct public selection or filter edits.
+    pub(crate) fn refresh_cage(&self, doc: &TimelineDoc) {
+        let deps = self.cage_dependencies(doc);
+        if self.cage_dependencies.get() != Some(deps) {
+            let bounds = if self.retime_cage_enabled && self.selection.keys.len() >= 2 {
+                self.cage_bounds(doc)
+            } else {
+                None
+            };
+            self.cage.set(bounds);
+            self.cage_dependencies.set(Some(deps));
+        }
     }
 
     fn cage_bounds(&self, doc: &TimelineDoc) -> Option<RetimeCageBounds> {
@@ -1065,12 +1344,7 @@ impl TimelineSession {
         let (mut min_tick, mut max_tick, mut min_val, mut max_val) =
             (Tick::MAX, Tick::MIN, f64::INFINITY, f64::NEG_INFINITY);
         let mut count = 0;
-        for (track, entry) in geometry.rows().filter(|&(track, entry)| {
-            editable(doc, track) && matches!(entry.kind(), TrackKind::Curve(_))
-        }) {
-            if !self.selection.keys.iter().any(|&(id, _)| id == track) {
-                continue;
-            }
+        for (track, entry) in self.scoped_curves(doc, SelectionScope::VisibleEditable) {
             let lock = overlay.track_extremum_lock(track).or(overlay.extremum_lock);
             let axis = geometry.axis(track, lock);
             for key in geometry
@@ -1097,15 +1371,59 @@ impl TimelineSession {
         })
     }
 
+    pub fn toggle_collapsed(&mut self, doc: &TimelineDoc, track: TrackId) -> Result<bool> {
+        self.check_document(doc)?;
+        self.viewport.validate_for_projection()?;
+        let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+        if !matches!(entry.kind(), TrackKind::Group) {
+            return Ok(false);
+        }
+        if self.collapsed_tracks.contains(&track) {
+            self.collapsed_tracks.retain(|&id| id != track);
+        } else {
+            self.collapsed_tracks.push(track);
+        }
+        self.clamp_track_scroll(doc)?;
+        self.refresh_cage(doc);
+        Ok(true)
+    }
+
+    pub fn set_track_filter(&mut self, doc: &TimelineDoc, filter: TrackFilter) -> Result<bool> {
+        self.check_document(doc)?;
+        self.viewport.validate_for_projection()?;
+        let changed = self.track_filter != filter;
+        if changed {
+            *self.track_filter = filter;
+        }
+        let scrolled = self.clamp_track_scroll(doc)?;
+        self.refresh_cage(doc);
+        Ok(changed || scrolled)
+    }
+
+    pub fn clamp_track_scroll(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.scroll_tracks(doc, 0.0)
+    }
+
+    pub fn scroll_tracks(&mut self, doc: &TimelineDoc, delta_px: f32) -> Result<bool> {
+        self.check_document(doc)?;
+        self.viewport.validate_for_projection()?;
+        if !delta_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("track scroll"));
+        }
+        let metrics = crate::view::row_metrics(&self.viewport, self.geometry(doc).rows().count());
+        let next = (self.viewport.scroll_y_px + delta_px).clamp(0.0, metrics.max_scroll_y_px);
+        let previous = self.viewport;
+        self.viewport.scroll_y_px = next;
+        Ok(self.viewport != previous)
+    }
+
     fn pan_vertical(&mut self, doc: &TimelineDoc, y: f32, delta: f32) -> Result<()> {
+        self.viewport.validate_for_projection()?;
         let panes = self.viewport.pane_y_ranges();
         if let Some((top, bottom)) = panes.graph.filter(|&pane| in_pane(y, pane)) {
             self.viewport.pan_y(delta, bottom - top)?;
-        } else if let Some((top, bottom)) = panes.dopesheet {
-            let height =
-                self.geometry(doc).rows().count() as f32 * self.viewport.layout.row_height_px;
-            self.viewport.scroll_y_px =
-                (self.viewport.scroll_y_px + delta).clamp(0.0, (height - (bottom - top)).max(0.0));
+        } else if panes.dopesheet.is_some() {
+            self.scroll_tracks(doc, delta)?;
         }
         Ok(())
     }
@@ -1153,23 +1471,18 @@ impl TimelineSession {
         &mut self,
         doc: &TimelineDoc,
         key: TimelineKey,
+        modifiers: Modifiers,
         outcome: &mut InputOutcome,
     ) -> Result<()> {
         match key {
-            TimelineKey::Space => {
-                self.playback.state = if self.playback.state == PlayState::Playing {
-                    PlayState::Paused
-                } else {
-                    PlayState::Playing
-                }
-            }
+            TimelineKey::Space => self.playback.toggle(),
             TimelineKey::Left | TimelineKey::Right => {
                 let frames = if key == TimelineKey::Left { -1 } else { 1 };
                 outcome.playback_interval = Some(self.playback.step_frame(doc.timebase(), frames)?);
             }
             TimelineKey::Home | TimelineKey::End => {
                 let (min, max) = self
-                    .content_bounds(doc, false)
+                    .content_bounds(doc, FrameScope::Visible)
                     .unwrap_or((Tick::ZERO, Tick::ZERO));
                 outcome.playback_interval = Some(self.playback.seek(if key == TimelineKey::Home {
                     min.into()
@@ -1178,18 +1491,18 @@ impl TimelineSession {
                 }));
             }
             TimelineKey::KeyF => {
-                if let Some((min, max)) = self
-                    .content_bounds(doc, true)
-                    .or_else(|| self.content_bounds(doc, false))
-                {
-                    self.viewport.time_spanned = (max.diff_i128(min) as f64).max(1.0) * 1.25;
-                    self.viewport.time_min = shifted_time(
-                        &self.viewport,
-                        min.into(),
-                        f64::from(self.viewport.canvas_px.0) * -0.1,
-                    );
-                }
+                match (self.frame_key_behavior, modifiers.shift) {
+                    (FrameKeyBehavior::AllThenShiftSelection, true) => self.frame_selection(doc)?,
+                    (FrameKeyBehavior::SelectionOrAllThenShiftAll, false) => {
+                        let bounds = self
+                            .content_bounds(doc, FrameScope::Selection)
+                            .or_else(|| self.content_bounds(doc, FrameScope::All));
+                        self.frame_bounds(doc, bounds)?
+                    }
+                    _ => self.frame_all(doc)?,
+                };
             }
+            TimelineKey::Delete if self.policy == EditPolicy::ReadOnly => return Ok(()),
             TimelineKey::Delete => outcome.nle_plan = self.delete_plan(doc),
             TimelineKey::Escape => return Ok(()),
         }
@@ -1198,14 +1511,49 @@ impl TimelineSession {
         Ok(())
     }
 
-    fn content_bounds(&self, doc: &TimelineDoc, selected: bool) -> Option<(Tick, Tick)> {
+    /// Frames non-hidden content, including collapsed and filtered-out rows.
+    pub fn frame_all(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::All))
+    }
+
+    /// Frames selected content independently of collapse and temporary filters.
+    pub fn frame_selection(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::Selection))
+    }
+
+    /// Frames matching rows in the current tree, including rows scrolled off screen.
+    pub fn frame_visible(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::Visible))
+    }
+
+    fn frame_bounds(&mut self, doc: &TimelineDoc, bounds: Option<(Tick, Tick)>) -> Result<bool> {
+        self.check_document(doc)?;
+        if self.has_active_mutation() {
+            return Err(CoreError::EditRejected(
+                "cannot frame during a mutation gesture",
+            ));
+        }
+        let Some((min, max)) = bounds else {
+            return Ok(false);
+        };
+        let mut framed = self.viewport;
+        framed.frame_ticks(min, max, true)?;
+        let changed = core::mem::replace(&mut self.viewport, framed) != framed;
+        self.refresh_cage(doc);
+        Ok(changed)
+    }
+
+    fn content_bounds(&self, doc: &TimelineDoc, scope: FrameScope) -> Option<(Tick, Tick)> {
         let mut bounds: Option<(Tick, Tick)> = None;
         let mut include = |a: Tick, b: Tick| {
             bounds = Some(bounds.map_or((a, b), |(min, max)| (min.min(a), max.max(b))));
         };
-        let geometry = self.geometry(doc);
+        let mut geometry = self.geometry(doc);
+        if scope != FrameScope::Visible {
+            geometry.visibility = TrackVisibility::default();
+        }
         for (track, entry) in geometry.rows() {
-            let all = !selected || self.selection.tracks.contains(&track);
+            let all = scope != FrameScope::Selection || self.selection.tracks.contains(&track);
             match entry.kind() {
                 TrackKind::Clip(clips) => {
                     for &id in clips
@@ -1301,13 +1649,19 @@ impl TimelineSession {
         affected.sort_unstable();
         delta.dirty_tracks.clone_from(&affected);
         Some(EditPlan {
-            doc_id: delta.doc_id,
-            base_head: delta.expected_head,
+            stamp: delta.stamp,
             delta,
             splits: Vec::new(),
             affected_tracks: affected,
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameScope {
+    All,
+    Selection,
+    Visible,
 }
 
 #[derive(Clone, Copy)]
@@ -1463,7 +1817,7 @@ mod authoring_tests {
 
     #[test]
     fn soft_drag_leaves_the_anchor_gap_stationary_and_excludes_weighted_keys_from_snap() {
-        let mut doc = TimelineDoc::new(DocId(101));
+        let mut doc = TimelineDoc::new(crate::DocId(101));
         let (track, [a, _, _, b]) = curve(
             &mut doc,
             [(100, 0.0), (120, 0.0), (200, 0.0), (300, 0.0)],
@@ -1512,7 +1866,7 @@ mod authoring_tests {
 
     #[test]
     fn cross_track_soft_drag_rolls_back_the_full_projection_on_collision() {
-        let mut doc = TimelineDoc::new(DocId(102));
+        let mut doc = TimelineDoc::new(crate::DocId(102));
         let (a, [hard, _]) = curve(&mut doc, [(100, 0.0), (110, 0.0)], TangentMode::Free);
         let (b, _) = curve(&mut doc, [(110, 0.0), (130, 0.0)], TangentMode::Free);
         let mut view = session();
@@ -1544,7 +1898,7 @@ mod authoring_tests {
 
     #[test]
     fn budgeted_blank_tick_scrub_commits_one_history_step_and_cancels_cleanly() {
-        let mut doc = TimelineDoc::new(DocId(103));
+        let mut doc = TimelineDoc::new(crate::DocId(103));
         let (a, ids) = curve(&mut doc, [(20, 0.0), (80, 12.0)], TangentMode::Auto);
         let (b, _) = curve(&mut doc, [(10, -8.0), (90, 0.0)], TangentMode::AutoClamped);
         let tracks = [a, b];
@@ -1610,10 +1964,10 @@ mod authoring_tests {
         }
         assert_eq!(doc.preview().active_lease(), None);
         let delta = delta_from_commit_proposal(&doc, &proposal).unwrap();
-        let applied = apply_delta(&mut doc, &delta).unwrap();
+        let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         view.accept_commit(&doc, &proposal, &applied.receipt)
             .unwrap();
-        history.record(applied, "Breakdown");
+        history.record(applied, "Breakdown").unwrap();
         assert_eq!(doc.history_head().0, base.0.0 + 1);
         let committed = doc.curve_track(a).unwrap();
         let inserted = committed.dense_to_key()[1];
@@ -1644,7 +1998,7 @@ mod authoring_tests {
 
     #[test]
     fn breakdown_rejection_preserves_the_previous_preview_on_all_tracks() {
-        let mut doc = TimelineDoc::new(DocId(104));
+        let mut doc = TimelineDoc::new(crate::DocId(104));
         let (a, _) = curve(
             &mut doc,
             [(20, 0.0), (50, 9.0), (80, 8.0)],
@@ -1679,7 +2033,7 @@ mod authoring_tests {
 
     #[test]
     fn preview_only_knots_remain_unselected_in_following_views() {
-        let mut doc = TimelineDoc::new(DocId(105));
+        let mut doc = TimelineDoc::new(crate::DocId(105));
         let (track, _) = curve(&mut doc, [(20, 0.0), (80, 8.0)], TangentMode::Free);
         let mut owner = session();
         owner
@@ -1721,7 +2075,7 @@ mod authoring_tests {
 
     #[test]
     fn invalidated_breakdown_update_and_commit_release_only_the_local_gesture() {
-        let mut doc = TimelineDoc::new(DocId(106));
+        let mut doc = TimelineDoc::new(crate::DocId(106));
         let (track, _) = curve(&mut doc, [(20, 0.0), (80, 8.0)], TangentMode::Free);
         let mut view = session();
         for commit in [false, true] {

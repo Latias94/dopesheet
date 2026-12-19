@@ -243,8 +243,11 @@ fn otio_round_trip_preserves_unit_speed_split_and_head_trim_source_start() {
     .unwrap();
     let clip_id = doc.add_clip(track, clip).unwrap();
 
-    let split_plan = crate::nle::plan_split(&doc, clip_id, Tick(40 * frame)).unwrap();
-    crate::transaction::apply_delta(&mut doc, &split_plan.delta).unwrap();
+    let split_plan = crate::nle::plan_split(&doc, clip_id, Tick(40 * frame))
+        .unwrap()
+        .into_inner()
+        .expect("nonempty NLE edit");
+    assert!(apply_plan(&mut doc, &split_plan).unwrap().is_changed());
 
     let (exported, export_report) = export_otio_json(&doc).unwrap();
     assert!(
@@ -351,10 +354,16 @@ fn otio_linear_warps_and_freeze_follow_source_time_through_trim_and_split() {
             seconds(at_end).into()
         );
 
-        let trim = plan_trim(&doc, original, TrimEdge::Head, seconds(2).0).unwrap();
-        apply_plan(&mut doc, &trim).unwrap();
-        let split = plan_split(&doc, original, seconds(4)).unwrap();
-        apply_plan(&mut doc, &split).unwrap();
+        let trim = plan_trim(&doc, original, TrimEdge::Head, seconds(2).0)
+            .unwrap()
+            .into_inner()
+            .expect("nonempty NLE edit");
+        assert!(apply_plan(&mut doc, &trim).unwrap().is_changed());
+        let split = plan_split(&doc, original, seconds(4))
+            .unwrap()
+            .into_inner()
+            .expect("nonempty NLE edit");
+        assert!(apply_plan(&mut doc, &split).unwrap().is_changed());
         let mut metadata = report.metadata;
         metadata.propagate_split(&split.splits[0]);
 
@@ -431,8 +440,11 @@ fn otio_warped_crossfade_handles_and_asymmetric_cut_survive_a_split() {
         let (mut doc, report) = import_otio_json(&raw.to_string(), DocId(70)).unwrap();
         let (track, clips) = clip_track(&doc);
         let left = clips.clips()[0];
-        let split = plan_split(&doc, left, seconds(2)).unwrap();
-        apply_plan(&mut doc, &split).unwrap();
+        let split = plan_split(&doc, left, seconds(2))
+            .unwrap()
+            .into_inner()
+            .expect("nonempty NLE edit");
+        assert!(apply_plan(&mut doc, &split).unwrap().is_changed());
         let mut metadata = report.metadata;
         metadata.propagate_splits(&split.splits);
         let (exported, report) = export_otio_json_with_metadata(&doc, &metadata).unwrap();
@@ -499,8 +511,11 @@ fn otio_warped_crossfade_handles_and_asymmetric_cut_survive_a_split() {
 fn otio_fractional_source_ticks_round_trip_through_a_split() {
     let raw = timeline(vec![clip(30, 5, vec![warp_effect(0.5)])]);
     let (mut doc, mut report) = import_otio_json(&raw.to_string(), DocId(72)).unwrap();
-    let split = plan_split(&doc, clip_track(&doc).1.clips()[0], Tick(1)).unwrap();
-    apply_plan(&mut doc, &split).unwrap();
+    let split = plan_split(&doc, clip_track(&doc).1.clips()[0], Tick(1))
+        .unwrap()
+        .into_inner()
+        .expect("nonempty NLE edit");
+    assert!(apply_plan(&mut doc, &split).unwrap().is_changed());
     report.metadata.propagate_splits(&split.splits);
     let (exported, export_report) = export_otio_json_with_metadata(&doc, &report.metadata).unwrap();
     assert!(
@@ -599,10 +614,14 @@ fn otio_split_metadata_and_unknown_effects_survive_undo_and_redo() {
     let raw = timeline(vec![item.clone()]);
     let (mut doc, report) = import_otio_json(&raw.to_string(), DocId(76)).unwrap();
     let original = clip_track(&doc).1.clips()[0];
-    let plan = plan_split(&doc, original, seconds(2)).unwrap();
+    let plan = plan_split(&doc, original, seconds(2))
+        .unwrap()
+        .into_inner()
+        .expect("nonempty NLE edit");
     let right = plan.splits[0].right;
     let mut history = HistoryStack::default();
-    history.record(apply_plan(&mut doc, &plan).unwrap(), "Split Aerial");
+    let applied = apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    history.record(applied, "Split Aerial").unwrap();
     let mut metadata = report.metadata;
     metadata.propagate_split(&plan.splits[0]);
     for id in [original, right] {

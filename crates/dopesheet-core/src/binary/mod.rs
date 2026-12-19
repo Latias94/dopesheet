@@ -63,6 +63,27 @@ pub struct DecodeLimits {
     pub max_validation_work_units: u64,
 }
 
+impl DecodeLimits {
+    /// Applies both budgets. A zero limit never grants any capacity.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            max_input_bytes: self.max_input_bytes.min(other.max_input_bytes),
+            max_tracks: self.max_tracks.min(other.max_tracks),
+            max_total_keys: self.max_total_keys.min(other.max_total_keys),
+            max_total_clips: self.max_total_clips.min(other.max_total_clips),
+            max_total_markers: self.max_total_markers.min(other.max_total_markers),
+            max_modifiers_per_track: self
+                .max_modifiers_per_track
+                .min(other.max_modifiers_per_track),
+            max_string_bytes: self.max_string_bytes.min(other.max_string_bytes),
+            max_peak_memory_bytes: self.max_peak_memory_bytes.min(other.max_peak_memory_bytes),
+            max_validation_work_units: self
+                .max_validation_work_units
+                .min(other.max_validation_work_units),
+        }
+    }
+}
 impl Default for DecodeLimits {
     fn default() -> Self {
         Self {

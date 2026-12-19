@@ -2,19 +2,48 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::curve::Interpolation;
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::id::{
     ClipId, DocId, HistoryHeadId, InstanceId, KeyId, MarkerId, PayloadId, TrackId, TransitionId,
 };
+use crate::interaction::{TimelineSession, session::state::ViewState};
 use crate::model::{ClipLoopMode, TimelineDoc, TransitionCurve, UnitTag, preview::ReadView};
 use crate::time::{
     Tick, TickRange, TickReal,
     ruler::{RulerSolver, RulerTick},
 };
+use crate::{DocumentRevisions, SessionId};
 
 use super::graph::{CurveRange, YProjection};
 use super::summary::{DensityBucket, SummaryTick};
 use super::{SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewRevisions {
+    pub viewport: u64,
+    pub visibility: u64,
+    pub selection: u64,
+    pub playhead: u64,
+    pub overlay: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewStamp {
+    pub session_id: SessionId,
+    pub document: DocumentRevisions,
+    pub view: ViewRevisions,
+}
+
+/// Layers written by an incremental projection. A full rebuild marks every layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdatedLayers {
+    pub ruler: bool,
+    pub rows: bool,
+    pub geometry: bool,
+    pub curves: bool,
+    pub playhead: bool,
+    pub overlay: bool,
+}
 
 /// The document publication and effective read view represented by a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +80,7 @@ pub struct VisibleTrackRow {
     pub muted: bool,
     pub solo: bool,
     pub locked: bool,
+    pub effective_locked: bool,
     pub selected: bool,
     pub unit: UnitTag,
     pub color_token: u32,
@@ -231,7 +261,7 @@ pub struct TrackNormalizationRange {
 }
 
 /// Numeric axis labels and the raw ranges used to normalize each curve.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct YAxisInfo {
     pub effective_mode: YAxisMode,
     pub unit: Option<UnitTag>,
@@ -271,6 +301,9 @@ pub struct VisibleRippleGhost {
 #[derive(Debug, Default)]
 pub struct TimelineViewSnapshot {
     pub identity: Option<SnapshotIdentity>,
+    pub view_stamp: Option<ViewStamp>,
+    dependencies: Option<(u64, ViewState)>,
+    projected_playhead: TickReal,
     pub ruler_ticks: Vec<RulerTick>,
     pub visible_rows: Vec<VisibleTrackRow>,
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
@@ -312,6 +345,9 @@ impl TimelineViewSnapshot {
     /// Discards projected contents and retains every allocation for reuse.
     pub fn clear(&mut self) {
         self.identity = None;
+        self.view_stamp = None;
+        self.dependencies = None;
+        self.projected_playhead = TickReal::ZERO;
         self.ruler_ticks.clear();
         self.visible_rows.clear();
         self.dopesheet_keys.clear();
@@ -346,6 +382,92 @@ impl TimelineViewSnapshot {
     }
 }
 
+fn resolve_identity(doc: &TimelineDoc, read_view: ReadView) -> Result<SnapshotIdentity> {
+    let read_view = match read_view {
+        ReadView::Committed => ReadView::Committed,
+        ReadView::Preview(lease) => {
+            doc.validate_lease(lease)?;
+            read_view
+        }
+        ReadView::ActivePreview => doc
+            .preview()
+            .active_lease()
+            .map_or(ReadView::Committed, ReadView::Preview),
+    };
+    Ok(SnapshotIdentity {
+        instance_id: doc.instance_id(),
+        doc_id: doc.doc_id(),
+        history_head: doc.history_head(),
+        publish_rev: doc.publish_rev(),
+        preview_seq: doc.preview_seq(),
+        read_view,
+    })
+}
+
+/// Updates a session projection. Unchanged panes and pure playhead movement take constant
+/// time. All other transitions use the reference projection and reuse its storage.
+pub fn update_view_snapshot(
+    doc: &mut TimelineDoc,
+    session: &TimelineSession,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<UpdatedLayers> {
+    let validated = session
+        .check_document(doc)
+        .and_then(|()| TimeWindow::new(&session.viewport))
+        .and_then(|window| Ok((window, resolve_identity(doc, session.read_view())?)));
+    let (window, identity) = match validated {
+        Ok(pair) => pair,
+        Err(error) => {
+            snapshot.clear();
+            return Err(error);
+        }
+    };
+    session.refresh_cage(doc);
+    let stamp = ViewStamp {
+        session_id: session.id(),
+        document: doc.revisions(),
+        view: session.revisions(),
+    };
+    let dependencies = (session.runtime_token(), session.projection_dependencies());
+    if snapshot.identity == Some(identity)
+        && snapshot.dependencies == Some(dependencies)
+        && let Some(mut old) = snapshot.view_stamp
+    {
+        let playhead = old.view.playhead != stamp.view.playhead
+            || snapshot.projected_playhead != session.playback.playhead;
+        old.view.playhead = stamp.view.playhead;
+        if old == stamp {
+            if playhead {
+                snapshot.playhead_x_px = finite_pixel(window.x(session.playback.playhead));
+                snapshot.projected_playhead = session.playback.playhead;
+            }
+            snapshot.view_stamp = Some(stamp);
+            return Ok(UpdatedLayers {
+                playhead,
+                ..UpdatedLayers::default()
+            });
+        }
+    }
+    build_view_snapshot(
+        doc,
+        identity.read_view,
+        &session.viewport,
+        &session.overlay_input(),
+        snapshot,
+    )?;
+    snapshot.view_stamp = Some(stamp);
+    snapshot.dependencies = Some(dependencies);
+    snapshot.projected_playhead = session.playback.playhead;
+    Ok(UpdatedLayers {
+        ruler: true,
+        rows: true,
+        geometry: true,
+        curves: true,
+        playhead: true,
+        overlay: true,
+    })
+}
+
 /// Rebuilds the view from the requested publication and preview lease.
 ///
 /// The mutable document borrow is used to refresh lazy curve envelope caches. It is
@@ -372,19 +494,10 @@ fn build(
     overlay: &ViewOverlayInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
-    let read_view = match read_view {
-        ReadView::Committed => ReadView::Committed,
-        ReadView::Preview(lease) => {
-            doc.validate_lease(lease)?;
-            read_view
-        }
-        ReadView::ActivePreview => doc
-            .preview()
-            .active_lease()
-            .map_or(ReadView::Committed, ReadView::Preview),
-    };
+    let identity = resolve_identity(doc, read_view)?;
+    let read_view = identity.read_view;
     let window = TimeWindow::new(viewport)?;
-    viewport.validate_layout()?;
+
     RulerSolver.solve(
         doc.timebase(),
         viewport.ruler_mode,
@@ -412,14 +525,7 @@ fn build(
     selected.clear();
     snapshot.scratch_selected_keys = selected;
     result?;
-    snapshot.identity = Some(SnapshotIdentity {
-        instance_id: doc.instance_id(),
-        doc_id: doc.doc_id(),
-        history_head: doc.history_head(),
-        publish_rev: doc.publish_rev(),
-        preview_seq: doc.preview_seq(),
-        read_view,
-    });
+    snapshot.identity = Some(identity);
     Ok(())
 }
 
@@ -430,8 +536,8 @@ fn project_panes(
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let panes = viewport.pane_y_ranges();
-    if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
-        super::summary::project(doc, input, viewport, (top, bottom), snapshot)?;
+    if panes.dopesheet.is_some_and(|(top, bottom)| top < bottom) {
+        super::summary::project(doc, input, viewport, snapshot)?;
     }
     let y_mode = match viewport.mode {
         ViewMode::DopeSheet => YAxisMode::Raw,
@@ -535,9 +641,6 @@ impl TimeWindow {
     pub fn new(viewport: &Viewport2D) -> Result<Self> {
         let min = viewport.time_min;
         let max = viewport.time_max()?;
-        if max <= min {
-            return Err(CoreError::NonFiniteOrOutOfDomain("view time span"));
-        }
         let width = f64::from(viewport.canvas_px.0);
         Ok(Self {
             min,

@@ -317,13 +317,19 @@ fn dsbin_preserves_high_water_generation_marks_across_undo_branch_reload() {
             key: CurveKey::new(Tick(10), 1.0, KeyTangent::default()),
         }],
     );
-    let applied = apply_delta(&mut doc, &delta_ins).unwrap();
-    history.record(applied, "insert k0");
+    let applied = apply_delta(&mut doc, &delta_ins)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    history.record(applied, "insert k0").unwrap();
     let k0 = doc.curve_track(track).unwrap().dense_to_key()[0];
 
     let delta_del = EditDelta::new(&doc, vec![EditOp::RemoveCurveKey { track, id: k0 }]);
-    let applied = apply_delta(&mut doc, &delta_del).unwrap();
-    history.record(applied, "delete k0");
+    let applied = apply_delta(&mut doc, &delta_del)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    history.record(applied, "delete k0").unwrap();
 
     // Re-insert in same slot (bumps generation to 2), then undo both to restore k0 (gen 1)
     // while slot 0 retains max_generation = 2.
@@ -334,8 +340,11 @@ fn dsbin_preserves_high_water_generation_marks_across_undo_branch_reload() {
             key: CurveKey::new(Tick(20), 2.0, KeyTangent::default()),
         }],
     );
-    let applied = apply_delta(&mut doc, &delta_ins2).unwrap();
-    history.record(applied, "insert gen2");
+    let applied = apply_delta(&mut doc, &delta_ins2)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    history.record(applied, "insert gen2").unwrap();
     let k0_gen2 = doc.curve_track(track).unwrap().dense_to_key()[0];
     assert_ne!(k0, k0_gen2);
 
@@ -348,7 +357,10 @@ fn dsbin_preserves_high_water_generation_marks_across_undo_branch_reload() {
     let blob = encode_doc(&doc).unwrap();
     let mut restored = decode_doc(&blob).unwrap();
     let delta_del_after = EditDelta::new(&restored, vec![EditOp::RemoveCurveKey { track, id: k0 }]);
-    apply_delta(&mut restored, &delta_del_after).unwrap();
+    apply_delta(&mut restored, &delta_del_after)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let delta_new = EditDelta::new(
         &restored,
         vec![EditOp::InsertCurveKey {
@@ -356,7 +368,10 @@ fn dsbin_preserves_high_water_generation_marks_across_undo_branch_reload() {
             key: CurveKey::new(Tick(30), 3.0, KeyTangent::default()),
         }],
     );
-    apply_delta(&mut restored, &delta_new).unwrap();
+    apply_delta(&mut restored, &delta_new)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let fresh_id = restored.curve_track(track).unwrap().dense_to_key()[0];
     assert_ne!(fresh_id, k0);
     assert_ne!(fresh_id, k0_gen2);
@@ -566,5 +581,36 @@ proptest! {
             doc.curve_track(track_id).unwrap().values(),
             restored.curve_track(track_id).unwrap().values()
         );
+    }
+}
+
+fn budgets(values: [usize; 8], work: u64) -> DecodeLimits {
+    DecodeLimits {
+        max_input_bytes: values[0],
+        max_tracks: values[1],
+        max_total_keys: values[2],
+        max_total_clips: values[3],
+        max_total_markers: values[4],
+        max_modifiers_per_track: values[5],
+        max_string_bytes: values[6],
+        max_peak_memory_bytes: values[7],
+        max_validation_work_units: work,
+    }
+}
+
+proptest! {
+    #[test]
+    fn budget_intersection_is_a_meet(
+        a in any::<[usize; 8]>(), b in any::<[usize; 8]>(), c in any::<[usize; 8]>(),
+        x in any::<u64>(), y in any::<u64>(), z in any::<u64>(),
+    ) {
+        let expected = budgets(core::array::from_fn(|i| a[i].min(b[i])), x.min(y));
+        let (a, b, c) = (budgets(a, x), budgets(b, y), budgets(c, z));
+        let zero = budgets([0; 8], 0);
+        prop_assert_eq!(a.intersect(b), expected);
+        prop_assert_eq!(a.intersect(b), b.intersect(a));
+        prop_assert_eq!(a.intersect(a), a);
+        prop_assert_eq!(a.intersect(zero), zero);
+        prop_assert_eq!(a.intersect(b).intersect(c), a.intersect(b.intersect(c)));
     }
 }

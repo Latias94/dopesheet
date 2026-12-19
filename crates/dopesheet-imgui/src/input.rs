@@ -7,7 +7,7 @@ use dopesheet::nle::PlanResult;
 use dopesheet::time::TickReal;
 
 use crate::TimelineWidgetOutput;
-use crate::view_access::ViewAccess;
+use dopesheet::TimelineEditor;
 
 const BUTTONS: [(MouseButton, PointerButton); 2] = [
     (MouseButton::Left, PointerButton::Primary),
@@ -28,26 +28,35 @@ impl CanvasInput {
 
     pub(crate) fn cancel(
         &mut self,
-        ws: &mut ViewAccess<'_>,
+        ws: &mut TimelineEditor<'_>,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         self.grabbed = None;
         self.hovered = false;
         self.keyboard = false;
-        out.accept(&ws.handle_input(TimelineInput::WindowBlur)?);
+        let cancelled = ws.cancel_gesture()?;
+        out.needs_redraw |= cancelled.gesture.is_some();
+        out.changes.selection_changed |= cancelled.selection_changed;
+        out.captured_button = None;
         Ok(())
     }
 
     pub(crate) fn update(
         &mut self,
         ui: &Ui,
-        ws: &mut ViewAccess<'_>,
+        ws: &mut TimelineEditor<'_>,
         origin: [f32; 2],
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
+        self.grabbed = self
+            .grabbed
+            .filter(|(_, button)| Some(*button) == ws.captured_button());
         let mouse_valid = ui.is_mouse_pos_valid();
         if !ui.is_window_focused() || (!mouse_valid && self.grabbed.is_some()) {
             if self.keyboard || self.hovered || self.grabbed.is_some() {
+                if !ui.is_window_focused() {
+                    out.accept(&ws.dispatch_input(TimelineInput::WindowBlur)?);
+                }
                 self.cancel(ws, out)?;
             }
             return Ok(());
@@ -62,29 +71,32 @@ impl CanvasInput {
         };
         let [x, y] = ui.mouse_pos();
         let pointer_px = (x - origin[0], y - origin[1]);
+        let mut pressed_here = false;
         for (mouse, button) in BUTTONS {
             if !ui.is_mouse_clicked(mouse) {
                 continue;
             }
             self.keyboard = hovered;
             if hovered && self.grabbed.is_none() {
-                let outcome = ws.handle_input(TimelineInput::PointerDown {
+                let outcome = ws.dispatch_input(TimelineInput::PointerDown {
                     button,
                     pointer_px,
                     modifiers,
                 })?;
-                // Keep capture through release outside the canvas.
-                self.grabbed = Some((mouse, button));
+                // The down event already delivered this frame's sampled position.
+                pressed_here = true;
+                set_cursor(ui, outcome.cursor);
+                self.grabbed = outcome.captured_button.map(|captured| (mouse, captured));
                 out.accept(&outcome);
             }
         }
-        if hovered || self.grabbed.is_some() || self.hovered {
+        if !pressed_here && (hovered || self.grabbed.is_some() || self.hovered) {
             let pointer_px = if hovered || self.grabbed.is_some() {
                 pointer_px
             } else {
                 (-1.0, -1.0)
             };
-            let outcome = ws.handle_input(TimelineInput::PointerMove {
+            let outcome = ws.dispatch_input(TimelineInput::PointerMove {
                 pointer_px,
                 modifiers,
             })?;
@@ -99,7 +111,7 @@ impl CanvasInput {
             .filter(|(mouse, _)| ui.is_mouse_released(*mouse))
         {
             self.grabbed = None;
-            out.accept(&ws.handle_input(TimelineInput::PointerUp {
+            out.accept(&ws.dispatch_input(TimelineInput::PointerUp {
                 button,
                 pointer_px,
                 modifiers,
@@ -119,7 +131,7 @@ impl CanvasInput {
                 } else {
                     -1.0
                 };
-            out.accept(&ws.handle_input(TimelineInput::Wheel {
+            out.accept(&ws.dispatch_input(TimelineInput::Wheel {
                 delta_x: -wheel.0 * 40.0,
                 delta_y: scroll * wheel.1 * 40.0,
                 pointer_px,
@@ -138,16 +150,19 @@ impl CanvasInput {
     fn shortcuts(
         &mut self,
         ui: &Ui,
-        ws: &mut ViewAccess<'_>,
+        ws: &mut TimelineEditor<'_>,
         modifiers: Modifiers,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let pressed = |key| ui.is_key_pressed_with_repeat(key, false);
-        if (modifiers.ctrl || modifiers.command) && self.grabbed.is_none() {
+        if ws.edit_policy() == dopesheet::interaction::EditPolicy::Editable
+            && (modifiers.ctrl || modifiers.command)
+            && self.grabbed.is_none()
+        {
             if pressed(Key::Y) || (modifiers.shift && pressed(Key::Z)) {
-                out.needs_redraw |= ws.redo()?;
+                out.needs_redraw |= ws.redo()?.is_some();
             } else if pressed(Key::Z) {
-                out.needs_redraw |= ws.undo()?;
+                out.needs_redraw |= ws.undo()?.is_some();
             }
         }
         for (key, mapped) in [
@@ -162,7 +177,7 @@ impl CanvasInput {
             (Key::RightArrow, TimelineKey::Right),
         ] {
             if pressed(key) {
-                out.accept(&ws.handle_input(TimelineInput::KeyDown {
+                out.accept(&ws.dispatch_input(TimelineInput::KeyDown {
                     key: mapped,
                     modifiers,
                 })?);
@@ -183,7 +198,7 @@ pub(crate) fn advance_playback(
     if ws.session().playback.state == PlayState::Playing {
         let elapsed =
             f64::from(ui.io().delta_time().max(0.0)) * ws.doc().timebase().ticks_per_second as f64;
-        out.accept(&ws.handle_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
+        out.accept(&ws.dispatch_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
     }
     Ok(())
 }

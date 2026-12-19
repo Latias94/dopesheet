@@ -226,6 +226,11 @@ pub(crate) fn try_from_dto_with_work_budget(
     )?;
     doc.history_head = dto.history_head;
     doc.publish_rev = dto.publish_rev;
+    doc.revisions = super::DocumentRevisions {
+        structure: doc.publish_rev,
+        data: doc.publish_rev,
+        timebase: doc.publish_rev,
+    };
     doc.preview_seq = dto.preview_seq;
     charge(
         (dto.timebase.tempo_points.len() as u64)
@@ -297,6 +302,7 @@ pub(crate) fn try_from_dto_with_work_budget(
     validate_hierarchy(&doc)?;
     rebuild_document_indices(&mut doc, &mut charge)?;
     doc.recompute_solo_track_count();
+
     Ok(doc)
 }
 
@@ -564,16 +570,8 @@ impl TryFrom<QuatTrackDto> for QuatTrack {
             times: dto.times,
             quats: dto.quats,
             interps: dto.interps,
-            in_tangents: if has_hermite {
-                dto.in_tangents
-            } else {
-                Vec::new()
-            },
-            out_tangents: if has_hermite {
-                dto.out_tangents
-            } else {
-                Vec::new()
-            },
+            in_tangents: dto.in_tangents,
+            out_tangents: dto.out_tangents,
             keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
         })
     }
@@ -664,8 +662,11 @@ fn rebuild_document_indices(
     doc: &mut TimelineDoc,
     charge: &mut impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
-    let mut clip_ids = BTreeSet::new();
-    let mut marker_ids = BTreeSet::new();
+    // Populate the runtime owner indices while validating unique membership.
+    doc.clip_owners.resize(doc.clips.slot_count(), None);
+    doc.marker_owners.resize(doc.markers.slot_count(), None);
+    let mut clip_count = 0;
+    let mut marker_count = 0;
     let mut overlap_pairs = BTreeSet::new();
     for (track_id, entry) in doc.tracks.iter_mut() {
         match &mut entry.kind {
@@ -679,7 +680,10 @@ fn rebuild_document_indices(
                             .get(id)
                             .ok_or(CoreError::InvariantViolation("invalid clip handle"))?;
                         ensure(
-                            clip.id == id && clip_ids.insert(id),
+                            clip.id == id
+                                && doc.clip_owners[id.index() as usize]
+                                    .replace(track_id)
+                                    .is_none(),
                             "mismatched or duplicate clip handle",
                         )?;
                         Ok((
@@ -698,11 +702,13 @@ fn rebuild_document_indices(
                         .into_iter()
                         .map(|(left, right)| (track_id, left, right)),
                 );
+                clip_count += rebuilt.clips.len();
                 *track = rebuilt;
             }
             TrackKind::Marker(track) => {
                 let mut previous = None;
                 let mut running_max = Tick::MIN;
+                marker_count += track.markers.len();
                 track.max_end.clear();
                 track.max_end.reserve(track.markers.len());
                 track.has_ranges = false;
@@ -712,7 +718,10 @@ fn rebuild_document_indices(
                         .get(id)
                         .ok_or(CoreError::InvariantViolation("invalid marker handle"))?;
                     ensure(
-                        marker.id == id && marker_ids.insert(id),
+                        marker.id == id
+                            && doc.marker_owners[id.index() as usize]
+                                .replace(track_id)
+                                .is_none(),
                         "mismatched or duplicate marker handle",
                     )?;
                     validated(
@@ -734,7 +743,7 @@ fn rebuild_document_indices(
         }
     }
     ensure(
-        clip_ids.len() == doc.clips.len() && marker_ids.len() == doc.markers.len(),
+        clip_count == doc.clips.len() && marker_count == doc.markers.len(),
         "unowned clip or marker",
     )?;
     for (id, edge) in doc.transitions.iter() {

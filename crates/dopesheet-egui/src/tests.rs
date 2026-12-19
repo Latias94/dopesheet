@@ -204,12 +204,13 @@ fn filtered_rows_drive_click_and_marquee_hit_testing() {
     let (hidden, _) = test_curve(&mut doc, None, "Unrelated", &[(200, 0.0), (600, 1.0)]);
     let (a, a_keys) = test_curve(&mut doc, None, "Picked A", &[(200, 0.0), (600, 1.0)]);
     let (b, b_keys) = test_curve(&mut doc, None, "Picked B", &[(200, 2.0), (600, 3.0)]);
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.set_track_filter(TrackFilter {
         name_query: "picked".into(),
         animated_only: true,
         selected_only: false,
-    });
+    })
+    .unwrap();
     let mut widget = TimelineWidget::new();
     let mut harness = Headless::new(vec2(960.0, 430.0));
     let (frame, output) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
@@ -289,7 +290,8 @@ fn wheel_uses_the_same_pane_rules_as_the_core() {
             },
             ..viewport()
         },
-    );
+    )
+    .unwrap();
     let mut widget = TimelineWidget::new();
     let mut harness = Headless::new(vec2(960.0, 430.0));
     let (_, output) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
@@ -431,7 +433,7 @@ fn edit_text(
 fn inspector_value_activation_preserves_subframe_tick_and_coalesces_undo() {
     let mut doc = TimelineDoc::new(DocId(2));
     let (track, keys) = test_curve(&mut doc, None, "Scalar", &[(1, 2.25), (900, 8.0)]);
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.session_mut().selection.keys.push((track, keys[0]));
     let before = ws.doc().curve_track(track).unwrap().key(keys[0]).unwrap();
     let head = ws.doc().history_head();
@@ -570,7 +572,7 @@ fn inspector_curve_warp_requires_explicit_conversion_and_preserves_other_fields(
     clip.fade_in = Tick(11);
     clip.fade_out = Tick(13);
     let id = doc.add_clip(track, clip).unwrap();
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.session_mut().selection.clips.push(id);
     let mut inspector = TimelineInspector::new();
     let mut harness = Headless::new(vec2(360.0, 420.0));
@@ -650,7 +652,7 @@ fn context_menu_uses_right_clicked_key_and_rejects_stale_or_locked_target() {
     let mut doc = TimelineDoc::new(DocId(4));
     let parent = doc.add_track(None, TrackKind::Group).unwrap();
     let (track, keys) = test_curve(&mut doc, Some(parent), "Curve", &[(200, 1.0), (600, 2.0)]);
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.session_mut().selection.keys.push((track, keys[0]));
     let a = ws.doc().curve_track(track).unwrap().key(keys[0]).unwrap();
     let mut widget = TimelineWidget::new();
@@ -722,7 +724,7 @@ fn context_menu_uses_right_clicked_key_and_rejects_stale_or_locked_target() {
     let head = ws.doc().history_head();
     assert!(matches!(
         menu.execute(&mut ws, ContextAction::Interpolation(Interpolation::Linear)),
-        Err(CoreError::EditRejected(_))
+        Err(CoreError::LockedTrack(id)) if id==parent
     ));
     assert_eq!(ws.doc().history_head(), head);
 }
@@ -733,7 +735,7 @@ fn outliner_sibling_drag_reorders_snapshot_and_round_trips_history() {
     let parent = doc.add_track(None, TrackKind::Group).unwrap();
     let (a, _) = test_curve(&mut doc, Some(parent), "First", &[(200, 1.0)]);
     let (b, _) = test_curve(&mut doc, Some(parent), "Second", &[(400, 2.0)]);
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     let mut widget = TimelineWidget::new();
     let mut harness = Headless::new(vec2(920.0, 420.0));
     let (frame, _) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
@@ -803,7 +805,7 @@ fn edit_value(ws: &mut DopesheetWorkspace, track: TrackId, id: KeyId, value: f64
 fn history_panel_click_jumps_and_deferred_stale_click_is_rejected() {
     let mut doc = TimelineDoc::new(DocId(6));
     let (track, keys) = test_curve(&mut doc, None, "Curve", &[(200, 1.0)]);
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     edit_value(&mut ws, track, keys[0], 2.0, "First edit");
     edit_value(&mut ws, track, keys[0], 3.0, "Second edit");
     let mut history = TimelineHistoryPanel::new();
@@ -935,30 +937,35 @@ fn two_controlled_panes_render_one_host_playback_step() {
         "Camera",
         &[(0, 0.0), (4 * FLICKS_PER_SECOND, 1.0)],
     );
-    let mut host = MultiViewHost::from_doc(doc);
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
     host.playback.state = PlayState::Playing;
-    let mut a = host.create_pane(Viewport2D::default());
-    let mut b = host.create_pane(Viewport2D {
-        mode: ViewMode::GraphEditor {
-            y_mode: YAxisMode::Raw,
-        },
-        ..Viewport2D::default()
-    });
+    let a = host.create_pane(Viewport2D::default()).unwrap();
+    let b = host
+        .create_pane(Viewport2D {
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        })
+        .unwrap();
     let mut first = TimelineWidget::new();
     let mut second = TimelineWidget::new();
     let mut harness = Headless::new(vec2(1280.0, 500.0));
     host.step_playback(0.125).unwrap();
     let expected = Tick(FLICKS_PER_SECOND / 8).into();
-    let mut output = [TimelineWidgetOutput::default(); 2];
+    let mut output = [
+        TimelineWidgetOutput::default(),
+        TimelineWidgetOutput::default(),
+    ];
     harness.panel(vec![], Modifiers::NONE, |ui| {
         ui.columns(2, |columns| {
-            output[0] = first.show_pane(&mut columns[0], &mut host, &mut a).unwrap();
-            output[1] = second
-                .show_pane(&mut columns[1], &mut host, &mut b)
-                .unwrap();
+            output[0] = first.show_pane(&mut columns[0], &mut host, a).unwrap();
+            output[1] = second.show_pane(&mut columns[1], &mut host, b).unwrap();
         });
     });
     assert_eq!(host.playback.playhead, expected);
+    let a = host.pane(a).unwrap();
+    let b = host.pane(b).unwrap();
     assert_eq!(a.session().playback.playhead, expected);
     assert_eq!(b.session().playback.playhead, expected);
     assert!(a.snapshot().identity.is_some() && b.snapshot().identity.is_some());
@@ -1077,11 +1084,11 @@ fn clip_painter_receives_loop_seams_and_live_autosplit_media() {
     loop_clip.available_range = Some(TickRange::try_new(Tick::ZERO, Tick(200)).unwrap());
     loop_clip.loop_mode = ClipLoopMode::Loop;
     let looping = doc.add_clip(loops, loop_clip).unwrap();
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport());
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.session_mut().snap_config.enabled_time = false;
     ws.session_mut().ripple_options.preview = RipplePreviewMode::LiveReflow;
     ws.session_mut().ripple_options.spanning = SpanningClipPolicy::AutoSplit;
-    ws.session_mut().ripple_tracks = vec![main, spans];
+    *ws.session_mut().ripple_tracks = vec![main, spans];
     let mut widget = TimelineWidget::new();
     let mut harness = Headless::new(vec2(1240.0, 460.0));
     let mut recorder = MediaRecorder::default();
@@ -1563,4 +1570,66 @@ fn studio_software_offscreen_screenshot() {
             .write_image_data(&pixels)
             .unwrap();
     }
+}
+
+#[test]
+fn playback_then_ruler_seek_preserves_both_intervals_in_read_only_mode() {
+    let mut ws = DopesheetWorkspace::new(DocId(122), Viewport2D::default());
+    ws.set_edit_policy(dopesheet::interaction::EditPolicy::ReadOnly)
+        .unwrap();
+    let mut widget = TimelineWidget::new();
+    let mut ui = Headless::new(vec2(940., 450.));
+    let (_, first) = widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let rect = first.canvas_rect.unwrap();
+    let point = pos2(rect.center().x, rect.top() + 6.);
+    ws.editor().play();
+    let (_, out) = widget_frame(
+        &mut ui,
+        &mut widget,
+        &mut ws,
+        press(point, PointerButton::Primary, true, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert_eq!(out.playback_intervals.len(), 2);
+    let advance = out.playback_intervals[0];
+    let seek = out.playback_intervals[1];
+    assert!(advance.delta > TickReal::ZERO);
+    assert_eq!(seek.start, advance.delta);
+    assert_eq!(Some(seek), out.playback_interval);
+    assert!(out.changes.playhead_changed && !out.changes.document_changed);
+    assert_eq!(
+        out.captured_button,
+        Some(dopesheet::interaction::PointerButton::Primary)
+    );
+}
+
+#[test]
+fn collapse_at_zero_scroll_reports_visibility_change() {
+    let mut doc = TimelineDoc::new(DocId(77));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    test_curve(&mut doc, Some(group), "Child", &[(50, 1.)]);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(960., 430.));
+    let (_, frame) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let header = crate::draw::header_rect(frame.canvas_rect.unwrap(), &ws.session().viewport);
+    let point = crate::draw::header_row_layout(header, ws.snapshot().visible_rows[0])
+        .collapse
+        .unwrap()
+        .center();
+    let mut changed = false;
+    for down in [true, false] {
+        let (_, out) = widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(point, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+        changed |= out.changes.visibility_changed;
+        assert!(!out.changes.document_changed && !out.changes.preview_changed);
+    }
+    assert!(changed);
+    assert!(ws.session().collapsed_tracks.contains(&group));
+    assert_eq!(ws.session().viewport.scroll_y_px, 0.);
 }

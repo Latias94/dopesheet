@@ -12,8 +12,11 @@ use super::{
     InputOutcome, LeaseEvent, Modifiers, PointerButton, TimelineInput, TimelineKey, TimelineSession,
 };
 
+mod authoring;
 mod clips;
+mod host;
 mod playback_snap;
+mod projection;
 mod sessions;
 
 fn viewport() -> Viewport2D {

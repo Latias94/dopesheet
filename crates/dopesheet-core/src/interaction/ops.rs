@@ -17,7 +17,9 @@ use crate::model::{CurveKey, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, 
 use crate::time::{FrameRate, Tick, Timebase};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
 
-use super::{geometry::locked, selection::SelectionSet};
+use super::selection::SelectionSet;
+mod fields;
+pub use fields::*;
 
 /// A quaternion key's authored data, separate from its track-local handle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +27,8 @@ pub struct QuatKey {
     pub tick: Tick,
     pub quat: [f64; 4],
     pub interp: QuatInterp,
+    pub in_tangent: [f64; 4],
+    pub out_tangent: [f64; 4],
 }
 
 /// A discrete key's authored data, separate from its track-local handle.
@@ -56,6 +60,7 @@ pub enum ClipboardTrack {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyClipboard {
     pub source_doc_id: DocId,
+    pub source_instance: crate::InstanceId,
     pub anchor_tick: Tick,
     pub tracks: Vec<ClipboardTrack>,
 }
@@ -152,15 +157,15 @@ pub fn plan_copy_keys(doc: &TimelineDoc, selection: &SelectionSet) -> Result<Key
     }
     Ok(KeyClipboard {
         source_doc_id: doc.doc_id(),
+        source_instance: doc.instance_id(),
         anchor_tick,
         tracks,
     })
 }
 
 /// Plans a paste against committed keys, retaining destination handles at occupied ticks.
-/// The unqualified collision map relates clipboard source handles to destination survivors.
-/// The track-qualified map uses destination-document handles. A foreign source contributes
-/// an identity entry for its destination survivor. Input order breaks ties between pasted keys.
+/// Only a live source on the same runtime track can redirect the initiating selection.
+/// Input order breaks ties between pasted keys.
 pub fn plan_paste_keys(
     doc: &TimelineDoc,
     clipboard: &KeyClipboard,
@@ -192,7 +197,9 @@ pub fn plan_paste_keys(
         let view = key_track(doc, target)?;
         validate_collision_policy(view, options.collision_policy)?;
         let output = incoming.entry(target).or_default();
-        let same_track = clipboard.source_doc_id == doc.doc_id() && source_id == target;
+        let same_track = clipboard.source_instance == doc.instance_id()
+            && clipboard.source_doc_id == doc.doc_id()
+            && source_id == target;
         let pasted = |source, sample| PastedKey {
             source,
             same_track,
@@ -247,10 +254,12 @@ pub fn plan_paste_keys(
         paste_track(&mut delta, doc, track, &keys, options.collision_policy)?;
     }
     delta
-        .track_survivor_map
-        .sort_by_key(|&(track, source, survivor)| (track, source, source == survivor));
+        .selection
+        .initiating_view
+        .sort_by_key(|&(track, source, _)| (track, source));
     delta
-        .track_survivor_map
+        .selection
+        .initiating_view
         .dedup_by_key(|(track, source, _)| (*track, *source));
     Ok(edit_outcome(delta))
 }
@@ -303,6 +312,8 @@ pub fn plan_mirror_keys(
                         *key = mirrored;
                     }
                     KeySample::Quat(key) => {
+                        (key.in_tangent, key.out_tangent) =
+                            (key.out_tangent.map(|v| -v), key.in_tangent.map(|v| -v));
                         if let Some(KeySample::Quat(previous)) = previous {
                             key.interp = previous.interp;
                         }
@@ -451,7 +462,8 @@ fn paste_track(
         let collision = existing.is_some() || group.len() > 1;
         let key = match policy {
             KeyCollisionPolicy::Reject if collision => return Err(coincident()),
-            KeyCollisionPolicy::KeepExisting => existing.map_or(first, |(_, key)| key),
+            KeyCollisionPolicy::KeepExisting if existing.is_some() => continue,
+            KeyCollisionPolicy::KeepExisting => first,
             KeyCollisionPolicy::DualValuedKnot if collision => {
                 combine(existing.map_or(first, |(_, key)| key), last)
             }
@@ -471,11 +483,19 @@ fn paste_track(
             }
             id
         };
-        if collision {
-            for pasted in group {
-                delta.survivor_map.push((pasted.source, id));
-                let source = if pasted.same_track { pasted.source } else { id };
-                delta.track_survivor_map.push((track, source, id));
+        // The staged arena shares the original vacancies and receives inserts in
+        // transaction order, so new handles match the subsequent publication.
+        let written = if policy == KeyCollisionPolicy::KeepExisting {
+            &group[..1]
+        } else {
+            group
+        };
+        for pasted in written {
+            if pasted.same_track && pasted.source != id && original.index(pasted.source).is_some() {
+                delta
+                    .selection
+                    .initiating_view
+                    .push((track, pasted.source, id));
             }
         }
     }
@@ -494,7 +514,12 @@ fn plan_transform(
         validate_collision_policy(view, policy)?;
         let (times, ids) = view.layout();
         let mut staged = (0..ids.len()).map(|i| view.at(i)).collect::<Vec<_>>();
-        let mut previous = None;
+        // A mirrored quaternion track retains the outgoing mode at its final boundary.
+        let mut previous = if matches!(view, KeyTrack::Quat(_)) {
+            selected.last().map(|&i| staged[i])
+        } else {
+            None
+        };
         let mut changed_any = false;
         for index in selected {
             let begin = staged[index];
@@ -689,9 +714,7 @@ fn note_dirty(
     before: usize,
 ) -> Result<()> {
     if delta.forward_ops.len() != before {
-        if locked(doc, track).is_some() {
-            return Err(CoreError::EditRejected("authoring track is locked"));
-        }
+        doc.ensure_track_editable(track)?;
         delta.dirty_tracks.push(track);
     }
     Ok(())
@@ -706,8 +729,10 @@ fn edit_outcome(delta: EditDelta) -> EditOutcome {
 }
 
 fn record_survivor(delta: &mut EditDelta, track: TrackId, source: KeyId, survivor: KeyId) {
-    delta.track_survivor_map.push((track, source, survivor));
-    delta.survivor_map.push((source, survivor));
+    delta
+        .selection
+        .replaced_keys
+        .push((track, source, survivor));
 }
 
 fn validate_collision_policy(track: KeyTrack<'_>, policy: KeyCollisionPolicy) -> Result<()> {
@@ -849,6 +874,8 @@ fn quat_key(track: &QuatTrack, i: usize) -> QuatKey {
         tick: track.times()[i],
         quat: track.quats()[i],
         interp: track.interps()[i],
+        in_tangent: track.in_tangents().get(i).copied().unwrap_or_default(),
+        out_tangent: track.out_tangents().get(i).copied().unwrap_or_default(),
     }
 }
 
@@ -894,18 +921,40 @@ impl KeySample {
         match (self, id) {
             (Self::Curve(key), None) => EditOp::InsertCurveKey { track, key },
             (Self::Curve(key), Some(id)) => EditOp::UpdateCurveKey { track, id, key },
-            (Self::Quat(QuatKey { tick, quat, interp }), None) => EditOp::InsertQuatKey {
+            (
+                Self::Quat(QuatKey {
+                    tick,
+                    quat,
+                    interp,
+                    in_tangent,
+                    out_tangent,
+                }),
+                None,
+            ) => EditOp::InsertQuatHermiteKey {
                 track,
                 tick,
                 quat,
                 interp,
+                in_tangent,
+                out_tangent,
             },
-            (Self::Quat(QuatKey { tick, quat, interp }), Some(id)) => EditOp::UpdateQuatKey {
+            (
+                Self::Quat(QuatKey {
+                    tick,
+                    quat,
+                    interp,
+                    in_tangent,
+                    out_tangent,
+                }),
+                Some(id),
+            ) => EditOp::UpdateQuatHermiteKey {
                 track,
                 id,
                 tick,
                 quat,
                 interp,
+                in_tangent,
+                out_tangent,
             },
             (Self::Discrete(DiscreteKey { tick, payload }), None) => EditOp::InsertDiscreteKey {
                 track,
@@ -937,12 +986,14 @@ impl KeySample {
             (Self::Curve(key), TrackKind::Curve(curve), Some(id)) => {
                 curve.update_key(id, key).map(|()| id)
             }
-            (Self::Quat(key), TrackKind::Quat(quats), None) => {
-                quats.insert_key(key.tick, key.quat, key.interp)
-            }
-            (Self::Quat(key), TrackKind::Quat(quats), Some(id)) => quats
-                .update_key(id, key.tick, key.quat, key.interp)
-                .map(|()| id),
+            (Self::Quat(key), TrackKind::Quat(quats), id) => quats.write_authored_key(
+                id,
+                key.tick,
+                key.quat,
+                key.interp,
+                key.in_tangent,
+                key.out_tangent,
+            ),
             (Self::Discrete(key), TrackKind::Discrete(discrete), None) => {
                 discrete.insert_key(key.tick, key.payload)
             }
@@ -1020,7 +1071,10 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut target, &delta).unwrap();
+        apply_delta(&mut target, &delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let track = target.curve_track(to).unwrap();
         assert_eq!(track.times(), &[Tick(90), Tick(100), Tick(110)]);
         assert_eq!(track.values(), &[10.0, 15.0, 17.0]);
@@ -1036,7 +1090,10 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut target, &delta).unwrap();
+        apply_delta(&mut target, &delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let track = target.curve_track(to).unwrap();
         assert_eq!(track.times()[..2], [Tick(-10), Tick(0)]);
         assert_eq!(track.values()[..2], [5.0, 7.0]);
@@ -1044,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_collision_uses_the_destination_handle_and_both_survivor_maps() {
+    fn paste_collision_redirects_only_the_initiating_selection() {
         let mut doc = TimelineDoc::new(DocId(3));
         let mut first = scalar(10, 4.0);
         first.tangent.out_dt = 1.0;
@@ -1063,9 +1120,9 @@ mod tests {
         .unwrap()
         .into_delta()
         .unwrap();
-        assert_eq!(delta.survivor_map, [(source, target)]);
-        assert_eq!(delta.track_survivor_map, [(track, source, target)]);
-        apply_delta(&mut doc, &delta).unwrap();
+        assert_eq!(delta.selection.replaced_keys, []);
+        assert_eq!(delta.selection.initiating_view, [(track, source, target)]);
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let merged = doc.curve_track(track).unwrap().key(target).unwrap();
         assert_eq!(
             merged,
@@ -1102,14 +1159,14 @@ mod tests {
         .unwrap()
         .into_delta()
         .unwrap();
-        let applied = apply_delta(&mut target, &delta).unwrap();
-        assert_eq!(applied.receipt.survivor_map, [(copied, survivor)]);
-        assert_eq!(
-            applied.receipt.track_survivor_map,
-            [(to, survivor, survivor)]
-        );
+        let applied = apply_delta(&mut target, &delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(applied.receipt.selection.initiating_view, []);
+        assert_eq!(applied.receipt.selection.replaced_keys, []);
         let mut selection = selection([(to, untouched), (to, survivor)]);
-        selection.apply_track_survivor_map(&applied.receipt.track_survivor_map);
+        selection.apply_track_survivor_map(&applied.receipt.selection.initiating_view);
         assert_eq!(selection.keys, [(to, untouched), (to, survivor)]);
         assert_eq!(
             target.curve_track(to).unwrap().key(survivor),
@@ -1169,7 +1226,10 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut target, &delta).unwrap();
+        apply_delta(&mut target, &delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let KeyTrack::Quat(quat) = key_track(&target, q_to).unwrap() else {
             panic!("quaternion track")
         };
@@ -1181,7 +1241,9 @@ mod tests {
             QuatKey {
                 tick: Tick(10),
                 quat: rotation,
-                interp: QuatInterp::Squad
+                interp: QuatInterp::Squad,
+                in_tangent: [0.0; 4],
+                out_tangent: [0.0; 4],
             }
         );
         assert_eq!(
@@ -1235,7 +1297,7 @@ mod tests {
         .unwrap()
         .into_delta()
         .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let curve = doc.curve_track(track).unwrap();
         assert_eq!(curve.dense_to_key(), &[last, pivot, first]);
         assert_eq!(curve.values(), &[5.0, -2.0, 0.0]);
@@ -1265,7 +1327,7 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let updated = doc.curve_track(track).unwrap().key(pivot).unwrap();
         assert_eq!(
             updated,
@@ -1309,7 +1371,7 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let KeyTrack::Quat(quat) = key_track(&doc, q).unwrap() else {
             panic!("quaternion track")
         };
@@ -1341,13 +1403,13 @@ mod tests {
         .unwrap()
         .into_delta()
         .unwrap();
-        let applied = apply_delta(&mut doc, &delta).unwrap();
+        let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         assert_eq!(
-            applied.receipt.track_survivor_map,
+            applied.receipt.selection.replaced_keys,
             [(a, a1, a0), (b, b0, b1)]
         );
-        assert_eq!(applied.receipt.survivor_map, [(a1, a0), (b0, b1)]);
-        keys.apply_track_survivor_map(&applied.receipt.track_survivor_map);
+        assert_eq!(applied.receipt.selection.initiating_view, []);
+        keys.apply_track_survivor_map(&applied.receipt.selection.replaced_keys);
         assert_eq!(keys.keys, [(a, a0), (b, b1)]);
         assert_eq!(
             doc.curve_track(a).unwrap().key(a0).unwrap(),
@@ -1440,7 +1502,7 @@ mod tests {
         .unwrap()
         .into_delta()
         .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let curve = doc.curve_track(track).unwrap();
         let keys = curve_keys(curve);
         assert!(keys[5].tangent.out_dv.abs() > 0.01);
@@ -1509,7 +1571,7 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let curve = doc.curve_track(track).unwrap();
         let recalculated = curve.tangents()[2];
         assert!((recalculated.in_dv + 2.5 / 3.0).abs() < 1e-15);
@@ -1552,7 +1614,7 @@ mod tests {
             .unwrap()
             .into_delta()
             .unwrap();
-        apply_delta(&mut doc, &delta).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
         let curve = doc.curve_track(track).unwrap();
         assert_eq!(curve.values()[3].to_bits(), 1.0_f64.to_bits());
         assert_eq!(
@@ -1578,7 +1640,15 @@ mod tests {
             }],
         );
         let mut history = HistoryStack::default();
-        history.record(apply_delta(&mut doc, &update).unwrap(), "Earlier edit");
+        history
+            .record(
+                apply_delta(&mut doc, &update)
+                    .unwrap()
+                    .into_inner()
+                    .unwrap(),
+                "Earlier edit",
+            )
+            .unwrap();
         history.undo(&mut doc).unwrap().unwrap();
         let lease = doc
             .begin_lease(SessionId(88), &[track], KeyCollisionPolicy::Reject)

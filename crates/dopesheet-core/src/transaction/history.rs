@@ -1,10 +1,10 @@
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
 use crate::error::{CoreError, Result};
-use crate::id::{DocId, HistoryHeadId};
+use crate::id::{DocumentStamp, HistoryHeadId};
 use crate::model::TimelineDoc;
 
-use super::{AppliedDelta, ApplyReceipt, EditDelta, apply_delta, check_stamp};
+use super::{AppliedDelta, ApplyReceipt, EditDelta, apply_delta};
 
 #[derive(Debug)]
 struct Entry {
@@ -24,7 +24,7 @@ pub struct HistoryEntrySummary<'a> {
 #[derive(Debug)]
 pub struct HistoryStack {
     max_depth: usize,
-    head: Option<(DocId, HistoryHeadId)>,
+    head: Option<DocumentStamp>,
     undo: VecDeque<Entry>,
     redo: Vec<Entry>,
 }
@@ -45,14 +45,44 @@ impl HistoryStack {
         }
     }
 
-    /// Records an already published edit. A discontinuity starts a new history chain.
-    pub fn record(&mut self, applied: AppliedDelta, label: impl Into<String>) {
-        let delta = applied.into_delta();
-        if self.head != Some((delta.doc_id, delta.expected_head)) {
-            self.undo.clear();
-        }
+    /// Drop undo and redo entries and unbind this stack.
+    pub fn clear(&mut self) {
+        self.head = None;
+        self.undo.clear();
         self.redo.clear();
-        self.head = Some((delta.doc_id, HistoryHeadId(delta.expected_head.0 + 1)));
+    }
+
+    /// Start a new chain at the current publication.
+    pub fn reset_to_document(&mut self, doc: &TimelineDoc) {
+        self.clear();
+        self.head = Some(doc.stamp());
+    }
+
+    /// An unbound stack has no current publication and returns false.
+    pub fn is_current(&self, doc: &TimelineDoc) -> bool {
+        self.head == Some(doc.stamp())
+    }
+
+    pub(crate) fn validate(&self, doc: &TimelineDoc) -> Result<()> {
+        if let Some(stamp) = self.head {
+            doc.validate_stamp(stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Records a publication extending this chain. Explicitly reset after external edits.
+    pub fn record(&mut self, applied: AppliedDelta, label: impl Into<String>) -> Result<()> {
+        let AppliedDelta { receipt, delta } = applied;
+        if let Some(head) = self.head {
+            head.validate(delta.stamp)?;
+        }
+        let published = DocumentStamp {
+            history_head: HistoryHeadId(delta.stamp.history_head.0 + 1),
+            ..delta.stamp
+        };
+        published.validate(receipt.stamp)?;
+        self.head = Some(published);
+        self.redo.clear();
         if self.max_depth != 0 {
             if self.undo.len() == self.max_depth {
                 self.undo.pop_front();
@@ -62,6 +92,7 @@ impl HistoryStack {
                 label: label.into(),
             });
         }
+        Ok(())
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -73,7 +104,7 @@ impl HistoryStack {
     }
 
     /// Returns the document and publication stamp of the history chain, if bound.
-    pub const fn current_head(&self) -> Option<(DocId, HistoryHeadId)> {
+    pub const fn current_head(&self) -> Option<DocumentStamp> {
         self.head
     }
 
@@ -104,28 +135,29 @@ impl HistoryStack {
     }
 
     /// Replays the steps to a retained position and returns receipts in publication order.
-    /// The document and the history chain must still be at the head the caller observed.
+    /// The caller must supply the full document stamp observed when choosing the position.
     pub fn jump_to(
         &mut self,
         doc: &mut TimelineDoc,
-        expected_head: HistoryHeadId,
+        expected_stamp: DocumentStamp,
         target_position: usize,
     ) -> Result<Vec<ApplyReceipt>> {
-        check_stamp(doc, doc.doc_id(), expected_head)?;
+        doc.validate_stamp(expected_stamp)?;
+        self.validate(doc)?;
         if target_position > self.undo_len() + self.redo_len() {
             return Err(CoreError::EditRejected("history position out of bounds"));
         }
-        if let Some((id, head)) = self.head {
-            check_stamp(doc, id, head)?;
-        }
-
         let current = self.current_position();
         let steps = current.abs_diff(target_position);
         let increments = u64::try_from(steps).map_err(|_| CoreError::ArithmeticOverflow)?;
         // Every replay publishes a head and invalidates the preview. Check the full jump first.
-        if [expected_head.0, doc.publish_rev(), doc.preview_seq()]
-            .into_iter()
-            .any(|counter| counter.checked_add(increments).is_none())
+        if [
+            expected_stamp.history_head.0,
+            doc.publish_rev(),
+            doc.preview_seq(),
+        ]
+        .into_iter()
+        .any(|counter| counter.checked_add(increments).is_none())
         {
             return Err(CoreError::ArithmeticOverflow);
         }
@@ -142,11 +174,12 @@ impl HistoryStack {
     }
 
     pub fn undo(&mut self, doc: &mut TimelineDoc) -> Result<Option<ApplyReceipt>> {
+        self.validate(doc)?;
         let Some(entry) = self.undo.back() else {
             return Ok(None);
         };
-        let applied = self.replay(doc, entry, true)?;
-        self.head = Some((doc.doc_id(), applied.receipt.new_head));
+        let applied = Self::replay(doc, entry, true)?;
+        self.head = Some(doc.stamp());
         let mut entry = self.undo.pop_back().expect("replayed undo entry");
         let AppliedDelta { receipt, delta } = applied;
         entry.delta.forward_ops = delta.inverse_ops;
@@ -155,20 +188,19 @@ impl HistoryStack {
     }
 
     pub fn redo(&mut self, doc: &mut TimelineDoc) -> Result<Option<ApplyReceipt>> {
+        self.validate(doc)?;
         let Some(entry) = self.redo.last() else {
             return Ok(None);
         };
-        let applied = self.replay(doc, entry, false)?;
-        self.head = Some((doc.doc_id(), applied.receipt.new_head));
+        let applied = Self::replay(doc, entry, false)?;
+        self.head = Some(doc.stamp());
         let mut entry = self.redo.pop().expect("replayed redo entry");
         entry.delta = applied.delta;
         self.undo.push_back(entry);
         Ok(Some(applied.receipt))
     }
 
-    fn replay(&self, doc: &mut TimelineDoc, entry: &Entry, undo: bool) -> Result<AppliedDelta> {
-        let (id, head) = self.head.expect("recorded history chain");
-        check_stamp(doc, id, head)?;
+    fn replay(doc: &mut TimelineDoc, entry: &Entry, undo: bool) -> Result<AppliedDelta> {
         let ops = if undo {
             &entry.delta.inverse_ops
         } else {
@@ -177,11 +209,13 @@ impl HistoryStack {
         let mut delta = EditDelta::new(doc, ops.clone());
         delta.dirty_tracks.clone_from(&entry.delta.dirty_tracks);
         if !undo {
-            delta.survivor_map.clone_from(&entry.delta.survivor_map);
             delta
-                .track_survivor_map
-                .clone_from(&entry.delta.track_survivor_map);
+                .selection
+                .replaced_keys
+                .clone_from(&entry.delta.selection.replaced_keys);
         }
-        apply_delta(doc, &delta)
+        apply_delta(doc, &delta)?
+            .into_inner()
+            .ok_or(CoreError::InvariantViolation("empty history restore"))
     }
 }

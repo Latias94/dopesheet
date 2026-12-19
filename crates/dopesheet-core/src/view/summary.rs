@@ -22,18 +22,63 @@ use super::{
 const MIN_KEY_GAP_PX: f64 = 3.0;
 const MAX_CLIP_MEDIA_SEGMENTS: usize = 64;
 
-pub(super) fn project(
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RowMetrics {
+    pub total_rows: usize,
+    pub content_height_px: f32,
+    pub max_scroll_y_px: f32,
+}
+
+fn pane(viewport: &Viewport2D) -> (f32, f32) {
+    // A graph-only view can still display a full-height independent outliner.
+    let top = viewport.layout.ruler_height_px;
+    viewport
+        .pane_y_ranges()
+        .dopesheet
+        .unwrap_or((top, viewport.canvas_px.1.max(top)))
+}
+
+pub(crate) fn metrics(viewport: &Viewport2D, total_rows: usize) -> RowMetrics {
+    let (top, bottom) = pane(viewport);
+    let content_height_px = (total_rows as f32 * viewport.layout.row_height_px).min(f32::MAX);
+    RowMetrics {
+        total_rows,
+        content_height_px,
+        max_scroll_y_px: (content_height_px - (bottom - top)).max(0.0),
+    }
+}
+
+/// Projects just the on-screen rows and measures the entire filtered tree.
+pub fn project_track_rows(
     doc: &TimelineDoc,
-    input: ProjectionInput<'_>,
     viewport: &Viewport2D,
-    (top, bottom): (f32, f32),
-    snapshot: &mut TimelineViewSnapshot,
-) -> Result<()> {
-    let tree = doc.track_tree();
+    overlay: &super::ViewOverlayInput<'_>,
+    out: &mut Vec<VisibleTrackRow>,
+) -> Result<RowMetrics> {
+    out.clear();
+    viewport.validate_for_projection()?;
+    let total_rows = project_rows(doc, viewport, overlay, out, true)?;
+    Ok(metrics(viewport, total_rows))
+}
+
+// The full timeline does not need the total. Stop at the bottom of the pane in that case.
+fn project_rows(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    overlay: &super::ViewOverlayInput<'_>,
+    out: &mut Vec<VisibleTrackRow>,
+    measure_all: bool,
+) -> Result<usize> {
+    let (top, bottom) = pane(viewport);
+    let mut total_rows = 0;
     let height = viewport.layout.row_height_px;
-    for (index, track) in input.overlay.track_visibility().rows(doc).enumerate() {
+    for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
+        total_rows += 1;
         let (y, end_y) = row_bounds(viewport, top, index);
-        if y >= f64::from(bottom) {
+        if top >= bottom || y >= f64::from(bottom) {
+            if measure_all {
+                continue;
+            }
             break;
         }
         let track_id = track.id;
@@ -49,9 +94,9 @@ pub(super) fn project(
             TrackKind::Marker(_) => VisibleTrackKind::Marker,
         };
         let collapsed =
-            kind == VisibleTrackKind::Group && input.overlay.collapsed_tracks.contains(&track_id);
+            kind == VisibleTrackKind::Group && overlay.collapsed_tracks.contains(&track_id);
         if end_y > f64::from(top) {
-            snapshot.visible_rows.push(VisibleTrackRow {
+            out.push(VisibleTrackRow {
                 track_id,
                 track_rev: entry.revision(),
                 depth: track.depth,
@@ -61,14 +106,32 @@ pub(super) fn project(
                 collapsed,
                 muted: flags.contains(TrackFlags::MUTE),
                 solo: flags.contains(TrackFlags::SOLO),
+                effective_locked: doc.locking_track(track_id)?.is_some(),
                 locked: flags.contains(TrackFlags::LOCKED),
-                selected: input.overlay.selected_tracks.contains(&track_id),
+                selected: overlay.selected_tracks.contains(&track_id),
                 unit: properties.unit,
                 color_token: track_id.index(),
             });
         }
     }
 
+    Ok(total_rows)
+}
+
+pub(super) fn project(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    viewport: &Viewport2D,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let tree = doc.track_tree();
+    project_rows(
+        doc,
+        viewport,
+        input.overlay,
+        &mut snapshot.visible_rows,
+        false,
+    )?;
     for index in 0..snapshot.visible_rows.len() {
         let row = snapshot.visible_rows[index];
         let entry = tree

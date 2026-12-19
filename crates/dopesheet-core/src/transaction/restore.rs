@@ -25,7 +25,11 @@ pub(super) struct Changes {
 }
 
 type Arena<K, T> = (SlotArena<K, T>, Vacancies<K>);
-type Clips = (Arena<ClipId, Clip>, BTreeMap<TrackId, BTreeSet<ClipId>>);
+type OwnedArena<K, T> = (Arena<K, T>, Vec<Option<TrackId>>);
+type Clips = (
+    OwnedArena<ClipId, Clip>,
+    BTreeMap<TrackId, BTreeSet<ClipId>>,
+);
 type Transitions = (
     Arena<TransitionId, CrossfadeEdge>,
     BTreeMap<TransitionPair, TransitionId>,
@@ -45,7 +49,7 @@ pub(super) struct StatePatch {
     tracks: Tracks,
     roots: Option<Vec<TrackId>>,
     clips: Option<Clips>,
-    markers: Option<Arena<MarkerId, Marker>>,
+    markers: Option<OwnedArena<MarkerId, Marker>>,
     transitions: Option<Transitions>,
     links: Option<Arena<LinkGroupId, LinkGroup>>,
     channels: Option<Arena<ChannelGroupId, ChannelGroup>>,
@@ -53,20 +57,6 @@ pub(super) struct StatePatch {
 }
 
 impl StatePatch {
-    pub fn empty() -> Self {
-        Self {
-            dirty: BTreeSet::new(),
-            tracks: Tracks::Entries(Vec::new()),
-            roots: None,
-            clips: None,
-            markers: None,
-            transitions: None,
-            links: None,
-            channels: None,
-            timebase: None,
-        }
-    }
-
     pub fn from_track_entries(
         dirty: BTreeSet<TrackId>,
         entries: Vec<(TrackId, TrackEntry)>,
@@ -99,12 +89,13 @@ impl StatePatch {
             dirty,
             tracks,
             roots: changes.roots.then_some(doc.root_tracks),
-            clips: changes
-                .clips
-                .then_some(((doc.clips, doc.vacancies.clips), doc.warp_dependents)),
+            clips: changes.clips.then_some((
+                ((doc.clips, doc.vacancies.clips), doc.clip_owners),
+                doc.warp_dependents,
+            )),
             markers: changes
                 .markers
-                .then_some((doc.markers, doc.vacancies.markers)),
+                .then_some(((doc.markers, doc.vacancies.markers), doc.marker_owners)),
             transitions: changes.transitions.then_some((
                 (doc.transitions, doc.vacancies.transitions),
                 doc.transitions_by_pair,
@@ -151,11 +142,13 @@ impl StatePatch {
         if let Some(roots) = &mut self.roots {
             mem::swap(roots, &mut doc.root_tracks);
         }
-        if let Some((arena, dependents)) = &mut self.clips {
+        if let Some(((arena, owners), dependents)) = &mut self.clips {
+            mem::swap(owners, &mut doc.clip_owners);
             swap_arena(arena, &mut doc.clips, &mut doc.vacancies.clips);
             mem::swap(dependents, &mut doc.warp_dependents);
         }
-        if let Some(arena) = &mut self.markers {
+        if let Some((arena, owners)) = &mut self.markers {
+            mem::swap(owners, &mut doc.marker_owners);
             swap_arena(arena, &mut doc.markers, &mut doc.vacancies.markers);
         }
         if let Some((arena, pairs)) = &mut self.transitions {

@@ -1,4 +1,5 @@
 use dear_imgui_rs::Ui;
+use dopesheet::DocumentStamp;
 use dopesheet::curve::{
     BakeOptions, BakeStep, EasingDir, EasingKind, EasingSpec, Extrapolation, Interpolation,
     SimplifyOptions, SmoothFilter, SmoothOptions, TangentMode, plan_bake_curve,
@@ -11,12 +12,13 @@ use dopesheet::interaction::{
     plan_duplicate_keys, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
     plan_set_key_tangents,
 };
+use dopesheet::interaction::{CurveSettings, EditPolicy, plan_set_curve_settings};
 use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
 use dopesheet::model::{TimelineDoc, TrackKind};
-use dopesheet::transaction::{EditDelta, EditOp, EditOutcome};
+use dopesheet::transaction::EditOutcome;
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, TrackId};
 
-use crate::view_access::{DocumentStamp, ViewAccess, unlocked_track};
+use dopesheet::TimelineEditor;
 
 pub(crate) const INTERPOLATIONS: [(&str, Interpolation); 9] = [
     ("Constant", Interpolation::Constant),
@@ -136,7 +138,7 @@ impl ContextMenuState {
             Vec::new()
         };
         self.locked = Some(LockedTarget {
-            stamp: DocumentStamp::new(doc),
+            stamp: doc.stamp(),
             target,
             item,
             keys: SelectionSet {
@@ -163,12 +165,12 @@ impl ContextMenuState {
         ws: &mut DopesheetWorkspace,
         action: ContextMenuAction,
     ) -> Result<bool> {
-        self.dispatch_to_view(&mut ViewAccess::Workspace(ws), action)
+        self.dispatch_to_view(&mut TimelineEditor::Workspace(ws), action)
     }
 
     fn dispatch_to_view(
         &mut self,
-        view: &mut ViewAccess<'_>,
+        view: &mut TimelineEditor<'_>,
         action: ContextMenuAction,
     ) -> Result<bool> {
         use ContextMenuAction as Action;
@@ -237,14 +239,14 @@ impl ContextMenuState {
             Action::Interpolation(interp) => {
                 locked.validate_keys(doc)?;
                 (
-                    plan_set_key_tangents(doc, keys, Some(interp), None, false)?,
+                    plan_set_key_tangents(doc, keys, Some(interp), None, true)?,
                     "Set key interpolation",
                 )
             }
             Action::TangentMode(mode) => {
                 locked.validate_keys(doc)?;
                 (
-                    plan_set_key_tangents(doc, keys, None, Some(mode), false)?,
+                    plan_set_key_tangents(doc, keys, None, Some(mode), true)?,
                     "Set key tangent mode",
                 )
             }
@@ -291,10 +293,10 @@ impl ContextMenuState {
                 "Clean redundant keys",
             ),
         };
-        view.apply_outcome(outcome, label)
+        Ok(view.apply_outcome(outcome, label)?.is_some())
     }
 
-    pub(crate) fn show_popup(&mut self, ui: &Ui, view: &mut ViewAccess<'_>) -> Result<bool> {
+    pub(crate) fn show_popup(&mut self, ui: &Ui, view: &mut TimelineEditor<'_>) -> Result<bool> {
         let Some(_popup) = ui.begin_popup("##timeline-context") else {
             self.locked = None;
             return Ok(false);
@@ -321,20 +323,28 @@ impl ContextMenuState {
                 .keys
                 .iter()
                 .all(|&(track, _)| doc.curve_track(track).is_ok());
-        let action = menu(ui, locked, entry.kind(), can_paste, scalar_keys);
+        let action = menu(
+            ui,
+            locked,
+            entry.kind(),
+            can_paste,
+            scalar_keys,
+            view.edit_policy() == EditPolicy::ReadOnly,
+        );
         action.map_or(Ok(false), |action| self.dispatch_to_view(view, action))
     }
 }
 
 impl LockedTarget {
     fn validate<'a>(&self, doc: &'a TimelineDoc) -> Result<&'a dopesheet::model::TrackEntry> {
-        self.stamp.validate(doc)?;
+        doc.validate_stamp(self.stamp)?;
         let track = self.item.track();
-        let entry = unlocked_track(doc, track)?;
+        doc.ensure_track_editable(track)?;
+        let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
         match self.item {
             MenuItem::Key(_, key) => validate_key(entry.kind(), track, key)?,
             MenuItem::Clip(_, clip) => {
-                if !doc.clip_track(track)?.clips().contains(&clip) || doc.clip(clip).is_none() {
+                if doc.clip_owner(clip) != Some(track) {
                     return Err(CoreError::InvalidHandle("context menu clip"));
                 }
             }
@@ -348,7 +358,14 @@ impl LockedTarget {
             return Err(CoreError::EditRejected("action requires a key target"));
         }
         for &(track, key) in &self.keys.keys {
-            validate_key(unlocked_track(doc, track)?.kind(), track, key)?;
+            doc.ensure_track_editable(track)?;
+            validate_key(
+                doc.track(track)
+                    .ok_or(CoreError::InvalidHandle("track"))?
+                    .kind(),
+                track,
+                key,
+            )?;
         }
         Ok(())
     }
@@ -402,7 +419,11 @@ fn validate_key(kind: &TrackKind, track: TrackId, key: KeyId) -> Result<()> {
 }
 
 fn validate_paste_track(doc: &TimelineDoc, track: TrackId, source: &ClipboardTrack) -> Result<()> {
-    let kind = unlocked_track(doc, track)?.kind();
+    doc.ensure_track_editable(track)?;
+    let kind = doc
+        .track(track)
+        .ok_or(CoreError::InvalidHandle("track"))?
+        .kind();
     if matches!(
         (source, kind),
         (ClipboardTrack::Curve { .. }, TrackKind::Curve(_))
@@ -424,36 +445,33 @@ fn extrapolation(
     let curve = doc.curve_track(track)?;
     let (before, after) = (curve.pre_extrapolation, curve.post_extrapolation);
     let (pre_extrapolation, post_extrapolation) = if pre { (mode, after) } else { (before, mode) };
-    if (pre_extrapolation, post_extrapolation) == (before, after) {
-        return Ok(EditOutcome::NoChange);
-    }
-    Ok(EditOutcome::Changed(EditDelta::new(
+    plan_set_curve_settings(
         doc,
-        vec![EditOp::SetCurveSettings {
-            track,
-            smooth_mode: curve.smooth_mode,
+        track,
+        CurveSettings {
             pre_extrapolation,
             post_extrapolation,
-            cyclic_handles: curve.cyclic_handles,
-        }],
-    )))
+            ..CurveSettings::from(curve)
+        },
+    )
 }
 
 fn select(selection: &mut SelectionSet, item: MenuItem) -> bool {
+    use dopesheet::interaction::SelectionIntent::Replace;
     let selected = match item {
         MenuItem::Key(track, key) => selection.keys.contains(&(track, key)),
         MenuItem::Clip(_, clip) => selection.clips.contains(&clip),
         MenuItem::Track(track) => selection.tracks.contains(&track),
     };
-    if !selected {
-        selection.clear();
-        match item {
-            MenuItem::Key(track, key) => selection.keys.push((track, key)),
-            MenuItem::Clip(_, clip) => selection.clips.push(clip),
-            MenuItem::Track(track) => selection.tracks.push(track),
-        }
+    if selected {
+        return false;
     }
-    !selected
+
+    match item {
+        MenuItem::Key(track, key) => selection.select_key(track, key, Replace),
+        MenuItem::Clip(_, clip) => selection.select_clip(clip, Replace),
+        MenuItem::Track(track) => selection.select_track(track, Replace),
+    }
 }
 
 fn menu(
@@ -462,6 +480,7 @@ fn menu(
     kind: &TrackKind,
     can_paste: bool,
     scalar_keys: bool,
+    read_only: bool,
 ) -> Option<ContextMenuAction> {
     use ContextMenuAction as Action;
 
@@ -472,6 +491,9 @@ fn menu(
     };
     if ui.menu_item(select_label) {
         return Some(Action::Select);
+    }
+    if read_only {
+        return (!locked.keys.keys.is_empty() && ui.menu_item("Copy")).then_some(Action::Copy);
     }
     if scalar_keys {
         ui.separator();

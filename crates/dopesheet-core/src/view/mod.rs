@@ -16,11 +16,14 @@ pub use rows::TrackFilter;
 pub(crate) use rows::{TrackVisibility, row_bounds};
 pub use snapshot::{
     DensitySpan, SnapshotIdentity, SummaryKeyMarker, TangentSide, TimelineViewSnapshot,
-    TrackNormalizationRange, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade,
-    VisibleCurveSegment, VisibleGraphKey, VisibleKeyMarker, VisibleM4Strip, VisibleMarker,
-    VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle,
-    VisibleTrackKind, VisibleTrackRow, YAxisInfo, build_view_snapshot,
+    TrackNormalizationRange, UpdatedLayers, ViewRevisions, ViewStamp, VisibleClip,
+    VisibleClipMediaSegment, VisibleCrossfade, VisibleCurveSegment, VisibleGraphKey,
+    VisibleKeyMarker, VisibleM4Strip, VisibleMarker, VisibleRetimeCage, VisibleRippleGhost,
+    VisibleSnapGuide, VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow, YAxisInfo,
+    build_view_snapshot, update_view_snapshot,
 };
+pub(crate) use summary::metrics as row_metrics;
+pub use summary::{RowMetrics, project_track_rows};
 pub use viewport::{
     PaneYRanges, RetimeCageBounds, RippleGhostClip, RowLayoutConfig, SelectionRectPx, SnapGuide,
     SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,

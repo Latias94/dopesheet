@@ -32,7 +32,7 @@ fn bench_nle_solvers(c: &mut Criterion) {
             let feas = trim_feasibility(&doc_clips, warped_clip, TrimEdge::Tail).unwrap();
             let delta = feas.clamp_delta(SEC / 10);
             let plan = plan_trim(&doc_clips, warped_clip, TrimEdge::Tail, delta).unwrap();
-            black_box(plan.delta.forward_ops.len())
+            black_box(plan.into_inner().map_or(0, |p| p.delta.forward_ops.len()))
         });
     });
 
@@ -41,7 +41,7 @@ fn bench_nle_solvers(c: &mut Criterion) {
             let feas = roll_feasibility(&doc_clips, mid_clip, next_clip).unwrap();
             let delta = feas.clamp_delta(SEC / 12);
             let plan = plan_roll(&doc_clips, mid_clip, next_clip, delta).unwrap();
-            black_box(plan.delta.forward_ops.len())
+            black_box(plan.into_inner().map_or(0, |p| p.delta.forward_ops.len()))
         });
     });
 
@@ -49,7 +49,7 @@ fn bench_nle_solvers(c: &mut Criterion) {
         let cut = Tick(doc_clips.clip(mid_clip).unwrap().start.0 + SEC / 2);
         b.iter(|| {
             let plan = plan_split(&doc_clips, mid_clip, cut).unwrap();
-            black_box(plan.splits.len())
+            black_box(plan.into_inner().unwrap().splits.len())
         });
     });
 
@@ -78,7 +78,7 @@ fn bench_nle_solvers(c: &mut Criterion) {
             |b, _| {
                 b.iter(|| {
                     let plan = plan_ripple(&doc, &tracks, pivot, SEC / 4, options).unwrap();
-                    black_box(plan.delta.forward_ops.len())
+                    black_box(plan.into_inner().map_or(0, |p| p.delta.forward_ops.len()))
                 });
             },
         );
@@ -114,8 +114,11 @@ fn bench_transactions_and_history(c: &mut Criterion) {
                     key: updated,
                 }],
             );
-            let applied = apply_delta(&mut doc, &delta).unwrap();
-            history.record(applied, "nudge");
+            let applied = apply_delta(&mut doc, &delta)
+                .unwrap()
+                .into_inner()
+                .expect("fixture publishes an edit");
+            history.record(applied, "nudge").unwrap();
             history.undo(&mut doc).unwrap();
             history.redo(&mut doc).unwrap();
             black_box(doc.history_head())
@@ -145,8 +148,11 @@ fn bench_transactions_and_history(c: &mut Criterion) {
                     key: updated,
                 }],
             );
-            let applied = apply_delta(&mut studio.doc, &delta).unwrap();
-            studio_history.record(applied, "hero nudge");
+            let applied = apply_delta(&mut studio.doc, &delta)
+                .unwrap()
+                .into_inner()
+                .expect("fixture publishes an edit");
+            studio_history.record(applied, "hero nudge").unwrap();
             studio_history.undo(&mut studio.doc).unwrap();
             studio_history.redo(&mut studio.doc).unwrap();
             black_box(studio.doc.history_head())
@@ -166,8 +172,11 @@ fn bench_transactions_and_history(c: &mut Criterion) {
                 (d, plan, HistoryStack::new(8))
             },
             |(mut d, plan, mut h)| {
-                let applied = apply_delta(&mut d, &plan.delta).unwrap();
-                h.record(applied, "ripple");
+                let applied = dopesheet::nle::apply_plan(&mut d, &plan.into_inner().unwrap())
+                    .unwrap()
+                    .into_inner()
+                    .expect("fixture publishes an edit");
+                h.record(applied, "ripple").unwrap();
                 h.undo(&mut d).unwrap();
                 h.redo(&mut d).unwrap();
                 black_box(d.history_head())

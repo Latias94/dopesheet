@@ -25,10 +25,11 @@ pub use modifier::{
 };
 #[cfg(feature = "edit")]
 pub use process::{
-    BakeOptions, BakeStep, SimplifyMode, SimplifyOptions, SmoothFilter, SmoothOptions, bake_curve,
-    clean_redundant_keys, plan_bake_curve, plan_bake_modifiers, plan_clean_redundant_keys,
-    plan_resample_curve, plan_simplify_curve, plan_smooth_curve, resample_curve,
-    simplify_curve_bezier, smooth_curve,
+    BakeOptions, BakeStep, ModifierBakePolicy, SimplifyMode, SimplifyOptions, SmoothFilter,
+    SmoothOptions, bake_curve, clean_redundant_keys, estimate_bake_samples, plan_bake_curve,
+    plan_bake_modifiers, plan_clean_redundant_keys, plan_resample_curve, plan_simplify_curve,
+    plan_simplify_curve_bezier, plan_smooth_curve, resample_curve, simplify_curve_bezier,
+    smooth_curve,
 };
 pub(crate) use rotation::eval_quat_hermite_span;
 pub use rotation::{

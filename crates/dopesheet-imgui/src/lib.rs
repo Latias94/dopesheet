@@ -28,8 +28,9 @@ mod input;
 mod inspector;
 mod outliner;
 mod theme;
-mod view_access;
+
 mod widget;
+pub use dopesheet::PlaybackIntervals;
 
 pub use context_menu::{ContextMenuAction, ContextMenuState};
 pub use curve_field::{CurveField, CurveFieldConfig, CurvePreset};

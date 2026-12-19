@@ -85,7 +85,7 @@ pub fn fold_media_tick(
 }
 
 /// Canonical clip placement and source mapping. The document assigns `id` on insertion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Clip {
     pub id: ClipId,

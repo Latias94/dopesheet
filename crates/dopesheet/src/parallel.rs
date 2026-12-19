@@ -12,7 +12,7 @@ use crate::eval::{
     evaluate_curve_at,
 };
 use crate::model::{TimelineDoc, TrackFlags, TrackKind};
-use crate::{CoreError, DocId, HistoryHeadId, InstanceId, Result, TickReal, TrackId};
+use crate::{CoreError, DocumentStamp, Result, TickReal, TrackId};
 
 // CompiledCurveBatch reserves the high two bits of a u32 slot for the blend operation.
 const MAX_CURVE_SLOTS: usize = 1 << 30;
@@ -100,9 +100,7 @@ impl SlotLayout {
 
 #[derive(Clone, Copy, Debug)]
 struct BatchLayout {
-    instance_id: InstanceId,
-    doc_id: DocId,
-    history_head: HistoryHeadId,
+    stamp: DocumentStamp,
     publish_rev: u64,
     slots: SlotLayout,
 }
@@ -129,9 +127,7 @@ impl BatchLayout {
             });
         }
         Ok(Self {
-            instance_id: doc.instance_id(),
-            doc_id: doc.doc_id(),
-            history_head: doc.history_head(),
+            stamp: doc.stamp(),
             publish_rev: doc.publish_rev(),
             slots: SlotLayout::new(output_len, shard_count),
         })
@@ -144,21 +140,22 @@ impl BatchLayout {
         out_len: usize,
     ) -> Result<SlotLayout> {
         let batch = batch.ok_or(CoreError::InvariantViolation("sharded batch is uncompiled"))?;
-        if batch.doc_id != doc.doc_id() {
+        if batch.stamp.doc_id != doc.doc_id() {
             return Err(CoreError::DocumentMismatch {
-                expected: batch.doc_id,
+                expected: batch.stamp.doc_id,
                 actual: doc.doc_id(),
             });
         }
-        if batch.instance_id != doc.instance_id() {
+        if batch.stamp.instance_id != doc.instance_id() {
             return Err(CoreError::InstanceMismatch {
-                expected: batch.instance_id,
+                expected: batch.stamp.instance_id,
                 actual: doc.instance_id(),
             });
         }
-        if batch.history_head != doc.history_head() || batch.publish_rev != doc.publish_rev() {
+        if batch.stamp.history_head != doc.history_head() || batch.publish_rev != doc.publish_rev()
+        {
             return Err(CoreError::HistoryHeadMismatch {
-                expected: batch.history_head,
+                expected: batch.stamp.history_head,
                 actual: doc.history_head(),
             });
         }
@@ -517,6 +514,7 @@ impl ShardedQuatBatch {
 
 #[cfg(test)]
 mod tests {
+    use crate::DocId;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Barrier, Mutex};

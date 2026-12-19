@@ -41,7 +41,7 @@ fn filtered_snapshot_hit_and_marquee_share_the_same_rows_without_allocating() {
             (track, ids)
         });
     let mut view = session(1);
-    view.track_filter = TrackFilter {
+    *view.track_filter = TrackFilter {
         name_query: "sHoW".into(),
         animated_only: true,
         selected_only: true,
@@ -139,7 +139,7 @@ fn controlled_collision_remaps_only_the_affected_track_after_apply() {
     assert_eq!(view.selection.keys, [(track, moving), (other, same_id)]);
     let proposal = outcome.commit_proposal.unwrap();
     let delta = delta_from_commit_proposal(&doc, &proposal).unwrap();
-    let applied = apply_delta(&mut doc, &delta).unwrap();
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     view.accept_commit(&doc, &proposal, &applied.receipt)
         .unwrap();
     assert_eq!(view.selection.keys, [(track, stationary), (other, same_id)]);
@@ -467,7 +467,7 @@ proptest! {
         let mut b = session(2);
         let mut history = HistoryStack::default();
         let external = EditDelta::new(&doc, vec![EditOp::UpdateCurveKey { track, id, key: host_key }]);
-        if undo { history.record(apply_delta(&mut doc, &external).unwrap(), "Host edit"); }
+        if undo { history.record(apply_delta(&mut doc, &external).unwrap().into_inner().unwrap(), "Host edit").unwrap(); }
         let x = if undo { 106 } else { 100 };
         let old = begin(&mut a, &mut doc, (x as f32, 40.0));
         a.handle_input(&mut doc, motion(((x + dx) as f32, 40.0))).unwrap();
@@ -475,7 +475,7 @@ proptest! {
         prop_assert_eq!(times(&doc, track, b.read_view()), [Tick(x + dx)]);
         prop_assert_eq!(times(&doc, track, ReadView::Committed), [Tick(x)]);
         prop_assert!(b.selection.keys.is_empty());
-        if undo { history.undo(&mut doc).unwrap(); } else { apply_delta(&mut doc, &external).unwrap(); }
+        if undo { history.undo(&mut doc).unwrap(); } else { apply_delta(&mut doc, &external).unwrap().into_inner().unwrap(); }
         let expected = if undo { original } else { host_key };
         let current = begin(&mut b, &mut doc, (expected.tick.0 as f32, 40.0));
         let stamp = (doc.history_head(), doc.publish_rev(), doc.preview_seq());

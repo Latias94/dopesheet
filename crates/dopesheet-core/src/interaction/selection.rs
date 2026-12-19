@@ -6,6 +6,25 @@ use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::CommitProposal;
 use crate::model::{TimelineDoc, TrackKind};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionIntent {
+    #[default]
+    Replace,
+    Extend,
+    Toggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionScope {
+    /// All live selected keys, including hidden and locked tracks. For inspection only.
+    AllSelected,
+    /// Matching, unfolded, editable tracks.
+    VisibleEditable,
+    /// Also expose matching descendants of this group through collapsed rows.
+    GroupSummary(TrackId),
+}
+
+/// Items retain insertion order within each kind. The last item is the primary selection.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct SelectionSet {
     pub tracks: Vec<TrackId>,
@@ -33,14 +52,89 @@ impl Clone for SelectionSet {
 }
 
 impl SelectionSet {
-    pub fn clear(&mut self) {
+    pub fn len(&self) -> usize {
+        self.tracks.len() + self.keys.len() + self.clips.len() + self.markers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn primary_track(&self) -> Option<TrackId> {
+        self.tracks.last().copied()
+    }
+
+    pub fn select_track(&mut self, track: TrackId, intent: SelectionIntent) -> bool {
+        let item = track;
+        if intent == SelectionIntent::Replace {
+            if self.len() == 1 && self.primary_track() == Some(item) {
+                return false;
+            }
+            self.clear();
+        }
+        merge(&mut self.tracks, &[item], intent == SelectionIntent::Toggle)
+    }
+
+    pub fn primary_clip(&self) -> Option<ClipId> {
+        self.clips.last().copied()
+    }
+
+    pub fn select_clip(&mut self, clip: ClipId, intent: SelectionIntent) -> bool {
+        let item = clip;
+        if intent == SelectionIntent::Replace {
+            if self.len() == 1 && self.primary_clip() == Some(item) {
+                return false;
+            }
+            self.clear();
+        }
+        merge(&mut self.clips, &[item], intent == SelectionIntent::Toggle)
+    }
+
+    pub fn primary_marker(&self) -> Option<MarkerId> {
+        self.markers.last().copied()
+    }
+
+    pub fn select_marker(&mut self, marker: MarkerId, intent: SelectionIntent) -> bool {
+        let item = marker;
+        if intent == SelectionIntent::Replace {
+            if self.len() == 1 && self.primary_marker() == Some(item) {
+                return false;
+            }
+            self.clear();
+        }
+        merge(
+            &mut self.markers,
+            &[item],
+            intent == SelectionIntent::Toggle,
+        )
+    }
+
+    pub fn primary_key(&self) -> Option<(TrackId, KeyId)> {
+        self.keys.last().copied()
+    }
+
+    pub fn select_key(&mut self, track: TrackId, key: KeyId, intent: SelectionIntent) -> bool {
+        let item = (track, key);
+        if intent == SelectionIntent::Replace {
+            if self.len() == 1 && self.primary_key() == Some(item) {
+                return false;
+            }
+            self.clear();
+        }
+        merge(&mut self.keys, &[item], intent == SelectionIntent::Toggle)
+    }
+
+    pub fn clear(&mut self) -> bool {
+        let changed = !self.is_empty();
         self.tracks.clear();
         self.keys.clear();
         self.clips.clear();
         self.markers.clear();
+        changed
     }
 
-    pub fn prune_stale(&mut self, doc: &TimelineDoc) {
+    pub fn prune_stale(&mut self, doc: &TimelineDoc) -> bool {
+        let before = self.len();
         self.tracks.retain(|&id| doc.track(id).is_some());
         self.keys.retain(|&(track, key)| {
             doc.track(track).is_some_and(|entry| match entry.kind() {
@@ -52,43 +146,63 @@ impl SelectionSet {
         });
         self.clips.retain(|&id| doc.clip(id).is_some());
         self.markers.retain(|&id| doc.marker(id).is_some());
+        before != self.len()
     }
 
     /// Applies an unscoped map. Use this for selections whose keys belong to the scope of the
     /// map, or use [`Self::apply_track_survivor_map`] / [`Self::apply_commit`] when multiple
     /// tracks are involved.
-    pub fn apply_survivor_map(&mut self, survivors: &[(KeyId, KeyId)]) {
-        self.remap(|_, key| survivor(survivors, key));
+    pub fn apply_survivor_map(&mut self, survivors: &[(KeyId, KeyId)]) -> bool {
+        self.remap(|_, key| survivor(survivors, key))
     }
 
     /// Applies a track-qualified survivor map `(track, source_key, survivor_key)` so collisions
     /// on one track never alias identical raw key IDs on another track.
-    pub fn apply_track_survivor_map(&mut self, survivors: &[(TrackId, KeyId, KeyId)]) {
+    pub fn apply_track_survivor_map(&mut self, survivors: &[(TrackId, KeyId, KeyId)]) -> bool {
         self.remap(|track, key| {
             survivors
                 .iter()
                 .find_map(|&(t, old, new)| (t == track && old == key).then_some(new))
                 .unwrap_or(key)
-        });
+        })
     }
 
     /// Applies a host-accepted proposal in track scope. Key IDs are local to their tracks.
-    pub fn apply_commit(&mut self, proposal: &CommitProposal) {
+    pub fn apply_commit(&mut self, proposal: &CommitProposal) -> bool {
         self.remap(|track, key| {
             proposal
                 .curves
                 .iter()
                 .find(|edit| edit.track == track)
                 .map_or(key, |edit| survivor(&edit.survivor_map, key))
-        });
+        })
     }
 
-    fn remap(&mut self, map: impl Fn(TrackId, KeyId) -> KeyId) {
+    /// Peer views consume only document-wide replacements.
+    pub fn apply_remap(
+        &mut self,
+        remap: &crate::transaction::SelectionRemap,
+        initiating: bool,
+    ) -> bool {
+        let changed = self.apply_track_survivor_map(&remap.replaced_keys);
+        (initiating && self.apply_track_survivor_map(&remap.initiating_view)) || changed
+    }
+
+    fn remap(&mut self, map: impl Fn(TrackId, KeyId) -> KeyId) -> bool {
+        let mut changed = false;
         for (track, key) in &mut self.keys {
-            *key = map(*track, *key);
+            let next = map(*track, *key);
+            changed |= next != *key;
+            *key = next;
         }
-        self.keys.sort_unstable();
-        self.keys.dedup();
+        if changed {
+            // Keep the most recently selected occurrence, even on a many-to-one merge.
+            let mut seen = alloc::collections::BTreeSet::new();
+            self.keys.reverse();
+            self.keys.retain(|pair| seen.insert(*pair));
+            self.keys.reverse();
+        }
+        changed
     }
 }
 
@@ -102,11 +216,11 @@ fn survivor(survivors: &[(KeyId, KeyId)], key: KeyId) -> KeyId {
 use crate::view::SelectionRectPx;
 
 use super::geometry::{Geometry, Point, editable, selection_rect, tick_bounds};
-use super::input::Modifiers;
+use crate::model::preview::EPHEMERAL_KEY;
 
 impl SelectionSet {
-    pub(super) fn choose(&mut self, mut picked: Self, modifiers: Modifiers) {
-        if !modifiers.shift && !modifiers.toggle() {
+    pub(super) fn choose(&mut self, mut picked: Self, intent: SelectionIntent) -> bool {
+        if intent == SelectionIntent::Replace {
             let already_selected = picked.tracks.iter().all(|id| self.tracks.contains(id))
                 && picked.keys.iter().all(|id| self.keys.contains(id))
                 && picked.clips.iter().all(|id| self.clips.contains(id))
@@ -114,26 +228,30 @@ impl SelectionSet {
             if !already_selected {
                 core::mem::swap(self, &mut picked);
             }
-            return;
+            return !already_selected;
         }
-        let toggle = modifiers.toggle();
-        merge(&mut self.tracks, &picked.tracks, toggle);
-        merge(&mut self.keys, &picked.keys, toggle);
-        merge(&mut self.clips, &picked.clips, toggle);
-        merge(&mut self.markers, &picked.markers, toggle);
+        let toggle = intent == SelectionIntent::Toggle;
+        merge(&mut self.tracks, &picked.tracks, toggle)
+            | merge(&mut self.keys, &picked.keys, toggle)
+            | merge(&mut self.clips, &picked.clips, toggle)
+            | merge(&mut self.markers, &picked.markers, toggle)
     }
 }
 
-fn merge<T: Copy + Eq>(selected: &mut Vec<T>, hits: &[T], toggle: bool) {
+fn merge<T: Copy + Eq>(selected: &mut Vec<T>, hits: &[T], toggle: bool) -> bool {
+    let mut changed = false;
     for &hit in hits {
         if let Some(index) = selected.iter().position(|id| *id == hit) {
             if toggle {
                 selected.remove(index);
+                changed = true;
             }
         } else {
             selected.push(hit);
+            changed = true;
         }
     }
+    changed
 }
 
 #[derive(Debug)]
@@ -142,7 +260,9 @@ pub(super) struct Marquee {
     pub origin: Point,
     pub row: Option<TrackId>,
     pub moved: bool,
-    pub modifiers: Modifiers,
+    pub intent: SelectionIntent,
+    candidate: SelectionSet,
+    include_locked: bool,
     hits: SelectionSet,
 }
 
@@ -152,12 +272,13 @@ impl Marquee {
         selection: &SelectionSet,
         origin: Point,
         row: Option<TrackId>,
-        modifiers: Modifiers,
+        intent: SelectionIntent,
+        include_locked: bool,
     ) -> Self {
         let (mut keys, mut clips) = (0, 0);
         for (track, entry) in geometry
             .rows()
-            .filter(|&(track, _)| editable(geometry.doc, track))
+            .filter(|&(track, _)| include_locked || editable(geometry.doc, track))
         {
             keys += geometry.keys(track, entry).len();
             if let TrackKind::Clip(index) = entry.kind() {
@@ -169,7 +290,14 @@ impl Marquee {
             origin,
             row,
             moved: false,
-            modifiers,
+            intent,
+            include_locked,
+            candidate: {
+                let mut candidate = selection.clone();
+                candidate.keys.reserve(keys);
+                candidate.clips.reserve(clips);
+                candidate
+            },
             hits: SelectionSet {
                 keys: Vec::with_capacity(keys),
                 clips: Vec::with_capacity(clips),
@@ -188,14 +316,14 @@ impl Marquee {
         geometry: Geometry<'_>,
         selection: &mut SelectionSet,
         pointer: Point,
-    ) -> SelectionRectPx {
+    ) -> (SelectionRectPx, bool) {
         let rect = selection_rect(self.origin, pointer);
         self.moved |= (pointer.0 - self.origin.0)
             .abs()
             .max((pointer.1 - self.origin.1).abs())
             >= 2.0;
         if !self.moved {
-            return rect;
+            return (rect, false);
         }
         let geometry = Geometry {
             visibility: geometry.visibility.with_selection(&self.baseline),
@@ -210,7 +338,7 @@ impl Marquee {
         );
         let y_inside = |y: f64| (f64::from(rect.min_y)..=f64::from(rect.max_y)).contains(&y);
         for (row, (track, entry)) in geometry.rows().enumerate() {
-            if !editable(geometry.doc, track) {
+            if !self.include_locked && !editable(geometry.doc, track) {
                 continue;
             }
             let row_y = panes.dopesheet.map(|pane| {
@@ -233,7 +361,8 @@ impl Marquee {
                             let y = geometry.y(value, axis, pane);
                             (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
                         });
-                if (row_key || graph_key)
+                if key.id != EPHEMERAL_KEY
+                    && (row_key || graph_key)
                     && (f64::from(rect.min_x)..=f64::from(rect.max_x)).contains(&x)
                 {
                     self.hits.keys.push((track, key.id));
@@ -260,23 +389,19 @@ impl Marquee {
                 }
             }
         }
-        if self.modifiers.shift || self.modifiers.toggle() {
-            selection.clone_from(&self.baseline);
-            merge(
-                &mut selection.keys,
-                &self.hits.keys,
-                self.modifiers.toggle(),
-            );
-            merge(
-                &mut selection.clips,
-                &self.hits.clips,
-                self.modifiers.toggle(),
-            );
+        let candidate = &mut self.candidate;
+        if self.intent == SelectionIntent::Replace {
+            candidate.clone_from(&self.hits);
         } else {
-            selection.clear();
-            selection.keys.extend_from_slice(&self.hits.keys);
-            selection.clips.extend_from_slice(&self.hits.clips);
+            candidate.clone_from(&self.baseline);
+            let toggle = self.intent == SelectionIntent::Toggle;
+            merge(&mut candidate.keys, &self.hits.keys, toggle);
+            merge(&mut candidate.clips, &self.hits.clips, toggle);
         }
-        rect
+        let changed = selection != candidate;
+        if changed {
+            selection.clone_from(candidate);
+        }
+        (rect, changed)
     }
 }

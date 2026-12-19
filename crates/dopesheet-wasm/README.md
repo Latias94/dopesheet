@@ -13,6 +13,8 @@ The host owns each destination array. Its contents remain valid across Rust real
 
 `load_dsbin(bytes, max_bytes)` checks the byte length and uses the core's bounded decoder. The original workspace survives rejection. A successful import starts fresh history and selection and fits the loaded document. `export_dsbin()` returns a JS-owned `Uint8Array` of the committed archive.
 
+`fit_all()` frames time and scalar values. Shift+F calls `frame_selection()`. `scroll_tracks(delta)` accepts logical pixels in every view mode. `move_sibling(index, generation, forward)` and `toggle_track_flag(index, generation, flag)` use the same lock checks as the desktop editors. Flag codes 0, 1 and 2 toggle mute, solo and lock. Bake has an independent one-million-key output budget.
+
 ## Snapshot layouts
 
 Each table row names an extractor family. The length and stride count array elements. Geometry and metadata with matching record counts use the same record order. A pair named `track`, `key`, `clip`, `marker`, or `transition` is the exact `(index, generation)` as two `u32` elements. A label is two `u32` elements `(byte offset, byte length)` into the indicated UTF-8 buffer. Point and media offsets count records.
@@ -58,4 +60,4 @@ Signed ticks and laps use two's-complement `(lo, hi)` words. Reconstruct a signe
 | `snap_guide_data` | `u32` | Tick, target kind |
 | `marquee_rect` | `f32` | Minimum X/Y, maximum X/Y, or empty |
 
-Row kinds `0` through `5` denote group, scalar curve, quaternion, discrete, clip, and marker. Row flag bits `0` through `4` denote selected, collapsed, muted, solo, and locked. Interpolation codes `0` through `3` denote constant, linear, cubic Bézier, and easing. Curve primitive codes `0` through `3` denote line, step, cubic Bézier, and polyline. Clip loop modes `0` through `2` denote clamp, loop, and ping-pong. The first two flags in key, graph key, tangent, and clip records denote selected and hovered. Bit `2` denotes a dual-valued Dope Sheet key or a warped clip. Ruler tiers `0` through `2` denote small, medium, and big. Snap kinds `0` through `5` denote playhead, frame grid, musical grid, marker, clip edge, and key.
+Row kinds `0` through `5` denote group, scalar curve, quaternion, discrete, clip, and marker. Row flag bits `0` through `4` denote selected, collapsed, muted, solo, and locked. Bit `5` reports an effective lock from the track or an ancestor. Interpolation codes `0` through `3` denote constant, linear, cubic Bézier, and easing. Curve primitive codes `0` through `3` denote line, step, cubic Bézier, and polyline. Clip loop modes `0` through `2` denote clamp, loop, and ping-pong. The first two flags in key, graph key, tangent, and clip records denote selected and hovered. Bit `2` denotes a dual-valued Dope Sheet key or a warped clip. Ruler tiers `0` through `2` denote small, medium, and big. Snap kinds `0` through `5` denote playhead, frame grid, musical grid, marker, clip edge, and key.

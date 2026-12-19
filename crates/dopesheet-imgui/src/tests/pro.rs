@@ -93,7 +93,7 @@ fn authored_keys() -> (DopesheetWorkspace, TrackId, TrackId, KeyId, KeyId) {
         time_spanned: 600.0,
         ..Viewport2D::default()
     };
-    let mut ws = DopesheetWorkspace::from_doc(doc, viewport);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
     ws.session_mut().selection.keys.push((track, a));
     ws.session_mut().retime_cage_enabled = false;
     (ws, group, track, a, b)
@@ -178,7 +178,7 @@ fn context_menu_locks_the_hit_key_and_rejects_an_old_head_or_locked_ancestor() {
     ] {
         assert!(matches!(
             menu.dispatch(&mut ws, action),
-            Err(CoreError::EditRejected(_))
+            Err(CoreError::LockedTrack(id)) if id==group
         ));
     }
     assert_eq!(ws.doc().history_head(), locked_head);
@@ -523,7 +523,9 @@ fn outliner_filter_controls_drive_the_same_rows_as_the_canvas() {
         imgui.context.io_mut().add_input_character(character);
     }
     imgui.frame(|ui| {
-        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        let out = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        assert!(out.changes.visibility_changed);
+        assert_eq!(ws.session().viewport.scroll_y_px, 0.0);
     });
     assert_eq!(ws.session().track_filter.name_query, "pose");
     assert_eq!(rows(&ws), [group, track, animated, empty]);
@@ -547,7 +549,7 @@ fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
     for value in [3.0, 4.0, 5.0] {
         assert!(apply_key_field_edit(&mut ws, track, a, KeyFieldEdit::Value(value)).unwrap());
     }
-    let rendered_head = ws.doc().history_head();
+    let rendered_head = ws.stamp();
     let mut imgui = Headless::new();
     let panel = TimelineHistoryPanel;
     let mut point = [0.0; 2];
@@ -566,9 +568,9 @@ fn history_panel_click_jumps_to_exact_position_and_stale_head_fails() {
     }
     assert_eq!(ws.history().current_position(), 1);
     assert_eq!(key(&ws, track, a).value.to_bits(), 3.0_f64.to_bits());
-    let current = ws.doc().history_head();
+    let current = ws.stamp();
     assert!(
-        matches!(TimelineHistoryPanel::jump_to(&mut ws, rendered_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual }) if expected == current && actual == rendered_head)
+        matches!(TimelineHistoryPanel::jump_to(&mut ws, rendered_head, 3), Err(CoreError::HistoryHeadMismatch { expected, actual }) if expected == current.history_head && actual == rendered_head.history_head)
     );
     assert_eq!(ws.history().current_position(), 1);
     assert!(TimelineHistoryPanel::jump_to(&mut ws, current, 2).unwrap());
@@ -622,12 +624,13 @@ fn ripple_workspace() -> (DopesheetWorkspace, ClipId, ClipId, ClipId) {
             time_spanned: 1000.0,
             ..Viewport2D::default()
         },
-    );
+    )
+    .unwrap();
     let session = ws.session_mut();
     session.snap_config.enabled_time = false;
     session.ripple_options.preview = RipplePreviewMode::LiveReflow;
     session.ripple_options.spanning = SpanningClipPolicy::AutoSplit;
-    session.ripple_tracks = vec![clips, loop_track];
+    *session.ripple_tracks = vec![clips, loop_track];
     (ws, lead, downstream, spanning)
 }
 
@@ -822,8 +825,8 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
         .doc_mut()
         .add_clip(clips, clip(0, FLICKS_PER_SECOND, 0, 7))
         .unwrap();
-    let mut a = host.create_pane(Viewport2D::default());
-    let mut b = host.create_pane(Viewport2D::default());
+    let a = host.create_pane(Viewport2D::default()).unwrap();
+    let b = host.create_pane(Viewport2D::default()).unwrap();
     let mut widget_a = TimelineWidget::new();
     let mut widget_b = TimelineWidget::new();
     host.playback.state = PlayState::Playing;
@@ -838,7 +841,7 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
                     ui,
                     "timeline",
                     &mut host,
-                    &mut a,
+                    a,
                     &TimelineWidgetConfig::default(),
                     Some(&mut recorder),
                 )
@@ -852,7 +855,7 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
                     ui,
                     "timeline",
                     &mut host,
-                    &mut b,
+                    b,
                     &TimelineWidgetConfig::default(),
                 )
                 .unwrap();
@@ -861,7 +864,8 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
         });
     });
     assert_eq!(host.playback.playhead, expected);
-    for pane in [&a, &b] {
+    for id in [a, b] {
+        let pane = host.pane(id).unwrap();
         assert_eq!(pane.session().playback.playhead, expected);
         assert!(
             (pane.snapshot().playhead_x_px - pane.session().viewport.canvas_px.0 * 0.1).abs()
@@ -874,4 +878,37 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
         recorder.0[0].media[0].source_end_tick,
         Tick(FLICKS_PER_SECOND).into()
     );
+}
+
+#[test]
+fn playback_then_ruler_seek_keeps_both_intervals_in_read_only_mode() {
+    let mut ws = DopesheetWorkspace::new(DocId(103), Viewport2D::default());
+    ws.set_edit_policy(dopesheet::interaction::EditPolicy::ReadOnly)
+        .unwrap();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut imgui = Headless::new();
+    let mut point = [0., 0.];
+    imgui.frame(|ui| {
+        widget.show(ui, "transport", &mut ws, &config).unwrap();
+        let [x, y] = outliner_origin(ui, &ws.session().viewport);
+        point = [x + 500., y + 5.];
+    });
+    imgui.mouse(point);
+    imgui.button(MouseButton::Left, true);
+    ws.editor().play();
+    imgui.frame(|ui| {
+        let out = widget.show(ui, "transport", &mut ws, &config).unwrap();
+        assert_eq!(out.playback_intervals.len(), 2);
+        let advance = out.playback_intervals[0];
+        let seek = out.playback_intervals[1];
+        assert!(advance.delta > TickReal::ZERO);
+        assert_eq!(seek.start, advance.delta);
+        assert_eq!(Some(seek), out.playback_interval);
+        assert!(out.changes.playhead_changed && !out.changes.document_changed);
+        assert_eq!(
+            out.captured_button,
+            Some(dopesheet::interaction::PointerButton::Primary)
+        );
+    });
 }

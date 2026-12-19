@@ -32,9 +32,9 @@ use dopesheet::time::{
     FLICKS_PER_SECOND, FrameRate, SmallGrouping, TempoCurve, TempoMap, TempoPoint, Tick, TickRange,
     TickReal, TimeSigChange, TimeSigMap, Timebase,
 };
-use dopesheet::transaction::{EditDelta, EditOp};
+
 use dopesheet::view::{ViewMode, Viewport2D, VisibleClip, VisibleClipMediaSegment, YAxisMode};
-use dopesheet::{DocId, MultiViewHost, PayloadId, TimelinePaneView};
+use dopesheet::{DocId, MultiViewHost, PayloadId, SessionId};
 use dopesheet_imgui::{
     ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, TimelineHistoryPanel,
     TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
@@ -174,7 +174,7 @@ impl ClipContentPainter for Waveform {
 
 struct StudioState {
     host: MultiViewHost,
-    pane: TimelinePaneView,
+    pane: SessionId,
     timeline: TimelineWidget,
     inspector: TimelineInspector,
     history: TimelineHistoryPanel,
@@ -497,29 +497,28 @@ impl StudioState {
             ..Viewport2D::default()
         };
         viewport.layout.row_height_px = 33.0;
-        let mut host = MultiViewHost::from_doc(doc);
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
         host.playback.playhead = TickReal::from_tick(sec(3.4));
         host.playback.loop_mode = LoopMode::Range(TickRange::try_new(sec(1.0), sec(7.0)).unwrap());
-        let mut pane = host.create_pane(viewport);
-        let session = pane.session_mut();
+        let pane = host.create_pane(viewport).unwrap();
+        let session = host.pane_mut(pane).unwrap().session_mut();
         session.selection.keys.push((pos_track, selected_key));
         session.selection.tracks.push(pos_track);
         session.selection.clips.push(loop_clip);
         session.retime_cage_enabled = false;
-        host.move_track(marker_track, None, Some(clip_track))
+        let index = host
+            .doc()
+            .root_tracks()
+            .iter()
+            .filter(|&&id| id != marker_track)
+            .position(|&id| id == clip_track)
             .unwrap();
+        host.move_track(marker_track, None, index).unwrap();
         let mut clip = host.doc().clip(loop_clip).unwrap().clone();
         clip.fade_in = sec(0.12);
         clip.fade_out = sec(0.20);
-        host.apply_edit(
-            &EditDelta::new(
-                host.doc(),
-                vec![EditOp::ReplaceClip {
-                    track: clip_track,
-                    id: loop_clip,
-                    clip,
-                }],
-            ),
+        host.apply_outcome(
+            dopesheet::interaction::plan_update_clip(host.doc(), loop_clip, clip).unwrap(),
             "Set loop fades",
         )
         .unwrap();
@@ -583,7 +582,7 @@ impl StudioState {
                             ui,
                             "main_timeline",
                             &mut self.host,
-                            &mut self.pane,
+                            self.pane,
                             &self.config,
                             Some(&mut self.waveform),
                         );
@@ -592,9 +591,9 @@ impl StudioState {
                         }
                         // The final layout item in this pane is at the bottom of the outliner.
                         let [left, bottom] = ui.item_rect_min();
-                        let viewport = &self.pane.session().viewport;
-                        self.context_key_px = self
-                            .pane
+                        let pane = self.host.pane(self.pane).unwrap();
+                        let viewport = &pane.session().viewport;
+                        self.context_key_px = pane
                             .snapshot()
                             .dopesheet_keys
                             .iter()
@@ -616,8 +615,8 @@ impl StudioState {
                 if self.warmup_frames >= 3 {
                     let t0 = Instant::now();
                     let allocs = allocation_counter::measure(|| {
-                        self.pane
-                            .rebuild_snapshot(&mut self.host)
+                        self.host
+                            .rebuild_snapshot(self.pane)
                             .expect("valid studio snapshot");
                     });
                     self.snapshot_us_last = t0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -656,9 +655,9 @@ impl StudioState {
         ui.text_colored(muted, "Right-click a key for actions");
         ui.separator();
 
-        if let Err(error) =
-            self.inspector
-                .show_pane(ui, "selection", &mut self.host, &mut self.pane)
+        if let Err(error) = self
+            .inspector
+            .show_pane(ui, "selection", &mut self.host, self.pane)
         {
             self.status = Some(error.to_string());
         }

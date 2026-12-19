@@ -53,6 +53,41 @@ impl PlaybackController {
         }
     }
 
+    pub fn play(&mut self) {
+        self.state = PlayState::Playing;
+    }
+
+    pub fn pause(&mut self) {
+        self.state = PlayState::Paused;
+    }
+
+    pub fn toggle(&mut self) {
+        match self.state {
+            PlayState::Paused => self.play(),
+            PlayState::Playing => self.pause(),
+        }
+    }
+
+    /// Rearm initial marker dispatch at the new starting position.
+    pub fn stop_at(&mut self, tick: TickReal) {
+        self.pause();
+        self.playhead = tick;
+        self.cursor_unstarted = true;
+    }
+
+    pub fn set_loop_range(&mut self, range: Option<TickRange>) {
+        self.loop_mode = range.map_or(LoopMode::None, LoopMode::Range);
+    }
+
+    pub fn step_seconds(&mut self, dt_secs: f64, ticks_per_second: i64) -> Result<EvalInterval> {
+        if !dt_secs.is_finite() || dt_secs < 0.0 || ticks_per_second <= 0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain(
+                "playback duration or tick rate",
+            ));
+        }
+        Ok(self.step(TickReal::try_from_f64(dt_secs * ticks_per_second as f64)?))
+    }
+
     /// Advances only while playing. The interval retains whole laps while the playhead wraps.
     /// Finite advances are bounded by the representable traversal domain. A nonfinite speed
     /// advances by zero ticks.

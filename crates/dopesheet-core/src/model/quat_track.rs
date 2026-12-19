@@ -33,12 +33,12 @@ impl QuatTrack {
         &self.interps
     }
 
-    /// Per-tick incoming derivatives, present only while a Hermite key exists.
+    /// Per-tick incoming derivatives, including mixed-interpolation endpoints.
     pub fn in_tangents(&self) -> &[[f64; 4]] {
         &self.in_tangents
     }
 
-    /// Per-tick outgoing derivatives, present only while a Hermite key exists.
+    /// Per-tick outgoing derivatives, including mixed-interpolation endpoints.
     pub fn out_tangents(&self) -> &[[f64; 4]] {
         &self.out_tangents
     }
@@ -141,19 +141,57 @@ impl QuatTrack {
     pub fn remove_key(&mut self, key: KeyId) -> Result<(Tick, [f64; 4], QuatInterp)> {
         let index = self.keys.require(key)?;
         self.keys.remove(key, index);
-        if !self.in_tangents.is_empty() {
-            self.in_tangents.remove(index);
-            self.out_tangents.remove(index);
-        }
+        let had_derivatives = if self.in_tangents.is_empty() {
+            false
+        } else {
+            let incoming = self.in_tangents.remove(index);
+            let outgoing = self.out_tangents.remove(index);
+            incoming.iter().chain(&outgoing).any(|&v| v != 0.)
+        };
         let removed = (
             self.times.remove(index),
             self.quats.remove(index),
             self.interps.remove(index),
         );
-        if removed.2 == QuatInterp::CubicHermite {
+        if had_derivatives || removed.2 == QuatInterp::CubicHermite {
             self.release_unused_tangents();
         }
         Ok(removed)
+    }
+
+    /// Write both derivatives even when the outgoing span uses a different interpolation.
+    #[cfg(feature = "edit")]
+    pub(crate) fn write_authored_key(
+        &mut self,
+        id: Option<KeyId>,
+        tick: Tick,
+        quat: [f64; 4],
+        interp: QuatInterp,
+        incoming: [f64; 4],
+        outgoing: [f64; 4],
+    ) -> Result<KeyId> {
+        validate_tangents(incoming, outgoing)?;
+        let derivatives = interp == QuatInterp::CubicHermite
+            || incoming.iter().chain(&outgoing).any(|&v| v != 0.0);
+        // Keep the tangent arrays alive during permutations, including temporary parking moves.
+        let storage = if derivatives || !self.in_tangents.is_empty() {
+            QuatInterp::CubicHermite
+        } else {
+            interp
+        };
+        let id = if let Some(id) = id {
+            self.update_key(id, tick, quat, storage)?;
+            id
+        } else {
+            self.insert_key(tick, quat, storage)?
+        };
+        let index = self.keys.require(id)?;
+        self.interps[index] = interp;
+        if !self.in_tangents.is_empty() {
+            self.in_tangents[index] = incoming;
+            self.out_tangents[index] = outgoing;
+        }
+        Ok(id)
     }
 
     fn materialize_tangents(&mut self) {
@@ -164,7 +202,14 @@ impl QuatTrack {
     }
 
     fn release_unused_tangents(&mut self) {
-        if !self.interps.contains(&QuatInterp::CubicHermite) {
+        if !self.interps.contains(&QuatInterp::CubicHermite)
+            && self
+                .in_tangents
+                .iter()
+                .chain(&self.out_tangents)
+                .flatten()
+                .all(|&v| v == 0.0)
+        {
             self.in_tangents = Vec::new();
             self.out_tangents = Vec::new();
         }

@@ -12,12 +12,17 @@ use dopesheet::curve::{
     BakeOptions, BakeStep, CurveModifier, EasingDir, EasingKind, EasingSpec, Interpolation,
     KeyTangent, SimplifyOptions, TangentMode, WaveBlend, WaveShape,
 };
+use dopesheet::curve::{estimate_bake_samples, plan_bake_curve, plan_simplify_curve};
 use dopesheet::format::{StackLabel, format_grid_label, format_playhead_readout};
 use dopesheet::id::RawSlotId;
 use dopesheet::interaction::{
     CursorHint, InputOutcome, LoopMode, Modifiers, PlayState, PointerButton, TimelineInput,
     TimelineKey,
 };
+use dopesheet::interaction::{
+    SelectionIntent, plan_move_sibling, plan_set_curve_modifiers, plan_toggle_track_flag,
+};
+use dopesheet::model::TrackFlags;
 use dopesheet::model::preview::ReadView;
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
@@ -26,7 +31,6 @@ use dopesheet::model::{
 use dopesheet::nle::RipplePreviewMode;
 use dopesheet::time::ruler::{RulerMode, TickTier};
 use dopesheet::time::{SmallGrouping, TimeSigChange, TimeSigMap, Timebase};
-use dopesheet::transaction::{EditDelta, EditOp};
 use dopesheet::view::{
     SnapTargetKind, TangentSide, TimelineViewSnapshot, TrackFilter, ViewMode, Viewport2D,
     VisibleCurveSegment, VisibleTrackKind, VisibleTrackRow, YAxisMode,
@@ -60,6 +64,7 @@ const WAVE: CurveModifier = CurveModifier::Wave {
 pub struct WasmStudio {
     workspace: DopesheetWorkspace,
     buffers: SnapshotBuffers,
+    row_scratch: Vec<VisibleTrackRow>,
     metrics: DocumentMetrics,
     initialization_error: Option<CoreError>,
     active_button: Option<(u8, PointerButton)>,
@@ -121,7 +126,9 @@ impl WasmStudio {
                 session.selection.keys.push((demo.position, demo.key));
                 session.playback.playhead = seconds(3.4).into();
                 session.playback.loop_mode = LoopMode::Range(demo.loop_range);
-                studio.fit_document();
+                if let Err(error) = studio.fit_document() {
+                    studio.initialization_error = Some(error);
+                }
                 studio
             }
             Err(error) => {
@@ -167,9 +174,7 @@ impl WasmStudio {
             pointer_px,
             modifiers: modifiers(shift, ctrl, alt),
         })?;
-        if outcome.consumed {
-            self.active_button = Some((button, mapped));
-        }
+        self.active_button = outcome.captured_button.map(|captured| (button, captured));
         Ok(outcome.consumed)
     }
 
@@ -218,7 +223,13 @@ impl WasmStudio {
     /// Cancels capture and any document-owned preview, for example after `pointercancel`.
     pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
         self.active_button = None;
-        Ok(self.dispatch(TimelineInput::WindowBlur)?.needs_redraw)
+        self.cursor = CursorHint::Default;
+        Ok(self
+            .dispatch(TimelineInput::KeyDown {
+                key: TimelineKey::Escape,
+                modifiers: Modifiers::default(),
+            })?
+            .needs_redraw)
     }
 
     /// Applies CSS-pixel wheel deltas. Shift anchors vertical zoom to the graph pane.
@@ -279,7 +290,11 @@ impl WasmStudio {
                 return Ok(true);
             }
             "KeyF" if !ctrl && !alt => {
-                self.fit_all()?;
+                if shift {
+                    self.frame_selection()?;
+                } else {
+                    self.fit_all()?;
+                }
                 return Ok(true);
             }
             "Escape" => return self.cancel_interaction(),
@@ -306,29 +321,12 @@ impl WasmStudio {
     }
 
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<(), JsValue> {
-        if !dt_secs.is_finite() || dt_secs < 0.0 {
-            return Err(js_error(CoreError::NonFiniteOrOutOfDomain(
-                "playback elapsed seconds",
-            )));
-        }
-        let rate = self.workspace.doc().timebase().ticks_per_second;
-        let dt = TickReal::try_from_f64(dt_secs * rate as f64).map_err(js_error)?;
-        let playback = &mut self.workspace.session_mut().playback;
-        if playback.state == PlayState::Playing {
-            let _ = playback.step(dt);
-        }
+        self.workspace.step_playback(dt_secs).map_err(js_error)?;
         Ok(())
     }
-
     pub fn toggle_play(&mut self) {
-        let playback = &mut self.workspace.session_mut().playback;
-        playback.state = if playback.state == PlayState::Playing {
-            PlayState::Paused
-        } else {
-            PlayState::Playing
-        };
+        self.workspace.editor().toggle_playback();
     }
-
     pub fn stop_playback(&mut self) {
         self.refresh_metrics();
         let playback = &mut self.workspace.session_mut().playback;
@@ -338,8 +336,7 @@ impl WasmStudio {
             .map(TickRange::start)
             .or_else(|| self.metrics.bounds.map(|(min, _)| min))
             .unwrap_or(Tick::ZERO);
-        playback.state = PlayState::Paused;
-        let _ = playback.seek(start.into());
+        playback.stop_at(start.into());
     }
 
     pub fn set_loop_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
@@ -384,8 +381,13 @@ impl WasmStudio {
 
     pub fn fit_all(&mut self) -> Result<(), JsValue> {
         self.cancel_interaction()?;
-        self.fit_document();
+        self.fit_document().map_err(js_error)?;
         Ok(())
+    }
+
+    pub fn frame_selection(&mut self) -> Result<bool, JsValue> {
+        self.cancel_interaction()?;
+        self.workspace.frame_selection().map_err(js_error)
     }
 
     /// Sets Dope Sheet (0), Graph (1), or Split (2) mode.
@@ -435,11 +437,13 @@ impl WasmStudio {
     ) -> Result<(), JsValue> {
         self.cancel_interaction()?;
         self.workspace.session_mut().viewport.scroll_y_px = 0.0;
-        self.workspace.set_track_filter(TrackFilter {
-            name_query: query.trim().into(),
-            animated_only,
-            selected_only,
-        });
+        self.workspace
+            .set_track_filter(TrackFilter {
+                name_query: query.trim().into(),
+                animated_only,
+                selected_only,
+            })
+            .map_err(js_error)?;
         Ok(())
     }
 
@@ -456,85 +460,117 @@ impl WasmStudio {
             return Err(js_error(CoreError::InvalidHandle("track")));
         }
         self.cancel_interaction()?;
-        let selection = &mut self.workspace.session_mut().selection;
-        if !shift && !ctrl {
-            selection.clear();
-        }
-        if let Some(index) = selection.tracks.iter().position(|&id| id == track) {
-            if ctrl {
-                selection.tracks.remove(index);
-            }
+        let intent = if ctrl {
+            SelectionIntent::Toggle
+        } else if shift {
+            SelectionIntent::Extend
         } else {
-            selection.tracks.push(track);
-        }
+            SelectionIntent::Replace
+        };
+        self.workspace
+            .session_mut()
+            .selection
+            .select_track(track, intent);
         Ok(())
     }
 
-    /// Scrolls the outliner and its matching Dope Sheet rows in logical pixels.
     pub fn scroll_tracks(&mut self, delta: f32) -> Result<bool, JsValue> {
-        point(0.0, delta)?;
-        let mode = self.workspace.session().viewport.mode;
-        if matches!(mode, ViewMode::GraphEditor { .. }) {
-            self.workspace.session_mut().viewport.mode = ViewMode::DopeSheet;
-        }
-        let y = self.workspace.session().viewport.layout.ruler_height_px;
-        let result = self.dispatch(TimelineInput::Wheel {
-            pointer_px: (0.0, y),
-            delta_x: 0.0,
-            delta_y: delta,
-            modifiers: Modifiers::default(),
-        });
-        self.workspace.session_mut().viewport.mode = mode;
-        Ok(result?.needs_redraw)
+        self.workspace.scroll_tracks(delta).map_err(js_error)
     }
 
+    pub fn move_sibling(
+        &mut self,
+        index: u32,
+        generation: u32,
+        forward: bool,
+    ) -> Result<bool, JsValue> {
+        let plan = plan_move_sibling(
+            self.workspace.doc(),
+            TrackId::from_raw(index, generation),
+            forward,
+        )
+        .map_err(js_error)?;
+        Ok(self
+            .workspace
+            .apply_outcome(plan, "Move track")
+            .map_err(js_error)?
+            .is_some())
+    }
+    /// Toggle mute (0), solo (1) or lock (2) on a live outliner row.
+    pub fn toggle_track_flag(
+        &mut self,
+        index: u32,
+        generation: u32,
+        flag: u8,
+    ) -> Result<bool, JsValue> {
+        let flag = match flag {
+            0 => TrackFlags::MUTE,
+            1 => TrackFlags::SOLO,
+            2 => TrackFlags::LOCKED,
+            _ => return Err(js_error(CoreError::InvalidHandle("track flag"))),
+        };
+        let plan = plan_toggle_track_flag(
+            self.workspace.doc(),
+            TrackId::from_raw(index, generation),
+            flag,
+        )
+        .map_err(js_error)?;
+        Ok(self
+            .workspace
+            .apply_outcome(plan, "Toggle track flag")
+            .map_err(js_error)?
+            .is_some())
+    }
     pub fn can_process_selection(&self) -> bool {
-        self.selected_curve().is_some()
+        self.selected_curve()
+            .is_some_and(|id| self.workspace.doc().ensure_track_editable(id).is_ok())
     }
 
     pub fn simplify_selected_track(&mut self, max_error: f64) -> Result<bool, JsValue> {
         self.cancel_interaction()?;
         let track = self.require_selected_curve()?;
-        self.workspace
-            .simplify_curve(
-                track,
-                None,
-                &[],
-                SimplifyOptions {
-                    max_error,
-                    ..SimplifyOptions::default()
-                },
-            )
-            .map_err(js_error)
+        let plan = plan_simplify_curve(
+            self.workspace.doc(),
+            track,
+            None,
+            &[],
+            SimplifyOptions {
+                max_error,
+                ..Default::default()
+            },
+        )
+        .map_err(js_error)?;
+        Ok(self
+            .workspace
+            .apply_outcome(plan, "Simplify curve")
+            .map_err(js_error)?
+            .is_some())
     }
 
-    /// Replaces the selected curve with samples on the document's frame grid.
+    /// Sample on the document frame grid with a separate authoring budget.
     pub fn bake_selected_track(&mut self) -> Result<bool, JsValue> {
+        const BUDGET: usize = 1_000_000;
         self.cancel_interaction()?;
         let track = self.require_selected_curve()?;
         let doc = self.workspace.doc();
-        let timebase = doc.timebase();
-        let times = doc.curve_track(track).map_err(js_error)?.times();
-        if let Some((first, last)) = times.first().zip(times.last()) {
-            let numerator = last.diff_i128(*first) * i128::from(timebase.frame_rate.num());
-            let denominator =
-                i128::from(timebase.ticks_per_second) * i128::from(timebase.frame_rate.den());
-            let limit = DecodeLimits::default().max_total_keys as i128;
-            if (numerator + denominator - 1) / denominator + 2 > limit {
-                return Err(js_error(CoreError::EditRejected(
-                    "bake exceeds the studio key budget",
-                )));
-            }
+        let options = BakeOptions {
+            max_output_keys: Some(BUDGET),
+            ..BakeOptions::new(BakeStep::FrameRate(doc.timebase().frame_rate))
+        };
+        if estimate_bake_samples(doc, track, ReadView::Committed, options).map_err(js_error)?
+            > BUDGET
+        {
+            return Err(js_error(CoreError::EditRejected(
+                "bake exceeds the studio key budget",
+            )));
         }
-        self.workspace
-            .bake_curve(
-                track,
-                ReadView::Committed,
-                BakeOptions::new(BakeStep::FrameRate(timebase.frame_rate)),
-            )
-            .map_err(js_error)
+        let plan = plan_bake_curve(doc, track, ReadView::Committed, options).map_err(js_error)?;
+        Ok(self
+            .workspace
+            .apply_outcome(plan, "Bake curve")
+            .map_err(js_error)?
+            .is_some())
     }
-
     /// Bit 0 toggles Stepped and bit 1 toggles Wave on the studio's Pos.X curve.
     pub fn set_modifier_mode(&mut self, mode: u8) -> Result<bool, JsValue> {
         if mode > 3 {
@@ -543,6 +579,10 @@ impl WasmStudio {
         let track = self
             .modifier_track
             .ok_or_else(|| js_error(CoreError::InvalidHandle("Pos.X track")))?;
+        self.workspace
+            .doc()
+            .ensure_track_editable(track)
+            .map_err(js_error)?;
         if self.modifier_mode() == Some(mode) {
             return Ok(false);
         }
@@ -560,13 +600,13 @@ impl WasmStudio {
                 .enumerate()
                 .filter_map(|(bit, modifier)| (mode & (1 << bit) != 0).then_some(modifier)),
         );
-        let delta = EditDelta::new(doc, vec![EditOp::SetCurveModifiers { track, modifiers }]);
-        self.workspace
-            .apply_edit(&delta, "Set Pos.X modifiers")
-            .map_err(js_error)?;
-        Ok(true)
+        let plan = plan_set_curve_modifiers(doc, track, modifiers).map_err(js_error)?;
+        Ok(self
+            .workspace
+            .apply_outcome(plan, "Set Pos.X modifiers")
+            .map_err(js_error)?
+            .is_some())
     }
-
     pub fn modifier_mode(&self) -> Option<u8> {
         let curve = self
             .workspace
@@ -580,19 +620,28 @@ impl WasmStudio {
     /// Replaces the document only after `.dsbin` validation succeeds under the supplied byte limit.
     pub fn load_dsbin(&mut self, bytes: &[u8], max_bytes: usize) -> Result<(), JsValue> {
         let doc = decode_limited(bytes, max_bytes).map_err(js_error)?;
-        let viewport = self.workspace.session().viewport;
-        self.modifier_track = doc.tracks().find_map(|(id, track)| {
+        // The decoded document can be valid but too wide to frame. Finish all
+        // fallible projection work before replacing the active workspace.
+        let mut candidate = dopesheet::interaction::TimelineSession::new(
+            self.workspace.session().id(),
+            self.workspace.session().viewport,
+        );
+        candidate.frame_all(&doc).map_err(js_error)?;
+        let viewport = fit_values(&doc, candidate.viewport).map_err(js_error)?;
+        let modifier_track = doc.tracks().find_map(|(id, track)| {
             (track.properties().name == "Pos.X" && matches!(track.kind(), TrackKind::Curve(_)))
                 .then_some(id)
         });
-        self.workspace = studio_workspace(doc, viewport);
+        self.workspace.reload_doc(doc).map_err(js_error)?;
+        self.workspace.session_mut().viewport = viewport;
+        self.modifier_track = modifier_track;
         self.active_button = None;
         self.cursor = CursorHint::Default;
         self.initialization_error = None;
         self.demo_loop = None;
         self.metrics = DocumentMetrics::read(self.workspace.doc());
         self.buffers.clear();
-        self.fit_document();
+        self.row_scratch.clear();
         self.stop_playback();
         // Imported documents can have a different rate from the demo.
         if matches!(viewport.ruler_mode, RulerMode::Smpte { .. }) {
@@ -618,32 +667,13 @@ impl WasmStudio {
 
         self.refresh_metrics();
         self.buffers.clear();
-        let mode = self.workspace.session().viewport.mode;
-        let graph_only = matches!(mode, ViewMode::GraphEditor { .. });
-        if graph_only {
-            // Use the shared row projection for the outliner even when the graph fills the canvas.
-            self.workspace.session_mut().viewport.mode = ViewMode::DopeSheet;
-            let result = self
-                .workspace
-                .rebuild_snapshot()
-                .map(|_| ())
-                .map_err(js_error);
-            self.workspace.session_mut().viewport.mode = mode;
-            result?;
-            self.buffers.pack_rows(
-                self.workspace.doc(),
-                &self.workspace.snapshot().visible_rows,
-            );
-        }
-        if let Err(error) = self.workspace.rebuild_snapshot() {
-            self.buffers.clear();
-            return Err(js_error(error));
-        }
+        self.workspace
+            .project_track_rows(&mut self.row_scratch)
+            .map_err(js_error)?;
+        self.workspace.update_snapshot().map_err(js_error)?;
         let snapshot = self.workspace.snapshot();
         let doc = self.workspace.doc();
-        if !graph_only {
-            self.buffers.pack_rows(doc, &snapshot.visible_rows);
-        }
+        self.buffers.pack_rows(doc, &self.row_scratch);
         self.buffers.pack(doc, snapshot);
 
         let session = self.workspace.session();
@@ -758,6 +788,7 @@ impl WasmStudio {
             metrics: DocumentMetrics::read(&doc),
             workspace: studio_workspace(doc, viewport),
             buffers: SnapshotBuffers::default(),
+            row_scratch: Vec::new(),
             initialization_error: None,
             active_button: None,
             cursor: CursorHint::Default,
@@ -782,6 +813,9 @@ impl WasmStudio {
         match result {
             Ok(outcome) => {
                 self.cursor = outcome.cursor;
+                if !outcome.capture_active() {
+                    self.active_button = None;
+                }
                 Ok(outcome)
             }
             Err(error) => {
@@ -813,28 +847,20 @@ impl WasmStudio {
         }
     }
 
-    fn fit_document(&mut self) {
-        self.refresh_metrics();
-        let doc = self.workspace.doc();
-        let rate = doc.timebase().ticks_per_second;
-        let (min, max) = self.metrics.bounds.unwrap_or((Tick::ZERO, Tick(rate)));
-        let padding = (max.diff_i128(min) / 24).max(i128::from(rate) / 8).max(1);
-        let left = (i128::from(min.0) - padding).max(i128::from(i64::MIN));
-        let right = (i128::from(max.0) + padding).min(i128::from(i64::MAX));
-        let span = ((right - left) as f64).min((i64::MAX as f64).next_down());
-        let (value_min, value_max) = value_bounds(doc);
-        let viewport = &mut self.workspace.session_mut().viewport;
-        // Round the pixel span toward the interior near the limits of the tick domain.
-        viewport.time_spanned = span.next_down();
-        viewport.time_min = Tick(left as i64).into();
-        viewport.value_min = value_min;
-        viewport.value_max = value_max;
-        viewport.scroll_y_px = 0.0;
+    fn fit_document(&mut self) -> dopesheet::Result<()> {
+        let viewport = fit_values(self.workspace.doc(), self.workspace.session().viewport)?;
+        self.workspace.frame_all()?;
+        let framed = &mut self.workspace.session_mut().viewport;
+        framed.value_min = viewport.value_min;
+        framed.value_max = viewport.value_max;
+        framed.scroll_y_px = 0.;
+        Ok(())
     }
 }
 
 fn studio_workspace(doc: TimelineDoc, viewport: Viewport2D) -> DopesheetWorkspace {
-    let mut workspace = DopesheetWorkspace::from_doc(doc, viewport);
+    let mut workspace = DopesheetWorkspace::from_doc(doc, viewport)
+        .expect("validated studio viewport and fresh document");
     workspace.session_mut().ripple_options.preview = RipplePreviewMode::LiveReflow;
     workspace
 }
@@ -899,11 +925,17 @@ impl DocumentMetrics {
     }
 }
 
-fn value_bounds(doc: &TimelineDoc) -> (f64, f64) {
+fn fit_values(doc: &TimelineDoc, mut viewport: Viewport2D) -> dopesheet::Result<Viewport2D> {
     let mut min = -1.0_f64;
     let mut max = 1.0_f64;
-    for (_, track) in doc.tracks() {
-        if let TrackKind::Curve(curve) = track.kind() {
+    for (id, track) in doc.tracks() {
+        if let TrackKind::Curve(curve) = track.kind()
+            && !track.properties().flags.contains(TrackFlags::HIDDEN)
+            && !doc.ancestors_of(id).any(|parent| {
+                doc.track(parent)
+                    .is_some_and(|t| t.properties().flags.contains(TrackFlags::HIDDEN))
+            })
+        {
             for &value in curve.values() {
                 min = min.min(value);
                 max = max.max(value);
@@ -911,7 +943,11 @@ fn value_bounds(doc: &TimelineDoc) -> (f64, f64) {
         }
     }
     let pad = (max / 2.0 - min / 2.0) * 0.22;
-    ((min - pad).max(-f64::MAX), (max + pad).min(f64::MAX))
+    viewport.value_min = (min - pad).max(-f64::MAX);
+    viewport.value_max = (max + pad).min(f64::MAX);
+    viewport.scroll_y_px = 0.;
+    viewport.validate_for_projection()?;
+    Ok(viewport)
 }
 
 fn positive_dimension(value: f32, fallback: f32) -> f32 {
@@ -1099,7 +1135,8 @@ impl SnapshotBuffers {
                 | (u32::from(row.collapsed) << 1)
                 | (u32::from(row.muted) << 2)
                 | (u32::from(row.solo) << 3)
-                | (u32::from(row.locked) << 4);
+                | (u32::from(row.locked) << 4)
+                | (u32::from(row.effective_locked) << 5);
             self.rows.extend([row.row_y_px, row.height_px]);
             self.row_data.extend([
                 index,

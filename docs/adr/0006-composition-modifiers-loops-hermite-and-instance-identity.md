@@ -15,6 +15,8 @@ Logical archive identities and publication counters can coincide across separate
 
 `InstanceId` is issued by a process-local monotonic `AtomicU64` starting at one. Every `TimelineDoc::new`, canonical restore, and clone receives a fresh instance ID. A clone copies committed canonical state and starts with an empty preview workspace. Instance identity is excluded from the archive.
 
+`DocumentStamp` combines this instance with `DocId` and `HistoryHeadId`. Lease identity includes the instance even if owner, sequence and base head coincide. Deltas, plans, proposals, sessions and history reject a foreign instance. Intentional replay requires explicit `EditDelta::rebind_to_doc`. Runtime stamps and revision watermarks stay outside JSON and `.dsbin` v1.
+
 `EvalCursor` binds the instance, logical document, publication head and revision, track ID and revision, and selected preview sequence. Span reuse additionally checks the mapped time against the cached span. `CompiledCurveBatch` validates the same document instance and committed publication before reading its prevalidated slot indices and descriptors. `SnapshotIdentity` includes the instance alongside its publication and read-view stamps.
 
 ### Ordered scalar modifiers and analytic bounds
@@ -40,13 +42,15 @@ Committed and projected preview queries share this procedure and reuse their bas
 
 Loop laps own `[lo, hi)`. At `hi`, lap one begins at `lo`. Ping-pong laps with even indices own `[lo, hi)`, and odd laps own `(lo, hi]`. Each turnaround belongs to its outgoing lap, including negative laps. `FoldedMediaSample` exposes the folded tick, signed `i128` lap, and reversal flag. `ActiveClipSample` exposes the corresponding signed `i64` cycle index and reversed-cycle flag across looping source validation, clip sampling, and unfolded warped event traversal.
 
-`plan_split` and `check_split` block a cut strictly inside a crossfade's overlap through `SplitInsideTransition`, including linked peers affected by the split. Splits at overlap boundaries can preserve the entire transition and its progress curve.
+`plan_split` and `check_split` reject cuts in the half-open crossfade interval through `SplitInsideTransition`, including linked peers. Cutting at the start can reverse the fade through equal-start ID ordering. Cutting at the exclusive end preserves the whole transition.
 
 ### Native quaternion Hermite interpolation
 
 `QuatInterp::CubicHermite` evaluates the raw four-component Hermite polynomial with the left key's outgoing and right key's incoming derivatives multiplied by the span duration in ticks. The result is normalized. Authored quaternion signs remain intact throughout the polynomial, matching glTF `CUBICSPLINE` semantics. Local distances to the nearer endpoint retain precision on wide spans. Derivative terms are combined before scaling by duration, and an overflowing polynomial is rescaled before normalization. A norm below `1e-12` uses the deterministic spherical interpolation fallback.
 
-`QuatTrack` materializes two derivative arrays when a Hermite key first appears. Their lengths match the timestamp, quaternion, interpolation, and dense-key arrays. Insert, update, move, and removal preserve this alignment. A track without Hermite keys releases both derivative arrays, preserving zero heap storage for legacy interpolation tracks. New Hermite key transaction operations carry both finite four-component derivatives. A key can retain its derivatives while its outgoing interpolation changes, provided another Hermite key still uses the arrays.
+Clipboard operations preserve both authored quaternion derivatives, including incoming derivatives on mixed interpolation tracks. Time mirroring swaps and negates the derivatives.
+
+`QuatTrack` materializes two derivative arrays when a Hermite key first appears. Their lengths match the timestamp, quaternion, interpolation, and dense-key arrays. Insert, update, move, and removal preserve this alignment. A track without Hermite keys or nonzero derivatives can release both derivative arrays, preserving zero heap storage for legacy interpolation tracks. New Hermite key transaction operations carry both finite four-component derivatives. A key can retain its derivatives while its outgoing interpolation changes even if no Hermite key remains.
 
 ### Canonical restore and generation high-water marks
 
@@ -66,7 +70,7 @@ The v0.1 archive defaults are empty high-water, modifier, and tangent arrays and
 
 - Separate runtime instances can share an archive identity and counters safely. Compiled spans are invalidated before reuse across instances.
 - Modifier evaluation is deterministic and allocation-free. Range bounds conservatively enclose procedural values even where a sampling grid would miss extrema. Modifier range partitioning scans the stack for each boundary and reuses the existing envelope tree.
-- Canonical media lap ownership and Hermite key storage give upcoming composition and interchange work a common schema. Mixed interpolation tracks allocate derivative arrays only while a Hermite key exists.
+- Canonical media lap ownership and Hermite key storage give upcoming composition and interchange work a common schema. Mixed interpolation tracks allocate derivative arrays for Hermite keys and retained authored derivatives.
 - Sparse high-water records preserve allocator history with empty arrays in ordinary unbranched documents. Retiring an exhausted slot trades reuse capacity for generation uniqueness.
 
 ## Considered Options

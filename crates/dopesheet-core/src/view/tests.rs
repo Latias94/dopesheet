@@ -972,3 +972,73 @@ fn graph_projects_cyclic_cycle_with_offset_and_ping_pong_extrapolation_zero_allo
         assert_eq!(allocs.bytes_total, 0);
     }
 }
+
+#[test]
+fn projection_validation_is_shared_and_viewport_changes_are_atomic() {
+    let mut doc = TimelineDoc::new(DocId(101));
+    let mut snapshot = TimelineViewSnapshot::default();
+    let mut session = crate::interaction::TimelineSession::new(SessionId(3), Viewport2D::default());
+    let invalid: [fn(&mut Viewport2D); 15] = [
+        |v| v.time_spanned = 0.0,
+        |v| v.time_spanned = f64::MIN_POSITIVE,
+        |v| v.time_min = Tick::MAX.into(),
+        |v| v.time_spanned = f64::NAN,
+        |v| {
+            v.value_min = -f64::MAX;
+            v.value_max = f64::MAX;
+        },
+        |v| v.value_max = v.value_min,
+        |v| v.canvas_px.0 = f32::INFINITY,
+        |v| v.canvas_px.1 = 0.0,
+        |v| v.scroll_y_px = -1.0,
+        |v| v.layout.row_height_px = 0.0,
+        |v| v.layout.ruler_height_px = -0.1,
+        |v| v.layout.header_width_px = f32::NAN,
+        |v| {
+            v.mode = ViewMode::Split {
+                split_ratio: 0.0,
+                y_mode: YAxisMode::Normalized,
+            }
+        },
+        |v| {
+            v.mode = ViewMode::Split {
+                split_ratio: 1.0,
+                y_mode: YAxisMode::Normalized,
+            }
+        },
+        |v| {
+            v.mode = ViewMode::Split {
+                split_ratio: f32::NAN,
+                y_mode: YAxisMode::Normalized,
+            }
+        },
+    ];
+    for set in invalid {
+        let mut v = Viewport2D::default();
+        set(&mut v);
+        session.viewport = v;
+        assert!(v.validate().is_err());
+        assert_eq!(v.validate(), v.validate_for_projection());
+        assert!(session.hit_test_point(&doc, (1.0, 1.0)).is_err());
+        assert!(
+            build_view_snapshot(
+                &mut doc,
+                ReadView::Committed,
+                &v,
+                &ViewOverlayInput::default(),
+                &mut snapshot
+            )
+            .is_err()
+        );
+    }
+    let mut v = Viewport2D {
+        time_min: Tick(i64::MAX - 2).into(),
+        time_spanned: 2.0,
+        ..Viewport2D::default()
+    };
+    let old = v;
+    assert!(v.pan_x(v.canvas_px.0).is_err());
+    assert_eq!(old, v);
+    assert!(v.zoom_y_at(1.0, 1.0, 0.0, 10.0, f64::NAN, 10.0).is_err());
+    assert_eq!(old, v);
+}

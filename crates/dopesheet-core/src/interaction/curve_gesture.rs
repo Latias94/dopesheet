@@ -289,7 +289,7 @@ impl CurveDrag {
             });
             if let Err(error) = result {
                 snap.reset();
-                if error == CoreError::EditRejected("preview contains coincident keys") {
+                if error == CoreError::CoincidentPreviewKeys {
                     return Ok(None);
                 }
                 return Err(error);
@@ -306,6 +306,9 @@ impl Transform {
             Self::Translate {
                 ticks: 0,
                 value: 0.0,
+            }
+            | Self::Tangent {
+                dt: 0.0, dv: 0.0, ..
             }
             | Self::ScaleTime { factor: 1.0, .. }
             | Self::ScaleValue { factor: 1.0, .. }
@@ -356,15 +359,9 @@ impl PreparedCurveDrag {
         let (min, max) = geometry.display_bounds();
         let display_span = max - min;
         let mut tracks = Vec::new();
-        let use_soft_selection = soft_selection.active()
-            && matches!(
-                action,
-                CurveAction::Move { .. }
-                    | CurveAction::Cage {
-                        handle: CageHandle::Move,
-                        ..
-                    }
-            );
+        // Every cage handle operates on exactly the hard keys defining its bounds.
+        let use_soft_selection =
+            soft_selection.active() && matches!(action, CurveAction::Move { .. });
         let across =
             use_soft_selection && soft_selection.scope == SoftSelectionScope::AcrossSelectedTracks;
         let mut track_ids = keys.iter().map(|&(track, _)| track).collect::<Vec<_>>();

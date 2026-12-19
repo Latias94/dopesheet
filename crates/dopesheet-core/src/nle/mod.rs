@@ -9,19 +9,20 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, DocId, HistoryHeadId, LinkGroupId, TrackId};
+use crate::id::{ClipId, DocumentStamp, LinkGroupId, TrackId};
 use crate::model::TimelineDoc;
 use crate::time::Tick;
-use crate::transaction::{AppliedDelta, EditDelta, apply_delta, check_stamp};
+use crate::transaction::{AppliedDelta, EditDelta, EditOutcome, apply_delta};
 
+pub use crate::transaction::PlanOutcome;
 mod draft;
 mod geometry;
 mod operations;
 mod structural;
 
 pub use operations::{
-    TrimEdge, plan_roll, plan_slide, plan_slip, plan_trim, roll_feasibility, slide_feasibility,
-    slip_feasibility, trim_feasibility,
+    TrimEdge, move_feasibility, plan_move, plan_roll, plan_slide, plan_slip, plan_trim,
+    roll_feasibility, slide_feasibility, slip_feasibility, trim_feasibility,
 };
 pub use structural::{
     check_insert, check_overwrite, check_ripple_delete, check_split, plan_insert, plan_overwrite,
@@ -62,6 +63,10 @@ pub struct RippleOptions {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConstraintBlocker {
+    RollNotAdjacent,
+    RollNoSharedEditPoint,
+    SlideMissingNeighbors,
+    SlideUnorderedBoundaries,
     TimelineFloor,
     MinClipDuration,
     MediaHandleExhausted(ClipId),
@@ -75,6 +80,14 @@ pub enum ConstraintBlocker {
 impl fmt::Display for ConstraintBlocker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RollNotAdjacent => f.write_str("roll clips must be consecutive on one track"),
+            Self::RollNoSharedEditPoint => {
+                f.write_str("roll requires a shared edit point or a crossfade")
+            }
+            Self::SlideMissingNeighbors => f.write_str("slide needs two neighboring clips"),
+            Self::SlideUnorderedBoundaries => {
+                f.write_str("slide requires ordered outer clip boundaries")
+            }
             Self::TimelineFloor => f.write_str("placement exceeds timeline bounds"),
             Self::MinClipDuration => f.write_str("edit point exceeds the clip boundaries"),
             Self::MediaHandleExhausted(id) => {
@@ -122,7 +135,10 @@ impl core::error::Error for PlanError {
 
 impl From<CoreError> for PlanError {
     fn from(error: CoreError) -> Self {
-        Self::Core(error)
+        match error {
+            CoreError::LockedTrack(id) => Self::Blocked(ConstraintBlocker::LockedTrack(id)),
+            other => Self::Core(other),
+        }
     }
 }
 
@@ -162,16 +178,15 @@ impl EditFeasibility {
 /// A deterministic structural edit tied to the committed state it was planned against.
 #[derive(Clone, Debug)]
 pub struct EditPlan {
-    pub doc_id: DocId,
-    pub base_head: HistoryHeadId,
+    pub stamp: DocumentStamp,
     pub delta: EditDelta,
     pub splits: Vec<SplitRecord>,
     pub affected_tracks: Vec<TrackId>,
 }
 
 /// Publishes a preplanned edit once. Both the plan stamp and embedded delta stamp are checked.
-pub fn apply_plan(doc: &mut TimelineDoc, plan: &EditPlan) -> Result<AppliedDelta> {
-    check_stamp(doc, plan.doc_id, plan.base_head)?;
+pub fn apply_plan(doc: &mut TimelineDoc, plan: &EditPlan) -> Result<EditOutcome<AppliedDelta>> {
+    doc.validate_stamp(plan.stamp)?;
     apply_delta(doc, &plan.delta)
 }
 

@@ -1237,8 +1237,8 @@ fn solo_tracking_and_compiled_batch_stay_consistent_across_undo_redo() {
             },
         }],
     );
-    let applied = apply_delta(&mut doc, &delta).unwrap();
-    history.record(applied, "solo track a");
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    history.record(applied, "solo track a").unwrap();
     assert!(!batch.is_valid_for(&doc));
     batch
         .evaluate_sync(&doc, &requests, t(0), &base, &mut out)

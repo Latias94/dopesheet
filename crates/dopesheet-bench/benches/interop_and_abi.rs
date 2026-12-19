@@ -228,25 +228,21 @@ fn bench_otio(c: &mut Criterion) {
 }
 
 fn bench_multiview(c: &mut Criterion) {
-    let (mut host, [mut dope_sheet, mut graph]) = build_filtered_studio_views();
+    let (mut host, [dope_sheet, graph]) = build_filtered_studio_views();
     assert_eq!(
-        dope_sheet
-            .rebuild_snapshot(&mut host)
+        host.rebuild_snapshot(dope_sheet)
             .unwrap()
             .visible_rows
             .len(),
         1
     );
-    assert_eq!(
-        graph.rebuild_snapshot(&mut host).unwrap().m4_strips.len(),
-        1
-    );
+    assert_eq!(host.rebuild_snapshot(graph).unwrap().m4_strips.len(), 1);
     let mut group = c.benchmark_group("multiview_and_filter");
     group.throughput(Throughput::Elements(2));
     group.bench_function("multiview_2pane_filtered_snapshot_100k", |b| {
         b.iter(|| {
-            black_box(dope_sheet.rebuild_snapshot(&mut host).unwrap());
-            black_box(graph.rebuild_snapshot(&mut host).unwrap());
+            black_box(host.rebuild_snapshot(dope_sheet).unwrap());
+            black_box(host.rebuild_snapshot(graph).unwrap());
         });
     });
     group.finish();

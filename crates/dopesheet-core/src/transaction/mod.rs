@@ -5,7 +5,7 @@ use alloc::{collections::BTreeSet, vec, vec::Vec};
 use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation, QuatInterp};
 use crate::error::{CoreError, Result};
 use crate::id::{
-    ChannelGroupId, ClipId, DocId, HistoryHeadId, KeyId, LinkGroupId, MarkerId, PayloadId, TrackId,
+    ChannelGroupId, ClipId, HistoryHeadId, KeyId, LinkGroupId, MarkerId, PayloadId, TrackId,
     TransitionId,
 };
 use crate::model::doc::edit;
@@ -17,6 +17,10 @@ use crate::model::{
 use crate::time::{Tick, Timebase};
 
 mod history;
+
+pub use crate::DocumentStamp;
+/// A structural edit or an explicitly unchanged NLE request.
+pub type PlanOutcome = EditOutcome<crate::nle::EditPlan>;
 pub use edit::RestoreEdit;
 pub use history::{HistoryEntrySummary, HistoryStack};
 
@@ -94,18 +98,23 @@ pub enum EditOp {
         quat: [f64; 4],
         interp: QuatInterp,
     },
+    /// Inserts both derivatives. The preceding Hermite span uses the incoming derivative
+    /// independently of this key's outgoing interpolation.
     InsertQuatHermiteKey {
         track: TrackId,
         tick: Tick,
         quat: [f64; 4],
+        interp: QuatInterp,
         in_tangent: [f64; 4],
         out_tangent: [f64; 4],
     },
+    /// Replaces both derivatives, including explicit zeros on a non-Hermite endpoint.
     UpdateQuatHermiteKey {
         track: TrackId,
         id: KeyId,
         tick: Tick,
         quat: [f64; 4],
+        interp: QuatInterp,
         in_tangent: [f64; 4],
         out_tangent: [f64; 4],
     },
@@ -220,70 +229,101 @@ pub enum EditOp {
 /// applying the requested operation, allowing hosts to skip publishing a new head and preserve
 /// the active Redo branch and peer view leases.
 #[derive(Clone, Debug)]
-pub enum EditOutcome {
+pub enum EditOutcome<T = EditDelta> {
     NoChange,
-    Changed(EditDelta),
+    Changed(T),
 }
-
-impl EditOutcome {
-    #[inline]
+impl<T> EditOutcome<T> {
     pub const fn is_changed(&self) -> bool {
         matches!(self, Self::Changed(_))
     }
 
-    #[inline]
-    pub fn into_delta(self) -> Option<EditDelta> {
+    pub const fn is_no_change(&self) -> bool {
+        !self.is_changed()
+    }
+
+    pub fn into_inner(self) -> Option<T> {
         match self {
             Self::NoChange => None,
-            Self::Changed(delta) => Some(delta),
+            Self::Changed(v) => Some(v),
         }
     }
 
-    #[inline]
-    pub const fn as_delta(&self) -> Option<&EditDelta> {
+    pub const fn as_ref(&self) -> EditOutcome<&T> {
         match self {
-            Self::NoChange => None,
-            Self::Changed(delta) => Some(delta),
+            Self::NoChange => EditOutcome::NoChange,
+            Self::Changed(v) => EditOutcome::Changed(v),
+        }
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> EditOutcome<U> {
+        match self {
+            Self::NoChange => EditOutcome::NoChange,
+            Self::Changed(v) => EditOutcome::Changed(f(v)),
         }
     }
 }
 
-/// A transaction stamped against a particular document state.
+impl EditOutcome {
+    pub fn into_delta(self) -> Option<EditDelta> {
+        self.into_inner()
+    }
+
+    pub const fn as_delta(&self) -> Option<&EditDelta> {
+        match self {
+            Self::NoChange => None,
+            Self::Changed(v) => Some(v),
+        }
+    }
+}
+
+/// Track-qualified selection changes, each (track, source, destination).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SelectionRemap {
+    /// Broadcast to every view before pruning stale keys, including on redo.
+    pub replaced_keys: Vec<(TrackId, KeyId, KeyId)>,
+    /// A live source copied onto a destination. Only the initiating view follows it.
+    pub initiating_view: Vec<(TrackId, KeyId, KeyId)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct EditDelta {
-    pub doc_id: DocId,
-    pub expected_head: HistoryHeadId,
+    pub stamp: DocumentStamp,
     pub forward_ops: Vec<EditOp>,
-    /// Exact inverse captured on apply. Caller-provided hints are replaced with the captured inverse.
+    /// Exact inverse captured on apply. Caller-provided hints are replaced.
     pub inverse_ops: Vec<EditOp>,
     pub dirty_tracks: Vec<TrackId>,
-    pub survivor_map: Vec<(KeyId, KeyId)>,
-    /// Track-qualified key collision survivor map `(track, source_key, survivor_key)`.
-    pub track_survivor_map: Vec<(TrackId, KeyId, KeyId)>,
+    pub selection: SelectionRemap,
 }
 
 impl EditDelta {
     pub fn new(doc: &TimelineDoc, forward_ops: Vec<EditOp>) -> Self {
         Self {
-            doc_id: doc.doc_id(),
-            expected_head: doc.history_head(),
+            stamp: doc.stamp(),
             forward_ops,
             inverse_ops: Vec::new(),
             dirty_tracks: Vec::new(),
-            survivor_map: Vec::new(),
-            track_survivor_map: Vec::new(),
+            selection: SelectionRemap::default(),
         }
+    }
+
+    /// Explicitly target a new publication. The caller must verify handle correspondence.
+    /// Opaque restore operations retain their own instance check.
+    pub fn rebind_to_doc(&mut self, doc: &TimelineDoc) {
+        self.stamp = doc.stamp();
+        self.inverse_ops.clear();
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplyReceipt {
+    /// Publication after the edit.
+    pub stamp: DocumentStamp,
     pub old_head: HistoryHeadId,
     pub new_head: HistoryHeadId,
     pub publish_rev: u64,
     pub dirty_tracks: Vec<TrackId>,
-    pub survivor_map: Vec<(KeyId, KeyId)>,
-    pub track_survivor_map: Vec<(TrackId, KeyId, KeyId)>,
+    pub selection: SelectionRemap,
 }
 
 #[derive(Clone, Debug)]
@@ -305,27 +345,31 @@ impl AppliedDelta {
 
 /// Validates in isolation, then invalidates the preview lease before publishing the new state.
 /// Clip placement and warp dependencies are checked against the final layout of the transaction.
-pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<AppliedDelta> {
-    check_stamp(doc, delta.doc_id, delta.expected_head)?;
-    let (inverse, dirty_tracks) = edit::apply(doc, &delta.forward_ops, &delta.dirty_tracks)?;
+pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<EditOutcome<AppliedDelta>> {
+    doc.validate_stamp(delta.stamp)?;
+    if delta.forward_ops.is_empty() {
+        return Ok(EditOutcome::NoChange);
+    }
+    let Some((inverse, dirty_tracks)) = edit::apply(doc, &delta.forward_ops, &delta.dirty_tracks)?
+    else {
+        return Ok(EditOutcome::NoChange);
+    };
     let receipt = ApplyReceipt {
-        old_head: delta.expected_head,
+        stamp: doc.stamp(),
+        old_head: delta.stamp.history_head,
         new_head: doc.history_head(),
         publish_rev: doc.publish_rev(),
         dirty_tracks: dirty_tracks.clone(),
-        survivor_map: delta.survivor_map.clone(),
-        track_survivor_map: delta.track_survivor_map.clone(),
+        selection: delta.selection.clone(),
     };
     let delta = EditDelta {
-        doc_id: delta.doc_id,
-        expected_head: delta.expected_head,
+        stamp: delta.stamp,
         forward_ops: delta.forward_ops.clone(),
         inverse_ops: vec![EditOp::Restore(inverse)],
         dirty_tracks,
-        survivor_map: delta.survivor_map.clone(),
-        track_survivor_map: delta.track_survivor_map.clone(),
+        selection: delta.selection.clone(),
     };
-    Ok(AppliedDelta { receipt, delta })
+    Ok(EditOutcome::Changed(AppliedDelta { receipt, delta }))
 }
 
 /// Converts a controlled gesture into one transaction with the projected keys and selection map.
@@ -333,10 +377,11 @@ pub fn delta_from_commit_proposal(
     doc: &TimelineDoc,
     proposal: &CommitProposal,
 ) -> Result<EditDelta> {
-    check_stamp(doc, proposal.doc_id, proposal.expected_head)?;
+    doc.validate_stamp(proposal.stamp)?;
     let mut delta = EditDelta::new(doc, Vec::with_capacity(proposal.curves.len()));
     let mut tracks = BTreeSet::new();
     for edit in &proposal.curves {
+        doc.ensure_track_editable(edit.track)?;
         let track = doc.curve_track(edit.track)?;
         if !tracks.insert(edit.track) {
             return Err(CoreError::EditRejected("duplicate proposal track"));
@@ -361,51 +406,54 @@ pub fn delta_from_commit_proposal(
         }
         let mut existing_ticks = BTreeSet::new();
         for &(_, key) in &edit.keys {
+            crate::model::preview::validate_curve_key(key)?;
+            if existing_ticks.last().is_some_and(|&tick| tick >= key.tick) {
+                return Err(CoreError::EditRejected(
+                    "proposal keys must be strictly ordered",
+                ));
+            }
             existing_ticks.insert(key.tick);
         }
         let mut inserted_ticks = BTreeSet::new();
         for &key in &edit.inserted_keys {
+            crate::model::preview::validate_curve_key(key)?;
             if existing_ticks.contains(&key.tick) || !inserted_ticks.insert(key.tick) {
                 return Err(CoreError::EditRejected(
                     "inserted proposal key collides with existing or duplicate tick",
                 ));
             }
         }
-        delta.forward_ops.push(EditOp::SetCurveTrackKeys {
-            track: edit.track,
-            keys: edit.keys.clone(),
-        });
+        if edit.keys.len() == track.times().len()
+            && edit
+                .keys
+                .iter()
+                .zip(track.dense_to_key())
+                .all(|(&(id, key), &original)| id == original && track.key(id) == Some(key))
+        {
+            if edit.inserted_keys.is_empty() {
+                continue;
+            }
+        } else {
+            delta.forward_ops.push(EditOp::SetCurveTrackKeys {
+                track: edit.track,
+                keys: edit.keys.clone(),
+            });
+        }
+        delta.dirty_tracks.push(edit.track);
         for &key in &edit.inserted_keys {
             delta.forward_ops.push(EditOp::InsertCurveKey {
                 track: edit.track,
                 key,
             });
         }
-        delta.survivor_map.extend_from_slice(&edit.survivor_map);
-        delta.track_survivor_map.extend(
+        delta.selection.replaced_keys.extend(
             edit.survivor_map
                 .iter()
-                .map(|&(src, dst)| (edit.track, src, dst)),
+                .filter(|(a, b)| a != b)
+                .map(|&(a, b)| (edit.track, a, b)),
         );
     }
-    delta.dirty_tracks = tracks.into_iter().collect();
     Ok(delta)
-}
-
-pub(crate) fn check_stamp(doc: &TimelineDoc, doc_id: DocId, head: HistoryHeadId) -> Result<()> {
-    if doc_id != doc.doc_id() {
-        return Err(CoreError::DocumentMismatch {
-            expected: doc.doc_id(),
-            actual: doc_id,
-        });
-    }
-    if head != doc.history_head() {
-        return Err(CoreError::HistoryHeadMismatch {
-            expected: doc.history_head(),
-            actual: head,
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

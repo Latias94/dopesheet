@@ -82,11 +82,12 @@ pub mod view;
 
 pub use error::{CoreError, Result};
 pub use id::{
-    BindingSlotId, ChannelGroupId, ChannelPathId, ClipId, DocId, HistoryHeadId, InstanceId, KeyId,
-    LeaseId, LinkGroupId, MarkerId, PayloadId, ScalarCurveRef, SessionId, SlotArena,
-    SubSequenceBinding, SubSequenceConfig, SubSequenceRef, SubSequenceResolver, TrackId,
+    BindingSlotId, ChannelGroupId, ChannelPathId, ClipId, DocId, DocumentStamp, HistoryHeadId,
+    InstanceId, KeyId, LeaseId, LinkGroupId, MarkerId, PayloadId, ScalarCurveRef, SessionId,
+    SlotArena, SubSequenceBinding, SubSequenceConfig, SubSequenceRef, SubSequenceResolver, TrackId,
     TransitionId,
 };
+pub use model::DocumentRevisions;
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,
     TimeSigChange, TimeSigMap, Timebase,

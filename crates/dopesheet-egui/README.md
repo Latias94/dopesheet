@@ -20,7 +20,7 @@ Use the retained instances inside the host's UI frame:
 
 ```rust
 let output = timeline.show(ui, &mut workspace)?;
-// Use output.playback_interval to sample host animation or media.
+// Sample each traversal in output.playback_intervals in order.
 ```
 
 The toolbar controls view, snapping, playback and history. The outliner shares the session's
@@ -39,18 +39,21 @@ inline scalar curve preview with a floating preset and graph editor.
 
 ## Shared transport and independent panes
 
-Create a `MultiViewHost` and a `TimelinePaneView` for each pane. Call `host.step_playback(dt_secs)`
-once per host frame, then call `widget.show_pane(ui, &mut host, &mut pane)` for each pane. Each pane
-has independent view, selection and filters. All panes use the same canonical document and
-history. The pane widgets forward seeks and completed edits to the host.
+Keep a `SessionId` for each pane created by `host.create_pane(viewport)?`. The host owns each pane's session and snapshot. Advance the shared transport once per frame and pass the ID by value.
+
+```rust
+let traversal = host.step_playback(dt_secs)?;
+let output = widget.show_pane(ui, &mut host, pane)?;
+```
+
+Process `traversal` first, then each entry of `output.playback_intervals` in order. The first two intervals stay inline in `PlaybackIntervals`. Use `.as_slice()` or `.iter()` to access every interval. The compatibility field `playback_interval` holds only the last event. Use `output.changes` and `output.captured_button` for input routing. `host.editor(pane)?` borrows a `TimelineEditor` for commands. `host.set_edit_policy(pane, EditPolicy::ReadOnly)?` keeps navigation and selection available. `host.reload_doc(doc)?` preserves pane IDs and clears stale interactions.
 
 ## Custom rendering
 
 Call `render_snapshot_to_painter` with a projected snapshot and its matching document and
 viewport. The canvas rectangle starts at the time area, excluding the track header column. The
 headers occupy `viewport.layout.header_width_px` logical points immediately to its left.
-Header rows come from the snapshot's `visible_rows`. Use `TimelineWidget` for the filtered
-outliner alongside a graph-only projection.
+Graph-only projections obtain filtered outliner rows independently with `project_track_rows`.
 `show_with_painter`, `show_pane_with_painter`, and
 `render_snapshot_to_painter_with_clip_painter` accept a `ClipContentPainter` for host media.
 The painter clips callback geometry to the visible clip body. The callback receives the core's

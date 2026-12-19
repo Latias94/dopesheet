@@ -4,7 +4,7 @@ use proptest::prelude::*;
 
 use crate::curve::{Interpolation, KeyTangent};
 use crate::eval::sample_clips;
-use crate::id::{PayloadId, ScalarCurveRef};
+use crate::id::{DocId, PayloadId, ScalarCurveRef};
 use crate::model::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
     MarkerTrack, TrackFlags, TrackKind, TrackProperties,
@@ -65,8 +65,11 @@ fn ripple_uses_the_connected_range_before_a_three_clip_barrier() {
     assert!(
         matches!(plan_ripple(&doc, &[driver], Tick(25), 10, options), Err(PlanError::Blocked(ConstraintBlocker::OverlapExceeded(id))) if id == target)
     );
-    let jump = plan_ripple(&doc, &[driver], Tick(25), 16, options).unwrap();
-    apply_plan(&mut doc, &jump).unwrap();
+    let jump = plan_ripple(&doc, &[driver], Tick(25), 16, options)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &jump).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(moving).unwrap().range().unwrap(), range(16, 20));
     assert_eq!(doc.clip(peer).unwrap().range().unwrap(), range(41, 45));
 }
@@ -91,8 +94,14 @@ fn linked_audio_gap_clamps_video_ripple_and_locks_apply_to_the_whole_move() {
         Some(ConstraintBlocker::OverlapExceeded(audio))
     );
     let requested = feasible.clamp_delta(-3 * s);
-    let move_both = plan_ripple(&doc, &[video, audio, video], pivot, requested, options).unwrap();
-    apply_plan(&mut doc, &move_both).unwrap();
+    let move_both = plan_ripple(&doc, &[video, audio, video], pivot, requested, options)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &move_both)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(doc.clip(v).unwrap().start, Tick(3 * s));
     assert_eq!(doc.clip(a).unwrap().start, Tick(3 * s));
     doc.set_track_properties(
@@ -164,15 +173,32 @@ fn split_and_head_trim_preserve_fractional_source_samples_for_curve_and_linear_w
                     .unwrap()
             })
             .collect();
-        let trim = plan_trim(&doc, id, TrimEdge::Head, 8).unwrap();
-        history.record(apply_plan(&mut doc, &trim).unwrap(), "Trim");
+        history.reset_to_document(&doc);
+        let trim = plan_trim(&doc, id, TrimEdge::Head, 8)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        history
+            .record(
+                apply_plan(&mut doc, &trim).unwrap().into_inner().unwrap(),
+                "Trim",
+            )
+            .unwrap();
         for (&u, &original_sample) in points.iter().zip(&samples) {
             assert_eq!(doc.clip_source_tick_at(id, u).unwrap(), original_sample);
         }
         history.undo(&mut doc).unwrap().unwrap();
-        let split = plan_split(&doc, id, Tick(38)).unwrap();
+        let split = plan_split(&doc, id, Tick(38))
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let right = split.splits[0].right;
-        history.record(apply_plan(&mut doc, &split).unwrap(), "Split");
+        history
+            .record(
+                apply_plan(&mut doc, &split).unwrap().into_inner().unwrap(),
+                "Split",
+            )
+            .unwrap();
         assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(11));
         for (&u, &original_sample) in points.iter().zip(&samples) {
             assert_eq!(doc.clip_source_tick_at(right, u).unwrap(), original_sample);
@@ -236,8 +262,8 @@ fn slip_and_trim_use_interior_warp_extrema_and_reverse_media_handles() {
         trim.max_blocker,
         Some(ConstraintBlocker::MediaHandleExhausted(reverse))
     );
-    let moved = plan_slip(&doc, reverse, -2).unwrap();
-    apply_plan(&mut doc, &moved).unwrap();
+    let moved = plan_slip(&doc, reverse, -2).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &moved).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(reverse).unwrap().range().unwrap(), range(22, 28));
     assert_eq!(doc.clip(reverse).unwrap().source_in, Tick(14));
 }
@@ -266,8 +292,11 @@ fn repeating_warps_trim_past_three_laps_and_keep_phase_through_split() {
         clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
         clip.loop_mode = loop_mode;
         let id = doc.add_clip(timeline, clip).unwrap();
-        let plan = plan_trim(&doc, id, TrimEdge::Tail, 34).unwrap();
-        apply_plan(&mut doc, &plan).unwrap();
+        let plan = plan_trim(&doc, id, TrimEdge::Tail, 34)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
         assert_eq!(doc.clip(id).unwrap().range().unwrap(), range(100, 140));
 
         let mut samples = Vec::with_capacity(2);
@@ -287,9 +316,12 @@ fn repeating_warps_trim_past_three_laps_and_keep_phase_through_split() {
         assert_eq!(before[1].source_time, Tick(5).into());
         assert!(!before[1].reversed_cycle);
 
-        let plan = plan_split(&doc, id, Tick(138)).unwrap();
+        let plan = plan_split(&doc, id, Tick(138))
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let right_id = plan.splits[0].right;
-        apply_plan(&mut doc, &plan).unwrap();
+        apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
         let right = doc.clip(right_id).unwrap();
         assert_eq!(right.source_in, Tick(5));
         assert_eq!(right.warp_phase_offset, Tick(40));
@@ -334,8 +366,11 @@ fn loop_left_never_waives_clamp_right_transition_handles() {
     assert!(
         matches!(plan_trim(&doc, left, TrimEdge::Tail, 1), Err(PlanError::Blocked(reason)) if reason == blocker)
     );
-    let plan = plan_roll(&doc, left, right, 8).unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    let plan = plan_roll(&doc, left, right, 8)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().duration, Tick(20));
 }
 
@@ -367,8 +402,11 @@ fn roll_checks_both_media_handle_windows_and_the_neighbor_transition() {
         feasible.max_blocker,
         Some(ConstraintBlocker::OverlapExceeded(timeline))
     );
-    let plan = plan_roll(&doc, left, right, 2).unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    let plan = plan_roll(&doc, left, right, 2)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(0, 12));
     assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(10, 20));
     assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(2));
@@ -391,8 +429,8 @@ fn slide_checks_both_neighbors_and_keeps_outer_endpoints() {
         slide_feasibility(&doc, mid).unwrap().contiguous_delta_range,
         (-3, 2)
     );
-    let plan = plan_slide(&doc, mid, -3).unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    let plan = plan_slide(&doc, mid, -3).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(0, 7));
     assert_eq!(doc.clip(mid).unwrap().range().unwrap(), range(7, 17));
     assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(17, 35));
@@ -421,10 +459,15 @@ fn auto_split_divides_linked_sides_and_undo_redo_reuses_exact_handles() {
         ..ghost
     };
     let before = clip_image(&doc);
-    let plan = plan_ripple(&doc, &[video], Tick(8), 4, ghost).unwrap();
+    let plan = plan_ripple(&doc, &[video], Tick(8), 4, ghost)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(
         plan.splits,
         plan_ripple(&doc, &[video], Tick(8), 4, live)
+            .unwrap()
+            .into_inner()
             .unwrap()
             .splits
     );
@@ -434,7 +477,12 @@ fn auto_split_divides_linked_sides_and_undo_redo_reuses_exact_handles() {
     let group = plan.splits[0].right_link_group.unwrap();
     assert_ne!(group, old);
     let mut stack = HistoryStack::new(3);
-    stack.record(apply_plan(&mut doc, &plan).unwrap(), "AutoSplit");
+    stack
+        .record(
+            apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap(),
+            "AutoSplit",
+        )
+        .unwrap();
     assert_eq!(doc.link_group(old).unwrap().clips(), &[v, a, earlier]);
     let mut right_members = rights.clone();
     right_members.push(later);
@@ -480,22 +528,34 @@ fn spanning_marker_policies_and_fixed_interval_edits() {
         markers: MarkerRipplePolicy::RippleWithTrack,
         ..RippleOptions::default()
     };
-    let plan = plan_ripple(&doc, &[timeline, selected], pivot, 2, options).unwrap();
-    apply_plan(&mut doc, &plan).unwrap();
+    let plan = plan_ripple(&doc, &[timeline, selected], pivot, 2, options)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(spanning).unwrap().range().unwrap(), range(0, 14));
     assert_eq!(doc.marker(selected_marker).unwrap().range.start(), Tick(12));
     assert_eq!(
         doc.marker(unselected_marker).unwrap().range.start(),
         Tick(12)
     );
-    let overwrite = plan_overwrite(&doc, timeline, &media(4, 8)).unwrap();
+    let overwrite = plan_overwrite(&doc, timeline, &media(4, 8))
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(overwrite.splits.len(), 1);
     let right = overwrite.splits[0].right;
-    apply_plan(&mut doc, &overwrite).unwrap();
+    apply_plan(&mut doc, &overwrite)
+        .unwrap()
+        .into_inner()
+        .unwrap();
     assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(8));
-    let insert = plan_insert(&doc, timeline, &media(10, 13)).unwrap();
+    let insert = plan_insert(&doc, timeline, &media(10, 13))
+        .unwrap()
+        .into_inner()
+        .unwrap();
     let new_right = insert.splits[0].right;
-    apply_plan(&mut doc, &insert).unwrap();
+    apply_plan(&mut doc, &insert).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(new_right).unwrap().range().unwrap(), range(13, 17));
     assert_eq!(doc.clip(new_right).unwrap().warp_phase_offset, Tick(10));
     let removed_marker = put_marker(&mut doc, selected, 11);
@@ -505,8 +565,10 @@ fn spanning_marker_policies_and_fixed_interval_edits() {
         range(10, 12),
         MarkerRipplePolicy::RippleAll,
     )
+    .unwrap()
+    .into_inner()
     .unwrap();
-    apply_plan(&mut doc, &delete).unwrap();
+    apply_plan(&mut doc, &delete).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(new_right).unwrap().range().unwrap(), range(11, 15));
     assert!(doc.marker(removed_marker).is_none());
     assert_eq!(doc.marker(selected_marker).unwrap().range.start(), Tick(10));
@@ -517,46 +579,56 @@ fn spanning_marker_policies_and_fixed_interval_edits() {
 }
 
 #[test]
-fn split_outside_crossfade_preserves_smooth_step_through_undo_redo() {
+fn split_preserves_crossfade_direction_and_weights_through_undo_redo() {
     use crate::model::TransitionCurve;
 
-    let mut doc = TimelineDoc::new(DocId(88));
-    let track = doc
-        .add_track(
-            None,
-            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
-        )
-        .unwrap();
-    let a = doc.add_clip(track, media(0, 100)).unwrap();
-    let b = doc.add_clip(track, media(80, 180)).unwrap();
-    let edge = doc.crossfade(track, a, b).unwrap().id;
-    doc.set_transition_curve(edge, TransitionCurve::SmoothStep)
-        .unwrap();
+    for (curve, expected) in [
+        (TransitionCurve::Linear, 0.25),
+        (TransitionCurve::SmoothStep, 0.15625),
+    ] {
+        let mut doc = TimelineDoc::new(DocId(88));
+        let track = doc
+            .add_track(
+                None,
+                TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+            )
+            .unwrap();
+        let a = doc.add_clip(track, media(0, 100)).unwrap();
+        let b = doc.add_clip(track, media(80, 180)).unwrap();
+        let edge = doc.crossfade(track, a, b).unwrap().id;
+        doc.set_transition_curve(edge, curve).unwrap();
 
-    let mut history = HistoryStack::new(16);
-    let plan = plan_split(&doc, a, Tick(40)).unwrap();
-    assert_eq!(plan.splits.len(), 1);
-    let right_half = plan.splits[0].right;
-    let applied = apply_delta(&mut doc, &plan.delta).unwrap();
-    history.record(applied, "split");
+        let check = |doc: &TimelineDoc| {
+            let mut hits = Vec::with_capacity(2);
+            crate::eval::sample_clips(doc, track, Tick(85).into(), &mut hits).unwrap();
+            assert_eq!(hits.len(), 2);
+            assert!((hits[1].blend_weight - expected).abs() < 1e-12);
+        };
+        check(&doc);
+        assert!(
+            matches!(plan_split(&doc,a,Tick(80)),Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(id))) if id == a)
+        );
+        check(&doc);
+        let mut history = HistoryStack::new(16);
+        let plan = plan_split(&doc, a, Tick(40)).unwrap().into_inner().unwrap();
+        assert_eq!(plan.splits.len(), 1);
+        let right_half = plan.splits[0].right;
+        let applied = apply_delta(&mut doc, &plan.delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        history.record(applied, "split").unwrap();
 
-    let migrated = doc.crossfade(track, right_half, b).unwrap();
-    assert_eq!(migrated.curve, TransitionCurve::SmoothStep);
-    let mut hits = Vec::with_capacity(2);
-    crate::eval::sample_clips(&doc, track, Tick(85).into(), &mut hits).unwrap();
-    assert_eq!(hits.len(), 2);
-    assert!((hits[1].blend_weight - 0.15625).abs() < 1e-12);
-
-    history.undo(&mut doc).unwrap();
-    assert_eq!(
-        doc.crossfade(track, a, b).unwrap().curve,
-        TransitionCurve::SmoothStep
-    );
-    history.redo(&mut doc).unwrap();
-    assert_eq!(
-        doc.crossfade(track, right_half, b).unwrap().curve,
-        TransitionCurve::SmoothStep
-    );
+        let migrated = doc.crossfade(track, right_half, b).unwrap();
+        assert_eq!(migrated.curve, curve);
+        check(&doc);
+        history.undo(&mut doc).unwrap();
+        assert_eq!(doc.crossfade(track, a, b).unwrap().curve, curve);
+        check(&doc);
+        history.redo(&mut doc).unwrap();
+        assert_eq!(doc.crossfade(track, right_half, b).unwrap().curve, curve);
+        check(&doc);
+    }
 }
 
 #[test]
@@ -573,7 +645,9 @@ fn split_blocks_interior_crossfades_including_linked_peers() {
             matches!(check_split(&doc, id, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
         );
     }
-    assert!(plan_split(&doc, a, Tick(80)).is_ok());
+    assert!(
+        matches!(plan_split(&doc, a, Tick(80)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(id))) if id == a)
+    );
     assert!(plan_split(&doc, b, Tick(100)).is_ok());
     let audio = doc
         .add_track(None, TrackKind::Clip(ClipTrack::default()))
@@ -594,7 +668,7 @@ fn clip_image(doc: &TimelineDoc) -> Vec<u8> {
     let mut dto = crate::model::dto::TimelineDocDto::from(doc);
     // Publication identities and slot high-water marks intentionally move forward
     // monotonically through Undo/Redo to prevent cross-branch ABA handle reuse.
-    dto.history_head = HistoryHeadId(0);
+    dto.history_head = crate::HistoryHeadId(0);
     dto.publish_rev = 0;
     dto.preview_seq = 0;
     dto.tracks.vacant.clear();
@@ -691,3 +765,289 @@ proptest! {
 
 #[cfg(feature = "serde")]
 mod archive_properties;
+
+#[test]
+fn zero_edits_and_empty_scopes_leave_the_redo_branch_and_peer_lease_intact() {
+    use crate::model::preview::KeyCollisionPolicy;
+    let mut doc = TimelineDoc::new(DocId(200));
+    let curve = quadratic(&mut doc);
+    let t = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let a = add(&mut doc, t, 0, 10);
+    let b = add(&mut doc, t, 10, 20);
+    let c = add(&mut doc, t, 30, 40);
+    let split = plan_slice(&doc, b, Tick(15)).unwrap().into_inner().unwrap();
+    let mut peer = doc.clone();
+    assert!(matches!(
+        apply_plan(&mut peer, &split),
+        Err(CoreError::InstanceMismatch { .. })
+    ));
+    let mut history = HistoryStack::default();
+    history
+        .record(
+            apply_plan(&mut doc, &split).unwrap().into_inner().unwrap(),
+            "split",
+        )
+        .unwrap();
+    history.undo(&mut doc).unwrap().unwrap();
+    let lease = doc
+        .begin_lease(crate::SessionId(8), &[curve], KeyCollisionPolicy::Reject)
+        .unwrap();
+    let stamp = (doc.stamp(), doc.publish_rev(), doc.preview_seq());
+    let warm = allocation_counter::measure(|| {
+        for outcome in [
+            plan_trim(&doc, a, TrimEdge::Tail, 0),
+            plan_trim(&doc, a, TrimEdge::Head, 0),
+            plan_slip(&doc, a, 0),
+            plan_slide(&doc, a, 0),
+            plan_roll(&doc, a, b, 0),
+            plan_ripple(&doc, &[t], Tick(5), 0, RippleOptions::default()),
+        ] {
+            assert!(outcome.unwrap().is_no_change());
+        }
+    });
+    assert_eq!(warm.bytes_total, 0);
+    for outcome in [
+        plan_move(&doc, &[a, b], 0),
+        plan_move(&doc, &[], 2),
+        plan_ripple(&doc, &[t], Tick(50), 3, RippleOptions::default()),
+        plan_ripple_delete(&doc, &[t], range(44, 48), MarkerRipplePolicy::Fixed),
+    ] {
+        assert!(outcome.unwrap().is_no_change());
+    }
+    assert_eq!(
+        plan_slide(&doc, a, 1).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SlideMissingNeighbors)
+    );
+    assert!(slide_feasibility(&doc, a).is_err());
+    assert_eq!(
+        plan_roll(&doc, a, c, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::RollNotAdjacent)
+    );
+    assert_eq!(
+        plan_roll(&doc, b, c, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::RollNoSharedEditPoint)
+    );
+    let stale = split.splits[0].right;
+    for result in [
+        plan_trim(&doc, stale, TrimEdge::Tail, 0),
+        plan_slip(&doc, stale, 0),
+        plan_slide(&doc, stale, 0),
+        plan_roll(&doc, b, stale, 0),
+        plan_move(&doc, &[a, stale], 0),
+    ] {
+        assert!(matches!(
+            result,
+            Err(PlanError::Core(CoreError::InvalidHandle(_)))
+        ));
+    }
+    assert!(plan_ripple(&doc, &[curve], Tick(5), 0, RippleOptions::default()).is_err());
+    assert_eq!(stamp, (doc.stamp(), doc.publish_rev(), doc.preview_seq()));
+    doc.validate_lease(lease).unwrap();
+    assert_eq!(history.redo_label(), Some("split"));
+    history.redo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.clip_owner(stale), Some(t));
+}
+
+#[test]
+fn zero_edits_check_ancestors_and_linked_move_locks() {
+    let mut doc = TimelineDoc::new(DocId(201));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let t = doc
+        .add_track(Some(group), TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let a = add(&mut doc, t, 0, 10);
+    let b = add(&mut doc, t, 10, 20);
+    let u = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let peer = add(&mut doc, u, 0, 10);
+    doc.add_link_group(&[a, peer]).unwrap();
+    doc.set_track_properties(
+        group,
+        TrackProperties {
+            flags: TrackFlags::LOCKED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let blocked = ConstraintBlocker::LockedTrack(group);
+    for result in [
+        plan_trim(&doc, a, TrimEdge::Tail, 0),
+        plan_slip(&doc, a, 0),
+        plan_slide(&doc, a, 0),
+        plan_roll(&doc, a, b, 0),
+        plan_move(&doc, &[peer], 0),
+        plan_move(&doc, &[peer], 1),
+        plan_ripple(&doc, &[t], Tick(99), 0, RippleOptions::default()),
+        plan_ripple(&doc, &[u], Tick(0), 0, RippleOptions::default()),
+        plan_ripple(&doc, &[u], Tick(0), 1, RippleOptions::default()),
+        plan_ripple_delete(&doc, &[t], range(40, 50), MarkerRipplePolicy::Fixed),
+    ] {
+        assert_eq!(result.unwrap_err(), PlanError::Blocked(blocked));
+    }
+    assert_eq!(
+        move_feasibility(&doc, &[peer]).unwrap().max_blocker,
+        Some(blocked)
+    );
+}
+
+#[test]
+fn large_rigid_selection_bounds_event_storage() {
+    use crate::transaction::{EditDelta, EditOp, apply_delta};
+    let mut doc = TimelineDoc::new(DocId(202));
+    let t = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let ops = (0..8192)
+        .map(|i| EditOp::AddClip {
+            track: t,
+            clip: media(4 * i, 4 * i + 2),
+        })
+        .collect();
+    let seed = EditDelta::new(&doc, ops);
+    apply_delta(&mut doc, &seed).unwrap().into_inner().unwrap();
+    let moving: Vec<_> = doc
+        .clip_track(t)
+        .unwrap()
+        .clips()
+        .iter()
+        .step_by(2)
+        .copied()
+        .collect();
+    let cost = allocation_counter::measure(|| {
+        let bounds = move_feasibility(&doc, &moving).unwrap();
+        assert_eq!(bounds.contiguous_delta_range, (0, 2));
+    });
+    // A full edge product here would occupy 512 MiB before sorting.
+    assert!(cost.bytes_max < 64 * 1024 * 1024);
+    let plan = plan_move(&doc, &moving, 2).unwrap().into_inner().unwrap();
+    assert_eq!(plan.delta.forward_ops.len(), moving.len());
+    assert!(plan_move(&doc, &moving, 3).is_err());
+}
+
+#[test]
+fn zero_ripple_checks_only_participating_implicit_marker_tracks() {
+    let mut doc = TimelineDoc::new(DocId(212));
+    let t = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let markers = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    put_marker(&mut doc, markers, 20);
+    doc.set_track_properties(
+        markers,
+        TrackProperties {
+            flags: TrackFlags::LOCKED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opts = RippleOptions {
+        markers: MarkerRipplePolicy::RippleAll,
+        ..Default::default()
+    };
+    for delta in [0, 1] {
+        assert_eq!(
+            plan_ripple(&doc, &[t], Tick(20), delta, opts).unwrap_err(),
+            PlanError::Blocked(ConstraintBlocker::LockedTrack(markers))
+        );
+        assert!(
+            plan_ripple(&doc, &[t], Tick(21), delta, opts)
+                .unwrap()
+                .is_no_change()
+        );
+    }
+    assert_eq!(
+        ripple_feasibility(&doc, &[t], Tick(20), opts)
+            .unwrap()
+            .min_blocker,
+        Some(ConstraintBlocker::LockedTrack(markers))
+    );
+}
+
+fn rigid_motion(doc: &TimelineDoc, t: TrackId, moving: &[ClipId]) -> geometry::TrackMotion {
+    use geometry::{Motion, MotionKind, TrackMotion};
+    let changed: alloc::collections::BTreeSet<_> = moving.iter().copied().collect();
+    let clips = doc
+        .clip_track(t)
+        .unwrap()
+        .clips()
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                Motion {
+                    clip: doc.clip(id).unwrap().clone(),
+                    kind: if changed.contains(&id) {
+                        MotionKind::Shift
+                    } else {
+                        MotionKind::Fixed
+                    },
+                },
+            )
+        })
+        .collect();
+    TrackMotion {
+        policy: ClipPlacementPolicy::AllowCrossfadeOverlap,
+        clips,
+        changed,
+    }
+}
+
+#[test]
+fn one_sensitive_handle_bounds_event_work_in_large_interleaved_moves() {
+    use crate::transaction::{EditDelta, EditOp};
+    let mut doc = TimelineDoc::new(DocId(219));
+    let t = track(&mut doc, ClipPlacementPolicy::AllowCrossfadeOverlap);
+    let mut distant = media(100_000, 100_002);
+    distant.available_range = Some(range(0, 2));
+    let ops = (0..8192)
+        .map(|i| media(4 * i, 4 * i + 2))
+        .chain([distant])
+        .map(|clip| EditOp::AddClip { track: t, clip })
+        .collect();
+    let seed = EditDelta::new(&doc, ops);
+    apply_delta(&mut doc, &seed).unwrap().into_inner().unwrap();
+    let ids = doc.clip_track(t).unwrap().clips();
+    for parity in [0, 1] {
+        let moving: Vec<_> = ids.iter().skip(parity).step_by(2).copied().collect();
+        let motion = rigid_motion(&doc, t, &moving);
+        let prepared = geometry::PreparedTrack::new(&doc, t, &motion);
+        let mut events = Vec::new();
+        prepared.collect_events(&mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].probe_width(), 2);
+        let bounds = move_feasibility(&doc, &moving).unwrap();
+        if parity == 1 {
+            assert_eq!(bounds.contiguous_delta_range.1, 100_000 - 8191 * 4 - 2);
+            assert_eq!(
+                bounds.max_blocker,
+                Some(ConstraintBlocker::MediaHandleExhausted(
+                    *ids.last().unwrap()
+                ))
+            );
+        } else {
+            assert_eq!(bounds.contiguous_delta_range.0, 0);
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn rigid_handle_intervals_match_exhaustive_geometry(layout in prop::collection::vec((1i64..6,0i64..4,any::<bool>(),any::<bool>()),2..9)) {
+        let mut doc=TimelineDoc::new(DocId(220));
+        let t=track(&mut doc,ClipPlacementPolicy::AllowCrossfadeOverlap);
+        let mut moving=Vec::new();
+        let mut start=3;
+        for (len,gap,shift,sensitive) in layout {
+            let mut c=media(start,start+len);
+            if sensitive {c.available_range=Some(range(0,len));}
+            let id=doc.add_clip(t,c).unwrap();
+            if shift || moving.is_empty() {moving.push(id);}
+            start+=len+gap;
+        }
+        let motion=rigid_motion(&doc,t,&moving);
+        let bounds=move_feasibility(&doc,&moving).unwrap();
+        for (dir,limit,blocker) in [(-1,bounds.contiguous_delta_range.0,bounds.min_blocker),(1,bounds.contiguous_delta_range.1,bounds.max_blocker)] {
+            let first_bad=(1..=start+1).find_map(|i|motion.validate_span(&doc,t,i*dir,i*dir).err().map(|reason|(i*dir-dir,Some(reason))));
+            let last_end=moving.iter().map(|&id|doc.clip(id).unwrap().range().unwrap().end().0).max().unwrap();
+            let expected=first_bad.unwrap_or((i64::MAX-last_end,Some(ConstraintBlocker::TimelineFloor)));
+            prop_assert_eq!((limit,blocker),expected);
+        }
+    }
+}

@@ -4,7 +4,7 @@ use dear_imgui_rs::Ui;
 use dopesheet::error::Result;
 use dopesheet::model::TimelineDoc;
 use dopesheet::transaction::HistoryStack;
-use dopesheet::{DopesheetWorkspace, HistoryHeadId, MultiViewHost};
+use dopesheet::{DocumentStamp, DopesheetWorkspace, MultiViewHost};
 
 use crate::StackLabel;
 
@@ -15,29 +15,32 @@ pub struct TimelineHistoryPanel;
 impl TimelineHistoryPanel {
     /// Shows a workspace's history in the current window. Returns whether a jump occurred.
     pub fn show(&self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
-        let rendered_head = ws.doc().history_head();
+        let _disabled = ui.begin_disabled_with_cond(
+            ws.edit_policy() == dopesheet::interaction::EditPolicy::ReadOnly,
+        );
+        let rendered_stamp = ws.stamp();
         let position = history_rows(ui, id, ws.doc(), ws.history());
         position.map_or(Ok(false), |position| {
-            Self::jump_to(ws, rendered_head, position)
+            Self::jump_to(ws, rendered_stamp, position)
         })
     }
 
     /// Shows the shared history of a controlled multi-view host.
     pub fn show_host(&self, ui: &Ui, id: &str, host: &mut MultiViewHost) -> Result<bool> {
-        let rendered_head = host.doc().history_head();
+        let rendered_stamp = host.stamp();
         let position = history_rows(ui, id, host.doc(), host.history());
         position.map_or(Ok(false), |position| {
-            Ok(!host.jump_history(rendered_head, position)?.is_empty())
+            Ok(host.jump_history(rendered_stamp, position)?.is_some())
         })
     }
 
-    /// Applies a click against the head that was rendered. Position zero is the retained base.
+    /// Applies a click against the document stamp that was rendered. Position zero is the retained base.
     pub fn jump_to(
         ws: &mut DopesheetWorkspace,
-        rendered_head: HistoryHeadId,
+        rendered_stamp: DocumentStamp,
         target_position: usize,
     ) -> Result<bool> {
-        Ok(!ws.jump_history(rendered_head, target_position)?.is_empty())
+        Ok(ws.jump_history(rendered_stamp, target_position)?.is_some())
     }
 }
 

@@ -377,6 +377,15 @@ fn lost_pointer_capture_rolls_back_the_live_key() {
     );
     assert!(studio.cancel_interaction().unwrap());
     assert!(
+        studio
+            .workspace
+            .session()
+            .overlay_input()
+            .hovered_key
+            .is_none()
+    );
+    assert!(studio.workspace.doc().active_preview_stamp().is_none());
+    assert!(
         !studio
             .pointer_up(x + 70.0, y, 0, false, false, false)
             .unwrap()
@@ -385,4 +394,120 @@ fn lost_pointer_capture_rolls_back_the_live_key() {
     let restored = studio.workspace.snapshot().dopesheet_keys[1];
     assert_eq!((restored.key_id, restored.tick), (key.key_id, key.tick));
     assert!(!stats.can_undo);
+}
+
+#[test]
+fn locked_parent_blocks_curve_processing_modifiers_and_row_edits() {
+    let mut studio = WasmStudio::new_studio_demo(800., 500.);
+    let track = studio.modifier_track.unwrap();
+    let parent = studio
+        .workspace
+        .doc()
+        .track(track)
+        .unwrap()
+        .parent()
+        .unwrap();
+    assert!(
+        studio
+            .toggle_track_flag(parent.index(), parent.generation(), 2)
+            .unwrap()
+    );
+    let stamp = studio.workspace.stamp();
+    assert!(!studio.can_process_selection());
+    assert!(studio.simplify_selected_track(0.1).is_err());
+    assert!(studio.bake_selected_track().is_err());
+    assert!(studio.set_modifier_mode(1).is_err());
+    assert!(
+        studio
+            .toggle_track_flag(track.index(), track.generation(), 0)
+            .is_err()
+    );
+    assert!(
+        studio
+            .move_sibling(track.index(), track.generation(), true)
+            .is_err()
+    );
+    assert_eq!(stamp, studio.workspace.stamp());
+    assert_eq!(studio.modifier_mode(), Some(0));
+    studio.undo().unwrap();
+    assert!(studio.can_process_selection());
+}
+
+#[test]
+fn unprojectable_import_keeps_current_studio_and_history() {
+    let (mut studio, track) = small_studio();
+    studio
+        .select_track(track.index(), track.generation(), false, false)
+        .unwrap();
+    assert!(studio.bake_selected_track().unwrap());
+    let old = studio.workspace.stamp();
+    let viewport = studio.workspace.session().viewport;
+    let mut doc = TimelineDoc::new(DocId(701));
+    let mut curve = CurveTrack::default();
+    for tick in [Tick::MIN, Tick::MAX] {
+        curve
+            .insert_key(CurveKey::new(tick, 1., KeyTangent::default()))
+            .unwrap();
+    }
+    doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let bytes = encode_doc(&doc).unwrap();
+    assert!(studio.load_dsbin(&bytes, bytes.len()).is_err());
+    assert_eq!(studio.workspace.stamp(), old);
+    assert_eq!(studio.workspace.session().viewport, viewport);
+    assert!(studio.workspace.can_undo());
+}
+
+#[test]
+fn escape_and_cancel_clear_hover_even_without_capture() {
+    let (mut studio, _) = small_studio();
+    studio.rebuild_snapshot().unwrap();
+    let key = studio.workspace.snapshot().dopesheet_keys[1];
+    for escape in [false, true] {
+        studio
+            .pointer_move(key.x_px, key.row_y_px, false, false, false)
+            .unwrap();
+        assert!(
+            studio
+                .workspace
+                .session()
+                .overlay_input()
+                .hovered_key
+                .is_some()
+        );
+        assert!(if escape {
+            studio.key_down("Escape", false, false, false).unwrap()
+        } else {
+            studio.cancel_interaction().unwrap()
+        });
+        assert!(
+            studio
+                .workspace
+                .session()
+                .overlay_input()
+                .hovered_key
+                .is_none()
+        );
+        assert!(!studio.cancel_interaction().unwrap());
+    }
+}
+
+#[test]
+fn imports_shift_padding_at_tick_limits() {
+    let (mut studio, _) = small_studio();
+    for (lo, hi) in [(i64::MAX - 100, i64::MAX - 1), (i64::MIN, i64::MIN + 100)] {
+        let mut doc = TimelineDoc::new(DocId(702));
+        let mut curve = CurveTrack::default();
+        for tick in [Tick(lo), Tick(hi)] {
+            curve
+                .insert_key(CurveKey::new(tick, 1., KeyTangent::default()))
+                .unwrap();
+        }
+        doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let bytes = encode_doc(&doc).unwrap();
+        studio.load_dsbin(&bytes, bytes.len()).unwrap();
+        let viewport = studio.workspace.session().viewport;
+        assert!(
+            viewport.time_min <= Tick(lo).into() && viewport.time_max().unwrap() >= Tick(hi).into()
+        );
+    }
 }

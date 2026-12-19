@@ -75,7 +75,14 @@ fn bench_curve_process(c: &mut Criterion) {
     let mut doc = TimelineDoc::new(DocId(12));
     let bake_track = doc.add_track(None, TrackKind::Curve(dense)).unwrap();
     let bake_options = BakeOptions::new(BakeStep::FrameRate(FrameRate::FPS_60));
-    group.throughput(Throughput::Elements(100 * 60 + 1));
+    let samples = dopesheet::curve::estimate_bake_samples(
+        &doc,
+        bake_track,
+        ReadView::Committed,
+        bake_options,
+    )
+    .unwrap();
+    group.throughput(Throughput::Elements(samples as u64));
     group.bench_function("bake_curve_100k_60fps", |b| {
         b.iter(|| {
             black_box(bake_curve(&doc, bake_track, ReadView::Committed, bake_options).unwrap())
@@ -104,7 +111,14 @@ fn bench_curve_process(c: &mut Criterion) {
     let curve = build_c2_curve_track(10_000, 10);
     let resample_track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
     let resample_options = BakeOptions::new(BakeStep::FrameRate(FrameRate::FPS_24));
-    group.throughput(Throughput::Elements(10 * 24 + 1));
+    let samples = dopesheet::curve::estimate_bake_samples(
+        &doc,
+        resample_track,
+        ReadView::Committed,
+        resample_options,
+    )
+    .unwrap();
+    group.throughput(Throughput::Elements(samples as u64));
     group.bench_function("resample_curve_10k_to_24fps", |b| {
         b.iter(|| {
             black_box(
@@ -581,7 +595,7 @@ fn bench_dsbin_vs_json(c: &mut Criterion) {
                 b.iter(|| {
                     let restored: TimelineDoc =
                         serde_json::from_slice(black_box(&json_bytes)).unwrap();
-                    black_box(restored.history_head())
+                    black_box(restored.stamp())
                 });
             },
         );

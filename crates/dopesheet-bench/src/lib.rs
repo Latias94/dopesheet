@@ -27,7 +27,7 @@ use dopesheet::time::{
 use dopesheet::view::{TrackFilter, ViewMode, Viewport2D, YAxisMode};
 use dopesheet::{
     ChannelGroupId, ClipId, DocId, KeyId, LeaseId, MultiViewHost, PayloadId, ScalarCurveRef,
-    SessionId, TimelinePaneView, TrackId,
+    SessionId, TrackId,
 };
 use dopesheet_wasm::WasmStudio;
 
@@ -998,7 +998,7 @@ pub fn build_studio_scene(mocap_keys: usize) -> StudioBenchScene {
 }
 
 /// Opens two filtered panes on one transport and a Studio document with a 100,000-key track.
-pub fn build_filtered_studio_views() -> (MultiViewHost, [TimelinePaneView; 2]) {
+pub fn build_filtered_studio_views() -> (MultiViewHost, [SessionId; 2]) {
     let mut studio = build_studio_scene(100_000);
     for (track, name) in [
         (studio.mocap_track, "Mocap capture"),
@@ -1021,7 +1021,7 @@ pub fn build_filtered_studio_views() -> (MultiViewHost, [TimelinePaneView; 2]) {
             )
             .unwrap();
     }
-    let mut host = MultiViewHost::from_doc(studio.doc);
+    let mut host = MultiViewHost::from_doc(studio.doc).unwrap();
     host.playback.playhead = Tick(3 * SEC).into();
     let panes = [
         ViewMode::DopeSheet,
@@ -1030,15 +1030,21 @@ pub fn build_filtered_studio_views() -> (MultiViewHost, [TimelinePaneView; 2]) {
         },
     ]
     .map(|mode| {
-        let mut pane = host.create_pane(Viewport2D {
-            mode,
-            ..studio.viewport
-        });
-        pane.set_track_filter(TrackFilter {
-            name_query: "mocap".into(),
-            animated_only: true,
-            ..TrackFilter::default()
-        });
+        let pane = host
+            .create_pane(Viewport2D {
+                mode,
+                ..studio.viewport
+            })
+            .unwrap();
+        host.set_track_filter(
+            pane,
+            TrackFilter {
+                name_query: "mocap".into(),
+                animated_only: true,
+                ..TrackFilter::default()
+            },
+        )
+        .unwrap();
         pane
     });
     (host, panes)
@@ -1449,15 +1455,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pure_playback_updates_only_the_playhead_without_allocating() {
+        use dopesheet::view::{UpdatedLayers, update_view_snapshot};
+        let mut studio = build_studio_scene(100_000);
+        let mut session = TimelineSession::new(SessionId::next(), studio.viewport);
+        session.sync_document(&mut studio.doc).unwrap();
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot(&mut studio.doc, &session, &mut snapshot).unwrap();
+        assert_ne!(snapshot.m4_strips.len(), 0);
+        let allocs = allocation_counter::measure(|| {
+            for frame in 1..=120 {
+                session.playback.playhead = Tick(frame * SEC / 120).into();
+                let layers =
+                    update_view_snapshot(&mut studio.doc, &session, &mut snapshot).unwrap();
+                assert_eq!(
+                    layers,
+                    UpdatedLayers {
+                        playhead: true,
+                        ..Default::default()
+                    }
+                );
+            }
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+    }
     fn check_filtered_multiview_snapshots() {
-        let (mut host, [mut dope_sheet, mut graph]) = build_filtered_studio_views();
+        let (mut host, [dope_sheet, graph]) = build_filtered_studio_views();
         let mut rebuild = || {
-            let sheet = dope_sheet.rebuild_snapshot(&mut host).unwrap();
+            let sheet = host.rebuild_snapshot(dope_sheet).unwrap();
             assert_eq!(sheet.visible_rows.len(), 1);
             assert_ne!(sheet.density_spans.len(), 0);
-            let graph = graph.rebuild_snapshot(&mut host).unwrap();
-            assert_eq!(graph.playhead_x_px.to_bits(), sheet.playhead_x_px.to_bits());
-            assert_eq!(graph.m4_strips[0].track_id, sheet.visible_rows[0].track_id);
+            let x = sheet.playhead_x_px;
+            let track = sheet.visible_rows[0].track_id;
+            let graph = host.rebuild_snapshot(graph).unwrap();
+            assert_eq!(graph.playhead_x_px.to_bits(), x.to_bits());
+            assert_eq!(graph.m4_strips[0].track_id, track);
         };
         rebuild();
         let allocations = allocation_counter::measure(rebuild);

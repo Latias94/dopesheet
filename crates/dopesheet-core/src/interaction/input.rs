@@ -84,6 +84,9 @@ pub enum CursorHint {
 
 #[derive(Debug, Default)]
 pub struct InputOutcome {
+    pub changes: InputChanges,
+    /// Capture at the end of this event, including any cancellation during synchronization.
+    pub captured_button: Option<PointerButton>,
     pub consumed: bool,
     pub needs_redraw: bool,
     pub needs_tick: bool,
@@ -100,4 +103,86 @@ pub enum LeaseEvent {
     Updated(LeaseId),
     Cancelled(LeaseId),
     ProposedCommit(LeaseId),
+}
+
+impl InputOutcome {
+    pub const fn capture_active(&self) -> bool {
+        self.captured_button.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputChanges {
+    pub document_changed: bool,
+    pub selection_changed: bool,
+    pub playhead_changed: bool,
+    pub playback_changed: bool,
+    pub viewport_changed: bool,
+    pub visibility_changed: bool,
+    pub preview_changed: bool,
+    pub overlay_changed: bool,
+}
+
+impl InputChanges {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn or_assign(&mut self, other: Self) {
+        self.document_changed |= other.document_changed;
+        self.selection_changed |= other.selection_changed;
+        self.playhead_changed |= other.playhead_changed;
+        self.playback_changed |= other.playback_changed;
+        self.viewport_changed |= other.viewport_changed;
+        self.visibility_changed |= other.visibility_changed;
+        self.preview_changed |= other.preview_changed;
+        self.overlay_changed |= other.overlay_changed;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GestureCancellation {
+    pub gesture: Option<GestureKind>,
+    pub lease_event: Option<LeaseEvent>,
+    pub selection_changed: bool,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EditPolicy {
+    #[default]
+    Editable,
+    ReadOnly,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShiftClickBehavior {
+    #[default]
+    Extend,
+    Toggle,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FrameKeyBehavior {
+    #[default]
+    AllThenShiftSelection,
+    SelectionOrAllThenShiftAll,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    Scrub,
+    Pan,
+    Marquee,
+    MoveKeys,
+    Tangent,
+    RetimeCage,
+    Breakdown,
+    MoveClips,
+    Trim,
+    Roll,
+    Ripple,
 }

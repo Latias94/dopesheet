@@ -233,13 +233,6 @@ pub(super) fn editable(doc: &TimelineDoc, track: TrackId) -> bool {
     })
 }
 
-pub(super) fn locked(doc: &TimelineDoc, track: TrackId) -> Option<TrackId> {
-    track_and_ancestors(doc, track).find(|&id| {
-        doc.track(id)
-            .is_some_and(|entry| entry.properties().flags.contains(TrackFlags::LOCKED))
-    })
-}
-
 fn track_and_ancestors(doc: &TimelineDoc, track: TrackId) -> impl Iterator<Item = TrackId> + '_ {
     core::iter::once(track).chain(doc.ancestors_of(track))
 }

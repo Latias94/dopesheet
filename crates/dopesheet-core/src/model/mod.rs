@@ -26,7 +26,7 @@ pub use clip_track::{
 };
 pub use curve_track::{CurveKey, CurveTrack};
 pub use discrete_track::DiscreteTrack;
-pub use doc::TimelineDoc;
+pub use doc::{DocumentRevisions, TimelineDoc};
 pub use marker_track::{Marker, MarkerTrack};
 pub use quat_track::QuatTrack;
 pub use samples::{CurveSamples, PreValues};

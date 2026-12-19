@@ -19,7 +19,8 @@
    - `ScalarCurveRef` references only a generational scalar leaf `CurveTrack` (excluding recursion by type), registered in a reverse-dependency table so editing or deleting a warp curve re-validates dependent clips atomically in the same transaction.
    - `available_range` validation verifies the **full image `φ([0, duration])`** (plus transition handle margins and interior curve extrema). `Split` and head `Trim` advance `warp_phase_offset` so right-half playback is bit-identical to the parent clip.
 3. **Two-Phase Structural NLE Solver**:
-   - Phase 1 computes `EditFeasibility` returning the **connected legal range containing `0`** (`contiguous_delta_range: (i64, i64)`) for continuous drags (preventing teleportation across 3-clip barriers), plus `plan_at_delta(delta) -> Result<EditPlan, ConstraintBlocker>` for jump/snap placement.
+   - Phase 1 computes `EditFeasibility` returning the **connected legal range containing `0`** (`contiguous_delta_range: (i64, i64)`) for continuous drags (preventing teleportation across 3-clip barriers), and planners return `PlanResult<PlanOutcome>` where `PlanOutcome` is `EditOutcome<EditPlan>`. Validate handles, scope and locks before returning `NoChange` for stationary gestures. Ripple validates linked and marker participants even at zero displacement. Structural edits can publish at delta zero.
+   - `move_feasibility` and `plan_move` use the shared draft, shift motion and binary searches over boundary events. Analytical depth bounds cover rigid overlap. Only crossings involving a handle-sensitive clip require event probes, and each probe scans the smaller boundary set.
    - `EditPlan` is an explicit, deterministic structural operation list recording `SplitMap { original, left, right }`, split `LinkGroupId` ownership (left fragments retain original link group; right fragments receive deterministic new link group; non-spanning linked peers follow explicit policy), deduplicated `ClipId` targets, `SpanningClipPolicy::{Block, ShiftDownstreamOnly, AutoSplit}`, and `MarkerRipplePolicy::{Fixed, RippleWithTrack, RippleAll}`.
    - Ripple preview supports `RipplePreviewMode::{GhostOverlay, LiveReflow}` without altering transaction semantics.
 4. **Unfolded Event-Edge Traversal & Explicit Blend Semantics**:
@@ -33,6 +34,11 @@
    - `TimelineViewSnapshot` subtracts `view_min` in `TickReal`/`f64`, performs De Casteljau viewport clipping and inflection splitting in **finite local `f64`** BEFORE projecting to isotropic pixel-space `f32` into reusable dynamic buffers (handling up to 3 disconnected visible cubic sub-arcs per span cleanly).
    - Above `2 spans/px`, projection switches seamlessly to **octave-locked `Tick` bins** (`bin_ticks = 1 << floor(log2(ticks_per_half_px))` aligned to `Tick(0)`) emitting chronological M4 `(first, min, max, last)` strips with zero panning shimmer.
    - `dopesheet-imgui` renders polylines/envelopes strictly via `DrawListMut::path_clear()` + `path_line_to()` + `path_stroke()` (bypassing `add_polyline`'s per-vertex `format!` allocation).
+
+6. **Projection and invalidation**
+   - `project_track_rows` writes ordered, filtered rows into a reusable buffer, with own and effective locks and scroll metrics. Graph-only views use the same hierarchy.
+   - `DocumentRevisions` holds per-domain publication watermarks, including fresh stamps on restore. `ViewRevisions` separates viewport, visibility, selection, playhead and overlay changes. `ViewStamp` complements document-scoped `SnapshotIdentity`.
+   - `update_view_snapshot` validates viewport and read view first. A pure playhead move updates only its coordinate and view stamp in O(1) with 0 B allocated. Other dependency changes use the full `build_view_snapshot` projection. Errors clear the snapshot.
 
 ## Consequences & Trade-offs
 - **Gains**: Eliminates NLE feasibility, event-edge, mocap-rendering, and ImGui-allocation failure modes mechanically by design.

@@ -439,6 +439,10 @@ fn bench_rotation_eval(c: &mut Criterion) {
     let (doc, q_track, euler_group) = build_rotation_scene(1_000);
     let max_t = 99 * SEC;
 
+    let stamp = doc.stamp();
+    group.bench_function("validate_document_stamp", |b| {
+        b.iter(|| black_box(&doc).validate_stamp(black_box(stamp)).unwrap());
+    });
     group.bench_function("quat_squad_1000_keys_cursor", |b| {
         let mut cursor = EvalCursor::new();
         let mut tick = 0_i64;

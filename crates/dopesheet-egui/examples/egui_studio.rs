@@ -365,26 +365,24 @@ impl Studio {
             },
             ..Viewport2D::default()
         };
-        let mut workspace = DopesheetWorkspace::from_doc(doc, viewport);
+        let mut workspace = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
         workspace.session_mut().viewport.layout.row_height_px = 34.0;
         workspace.session_mut().viewport.layout.ruler_height_px = 32.0;
         workspace.set_track_filter(TrackFilter {
             name_query: "a".into(),
             animated_only: true,
             selected_only: false,
-        });
+        })?;
         workspace.session_mut().playback.playhead = seconds(3.45).into();
         workspace.session_mut().playback.loop_mode = LoopMode::Range(range(1.0, 5.8)?);
         selected_data.value = 0.58;
-        let edit = EditDelta::new(
+        let edit = dopesheet::interaction::plan_update_curve_key(
             workspace.doc(),
-            vec![EditOp::UpdateCurveKey {
-                track: x,
-                id: selected,
-                key: selected_data,
-            }],
-        );
-        workspace.apply_edit(&edit, "Adjust camera pose")?;
+            x,
+            selected,
+            selected_data,
+        )?;
+        workspace.apply_outcome(edit, "Adjust camera pose")?;
         let edit = EditDelta::new(
             workspace.doc(),
             vec![EditOp::SetCrossfadeCurve {
@@ -396,15 +394,13 @@ impl Studio {
         );
         workspace.apply_edit(&edit, "Shape crossfade")?;
         selected_data.value = 0.69;
-        let edit = EditDelta::new(
+        let edit = dopesheet::interaction::plan_update_curve_key(
             workspace.doc(),
-            vec![EditOp::UpdateCurveKey {
-                track: x,
-                id: selected,
-                key: selected_data,
-            }],
-        );
-        workspace.apply_edit(&edit, "Refine translation")?;
+            x,
+            selected,
+            selected_data,
+        )?;
+        workspace.apply_outcome(edit, "Refine translation")?;
         workspace.undo()?;
         workspace.session_mut().selection.keys.push((x, selected));
         Ok(Self {
