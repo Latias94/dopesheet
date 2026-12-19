@@ -256,6 +256,18 @@ fn parameter_with_ratios(
     // Keep the tiny distance from the midpoint or right endpoint even if s rounds to 0.5 or 1.
     let midpoint = TickReal(start.0 / 2 + end.0 / 2);
     let from_mid = time.diff_f64(midpoint) * inv_span;
+    solve_parameter(a, b, s, from_mid, to_right)
+}
+
+/// Invert normalized time for a unit cubic with control points in the unit square.
+pub(crate) fn unit_bezier(x1: f64, y1: f64, x2: f64, y2: f64, progress: f64) -> f64 {
+    let uv = solve_parameter(x1, 1.0 - x2, progress, progress - 0.5, 1.0 - progress);
+    CubicValue::new(0.0, 1.0, y1, y2 - 1.0)
+        .at_parameter(uv)
+        .clamp(0.0, 1.0)
+}
+
+fn solve_parameter(a: f64, b: f64, s: f64, from_mid: f64, to_right: f64) -> [f64; 2] {
     let r_mid = 0.375 * (a - b) - from_mid;
     if r_mid == 0.0 {
         return [0.5, 0.5];

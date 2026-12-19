@@ -595,7 +595,7 @@ impl<'a> Exporter<'a, '_> {
             let mut fade_out = self.fade(clip, next.is_some(), false);
             if fade_in.is_some()
                 && fade_out.is_some()
-                && i128::from(clip.fade_in.0) + i128::from(clip.fade_out.0)
+                && i128::from(clip.fade_in_duration().0) + i128::from(clip.fade_out_duration().0)
                     > i128::from(clip.duration.0)
             {
                 let item_path = format!("clip {:?}", clip.id);
@@ -701,15 +701,15 @@ impl<'a> Exporter<'a, '_> {
         };
         Ok(Some(Transition {
             offsets,
-            curve: edge.curve,
+            curve: edge.curve(),
         }))
     }
 
     fn fade(&mut self, clip: &Clip, crossfade: bool, incoming: bool) -> Option<Transition> {
         let duration = if incoming {
-            clip.fade_in
+            clip.fade_in_duration()
         } else {
-            clip.fade_out
+            clip.fade_out_duration()
         };
         if duration == Tick::ZERO {
             return None;

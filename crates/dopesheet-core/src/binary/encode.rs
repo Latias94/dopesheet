@@ -7,18 +7,19 @@ use crate::curve::{
 use crate::error::{CoreError, Result};
 use crate::id::SlotKey;
 use crate::model::dto::{
-    ArenaDto, CurveTrackDto, DiscreteTrackDto, QuatTrackDto, TimebaseDto, TimelineDocDto, TrackDto,
-    TrackKindDto,
+    ArenaDto, CurveTrackDto, DiscreteTrackDto, LegacyClipDto, LegacyTransitionDto, QuatTrackDto,
+    TimebaseDto, TimelineDocDto, TrackDto, TrackKindDto,
 };
 use crate::model::{
-    ChannelGroup, Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, CrossfadeEdge, Marker,
-    TargetBinding, TimelineDoc, TrackProperties, TransitionCurve, UnitTag,
+    ChannelGroup, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, Marker, TargetBinding,
+    TimelineDoc, TrackProperties, TransitionCurve, UnitTag,
 };
 use crate::time::{TempoCurve, TempoPoint, Tick, TickRange, TimeSigChange};
 
 use super::{DSBIN_HEADER_LEN, DSBIN_MAGIC, DSBIN_VERSION, crc32};
 
 pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()> {
+    doc.validate_legacy_envelopes()?;
     let dto = TimelineDocDto::from(doc);
     out.clear();
     out.resize(DSBIN_HEADER_LEN, 0);
@@ -512,7 +513,7 @@ fn write_discrete_track(w: &mut Writer<'_>, discrete: &DiscreteTrackDto) -> Resu
     write_high_water(w, &discrete.key_high_water)
 }
 
-fn write_clip(w: &mut Writer<'_>, clip: &Clip) {
+fn write_clip(w: &mut Writer<'_>, clip: &LegacyClipDto) {
     w.write_slot(clip.id);
     w.write_i64(clip.start.0);
     w.write_i64(clip.duration.0);
@@ -548,7 +549,7 @@ fn write_clip(w: &mut Writer<'_>, clip: &Clip) {
     w.write_u64(clip.payload.0);
 }
 
-fn write_transition(w: &mut Writer<'_>, edge: &CrossfadeEdge) {
+fn write_transition(w: &mut Writer<'_>, edge: &LegacyTransitionDto) {
     w.write_slot(edge.id);
     w.write_slot(edge.track);
     w.write_slot(edge.left_clip);

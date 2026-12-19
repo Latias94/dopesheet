@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, PayloadId, TrackId};
 use crate::model::{Clip, TimelineDoc, fold_media_tick};
-use crate::time::{Tick, TickReal};
+use crate::time::TickReal;
 
 /// A clip active at the requested timeline position.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,31 +52,28 @@ pub(super) fn active_clips(
             .range()?
             .intersection(right.range()?)
             .ok_or(CoreError::InvariantViolation("active clips do not overlap"))?;
-        let progress = time.ratio_in_span(overlap.start(), overlap.end());
-        let curve = doc
+        let local = time
+            .checked_sub(overlap.start().into())
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let edge = doc
             .crossfade(track_id, left.id, right.id)
-            .map(|edge| edge.curve);
-        let weight = curve.unwrap_or_default().right_weight(progress);
-        let left = sample(doc, left, time, 1.0 - weight)?;
-        let right = sample(doc, right, time, weight)?;
+            .ok_or(CoreError::InvariantViolation("missing transition"))?;
+        let rising = edge.envelope.evaluate_rising_weight(local);
+        let (left_weight, right_weight) = if edge.rising_clip() == left.id {
+            (rising, 1.0 - rising)
+        } else {
+            (1.0 - rising, rising)
+        };
+        let left = sample(doc, left, time, left_weight)?;
+        let right = sample(doc, right, time, right_weight)?;
         Ok([Some(left), Some(right)])
     } else {
-        let weight = fade(time, left)?;
+        let local = time
+            .checked_sub(left.start.into())
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let weight = left.fades.evaluate_weight(local);
         Ok([Some(sample(doc, left, time, weight)?), None])
     }
-}
-
-fn fade(time: TickReal, clip: &Clip) -> Result<f64> {
-    let from_start = time.diff_f64(clip.start.into());
-    let to_end = TickReal::from_tick(clip.range()?.end()).diff_f64(time);
-    let ramp = |distance: f64, duration: Tick| {
-        if duration == Tick::ZERO {
-            1.0
-        } else {
-            (distance / duration.0 as f64).min(1.0)
-        }
-    };
-    Ok(ramp(from_start, clip.fade_in).min(ramp(to_end, clip.fade_out)))
 }
 
 fn sample(

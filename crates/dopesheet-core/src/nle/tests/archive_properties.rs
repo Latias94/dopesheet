@@ -76,7 +76,7 @@ fn overwrite_and_undo_restore_the_transition_curve_and_slot_order() {
     stack.undo(&mut doc).unwrap().unwrap();
     assert_eq!(clip_image(&doc), before);
     assert_eq!(
-        doc.transition(edge).unwrap().curve,
+        doc.transition(edge).unwrap().curve(),
         TransitionCurve::SmoothStep
     );
     stack.redo(&mut doc).unwrap().unwrap();

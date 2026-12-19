@@ -7,7 +7,7 @@ use crate::id::{ClipId, LinkGroupId, PayloadId, ScalarCurveRef, TrackId, Transit
 use crate::time::{FrameRate, Tick, TickRange, TickReal};
 
 use super::{
-    CurveSamples, CurveTrack,
+    ClipFades, CurveSamples, CurveTrack, TransitionEnvelope,
     scale::{scale_offset, scale_sum},
 };
 
@@ -98,8 +98,7 @@ pub struct Clip {
     pub time_warp: ClipTimeWarp,
     #[cfg_attr(feature = "serde", serde(default))]
     pub loop_mode: ClipLoopMode,
-    pub fade_in: Tick,
-    pub fade_out: Tick,
+    pub fades: ClipFades,
     pub link_group: Option<LinkGroupId>,
     pub payload: PayloadId,
 }
@@ -121,8 +120,7 @@ impl Clip {
             warp_phase_offset: Tick::ZERO,
             time_warp: ClipTimeWarp::Linear(1.0),
             loop_mode: ClipLoopMode::Clamp,
-            fade_in: Tick::ZERO,
-            fade_out: Tick::ZERO,
+            fades: ClipFades::none(),
             link_group: None,
             payload,
         };
@@ -134,14 +132,52 @@ impl Clip {
         TickRange::try_new(self.start, self.duration)
     }
 
+    pub fn fade_in_duration(&self) -> Tick {
+        self.fades.legacy_fade_in()
+    }
+
+    pub fn fade_out_duration(&self) -> Tick {
+        self.fades.legacy_fade_out(self.duration)
+    }
+
+    /// Whether the v1 duration pair can reproduce both complete envelopes.
+    pub fn has_legacy_fades(&self) -> bool {
+        ClipFades::from_legacy_durations(
+            self.duration,
+            self.fade_in_duration(),
+            self.fade_out_duration(),
+        ) == Ok(self.fades)
+    }
+
+    pub fn set_legacy_fades(&mut self, fade_in: Tick, fade_out: Tick) -> Result<()> {
+        self.fades = ClipFades::from_legacy_durations(self.duration, fade_in, fade_out)?;
+        Ok(())
+    }
+
+    pub fn set_legacy_fade_in(&mut self, duration: Tick) -> Result<()> {
+        self.fades.incoming =
+            ClipFades::from_legacy_durations(self.duration, duration, Tick::ZERO)?.incoming;
+        Ok(())
+    }
+
+    pub fn set_legacy_fade_out(&mut self, duration: Tick) -> Result<()> {
+        self.fades.outgoing =
+            ClipFades::from_legacy_durations(self.duration, Tick::ZERO, duration)?.outgoing;
+        Ok(())
+    }
+
+    #[cfg(feature = "edit")]
+    pub(crate) fn refit_legacy_fades(&mut self, original: &Self) -> Result<()> {
+        self.set_legacy_fades(
+            original.fade_in_duration().min(self.duration),
+            original.fade_out_duration().min(self.duration),
+        )
+    }
+
     pub(super) fn validate_placement(&self) -> Result<TickRange> {
         let range = self.range()?;
-        if range.is_empty()
-            || self.fade_in.0 < 0
-            || self.fade_out.0 < 0
-            || self.fade_in > self.duration
-            || self.fade_out > self.duration
-        {
+        self.fades.validate()?;
+        if range.is_empty() {
             return Err(CoreError::EditRejected("invalid clip duration or fades"));
         }
         FrameRate::try_new(self.source_rate.num(), self.source_rate.den())?;
@@ -321,7 +357,25 @@ pub struct CrossfadeEdge {
     pub track: TrackId,
     pub left_clip: ClipId,
     pub right_clip: ClipId,
-    pub curve: TransitionCurve,
+    pub envelope: TransitionEnvelope,
+}
+
+impl CrossfadeEdge {
+    /// Legacy display projection. Custom curves have a linear fallback.
+    pub fn curve(&self) -> TransitionCurve {
+        self.envelope.legacy_curve().unwrap_or_default()
+    }
+
+    pub(super) fn has_legacy_envelope(&self, overlap_duration: Tick) -> bool {
+        self.envelope.legacy_curve().is_some()
+            && self.rising_clip() == self.right_clip
+            && self.envelope.phase.start == Tick::ZERO
+            && self.envelope.phase.duration == overlap_duration
+    }
+
+    pub const fn rising_clip(&self) -> ClipId {
+        self.envelope.rising_clip
+    }
 }
 
 /// A stable group of linked clips, potentially across tracks.

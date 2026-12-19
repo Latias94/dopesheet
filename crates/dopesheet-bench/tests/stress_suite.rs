@@ -950,6 +950,18 @@ impl EditScene {
 }
 
 fn assert_commit(applied: &AppliedDelta, doc: &TimelineDoc) {
+    let scope = applied.receipt.change_scope();
+    assert_eq!(scope.before.document, applied.delta().stamp);
+    assert_eq!(scope.after, doc.publication_stamp());
+    assert_eq!(scope.changes.selection, applied.receipt.selection);
+    assert!(
+        scope
+            .changes
+            .tracks
+            .iter()
+            .map(|change| change.track)
+            .eq(applied.receipt.dirty_tracks.iter().copied())
+    );
     assert!(applied.receipt.new_head.0 > applied.receipt.old_head.0);
     assert_eq!(applied.receipt.new_head, doc.history_head());
     assert_eq!(applied.receipt.publish_rev, doc.publish_rev());

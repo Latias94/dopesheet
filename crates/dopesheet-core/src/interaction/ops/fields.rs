@@ -67,7 +67,14 @@ pub fn plan_update_clip(doc: &TimelineDoc, clip: ClipId, mut updated: Clip) -> R
         .ok_or(CoreError::InvalidHandle("clip"))?;
     doc.ensure_track_editable(track)?;
     updated.id = clip;
-    if doc.clip(clip) == Some(&updated) {
+    let original = doc.clip(clip).ok_or(CoreError::InvalidHandle("clip"))?;
+    if original.duration != updated.duration
+        && original.fades == updated.fades
+        && original.has_legacy_fades()
+    {
+        updated.set_legacy_fades(original.fade_in_duration(), original.fade_out_duration())?;
+    }
+    if original == &updated {
         return Ok(EditOutcome::NoChange);
     }
     doc.validate_clip_replacement(track, clip, &updated)?;

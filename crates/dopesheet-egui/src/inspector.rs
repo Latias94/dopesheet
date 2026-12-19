@@ -84,8 +84,8 @@ impl Field {
                     Self::Start => Ok(Number::Ticks(clip.start)),
                     Self::Duration => Ok(Number::Ticks(clip.duration)),
                     Self::SourceIn => Ok(Number::Ticks(clip.source_in)),
-                    Self::FadeIn => Ok(Number::Ticks(clip.fade_in)),
-                    Self::FadeOut => Ok(Number::Ticks(clip.fade_out)),
+                    Self::FadeIn => Ok(Number::Ticks(clip.fade_in_duration())),
+                    Self::FadeOut => Ok(Number::Ticks(clip.fade_out_duration())),
                     Self::Speed => match clip.time_warp {
                         ClipTimeWarp::Linear(speed) => Ok(Number::Scalar(speed)),
                         ClipTimeWarp::Curve(_) => Err(CoreError::EditRejected(
@@ -126,8 +126,8 @@ impl Field {
                     (Self::Start, Number::Ticks(value)) => clip.start = value,
                     (Self::Duration, Number::Ticks(value)) => clip.duration = value,
                     (Self::SourceIn, Number::Ticks(value)) => clip.source_in = value,
-                    (Self::FadeIn, Number::Ticks(value)) => clip.fade_in = value,
-                    (Self::FadeOut, Number::Ticks(value)) => clip.fade_out = value,
+                    (Self::FadeIn, Number::Ticks(value)) => clip.set_legacy_fade_in(value)?,
+                    (Self::FadeOut, Number::Ticks(value)) => clip.set_legacy_fade_out(value)?,
                     (Self::Speed, Number::Scalar(value))
                         if matches!(clip.time_warp, ClipTimeWarp::Linear(_)) =>
                     {

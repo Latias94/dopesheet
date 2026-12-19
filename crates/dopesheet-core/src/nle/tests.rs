@@ -620,13 +620,13 @@ fn split_preserves_crossfade_direction_and_weights_through_undo_redo() {
         history.record(applied, "split").unwrap();
 
         let migrated = doc.crossfade(track, right_half, b).unwrap();
-        assert_eq!(migrated.curve, curve);
+        assert_eq!(migrated.curve(), curve);
         check(&doc);
         history.undo(&mut doc).unwrap();
-        assert_eq!(doc.crossfade(track, a, b).unwrap().curve, curve);
+        assert_eq!(doc.crossfade(track, a, b).unwrap().curve(), curve);
         check(&doc);
         history.redo(&mut doc).unwrap();
-        assert_eq!(doc.crossfade(track, right_half, b).unwrap().curve, curve);
+        assert_eq!(doc.crossfade(track, right_half, b).unwrap().curve(), curve);
         check(&doc);
     }
 }

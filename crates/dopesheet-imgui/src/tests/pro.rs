@@ -314,7 +314,7 @@ fn inspector_field_edits_preserve_raw_ticks_tangents_and_curve_warp() {
             converted.duration,
             converted.source_in,
             converted.warp_phase_offset,
-            converted.fade_out
+            converted.fade_out_duration()
         ),
         (Tick(301), Tick(139), Tick(13), Tick(11), Tick(17))
     );

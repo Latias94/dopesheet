@@ -163,8 +163,8 @@ impl ClipDrag {
                         if moves.0 != moves.1
                             && let Some(original) = doc.clip(clip.id)
                         {
-                            base_clip.fade_in = original.fade_in;
-                            base_clip.fade_out = original.fade_out;
+                            base_clip.duration = original.duration;
+                            base_clip.fades = original.fades;
                         }
                         drag.motions.push(PlacementMotion {
                             track: *track,
@@ -233,8 +233,9 @@ impl ClipDrag {
                     let mut clip = motion.clip.clone();
                     clip.start = range.start();
                     clip.duration = range.duration();
-                    clip.fade_in = clip.fade_in.min(clip.duration);
-                    clip.fade_out = clip.fade_out.min(clip.duration);
+                    if motion.moves.0 != motion.moves.1 {
+                        clip.refit_legacy_fades(&motion.clip)?;
+                    }
                     if motion.moves == (true, false) {
                         clip.warp_phase_offset = clip
                             .warp_phase_offset

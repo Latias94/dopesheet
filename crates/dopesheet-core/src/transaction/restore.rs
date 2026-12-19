@@ -48,6 +48,7 @@ pub(super) struct StatePatch {
     pub dirty: BTreeSet<TrackId>,
     tracks: Tracks,
     roots: Option<Vec<TrackId>>,
+    layer_order: Option<Vec<TrackId>>,
     clips: Option<Clips>,
     markers: Option<OwnedArena<MarkerId, Marker>>,
     transitions: Option<Transitions>,
@@ -65,6 +66,7 @@ impl StatePatch {
             dirty,
             tracks: Tracks::Entries(entries),
             roots: None,
+            layer_order: None,
             clips: None,
             markers: None,
             transitions: None,
@@ -88,6 +90,7 @@ impl StatePatch {
         Self {
             dirty,
             tracks,
+            layer_order: changes.track_arena.then_some(doc.explicit_layer_order),
             roots: changes.roots.then_some(doc.root_tracks),
             clips: changes.clips.then_some((
                 ((doc.clips, doc.vacancies.clips), doc.clip_owners),
@@ -138,6 +141,9 @@ impl StatePatch {
                     }
                 }
             }
+        }
+        if let Some(order) = &mut self.layer_order {
+            mem::swap(order, &mut doc.explicit_layer_order);
         }
         if let Some(roots) = &mut self.roots {
             mem::swap(roots, &mut doc.root_tracks);

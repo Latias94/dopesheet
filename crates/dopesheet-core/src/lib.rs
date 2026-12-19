@@ -87,7 +87,10 @@ pub use id::{
     PublicationStamp, ScalarCurveRef, SessionId, SlotArena, SubSequenceBinding, SubSequenceConfig,
     SubSequenceRef, SubSequenceResolver, TrackId, TransitionId,
 };
-pub use model::DocumentRevisions;
+pub use model::{
+    ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
+    TopologyIndex, TopologyNode, TransitionEnvelope,
+};
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,
     TimeSigChange, TimeSigMap, Timebase,

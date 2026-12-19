@@ -55,7 +55,7 @@ fn archive_roundtrip_preserves_ids_and_rebuilds_derived_indices() {
     );
     assert_eq!(restored.crossfade(clips, a, b).unwrap().id, edge);
     assert_eq!(
-        restored.transition(edge).unwrap().curve,
+        restored.transition(edge).unwrap().curve(),
         TransitionCurve::SmoothStep
     );
     assert_eq!(restored.clip(b).unwrap().link_group, Some(group));

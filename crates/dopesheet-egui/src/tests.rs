@@ -569,8 +569,7 @@ fn inspector_curve_warp_requires_explicit_conversion_and_preserves_other_fields(
     )
     .unwrap();
     clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
-    clip.fade_in = Tick(11);
-    clip.fade_out = Tick(13);
+    clip.set_legacy_fades(Tick(11), Tick(13)).unwrap();
     let id = doc.add_clip(track, clip).unwrap();
     let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
     ws.session_mut().selection.clips.push(id);
@@ -634,8 +633,8 @@ fn inspector_curve_warp_requires_explicit_conversion_and_preserves_other_fields(
             clip.start,
             clip.duration,
             clip.source_in,
-            clip.fade_in,
-            clip.fade_out
+            clip.fade_in_duration(),
+            clip.fade_out_duration()
         ),
         (Tick(17), Tick(400), Tick(23), Tick(11), Tick(13))
     );

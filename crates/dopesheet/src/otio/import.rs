@@ -281,12 +281,12 @@ impl<'a> Importer<'a> {
                         after: overlap_duration(outgoing.filter(|_| outgoing_clip), path)?,
                     };
                     let mut clip_item = self.clip(item, path, placement, lead, handles)?;
-                    if let Some((offsets, _)) = incoming.filter(|_| !incoming_clip) {
-                        clip_item.fade_in = offsets.duration(path)?;
-                    }
-                    if let Some((offsets, _)) = outgoing.filter(|_| !outgoing_clip) {
-                        clip_item.fade_out = offsets.duration(path)?;
-                    }
+                    clip_item
+                        .set_legacy_fades(
+                            overlap_duration(incoming.filter(|_| !incoming_clip), path)?,
+                            overlap_duration(outgoing.filter(|_| !outgoing_clip), path)?,
+                        )
+                        .map_err(|error| core_error(path, error))?;
                     let clip_id = self
                         .doc
                         .add_clip(id, clip_item)

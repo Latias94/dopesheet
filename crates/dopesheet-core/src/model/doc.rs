@@ -20,7 +20,7 @@ pub(crate) mod edit;
 use super::{
     ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
     DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackFlags, TrackKind,
-    TrackProperties, TrackTree, TransitionCurve, arena::Vacancies,
+    TrackProperties, TrackTree, TransitionCurve, TransitionEnvelope, arena::Vacancies,
 };
 
 pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
@@ -57,6 +57,23 @@ impl Effects {
     };
 }
 
+/// Layer discovery order for composition.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LayerOrderPolicy {
+    #[default]
+    TrackTreePreorder,
+    Explicit,
+    LegacySlotOrder,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LayerStackDirection {
+    /// Later layers override earlier layers.
+    #[default]
+    TopDown,
+    BottomUp,
+}
+
 /// The canonical state of one logical document. All writes publish through document methods.
 #[derive(Debug)]
 pub struct TimelineDoc {
@@ -72,6 +89,9 @@ pub struct TimelineDoc {
     pub(super) timebase: Timebase,
     pub(super) tracks: SlotArena<TrackId, TrackEntry>,
     pub(super) solo_track_count: u32,
+    pub(super) layer_order_policy: LayerOrderPolicy,
+    layer_stack_direction: LayerStackDirection,
+    explicit_layer_order: Vec<TrackId>,
     pub(super) root_tracks: Vec<TrackId>,
     pub(super) clip_owners: Vec<Option<TrackId>>,
     pub(super) clips: SlotArena<ClipId, Clip>,
@@ -112,6 +132,9 @@ impl Clone for TimelineDoc {
             timebase: self.timebase.clone(),
             tracks: self.tracks.clone(),
             solo_track_count: self.solo_track_count,
+            layer_order_policy: self.layer_order_policy,
+            layer_stack_direction: self.layer_stack_direction,
+            explicit_layer_order: self.explicit_layer_order.clone(),
             root_tracks: self.root_tracks.clone(),
             clip_owners: self.clip_owners.clone(),
             clips: self.clips.clone(),
@@ -144,6 +167,9 @@ impl TimelineDoc {
             timebase: Timebase::default(),
             tracks: SlotArena::new(),
             solo_track_count: 0,
+            layer_order_policy: LayerOrderPolicy::default(),
+            layer_stack_direction: LayerStackDirection::default(),
+            explicit_layer_order: Vec::new(),
             root_tracks: Vec::new(),
             clip_owners: Vec::new(),
             clips: SlotArena::new(),
@@ -232,6 +258,64 @@ impl TimelineDoc {
         Ok(())
     }
 
+    pub const fn layer_order_policy(&self) -> LayerOrderPolicy {
+        self.layer_order_policy
+    }
+
+    pub const fn layer_stack_direction(&self) -> LayerStackDirection {
+        self.layer_stack_direction
+    }
+
+    pub fn explicit_layer_order(&self) -> &[TrackId] {
+        &self.explicit_layer_order
+    }
+
+    pub fn set_layer_stack_direction(&mut self, direction: LayerStackDirection) -> Result<()> {
+        if self.layer_stack_direction != direction {
+            self.publish(Effects::STRUCTURE)?;
+            self.layer_stack_direction = direction;
+        }
+        Ok(())
+    }
+
+    /// Use this to return to automatic ordering. Enter explicit mode with
+    /// [`Self::set_explicit_layer_order`] when the document contains tracks.
+    pub fn set_layer_order_policy(&mut self, policy: LayerOrderPolicy) -> Result<()> {
+        if policy == self.layer_order_policy {
+            return Ok(());
+        }
+        if policy == LayerOrderPolicy::Explicit && !self.tracks.is_empty() {
+            return Err(CoreError::EditRejected("explicit layer order required"));
+        }
+        self.publish(Effects::STRUCTURE)?;
+        self.layer_order_policy = policy;
+        self.explicit_layer_order.clear();
+        Ok(())
+    }
+
+    /// Installs a permutation of all live tracks and selects explicit ordering.
+    /// New tracks append to the order. Removing a track removes its entry.
+    pub fn set_explicit_layer_order(&mut self, order: Vec<TrackId>) -> Result<()> {
+        if order.len() != self.tracks.len() {
+            return Err(CoreError::EditRejected("incomplete layer order"));
+        }
+        let mut seen = BTreeSet::new();
+        for &track in &order {
+            self.require_track(track)?;
+            if !seen.insert(track) {
+                return Err(CoreError::EditRejected("duplicate layer"));
+            }
+        }
+        if self.layer_order_policy != LayerOrderPolicy::Explicit
+            || order != self.explicit_layer_order
+        {
+            self.publish(Effects::STRUCTURE)?;
+            self.layer_order_policy = LayerOrderPolicy::Explicit;
+            self.explicit_layer_order = order;
+        }
+        Ok(())
+    }
+
     pub fn track_tree(&self) -> TrackTree<'_> {
         TrackTree {
             tracks: &self.tracks,
@@ -303,6 +387,9 @@ impl TimelineDoc {
         };
         let id = self.vacancies.tracks.insert(&mut self.tracks, entry);
         self.siblings_mut(parent).push(id);
+        if self.layer_order_policy == LayerOrderPolicy::Explicit {
+            self.explicit_layer_order.push(id);
+        }
         Ok(id)
     }
 
@@ -326,6 +413,7 @@ impl TimelineDoc {
         }
         self.publish(Effects::STRUCTURE)?;
         self.siblings_mut(parent).retain(|&child| child != id);
+        self.explicit_layer_order.retain(|&track| track != id);
         if was_solo {
             self.solo_track_count = self.solo_track_count.saturating_sub(1);
         }
@@ -544,7 +632,7 @@ impl TimelineDoc {
         let id = self.vacancies.clips.next(&self.clips)?;
         clip.id = id;
         let policy = self.clip_track(track)?.policy;
-        let plan = self.plan_clip_index(track, policy, Some(id), Some(&clip))?;
+        let plan = self.plan_clip_index(self, track, policy, Some(id), Some(&clip))?;
         self.publish(Effects::DATA)?;
         self.update_clip_refs(None, Some(&clip));
         self.vacancies.clips.insert(&mut self.clips, clip);
@@ -558,7 +646,13 @@ impl TimelineDoc {
         self.clip_on_track(track, id)?;
         self.validate_clip_source_bounds(clip)?;
         self.validate_link(clip.link_group)?;
-        self.plan_clip_index(track, self.clip_track(track)?.policy, Some(id), Some(clip))
+        self.plan_clip_index(
+            self,
+            track,
+            self.clip_track(track)?.policy,
+            Some(id),
+            Some(clip),
+        )
     }
 
     #[cfg(feature = "edit")]
@@ -585,7 +679,7 @@ impl TimelineDoc {
     pub fn remove_clip(&mut self, track: TrackId, id: ClipId) -> Result<Clip> {
         self.clip_on_track(track, id)?;
         let policy = self.clip_track(track)?.policy;
-        let plan = self.plan_clip_index(track, policy, Some(id), None)?;
+        let plan = self.plan_clip_index(self, track, policy, Some(id), None)?;
         self.publish(Effects::DATA)?;
         self.clip_owners[id.index() as usize] = None;
         let clip = self
@@ -603,7 +697,7 @@ impl TimelineDoc {
         track: TrackId,
         policy: ClipPlacementPolicy,
     ) -> Result<()> {
-        let plan = self.plan_clip_index(track, policy, None, None)?;
+        let plan = self.plan_clip_index(self, track, policy, None, None)?;
         self.publish(Effects::DATA)?;
         self.publish_clip_index(track, plan);
         Ok(())
@@ -618,20 +712,46 @@ impl TimelineDoc {
     }
 
     pub fn set_transition_curve(&mut self, id: TransitionId, curve: TransitionCurve) -> Result<()> {
-        let track = self
+        let edge = self
             .transition(id)
-            .ok_or(CoreError::InvalidHandle("transition"))?
-            .track;
+            .ok_or(CoreError::InvalidHandle("transition"))?;
+        let mut envelope = edge.envelope;
+        envelope.phase.curve = curve.into();
+        self.set_transition_envelope(id, envelope)
+    }
+
+    pub fn set_transition_envelope(
+        &mut self,
+        id: TransitionId,
+        envelope: TransitionEnvelope,
+    ) -> Result<()> {
+        let edge = self
+            .transition(id)
+            .ok_or(CoreError::InvalidHandle("transition"))?;
+        if envelope.rising_clip != edge.left_clip && envelope.rising_clip != edge.right_clip {
+            return Err(CoreError::EditRejected(
+                "rising clip must belong to the transition",
+            ));
+        }
+        envelope.phase.validate()?;
+        let track = edge.track;
         self.publish(Effects::DATA)?;
         self.transitions
             .get_mut(id)
             .expect("validated transition")
-            .curve = curve;
+            .envelope = envelope;
         self.changed_track(track);
         Ok(())
     }
 
-    /// Check the generation before indexing the owner table.
+    pub(super) fn overlap_duration(&self, left: ClipId, right: ClipId) -> Result<Tick> {
+        self.require_clip(left)?
+            .range()?
+            .intersection(self.require_clip(right)?.range()?)
+            .map(TickRange::duration)
+            .ok_or(CoreError::InvariantViolation("transition without overlap"))
+    }
+
     pub fn marker_owner(&self, id: MarkerId) -> Option<TrackId> {
         self.marker(id)?;
         self.marker_owners[id.index() as usize]
@@ -881,6 +1001,7 @@ impl TimelineDoc {
 
     fn plan_clip_index(
         &self,
+        original: &TimelineDoc,
         track: TrackId,
         policy: ClipPlacementPolicy,
         remove: Option<ClipId>,
@@ -897,6 +1018,7 @@ impl TimelineDoc {
             intervals.push((clip.id, clip.range()?));
         }
         let (index, pairs) = ClipTrack::rebuild(policy, intervals)?;
+        let mut refitted = Vec::new();
         for &(left_id, right_id) in &pairs {
             let resolve_clip = |id: ClipId| -> Result<&Clip> {
                 if let Some(clip) = add.filter(|clip| clip.id == id) {
@@ -905,7 +1027,24 @@ impl TimelineDoc {
                     self.require_clip(id)
                 }
             };
-            self.validate_crossfade_pair(resolve_clip(left_id)?, resolve_clip(right_id)?, None)?;
+            let left = resolve_clip(left_id)?;
+            let right = resolve_clip(right_id)?;
+            self.validate_crossfade_pair(left, right, None)?;
+            // V1 curves stretch with the overlap. Leave independently authored domains intact.
+            if let Some(edge) = original
+                .crossfade(track, left_id, right_id)
+                .or_else(|| original.crossfade(track, right_id, left_id))
+                && edge.has_legacy_envelope(original.overlap_duration(left_id, right_id)?)
+            {
+                let duration = left
+                    .range()?
+                    .intersection(right.range()?)
+                    .expect("validated overlap")
+                    .duration();
+                if duration != edge.envelope.phase.duration {
+                    refitted.push((edge.id, duration));
+                }
+            }
         }
         let removed: Vec<_> = self
             .transitions_by_pair
@@ -930,6 +1069,7 @@ impl TimelineDoc {
             return Err(CoreError::ArithmeticOverflow);
         }
         Ok(ClipIndexPlan {
+            refitted,
             index,
             removed,
             added,
@@ -938,6 +1078,14 @@ impl TimelineDoc {
 
     fn publish_clip_index(&mut self, track: TrackId, plan: ClipIndexPlan) {
         self.changed_track(track).kind = TrackKind::Clip(plan.index);
+        for (id, duration) in plan.refitted {
+            self.transitions
+                .get_mut(id)
+                .expect("retained transition")
+                .envelope
+                .phase
+                .duration = duration;
+        }
         for (pair, id) in plan.removed {
             self.transitions_by_pair.remove(&pair);
             self.vacancies.transitions.remove(&mut self.transitions, id);
@@ -953,7 +1101,13 @@ impl TimelineDoc {
                 track,
                 left_clip,
                 right_clip,
-                curve: TransitionCurve::Linear,
+                envelope: TransitionEnvelope::from_legacy_curve(
+                    self.overlap_duration(left_clip, right_clip)
+                        .expect("validated overlap"),
+                    TransitionCurve::Linear,
+                    right_clip,
+                )
+                .expect("positive overlap"),
             };
             self.vacancies
                 .transitions
@@ -1058,6 +1212,7 @@ impl TimelineDoc {
 }
 
 struct ClipIndexPlan {
+    refitted: Vec<(TransitionId, Tick)>,
     index: ClipTrack,
     removed: Vec<(TransitionPair, TransitionId)>,
     added: Vec<(ClipId, ClipId)>,

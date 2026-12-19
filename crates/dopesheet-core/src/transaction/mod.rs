@@ -16,7 +16,11 @@ use crate::model::{
 };
 use crate::time::{Tick, Timebase};
 
+pub mod change;
 mod history;
+
+use crate::{ClipFades, PublicationStamp, TransitionEnvelope};
+pub use change::{ChangeScope, ChangeSet, RowDelta, TimeDamage, TrackChange, TrackChangeMask};
 
 pub use crate::DocumentStamp;
 /// A structural edit or an explicitly unchanged NLE request.
@@ -35,6 +39,11 @@ pub enum EditOp {
         track: TrackId,
         id: KeyId,
         key: CurveKey,
+    },
+    /// Applies a subset of keys simultaneously, preserving every key handle.
+    UpdateCurveKeys {
+        track: TrackId,
+        changes: Vec<(KeyId, CurveKey)>,
     },
     RemoveCurveKey {
         track: TrackId,
@@ -162,6 +171,14 @@ pub enum EditOp {
     RemoveClip {
         track: TrackId,
         id: ClipId,
+    },
+    SetClipFades {
+        clip: ClipId,
+        fades: ClipFades,
+    },
+    SetTransitionEnvelope {
+        transition: TransitionId,
+        envelope: TransitionEnvelope,
     },
     SetClipPolicy {
         track: TrackId,
@@ -317,6 +334,9 @@ impl EditDelta {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplyReceipt {
+    pub before_stamp: PublicationStamp,
+    pub after_stamp: PublicationStamp,
+    pub changes: ChangeSet,
     /// Publication after the edit.
     pub stamp: DocumentStamp,
     pub old_head: HistoryHeadId,
@@ -324,6 +344,16 @@ pub struct ApplyReceipt {
     pub publish_rev: u64,
     pub dirty_tracks: Vec<TrackId>,
     pub selection: SelectionRemap,
+}
+
+impl ApplyReceipt {
+    pub const fn change_scope(&self) -> ChangeScope<'_> {
+        ChangeScope {
+            before: self.before_stamp,
+            after: self.after_stamp,
+            changes: &self.changes,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -350,11 +380,17 @@ pub fn apply_delta(doc: &mut TimelineDoc, delta: &EditDelta) -> Result<EditOutco
     if delta.forward_ops.is_empty() {
         return Ok(EditOutcome::NoChange);
     }
-    let Some((inverse, dirty_tracks)) = edit::apply(doc, &delta.forward_ops, &delta.dirty_tracks)?
+    let before_stamp = doc.publication_stamp();
+    let Some((inverse, dirty_tracks, mut changes)) =
+        edit::apply(doc, &delta.forward_ops, &delta.dirty_tracks)?
     else {
         return Ok(EditOutcome::NoChange);
     };
+    changes.selection.clone_from(&delta.selection);
     let receipt = ApplyReceipt {
+        before_stamp,
+        after_stamp: doc.publication_stamp(),
+        changes,
         stamp: doc.stamp(),
         old_head: delta.stamp.history_head,
         new_head: doc.history_head(),

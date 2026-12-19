@@ -99,15 +99,8 @@ impl Motion {
                 .ok_or(ConstraintBlocker::WarpBoundsExceeded(clip.id))?;
         }
         if matches!(self.kind, MotionKind::Head | MotionKind::Tail) {
-            clip.fade_in = clip.fade_in.min(clip.duration);
-            clip.fade_out = clip.fade_out.min(clip.duration);
-        }
-        if clip.fade_in < Tick::ZERO
-            || clip.fade_in > clip.duration
-            || clip.fade_out < Tick::ZERO
-            || clip.fade_out > clip.duration
-        {
-            return Err(ConstraintBlocker::MinClipDuration);
+            clip.refit_legacy_fades(&self.clip)
+                .map_err(|_| ConstraintBlocker::MinClipDuration)?;
         }
         Ok(clip)
     }

@@ -16,7 +16,7 @@ pub use bezier::{
     de_casteljau_split_at_u, eval_span_at_real, insert_breakdown_span, span_value_bounds,
     span_value_bounds_subinterval,
 };
-pub(crate) use bezier::{CubicValue, lerp, monotone_span_handles};
+pub(crate) use bezier::{CubicValue, lerp, monotone_span_handles, unit_bezier};
 pub use easing::eval_easing;
 pub use extrap::{ExtrapolationMap, extrapolation_endpoint_slope, map_extrapolation};
 pub use modifier::{

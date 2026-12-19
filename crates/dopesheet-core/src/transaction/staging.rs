@@ -6,6 +6,7 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::TransitionEnvelope;
 use crate::error::{CoreError, Result};
 use crate::id::{
     ClipId, DocumentStamp, HistoryHeadId, KeyId, LinkGroupId, ScalarCurveRef, SlotArena, SlotKey,
@@ -16,7 +17,7 @@ use crate::model::{
     QuatTrack, TrackEntry, TrackKind, TransitionCurve,
 };
 use crate::time::{TickRange, Timebase};
-use crate::transaction::EditOp;
+use crate::transaction::{ChangeSet, EditOp};
 
 use super::{Effects, TimelineDoc};
 
@@ -49,6 +50,7 @@ fn publication_effects(ops: &[EditOp], hierarchy_changed: bool) -> Effects {
             EditOp::SetTrackProperties { .. } => effects.structure = true,
             EditOp::InsertCurveKey { .. }
             | EditOp::UpdateCurveKey { .. }
+            | EditOp::UpdateCurveKeys { .. }
             | EditOp::RemoveCurveKey { .. }
             | EditOp::SetCurveTrackKeys { .. }
             | EditOp::ReplaceCurveRange { .. }
@@ -74,6 +76,8 @@ fn publication_effects(ops: &[EditOp], hierarchy_changed: bool) -> Effects {
             | EditOp::ReplaceClip { .. }
             | EditOp::RemoveClip { .. }
             | EditOp::SetClipPolicy { .. }
+            | EditOp::SetClipFades { .. }
+            | EditOp::SetTransitionEnvelope { .. }
             | EditOp::SetTransitionCurve { .. }
             | EditOp::SetCrossfadeCurve { .. }
             | EditOp::AddLinkGroup { .. }
@@ -90,6 +94,9 @@ fn publication_effects(ops: &[EditOp], hierarchy_changed: bool) -> Effects {
 // ranges, stale handles and non-identical samples go through normal staging.
 fn unchanged_curve_op(doc: &TimelineDoc, op: &EditOp) -> bool {
     match op {
+        EditOp::UpdateCurveKeys { track, changes } if changes.is_empty() => {
+            doc.curve_track(*track).is_ok()
+        }
         EditOp::SetCurveTrackKeys { track, keys } => doc.curve_track(*track).is_ok_and(|curve| {
             keys.len() == curve.times().len()
                 && keys
@@ -118,7 +125,7 @@ pub(crate) fn apply(
     doc: &mut TimelineDoc,
     ops: &[EditOp],
     dirty_hint: &[TrackId],
-) -> Result<Option<(RestoreEdit, Vec<TrackId>)>> {
+) -> Result<Option<(RestoreEdit, Vec<TrackId>, ChangeSet)>> {
     if ops.iter().all(|op| unchanged_curve_op(doc, op)) {
         return Ok(None);
     }
@@ -161,9 +168,11 @@ pub(crate) fn apply(
     // The revision counters are checked before discarding the active lease. Everything after
     // publication preparation is an infallible swap of already validated state.
     let effects = publication_effects(ops, hierarchy_changed);
+    let mut changes = ChangeSet::before_edit(doc, ops, &dirty, effects.structure, effects.timebase);
     doc.publish(effects)?;
     doc.restored_from = restored_from;
     let inverse = patch.exchange(doc);
+    changes.after_edit(doc);
     for &id in &dirty {
         if let Some(track) = doc.tracks.get_mut(id) {
             track.revision = doc.publish_rev;
@@ -180,6 +189,7 @@ pub(crate) fn apply(
             effects,
         },
         dirty,
+        changes,
     )))
 }
 
@@ -204,7 +214,14 @@ pub(crate) fn clip_overlaps(
     ClipTrack::rebuild(policy, intervals).map(|(_, pairs)| pairs)
 }
 
-struct Staging {
+enum TransitionUpdate {
+    Curve(TransitionId, TransitionCurve),
+    Pair(TrackId, ClipId, ClipId, TransitionCurve),
+    Envelope(TransitionId, TransitionEnvelope),
+}
+
+struct Staging<'a> {
+    original: &'a TimelineDoc,
     doc: TimelineDoc,
     changes: Changes,
     dirty: BTreeSet<TrackId>,
@@ -212,8 +229,7 @@ struct Staging {
     edited_warps: BTreeSet<TrackId>,
     related_clips: BTreeSet<ClipId>,
     related_groups: BTreeSet<LinkGroupId>,
-    transition_curves: Vec<(TransitionId, TransitionCurve)>,
-    crossfade_curves: Vec<(TrackId, ClipId, ClipId, TransitionCurve)>,
+    transition_updates: Vec<TransitionUpdate>,
 }
 
 fn overlay_track_mut<'a>(
@@ -243,6 +259,7 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
         match op {
             EditOp::InsertCurveKey { track, .. }
             | EditOp::UpdateCurveKey { track, .. }
+            | EditOp::UpdateCurveKeys { track, .. }
             | EditOp::RemoveCurveKey { track, .. }
             | EditOp::SetCurveTrackKeys { track, .. }
             | EditOp::ReplaceCurveRange { track, .. }
@@ -291,6 +308,14 @@ fn try_apply_track_local(doc: &TimelineDoc, ops: &[EditOp]) -> Option<Result<Sta
                         return Err(CoreError::TrackKindMismatch { track: *track });
                     };
                     curve.update_key(*id, *key)?;
+                }
+                EditOp::UpdateCurveKeys { track, changes } => {
+                    let TrackKind::Curve(curve) =
+                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
+                    else {
+                        return Err(CoreError::TrackKindMismatch { track: *track });
+                    };
+                    update_curve_keys(curve, changes)?;
                 }
                 EditOp::RemoveCurveKey { track, id } => {
                     let TrackKind::Curve(curve) =
@@ -504,8 +529,8 @@ fn apply_modifier_op(curve: &mut CurveTrack, op: &EditOp) -> Result<()> {
     Ok(())
 }
 
-impl Staging {
-    fn new(doc: &TimelineDoc, ops: &[EditOp]) -> Self {
+impl<'a> Staging<'a> {
+    fn new(doc: &'a TimelineDoc, ops: &[EditOp]) -> Self {
         let mut needs_full_track_arena = false;
         let mut needs_markers = false;
         let mut needs_channels = false;
@@ -542,6 +567,7 @@ impl Staging {
                 }
                 EditOp::InsertCurveKey { track, .. }
                 | EditOp::UpdateCurveKey { track, .. }
+                | EditOp::UpdateCurveKeys { track, .. }
                 | EditOp::RemoveCurveKey { track, .. }
                 | EditOp::SetCurveTrackKeys { track, .. }
                 | EditOp::ReplaceCurveRange { track, .. }
@@ -611,6 +637,7 @@ impl Staging {
         };
 
         Self {
+            original: doc,
             doc: TimelineDoc {
                 timebase: if needs_timebase {
                     doc.timebase.clone()
@@ -619,6 +646,13 @@ impl Staging {
                 },
                 tracks,
                 solo_track_count: doc.solo_track_count,
+                layer_order_policy: doc.layer_order_policy,
+                layer_stack_direction: doc.layer_stack_direction,
+                explicit_layer_order: if needs_full_track_arena {
+                    doc.explicit_layer_order.clone()
+                } else {
+                    Vec::new()
+                },
                 root_tracks: if needs_full_track_arena {
                     doc.root_tracks.clone()
                 } else {
@@ -654,8 +688,7 @@ impl Staging {
             edited_warps: BTreeSet::new(),
             related_clips: BTreeSet::new(),
             related_groups: BTreeSet::new(),
-            transition_curves: Vec::new(),
-            crossfade_curves: Vec::new(),
+            transition_updates: Vec::new(),
         }
     }
 
@@ -669,6 +702,9 @@ impl Staging {
             }
             EditOp::RemoveCurveKey { track, id } => {
                 self.curve(*track)?.remove_key(*id)?;
+            }
+            EditOp::UpdateCurveKeys { track, changes } => {
+                update_curve_keys(self.curve(*track)?, changes)?;
             }
             EditOp::SetCurveTrackKeys { track, keys } => set_curve_keys(self.curve(*track)?, keys)?,
             EditOp::ReplaceCurveRange {
@@ -802,13 +838,37 @@ impl Staging {
                 self.clip_indexes.insert(*track);
                 self.dirty.insert(*track);
             }
-            EditOp::SetTransitionCurve { id, curve } => self.transition_curves.push((*id, *curve)),
+            EditOp::SetClipFades { clip, fades } => {
+                fades.validate()?;
+                let track = self
+                    .doc
+                    .clip_owner(*clip)
+                    .ok_or(CoreError::InvalidHandle("clip"))?;
+                self.doc
+                    .clips
+                    .get_mut(*clip)
+                    .ok_or(CoreError::InvalidHandle("clip"))?
+                    .fades = *fades;
+                self.changes.clips = true;
+                self.dirty.insert(track);
+            }
+            EditOp::SetTransitionEnvelope {
+                transition,
+                envelope,
+            } => self
+                .transition_updates
+                .push(TransitionUpdate::Envelope(*transition, *envelope)),
+            EditOp::SetTransitionCurve { id, curve } => self
+                .transition_updates
+                .push(TransitionUpdate::Curve(*id, *curve)),
             EditOp::SetCrossfadeCurve {
                 track,
                 left,
                 right,
                 curve,
-            } => self.crossfade_curves.push((*track, *left, *right, *curve)),
+            } => self
+                .transition_updates
+                .push(TransitionUpdate::Pair(*track, *left, *right, *curve)),
             EditOp::AddLinkGroup { clips } => {
                 self.doc.add_link_group(clips)?;
                 self.mark_links(clips.iter().copied());
@@ -1050,7 +1110,9 @@ impl Staging {
 
     fn rebuild_clip_index(&mut self, track: TrackId) -> Result<()> {
         let policy = self.doc.clip_track(track)?.policy;
-        let mut plan = self.doc.plan_clip_index(track, policy, None, None)?;
+        let mut plan = self
+            .doc
+            .plan_clip_index(self.original, track, policy, None, None)?;
         let mut reversed = BTreeSet::new();
         plan.added.retain(|&(left, right)| {
             let pair = (track, right, left);
@@ -1109,24 +1171,50 @@ impl Staging {
             validate_media(&self.doc, track)?;
             self.dirty.insert(track);
         }
-        for (id, curve) in self.transition_curves {
-            self.doc.set_transition_curve(id, curve)?;
+        for update in self.transition_updates {
+            let id = match update {
+                TransitionUpdate::Curve(id, curve) => {
+                    self.doc.set_transition_curve(id, curve)?;
+                    id
+                }
+                TransitionUpdate::Pair(track, left, right, curve) => {
+                    let id = self
+                        .doc
+                        .crossfade(track, left, right)
+                        .ok_or(CoreError::InvalidHandle("transition"))?
+                        .id;
+                    self.doc.set_transition_curve(id, curve)?;
+                    id
+                }
+                TransitionUpdate::Envelope(id, envelope) => {
+                    self.doc.set_transition_envelope(id, envelope)?;
+                    id
+                }
+            };
             self.dirty
                 .insert(self.doc.transition(id).expect("validated transition").track);
             self.changes.transitions = true;
         }
-        for (track, left, right, curve) in self.crossfade_curves {
-            let id = self
-                .doc
-                .crossfade(track, left, right)
-                .ok_or(CoreError::InvalidHandle("transition"))?
-                .id;
-            self.doc.set_transition_curve(id, curve)?;
-            self.dirty.insert(track);
-            self.changes.transitions = true;
-        }
         Ok(StatePatch::from_staged(self.doc, self.changes, self.dirty))
     }
+}
+
+fn update_curve_keys(curve: &mut CurveTrack, changes: &[(KeyId, CurveKey)]) -> Result<()> {
+    let mut ordered: Vec<_> = curve
+        .dense_to_key()
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, curve.key_at(index)))
+        .collect();
+    let mut seen = BTreeSet::new();
+    for &(id, key) in changes {
+        if !seen.insert(id) {
+            return Err(CoreError::EditRejected("duplicate key in batch"));
+        }
+        ordered[curve.keys.require(id)?].1 = key;
+    }
+    ordered.sort_unstable_by_key(|(_, key)| key.tick);
+    curve.replace_keys_in_order(&ordered)
 }
 
 fn set_curve_keys(curve: &mut CurveTrack, keys: &[(KeyId, CurveKey)]) -> Result<()> {

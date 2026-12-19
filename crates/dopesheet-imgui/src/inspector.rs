@@ -118,8 +118,8 @@ fn apply_clip(view: &mut TimelineEditor<'_>, id: ClipId, edit: ClipFieldEdit) ->
         ClipFieldEdit::Duration(value) => clip.duration = value,
         ClipFieldEdit::SourceIn(value) => clip.source_in = value,
         ClipFieldEdit::LoopMode(value) => clip.loop_mode = value,
-        ClipFieldEdit::FadeIn(value) => clip.fade_in = value,
-        ClipFieldEdit::FadeOut(value) => clip.fade_out = value,
+        ClipFieldEdit::FadeIn(value) => clip.set_legacy_fade_in(value)?,
+        ClipFieldEdit::FadeOut(value) => clip.set_legacy_fade_out(value)?,
         ClipFieldEdit::LinearSpeed(speed) => {
             let ClipTimeWarp::Linear(value) = &mut clip.time_warp else {
                 return Err(CoreError::EditRejected(
@@ -359,8 +359,8 @@ fn draw_clip_fields(
         ("Start (ticks)", clip.start, Edit::Start as fn(Tick) -> Edit),
         ("Duration", clip.duration, Edit::Duration),
         ("Source in", clip.source_in, Edit::SourceIn),
-        ("Fade in", clip.fade_in, Edit::FadeIn),
-        ("Fade out", clip.fade_out, Edit::FadeOut),
+        ("Fade in", clip.fade_in_duration(), Edit::FadeIn),
+        ("Fade out", clip.fade_out_duration(), Edit::FadeOut),
     ] {
         edit = fields.tick(label, value).map(field).or(edit);
     }

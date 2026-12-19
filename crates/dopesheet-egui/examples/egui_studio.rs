@@ -327,8 +327,7 @@ impl Studio {
         )?;
         loop_clip.available_range = Some(range(0.0, 1.65)?);
         loop_clip.loop_mode = ClipLoopMode::PingPong;
-        loop_clip.fade_in = seconds(0.08);
-        loop_clip.fade_out = seconds(0.18);
+        loop_clip.set_legacy_fades(seconds(0.08), seconds(0.18))?;
         doc.add_clip(audio, loop_clip)?;
         let markers = add_track(
             &mut doc,

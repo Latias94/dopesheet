@@ -1061,10 +1061,11 @@ mod tests {
                 actual: DocId(1)
             })
         ));
+        let track_pairs = [(from, to)];
         let options = PasteOptions {
             time_mode: PasteTimeMode::AtPlayhead(Tick(100)),
             value_mode: PasteValueMode::RelativeToTrackAtTarget,
-            track_mapping: TrackMapping::ExplicitMap(&[(from, to)]),
+            track_mapping: TrackMapping::ExplicitMap(&track_pairs),
             ..PasteOptions::default()
         };
         let delta = plan_paste_keys(&target, &clipboard, options)

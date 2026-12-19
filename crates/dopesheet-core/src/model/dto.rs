@@ -20,12 +20,99 @@ use crate::time::{
 };
 
 use super::{
-    ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
-    DiscreteTrack, LinkGroup, Marker, MarkerTrack, QuatTrack, TimelineDoc, TrackEntry, TrackKind,
-    TrackProperties,
+    ChannelGroup, Clip, ClipFades, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack,
+    CrossfadeEdge, CurveTrack, DiscreteTrack, LayerOrderPolicy, LinkGroup, Marker, MarkerTrack,
+    QuatTrack, TimelineDoc, TrackEntry, TrackKind, TrackProperties, TransitionCurve,
+    TransitionEnvelope,
     arena::{KeyIndex, Vacancies},
     doc::validate_timebase,
 };
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LegacyClipDto {
+    pub id: ClipId,
+    pub start: Tick,
+    pub duration: Tick,
+    pub source_in: Tick,
+    pub source_rate: FrameRate,
+    pub available_range: Option<TickRange>,
+    pub warp_phase_offset: Tick,
+    pub time_warp: ClipTimeWarp,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub loop_mode: ClipLoopMode,
+    pub fade_in: Tick,
+    pub fade_out: Tick,
+    pub link_group: Option<LinkGroupId>,
+    pub payload: PayloadId,
+}
+
+impl From<&Clip> for LegacyClipDto {
+    fn from(clip: &Clip) -> Self {
+        Self {
+            id: clip.id,
+            start: clip.start,
+            duration: clip.duration,
+            source_in: clip.source_in,
+            source_rate: clip.source_rate,
+            available_range: clip.available_range,
+            warp_phase_offset: clip.warp_phase_offset,
+            time_warp: clip.time_warp,
+            loop_mode: clip.loop_mode,
+            fade_in: clip.fade_in_duration(),
+            fade_out: clip.fade_out_duration(),
+            link_group: clip.link_group,
+            payload: clip.payload,
+        }
+    }
+}
+
+impl TryFrom<LegacyClipDto> for Clip {
+    type Error = CoreError;
+
+    fn try_from(dto: LegacyClipDto) -> Result<Self> {
+        let fades = validated(
+            ClipFades::from_legacy_durations(dto.duration, dto.fade_in, dto.fade_out),
+            "invalid clip placement",
+        )?;
+        Ok(Self {
+            fades,
+            id: dto.id,
+            start: dto.start,
+            duration: dto.duration,
+            source_in: dto.source_in,
+            source_rate: dto.source_rate,
+            available_range: dto.available_range,
+            warp_phase_offset: dto.warp_phase_offset,
+            time_warp: dto.time_warp,
+            loop_mode: dto.loop_mode,
+            link_group: dto.link_group,
+            payload: dto.payload,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LegacyTransitionDto {
+    pub id: TransitionId,
+    pub track: TrackId,
+    pub left_clip: ClipId,
+    pub right_clip: ClipId,
+    pub curve: TransitionCurve,
+}
+
+impl From<&CrossfadeEdge> for LegacyTransitionDto {
+    fn from(edge: &CrossfadeEdge) -> Self {
+        Self {
+            id: edge.id,
+            track: edge.track,
+            left_clip: edge.left_clip,
+            right_clip: edge.right_clip,
+            curve: edge.curve(),
+        }
+    }
+}
 
 /// Serialized state excludes leases, projections, and derived indices.
 #[derive(Clone, Debug)]
@@ -38,8 +125,8 @@ pub struct TimelineDocDto {
     pub timebase: TimebaseDto,
     pub tracks: ArenaDto<TrackId, TrackDto>,
     pub root_tracks: Vec<TrackId>,
-    pub clips: ArenaDto<ClipId, Clip>,
-    pub transitions: ArenaDto<TransitionId, CrossfadeEdge>,
+    pub clips: ArenaDto<ClipId, LegacyClipDto>,
+    pub transitions: ArenaDto<TransitionId, LegacyTransitionDto>,
     pub markers: ArenaDto<MarkerId, Marker>,
     pub link_groups: ArenaDto<LinkGroupId, Vec<ClipId>>,
     pub channel_groups: ArenaDto<ChannelGroupId, ChannelGroup>,
@@ -140,6 +227,8 @@ pub struct DiscreteTrackDto {
 #[cfg(feature = "serde")]
 impl Serialize for TimelineDoc {
     fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        self.validate_legacy_envelopes()
+            .map_err(serde::ser::Error::custom)?;
         TimelineDocDto::from(self).serialize(serializer)
     }
 }
@@ -148,6 +237,28 @@ impl Serialize for TimelineDoc {
 impl<'de> Deserialize<'de> for TimelineDoc {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         Self::try_from(TimelineDocDto::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(any(feature = "binary", feature = "serde"))]
+impl TimelineDoc {
+    /// Refuse lossy v1 writes of custom curves, phases or contribution directions.
+    pub(crate) fn validate_legacy_envelopes(&self) -> Result<()> {
+        for (_, clip) in self.clips.iter() {
+            if !clip.has_legacy_fades() {
+                return Err(CoreError::EditRejected(
+                    "clip envelope cannot be encoded in v1",
+                ));
+            }
+        }
+        for (_, edge) in self.transitions.iter() {
+            if !edge.has_legacy_envelope(self.overlap_duration(edge.left_clip, edge.right_clip)?) {
+                return Err(CoreError::EditRejected(
+                    "transition envelope cannot be encoded in v1",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -172,9 +283,11 @@ impl From<&TimelineDoc> for TimelineDocDto {
                 children: track.children.clone(),
             }),
             root_tracks: doc.root_tracks.clone(),
-            clips: ArenaDto::capture(&doc.clips, &doc.vacancies.clips, Clip::clone),
+            clips: ArenaDto::capture(&doc.clips, &doc.vacancies.clips, |clip| {
+                LegacyClipDto::from(clip)
+            }),
             transitions: ArenaDto::capture(&doc.transitions, &doc.vacancies.transitions, |edge| {
-                *edge
+                LegacyTransitionDto::from(edge)
             }),
             markers: ArenaDto::capture(&doc.markers, &doc.vacancies.markers, Marker::clone),
             link_groups: ArenaDto::capture(&doc.link_groups, &doc.vacancies.link_groups, |group| {
@@ -220,6 +333,7 @@ pub(crate) fn try_from_dto_with_work_budget(
         Ok(())
     };
     let mut doc = TimelineDoc::new(dto.doc_id);
+    doc.layer_order_policy = LayerOrderPolicy::LegacySlotOrder;
     ensure(
         dto.preview_seq >= dto.publish_rev,
         "invalid document revisions",
@@ -271,7 +385,7 @@ pub(crate) fn try_from_dto_with_work_budget(
             .saturating_add(dto.link_groups.live.len() as u64)
             .saturating_add(dto.channel_groups.live.len() as u64),
     )?;
-    (doc.clips, doc.vacancies.clips) = dto.clips.restore(|| {
+    (doc.clips, doc.vacancies.clips) = dto.clips.try_map(Clip::try_from)?.restore(|| {
         let range = TickRange::try_new(Tick::ZERO, Tick(1)).expect("unit range");
         Clip::new(
             range,
@@ -281,13 +395,37 @@ pub(crate) fn try_from_dto_with_work_budget(
         )
         .expect("unit clip")
     })?;
-    (doc.transitions, doc.vacancies.transitions) = dto.transitions.restore(|| CrossfadeEdge {
-        id: TransitionId::from_raw(0, 0),
-        track: TrackId::from_raw(0, 0),
-        left_clip: ClipId::from_raw(0, 0),
-        right_clip: ClipId::from_raw(0, 0),
-        curve: super::TransitionCurve::Linear,
-    })?;
+    (doc.transitions, doc.vacancies.transitions) = dto
+        .transitions
+        .try_map(|edge| {
+            let duration = validated(
+                doc.overlap_duration(edge.left_clip, edge.right_clip),
+                "invalid transition overlap",
+            )?;
+            Ok(CrossfadeEdge {
+                id: edge.id,
+                track: edge.track,
+                left_clip: edge.left_clip,
+                right_clip: edge.right_clip,
+                envelope: TransitionEnvelope::from_legacy_curve(
+                    duration,
+                    edge.curve,
+                    edge.right_clip,
+                )?,
+            })
+        })?
+        .restore(|| CrossfadeEdge {
+            id: TransitionId::from_raw(0, 0),
+            track: TrackId::from_raw(0, 0),
+            left_clip: ClipId::from_raw(0, 0),
+            right_clip: ClipId::from_raw(0, 0),
+            envelope: TransitionEnvelope::from_legacy_curve(
+                Tick(1),
+                TransitionCurve::Linear,
+                ClipId::from_raw(0, 0),
+            )
+            .expect("unit transition"),
+        })?;
     (doc.markers, doc.vacancies.markers) = dto
         .markers
         .restore(|| Marker::new(TickRange::default(), PayloadId::default(), String::new()))?;

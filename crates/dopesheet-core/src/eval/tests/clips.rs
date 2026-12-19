@@ -188,14 +188,12 @@ fn warmed_clips_use_a_single_crossfade_and_the_canonical_source_map() {
         )
         .unwrap();
     let mut left = Clip::new(range(0, 20), Tick(120), FrameRate::FPS_24, PayloadId(1)).unwrap();
-    left.fade_in = Tick(8);
-    left.fade_out = Tick(18);
+    left.set_legacy_fades(Tick(8), Tick(18)).unwrap();
     left.available_range = Some(range(50, 100));
     left.warp_phase_offset = Tick(3);
     left.time_warp = ClipTimeWarp::Linear(-2.0);
     let mut right = Clip::new(range(10, 20), Tick(100), FrameRate::FPS_60, PayloadId(2)).unwrap();
-    right.fade_in = Tick(18);
-    right.fade_out = Tick(8);
+    right.set_legacy_fades(Tick(18), Tick(8)).unwrap();
     let left = doc.add_clip(track, left).unwrap();
     let right = doc.add_clip(track, right).unwrap();
     let transition = doc.crossfade(track, left, right).unwrap().id;

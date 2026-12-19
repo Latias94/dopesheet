@@ -8,10 +8,12 @@ pub mod clip_track;
 pub mod curve_track;
 pub mod discrete_track;
 pub mod doc;
+pub mod fade;
 pub mod marker_track;
 pub mod quat_track;
 mod samples;
 mod scale;
+pub mod topology;
 pub mod track;
 
 pub mod dto;
@@ -26,10 +28,12 @@ pub use clip_track::{
 };
 pub use curve_track::{CurveKey, CurveTrack};
 pub use discrete_track::DiscreteTrack;
-pub use doc::{DocumentRevisions, TimelineDoc};
+pub use doc::{DocumentRevisions, LayerOrderPolicy, LayerStackDirection, TimelineDoc};
+pub use fade::{ClipFades, FadeCurve, FadeEnvelope, TransitionEnvelope};
 pub use marker_track::{Marker, MarkerTrack};
 pub use quat_track::QuatTrack;
 pub use samples::{CurveSamples, PreValues};
+pub use topology::{TopologyIndex, TopologyNode};
 pub use track::{
     ChannelGroup, TargetBinding, TrackEntry, TrackFlags, TrackKind, TrackProperties, TrackTree,
     UnitTag,

@@ -515,8 +515,7 @@ impl StudioState {
             .unwrap();
         host.move_track(marker_track, None, index).unwrap();
         let mut clip = host.doc().clip(loop_clip).unwrap().clone();
-        clip.fade_in = sec(0.12);
-        clip.fade_out = sec(0.20);
+        clip.set_legacy_fades(sec(0.12), sec(0.20)).unwrap();
         host.apply_outcome(
             dopesheet::interaction::plan_update_clip(host.doc(), loop_clip, clip).unwrap(),
             "Set loop fades",

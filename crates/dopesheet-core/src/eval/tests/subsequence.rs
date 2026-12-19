@@ -112,7 +112,8 @@ fn nesting_uses_parent_scope_ping_pong_warp_and_rational_timebases() {
     ab.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
     let ab = a.add_clip(at, ab).unwrap();
     let bc = b.add_clip(bt, clip(5, 12, -1)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &c)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &c)];
+    let resolver = Resolver(&sequences);
     let config = SubSequenceConfig::default();
 
     let mut out = [0.0];
@@ -172,10 +173,11 @@ fn crossfade_mixes_independent_branches_and_allows_sibling_reuse() {
     second.payload = PayloadId(43);
     let second = a.add_clip(at, second).unwrap();
     for sibling in [&b, &c] {
-        let resolver = Resolver(&[
+        let sequences = [
             (a.doc_id(), SEQUENCE, &b),
             (a.doc_id(), PayloadId(43), sibling),
-        ]);
+        ];
+        let resolver = Resolver(&sequences);
         let config = SubSequenceConfig::default();
         let mut values = [0.0];
         for base in [0.0, 12.0] {
@@ -217,7 +219,8 @@ fn all_evaluators_report_ancestor_cycles_and_depth_exhaustion() {
     let bt = track(&mut b);
     a.add_clip(at, clip(0, 10, 0)).unwrap();
     b.add_clip(bt, clip(0, 10, 0)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &a)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &a)];
+    let resolver = Resolver(&sequences);
     for (config, expected) in [
         (SubSequenceConfig::default(), CoreError::CycleDetected),
         (
@@ -308,7 +311,8 @@ fn playback_steps_across_short_looped_child_clips_in_travel_order() {
     short.loop_mode = ClipLoopMode::Loop;
     let first = a.add_clip(at, short).unwrap();
     let second = a.add_clip(at, clip(10, 2, 0)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b)];
+    let resolver = Resolver(&sequences);
     let config = SubSequenceConfig::default();
     let mut hits = Vec::new();
     for (step, expected) in [
@@ -371,7 +375,8 @@ fn stepping_past_a_clip_excludes_its_end_and_the_warp_jump_there() {
     warped.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
     b.add_clip(bt, warped).unwrap();
     a.add_clip(at, clip(3, 4, 0)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &c)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b), (b.doc_id(), SEQUENCE, &c)];
+    let resolver = Resolver(&sequences);
     let mut hits = Vec::new();
     for (step, expected) in [(advance(2, 6), [0, 1, 3]), (advance(8, -6), [3, 1, 0])] {
         sample_subsequence_events(
@@ -401,7 +406,8 @@ fn rational_conversion_preserves_wide_fractional_source_and_reports_overflow() {
     let at = track(&mut a);
     let source = i64::MAX - 2;
     a.add_clip(at, clip(0, 1, source)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b)];
+    let resolver = Resolver(&sequences);
     let mut samples = Vec::new();
     let time = TickReal(17);
     sample_subsequence_clips(
@@ -424,7 +430,8 @@ fn rational_conversion_preserves_wide_fractional_source_and_reports_overflow() {
     let b = doc(2, 20);
     let at = track(&mut a);
     a.add_clip(at, clip(0, 1, source)).unwrap();
-    let resolver = Resolver(&[(a.doc_id(), SEQUENCE, &b)]);
+    let sequences = [(a.doc_id(), SEQUENCE, &b)];
+    let resolver = Resolver(&sequences);
     assert_eq!(
         sample_subsequence_clips(
             &a,

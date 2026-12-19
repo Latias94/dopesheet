@@ -214,7 +214,7 @@ fn nested_clips_preserve_the_long_hit_and_crossfade_authority() {
     doc.remove_clip(track, b).unwrap();
     assert_eq!(doc.crossfade(track, a, c).unwrap().id, edge);
     assert_eq!(
-        doc.transition(edge).unwrap().curve,
+        doc.transition(edge).unwrap().curve(),
         TransitionCurve::SmoothStep
     );
     assert!(doc.crossfade(track, a, b).is_none());
@@ -420,3 +420,54 @@ mod archives;
 mod composition_schema;
 #[cfg(feature = "edit")]
 mod editing;
+
+#[test]
+fn legacy_transition_refits_when_the_overlap_changes() {
+    let mut doc = TimelineDoc::new(DocId(222));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let mut left = clip(0, 100);
+    left.set_legacy_fades(Tick(10), Tick(20)).unwrap();
+    let a = doc.add_clip(track, left).unwrap();
+    let b = doc.add_clip(track, clip(60, 160)).unwrap();
+    let id = doc.crossfade(track, a, b).unwrap().id;
+    doc.set_transition_curve(id, TransitionCurve::SmoothStep)
+        .unwrap();
+    doc.replace_clip(track, b, clip(80, 180)).unwrap();
+    let expected =
+        TransitionEnvelope::from_legacy_curve(Tick(20), TransitionCurve::SmoothStep, b).unwrap();
+    assert_eq!(doc.transition(id).unwrap().envelope, expected);
+    let restored = TimelineDoc::try_from(dto::TimelineDocDto::from(&doc)).unwrap();
+    assert_eq!(
+        restored.layer_order_policy(),
+        LayerOrderPolicy::LegacySlotOrder
+    );
+    assert_eq!(restored.clip(a).unwrap().fades, doc.clip(a).unwrap().fades);
+    assert_eq!(restored.transition(id).unwrap().envelope, expected);
+    #[cfg(feature = "binary")]
+    {
+        let bytes = crate::binary::encode_doc(&doc).unwrap();
+        let decoded = crate::binary::decode_doc(&bytes).unwrap();
+        assert_eq!(
+            decoded.layer_order_policy(),
+            LayerOrderPolicy::LegacySlotOrder
+        );
+        assert_eq!(crate::binary::encode_doc(&decoded).unwrap(), bytes);
+    }
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"fade_in\":10"));
+        assert!(!json.contains("\"fades\""));
+        let decoded: TimelineDoc = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.layer_order_policy(),
+            LayerOrderPolicy::LegacySlotOrder
+        );
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+    }
+}

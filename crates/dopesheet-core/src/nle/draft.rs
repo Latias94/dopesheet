@@ -292,7 +292,7 @@ impl<'a> Draft<'a> {
                     else {
                         continue;
                     };
-                    if edge.curve == TransitionCurve::Linear {
+                    if edge.curve() == TransitionCurve::Linear {
                         continue;
                     }
                     let old_left = self
@@ -333,7 +333,7 @@ impl<'a> Draft<'a> {
                             track,
                             left,
                             right,
-                            curve: edge.curve,
+                            curve: edge.curve(),
                         });
                         affected.insert(track);
                     }
@@ -410,21 +410,24 @@ pub(super) fn placement_clip(clip: &Clip, start: Tick, end: Tick) -> GeometryRes
         Tick(i64::try_from(phase).map_err(|_| ConstraintBlocker::WarpBoundsExceeded(clip.id))?);
     cropped.start = start;
     cropped.duration = duration;
-    cropped.fade_in = if start == clip.start {
-        clip.fade_in.min(duration)
+    let fade_in = if start == clip.start {
+        clip.fade_in_duration().min(duration)
     } else {
         Tick::ZERO
     };
-    cropped.fade_out = if end
+    let fade_out = if end
         == clip
             .range()
             .map_err(|_| ConstraintBlocker::TimelineFloor)?
             .end()
     {
-        clip.fade_out.min(duration)
+        clip.fade_out_duration().min(duration)
     } else {
         Tick::ZERO
     };
+    cropped
+        .set_legacy_fades(fade_in, fade_out)
+        .map_err(|_| ConstraintBlocker::MinClipDuration)?;
     Ok(cropped)
 }
 

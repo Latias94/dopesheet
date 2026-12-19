@@ -671,7 +671,7 @@ fn reordering_an_overlapping_pair_retains_its_transition_identity() {
     let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
     let edge = doc.crossfade(track, b, a).unwrap();
     assert_eq!(edge.id, id);
-    assert_eq!(edge.curve, TransitionCurve::SmoothStep);
+    assert_eq!(edge.curve(), TransitionCurve::SmoothStep);
     let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
     apply_delta(&mut doc, &inverse)
         .unwrap()
@@ -1103,4 +1103,186 @@ fn same_link_replacement_dirties_only_owner_and_relink_dirties_both_groups() {
     assert_eq!(doc.link_group(from).unwrap().clips(), [edited, peer]);
     history.redo(&mut doc).unwrap();
     assert_eq!(doc.link_group(to).unwrap().clips(), [edited, target, other]);
+}
+
+#[test]
+fn batch_key_updates_validate_the_final_layout_and_publish_one_scope() {
+    let mut doc = TimelineDoc::new(DocId(121));
+    let mut keys = CurveTrack::default();
+    let [a, b, c] = [10, 20, 40].map(|tick| keys.insert_key(key(tick, 1.0)).unwrap());
+    let track = doc.add_track(None, TrackKind::Curve(keys)).unwrap();
+    let before = doc.publication_stamp();
+    for changes in [
+        vec![(a, key(20, 2.0))],
+        vec![(a, key(30, 2.0)), (b, key(30, 3.0))],
+        vec![(a, key(30, 2.0)), (a, key(35, 3.0))],
+        vec![(a, key(30, 2.0)), (b, key(35, f64::NAN))],
+        vec![(KeyId::from_raw(99, 0), key(5, 1.0))],
+    ] {
+        let delta = EditDelta::new(&doc, vec![EditOp::UpdateCurveKeys { track, changes }]);
+        assert!(apply_delta(&mut doc, &delta).is_err());
+        assert_eq!(doc.publication_stamp(), before);
+        assert_eq!(
+            doc.curve_track(track).unwrap().times(),
+            &[Tick(10), Tick(20), Tick(40)]
+        );
+    }
+    let mut delta = EditDelta::new(
+        &doc,
+        vec![EditOp::UpdateCurveKeys {
+            track,
+            changes: vec![(a, key(20, 2.0)), (b, key(30, 3.0))],
+        }],
+    );
+    delta.selection.initiating_view.push((track, a, b));
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    let scope = applied.receipt.change_scope();
+    assert_eq!(scope.before, before);
+    assert_eq!(scope.after, doc.publication_stamp());
+    assert_eq!(scope.changes.selection, delta.selection);
+    assert!(
+        scope.changes.tracks[0]
+            .mask
+            .contains(TrackChangeMask::KEY_TIME | TrackChangeMask::KEY_VALUE)
+    );
+    let keys = doc.curve_track(track).unwrap();
+    assert_eq!(keys.times(), &[Tick(20), Tick(30), Tick(40)]);
+    assert_eq!(keys.dense_to_key(), &[a, b, c]);
+    let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
+    apply_delta(&mut doc, &inverse).unwrap();
+    assert_eq!(doc.curve_track(track).unwrap().key(a), Some(key(10, 1.0)));
+}
+
+#[test]
+fn directed_transition_and_clip_fades_validate_atomically_and_restore() {
+    use crate::{FadeCurve, FadeEnvelope, eval::sample_clips};
+    let mut doc = TimelineDoc::new(DocId(122));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let a = doc.add_clip(track, clip(0, 20)).unwrap();
+    let b = doc.add_clip(track, clip(10, 30)).unwrap();
+    let edge = *doc.crossfade(track, a, b).unwrap();
+    let phase = FadeEnvelope {
+        start: Tick(-5),
+        duration: Tick(20),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    };
+    let fades = ClipFades {
+        incoming: Some(phase),
+        outgoing: None,
+    };
+    let envelope = TransitionEnvelope {
+        phase,
+        rising_clip: a,
+    };
+    let set_fades = EditOp::SetClipFades { clip: a, fades };
+    let set_edge = |envelope| EditOp::SetTransitionEnvelope {
+        transition: edge.id,
+        envelope,
+    };
+    let before = doc.publication_stamp();
+    let invalid = FadeEnvelope {
+        duration: Tick::ZERO,
+        ..phase
+    };
+    for op in [
+        set_edge(TransitionEnvelope {
+            rising_clip: ClipId::from_raw(999, 0),
+            ..envelope
+        }),
+        set_edge(TransitionEnvelope {
+            phase: invalid,
+            ..envelope
+        }),
+        EditOp::SetClipFades {
+            clip: b,
+            fades: ClipFades {
+                incoming: Some(invalid),
+                outgoing: None,
+            },
+        },
+    ] {
+        let delta = EditDelta::new(&doc, vec![set_fades.clone(), op]);
+        assert!(apply_delta(&mut doc, &delta).is_err());
+        assert_eq!(doc.publication_stamp(), before);
+        assert_eq!(doc.clip(a).unwrap().fades, ClipFades::none());
+    }
+    let delta = EditDelta::new(&doc, vec![set_fades, set_edge(envelope)]);
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(a).unwrap().fades, fades);
+    assert_eq!(doc.transition(edge.id).unwrap().envelope, envelope);
+    let mut samples = Vec::new();
+    sample_clips(&doc, track, Tick(5).into(), &mut samples).unwrap();
+    assert_eq!(samples[0].blend_weight, 0.25);
+    sample_clips(&doc, track, Tick(15).into(), &mut samples).unwrap();
+    assert_eq!(
+        (samples[0].blend_weight, samples[1].blend_weight),
+        (0.25, 0.75)
+    );
+    #[cfg(feature = "binary")]
+    assert!(crate::binary::encode_doc(&doc).is_err());
+    #[cfg(feature = "serde")]
+    assert!(serde_json::to_string(&doc).is_err());
+    let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
+    apply_delta(&mut doc, &inverse).unwrap();
+    assert_eq!(doc.clip(a).unwrap().fades, ClipFades::none());
+    assert_eq!(doc.transition(edge.id).unwrap().envelope, edge.envelope);
+}
+
+#[test]
+fn structural_receipts_report_sibling_positions_and_restore_explicit_order() {
+    let mut doc = TimelineDoc::new(DocId(123));
+    let a = curve(&mut doc);
+    let b = curve(&mut doc);
+    doc.set_explicit_layer_order(vec![b, a]).unwrap();
+    let delta = EditDelta::new(&doc, vec![EditOp::RemoveTrack { track: a }]);
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    assert_eq!(doc.explicit_layer_order(), &[b]);
+    let row = applied.receipt.changes.rows[0];
+    assert_eq!(
+        (row.track, row.old_index, row.new_index),
+        (a, Some(0), None)
+    );
+    assert_eq!(applied.receipt.changes.tracks[0].after, TimeDamage::None);
+    let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
+    let restored = apply_delta(&mut doc, &inverse)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.explicit_layer_order(), &[b, a]);
+    assert_eq!(restored.receipt.changes.rows[0].new_index, Some(0));
+}
+
+#[test]
+fn batch_updates_in_mixed_staging_reorder_handles_and_preserve_untouched_keys() {
+    let mut doc = TimelineDoc::new(DocId(124));
+    let mut curve = CurveTrack::default();
+    let [a, b, c] = [10, 20, 30].map(|t| curve.insert_key(key(t, 1.0)).unwrap());
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let clips = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let id = doc.add_clip(clips, clip(0, 20)).unwrap();
+    let fades = ClipFades::from_legacy_durations(Tick(20), Tick(3), Tick(5)).unwrap();
+    let delta = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::SetClipFades { clip: id, fades },
+            EditOp::UpdateCurveKeys {
+                track,
+                changes: vec![(a, key(30, 4.0)), (c, key(10, 5.0))],
+            },
+        ],
+    );
+    let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    let updated = doc.curve_track(track).unwrap();
+    assert_eq!(updated.dense_to_key(), &[c, b, a]);
+    assert_eq!(updated.key(b), Some(key(20, 1.0)));
+    assert_eq!(updated.key(a), Some(key(30, 4.0)));
+    assert_eq!(doc.clip(id).unwrap().fades, fades);
+    assert_eq!(applied.receipt.changes.tracks.len(), 2);
 }

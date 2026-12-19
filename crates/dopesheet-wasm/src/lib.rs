@@ -1652,8 +1652,7 @@ fn studio_demo() -> dopesheet::Result<Demo> {
     ping_pong.available_range = Some(range(0.0, 1.35)?);
     ping_pong.time_warp = ClipTimeWarp::Linear(1.5);
     ping_pong.loop_mode = ClipLoopMode::PingPong;
-    ping_pong.fade_in = seconds(0.12);
-    ping_pong.fade_out = seconds(0.20);
+    ping_pong.set_legacy_fades(seconds(0.12), seconds(0.20))?;
     doc.add_clip(shots, ping_pong)?;
 
     let cues = add_track(

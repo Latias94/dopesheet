@@ -11,12 +11,12 @@ use crate::id::{
     RawSlotId, ScalarCurveRef, SlotKey, TrackId, TransitionId,
 };
 use crate::model::dto::{
-    ArenaDto, CurveTrackDto, DiscreteTrackDto, QuatTrackDto, TimebaseDto, TimelineDocDto, TrackDto,
-    TrackKindDto, try_from_dto_with_work_budget,
+    ArenaDto, CurveTrackDto, DiscreteTrackDto, LegacyClipDto, LegacyTransitionDto, QuatTrackDto,
+    TimebaseDto, TimelineDocDto, TrackDto, TrackKindDto, try_from_dto_with_work_budget,
 };
 use crate::model::{
-    ChannelGroup, Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, CrossfadeEdge, Marker,
-    TargetBinding, TimelineDoc, TrackFlags, TrackProperties, TransitionCurve, UnitTag,
+    ChannelGroup, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, Marker, TargetBinding,
+    TimelineDoc, TrackFlags, TrackProperties, TransitionCurve, UnitTag,
 };
 use crate::time::{
     FrameRate, SmallGrouping, TempoCurve, TempoPoint, Tick, TickRange, TimeSigChange,
@@ -347,8 +347,15 @@ fn read_arena<K: SlotKey, T>(
         });
     }
     // Account for `ArenaDto::restore` sparse `by_index` table + final `SlotArena` slot + derived map.
+    // Clip and transition DTOs expand into larger canonical envelopes before restore.
+    let canonical_size = match kind {
+        ArenaKind::Clips => size_of::<crate::model::Clip>(),
+        ArenaKind::Transitions => size_of::<crate::model::CrossfadeEdge>(),
+        _ => size_of::<T>(),
+    };
     let restore_overhead = size_of::<Option<(K, Option<T>)>>()
-        .saturating_add(size_of::<T>())
+        .saturating_add(canonical_size.saturating_sub(size_of::<T>()))
+        .saturating_add(canonical_size)
         .saturating_add(32);
     let mut live = r.alloc_vec(live_len, 8 + min_item_wire, restore_overhead)?;
     for _ in 0..live_len {
@@ -850,7 +857,7 @@ fn read_discrete_track(r: &mut Reader<'_>) -> Result<DiscreteTrackDto> {
     })
 }
 
-fn read_clip(r: &mut Reader<'_>) -> Result<Clip> {
+fn read_clip(r: &mut Reader<'_>) -> Result<LegacyClipDto> {
     let id: ClipId = r.read_slot()?;
     let start = Tick(r.read_i64()?);
     let duration = Tick(r.read_i64()?);
@@ -877,7 +884,7 @@ fn read_clip(r: &mut Reader<'_>) -> Result<Clip> {
         _ => return Err(CoreError::InvariantViolation("invalid option discriminant")),
     };
     let payload = PayloadId(r.read_u64()?);
-    Ok(Clip {
+    Ok(LegacyClipDto {
         id,
         start,
         duration,
@@ -894,7 +901,7 @@ fn read_clip(r: &mut Reader<'_>) -> Result<Clip> {
     })
 }
 
-fn read_transition(r: &mut Reader<'_>) -> Result<CrossfadeEdge> {
+fn read_transition(r: &mut Reader<'_>) -> Result<LegacyTransitionDto> {
     let id: TransitionId = r.read_slot()?;
     let track: TrackId = r.read_slot()?;
     let left_clip: ClipId = r.read_slot()?;
@@ -908,7 +915,7 @@ fn read_transition(r: &mut Reader<'_>) -> Result<CrossfadeEdge> {
             ));
         }
     };
-    Ok(CrossfadeEdge {
+    Ok(LegacyTransitionDto {
         id,
         track,
         left_clip,

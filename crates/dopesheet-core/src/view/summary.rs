@@ -629,7 +629,7 @@ fn project_clips(
                 x1,
                 row_y: row.row_y_px,
                 height: row.height_px,
-                curve: edge.curve,
+                curve: edge.curve(),
             });
         }
         if previous.is_none_or(|(_, left_range)| range.end() >= left_range.end()) {
