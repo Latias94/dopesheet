@@ -1,6 +1,7 @@
 use super::*;
 use crate::DocId;
 use crate::curve::{eval_quat_edge, quat_dot};
+use crate::model::TrackFlags;
 use crate::model::{CurveTrack, TrackProperties};
 use proptest::prelude::*;
 
@@ -357,14 +358,14 @@ fn warm_compile_switches_layouts_and_evaluates_without_allocating() {
     shared[1].track = tracks[0];
     let mut batch = CompiledQuatBatch::new();
     batch.compile_into(&doc, &direct).unwrap();
-    assert!(batch.direct);
+    assert_eq!(batch.plan.layout, WriteLayout::Direct);
     let compile = allocation_counter::measure(|| {
         batch.compile_into(&doc, &blended).unwrap();
-        assert!(!batch.direct);
+        assert_eq!(batch.plan.layout, WriteLayout::Blend);
         batch.compile_into(&doc, &shared).unwrap();
         assert_eq!(batch.unique_track_count(), tracks.len() - 1);
         batch.compile_into(&doc, &direct).unwrap();
-        assert!(batch.direct);
+        assert_eq!(batch.plan.layout, WriteLayout::Direct);
     });
     assert_eq!(compile.bytes_total, 0);
     assert_eq!(compile.count_total, 0);

@@ -89,6 +89,47 @@ impl DocumentStamp {
     }
 }
 
+/// The exact committed publication used to compile a playback plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PublicationStamp {
+    pub document: DocumentStamp,
+    pub publish_rev: u64,
+}
+
+impl PublicationStamp {
+    /// Checks an observed publication against this expected binding.
+    pub fn validate(self, actual: Self) -> crate::Result<()> {
+        self.document.validate(actual.document)?;
+        if self.publish_rev != actual.publish_rev {
+            return Err(crate::CoreError::HistoryHeadMismatch {
+                expected: self.document.history_head,
+                actual: actual.document.history_head,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One specific live update of a document-owned preview lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewStamp {
+    pub lease: LeaseId,
+    pub preview_seq: u64,
+}
+
+/// Process-local identity of an immutable compilation, shared by its clones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlanId(u64);
+
+impl PlanId {
+    pub(crate) fn next() -> crate::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        next_identity(&NEXT)
+            .map(Self)
+            .ok_or(crate::CoreError::ArithmeticOverflow)
+    }
+}
+
 /// Identity token for a document-owned preview edit lease (ADR-0003).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LeaseId {

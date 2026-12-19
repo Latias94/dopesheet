@@ -32,6 +32,54 @@
 
 pub use dopesheet_core::*;
 
+#[cfg(all(feature = "std", feature = "eval"))]
+use std::sync::Arc;
+
+/// A checked, immutable document and curve plan publication. Clone the bundle
+/// for each window and give each player its own prepared playback scratch.
+#[cfg(all(feature = "std", feature = "eval"))]
+#[derive(Clone, Debug)]
+pub struct PublishedPlayback {
+    document: Arc<model::TimelineDoc>,
+    plan: Arc<eval::CompiledCurvePlan>,
+}
+
+#[cfg(all(feature = "std", feature = "eval"))]
+impl PublishedPlayback {
+    pub fn new(
+        document: Arc<model::TimelineDoc>,
+        plan: Arc<eval::CompiledCurvePlan>,
+    ) -> Result<Self> {
+        plan.validate(&document)?;
+        Ok(Self { document, plan })
+    }
+
+    pub fn document(&self) -> &model::TimelineDoc {
+        &self.document
+    }
+
+    pub fn plan(&self) -> &eval::CompiledCurvePlan {
+        &self.plan
+    }
+
+    pub fn prepare_player(&self) -> Result<eval::PlaybackScratch> {
+        let mut scratch = eval::PlaybackScratch::new();
+        scratch.prepare(&self.plan.requirements())?;
+        Ok(scratch)
+    }
+
+    pub fn evaluate(
+        &self,
+        params: eval::PlaybackParams<'_>,
+        scratch: &mut eval::PlaybackScratch,
+        base: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        self.plan
+            .evaluate(&self.document, params, scratch, base, out)
+    }
+}
+
 #[cfg(any(feature = "edit", feature = "gltf"))]
 extern crate alloc;
 

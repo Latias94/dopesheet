@@ -2,17 +2,14 @@
 
 use alloc::vec::Vec;
 
-use crate::curve::{
-    AngleUnit, CubicValue, EulerOrder, Extrapolation, Interpolation, euler_to_quat,
-    eval_span_at_real, lerp, quat_slerp,
-};
+use super::curve_eval::{CurveSources, WriteLayout};
+use super::playback::{PlanMeta, check_capacity, plan_accessors};
+use super::{BatchTracks, EvalPolicy, PlaybackParams, PlaybackRequirements, PlaybackScratch};
+use crate::curve::{AngleUnit, EulerOrder, euler_to_quat, lerp, quat_slerp};
 use crate::error::{CoreError, Result};
-use crate::id::{ChannelGroupId, TrackId};
-use crate::model::{ChannelGroup, CurveTrack, TimelineDoc};
-use crate::time::{Tick, TickReal};
-
-use super::cursor::{EvalCursor, find_span_cached};
-use super::{BatchBinding, BatchTracks, evaluate_curve_at};
+use crate::id::ChannelGroupId;
+use crate::model::{ChannelGroup, TimelineDoc};
+use crate::time::TickReal;
 
 /// A group to sample into its own consecutive range of the flat output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,266 +36,107 @@ pub struct GroupOutputLayout {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum SpanKind {
-    Empty,
-    Held,
-    Before,
-    After,
-    Constant,
-    Linear,
-    StandardCubic,
-    Modified,
-}
-
-/// A scalar span for raw-axis sampling. The hot path matches the committed
-/// scalar evaluator's endpoint-anchored linear and one-third cubic formulas.
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-struct CachedSpan {
-    t0: Tick,
-    t1: Tick,
-    span: f64,
-    v0: f64,
-    v1: f64,
-    out_dv: f64,
-    in_dv: f64,
-    seg_idx: u32,
-    kind: SpanKind,
-}
-
-const _: () = assert!(core::mem::size_of::<CachedSpan>() == 64);
-const _: () = assert!(core::mem::align_of::<CachedSpan>() == 64);
-
-impl CachedSpan {
-    const EMPTY: Self = Self {
-        t0: Tick::ZERO,
-        t1: Tick::ZERO,
-        span: 0.0,
-        v0: 0.0,
-        v1: 0.0,
-        out_dv: 0.0,
-        in_dv: 0.0,
-        seg_idx: EvalCursor::NO_SPAN,
-        kind: SpanKind::Empty,
-    };
-
-    fn new(curve: &CurveTrack) -> Self {
-        if curve.modifiers().is_empty() {
-            Self::EMPTY
-        } else {
-            Self {
-                kind: SpanKind::Modified,
-                ..Self::EMPTY
-            }
-        }
-    }
-
-    #[inline]
-    fn sample(&mut self, doc: &TimelineDoc, track: TrackId, time: TickReal, floor: Tick) -> f64 {
-        match self.kind {
-            SpanKind::Held => self.v0,
-            SpanKind::Before if floor < self.t0 => self.v0,
-            SpanKind::After if floor >= self.t0 => self.v0,
-            SpanKind::Constant | SpanKind::Linear | SpanKind::StandardCubic
-                if self.t0 <= floor && floor < self.t1 =>
-            {
-                self.sample_inside(time)
-            }
-            SpanKind::Modified => sample_axis(doc, track, time),
-            _ => self.refill(doc, track, time, floor),
-        }
-    }
-
-    #[inline]
-    fn sample_inside(&self, time: TickReal) -> f64 {
-        let start = TickReal::from(self.t0);
-        if matches!(self.kind, SpanKind::Constant) || time == start {
-            return self.v0;
-        }
-        let from_start = time.diff_f64(start);
-        let to_end = TickReal::from(self.t1).diff_f64(time);
-        if matches!(self.kind, SpanKind::StandardCubic) {
-            let uv = if from_start <= to_end {
-                let u = from_start / self.span;
-                [u, 1.0 - u]
-            } else {
-                let v = to_end / self.span;
-                [1.0 - v, v]
-            };
-            CubicValue::new(self.v0, self.v1, self.out_dv, self.in_dv).at_parameter(uv)
-        } else if from_start <= to_end {
-            lerp(self.v0, self.v1, from_start / self.span)
-        } else {
-            lerp(self.v1, self.v0, to_end / self.span)
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::float_cmp)] // The reference cubic evaluator uses exact equality here.
-    fn refill(&mut self, doc: &TimelineDoc, track: TrackId, time: TickReal, floor: Tick) -> f64 {
-        let curve = doc.curve_track(track).expect("validated group axis");
-        let times = curve.times();
-        let values = curve.values();
-        let incoming = |index| curve.right_in_value(index).expect("curve knot index");
-        let (kind, boundary, value) = match times {
-            [] => (SpanKind::Held, Tick::ZERO, curve.default_value()),
-            [_] => (SpanKind::Held, Tick::ZERO, values[0]),
-            [first, ..] if floor < *first && curve.pre_extrapolation == Extrapolation::Hold => {
-                (SpanKind::Before, *first, incoming(0))
-            }
-            [.., last] if floor >= *last && curve.post_extrapolation == Extrapolation::Hold => {
-                (SpanKind::After, *last, values[times.len() - 1])
-            }
-            [first, .., last] if *first <= floor && floor < *last => {
-                let left = find_span_cached(times, floor, &mut self.seg_idx);
-                let right = left + 1;
-                self.t0 = times[left];
-                self.t1 = times[right];
-                self.span = self.t1.diff_i128(self.t0) as f64;
-                self.v0 = values[left];
-                self.v1 = incoming(right);
-                let tangents = curve.tangents();
-                let left_tan = &tangents[left];
-                let right_tan = &tangents[right];
-                self.out_dv = left_tan.out_dv;
-                self.in_dv = right_tan.in_dv;
-                let third_tol = 3e-12 * self.span;
-                self.kind = match left_tan.interpolation {
-                    Interpolation::Constant => SpanKind::Constant,
-                    Interpolation::Linear => SpanKind::Linear,
-                    Interpolation::CubicBezier
-                        if (left_tan.out_dt * 3.0 - self.span).abs() < third_tol
-                            && (-right_tan.in_dt * 3.0 - self.span).abs() < third_tol =>
-                    {
-                        if self.v0 == self.v1 && self.out_dv == 0.0 && self.in_dv == 0.0 {
-                            SpanKind::Constant
-                        } else {
-                            SpanKind::StandardCubic
-                        }
-                    }
-                    _ => {
-                        self.kind = SpanKind::Empty;
-                        return eval_span_at_real(
-                            self.t0, self.v0, left_tan, self.t1, self.v1, right_tan, time,
-                        );
-                    }
-                };
-                return self.sample_inside(time);
-            }
-            _ => return sample_axis(doc, track, time),
-        };
-        self.kind = kind;
-        self.t0 = boundary;
-        self.v0 = value;
-        value
-    }
-}
-
-#[cold]
-fn sample_axis(doc: &TimelineDoc, track: TrackId, time: TickReal) -> f64 {
-    evaluate_curve_at(doc, track, time, None).expect("validated group axis")
-}
-
-#[derive(Clone, Copy, Debug)]
 struct GroupWrite {
     layout: GroupOutputLayout,
     axes: [usize; 4],
     euler: Option<(EulerOrder, AngleUnit)>,
     weight: f64,
+    enabled: u8,
+    solo: u8,
 }
 
 impl GroupWrite {
-    #[allow(clippy::float_cmp)] // Full-weight writes preserve exact sampled components.
-    fn write(&self, values: &[f64], out: &mut [f64]) {
-        if self.weight == 0.0 {
+    #[allow(clippy::float_cmp)]
+    fn write(self, values: &[f64], weight: f64, solo: bool, out: &mut [f64]) {
+        let mask = if solo { self.solo } else { self.enabled };
+        if weight == 0.0 || mask == 0 {
             return;
         }
         let dst = &mut out[self.layout.offset..][..self.layout.width];
         if let Some((order, unit)) = self.euler {
             let [x, y, z, _] = self.axes;
             let value = euler_to_quat([values[x], values[y], values[z]], order, unit);
-            if self.weight == 1.0 {
+            if weight == 1.0 {
                 dst.copy_from_slice(&value);
             } else {
                 let [x, y, z, w] = *dst else {
                     unreachable!("Euler output width")
                 };
-                dst.copy_from_slice(&quat_slerp([x, y, z, w], value, self.weight));
-            }
-        } else if self.weight == 1.0 {
-            for (component, axis) in dst.iter_mut().zip(self.axes) {
-                *component = values[axis];
+                dst.copy_from_slice(&quat_slerp([x, y, z, w], value, weight));
             }
         } else {
-            for (component, axis) in dst.iter_mut().zip(self.axes) {
-                *component = lerp(*component, values[axis], self.weight);
+            for (index, component) in dst.iter_mut().enumerate() {
+                if mask & (1 << index) != 0 {
+                    let value = values[self.axes[index]];
+                    *component = if weight == 1.0 {
+                        value
+                    } else {
+                        lerp(*component, value, weight)
+                    };
+                }
             }
         }
     }
 }
 
-/// Samples committed scalar axes once per frame and packs the requested groups.
-///
-/// All groups read raw scalar channels, including modifiers and extrapolation.
-/// Track and ancestor `MUTE`/`SOLO` flags have no effect on these reads. Euler
-/// groups compose `[x, y, z, w]` with the same order and units as
-/// [`super::evaluate_euler_group_to_quat`].
-///
-/// Evaluation allocates `0 B`. Recompilation reuses storage sized to the number of
-/// distinct axes and requests. The caller supplies the output buffer.
-#[derive(Clone, Debug, Default)]
-pub struct CompiledGroupBatch {
-    binding: Option<BatchBinding>,
-    tracks: BatchTracks,
-    spans: Vec<CachedSpan>,
-    values: Vec<f64>,
+/// Packed vector and color components follow their individual axis flags.
+/// Euler rotations are atomic. A blocked axis disables the rotation, and
+/// solo on any enabled axis selects the whole rotation.
+#[derive(Clone, Debug)]
+pub struct CompiledGroupPlan {
+    meta: Option<PlanMeta>,
+    sources: CurveSources,
+    layout: WriteLayout,
     groups: Vec<GroupWrite>,
     output_len: usize,
+    active_sources: usize,
 }
 
-impl CompiledGroupBatch {
-    pub const fn new() -> Self {
+impl CompiledGroupPlan {
+    plan_accessors!();
+
+    const fn empty() -> Self {
         Self {
-            binding: None,
-            tracks: BatchTracks::new(),
-            spans: Vec::new(),
-            values: Vec::new(),
+            meta: None,
+            sources: CurveSources::new(),
+            layout: WriteLayout::Blend,
             groups: Vec::new(),
             output_len: 0,
+            active_sources: 0,
         }
     }
 
-    /// Checks the document instance and committed publication in constant time.
-    pub fn is_valid_for(&self, doc: &TimelineDoc) -> bool {
-        self.binding == Some(BatchBinding::new(doc))
+    pub fn compile(doc: &TimelineDoc, requests: &[GroupEvalRequest]) -> Result<Self> {
+        Self::compile_with_policy(doc, requests, EvalPolicy::playback())
     }
 
-    /// Number of `f64` elements occupied by the packed output.
-    pub const fn output_len(&self) -> usize {
-        self.output_len
+    pub fn compile_with_policy(
+        doc: &TimelineDoc,
+        requests: &[GroupEvalRequest],
+        policy: EvalPolicy,
+    ) -> Result<Self> {
+        let mut plan = Self::empty();
+        plan.build(doc, requests, policy, &mut BatchTracks::new())?;
+        Ok(plan)
     }
 
-    /// Returns the range of a request's output by its index in the request slice.
-    pub fn output_layout(&self, request_index: usize) -> Option<GroupOutputLayout> {
-        self.binding?;
-        self.groups.get(request_index).map(|group| group.layout)
+    pub fn output_layout(&self, index: usize) -> Option<GroupOutputLayout> {
+        self.meta?;
+        self.groups.get(index).map(|group| group.layout)
     }
 
-    /// Number of distinct scalar axes evaluated per frame.
-    pub fn unique_track_count(&self) -> usize {
-        self.spans.len()
-    }
-
-    /// Compiles groups in request order. A failed compilation leaves the batch uncompiled.
-    pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[GroupEvalRequest]) -> Result<()> {
-        self.binding = None;
+    #[allow(clippy::float_cmp)] // Only full-weight vectors support bitwise gather.
+    fn build(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[GroupEvalRequest],
+        policy: EvalPolicy,
+        tracks: &mut BatchTracks,
+    ) -> Result<()> {
+        self.meta = None;
         self.output_len = 0;
-        self.tracks.clear();
-        self.spans.clear();
         self.groups.clear();
-
-        let mut offset = 0_usize;
+        self.active_sources = 0;
         for request in requests {
             let group = doc
                 .channel_group(request.group)
@@ -306,7 +144,24 @@ impl CompiledGroupBatch {
             if !request.weight.is_finite() {
                 return Err(CoreError::NonFiniteOrOutOfDomain("group blend weight"));
             }
-            let weight = request.weight.clamp(0.0, 1.0);
+            for &track in group.tracks() {
+                doc.curve_track(track)?;
+            }
+        }
+        let groups = requests
+            .iter()
+            .map(|r| doc.channel_group(r.group).expect("validated group"));
+        let static_solo = policy.static_solo(
+            doc,
+            groups
+                .clone()
+                .flat_map(|group| group.tracks().iter().copied()),
+            tracks,
+        );
+        let mut default_solo = static_solo;
+        tracks.clear();
+        let mut offset = 0_usize;
+        for (request, group) in requests.iter().zip(groups) {
             let euler = match *group {
                 ChannelGroup::Euler { order, unit, .. } => Some((order, unit)),
                 _ => None,
@@ -321,68 +176,189 @@ impl CompiledGroupBatch {
                 .checked_add(width)
                 .ok_or(CoreError::ArithmeticOverflow)?;
             let mut axes = [0; 4];
-            if weight != 0.0 {
-                for (axis, &track) in axes.iter_mut().zip(group.tracks()) {
-                    *axis = self.tracks.intern(track);
+            let mut enabled = 0;
+            let mut solo = 0;
+            for (index, &track) in group.tracks().iter().enumerate() {
+                let eligibility = policy.eligibility(doc, track);
+                if !eligibility.blocked {
+                    axes[index] = tracks.intern(track);
+                    enabled |= 1 << index;
+                    if eligibility.solo_eligible {
+                        solo |= 1 << index;
+                    }
                 }
             }
+            if euler.is_some() && enabled != 0b111 {
+                enabled = 0;
+                solo = 0;
+            }
+            let weight = request.weight.clamp(0.0, 1.0);
+            default_solo |= solo != 0 && weight != 0.0;
             self.groups.push(GroupWrite {
                 layout,
                 axes,
                 euler,
                 weight,
+                enabled,
+                solo,
             });
         }
-        for &track in &self.tracks.tracks {
-            self.spans.push(CachedSpan::new(doc.curve_track(track)?));
+        self.sources.compile(doc, &tracks.tracks);
+        tracks.clear();
+        for group in &self.groups {
+            if group.weight == 0.0 {
+                continue;
+            }
+            let mask = if default_solo && (group.euler.is_none() || group.solo == 0) {
+                group.solo
+            } else {
+                group.enabled
+            };
+            for (index, axis) in group.axes.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    tracks.intern(self.sources.tracks[*axis]);
+                }
+            }
         }
-        self.values.resize(self.spans.len(), 0.0);
+        self.active_sources = tracks.tracks.len();
+        self.layout = if !default_solo
+            && self.groups.iter().all(|group| {
+                group.euler.is_none()
+                    && group.weight == 1.0
+                    && group.enabled.count_ones() as usize == group.layout.width
+            }) {
+            WriteLayout::Gather
+        } else {
+            WriteLayout::Blend
+        };
         self.output_len = offset;
-        self.binding = Some(BatchBinding::new(doc));
+        let req =
+            PlaybackRequirements::scalar(self.sources.tracks.len(), requests.len(), 0, offset);
+        self.meta = Some(PlanMeta::new(doc, policy, req, static_solo)?);
         Ok(())
     }
 
-    /// Writes packed components in request order. Full weights assign the sample
-    /// and intermediate weights blend from the current output. Vectors and colors
-    /// blend component-wise. Euler outputs blend with shortest-arc slerp and
-    /// require a unit quaternion in the destination when blending.
+    /// Writes packed components in place, preserving disabled components bit for bit.
+    pub fn evaluate(
+        &self,
+        doc: &TimelineDoc,
+        params: PlaybackParams<'_>,
+        scratch: &mut PlaybackScratch,
+        out: &mut [f64],
+    ) -> Result<()> {
+        let meta = self.metadata()?;
+        meta.validate(doc)?;
+        check_capacity(self.output_len, out.len())?;
+        meta.bind(doc, params, scratch)?;
+        self.sources
+            .sample(doc, params, &mut scratch.spans, &mut scratch.values);
+        if self.layout == WriteLayout::Gather && params.weights.is_none() && !scratch.solo {
+            for group in &self.groups {
+                let dst = &mut out[group.layout.offset..][..group.layout.width];
+                for (component, axis) in dst.iter_mut().zip(group.axes) {
+                    *component = scratch.values[axis];
+                }
+            }
+            return Ok(());
+        }
+        for (index, group) in self.groups.iter().enumerate() {
+            let weight = params.weight(index, group.weight).clamp(0.0, 1.0);
+            scratch.weights[index] = weight;
+            scratch.solo |= group.solo != 0 && weight != 0.0;
+        }
+        for (group, &weight) in self.groups.iter().zip(&scratch.weights) {
+            group.write(&scratch.values, weight, scratch.solo, out);
+        }
+        Ok(())
+    }
+}
+
+/// Compatibility player using raw scalar axes by default.
+#[derive(Clone, Debug)]
+pub struct CompiledGroupBatch {
+    plan: CompiledGroupPlan,
+    builder: BatchTracks,
+    scratch: PlaybackScratch,
+}
+
+impl Default for CompiledGroupBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompiledGroupBatch {
+    pub const fn new() -> Self {
+        Self {
+            plan: CompiledGroupPlan::empty(),
+            builder: BatchTracks::new(),
+            scratch: PlaybackScratch::new(),
+        }
+    }
+
+    /// Borrows the current immutable plan after a successful compilation.
+    pub fn plan(&self) -> Option<&CompiledGroupPlan> {
+        self.plan.meta.map(|_| &self.plan)
+    }
+
+    pub fn is_valid_for(&self, doc: &TimelineDoc) -> bool {
+        self.plan.is_valid_for(doc)
+    }
+
+    pub const fn output_len(&self) -> usize {
+        self.plan.output_len
+    }
+
+    pub fn output_layout(&self, index: usize) -> Option<GroupOutputLayout> {
+        self.plan.output_layout(index)
+    }
+
+    pub fn unique_track_count(&self) -> usize {
+        self.plan.active_sources
+    }
+
+    /// Compiles raw scalar axes in request order, including their modifiers.
+    /// A failed compilation leaves the player uncompiled.
+    pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[GroupEvalRequest]) -> Result<()> {
+        self.compile_with_policy(doc, requests, EvalPolicy::legacy_v03_group())
+    }
+
+    pub fn compile_with_policy(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[GroupEvalRequest],
+        policy: EvalPolicy,
+    ) -> Result<()> {
+        self.plan.build(doc, requests, policy, &mut self.builder)?;
+        self.scratch
+            .prepare(&self.plan.requirements())
+            .inspect_err(|_| self.plan.meta = None)
+    }
+
+    /// Writes packed components in request order. Intermediate weights blend
+    /// from the current output. Euler outputs use shortest-arc slerp and require
+    /// a unit quaternion in the destination when blending.
     pub fn evaluate_flat(
         &mut self,
         doc: &TimelineDoc,
         time: TickReal,
         out: &mut [f64],
     ) -> Result<()> {
-        BatchBinding::validate(self.binding, doc)?;
-        if out.len() < self.output_len {
-            return Err(CoreError::CapacityExceeded {
-                required: self.output_len,
-                available: out.len(),
-            });
-        }
-        let floor = time.floor_tick();
-        for ((&track, span), value) in self
-            .tracks
-            .tracks
-            .iter()
-            .zip(&mut self.spans)
-            .zip(&mut self.values)
-        {
-            *value = span.sample(doc, track, time, floor);
-        }
-        for group in &self.groups {
-            group.write(&self.values, out);
-        }
-        Ok(())
+        self.plan
+            .evaluate(doc, PlaybackParams::new(time), &mut self.scratch, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DocId;
     use crate::curve::{CurveModifier, EasingSpec, KeyTangent, quat_dot};
+    use crate::curve::{Extrapolation, Interpolation};
+    use crate::eval::evaluate_curve_at;
     use crate::eval::evaluate_euler_group_to_quat;
+    use crate::model::CurveTrack;
     use crate::model::{CurveKey, TrackFlags, TrackKind, TrackProperties};
+    use crate::{DocId, Tick, TrackId};
     use alloc::vec;
     use proptest::prelude::*;
 

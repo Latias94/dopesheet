@@ -3,11 +3,16 @@ use alloc::vec::Vec;
 use crate::curve::{QuatInterp, euler_to_quat, eval_quat_hermite_span, quat_slerp};
 use crate::error::{CoreError, Result};
 use crate::id::{ChannelGroupId, TrackId};
-use crate::model::{ChannelGroup, QuatTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
+use crate::model::{ChannelGroup, QuatTrack, TimelineDoc, TrackEntry, TrackKind};
 use crate::time::{Tick, TickReal};
 
 use super::cursor::{CursorBinding, EvalCursor, find_span, find_span_cached};
-use super::{BatchBinding, BatchTracks, evaluate_curve_at};
+use super::curve_eval::WriteLayout;
+use super::playback::{PlanMeta, check_capacity, plan_accessors};
+use super::{
+    BatchTracks, EvalPolicy, PlaybackParams, PlaybackRequirements, PlaybackScratch,
+    evaluate_curve_at,
+};
 
 const IDENTITY_QUAT: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
@@ -174,7 +179,7 @@ enum QuatSpanKind {
 /// the boundary and `edge.q0` as the held value.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
-struct CachedQuatSpan {
+pub(super) struct CachedQuatSpan {
     edge: PreparedQuatEdge,
     seg_idx: u32,
     kind: QuatSpanKind,
@@ -184,7 +189,7 @@ const _: () = assert!(core::mem::size_of::<CachedQuatSpan>() <= 192);
 const _: () = assert!(core::mem::align_of::<CachedQuatSpan>() == 64);
 
 impl CachedQuatSpan {
-    const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         edge: PreparedQuatEdge::EMPTY,
         seg_idx: EvalCursor::NO_SPAN,
         kind: QuatSpanKind::Empty,
@@ -241,79 +246,70 @@ impl CachedQuatSpan {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum QuatWriteBlend {
-    Replace,
-    Slerp(f64),
-}
-
-#[derive(Clone, Copy, Debug)]
 struct QuatWrite {
-    track_index: usize,
+    request: usize,
+    source: usize,
     slot: usize,
-    blend: QuatWriteBlend,
+    weight: f64,
+    blend: QuatBlendMode,
+    solo: bool,
 }
 
-/// Compiled batch for committed quaternion tracks. Each active track is sampled
-/// once per call, with Squad controls prepared when its active span changes.
-///
-/// Evaluation allocates `0 B`. Recompilation reuses storage for the unique tracks
-/// and active writes, including when switching between direct writes and blends.
-#[derive(Clone, Debug, Default)]
-pub struct CompiledQuatBatch {
-    binding: Option<BatchBinding>,
+/// Immutable quaternion topology. A preview stamp is validated even though
+/// scalar preview leases contain no quaternion edits.
+#[derive(Clone, Debug)]
+pub struct CompiledQuatPlan {
+    meta: Option<PlanMeta>,
     output_len: usize,
-    direct: bool,
-    tracks: BatchTracks,
-    spans: Vec<CachedQuatSpan>,
-    values: Vec<[f64; 4]>,
+    tracks: Vec<TrackId>,
     writes: Vec<QuatWrite>,
+    layout: WriteLayout,
+    active_sources: usize,
 }
 
-impl CompiledQuatBatch {
-    pub const fn new() -> Self {
+impl CompiledQuatPlan {
+    plan_accessors!();
+
+    const fn empty() -> Self {
         Self {
-            binding: None,
+            meta: None,
             output_len: 0,
-            direct: false,
-            tracks: BatchTracks::new(),
-            spans: Vec::new(),
-            values: Vec::new(),
+            tracks: Vec::new(),
             writes: Vec::new(),
+            layout: WriteLayout::Blend,
+            active_sources: 0,
         }
     }
 
-    /// Checks the document instance and committed publication in constant time.
-    pub fn is_valid_for(&self, doc: &TimelineDoc) -> bool {
-        self.binding == Some(BatchBinding::new(doc))
+    pub fn compile(doc: &TimelineDoc, requests: &[QuatEvalRequest]) -> Result<Self> {
+        Self::compile_with_policy(doc, requests, EvalPolicy::playback())
     }
 
-    /// Minimum output length, including slots of inactive requests.
-    pub const fn output_len(&self) -> usize {
-        self.output_len
+    pub fn compile_with_policy(
+        doc: &TimelineDoc,
+        requests: &[QuatEvalRequest],
+        policy: EvalPolicy,
+    ) -> Result<Self> {
+        let mut plan = Self::empty();
+        plan.build(doc, requests, policy, &mut BatchTracks::new())?;
+        Ok(plan)
     }
 
-    /// Number of distinct active tracks evaluated per frame.
-    pub fn unique_track_count(&self) -> usize {
-        self.spans.len()
-    }
-
-    /// Validates and compiles writes for the current committed publication.
-    ///
-    /// `MUTE` on a track or ancestor suppresses its writes. If any track in the
-    /// document has `SOLO`, a writing track or one of its ancestors must have `SOLO`.
-    /// A failed compilation leaves the batch uncompiled.
-    #[allow(clippy::float_cmp)] // Only full-weight Override writes preserve the sampled sign.
-    pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[QuatEvalRequest]) -> Result<()> {
-        self.binding = None;
+    #[allow(clippy::float_cmp)] // Full-weight override copies the sampled sign.
+    fn build(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[QuatEvalRequest],
+        policy: EvalPolicy,
+        tracks: &mut BatchTracks,
+    ) -> Result<()> {
+        self.meta = None;
         self.output_len = 0;
-        self.tracks.clear();
-        self.spans.clear();
         self.writes.clear();
-
+        self.active_sources = 0;
+        self.tracks.clear();
         let mut output_len = 0;
-        let has_solo = doc.has_solo_track();
-        let mut all_replace = true;
-        for &request in requests {
+        for request in requests {
             let end = request
                 .slot
                 .checked_add(1)
@@ -322,88 +318,166 @@ impl CompiledQuatBatch {
             if !request.weight.is_finite() {
                 return Err(CoreError::NonFiniteOrOutOfDomain("quaternion blend weight"));
             }
-            let (entry, _) = quat_entry(doc, request.track)?;
-            let weight = request.weight.clamp(0.0, 1.0);
-            if weight == 0.0 || !quat_track_is_active(doc, entry, has_solo) {
+            quat_entry(doc, request.track)?;
+        }
+        let static_solo = policy.static_solo(doc, requests.iter().map(|r| r.track), tracks);
+        tracks.clear();
+        let mut solo = static_solo;
+        let mut direct = true;
+        for (index, request) in requests.iter().enumerate() {
+            let eligibility = policy.eligibility(doc, request.track);
+            if !eligibility.contributes(static_solo) {
                 continue;
             }
-            let blend = if request.blend == QuatBlendMode::Override && weight == 1.0 {
-                QuatWriteBlend::Replace
-            } else {
-                all_replace = false;
-                QuatWriteBlend::Slerp(weight)
-            };
+            let weight = request.weight.clamp(0.0, 1.0);
+            solo |= eligibility.solo_eligible && weight != 0.0;
+            direct &= request.blend == QuatBlendMode::Override && weight == 1.0;
             self.writes.push(QuatWrite {
-                track_index: self.tracks.intern(request.track),
+                request: index,
+                source: tracks.intern(request.track),
                 slot: request.slot,
-                blend,
+                blend: request.blend,
+                weight,
+                solo: eligibility.solo_eligible,
             });
         }
-
-        let count = self.tracks.tracks.len();
-        self.direct = all_replace && count == self.writes.len();
-        self.spans.resize(count, CachedQuatSpan::EMPTY);
-        self.values.resize(count, IDENTITY_QUAT);
+        self.tracks.extend_from_slice(&tracks.tracks);
+        self.layout = if direct
+            && self.tracks.len() == self.writes.len()
+            && (!solo || self.writes.iter().all(|write| write.solo))
+        {
+            WriteLayout::Direct
+        } else {
+            WriteLayout::Blend
+        };
+        tracks.clear();
+        for write in &self.writes {
+            if write.weight != 0.0 && (!solo || write.solo) {
+                tracks.intern(self.tracks[write.source]);
+            }
+        }
+        self.active_sources = tracks.tracks.len();
         self.output_len = output_len;
-        self.binding = Some(BatchBinding::new(doc));
+        let req = PlaybackRequirements::quaternion(self.tracks.len(), requests.len(), output_len);
+        self.meta = Some(PlanMeta::new(doc, policy, req, static_solo)?);
         Ok(())
     }
 
-    /// Samples at `time` and applies writes to `out` in place.
-    ///
-    /// Slots read by slerp must contain unit quaternions provided by the caller
-    /// or an earlier write. Unwritten slots retain their values. Seed the slots
-    /// before each call when blending against a fixed base pose.
+    /// Applies writes in place. Slerp reads unit quaternions from the destination.
+    #[allow(clippy::float_cmp)]
+    pub fn evaluate(
+        &self,
+        doc: &TimelineDoc,
+        params: PlaybackParams<'_>,
+        scratch: &mut PlaybackScratch,
+        out: &mut [[f64; 4]],
+    ) -> Result<()> {
+        let meta = self.metadata()?;
+        meta.validate(doc)?;
+        check_capacity(self.output_len, out.len())?;
+        meta.bind(doc, params, scratch)?;
+        let floor = params.time.floor_tick();
+        let tracks = self.tracks.iter().zip(&mut scratch.quat_spans);
+        if self.layout == WriteLayout::Direct && params.weights.is_none() && !params.sequence_solo {
+            for ((&track, span), write) in tracks.zip(&self.writes) {
+                out[write.slot] = span.sample(doc, track, params.time, floor);
+            }
+            return Ok(());
+        }
+        for write in &self.writes {
+            let weight = params.weight(write.request, write.weight).clamp(0.0, 1.0);
+            scratch.weights[write.request] = weight;
+            scratch.solo |= write.solo && weight != 0.0;
+        }
+        for ((&track, span), value) in tracks.zip(&mut scratch.rotations) {
+            *value = span.sample(doc, track, params.time, floor);
+        }
+        for write in &self.writes {
+            let weight = scratch.weights[write.request];
+            if weight == 0.0 || (scratch.solo && !write.solo) {
+                continue;
+            }
+            let value = scratch.rotations[write.source];
+            let slot = &mut out[write.slot];
+            *slot = if write.blend == QuatBlendMode::Override && weight == 1.0 {
+                value
+            } else {
+                quat_slerp(*slot, value, weight)
+            };
+        }
+        Ok(())
+    }
+}
+
+/// Compatibility player. Its default policy preserves document-wide flagged solo.
+#[derive(Clone, Debug)]
+pub struct CompiledQuatBatch {
+    plan: CompiledQuatPlan,
+    builder: BatchTracks,
+    scratch: PlaybackScratch,
+}
+
+impl Default for CompiledQuatBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompiledQuatBatch {
+    pub const fn new() -> Self {
+        Self {
+            plan: CompiledQuatPlan::empty(),
+            builder: BatchTracks::new(),
+            scratch: PlaybackScratch::new(),
+        }
+    }
+
+    /// Borrows the current immutable plan after a successful compilation.
+    pub fn plan(&self) -> Option<&CompiledQuatPlan> {
+        self.plan.meta.map(|_| &self.plan)
+    }
+
+    pub fn is_valid_for(&self, doc: &TimelineDoc) -> bool {
+        self.plan.is_valid_for(doc)
+    }
+
+    pub const fn output_len(&self) -> usize {
+        self.plan.output_len
+    }
+
+    pub fn unique_track_count(&self) -> usize {
+        self.plan.active_sources
+    }
+
+    /// Uses v0.3 document-wide flagged solo and inherited mute. A failed
+    /// compilation leaves the player uncompiled.
+    pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[QuatEvalRequest]) -> Result<()> {
+        self.compile_with_policy(doc, requests, EvalPolicy::legacy_v03_rotation())
+    }
+
+    pub fn compile_with_policy(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[QuatEvalRequest],
+        policy: EvalPolicy,
+    ) -> Result<()> {
+        self.plan.build(doc, requests, policy, &mut self.builder)?;
+        self.scratch
+            .prepare(&self.plan.requirements())
+            .inspect_err(|_| self.plan.meta = None)
+    }
+
+    /// Applies writes in place. Slots read by slerp must contain unit
+    /// quaternions supplied by the caller or an earlier write.
     pub fn evaluate(
         &mut self,
         doc: &TimelineDoc,
         time: TickReal,
         out: &mut [[f64; 4]],
     ) -> Result<()> {
-        BatchBinding::validate(self.binding, doc)?;
-        if out.len() < self.output_len {
-            return Err(CoreError::CapacityExceeded {
-                required: self.output_len,
-                available: out.len(),
-            });
-        }
-
-        let floor = time.floor_tick();
-        let tracks = self.tracks.tracks.iter().zip(&mut self.spans);
-        if self.direct {
-            // With one write per track, the interning and write order coincide.
-            for ((&track, span), write) in tracks.zip(&self.writes) {
-                out[write.slot] = span.sample(doc, track, time, floor);
-            }
-        } else {
-            for ((&track, span), value) in tracks.zip(&mut self.values) {
-                *value = span.sample(doc, track, time, floor);
-            }
-            for write in &self.writes {
-                let value = self.values[write.track_index];
-                let slot = &mut out[write.slot];
-                *slot = match write.blend {
-                    QuatWriteBlend::Replace => value,
-                    QuatWriteBlend::Slerp(weight) => quat_slerp(*slot, value, weight),
-                };
-            }
-        }
-        Ok(())
+        self.plan
+            .evaluate(doc, PlaybackParams::new(time), &mut self.scratch, out)
     }
-}
-
-fn quat_track_is_active(doc: &TimelineDoc, entry: &TrackEntry, has_solo: bool) -> bool {
-    let mut solo = false;
-    let mut current = Some(entry);
-    while let Some(entry) = current {
-        let flags = entry.properties().flags;
-        if flags.contains(TrackFlags::MUTE) {
-            return false;
-        }
-        solo |= flags.contains(TrackFlags::SOLO);
-        current = entry.parent().and_then(|parent| doc.track(parent));
-    }
-    !has_solo || solo
 }
 
 #[cfg(test)]

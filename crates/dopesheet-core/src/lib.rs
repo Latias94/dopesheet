@@ -80,12 +80,12 @@ pub mod transaction;
 #[cfg(feature = "edit")]
 pub mod view;
 
-pub use error::{CoreError, Result};
+pub use error::{CoreError, CoreError as DopesheetError, Result};
 pub use id::{
     BindingSlotId, ChannelGroupId, ChannelPathId, ClipId, DocId, DocumentStamp, HistoryHeadId,
-    InstanceId, KeyId, LeaseId, LinkGroupId, MarkerId, PayloadId, ScalarCurveRef, SessionId,
-    SlotArena, SubSequenceBinding, SubSequenceConfig, SubSequenceRef, SubSequenceResolver, TrackId,
-    TransitionId,
+    InstanceId, KeyId, LeaseId, LinkGroupId, MarkerId, PayloadId, PlanId, PreviewStamp,
+    PublicationStamp, ScalarCurveRef, SessionId, SlotArena, SubSequenceBinding, SubSequenceConfig,
+    SubSequenceRef, SubSequenceResolver, TrackId, TransitionId,
 };
 pub use model::DocumentRevisions;
 pub use time::{

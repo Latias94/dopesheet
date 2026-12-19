@@ -1,6 +1,7 @@
 mod clips;
 mod curves;
 mod events;
+mod playback;
 mod subsequence;
 
 use crate::curve::{CurveModifier, Extrapolation, Interpolation, KeyTangent};

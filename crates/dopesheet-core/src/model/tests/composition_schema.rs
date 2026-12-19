@@ -20,6 +20,7 @@ fn constant_wave(offset: f64, range: Option<TickRange>) -> CurveModifier {
 }
 
 #[test]
+#[allow(deprecated)] // Exercise the v0.3 compatibility entry point.
 fn canonical_restore_is_available_without_serde_and_instances_never_alias() {
     let mut doc = TimelineDoc::new(DocId(100));
     let mut curve = CurveTrack::default();

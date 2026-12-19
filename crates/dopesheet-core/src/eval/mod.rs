@@ -1,5 +1,15 @@
 //! Runtime evaluation with caller-owned cursors and reusable output buffers.
 
+mod playback;
+pub mod policy;
+
+pub use crate::id::{PlanId, PreviewStamp, PublicationStamp};
+pub use playback::{EvalReadView, PlaybackParams, PlaybackRequirements, PlaybackScratch};
+pub use policy::{
+    EvalPolicy, LockEvalBehavior, MuteBehavior, SoloActivation, SoloInheritance, SoloScope,
+    ZeroWeightEventPolicy,
+};
+
 pub mod clip_eval;
 pub mod cursor;
 pub mod curve_eval;
@@ -12,8 +22,8 @@ pub mod subsequence;
 pub use clip_eval::{ActiveClipSample, sample_clips};
 pub use cursor::{CursorState, EvalCursor};
 pub use curve_eval::{
-    BlendMode, CompiledCurveBatch, CurveBatchPlan, CurveEvalRequest, LayerCurveRequest,
-    evaluate_curve_at, evaluate_curves_batch, evaluate_curves_batch_with_plan,
+    BlendMode, CompiledCurveBatch, CompiledCurvePlan, CurveBatchPlan, CurveEvalRequest, CurveFrame,
+    LayerCurveRequest, evaluate_curve_at, evaluate_curves_batch, evaluate_curves_batch_with_plan,
 };
 #[cfg(feature = "edit")]
 pub use curve_eval::{
@@ -23,11 +33,11 @@ pub use events::{
     EvalInterval, EventHit, EventHitKind, JumpEventPolicy, TraversalMode, sample_events_interval,
     sample_warped_clip_events, visit_events_interval, visit_warped_clip_events,
 };
-pub use group_eval::{CompiledGroupBatch, GroupEvalRequest, GroupOutputLayout};
+pub use group_eval::{CompiledGroupBatch, CompiledGroupPlan, GroupEvalRequest, GroupOutputLayout};
 pub use layer_eval::{LayerBatchPlan, evaluate_layers_batch, evaluate_layers_batch_with_plan};
 pub use rotation_eval::{
-    CompiledQuatBatch, QuatBlendMode, QuatEvalRequest, evaluate_euler_group_to_quat,
-    evaluate_quat_at,
+    CompiledQuatBatch, CompiledQuatPlan, QuatBlendMode, QuatEvalRequest,
+    evaluate_euler_group_to_quat, evaluate_quat_at,
 };
 pub use subsequence::{
     SubSequenceBinding, SubSequenceClipSample, SubSequenceConfig, SubSequenceEventHit,
@@ -37,57 +47,14 @@ pub use subsequence::{
 
 use alloc::vec::Vec;
 
-use crate::error::{CoreError, Result};
-use crate::id::{DocId, HistoryHeadId, InstanceId, TrackId};
-use crate::model::TimelineDoc;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BatchBinding {
-    instance_id: InstanceId,
-    doc_id: DocId,
-    history_head: HistoryHeadId,
-    publish_rev: u64,
-}
-
-impl BatchBinding {
-    fn new(doc: &TimelineDoc) -> Self {
-        Self {
-            instance_id: doc.instance_id(),
-            doc_id: doc.doc_id(),
-            history_head: doc.history_head(),
-            publish_rev: doc.publish_rev(),
-        }
-    }
-
-    fn validate(binding: Option<Self>, doc: &TimelineDoc) -> Result<()> {
-        let bound = binding.ok_or(CoreError::InvariantViolation("batch is uncompiled"))?;
-        if bound.doc_id != doc.doc_id() {
-            return Err(CoreError::DocumentMismatch {
-                expected: bound.doc_id,
-                actual: doc.doc_id(),
-            });
-        }
-        if bound.instance_id != doc.instance_id() {
-            return Err(CoreError::InstanceMismatch {
-                expected: bound.instance_id,
-                actual: doc.instance_id(),
-            });
-        }
-        if bound.history_head != doc.history_head() || bound.publish_rev != doc.publish_rev() {
-            return Err(CoreError::HistoryHeadMismatch {
-                expected: bound.history_head,
-                actual: doc.history_head(),
-            });
-        }
-        Ok(())
-    }
-}
+use crate::id::TrackId;
 
 /// First-use ordering with a reusable index sized to the referenced tracks.
 #[derive(Clone, Debug, Default)]
 struct BatchTracks {
     tracks: Vec<TrackId>,
     buckets: Vec<usize>,
+    dense: bool,
 }
 
 impl BatchTracks {
@@ -97,7 +64,20 @@ impl BatchTracks {
         Self {
             tracks: Vec::new(),
             buckets: Vec::new(),
+            dense: false,
         }
+    }
+
+    // Reuse reserved buckets as a direct index if the entire arena fits.
+    fn begin(&mut self, doc: &crate::model::TimelineDoc) {
+        let slots = doc.track_slot_count();
+        self.dense = slots <= self.buckets.capacity();
+        if self.dense {
+            self.buckets.resize(slots, Self::VACANT);
+        } else if self.buckets.len() < 8 || !self.buckets.len().is_power_of_two() {
+            self.buckets.clear();
+        }
+        self.clear();
     }
 
     fn clear(&mut self) {
@@ -115,7 +95,7 @@ impl BatchTracks {
             return existing;
         }
         let index = self.tracks.len();
-        if index == self.buckets.len() / 2 {
+        if !self.dense && index == self.buckets.len() / 2 {
             let capacity = self.buckets.len() * 2;
             self.buckets.clear();
             self.buckets.resize(capacity, Self::VACANT);
@@ -130,7 +110,14 @@ impl BatchTracks {
         index
     }
 
+    fn contains(&self, track: TrackId) -> bool {
+        !self.buckets.is_empty() && self.buckets[self.bucket_for(track)] != Self::VACANT
+    }
+
     fn bucket_for(&self, track: TrackId) -> usize {
+        if self.dense {
+            return track.index() as usize;
+        }
         // Use the high bits of the product to spread even or sparse arena slots.
         let hash = u64::from(track.index()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut bucket = (hash >> (64 - self.buckets.len().ilog2())) as usize;

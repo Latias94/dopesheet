@@ -1299,6 +1299,7 @@ fn planned_batch_matches_unsorted_multi_block_eval_and_allocates_zero_bytes() {
 }
 
 #[test]
+#[allow(deprecated)] // Exercise the v0.3 compatibility entry point.
 fn compiled_batch_matches_all_modes_flags_extrapolation_and_allocates_zero_bytes() {
     use crate::error::CoreError;
     use crate::eval::CompiledCurveBatch;
@@ -1510,6 +1511,7 @@ fn compiled_batch_matches_all_modes_flags_extrapolation_and_allocates_zero_bytes
 
 #[cfg(feature = "edit")]
 #[test]
+#[allow(deprecated)] // Exercise the v0.3 compatibility entry point.
 fn solo_tracking_and_compiled_batch_stay_consistent_across_undo_redo() {
     use crate::eval::CompiledCurveBatch;
     use crate::transaction::{EditDelta, EditOp, HistoryStack, apply_delta};
@@ -1568,6 +1570,7 @@ fn solo_tracking_and_compiled_batch_stay_consistent_across_undo_redo() {
 
 #[cfg(feature = "serde")]
 #[test]
+#[allow(deprecated)] // Exercise the v0.3 compatibility entry point.
 fn dto_roundtrip_restores_solo_tracking_for_batch_evaluation() {
     use crate::eval::CompiledCurveBatch;
     use crate::model::dto::TimelineDocDto;

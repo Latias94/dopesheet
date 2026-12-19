@@ -1,4 +1,4 @@
-//! Rayon-backed evaluation of committed curves and rotations with the `parallel` feature.
+//! Rayon-backed evaluation of curves and committed rotations with the `parallel` feature.
 //!
 //! Each shard owns a contiguous range of output slots and applies all writes to a
 //! slot in request order. For allocation-free playback, call `evaluate` from a
@@ -8,13 +8,13 @@
 use rayon::prelude::*;
 
 use crate::eval::{
-    CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, LayerCurveRequest, QuatEvalRequest,
-    evaluate_curve_at,
+    CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, EvalPolicy, LayerCurveRequest,
+    PlaybackParams, QuatEvalRequest,
 };
-use crate::model::{TimelineDoc, TrackFlags, TrackKind};
-use crate::{CoreError, DocumentStamp, Result, TickReal, TrackId};
+use crate::model::{TimelineDoc, TrackKind};
+use crate::{CoreError, PublicationStamp, Result, TickReal};
 
-// CompiledCurveBatch reserves the high two bits of a u32 slot for the blend operation.
+// Match the scalar plan output limit before reserving shard storage.
 const MAX_CURVE_SLOTS: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug)]
@@ -100,8 +100,7 @@ impl SlotLayout {
 
 #[derive(Clone, Copy, Debug)]
 struct BatchLayout {
-    stamp: DocumentStamp,
-    publish_rev: u64,
+    stamp: PublicationStamp,
     slots: SlotLayout,
 }
 
@@ -127,8 +126,7 @@ impl BatchLayout {
             });
         }
         Ok(Self {
-            stamp: doc.stamp(),
-            publish_rev: doc.publish_rev(),
+            stamp: doc.publication_stamp(),
             slots: SlotLayout::new(output_len, shard_count),
         })
     }
@@ -140,25 +138,7 @@ impl BatchLayout {
         out_len: usize,
     ) -> Result<SlotLayout> {
         let batch = batch.ok_or(CoreError::InvariantViolation("sharded batch is uncompiled"))?;
-        if batch.stamp.doc_id != doc.doc_id() {
-            return Err(CoreError::DocumentMismatch {
-                expected: batch.stamp.doc_id,
-                actual: doc.doc_id(),
-            });
-        }
-        if batch.stamp.instance_id != doc.instance_id() {
-            return Err(CoreError::InstanceMismatch {
-                expected: batch.stamp.instance_id,
-                actual: doc.instance_id(),
-            });
-        }
-        if batch.stamp.history_head != doc.history_head() || batch.publish_rev != doc.publish_rev()
-        {
-            return Err(CoreError::HistoryHeadMismatch {
-                expected: batch.stamp.history_head,
-                actual: doc.history_head(),
-            });
-        }
+        batch.stamp.validate(doc.publication_stamp())?;
         if base_len != batch.slots.output_len || out_len != batch.slots.output_len {
             return Err(CoreError::InvariantViolation(
                 "base and output lengths must equal the sharded batch output length",
@@ -168,98 +148,78 @@ impl BatchLayout {
     }
 }
 
-#[derive(Debug)]
-struct AnimatedWeight {
-    request_index: usize,
-    track: TrackId,
-    weight: f64,
-    solo: bool,
-}
-
-impl AnimatedWeight {
-    fn sample(&self, doc: &TimelineDoc, time: TickReal) -> Result<f64> {
-        let control = evaluate_curve_at(doc, self.track, time, None)?;
-        validate_weight(control, "animated layer weight")?;
-        let weight = self.weight * control;
-        validate_weight(weight, "effective layer weight")?;
-        Ok(weight)
-    }
-}
-
-#[derive(Debug, Default)]
-struct CurveShard {
-    batch: CompiledCurveBatch,
-    curves: Vec<CurveEvalRequest>,
-    layers: Vec<LayerCurveRequest>,
-    controls: Vec<AnimatedWeight>,
-    static_solo: bool,
-    solo: bool,
-}
-
-impl CurveShard {
-    fn resolve_solo(&mut self, doc: &TimelineDoc, time: TickReal) -> Option<(usize, CoreError)> {
-        self.solo = self.static_solo;
-        for control in &self.controls {
-            match control.sample(doc, time) {
-                Ok(weight) => self.solo |= control.solo && weight != 0.0,
-                Err(error) => return Some((control.request_index, error)),
-            }
-        }
-        None
-    }
-}
-
-/// A reusable, parallel batch of committed scalar curves or layers.
-///
-/// The output length includes every requested slot, including inactive requests.
-/// A positive shard count is capped at that length. Recompiling with the `*_into`
-/// methods reuses shard storage and binds it to the current document publication.
+/// One shared sampler and a stable partition of the output slots.
+/// Source sampling and solo resolution complete before Rayon writes any slot.
 #[derive(Debug, Default)]
 pub struct ShardedCurveBatch {
     layout: Option<BatchLayout>,
-    shards: Vec<CurveShard>,
+    batch: CompiledCurveBatch,
+    starts: Vec<usize>,
 }
 
 impl ShardedCurveBatch {
-    /// Creates an uncompiled scalar batch.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Validates and compiles scalar requests, inferring the output length from their slots.
     pub fn compile(
         doc: &TimelineDoc,
         requests: &[CurveEvalRequest],
         shard_count: usize,
     ) -> Result<Self> {
+        Self::compile_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_curve())
+    }
+
+    pub fn compile_with_policy(
+        doc: &TimelineDoc,
+        requests: &[CurveEvalRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<Self> {
         let mut batch = Self::new();
-        batch.compile_into(doc, requests, shard_count)?;
+        batch.compile_into_with_policy(doc, requests, shard_count, policy)?;
         Ok(batch)
     }
 
-    /// Validates and compiles scalar layers, including independently sampled weight tracks.
     pub fn compile_layers(
         doc: &TimelineDoc,
         requests: &[LayerCurveRequest],
         shard_count: usize,
     ) -> Result<Self> {
+        Self::compile_layers_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_layer())
+    }
+
+    pub fn compile_layers_with_policy(
+        doc: &TimelineDoc,
+        requests: &[LayerCurveRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<Self> {
         let mut batch = Self::new();
-        batch.compile_layers_into(doc, requests, shard_count)?;
+        batch.compile_layers_into_with_policy(doc, requests, shard_count, policy)?;
         Ok(batch)
     }
 
-    /// The exact length required for both evaluation buffers, or zero before compilation.
     pub fn output_len(&self) -> usize {
         self.layout.map_or(0, |layout| layout.slots.output_len)
     }
 
-    /// Recompiles scalar requests in place. A failed compile leaves the batch uncompiled.
     pub fn compile_into(
         &mut self,
         doc: &TimelineDoc,
         requests: &[CurveEvalRequest],
         shard_count: usize,
     ) -> Result<()> {
+        self.compile_into_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_curve())
+    }
+
+    pub fn compile_into_with_policy(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[CurveEvalRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<()> {
         self.layout = None;
         let layout = BatchLayout::new(
             doc,
@@ -267,35 +227,32 @@ impl ShardedCurveBatch {
             shard_count,
             MAX_CURVE_SLOTS,
         )?;
-        for request in requests {
-            validate_weight(request.weight, "curve blend weight")?;
-            doc.curve_track(request.track)?;
-        }
-
-        let shards = self.prepare_shards(layout.slots)?;
-        for &request in requests {
-            let (index, slot) = layout.slots.locate(request.slot);
-            let shard = &mut shards[index];
-            shard.static_solo |= request.weight != 0.0 && solo_curve(doc, request.track);
-            shard.curves.push(CurveEvalRequest { slot, ..request });
-        }
-        for (index, shard) in shards.iter_mut().enumerate() {
-            shard
-                .batch
-                .compile(doc, &shard.curves, layout.slots.shard_width(index))?;
-            shard.solo = shard.static_solo;
-        }
-        self.layout = Some(layout);
-        Ok(())
+        self.batch
+            .compile_with_policy(doc, requests, layout.slots.output_len, policy)?;
+        self.partition(layout)
     }
 
-    /// Recompiles layers in place. A failed compile leaves the batch uncompiled.
     pub fn compile_layers_into(
         &mut self,
         doc: &TimelineDoc,
         requests: &[LayerCurveRequest],
         shard_count: usize,
     ) -> Result<()> {
+        self.compile_layers_into_with_policy(
+            doc,
+            requests,
+            shard_count,
+            EvalPolicy::legacy_v03_layer(),
+        )
+    }
+
+    pub fn compile_layers_into_with_policy(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[LayerCurveRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<()> {
         self.layout = None;
         let layout = BatchLayout::new(
             doc,
@@ -303,104 +260,53 @@ impl ShardedCurveBatch {
             shard_count,
             MAX_CURVE_SLOTS,
         )?;
-        for request in requests {
-            validate_weight(request.weight, "curve blend weight")?;
-            doc.curve_track(request.track)?;
-            if let Some(track) = request.weight_track {
-                doc.curve_track(track)?;
-            }
-        }
+        self.batch
+            .compile_layers_with_policy(doc, requests, policy)?;
+        self.partition(layout)
+    }
 
-        let shards = self.prepare_shards(layout.slots)?;
-        for (request_index, &request) in requests.iter().enumerate() {
-            let (index, slot) = layout.slots.locate(request.slot);
-            let shard = &mut shards[index];
-            let solo = request.weight != 0.0
-                && solo_curve(doc, request.track)
-                && !doc.ancestors_of(request.track).any(|ancestor| {
-                    doc.track(ancestor).is_some_and(|entry| {
-                        let flags = entry.properties().flags;
-                        flags.contains(TrackFlags::MUTE) || flags.contains(TrackFlags::LOCKED)
-                    })
-                });
-            if let Some(track) = request.weight_track {
-                shard.controls.push(AnimatedWeight {
-                    request_index,
-                    track,
-                    weight: request.weight,
-                    solo,
-                });
-            } else {
-                shard.static_solo |= solo;
-            }
-            shard.layers.push(LayerCurveRequest { slot, ..request });
-        }
-        for shard in shards {
-            shard.batch.compile_layers_into(doc, &shard.layers)?;
-            shard.solo = shard.static_solo;
+    fn partition(&mut self, layout: BatchLayout) -> Result<()> {
+        let mut start = 0;
+        for (index, slot) in layout
+            .slots
+            .prepare_shards(&mut self.starts)?
+            .iter_mut()
+            .enumerate()
+        {
+            *slot = start;
+            start += layout.slots.shard_width(index);
         }
         self.layout = Some(layout);
         Ok(())
     }
 
-    fn prepare_shards(&mut self, slots: SlotLayout) -> Result<&mut [CurveShard]> {
-        let shards = slots.prepare_shards(&mut self.shards)?;
-        for shard in &mut *shards {
-            shard.curves.clear();
-            shard.layers.clear();
-            shard.controls.clear();
-            shard.static_solo = false;
-        }
-        Ok(shards)
-    }
-
-    /// Evaluates every slot from `base_values` at `time`.
-    ///
-    /// Both slices must have exactly [`Self::output_len`] elements. A document or
-    /// length mismatch leaves `out_values` untouched. An invalid animated weight
-    /// returns the corresponding serial error and resets the output to the base.
     pub fn evaluate(
         &mut self,
         doc: &TimelineDoc,
         time: TickReal,
-        base_values: &[f64],
-        out_values: &mut [f64],
+        base: &[f64],
+        out: &mut [f64],
     ) -> Result<()> {
-        let slots = BatchLayout::validate(self.layout, doc, base_values.len(), out_values.len())?;
-        let shards = &mut self.shards[..slots.shard_count];
-        if shards.iter().any(|shard| !shard.controls.is_empty()) {
-            // Resolve animated SOLO across the batch before any shard writes.
-            // Preserve serial weight validation even for muted or suppressed layers.
-            let error = shards
-                .par_iter_mut()
-                .filter_map(|shard| shard.resolve_solo(doc, time))
-                .min_by_key(|(request_index, _)| *request_index);
-            if let Some((_, error)) = error {
-                out_values.copy_from_slice(base_values);
-                return Err(error);
-            }
-        }
-        let solo = shards.iter().any(|shard| shard.solo);
-        slots.evaluate(shards, base_values, out_values, |shard, base, out| {
-            // With global SOLO engaged, a shard without an effective solo write
-            // contributes only base values. Each remaining batch filters its own writes.
-            if solo && !shard.solo {
-                out.copy_from_slice(base);
-                Ok(())
-            } else {
-                shard.batch.evaluate(doc, time, base, out)
-            }
-        })
+        self.evaluate_with_params(doc, PlaybackParams::new(time), base, out)
     }
-}
 
-fn solo_curve(doc: &TimelineDoc, track: TrackId) -> bool {
-    let flags = doc
-        .track(track)
-        .expect("validated scalar track")
-        .properties()
-        .flags;
-    flags.contains(TrackFlags::SOLO) && !flags.contains(TrackFlags::MUTE)
+    /// Invalid animated controls restore the base as in the serial layer evaluator.
+    pub fn evaluate_with_params(
+        &mut self,
+        doc: &TimelineDoc,
+        params: PlaybackParams<'_>,
+        base: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let slots = BatchLayout::validate(self.layout, doc, base.len(), out.len())?;
+        let frame = self.batch.sample_for_output(doc, params, base, out)?;
+        slots.evaluate(
+            &mut self.starts[..slots.shard_count],
+            base,
+            out,
+            |start, base, out| frame.write_range(*start, base, out),
+        )
+    }
 }
 
 fn validate_weight(weight: f64, label: &'static str) -> Result<()> {
@@ -514,7 +420,7 @@ impl ShardedQuatBatch {
 
 #[cfg(test)]
 mod tests {
-    use crate::DocId;
+    use crate::{DocId, TrackId, model::TrackFlags};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Barrier, Mutex};
@@ -691,6 +597,190 @@ mod tests {
             }
         });
         assert_eq!(cases, 972);
+    }
+
+    #[test]
+    fn shared_controls_and_solo_are_resolved_once_across_slot_partitions() {
+        use crate::eval::{CompiledCurvePlan, PlaybackScratch, SoloActivation, SoloScope};
+
+        let mut doc = TimelineDoc::new(DocId(35));
+        let control = doc
+            .add_track(None, TrackKind::Curve(linear_curve(&[(0, -1.0), (2, 1.0)])))
+            .unwrap();
+        let solo = doc
+            .add_track(None, TrackKind::Curve(linear_curve(&[(0, 4.0)])))
+            .unwrap();
+        let plain = doc
+            .add_track(None, TrackKind::Curve(linear_curve(&[(0, -0.0)])))
+            .unwrap();
+        set_flags(&mut doc, solo, TrackFlags::SOLO);
+        let controlled = LayerCurveRequest {
+            track: solo,
+            slot: 0,
+            weight: 1.0,
+            weight_track: Some(control),
+            blend: BlendMode::Override,
+        };
+        let layers = [
+            controlled,
+            LayerCurveRequest {
+                slot: 6,
+                ..controlled
+            },
+            LayerCurveRequest {
+                track: plain,
+                slot: 3,
+                weight_track: None,
+                ..controlled
+            },
+            LayerCurveRequest {
+                track: control,
+                slot: 4,
+                weight_track: None,
+                ..controlled
+            },
+        ];
+        let base = [7.0; 7];
+        for solo_scope in [SoloScope::Request, SoloScope::Document] {
+            for solo_activation in [SoloActivation::Effective, SoloActivation::Flagged] {
+                let policy = EvalPolicy {
+                    solo_scope,
+                    solo_activation,
+                    ..EvalPolicy::playback()
+                };
+                let plan =
+                    CompiledCurvePlan::compile_layers_with_policy(&doc, &layers, policy).unwrap();
+                let req = plan.requirements();
+                assert_eq!((req.sources, req.controls, req.writes), (3, 1, 4));
+                let mut scratch = PlaybackScratch::new();
+                scratch.prepare(&req).unwrap();
+                for count in [1, 2, 3, 7] {
+                    let mut sharded =
+                        ShardedCurveBatch::compile_layers_with_policy(&doc, &layers, count, policy)
+                            .unwrap();
+                    for (tick, gain) in [(0, 1.0), (1, 1.0), (2, 1.0), (2, 0.0), (1, 1.0)] {
+                        let weights = [gain, gain, 1.0, 1.0];
+                        let params = PlaybackParams::new(Tick(tick).into()).with_weights(&weights);
+                        let mut expected = base;
+                        let active = tick != 1 && gain != 0.0;
+                        if active {
+                            expected[0] = if tick == 0 { 10.0 } else { 4.0 };
+                            expected[6] = expected[0];
+                        } else if solo_activation == SoloActivation::Effective {
+                            expected[3] = -0.0;
+                            expected[4] = if tick == 1 { 0.0 } else { 1.0 };
+                        }
+                        for sentinel in [-777.0, 999.0] {
+                            let mut out = [sentinel; 7];
+                            plan.evaluate(&doc, params, &mut scratch, &base, &mut out)
+                                .unwrap();
+                            assert_eq!(out.map(f64::to_bits), expected.map(f64::to_bits));
+                            out.fill(sentinel);
+                            sharded
+                                .evaluate_with_params(&doc, params, &base, &mut out)
+                                .unwrap();
+                            assert_eq!(
+                                out.map(f64::to_bits),
+                                expected.map(f64::to_bits),
+                                "{count} shards at tick {tick}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_players_share_one_publication_at_different_times() {
+        use crate::PublishedPlayback;
+        use crate::eval::{
+            CompiledCurvePlan, CompiledGroupPlan, CompiledQuatPlan, GroupEvalRequest,
+            evaluate_curve_at, evaluate_quat_at,
+        };
+        use crate::model::ChannelGroup;
+        use std::sync::Arc;
+
+        let mut doc = TimelineDoc::new(DocId(36));
+        let x = doc
+            .add_track(
+                None,
+                TrackKind::Curve(linear_curve(&[(0, 0.0), (5, 10.0), (12, -4.0)])),
+            )
+            .unwrap();
+        let y = doc
+            .add_track(
+                None,
+                TrackKind::Curve(linear_curve(&[(0, -0.0), (16, 8.0)])),
+            )
+            .unwrap();
+        let group = doc.add_channel_group(ChannelGroup::Vec2([x, y])).unwrap();
+        let q = add_quat(&mut doc, None, QuatInterp::Squad);
+        let doc = Arc::new(doc);
+        let request = CurveEvalRequest {
+            track: x,
+            slot: 0,
+            weight: 1.0,
+            blend: BlendMode::Override,
+        };
+        let plan = Arc::new(CompiledCurvePlan::compile(&doc, &[request], 1).unwrap());
+        let quat = CompiledQuatPlan::compile(
+            &doc,
+            &[QuatEvalRequest {
+                track: q,
+                slot: 0,
+                weight: 1.0,
+                blend: QuatBlendMode::Override,
+            }],
+        )
+        .unwrap();
+        let packed = CompiledGroupPlan::compile(&doc, &[GroupEvalRequest::new(group)]).unwrap();
+        assert!(PublishedPlayback::new(Arc::new((*doc).clone()), Arc::clone(&plan)).is_err());
+        let publication = PublishedPlayback::new(Arc::clone(&doc), plan).unwrap();
+        let times = [Tick(2), Tick(11)];
+        let reference = times.map(|tick| {
+            let time = tick.into();
+            let axes = [x, y].map(|track| {
+                evaluate_curve_at(&doc, track, time, None)
+                    .unwrap()
+                    .to_bits()
+            });
+            let rotation = evaluate_quat_at(&doc, q, time, None)
+                .unwrap()
+                .map(f64::to_bits);
+            (axes, rotation)
+        });
+        let start = Barrier::new(2);
+        let reader = |index: usize| {
+            let mut scalar = publication.prepare_player().unwrap();
+            let mut rotation = crate::eval::PlaybackScratch::new();
+            rotation.prepare(&quat.requirements()).unwrap();
+            let mut group = crate::eval::PlaybackScratch::new();
+            group.prepare(&packed.requirements()).unwrap();
+            let params = PlaybackParams::new(times[index].into());
+            let (axes, expected_quat) = reference[index];
+            start.wait();
+            for sentinel in [-777.0, 999.0] {
+                for _ in 0..64 {
+                    let mut out = [sentinel; 2];
+                    publication
+                        .evaluate(params, &mut scalar, &[7.0], &mut out[..1])
+                        .unwrap();
+                    assert_eq!(out[0].to_bits(), axes[0]);
+                    out.fill(sentinel);
+                    packed.evaluate(&doc, params, &mut group, &mut out).unwrap();
+                    assert_eq!(out.map(f64::to_bits), axes);
+                    let mut result = [IDENTITY];
+                    quat.evaluate(&doc, params, &mut rotation, &mut result)
+                        .unwrap();
+                    assert_eq!(result[0].map(f64::to_bits), expected_quat);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| reader(0));
+            scope.spawn(|| reader(1));
+        });
     }
 
     #[test]

@@ -8,7 +8,7 @@ use alloc::{
 use crate::error::{CoreError, Result};
 use crate::id::{
     ChannelGroupId, ClipId, DocId, DocumentStamp, HistoryHeadId, InstanceId, LinkGroupId, MarkerId,
-    ScalarCurveRef, SlotArena, TrackId, TransitionId,
+    PublicationStamp, ScalarCurveRef, SlotArena, TrackId, TransitionId,
 };
 use crate::time::{FrameRate, TempoPoint, Tick, TickRange, TickReal, Timebase};
 
@@ -169,6 +169,13 @@ impl TimelineDoc {
             instance_id: self.instance_id,
             doc_id: self.doc_id,
             history_head: self.history_head,
+        }
+    }
+
+    pub const fn publication_stamp(&self) -> PublicationStamp {
+        PublicationStamp {
+            document: self.stamp(),
+            publish_rev: self.publish_rev,
         }
     }
 
