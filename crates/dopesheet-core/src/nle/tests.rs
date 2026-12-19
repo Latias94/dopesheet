@@ -14,6 +14,8 @@ use crate::transaction::HistoryStack;
 
 use super::*;
 
+mod envelopes;
+
 fn range(start: i64, end: i64) -> TickRange {
     TickRange::try_new(Tick(start), Tick(end - start)).unwrap()
 }
@@ -605,9 +607,7 @@ fn split_preserves_crossfade_direction_and_weights_through_undo_redo() {
             assert!((hits[1].blend_weight - expected).abs() < 1e-12);
         };
         check(&doc);
-        assert!(
-            matches!(plan_split(&doc,a,Tick(80)),Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(id))) if id == a)
-        );
+        assert!(plan_split(&doc, a, Tick(80)).is_ok());
         check(&doc);
         let mut history = HistoryStack::new(16);
         let plan = plan_split(&doc, a, Tick(40)).unwrap().into_inner().unwrap();
@@ -632,22 +632,21 @@ fn split_preserves_crossfade_direction_and_weights_through_undo_redo() {
 }
 
 #[test]
-fn split_blocks_interior_crossfades_including_linked_peers() {
+fn strict_split_blocks_interior_crossfades_including_linked_peers() {
+    let strict = NleEditOptions::strict_reject();
     let mut doc = TimelineDoc::new(DocId(89));
     let track = track(&mut doc, ClipPlacementPolicy::AllowCrossfadeOverlap);
     let a = add(&mut doc, track, 0, 100);
     let b = add(&mut doc, track, 80, 180);
     for id in [a, b] {
         assert!(
-            matches!(plan_split(&doc, id, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
+            matches!(plan_split_with_options(&doc, id, Tick(90), strict), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
         );
         assert!(
-            matches!(check_split(&doc, id, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
+            matches!(check_split_with_options(&doc, id, Tick(90), strict), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == id)
         );
     }
-    assert!(
-        matches!(plan_split(&doc, a, Tick(80)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(id))) if id == a)
-    );
+    assert!(plan_split_with_options(&doc, a, Tick(80), strict).is_ok());
     assert!(plan_split(&doc, b, Tick(100)).is_ok());
     let audio = doc
         .add_track(None, TrackKind::Clip(ClipTrack::default()))
@@ -656,7 +655,7 @@ fn split_blocks_interior_crossfades_including_linked_peers() {
     doc.add_link_group(&[linked, a]).unwrap();
     let head = doc.history_head();
     assert!(
-        matches!(plan_split(&doc, linked, Tick(90)), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == a)
+        matches!(plan_split_with_options(&doc, linked, Tick(90), strict), Err(PlanError::Blocked(ConstraintBlocker::SplitInsideTransition(blocked))) if blocked == a)
     );
     assert_eq!(doc.history_head(), head);
 }
@@ -972,6 +971,8 @@ fn rigid_motion(doc: &TimelineDoc, t: TrackId, moving: &[ClipId]) -> geometry::T
             (
                 id,
                 Motion {
+                    origin: id,
+                    options: NleEditOptions::default(),
                     clip: doc.clip(id).unwrap().clone(),
                     kind: if changed.contains(&id) {
                         MotionKind::Shift
@@ -1044,7 +1045,7 @@ proptest! {
         let motion=rigid_motion(&doc,t,&moving);
         let bounds=move_feasibility(&doc,&moving).unwrap();
         for (dir,limit,blocker) in [(-1,bounds.contiguous_delta_range.0,bounds.min_blocker),(1,bounds.contiguous_delta_range.1,bounds.max_blocker)] {
-            let first_bad=(1..=start+1).find_map(|i|motion.validate_span(&doc,t,i*dir,i*dir).err().map(|reason|(i*dir-dir,Some(reason))));
+            let first_bad=(1..=start+1).find_map(|i|motion.validate_span(&doc,t,i*dir,i*dir, |_,_,_| {}).err().map(|reason|(i*dir-dir,Some(reason))));
             let last_end=moving.iter().map(|&id|doc.clip(id).unwrap().range().unwrap().end().0).max().unwrap();
             let expected=first_bad.unwrap_or((i64::MAX-last_end,Some(ConstraintBlocker::TimelineFloor)));
             prop_assert_eq!((limit,blocker),expected);
