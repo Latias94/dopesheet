@@ -117,6 +117,9 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
         let driver = clip(&mut doc, row, 100, 150);
         let downstream = clip(&mut doc, row, 170, 200);
         let spanning = clip(&mut doc, sync, 80, 120);
+        let mut authored = doc.clip(spanning).unwrap().clone();
+        authored.set_legacy_fades(Tick(32), Tick(28)).unwrap();
+        doc.replace_clip(sync, spanning, authored).unwrap();
         let marker_row = doc
             .add_track(None, TrackKind::Marker(MarkerTrack::default()))
             .unwrap();
@@ -158,6 +161,7 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
         }
         .to_vec();
         assert_eq!(placements.len(), 4);
+        let live_clips = view.overlay_input().live_reflow_clip_data.to_vec();
         assert_eq!(doc.clip(driver).unwrap().range().unwrap(), range(100, 150));
         assert_eq!(doc.clip(spanning).unwrap().range().unwrap(), range(80, 120));
         let plan = view
@@ -168,6 +172,9 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
         assert_eq!(plan.splits.len(), 1);
         assert_eq!(plan.splits[0].original, spanning);
         apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+        for clip in live_clips {
+            assert_eq!(doc.clip(clip.id), Some(&clip));
+        }
         for placement in placements {
             assert_eq!(
                 doc.clip(placement.clip_id).unwrap().range().unwrap(),
@@ -214,8 +221,89 @@ proptest! {
         let moving = clip(&mut doc, track, start, end);
         clip(&mut doc, track, end + last_gap, end + last_gap + 10);
         let action = ClipAction::Move(alloc::vec![moving]);
-        let drag = ClipDrag::new(&doc, action, Tick(start), RipplePreviewMode::GhostOverlay).unwrap();
+        let drag = ClipDrag::new(&doc, action, Tick(start), RipplePreviewMode::GhostOverlay, crate::nle::NleEditOptions::default()).unwrap();
         prop_assert_eq!(drag.feasibility.contiguous_delta_range, (-gap, last_gap));
         prop_assert_eq!(drag.feasibility.max_blocker, Some(ConstraintBlocker::OverlapExceeded(track)));
     }
+}
+
+#[test]
+fn live_head_trim_keeps_the_exact_envelope_phase_of_the_commit() {
+    for edit in [
+        crate::nle::NleEditOptions::default(),
+        crate::nle::NleEditOptions::refit_legacy(),
+    ] {
+        let mut doc = setup(510);
+        let row = clip_track(&mut doc);
+        let id = clip(&mut doc, row, 60, 180);
+        let mut source = doc.clip(id).unwrap().clone();
+        source.set_legacy_fades(Tick(70), Tick(40)).unwrap();
+        doc.replace_clip(row, id, source).unwrap();
+        let mut view = session(1);
+        view.profile.nle_options = edit;
+        view.ripple_options.preview = RipplePreviewMode::LiveReflow;
+        view.handle_input(&mut doc, down((60., 40.), Modifiers::default()))
+            .unwrap();
+        let alloc = allocation_counter::measure(|| {
+            for x in [82., 100., 95.] {
+                view.handle_input(&mut doc, motion((x, 40.))).unwrap();
+            }
+        });
+        assert_eq!(alloc.bytes_total, 0);
+        let live = view.overlay_input().live_reflow_clip_data[0].clone();
+        let plan = view
+            .handle_input(&mut doc, up((95., 40.)))
+            .unwrap()
+            .nle_plan
+            .unwrap();
+        apply_plan(&mut doc, &plan).unwrap();
+        assert_eq!(doc.clip(id), Some(&live));
+    }
+}
+
+#[test]
+fn infeasible_nearest_marker_does_not_mask_a_legal_snap() {
+    let mut doc = setup(511);
+    let row = clip_track(&mut doc);
+    clip(&mut doc, row, 60, 100);
+    clip(&mut doc, row, 150, 190);
+    let cues = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    for tick in [109, 113] {
+        doc.add_marker(
+            cues,
+            Marker::new(range(tick, tick), PayloadId(0), "cue".into()),
+        )
+        .unwrap();
+    }
+    let mut view = session(1);
+    view.snap_config.enabled_time = true;
+    view.snap_config.snap_clip_edges = false;
+    view.snap_config.snap_frame_grid = false;
+    view.handle_input(&mut doc, down((70., 40.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((123., 40.))).unwrap();
+    assert_eq!(view.overlay_input().snap_guides[0].tick, Tick(109));
+    assert_eq!(view.overlay_input().ripple_ghosts[0].range, range(109, 149));
+}
+
+#[test]
+fn marker_only_marquee_selects_points_and_overlapping_regions() {
+    let mut doc = setup(512);
+    let row = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let ids = [(20, 80), (100, 100), (160, 170)].map(|(a, b)| {
+        doc.add_marker(row, Marker::new(range(a, b), PayloadId(0), "marker".into()))
+            .unwrap()
+    });
+    add_curve(&mut doc, None, [key(90, 0.)]);
+    let mut view = session(1);
+    view.profile.marquee_targets = crate::interaction::MarqueeTargetMask::MARKERS;
+    view.handle_input(&mut doc, down((125., 31.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((60., 75.))).unwrap();
+    assert_eq!(view.selection.markers, ids[..2]);
+    assert_eq!(view.selection.keys.len(), 0);
 }

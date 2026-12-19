@@ -99,6 +99,12 @@ pub mod format;
 pub mod workspace;
 
 #[cfg(feature = "edit")]
+#[path = "workspace/publication.rs"]
+mod publication;
+#[cfg(feature = "edit")]
+pub use publication::{PaneLinkPolicy, PendingPaneChanges, PublicationLog};
+
+#[cfg(feature = "edit")]
 pub use workspace::{
     DopesheetWorkspace, MultiViewHost, PlaybackIntervals, TimelineEditor, TimelinePaneView,
 };

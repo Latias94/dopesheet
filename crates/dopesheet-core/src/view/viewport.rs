@@ -8,7 +8,10 @@ use crate::model::Clip;
 use crate::time::ruler::RulerMode;
 use crate::time::{FLICKS_PER_SECOND, Tick, TickRange, TickReal};
 
-use super::{TrackFilter, TrackVisibility};
+use super::{ExpandedRowIndex, FilterWorkspace, TrackFilter, rows};
+use crate::interaction::VisibilityQuery;
+use crate::model::{TimelineDoc, TopologyIndex};
+use core::cell::RefCell;
 
 /// Active visual editing layout for a timeline view.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -455,8 +458,8 @@ pub struct ViewOverlayInput<'a> {
 }
 
 impl<'a> ViewOverlayInput<'a> {
-    pub(crate) fn track_visibility(self) -> TrackVisibility<'a> {
-        let visibility = TrackVisibility {
+    pub(crate) fn track_visibility(self) -> rows::TrackVisibility<'a> {
+        let visibility = rows::TrackVisibility {
             collapsed: self.collapsed_tracks,
             filter: self.track_filter.filter(|filter| filter.is_active()),
             selected_tracks: self.selected_tracks,
@@ -481,5 +484,106 @@ impl<'a> ViewOverlayInput<'a> {
         self.track_extremum_locks
             .iter()
             .find_map(|&(id, min, max)| (id == track).then_some((min, max)))
+    }
+}
+
+type RowVersions = (u64, u64, Option<u64>);
+
+/// Shared by session projection, hit testing, navigation and snap queries.
+#[derive(Debug, Default)]
+pub(crate) struct PaneRows {
+    pub topology: TopologyIndex,
+    pub filter: FilterWorkspace,
+    pub expanded: ExpandedRowIndex,
+    pub source: Option<(u64, RowVersions)>,
+}
+
+impl PaneRows {
+    pub fn rebuild(&mut self, doc: &TimelineDoc, overlay: &ViewOverlayInput<'_>) {
+        if !self.topology.is_current(doc) {
+            self.topology.rebuild(doc);
+        }
+        self.filter
+            .rebuild(doc, &self.topology, overlay, &[], &mut self.expanded);
+    }
+
+    pub fn query(&self, viewport: &Viewport2D, graph: bool) -> VisibilityQuery<'_> {
+        if graph {
+            return VisibilityQuery::for_graph(&self.topology, &self.expanded, &self.filter);
+        }
+        let height = viewport
+            .pane_y_ranges()
+            .dopesheet
+            .map_or(0., |(a, b)| b - a);
+        let window = self.expanded.visible_window(
+            viewport.scroll_y_px,
+            height,
+            viewport.layout.row_height_px,
+        );
+        VisibilityQuery::new(&self.topology, &self.expanded, Some(window))
+    }
+
+    pub fn summary(&self, group: TrackId) -> impl Iterator<Item = TrackId> + '_ {
+        let nodes = self.topology.nodes();
+        let range = self
+            .topology
+            .index_of(group)
+            .map_or(0..0, |i| i + 1..nodes[i].subtree_end);
+        range
+            .filter(|&i| self.filter.self_match(i))
+            .map(|i| nodes[i].track)
+    }
+}
+
+/// Standalone hit tests can also run with just a borrowed overlay.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TrackVisibility<'a> {
+    pub raw: rows::TrackVisibility<'a>,
+    pub cache: Option<&'a RefCell<PaneRows>>,
+}
+
+impl<'a> TrackVisibility<'a> {
+    pub fn rows(self, doc: &'a TimelineDoc) -> impl Iterator<Item = rows::TrackRow<'a>> + 'a {
+        let cached = self.cache.map(RefCell::borrow);
+        let mut i = 0;
+        let mut raw = self.raw.rows(doc);
+        core::iter::from_fn(move || {
+            let Some(rows) = &cached else {
+                return raw.next();
+            };
+            let id = *rows.expanded.rows().get(i)?;
+            i += 1;
+            Some(rows::TrackRow {
+                id,
+                entry: doc.track(id)?,
+                depth: rows.topology.get(id)?.depth,
+            })
+        })
+    }
+    pub fn summary_rows(
+        self,
+        doc: &'a TimelineDoc,
+        group: TrackId,
+    ) -> impl Iterator<Item = rows::TrackRow<'a>> + 'a {
+        let cached = self.cache.map(RefCell::borrow);
+        let mut range = cached
+            .as_ref()
+            .and_then(|rows| {
+                let i = rows.topology.index_of(group)?;
+                Some(i + 1..rows.topology.nodes()[i].subtree_end)
+            })
+            .unwrap_or_default();
+        let mut raw = self.raw.summary_rows(doc, group);
+        core::iter::from_fn(move || {
+            let Some(rows) = &cached else {
+                return raw.next();
+            };
+            let node = rows.topology.nodes()[range.find(|&i| rows.filter.self_match(i))?];
+            Some(rows::TrackRow {
+                id: node.track,
+                entry: doc.track(node.track)?,
+                depth: node.depth,
+            })
+        })
     }
 }

@@ -186,3 +186,275 @@ pub enum GestureKind {
     Roll,
     Ripple,
 }
+
+use super::snap::{SnapConfig, SnapPolicy};
+use crate::nle::NleEditOptions;
+use crate::time::Tick;
+use crate::transaction::{EditDelta, EditOp};
+
+macro_rules! mask {
+    ($name:ident, $($flag:ident = $bit:expr),+) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub struct $name(u16);
+        impl $name {
+            $(pub const $flag: Self = Self(1 << $bit);)+
+            pub const fn empty() -> Self { Self(0) }
+            pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+            pub const fn intersects(self, other: Self) -> bool { self.0 & other.0 != 0 }
+        }
+        impl core::ops::BitOr for $name {
+            type Output = Self;
+            fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+        }
+        impl core::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+        }
+        impl core::ops::BitAnd for $name {
+            type Output = Self;
+            fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
+        }
+    }
+}
+
+mask!(
+    EditCapabilities,
+    SELECTION = 0,
+    TRANSPORT = 1,
+    KEY_EDIT = 2,
+    TANGENT_EDIT = 3,
+    CLIP_EDIT = 4,
+    MARKER_EDIT = 5,
+    HIERARCHY = 6,
+    TRACK_PROPERTIES = 7,
+    HISTORY = 8,
+    CLIPBOARD = 9
+);
+mask!(MarqueeTargetMask, KEYS = 0, CLIPS = 1, MARKERS = 2);
+
+impl EditCapabilities {
+    pub const fn full() -> Self {
+        Self((1 << 10) - 1)
+    }
+    pub const fn playback_only() -> Self {
+        Self::TRANSPORT
+    }
+    pub const fn read_only() -> Self {
+        Self(Self::SELECTION.0 | Self::TRANSPORT.0)
+    }
+    pub const fn review_markers_only() -> Self {
+        Self(Self::read_only().0 | Self::MARKER_EDIT.0)
+    }
+
+    pub fn allows_delta(self, doc: &crate::model::TimelineDoc, delta: &EditDelta) -> bool {
+        use EditOp::{
+            AddChannelGroup, AddClip, AddLinkGroup, AddMarker, AddTrack, MoveTrack,
+            RemoveChannelGroup, RemoveClip, RemoveLinkGroup, RemoveMarker, RemoveTrack,
+            ReparentTrack, ReplaceClip, ReplaceLinkGroup, ReplaceMarker, Restore, SetClipFades,
+            SetClipPolicy, SetCrossfadeCurve, SetTimebase, SetTrackProperties, SetTransitionCurve,
+            SetTransitionEnvelope, UpdateCurveKey, UpdateCurveKeys,
+        };
+        let curve_edit = |track, id, key: &crate::model::CurveKey| {
+            let Some(old) = doc.curve_track(track).ok().and_then(|curve| curve.key(id)) else {
+                return Self::KEY_EDIT;
+            };
+            let mut caps = Self::empty();
+            if old.tick != key.tick
+                || old.value.to_bits() != key.value.to_bits()
+                || old.pre_value.map(f64::to_bits) != key.pre_value.map(f64::to_bits)
+            {
+                caps |= Self::KEY_EDIT;
+            }
+            if old.tangent != key.tangent {
+                caps |= Self::TANGENT_EDIT;
+            }
+            caps
+        };
+        delta.forward_ops.iter().all(|op| {
+            self.contains(match op {
+                AddMarker { .. } | ReplaceMarker { .. } | RemoveMarker { .. } => Self::MARKER_EDIT,
+                AddClip { .. }
+                | ReplaceClip { .. }
+                | RemoveClip { .. }
+                | SetClipFades { .. }
+                | SetTransitionEnvelope { .. }
+                | SetClipPolicy { .. }
+                | SetTransitionCurve { .. }
+                | SetCrossfadeCurve { .. }
+                | AddLinkGroup { .. }
+                | ReplaceLinkGroup { .. }
+                | RemoveLinkGroup { .. } => Self::CLIP_EDIT,
+                AddTrack { .. }
+                | RemoveTrack { .. }
+                | ReparentTrack { .. }
+                | MoveTrack { .. }
+                | AddChannelGroup { .. }
+                | RemoveChannelGroup { .. } => Self::HIERARCHY,
+                SetTrackProperties { .. } | SetTimebase { .. } => Self::TRACK_PROPERTIES,
+                Restore(_) => Self::HISTORY,
+                UpdateCurveKey { track, id, key } => curve_edit(*track, *id, key),
+                UpdateCurveKeys { track, changes } => {
+                    changes.iter().fold(Self::empty(), |caps, (id, key)| {
+                        caps | curve_edit(*track, *id, key)
+                    })
+                }
+                _ => Self::KEY_EDIT,
+            })
+        })
+    }
+}
+
+impl From<EditPolicy> for EditCapabilities {
+    fn from(policy: EditPolicy) -> Self {
+        match policy {
+            EditPolicy::Editable => Self::full(),
+            EditPolicy::ReadOnly => Self::read_only(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlayheadHitMode {
+    #[default]
+    GlobalPriority,
+    RulerOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ArrowStepMode {
+    #[default]
+    Frame,
+    Tick(Tick),
+    Beat,
+    NextKey,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SnapTrackScope {
+    #[default]
+    FilteredTree,
+    AllTracks,
+    VisibleViewportTracks,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DragModifier {
+    #[default]
+    None,
+    Alt,
+    Ctrl,
+    Shift,
+}
+
+impl DragModifier {
+    pub(super) fn active(self, modifiers: Modifiers) -> bool {
+        match self {
+            Self::None => false,
+            Self::Alt => modifiers.alt,
+            Self::Ctrl => modifiers.toggle(),
+            Self::Shift => modifiers.shift,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InteractionProfile {
+    pub drag_threshold_px: f32,
+    pub playhead_hit_mode: PlayheadHitMode,
+    pub arrow_step_mode: ArrowStepMode,
+    pub wheel_zoom_sensitivity: f32,
+    pub wheel_pan_px_per_line: f32,
+    pub marquee_targets: MarqueeTargetMask,
+    pub snap_scope: SnapTrackScope,
+    pub snap_policy: SnapPolicy<'static>,
+    pub nle_options: NleEditOptions,
+    pub shift_axis_lock: bool,
+    pub disable_snap: DragModifier,
+    pub invert_snap: DragModifier,
+    pub fine_drag: DragModifier,
+    pub fine_drag_scale: f32,
+}
+
+impl Default for InteractionProfile {
+    fn default() -> Self {
+        Self {
+            drag_threshold_px: 3.0,
+            playhead_hit_mode: PlayheadHitMode::GlobalPriority,
+            arrow_step_mode: ArrowStepMode::Frame,
+            wheel_zoom_sensitivity: 0.01,
+            wheel_pan_px_per_line: 1.0,
+            marquee_targets: MarqueeTargetMask::KEYS | MarqueeTargetMask::CLIPS,
+            snap_scope: SnapTrackScope::FilteredTree,
+            snap_policy: SnapPolicy::default(),
+            nle_options: NleEditOptions::default(),
+            shift_axis_lock: false,
+            disable_snap: DragModifier::None,
+            invert_snap: DragModifier::None,
+            fine_drag: DragModifier::None,
+            fine_drag_scale: 0.1,
+        }
+    }
+}
+
+impl InteractionProfile {
+    pub(super) fn drag_config(self, mut config: SnapConfig, modifiers: Modifiers) -> SnapConfig {
+        if self.disable_snap.active(modifiers) {
+            config.enabled_time = false;
+            config.enabled_value = false;
+        } else if self.invert_snap.active(modifiers) {
+            config.enabled_time = !config.enabled_time;
+            config.enabled_value = !config.enabled_value;
+        }
+        config
+    }
+
+    pub(super) fn policy(self, config: &SnapConfig) -> SnapPolicy<'static> {
+        let mut policy = self.snap_policy;
+        if policy.hysteresis == SnapPolicy::default().hysteresis {
+            policy.hysteresis = SnapPolicy::from_config(config).hysteresis;
+        }
+        policy
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimelineCommand {
+    Cancel,
+    DeleteSelection,
+    TogglePlayback,
+    StepBackward,
+    StepForward,
+    SeekStart,
+    SeekEnd,
+    FrameAll,
+    FrameSelection,
+    FrameVisible,
+    FrameSelectionOrAll,
+    ToggleLoop,
+}
+
+impl From<SnapTrackScope> for super::TrackVisibilityScope<'_> {
+    fn from(value: SnapTrackScope) -> Self {
+        match value {
+            SnapTrackScope::AllTracks => Self::AllTracks,
+            SnapTrackScope::FilteredTree => Self::FilteredTree,
+            SnapTrackScope::VisibleViewportTracks => Self::VisibleViewportTracks,
+        }
+    }
+}
+impl InteractionProfile {
+    pub(super) fn drag_point(
+        self,
+        origin: (f32, f32),
+        pointer: (f32, f32),
+        modifiers: Modifiers,
+    ) -> (f32, f32) {
+        if self.fine_drag.active(modifiers) && self.fine_drag_scale.is_finite() {
+            (
+                origin.0 + (pointer.0 - origin.0) * self.fine_drag_scale,
+                origin.1 + (pointer.1 - origin.1) * self.fine_drag_scale,
+            )
+        } else {
+            pointer
+        }
+    }
+}

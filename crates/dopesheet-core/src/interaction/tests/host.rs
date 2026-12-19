@@ -1,3 +1,4 @@
+use super::projection::begin_immediate as begin;
 use super::*;
 use crate::interaction::{
     EditPolicy, FrameKeyBehavior, GestureKind, InputChanges, PlayState, PlaybackController,
@@ -239,6 +240,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
     let mut doc = setup(103);
     let (track, [a, b]) = add_curve(&mut doc, None, [key(80, 0.), key(140, 1.)]);
     let mut view = session(1);
+    view.profile.drag_threshold_px = 0.;
     view.key_collision_policy = KeyCollisionPolicy::Reject;
     let start = view
         .handle_input(&mut doc, down((80., 40.), Modifiers::default()))
@@ -724,6 +726,7 @@ fn rejected_begins_preserve_selection_and_its_revision() {
     let lease = doc
         .begin_lease(SessionId(2), &[track], KeyCollisionPolicy::Reject)
         .unwrap();
+    view.profile.drag_threshold_px = 0.;
     let old = view.revisions();
     assert!(matches!(
         view.handle_input(&mut doc, down((140., 40.), Modifiers::default())),

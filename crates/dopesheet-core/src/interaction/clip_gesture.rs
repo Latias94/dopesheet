@@ -6,9 +6,8 @@ use crate::error::CoreError;
 use crate::id::{ClipId, MarkerId, TrackId};
 use crate::model::{Clip, TimelineDoc};
 use crate::nle::{
-    ConstraintBlocker, EditFeasibility, EditPlan, PlanResult, RippleOptions, RipplePreviewMode,
-    TrimEdge, plan_ripple, plan_roll, plan_trim, ripple_feasibility, roll_feasibility,
-    trim_feasibility,
+    ConstraintBlocker, EditFeasibility, EditPlan, FadePlacement, NleEditOptions, PlanResult,
+    RippleOptions, RipplePreviewMode, TrimEdge, project_clip_fades_for_placement,
 };
 use crate::time::{Tick, TickRange};
 use crate::transaction::EditOp;
@@ -54,29 +53,42 @@ impl ClipAction {
         Ok(Self::Roll { left, right })
     }
 
-    fn feasibility(&self, doc: &TimelineDoc) -> PlanResult<EditFeasibility> {
+    fn feasibility(&self, doc: &TimelineDoc, edit: NleEditOptions) -> PlanResult<EditFeasibility> {
         match self {
-            Self::Move(motion) => crate::nle::move_feasibility(doc, motion),
-            Self::Trim(clip, edge) => trim_feasibility(doc, *clip, *edge),
-            Self::Roll { left, right } => roll_feasibility(doc, *left, *right),
+            Self::Move(motion) => crate::nle::move_feasibility_with_options(doc, motion, edit),
+            Self::Trim(clip, edge) => {
+                crate::nle::trim_feasibility_with_options(doc, *clip, *edge, edit)
+            }
+            Self::Roll { left, right } => {
+                crate::nle::roll_feasibility_with_options(doc, *left, *right, edit)
+            }
             Self::Ripple {
                 tracks,
                 pivot,
                 options,
-            } => ripple_feasibility(doc, tracks, *pivot, *options),
+            } => crate::nle::ripple_feasibility_with_options(doc, tracks, *pivot, *options, edit),
         }
     }
 
-    fn plan(&self, doc: &TimelineDoc, delta: i64) -> PlanResult<crate::nle::PlanOutcome> {
+    fn plan(
+        &self,
+        doc: &TimelineDoc,
+        delta: i64,
+        edit: NleEditOptions,
+    ) -> PlanResult<crate::nle::PlanOutcome> {
         match self {
-            Self::Move(motion) => crate::nle::plan_move(doc, motion, delta),
-            Self::Trim(clip, edge) => plan_trim(doc, *clip, *edge, delta),
-            Self::Roll { left, right } => plan_roll(doc, *left, *right, delta),
+            Self::Move(motion) => crate::nle::plan_move_with_options(doc, motion, delta, edit),
+            Self::Trim(clip, edge) => {
+                crate::nle::plan_trim_with_options(doc, *clip, *edge, delta, edit)
+            }
+            Self::Roll { left, right } => {
+                crate::nle::plan_roll_with_options(doc, *left, *right, delta, edit)
+            }
             Self::Ripple {
                 tracks,
                 pivot,
                 options,
-            } => plan_ripple(doc, tracks, *pivot, delta, *options),
+            } => crate::nle::plan_ripple_with_options(doc, tracks, *pivot, delta, *options, edit),
         }
     }
 
@@ -96,6 +108,8 @@ impl ClipAction {
 pub(super) struct ClipDrag {
     pub(super) action: ClipAction,
     pub anchor: Tick,
+    pub second_anchor: Option<Tick>,
+    edit: NleEditOptions,
     pub feasibility: EditFeasibility,
     pub mode: RipplePreviewMode,
     pub(super) delta: i64,
@@ -122,8 +136,9 @@ impl ClipDrag {
         action: ClipAction,
         anchor: Tick,
         mode: RipplePreviewMode,
+        edit: NleEditOptions,
     ) -> PlanResult<Self> {
-        let feasibility = action.feasibility(doc)?;
+        let feasibility = action.feasibility(doc, edit)?;
         let sample = if feasibility.contiguous_delta_range.1 > 0 {
             1
         } else {
@@ -131,6 +146,8 @@ impl ClipDrag {
         };
         let mut drag = Self {
             action,
+            edit,
+            second_anchor: None,
             anchor,
             feasibility,
             mode,
@@ -144,7 +161,7 @@ impl ClipDrag {
             marker_placements: Vec::new(),
         };
         if sample != 0 {
-            let Some(plan) = drag.action.plan(doc, sample)?.into_inner() else {
+            let Some(plan) = drag.action.plan(doc, sample, edit)?.into_inner() else {
                 return Ok(drag);
             };
             for op in &plan.delta.forward_ops {
@@ -163,6 +180,7 @@ impl ClipDrag {
                         if moves.0 != moves.1
                             && let Some(original) = doc.clip(clip.id)
                         {
+                            base_clip.start = original.start;
                             base_clip.duration = original.duration;
                             base_clip.fades = original.fades;
                         }
@@ -192,6 +210,11 @@ impl ClipDrag {
             drag.marker_placements.reserve(drag.marker_origins.len());
         }
         Ok(drag)
+    }
+
+    pub fn feasible(&self, delta: i128) -> bool {
+        let (min, max) = self.feasibility.contiguous_delta_range;
+        (i128::from(min)..=i128::from(max)).contains(&delta)
     }
 
     pub fn exclusions(&self) -> SnapExclusions<'_> {
@@ -234,7 +257,19 @@ impl ClipDrag {
                     clip.start = range.start();
                     clip.duration = range.duration();
                     if motion.moves.0 != motion.moves.1 {
-                        clip.refit_legacy_fades(&motion.clip)?;
+                        if self.edit.fade_split == crate::nle::FadeSplitPolicy::RefitToClipBounds
+                            && motion.clip.has_legacy_fades()
+                        {
+                            clip.refit_legacy_fades(&motion.clip)?;
+                        } else {
+                            clip.fades = project_clip_fades_for_placement(
+                                &motion.clip,
+                                range,
+                                FadePlacement::Trim,
+                                self.edit.fade_split,
+                            )
+                            .map_err(|_| CoreError::EditRejected("invalid live fade placement"))?;
+                        }
                     }
                     if motion.moves == (true, false) {
                         clip.warp_phase_offset = clip
@@ -257,7 +292,7 @@ impl ClipDrag {
     }
 
     pub fn finish(&self, doc: &TimelineDoc) -> PlanResult<Option<EditPlan>> {
-        Ok(self.action.plan(doc, self.delta)?.into_inner())
+        Ok(self.action.plan(doc, self.delta, self.edit)?.into_inner())
     }
 }
 

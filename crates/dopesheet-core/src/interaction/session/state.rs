@@ -70,24 +70,26 @@ impl<T> Tracked<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct OverlayState {
-    hover_key: Option<(TrackId, KeyId)>,
-    hover_clip: Option<ClipId>,
-    guide: Option<SnapGuide>,
-    rect: Option<SelectionRectPx>,
-    cage: Option<RetimeCageBounds>,
-    loop_range: Option<TickRange>,
-    locks: Option<LeaseId>,
-    placements: Option<(u64, i64)>,
+pub(crate) struct OverlayState {
+    pub(crate) hover_key: Option<(TrackId, KeyId)>,
+    pub(crate) hover_clip: Option<ClipId>,
+    pub(crate) guide: Option<SnapGuide>,
+    pub(crate) rect: Option<SelectionRectPx>,
+    pub(crate) cage: Option<RetimeCageBounds>,
+    loop_selection: Option<TickRange>,
+    loop_enabled: bool,
+    pub(crate) locks: Option<LeaseId>,
+    pub(crate) placements: Option<(u64, i64)>,
+    pub(crate) reflow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ViewState {
-    viewport: Viewport2D,
-    visibility: (u64, u64, Option<u64>),
-    selection: u64,
+    pub(crate) viewport: Viewport2D,
+    pub(crate) visibility: (u64, u64, Option<u64>),
+    pub(crate) selection: u64,
     playhead: TickReal,
-    overlay: OverlayState,
+    pub(crate) overlay: OverlayState,
     read_view: ReadView,
 }
 
@@ -99,13 +101,24 @@ pub(super) struct CageDependencies {
     stamp: DocumentStamp,
     preview: Option<u64>,
     view: ReadView,
-    viewport: Viewport2D,
     selection: u64,
     visibility: (u64, u64, Option<u64>),
     enabled: bool,
 }
 
 impl TimelineSession {
+    pub(super) fn row_versions(&self) -> (u64, u64, Option<u64>) {
+        let (collapse, filter, baseline) = self.visibility_versions();
+        (
+            collapse,
+            filter,
+            baseline.or_else(|| {
+                self.track_filter
+                    .selected_only
+                    .then_some(self.selection.version)
+            }),
+        )
+    }
     fn visibility_versions(&self) -> (u64, u64, Option<u64>) {
         let baseline = (self.track_filter.selected_only
             && matches!(self.gesture, Some(Gesture::Marquee(_))))
@@ -122,7 +135,6 @@ impl TimelineSession {
             stamp: doc.stamp(),
             preview: (view != ReadView::Committed).then(|| doc.preview_seq()),
             view,
-            viewport: self.viewport,
             selection: self.selection.version,
             visibility: self.visibility_versions(),
             enabled: self.retime_cage_enabled,
@@ -160,9 +172,11 @@ impl TimelineSession {
                 guide: self.guide,
                 rect: self.selection_rect,
                 cage: self.cage.get(),
-                loop_range: self.playback.loop_mode.range(),
+                loop_selection: self.loop_selection(),
+                loop_enabled: self.loop_enabled(),
                 locks,
                 placements,
+                reflow: matches!(&self.gesture,Some(Gesture::Clip{drag,..}) if drag.mode == RipplePreviewMode::LiveReflow && placements.is_some()),
             },
         }
     }
@@ -185,7 +199,9 @@ impl TimelineSession {
         bump(
             &mut rev.visibility,
             old.visibility != next.visibility
-                || (self.track_filter.selected_only && old.selection != next.selection),
+                || (self.track_filter.selected_only
+                    && next.visibility.2.is_none()
+                    && old.selection != next.selection),
         );
         bump(&mut rev.selection, old.selection != next.selection);
         bump(&mut rev.playhead, old.playhead != next.playhead);
