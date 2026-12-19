@@ -8,7 +8,7 @@ use crate::model::{TimelineDoc, TrackFlags, TrackKind};
 use crate::time::TickReal;
 
 pub use super::curve_eval::LayerCurveRequest;
-use super::curve_eval::{BlendMode, evaluate_curve_at};
+use super::curve_eval::{BlendMode, blend_override, evaluate_curve_at};
 
 #[derive(Clone, Copy, Debug)]
 struct LayerWeight {
@@ -54,7 +54,6 @@ pub fn evaluate_layers_batch(
 
 /// Evaluates layers using reusable scratch with zero allocations once warmed for the
 /// request count. Requests and document properties can change between calls.
-#[allow(clippy::float_cmp)] // A unit override copies the sample exactly, as in the scalar mixer.
 pub fn evaluate_layers_batch_with_plan(
     doc: &TimelineDoc,
     requests: &[LayerCurveRequest],
@@ -116,8 +115,7 @@ pub fn evaluate_layers_batch_with_plan(
         let value = evaluate_curve_at(doc, request.track, time, None)?;
         let current = &mut out_values[request.slot];
         match request.blend {
-            BlendMode::Override if layer.weight == 1.0 => *current = value,
-            BlendMode::Override => *current += (value - *current) * layer.weight,
+            BlendMode::Override => *current = blend_override(*current, value, layer.weight),
             BlendMode::Additive => *current += value * layer.weight,
         }
     }

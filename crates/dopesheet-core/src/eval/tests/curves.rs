@@ -10,9 +10,9 @@ use crate::curve::{
 };
 use crate::error::CoreError;
 use crate::eval::{
-    BlendMode, CompiledCurveBatch, CursorState, CurveEvalRequest, EvalCursor, LayerCurveRequest,
-    evaluate_curve_at, evaluate_curves_batch, evaluate_euler_group_to_quat, evaluate_layers_batch,
-    evaluate_quat_at,
+    BlendMode, CompiledCurveBatch, CursorState, CurveBatchPlan, CurveEvalRequest, EvalCursor,
+    LayerCurveRequest, evaluate_curve_at, evaluate_curves_batch, evaluate_curves_batch_with_plan,
+    evaluate_euler_group_to_quat, evaluate_layers_batch, evaluate_quat_at,
 };
 use crate::id::{DocId, TrackId};
 use crate::model::{
@@ -22,6 +22,11 @@ use crate::model::{
 use crate::time::{Tick, TickRange, TickReal};
 
 use super::{linear, real, t};
+
+#[cfg(feature = "edit")]
+use crate::eval::{evaluate_curves_batch_view, evaluate_curves_batch_view_with_plan};
+#[cfg(feature = "edit")]
+use crate::model::preview::{KeyCollisionPolicy, ReadView};
 
 fn add_curve(doc: &mut TimelineDoc, samples: &[CurveKey]) -> TrackId {
     let mut curve = CurveTrack::default();
@@ -341,9 +346,7 @@ fn prewarmed_compilation_switches_layouts_with_sparse_track_handles() {
 #[cfg(feature = "edit")]
 #[test]
 fn compiled_curve_view_overlays_direct_and_blended_layouts_until_cancelled() {
-    use crate::eval::evaluate_curves_batch_view;
     use crate::id::SessionId;
-    use crate::model::preview::{KeyCollisionPolicy, ReadView};
 
     let mut doc = TimelineDoc::new(DocId(107));
     let raw = add_curve(&mut doc, &[key(0, -1.0), key(8, 3.0), key(16, -2.0)]);
@@ -444,7 +447,6 @@ fn compiled_curve_view_overlays_direct_and_blended_layouts_until_cancelled() {
 fn compiled_layer_view_samples_leased_weight_and_recomputes_solo() {
     use crate::eval::evaluate_curve_at_view;
     use crate::id::SessionId;
-    use crate::model::preview::{KeyCollisionPolicy, ReadView};
 
     let mut doc = TimelineDoc::new(DocId(108));
     let a = constant(&mut doc, -0.0);
@@ -504,7 +506,6 @@ fn compiled_layer_view_samples_leased_weight_and_recomputes_solo() {
 #[test]
 fn compiled_view_validates_batch_and_output_before_explicit_lease() {
     use crate::id::SessionId;
-    use crate::model::preview::{KeyCollisionPolicy, ReadView};
 
     let mut doc = TimelineDoc::new(DocId(109));
     let track = constant(&mut doc, 4.0);
@@ -651,9 +652,8 @@ fn cursor_switches_between_tracks_with_equal_revisions() {
 #[cfg(feature = "edit")]
 #[test]
 fn preview_cursor_switches_views_updates_and_collapsed_keys() {
-    use crate::eval::{evaluate_curve_at_view, evaluate_curves_batch_view};
+    use crate::eval::evaluate_curve_at_view;
     use crate::id::SessionId;
-    use crate::model::preview::{KeyCollisionPolicy, ReadView};
 
     let mut doc = TimelineDoc::new(DocId(1));
     let track = add_curve(&mut doc, &[key(0, 1.0), key(10, 9.0), key(20, 11.0)]);
@@ -776,6 +776,125 @@ proptest! {
         evaluate_curves_batch(&doc, &[first, second], t(0), &[base], None, &mut general).unwrap();
         prop_assert_eq!(fast[0].to_bits(), general[0].to_bits());
         prop_assert_eq!(fast[0].to_bits(), value.to_bits());
+    }
+}
+
+#[test]
+fn full_override_layouts_match_ordered_writes_bit_for_bit() {
+    let mut doc = TimelineDoc::new(DocId(201));
+    let values = [10.0, -0.0, 30.0];
+    let tracks = values.map(|value| constant(&mut doc, value));
+    #[cfg(feature = "edit")]
+    doc.begin_lease(crate::SessionId(1), &tracks, KeyCollisionPolicy::Reject)
+        .unwrap();
+    let mut compiled = CompiledCurveBatch::new();
+    let mut layers = CompiledCurveBatch::new();
+    let mut cases = 0;
+    for width in 1_usize..=3 {
+        let base = [7.0, 8.0, 9.0];
+        for slots in 0..width.pow(3) {
+            for sources in 0..27_usize {
+                let mut expected = base;
+                let requests = [0, 1, 2].map(|i| {
+                    let source = sources / 3_usize.pow(i) % 3;
+                    let slot = slots / width.pow(i) % width;
+                    expected[slot] = values[source];
+                    request(tracks[source], slot, 1.0, BlendMode::Override)
+                });
+                let static_layers =
+                    requests.map(|r| layer(r.track, r.slot, r.weight, None, r.blend));
+                compiled.compile(&doc, &requests, width).unwrap();
+                layers.compile_layers_into(&doc, &static_layers).unwrap();
+                for sentinel in [-777.0, 999.0] {
+                    let check = |mode: &str, run: &mut dyn FnMut(&[f64], &mut [f64])| {
+                        let mut out = [sentinel; 3];
+                        run(&base[..width], &mut out[..width]);
+                        for slot in 0..width {
+                            assert_eq!(
+                                out[slot].to_bits(),
+                                expected[slot].to_bits(),
+                                "{mode}, width={width}, slot={slot}, requests={requests:?}"
+                            );
+                        }
+                    };
+                    check("scalar", &mut |base, out| {
+                        evaluate_curves_batch(&doc, &requests, t(0), base, None, out).unwrap();
+                    });
+                    check("layers", &mut |base, out| {
+                        evaluate_layers_batch(&doc, &static_layers, t(0), base, out).unwrap();
+                    });
+                    #[cfg(feature = "edit")]
+                    check("scalar preview", &mut |base, out| {
+                        evaluate_curves_batch_view(
+                            &doc,
+                            &requests,
+                            ReadView::ActivePreview,
+                            t(0),
+                            base,
+                            None,
+                            out,
+                        )
+                        .unwrap();
+                    });
+                    for (mode, batch) in [
+                        ("compiled", &mut compiled),
+                        ("compiled layers", &mut layers),
+                    ] {
+                        check(mode, &mut |base, out| {
+                            batch.evaluate(&doc, t(0), base, out).unwrap();
+                        });
+                        #[cfg(feature = "edit")]
+                        check(mode, &mut |base, out| {
+                            batch
+                                .evaluate_view(&doc, ReadView::ActivePreview, t(0), base, out)
+                                .unwrap();
+                        });
+                    }
+                }
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 972);
+}
+
+#[test]
+fn override_preserves_endpoints_and_avoids_overflow_in_all_mixers() {
+    use crate::eval::curve_eval::blend_override;
+
+    let mut doc = TimelineDoc::new(DocId(202));
+    let control = constant(&mut doc, 1.0);
+    for (base, value, weight, expected) in [
+        (-1.0e308, 1.0e308, 0.5, 0.0),
+        (1.0e308, -1.0e308, 0.5, 0.0),
+        (-1.0e308, 1.0e308, 1.25, 1.5e308),
+        (-1.0e308, 1.0e308, -0.25, -1.5e308),
+        (0.1, 0.9, 0.3, 0.1 + (0.9 - 0.1) * 0.3),
+        (-0.0, 1.0, 0.0, -0.0),
+        (1.0, -0.0, 1.0, -0.0),
+        (2.0, 5.0, -0.5, 0.5),
+        (2.0, 5.0, 1.5, 6.5),
+    ] {
+        let expected = f64::to_bits(expected);
+        assert_eq!(blend_override(base, value, weight).to_bits(), expected);
+        let track = constant(&mut doc, value);
+        let requests = [request(track, 0, weight, BlendMode::Override)];
+        let mut out = [-777.0];
+        evaluate_curves_batch(&doc, &requests, t(0), &[base], None, &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), expected);
+        let mut compiled = CompiledCurveBatch::new();
+        compiled.compile(&doc, &requests, 1).unwrap();
+        out.fill(999.0);
+        compiled.evaluate(&doc, t(0), &[base], &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), expected);
+        let layers = [layer(track, 0, weight, Some(control), BlendMode::Override)];
+        out.fill(-777.0);
+        evaluate_layers_batch(&doc, &layers, t(0), &[base], &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), expected);
+        compiled.compile_layers_into(&doc, &layers).unwrap();
+        out.fill(999.0);
+        compiled.evaluate(&doc, t(0), &[base], &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), expected);
     }
 }
 
@@ -927,9 +1046,192 @@ fn quaternion_sampling_preserves_keys_and_uses_nonuniform_squad_neighbors() {
 }
 
 #[test]
-fn planned_batch_matches_unsorted_multi_block_eval_and_allocates_zero_bytes() {
-    use super::super::{CurveBatchPlan, evaluate_curves_batch_with_plan};
+fn rejected_plan_rebuild_preserves_the_original_block_ranges() {
+    let mut doc = TimelineDoc::new(DocId(203));
+    let track = constant(&mut doc, 4.0);
+    let requests = [1024, 0].map(|slot| request(track, slot, 1.0, BlendMode::Override));
+    let base = vec![7.0; 1025];
+    let mut out = vec![-777.0; base.len()];
+    let mut plan = CurveBatchPlan::new();
+    plan.build(&requests, base.len()).unwrap();
+    for width in [1025, 1] {
+        let invalid = [
+            requests[1],
+            CurveEvalRequest {
+                slot: width,
+                ..requests[0]
+            },
+        ];
+        assert_eq!(
+            plan.build(&invalid, width),
+            Err(CoreError::InvalidHandle("curve output slot"))
+        );
+        out.fill(-777.0);
+        evaluate_curves_batch_with_plan(&doc, &requests, &plan, t(0), &base, None, &mut out)
+            .unwrap();
+        assert_eq!(out[0], 4.0);
+        assert_eq!(out[1024], 4.0);
+        assert_eq!(&out[1..1024], &base[1..1024]);
+    }
+}
 
+#[test]
+fn cross_block_remaps_preserve_request_order_without_allocating() {
+    for solo in [false, true] {
+        let mut doc = TimelineDoc::new(DocId(204));
+        let first = add_curve(&mut doc, &[key(0, 10.0)]);
+        let last = constant(&mut doc, 20.0);
+        if solo {
+            set_flags(&mut doc, first, TrackFlags::SOLO);
+            set_flags(&mut doc, last, TrackFlags::SOLO);
+        }
+        #[cfg(feature = "edit")]
+        {
+            let lease = doc
+                .begin_lease(crate::SessionId(1), &[first], KeyCollisionPolicy::Reject)
+                .unwrap();
+            doc.update_lease_curve(lease, first, |key| {
+                Ok(CurveKey {
+                    value: 15.0,
+                    ..key.begin
+                })
+            })
+            .unwrap();
+        }
+        let mut requests = [
+            request(first, 1024, 1.0, BlendMode::Override),
+            request(last, 0, 1.0, BlendMode::Override),
+        ];
+        let mut plan = CurveBatchPlan::new();
+        let base = vec![7.0; 1025];
+        let mut out = vec![-777.0; base.len()];
+        plan.build(&requests, base.len()).unwrap();
+        requests[0].slot = 0;
+        // Expected results for the committed key (10) and its preview (15).
+        for (blend, expected) in [
+            (BlendMode::Override, [20.0, 20.0]),
+            (BlendMode::Additive, [30.0, 35.0]),
+        ] {
+            requests[1].blend = blend;
+            assert_no_allocations(|| {
+                evaluate_curves_batch_with_plan(
+                    &doc,
+                    &requests,
+                    &plan,
+                    t(0),
+                    &base,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+            });
+            assert_eq!(out[0], expected[0]);
+            assert_eq!(out[1..], base[1..]);
+            #[cfg(feature = "edit")]
+            {
+                out.fill(999.0);
+                assert_no_allocations(|| {
+                    evaluate_curves_batch_view_with_plan(
+                        &doc,
+                        &requests,
+                        &plan,
+                        ReadView::ActivePreview,
+                        t(0),
+                        &base,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap();
+                });
+                assert_eq!(out[0], expected[1]);
+                assert_eq!(out[1..], base[1..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_errors_follow_request_order_and_leave_output_untouched() {
+    for solo in [false, true] {
+        let mut doc = TimelineDoc::new(DocId(205));
+        let track = constant(&mut doc, 12.0);
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        if solo {
+            set_flags(&mut doc, track, TrackFlags::SOLO);
+        }
+        #[cfg(feature = "edit")]
+        let view = ReadView::Preview(
+            doc.begin_lease(crate::SessionId(1), &[track], KeyCollisionPolicy::Reject)
+                .unwrap(),
+        );
+        let base = vec![7.0; 1025];
+        let mut requests = [1, 1024, 0].map(|slot| request(track, slot, 1.0, BlendMode::Override));
+        let mut plan = CurveBatchPlan::new();
+        plan.build(&requests, base.len()).unwrap();
+        // The last request executes before the second in block order.
+        requests[2].weight = f64::NAN;
+        for (invalid, error) in [
+            (
+                request(group, 1024, 0.0, BlendMode::Override),
+                CoreError::TrackKindMismatch { track: group },
+            ),
+            (
+                request(track, 1025, 1.0, BlendMode::Override),
+                CoreError::InvalidHandle("curve output slot"),
+            ),
+            (
+                requests[1],
+                CoreError::NonFiniteOrOutOfDomain("curve blend weight"),
+            ),
+        ] {
+            requests[1] = invalid;
+            let mut out = vec![-777.0; base.len()];
+            let check = |result, out: &[f64]| {
+                assert_eq!(result, Err(error.clone()));
+                assert!(out.iter().all(|&value| value == -777.0));
+            };
+            check(
+                evaluate_curves_batch(&doc, &requests, t(0), &base, None, &mut out),
+                &out,
+            );
+            check(
+                evaluate_curves_batch_with_plan(
+                    &doc,
+                    &requests,
+                    &plan,
+                    t(0),
+                    &base,
+                    None,
+                    &mut out,
+                ),
+                &out,
+            );
+            #[cfg(feature = "edit")]
+            {
+                check(
+                    evaluate_curves_batch_view(&doc, &requests, view, t(0), &base, None, &mut out),
+                    &out,
+                );
+                check(
+                    evaluate_curves_batch_view_with_plan(
+                        &doc,
+                        &requests,
+                        &plan,
+                        view,
+                        t(0),
+                        &base,
+                        None,
+                        &mut out,
+                    ),
+                    &out,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn planned_batch_matches_unsorted_multi_block_eval_and_allocates_zero_bytes() {
     let mut doc = TimelineDoc::new(DocId(99));
     let tracks = [
         add_curve(&mut doc, &[key(0, 1.0), key(10, 5.0)]),

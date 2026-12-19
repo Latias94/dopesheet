@@ -643,6 +643,57 @@ mod tests {
     }
 
     #[test]
+    fn full_override_layouts_match_scalar_bits_across_shards() {
+        use crate::eval::evaluate_curves_batch;
+
+        let mut doc = TimelineDoc::new(DocId(206));
+        let tracks = [10.0, -0.0, 30.0].map(|value| {
+            let mut curve = CurveTrack::default();
+            curve.set_default_value(value).unwrap();
+            doc.add_track(None, TrackKind::Curve(curve)).unwrap()
+        });
+        let mut sharded = ShardedCurveBatch::new();
+        let mut cases = 0;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for width in 1_usize..=3 {
+                let base = &[7.0, 8.0, 9.0][..width];
+                for slots in 0..width.pow(3) {
+                    for sources in 0..27_usize {
+                        let writes = [0, 1, 2].map(|i| CurveEvalRequest {
+                            track: tracks[sources / 3_usize.pow(i) % 3],
+                            slot: slots / width.pow(i) % width,
+                            weight: 1.0,
+                            blend: BlendMode::Override,
+                        });
+                        // Shards infer their extent. Keep trailing holes in the layout.
+                        let extent = CurveEvalRequest { slot: width - 1, weight: 0.0, ..writes[0] };
+                        let requests = [writes[0], writes[1], writes[2], extent];
+                        let mut expected = [0.0; 3];
+                        evaluate_curves_batch(&doc, &writes, TickReal::ZERO, base, None, &mut expected[..width]).unwrap();
+                        for count in 1..=3 {
+                            sharded.compile_into(&doc, &requests, count).unwrap();
+                            for sentinel in [-777.0, 999.0] {
+                                let mut out = [sentinel; 3];
+                                sharded.evaluate(&doc, TickReal::ZERO, base, &mut out[..width]).unwrap();
+                                for slot in 0..width {
+                                    assert_eq!(out[slot].to_bits(), expected[slot].to_bits(),
+                                        "{count} shards, width={width}, slot={slot}, requests={writes:?}");
+                                }
+                            }
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        });
+        assert_eq!(cases, 972);
+    }
+
+    #[test]
     fn static_curves_match_serial_bits_with_global_solo_and_ordered_writes() {
         let (mut doc, requests, _) = scalar_fixture();
         let mut serial = CompiledCurveBatch::new();

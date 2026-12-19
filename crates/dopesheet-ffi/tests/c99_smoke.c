@@ -117,6 +117,31 @@ static void check_curve_batch(const DsDoc *doc, DsTrackId track, int64_t tick)
     ds_curve_batch_free(batch);
 }
 
+static void check_duplicate_overrides(DsDoc *doc, DsTrackId first, int64_t tick)
+{
+    DsTrackId last;
+    DsCurveBatch *batch = NULL;
+    const double base = 7.0;
+    const double sentinels[] = {-777.0, 999.0};
+    size_t i;
+
+    CHECK(ds_doc_add_curve_track(doc, -0.0, &last) == DS_STATUS_OK);
+    const DsCurveEvalRequest requests[] = {
+        {first, 0, 1.0, DS_CURVE_BLEND_OVERRIDE},
+        {last, 0, 1.0, DS_CURVE_BLEND_OVERRIDE}
+    };
+    CHECK(ds_curve_batch_compile(doc, requests, 2, &batch) == DS_STATUS_OK);
+    for (i = 0; i < 2; ++i) {
+        double out = sentinels[i];
+        double in_place = sentinels[i];
+        CHECK(ds_curve_batch_eval(batch, doc, tick, &base, &out, 1) == DS_STATUS_OK);
+        CHECK(out == 0.0 && signbit(out));
+        CHECK(ds_curve_batch_eval(batch, doc, tick, &in_place, &in_place, 1) == DS_STATUS_OK);
+        CHECK(in_place == 0.0 && signbit(in_place));
+    }
+    ds_curve_batch_free(batch);
+}
+
 static void check_quat_batch(DsDoc *doc, const DsDoc *other, DsTrackId track, int64_t tick)
 {
     const DsQuatEvalRequest request = {track, 1, 0.5, DS_QUAT_BLEND_SLERP};
@@ -192,6 +217,7 @@ int main(void)
     CHECK(ds_eval_quat_at(decoded, quat, start + 10, rotation) == DS_STATUS_OK);
     check_quat(rotation, quarter_turn);
     check_curve_batch(decoded, curve, start + 10);
+    check_duplicate_overrides(decoded, curve, start + 10);
     check_quat_batch(decoded, doc, quat, start + 20);
 
     ds_doc_free(decoded);

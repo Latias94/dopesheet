@@ -549,6 +549,23 @@ pub enum BlendMode {
     Additive,
 }
 
+#[inline]
+#[allow(clippy::float_cmp)] // Exact endpoints preserve the source bits, including signed zero.
+pub(super) fn blend_override(acc: f64, value: f64, weight: f64) -> f64 {
+    if weight == 0.0 {
+        return acc;
+    }
+    if weight == 1.0 {
+        return value;
+    }
+    let diff = value - acc;
+    if diff.is_finite() {
+        acc + diff * weight
+    } else {
+        acc * (1.0 - weight) + value * weight
+    }
+}
+
 /// A weighted scalar writer. Requests for a slot blend in slice order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CurveEvalRequest {
@@ -573,7 +590,7 @@ const BATCH_BLOCK: usize = 1024;
 /// Reusable block-indexed execution plan for repeated [`evaluate_curves_batch_with_plan`] calls
 /// over large or unsorted request slices spanning multiple 1024-slot output blocks.
 ///
-/// Building the plan runs a single `O(R + ceil(M / 1024))` counting pass that groups request
+/// Building the plan validates slots and takes `O(R + ceil(M / 1024))` time to group request
 /// indices by output block while strictly preserving request order within each slot.
 /// Evaluating with a built plan allocates `0 B` on the Rust heap and runs in `O(R + M)`.
 #[derive(Clone, Debug, Default)]
@@ -596,14 +613,16 @@ impl CurveBatchPlan {
     }
 
     /// Rebuilds the block index in place for `requests` targeting `output_len` output slots.
+    /// Invalid slots leave the previous plan intact. A later change in block membership
+    /// falls back to request order until the plan is rebuilt.
     pub fn build(&mut self, requests: &[CurveEvalRequest], output_len: usize) -> Result<()> {
+        if requests.iter().any(|request| request.slot >= output_len) {
+            return Err(CoreError::InvalidHandle("curve output slot"));
+        }
         let blocks = output_len.div_ceil(BATCH_BLOCK);
         self.block_ends.clear();
         self.block_ends.resize(blocks, 0);
         for request in requests {
-            if request.slot >= output_len {
-                return Err(CoreError::InvalidHandle("curve output slot"));
-            }
             self.block_ends[request.slot / BATCH_BLOCK] += 1;
         }
         let mut prefix = 0;
@@ -622,6 +641,16 @@ impl CurveBatchPlan {
         self.request_count = requests.len();
         self.output_len = output_len;
         Ok(())
+    }
+
+    // Within a block, even newly coincident slots retain request order.
+    fn matches_blocks(&self, requests: &[CurveEvalRequest]) -> bool {
+        self.block_ends.len() <= 1
+            || (0..self.block_ends.len()).all(|block| {
+                self.block_indices(block)
+                    .iter()
+                    .all(|&index| requests[index].slot / BATCH_BLOCK == block)
+            })
     }
 
     fn block_indices(&self, block: usize) -> &[usize] {
@@ -662,6 +691,18 @@ struct CompiledLayer {
     effective_weight: f64,
 }
 
+/// How samples reach their destinations. Distinct tracks can target the same slot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WriteLayout {
+    Identity,
+    Direct,
+    Gather,
+    Overwrite,
+    #[default]
+    Blend,
+    Layers,
+}
+
 /// Ownership-first, pre-validated batch evaluator for committed scalar curves.
 ///
 /// Compilation validates handles, kinds, slots and static weights against a
@@ -686,10 +727,8 @@ pub struct CompiledCurveBatch {
     active_writes: usize,
     compiled: bool,
     fixed_output_len: bool,
-    direct_override: bool,
-    direct_identity_slots: bool,
-    all_slots_overridden: bool,
-    all_writes_full_override: bool,
+    layout: WriteLayout,
+    copy_base: bool,
     unique_track_slots: Vec<u32>,
     #[cfg(feature = "edit")]
     track_ids: Vec<TrackId>,
@@ -719,10 +758,8 @@ impl CompiledCurveBatch {
             active_writes: 0,
             compiled: false,
             fixed_output_len: false,
-            direct_override: false,
-            direct_identity_slots: false,
-            all_slots_overridden: false,
-            all_writes_full_override: false,
+            layout: WriteLayout::Blend,
+            copy_base: false,
             unique_track_slots: Vec::new(),
             #[cfg(feature = "edit")]
             track_ids: Vec::new(),
@@ -888,6 +925,8 @@ impl CompiledCurveBatch {
                 effective_weight: 0.0,
             });
         }
+        self.layout = WriteLayout::Layers;
+        self.copy_base = true;
         self.use_interned_track_order();
         self.finish_compile(doc, output_len, false);
         Ok(())
@@ -926,10 +965,6 @@ impl CompiledCurveBatch {
         self.tracks.clear();
 
         self.active_writes = 0;
-        self.direct_override = false;
-        self.direct_identity_slots = false;
-        self.all_slots_overridden = false;
-        self.all_writes_full_override = false;
         Ok(dense_index)
     }
 
@@ -976,7 +1011,7 @@ impl CompiledCurveBatch {
             }
         }
         let solo = doc_has_solo.then_some(solo);
-        let (all_writes_full_override, overridden_first_count) = if dense_index {
+        let (full_overrides, overridden_first_count) = if dense_index {
             self.stage_static_writes::<RESPECT_ANCESTORS, true>(doc, requests, output_len, solo)?
         } else {
             self.stage_static_writes::<RESPECT_ANCESTORS, false>(doc, requests, output_len, solo)?
@@ -984,18 +1019,17 @@ impl CompiledCurveBatch {
 
         let active_count = self.staged_writes.len();
         self.active_writes = active_count;
-        self.all_slots_overridden = overridden_first_count == output_len;
-        self.all_writes_full_override = all_writes_full_override;
-        self.direct_override = all_writes_full_override && active_count == self.tracks.tracks.len();
-        self.direct_identity_slots =
-            self.direct_override && self.all_slots_overridden && active_count == output_len;
-        if self.direct_identity_slots {
+        self.copy_base = overridden_first_count != output_len;
+        let distinct_sources = active_count == self.tracks.tracks.len();
+        if full_overrides && !self.copy_base && distinct_sources && active_count == output_len {
+            self.layout = WriteLayout::Identity;
             // Place each unique track directly in its destination slot's sampling order.
             self.unique_track_slots.resize(output_len, 0);
             for write in &self.staged_writes {
                 self.unique_track_slots[write.slot()] = write.track_idx;
             }
-        } else if all_writes_full_override && self.all_slots_overridden {
+        } else if full_overrides && !self.copy_base {
+            self.layout = WriteLayout::Gather;
             // Every slot's last override determines its value. Keep the sampled
             // tracks shared and gather the final values in output order.
             self.override_tracks.resize(output_len, 0);
@@ -1010,13 +1044,19 @@ impl CompiledCurveBatch {
                 &mut self.block_counts,
                 &mut self.writes,
             );
-            if self.direct_override {
+            if full_overrides && distinct_sources {
+                self.layout = WriteLayout::Direct;
                 for write in &self.writes {
                     self.unique_track_slots.push(write.track_idx);
                     self.direct_slots.push(write.slot_op & SLOT_MASK);
                 }
                 self.writes.clear();
             } else {
+                self.layout = if full_overrides {
+                    WriteLayout::Overwrite
+                } else {
+                    WriteLayout::Blend
+                };
                 self.use_interned_track_order();
             }
         }
@@ -1031,7 +1071,7 @@ impl CompiledCurveBatch {
         output_len: usize,
         solo: Option<bool>,
     ) -> Result<(bool, usize)> {
-        let mut all_writes_full_override = true;
+        let mut full_overrides = true;
         let mut overridden_first_count = 0_usize;
         for request in requests {
             let flags = if solo.is_some() {
@@ -1050,7 +1090,7 @@ impl CompiledCurveBatch {
             }
             let track_idx = self.intern_track(request.track, DENSE_INDEX);
             let op = compiled_op(request.blend, request.weight, false);
-            all_writes_full_override &= op == OP_FULL_OVERRIDE;
+            full_overrides &= op == OP_FULL_OVERRIDE;
             let state = &mut self.slot_init_state[request.slot];
             if *state == 0 {
                 *state = 1;
@@ -1063,7 +1103,7 @@ impl CompiledCurveBatch {
             });
         }
 
-        Ok((all_writes_full_override, overridden_first_count))
+        Ok((full_overrides, overridden_first_count))
     }
 
     fn finish_compile(&mut self, doc: &TimelineDoc, output_len: usize, fixed_output_len: bool) {
@@ -1099,13 +1139,29 @@ impl CompiledCurveBatch {
         out_values: &mut [f64],
     ) -> Result<()> {
         self.validate_evaluation(doc, base_values.len(), out_values.len())?;
-        let (base_values, out_values) = self.split_output(base_values, out_values);
-        if self.modified_tracks.is_empty() && self.layers.is_empty() {
-            self.evaluate_static(doc, time, base_values, out_values);
-            return Ok(());
+        let out = self.prepare_output(base_values, out_values);
+        if self.modified_tracks.is_empty() {
+            match self.layout {
+                WriteLayout::Identity => {
+                    sample_cached_tracks(doc, time, &self.unique_track_slots, &mut self.spans, out);
+                    return Ok(());
+                }
+                WriteLayout::Direct => {
+                    self.sample_direct(doc, time, out);
+                    return Ok(());
+                }
+                _ => sample_cached_tracks(
+                    doc,
+                    time,
+                    &self.unique_track_slots,
+                    &mut self.spans,
+                    &mut self.track_values,
+                ),
+            }
+        } else {
+            self.sample_committed(doc, time);
         }
-        self.sample_committed(doc, time);
-        self.apply_sampled(base_values, out_values)
+        self.apply_sampled(out)
     }
 
     /// Evaluates the selected view with `0 B` heap allocation. Leased tracks are
@@ -1159,8 +1215,8 @@ impl CompiledCurveBatch {
                 }
             };
         }
-        let (base_values, out_values) = self.split_output(base_values, out_values);
-        self.apply_sampled(base_values, out_values)
+        let out = self.prepare_output(base_values, out_values);
+        self.apply_sampled(out)
     }
 
     #[inline]
@@ -1204,101 +1260,31 @@ impl CompiledCurveBatch {
     }
 
     #[inline]
-    fn split_output<'base, 'out>(
-        &self,
-        base: &'base [f64],
-        out: &'out mut [f64],
-    ) -> (&'base [f64], &'out mut [f64]) {
-        if out.len() == self.output_len {
-            return (base, out);
+    fn prepare_output<'out>(&self, base: &[f64], out: &'out mut [f64]) -> &'out mut [f64] {
+        if self.copy_base {
+            out.copy_from_slice(base);
+        } else if out.len() > self.output_len {
+            out[self.output_len..].copy_from_slice(&base[self.output_len..]);
         }
-        let (base, base_tail) = base.split_at(self.output_len);
-        let (out, out_tail) = out.split_at_mut(self.output_len);
-        out_tail.copy_from_slice(base_tail);
-        (base, out)
-    }
-
-    #[inline]
-    fn evaluate_static(
-        &mut self,
-        doc: &TimelineDoc,
-        time: TickReal,
-        base_values: &[f64],
-        out_values: &mut [f64],
-    ) {
-        let floor = time.floor_tick().0;
-        let is_exact_tick = (time.0 as u64) == 0;
-
-        if self.direct_identity_slots {
-            self.sample_direct_identity(doc, time, out_values);
-            return;
-        }
-
-        if self.direct_override {
-            if !self.all_slots_overridden {
-                out_values.copy_from_slice(base_values);
-            }
-            for ((&track_slot, span), &dst_slot) in self
-                .unique_track_slots
-                .iter()
-                .zip(self.spans.iter_mut())
-                .zip(self.direct_slots.iter())
-            {
-                out_values[dst_slot as usize] =
-                    if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
-                        val
-                    } else {
-                        refill_and_sample_slot(doc, track_slot, time, span)
-                    };
-            }
-            return;
-        }
-
-        sample_cached_tracks(
-            doc,
-            time,
-            &self.unique_track_slots,
-            &mut self.spans,
-            &mut self.track_values,
-        );
-
-        if !self.all_slots_overridden {
-            out_values.copy_from_slice(base_values);
-        }
-        self.scatter_static(out_values);
+        &mut out[..self.output_len]
     }
 
     #[inline(never)]
-    fn sample_direct_identity(&mut self, doc: &TimelineDoc, time: TickReal, out: &mut [f64]) {
+    fn sample_direct(&mut self, doc: &TimelineDoc, time: TickReal, out: &mut [f64]) {
         let floor = time.floor_tick().0;
         let is_exact_tick = (time.0 as u64) == 0;
-        for ((&track_slot, span), dst) in self
+        for ((&track_slot, span), &dst_slot) in self
             .unique_track_slots
             .iter()
-            .zip(self.spans.iter_mut())
-            .zip(out.iter_mut())
+            .zip(&mut self.spans)
+            .zip(&self.direct_slots)
         {
-            *dst = if let Some(val) = span.try_sample(time, floor, is_exact_tick) {
-                val
-            } else {
-                refill_and_sample_slot(doc, track_slot, time, span)
-            };
-        }
-    }
-
-    #[inline]
-    fn scatter_static(&self, out_values: &mut [f64]) {
-        let track_values = &self.track_values;
-        if !self.override_tracks.is_empty() {
-            for (dst, &track) in out_values.iter_mut().zip(&self.override_tracks) {
-                *dst = track_values[track as usize];
-            }
-        } else if self.all_writes_full_override {
-            for w in &self.writes {
-                out_values[(w.slot_op & SLOT_MASK) as usize] = track_values[w.track_idx as usize];
-            }
-        } else {
-            scatter_static_blends(&self.writes, track_values, out_values);
+            out[dst_slot as usize] =
+                if let Some(value) = span.try_sample(time, floor, is_exact_tick) {
+                    value
+                } else {
+                    refill_and_sample_slot(doc, track_slot, time, span)
+                };
         }
     }
 
@@ -1338,25 +1324,31 @@ impl CompiledCurveBatch {
         );
     }
 
-    fn apply_sampled(&mut self, base: &[f64], out: &mut [f64]) -> Result<()> {
-        if !self.all_slots_overridden {
-            out.copy_from_slice(base);
-        }
-        if self.direct_identity_slots {
-            out.copy_from_slice(&self.track_values);
-        } else if self.direct_override {
-            for (&slot, &value) in self.direct_slots.iter().zip(&self.track_values) {
-                out[slot as usize] = value;
+    fn apply_sampled(&mut self, out: &mut [f64]) -> Result<()> {
+        let values = &self.track_values;
+        match self.layout {
+            WriteLayout::Identity => out.copy_from_slice(values),
+            WriteLayout::Direct => {
+                for (&slot, &value) in self.direct_slots.iter().zip(values) {
+                    out[slot as usize] = value;
+                }
             }
-        } else if self.layers.is_empty() {
-            self.scatter_static(out);
-        } else {
-            self.apply_layers(out)?;
+            WriteLayout::Gather => {
+                for (dst, &track) in out.iter_mut().zip(&self.override_tracks) {
+                    *dst = values[track as usize];
+                }
+            }
+            WriteLayout::Overwrite => {
+                for write in &self.writes {
+                    out[write.slot()] = values[write.track_idx as usize];
+                }
+            }
+            WriteLayout::Blend => scatter_static_blends(&self.writes, values, out),
+            WriteLayout::Layers => self.apply_layers(out)?,
         }
         Ok(())
     }
 
-    #[allow(clippy::float_cmp)] // Effective unit overrides assign the sample exactly.
     fn apply_layers(&mut self, out: &mut [f64]) -> Result<()> {
         let mut solo = false;
         for layer in &mut self.layers {
@@ -1384,8 +1376,7 @@ impl CompiledCurveBatch {
             let acc = &mut out[write.slot()];
             match write.slot_op & !SLOT_MASK {
                 OP_FULL_OVERRIDE => *acc = value,
-                OP_OVERRIDE_BLEND if weight == 1.0 => *acc = value,
-                OP_OVERRIDE_BLEND => *acc += (value - *acc) * weight,
+                OP_OVERRIDE_BLEND => *acc = blend_override(*acc, value, weight),
                 _ => *acc += value * weight,
             }
         }
@@ -1422,7 +1413,7 @@ fn scatter_static_blends(writes: &[CompiledWrite], track_values: &[f64], out: &m
         let acc = &mut out[slot];
         match op {
             OP_FULL_OVERRIDE => *acc = value,
-            OP_OVERRIDE_BLEND => *acc += (value - *acc) * w.weight,
+            OP_OVERRIDE_BLEND => *acc = blend_override(*acc, value, w.weight),
             _ => *acc += value * w.weight,
         }
     }
@@ -1549,6 +1540,7 @@ fn tile_order_writes(
 /// Base and output slices have the same length. Optional cursors are indexed by
 /// request. Muted and zero-weight requests are inactive. If any active request is
 /// soloed, only soloed requests contribute. Finite weights may extrapolate a blend.
+/// All batch variants validate requests in slice order and leave output untouched on error.
 pub fn evaluate_curves_batch(
     doc: &TimelineDoc,
     requests: &[CurveEvalRequest],
@@ -1565,7 +1557,7 @@ pub fn evaluate_curves_batch(
         cursors,
         out_values,
         |track, entry, curve, cursor| {
-            Ok(ScalarRead::new(doc, track, entry, curve).sample(time, cursor))
+            ScalarRead::new(doc, track, entry, curve).sample(time, cursor)
         },
     )
 }
@@ -1589,7 +1581,7 @@ pub fn evaluate_curves_batch_with_plan(
         cursors,
         out_values,
         |track, entry, curve, cursor| {
-            Ok(ScalarRead::new(doc, track, entry, curve).sample(time, cursor))
+            ScalarRead::new(doc, track, entry, curve).sample(time, cursor)
         },
     )
 }
@@ -1605,10 +1597,6 @@ pub fn evaluate_curves_batch_view(
     cursors: Option<&mut [EvalCursor]>,
     out_values: &mut [f64],
 ) -> Result<()> {
-    if let ReadView::Preview(lease) = view {
-        doc.validate_lease(lease)?;
-    }
-    let has_preview = !matches!(view, ReadView::Committed);
     evaluate_batch(
         doc,
         requests,
@@ -1616,18 +1604,7 @@ pub fn evaluate_curves_batch_view(
         base_values,
         cursors,
         out_values,
-        |track, entry, curve, cursor| {
-            let mut read = ScalarRead::new(doc, track, entry, curve);
-            if has_preview
-                && let ResolvedCurveTrack::Preview(preview) =
-                    doc.resolve_curve_track(track, view)?
-            {
-                read.samples = preview.projected().samples();
-                read.default_value = preview.default_value();
-                read.binding.preview_seq = doc.preview_seq();
-            }
-            Ok(read.sample(time, cursor))
-        },
+        batch_view_sampler(doc, view, time)?,
     )
 }
 
@@ -1644,10 +1621,6 @@ pub fn evaluate_curves_batch_view_with_plan(
     cursors: Option<&mut [EvalCursor]>,
     out_values: &mut [f64],
 ) -> Result<()> {
-    if let ReadView::Preview(lease) = view {
-        doc.validate_lease(lease)?;
-    }
-    let has_preview = !matches!(view, ReadView::Committed);
     evaluate_batch(
         doc,
         requests,
@@ -1655,35 +1628,50 @@ pub fn evaluate_curves_batch_view_with_plan(
         base_values,
         cursors,
         out_values,
-        |track, entry, curve, cursor| {
+        batch_view_sampler(doc, view, time)?,
+    )
+}
+
+#[cfg(feature = "edit")]
+fn batch_view_sampler(
+    doc: &TimelineDoc,
+    view: ReadView,
+    time: TickReal,
+) -> Result<impl Fn(TrackId, &TrackEntry, &CurveTrack, Option<&mut EvalCursor>) -> f64> {
+    if let ReadView::Preview(lease) = view {
+        doc.validate_lease(lease)?;
+    }
+    let has_preview =
+        !matches!(view, ReadView::Committed) && doc.preview().active_lease().is_some();
+    Ok(
+        move |track: TrackId,
+              entry: &TrackEntry,
+              curve: &CurveTrack,
+              cursor: Option<&mut EvalCursor>| {
             let mut read = ScalarRead::new(doc, track, entry, curve);
+            // The shared document borrow keeps the validated lease and curve handles live.
             if has_preview
-                && let ResolvedCurveTrack::Preview(preview) =
-                    doc.resolve_curve_track(track, view)?
+                && let ResolvedCurveTrack::Preview(preview) = doc
+                    .resolve_curve_track(track, ReadView::ActivePreview)
+                    .expect("validated scalar curve")
             {
                 read.samples = preview.projected().samples();
                 read.default_value = preview.default_value();
                 read.binding.preview_seq = doc.preview_seq();
             }
-            Ok(read.sample(time, cursor))
+            read.sample(time, cursor)
         },
     )
 }
 
-#[allow(clippy::float_cmp)] // Only an exact, full override qualifies for direct assignment.
-fn evaluate_batch<'a>(
-    doc: &'a TimelineDoc,
+fn evaluate_batch(
+    doc: &TimelineDoc,
     requests: &[CurveEvalRequest],
     plan: Option<&CurveBatchPlan>,
     base: &[f64],
     mut cursors: Option<&mut [EvalCursor]>,
     out: &mut [f64],
-    mut sample: impl FnMut(
-        TrackId,
-        &'a TrackEntry,
-        &'a CurveTrack,
-        Option<&mut EvalCursor>,
-    ) -> Result<f64>,
+    sample: impl Fn(TrackId, &TrackEntry, &CurveTrack, Option<&mut EvalCursor>) -> f64,
 ) -> Result<()> {
     if base.len() != out.len() {
         return Err(CoreError::InvariantViolation(
@@ -1707,108 +1695,42 @@ fn evaluate_batch<'a>(
             available: cursors.len(),
         });
     }
-    if !doc.has_solo_track() {
-        out.copy_from_slice(base);
-        let mut apply_no_solo =
-            |index: usize, cursors: &mut Option<&mut [EvalCursor]>| -> Result<()> {
-                let request = requests[index];
-                if request.slot >= out.len() {
-                    return Err(CoreError::InvalidHandle("curve output slot"));
-                }
-                if !request.weight.is_finite() {
-                    return Err(CoreError::NonFiniteOrOutOfDomain("curve blend weight"));
-                }
-                let (entry, curve) = scalar_entry(doc, request.track)?;
-                if request.weight == 0.0 || entry.properties().flags.contains(TrackFlags::MUTE) {
-                    return Ok(());
-                }
-                let cursor = cursors.as_deref_mut().map(|slice| &mut slice[index]);
-                let value = sample(request.track, entry, curve, cursor)?;
-                let acc = &mut out[request.slot];
-                match request.blend {
-                    BlendMode::Override if request.weight == 1.0 => *acc = value,
-                    BlendMode::Override => *acc += (value - *acc) * request.weight,
-                    BlendMode::Additive => *acc += value * request.weight,
-                }
-                Ok(())
-            };
-        let result = if let Some(plan) = plan {
-            'blocks: {
-                for block in 0..plan.block_ends.len() {
-                    for &index in plan.block_indices(block) {
-                        if let Err(err) = apply_no_solo(index, &mut cursors) {
-                            break 'blocks Err(err);
-                        }
-                    }
-                }
-                Ok(())
-            }
-        } else {
-            'reqs: {
-                for index in 0..requests.len() {
-                    if let Err(err) = apply_no_solo(index, &mut cursors) {
-                        break 'reqs Err(err);
-                    }
-                }
-                Ok(())
-            }
-        };
-        if let Err(err) = result {
-            out.copy_from_slice(base);
-            return Err(err);
-        }
-        return Ok(());
-    }
-
+    // Validate even inactive writers before block ordering can change error precedence.
     let mut solo = false;
-    for request in requests {
-        if request.slot >= out.len() {
-            return Err(CoreError::InvalidHandle("curve output slot"));
-        }
-        if !request.weight.is_finite() {
-            return Err(CoreError::NonFiniteOrOutOfDomain("curve blend weight"));
-        }
-        let (entry, _) = scalar_entry(doc, request.track)?;
-        let flags = entry.properties().flags;
+    for &request in requests {
+        let flags = validate_curve_request(doc, request, out.len())?;
         solo |= request.weight != 0.0
             && flags.contains(TrackFlags::SOLO)
             && !flags.contains(TrackFlags::MUTE);
     }
-    out.copy_from_slice(base);
 
-    let mut apply = |index: usize, cursors: &mut Option<&mut [EvalCursor]>| -> Result<()> {
+    out.copy_from_slice(base);
+    let mut apply = |index: usize| {
         let request = requests[index];
         if request.weight == 0.0 {
-            return Ok(());
+            return;
         }
-        let entry = doc.track(request.track).expect("validated track");
+        let (entry, curve) = scalar_entry(doc, request.track).expect("validated scalar curve");
         let flags = entry.properties().flags;
         if flags.contains(TrackFlags::MUTE) || (solo && !flags.contains(TrackFlags::SOLO)) {
-            return Ok(());
+            return;
         }
-        let TrackKind::Curve(curve) = entry.kind() else {
-            unreachable!("validated scalar curve track");
-        };
         let cursor = cursors.as_deref_mut().map(|slice| &mut slice[index]);
-        let value = sample(request.track, entry, curve, cursor)?;
+        let value = sample(request.track, entry, curve, cursor);
         let acc = &mut out[request.slot];
         match request.blend {
-            BlendMode::Override if request.weight == 1.0 => *acc = value,
-            BlendMode::Override => *acc += (value - *acc) * request.weight,
+            BlendMode::Override => *acc = blend_override(*acc, value, request.weight),
             BlendMode::Additive => *acc += value * request.weight,
         }
-        Ok(())
     };
 
-    if let Some(plan) = plan {
-        for block in 0..plan.block_ends.len() {
-            for &index in plan.block_indices(block) {
-                apply(index, &mut cursors)?;
-            }
+    if let Some(plan) = plan.filter(|plan| plan.matches_blocks(requests)) {
+        for &index in &plan.order {
+            apply(index);
         }
     } else {
         for index in 0..requests.len() {
-            apply(index, &mut cursors)?;
+            apply(index);
         }
     }
     Ok(())

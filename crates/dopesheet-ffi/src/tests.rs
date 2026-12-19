@@ -80,6 +80,51 @@ fn empty_batches_accept_null_arrays() {
 }
 
 #[test]
+fn duplicate_full_overrides_assign_the_last_track_in_both_buffer_modes() {
+    let doc = ds_doc_new(1);
+    assert!(!doc.is_null());
+    let mut batch = ptr::null_mut();
+    // SAFETY: This test owns both handles. Each buffer is live for the call,
+    // and the in-place call uses the same pointer for input and output.
+    unsafe {
+        let requests = [42.0, -0.0].map(|value| {
+            let mut track = MaybeUninit::uninit();
+            assert_eq!(
+                ds_doc_add_curve_track(doc, value, track.as_mut_ptr()),
+                DS_STATUS_OK
+            );
+            DsCurveEvalRequest {
+                track: track.assume_init(),
+                slot: 0,
+                weight: 1.0,
+                blend: 0,
+            }
+        });
+        assert_eq!(
+            ds_curve_batch_compile(doc, requests.as_ptr(), requests.len(), &mut batch),
+            DS_STATUS_OK
+        );
+        for sentinel in [-777.0, 999.0] {
+            let mut out = sentinel;
+            assert_eq!(
+                ds_curve_batch_eval(batch, doc, 0, &7.0, &mut out, 1),
+                DS_STATUS_OK
+            );
+            assert_eq!(out.to_bits(), (-0.0_f64).to_bits());
+            let mut in_place = sentinel;
+            let values = &raw mut in_place;
+            assert_eq!(
+                ds_curve_batch_eval(batch, doc, 0, values, values, 1),
+                DS_STATUS_OK
+            );
+            assert_eq!(in_place.to_bits(), (-0.0_f64).to_bits());
+        }
+        ds_curve_batch_free(batch);
+        ds_doc_free(doc);
+    }
+}
+
+#[test]
 fn rejected_edits_preserve_the_compiled_publication() {
     let doc = ds_doc_new(1);
     assert!(!doc.is_null());
