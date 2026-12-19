@@ -439,6 +439,24 @@ impl TimelineDoc {
         new_parent: Option<TrackId>,
         insert_before: Option<TrackId>,
     ) -> Result<()> {
+        let (old_parent, old_index, new_index) =
+            self.move_indices(track, new_parent, insert_before)?;
+        if old_parent == new_parent && old_index == new_index {
+            return Ok(());
+        }
+        self.publish(Effects::STRUCTURE)?;
+        self.siblings_mut(old_parent).remove(old_index);
+        self.siblings_mut(new_parent).insert(new_index, track);
+        self.changed_track(track).parent = new_parent;
+        Ok(())
+    }
+
+    fn move_indices(
+        &self,
+        track: TrackId,
+        new_parent: Option<TrackId>,
+        insert_before: Option<TrackId>,
+    ) -> Result<(Option<TrackId>, usize, usize)> {
         let old_parent = self.require_track(track)?.parent;
         self.validate_move_parent(track, new_parent)?;
         if let Some(anchor) = insert_before
@@ -462,14 +480,7 @@ impl TimelineDoc {
         if same_parent && old_index < new_index {
             new_index -= 1;
         }
-        if same_parent && old_index == new_index {
-            return Ok(());
-        }
-        self.publish(Effects::STRUCTURE)?;
-        self.siblings_mut(old_parent).remove(old_index);
-        self.siblings_mut(new_parent).insert(new_index, track);
-        self.changed_track(track).parent = new_parent;
-        Ok(())
+        Ok((old_parent, old_index, new_index))
     }
 
     pub fn set_track_properties(
@@ -1245,4 +1256,51 @@ pub(super) fn validate_timebase(timebase: &Timebase) -> Result<()> {
         TempoPoint::try_new(point.beat, point.bpm, point.curve)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "edit")]
+impl TimelineDoc {
+    pub const fn preview_limits(&self) -> super::preview::PreviewLimits {
+        self.preview.limits()
+    }
+
+    pub fn set_preview_limits(&mut self, limits: super::preview::PreviewLimits) -> Result<()> {
+        self.preview.set_limits(limits)
+    }
+
+    /// Validate the current projection without ending the lease.
+    pub fn prepare_lease(
+        &self,
+        lease: crate::id::LeaseId,
+    ) -> Result<crate::transaction::EditOutcome<crate::transaction::PreparedEdit>> {
+        let delta = self.preview_delta(lease)?;
+        crate::transaction::prepare(
+            self,
+            delta,
+            Some(crate::id::PreviewStamp {
+                lease,
+                preview_seq: self.preview_seq,
+            }),
+        )
+    }
+
+    /// Consume a validated edit at the publication and Live sequence that produced it.
+    pub fn publish_prepared(
+        &mut self,
+        edit: crate::transaction::PreparedEdit,
+    ) -> Result<crate::transaction::EditOutcome<crate::transaction::AppliedDelta>> {
+        crate::transaction::publish(self, edit)
+    }
+
+    pub fn apply_owned(
+        &mut self,
+        delta: crate::transaction::EditDelta,
+    ) -> Result<crate::transaction::EditOutcome<crate::transaction::AppliedDelta>> {
+        match crate::transaction::prepare(self, delta, None)? {
+            crate::transaction::EditOutcome::NoChange => {
+                Ok(crate::transaction::EditOutcome::NoChange)
+            }
+            crate::transaction::EditOutcome::Changed(edit) => self.publish_prepared(edit),
+        }
+    }
 }

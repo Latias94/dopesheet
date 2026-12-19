@@ -1,0 +1,466 @@
+use super::*;
+use crate::model::TrackFlags;
+
+fn publish(doc: &mut TimelineDoc, history: &mut HistoryStack, op: EditOp) -> ChangeSet {
+    let applied = doc
+        .apply_owned(EditDelta::new(doc, vec![op]))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let changes = applied.receipt.changes.clone();
+    history.record(applied, "edit").unwrap();
+    changes
+}
+
+fn jump(doc: &mut TimelineDoc, history: &mut HistoryStack, position: usize) -> Vec<ApplyReceipt> {
+    let stamp = doc.stamp();
+    history.jump_to(doc, stamp, position).unwrap()
+}
+
+#[test]
+fn sparse_scalar_properties_and_hierarchy_round_trip_exactly() {
+    let mut doc = TimelineDoc::new(DocId(190));
+    let track = curve(&mut doc);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut sample = key(10, 0.);
+    sample.pre_value = Some(0.);
+    let id = doc
+        .edit_curve_track(track, |c| c.insert_key(sample))
+        .unwrap();
+    let mut next = sample;
+    next.tangent.in_dt = -0.;
+    next.pre_value = Some(-0.);
+    next.value = -0.;
+    let mut history = HistoryStack::default();
+    let ops = [
+        EditOp::UpdateCurveKey {
+            track,
+            id,
+            key: next,
+        },
+        EditOp::SetCurveDefaultValue { track, value: -0. },
+        EditOp::SetCurveSettings {
+            track,
+            smooth_mode: CurveSmoothMode::ContinuousAccel,
+            pre_extrapolation: Extrapolation::Hold,
+            post_extrapolation: Extrapolation::Linear,
+            cyclic_handles: false,
+        },
+        EditOp::AddCurveModifier {
+            track,
+            modifier: CurveModifier::Stepped {
+                step_ticks: Tick(5),
+                offset_ticks: Tick(0),
+                range: None,
+            },
+        },
+        EditOp::SetTrackProperties {
+            track,
+            properties: TrackProperties {
+                name: "position".into(),
+                ..TrackProperties::default()
+            },
+        },
+        EditOp::SetTrackProperties {
+            track,
+            properties: TrackProperties {
+                name: "position".into(),
+                flags: TrackFlags::SOLO,
+                ..TrackProperties::default()
+            },
+        },
+        EditOp::MoveTrack {
+            track,
+            parent: None,
+            insert_before: None,
+        },
+        EditOp::ReparentTrack {
+            track,
+            parent: Some(group),
+        },
+    ];
+    let changes = ops.map(|op| publish(&mut doc, &mut history, op));
+    assert_eq!(
+        changes[0].tracks[0].mask,
+        TrackChangeMask::KEY_VALUE | TrackChangeMask::TANGENT
+    );
+    assert_eq!(changes[0].tracks[0].before, TimeDamage::Point(Tick(10)));
+    assert_eq!(changes[4].tracks[0].mask, TrackChangeMask::NAME);
+    assert_eq!(changes[5].tracks[0].mask, TrackChangeMask::FLAGS);
+    assert_eq!(changes[6].rows[0].new_index, Some(1));
+    assert_eq!(changes[7].rows[0].new_parent, Some(group));
+    assert!(doc.has_solo_track());
+    let inverse = jump(&mut doc, &mut history, 0);
+    for (receipt, change) in inverse.iter().zip(changes.iter().rev()) {
+        assert_eq!(receipt.changes, change.reversed());
+    }
+    let c = doc.curve_track(track).unwrap();
+    assert!(same_key(c.key(id).unwrap(), sample));
+    assert_eq!(c.default_value().to_bits(), 0);
+    assert_eq!(c.modifiers(), []);
+    assert!(!doc.has_solo_track());
+    assert_eq!(doc.root_tracks(), &[track, group]);
+    jump(&mut doc, &mut history, changes.len());
+    let c = doc.curve_track(track).unwrap();
+    assert!(same_key(c.key(id).unwrap(), next));
+    assert!(c.default_value().is_sign_negative());
+    assert_eq!(c.modifiers().len(), 1);
+    assert_eq!(c.smooth_mode, CurveSmoothMode::ContinuousAccel);
+    assert!(doc.has_solo_track());
+    assert_eq!(doc.track(track).unwrap().parent(), Some(group));
+}
+
+#[test]
+fn signed_zero_identity_and_net_zero_batches_preserve_redo_and_peer_lease() {
+    let mut doc = TimelineDoc::new(DocId(191));
+    let (track, lane) = groups(&mut doc);
+    let clip_id = doc.add_clip(lane, clip(0, 5)).unwrap();
+    let mut sample = key(1, -0.);
+    sample.tangent.in_dv = -0.;
+    sample.pre_value = Some(-0.);
+    let id = doc
+        .edit_curve_track(track, |c| c.insert_key(sample))
+        .unwrap();
+    let mut history = HistoryStack::default();
+    let update = |key| EditOp::UpdateCurveKey { track, id, key };
+    publish(&mut doc, &mut history, update(key(2, 3.)));
+    history.undo(&mut doc).unwrap();
+    let lease = doc
+        .begin_lease(SessionId(9), &[track], KeyCollisionPolicy::Reject)
+        .unwrap();
+    let before = doc.publication_stamp();
+    let mut other = sample;
+    other.tangent.in_dv = 0.;
+    for ops in [
+        vec![update(sample)],
+        vec![update(other), update(sample)],
+        vec![
+            update(sample),
+            EditOp::SetClipFades {
+                clip: clip_id,
+                fades: ClipFades::default(),
+            },
+        ],
+        vec![EditOp::SetCurveDefaultValue { track, value: 0. }],
+        vec![EditOp::SetTimebase {
+            timebase: doc.timebase().clone(),
+        }],
+    ] {
+        assert!(
+            doc.apply_owned(EditDelta::new(&doc, ops))
+                .unwrap()
+                .is_no_change()
+        );
+        assert_eq!(before, doc.publication_stamp());
+        doc.validate_lease(lease).unwrap();
+        assert_eq!(history.redo_len(), 1);
+    }
+    let change = publish(&mut doc, &mut history, update(other));
+    assert_eq!(change.tracks[0].mask, TrackChangeMask::TANGENT);
+    assert_eq!(history.redo_len(), 0);
+    assert!(doc.validate_lease(lease).is_err());
+}
+
+#[test]
+fn quaternion_derivatives_and_discrete_reordering_survive_replay() {
+    let mut doc = TimelineDoc::new(DocId(192));
+    let mut q = QuatTrack::default();
+    let id = q
+        .insert_hermite_key(Tick(1), [1., 2., 3., 4.], [1.; 4], [-0.; 4])
+        .unwrap();
+    q.insert_key(Tick(5), [0., 0., 0., 1.], QuatInterp::Slerp)
+        .unwrap();
+    let original = q.quats()[0].map(f64::to_bits);
+    let track = doc.add_track(None, TrackKind::Quat(q)).unwrap();
+    let mut d = DiscreteTrack::default();
+    let event = d.insert_key(Tick(1), PayloadId(9)).unwrap();
+    d.insert_key(Tick(5), PayloadId(10)).unwrap();
+    let lane = doc.add_track(None, TrackKind::Discrete(d)).unwrap();
+    let mut history = HistoryStack::default();
+    publish(
+        &mut doc,
+        &mut history,
+        EditOp::UpdateQuatHermiteKey {
+            track,
+            id,
+            tick: Tick(8),
+            quat: [3., 4., 5., 6.],
+            interp: QuatInterp::Slerp,
+            in_tangent: [-0.; 4],
+            out_tangent: [2.; 4],
+        },
+    );
+    publish(
+        &mut doc,
+        &mut history,
+        EditOp::UpdateDiscreteKey {
+            track: lane,
+            id: event,
+            tick: Tick(9),
+            payload: PayloadId(42),
+        },
+    );
+    let read = |doc: &TimelineDoc| {
+        let TrackKind::Quat(q) = doc.track(track).unwrap().kind() else {
+            unreachable!()
+        };
+        let TrackKind::Discrete(d) = doc.track(lane).unwrap().kind() else {
+            unreachable!()
+        };
+        let i = q.dense_index(id).unwrap();
+        let j = d.dense_index(event).unwrap();
+        (
+            q.quats()[i].map(f64::to_bits),
+            q.in_tangents()[i].map(f64::to_bits),
+            q.out_tangents()[i].map(f64::to_bits),
+            q.times()[i],
+            d.times()[j],
+            d.payloads()[j],
+        )
+    };
+    let edited = read(&doc);
+    assert_eq!(edited.1, [(-0_f64).to_bits(); 4]);
+    assert_eq!(edited.5, PayloadId(42));
+    for _ in 0..3 {
+        jump(&mut doc, &mut history, 0);
+        assert_eq!(
+            read(&doc),
+            (
+                original,
+                [1_f64.to_bits(); 4],
+                [(-0_f64).to_bits(); 4],
+                Tick(1),
+                Tick(1),
+                PayloadId(9)
+            )
+        );
+        jump(&mut doc, &mut history, 2);
+        assert_eq!(read(&doc), edited);
+    }
+}
+
+#[test]
+fn sparse_markers_media_groups_and_timebase_replay_indices() {
+    let mut doc = TimelineDoc::new(DocId(193));
+    let tracks = [curve(&mut doc), curve(&mut doc)];
+    let lane = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let marker = |t, d, label: &str| {
+        Marker::new(
+            TickRange::try_new(Tick(t), Tick(d)).unwrap(),
+            PayloadId(8),
+            label.into(),
+        )
+    };
+    let id = doc.add_marker(lane, marker(0, 0, "original")).unwrap();
+    let fixed = doc.add_marker(lane, marker(5, 0, "fixed")).unwrap();
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let left = doc.add_clip(track, clip(0, 20)).unwrap();
+    let right = doc.add_clip(track, clip(10, 30)).unwrap();
+    let edge = doc.crossfade(track, left, right).unwrap().id;
+    let fades = ClipFades::from_legacy_durations(Tick(20), Tick(2), Tick(3)).unwrap();
+    let mut source = doc.clip(left).unwrap().clone();
+    source.fades = fades;
+    source.source_in = Tick(4);
+    let base = doc.timebase().clone();
+    let timebase = Timebase {
+        frame_rate: FrameRate::FPS_24,
+        ..base.clone()
+    };
+    let mut history = HistoryStack::default();
+    let changes = [
+        EditOp::ReplaceMarker {
+            track: lane,
+            id,
+            marker: marker(0, 0, "renamed"),
+        },
+        EditOp::ReplaceMarker {
+            track: lane,
+            id,
+            marker: marker(7, 4, "moved"),
+        },
+        EditOp::SetClipFades { clip: left, fades },
+        EditOp::ReplaceClip {
+            track,
+            id: left,
+            clip: source,
+        },
+        EditOp::SetTransitionCurve {
+            id: edge,
+            curve: TransitionCurve::SmoothStep,
+        },
+        EditOp::AddLinkGroup {
+            clips: vec![right, left],
+        },
+        EditOp::AddChannelGroup {
+            group: ChannelGroup::Vec2(tracks),
+        },
+        EditOp::SetTimebase {
+            timebase: timebase.clone(),
+        },
+    ]
+    .map(|op| publish(&mut doc, &mut history, op));
+    assert_eq!(changes[1].tracks[0].before, TimeDamage::Point(Tick(0)));
+    assert_eq!(
+        changes[1].tracks[0].after,
+        TimeDamage::Range(TickRange::try_new(Tick(7), Tick(4)).unwrap())
+    );
+    assert_eq!(changes[4].tracks[0].mask, TrackChangeMask::TRANSITION);
+    assert!(changes[7].timebase_changed);
+    let link = doc.clip(left).unwrap().link_group.unwrap();
+    let channel = ChannelGroupId::from_raw(0, 1);
+    assert!(doc.channel_group(channel).is_some());
+    publish(
+        &mut doc,
+        &mut history,
+        EditOp::ReplaceLinkGroup {
+            id: link,
+            clips: vec![right],
+        },
+    );
+    publish(&mut doc, &mut history, EditOp::RemoveLinkGroup { id: link });
+    publish(
+        &mut doc,
+        &mut history,
+        EditOp::RemoveChannelGroup { id: channel },
+    );
+    for _ in 0..2 {
+        jump(&mut doc, &mut history, 0);
+        assert_eq!(doc.marker(id).unwrap().label, "original");
+        assert_eq!(doc.clip(left).unwrap().source_in, Tick(0));
+        assert_eq!(doc.clip(left).unwrap().fades, ClipFades::default());
+        assert_eq!(
+            doc.transition(edge).unwrap().curve(),
+            TransitionCurve::Linear
+        );
+        assert!(doc.link_group(link).is_none());
+        assert!(doc.channel_group(channel).is_none());
+        assert_eq!(doc.timebase(), &base);
+        jump(&mut doc, &mut history, 8);
+        let TrackKind::Marker(index) = doc.track(lane).unwrap().kind() else {
+            unreachable!()
+        };
+        assert_eq!(index.markers(), &[fixed, id]);
+        assert_eq!(index.max_end(), &[Tick(5), Tick(11)]);
+        assert!(index.has_ranges());
+        assert_eq!(doc.timebase(), &timebase);
+        assert_eq!(doc.clip(left).unwrap().fades, fades);
+        assert_eq!(doc.clip(left).unwrap().source_in, Tick(4));
+        assert_eq!(
+            doc.transition(edge).unwrap().curve(),
+            TransitionCurve::SmoothStep
+        );
+        assert_eq!(doc.link_group(link).unwrap().clips(), &[left, right]);
+        assert_eq!(
+            doc.channel_group(channel),
+            Some(&ChannelGroup::Vec2(tracks))
+        );
+        jump(&mut doc, &mut history, 11);
+        assert!(doc.clip(right).unwrap().link_group.is_none());
+        assert!(doc.channel_group(channel).is_none());
+    }
+}
+
+#[test]
+fn shared_byte_budget_evicts_at_chain_ends_and_releases_storage() {
+    let mut doc = TimelineDoc::new(DocId(194));
+    let track = curve(&mut doc);
+    let mut history = HistoryStack::default();
+    assert_eq!(history.limits(), HistoryLimits::default());
+    for n in 1..=4 {
+        publish(
+            &mut doc,
+            &mut history,
+            EditOp::SetCurveDefaultValue {
+                track,
+                value: f64::from(n),
+            },
+        );
+    }
+    let bytes = history.undo_bytes() / 4;
+    history.undo(&mut doc).unwrap();
+    assert_eq!(history.redo_bytes(), bytes);
+    history.set_limits(HistoryLimits {
+        max_bytes: bytes * 2,
+        ..history.limits()
+    });
+    assert_eq!(history.estimated_bytes(), bytes * 2);
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 1));
+    assert!(!history.over_budget());
+    jump(&mut doc, &mut history, 0);
+    assert_eq!(
+        doc.curve_track(track).unwrap().default_value().to_bits(),
+        2_f64.to_bits()
+    );
+    jump(&mut doc, &mut history, 2);
+    assert_eq!(history.redo_bytes(), 0);
+    history.clear_and_release();
+    assert_eq!(history.current_head(), None);
+    assert_eq!(history.estimated_bytes(), 0);
+    assert_eq!(history.entries(), []);
+}
+
+#[test]
+fn oversized_entries_obey_policy_after_the_entire_jump() {
+    for policy in [
+        OversizedEntryPolicy::KeepNewest,
+        OversizedEntryPolicy::DropAndReset,
+    ] {
+        let mut doc = TimelineDoc::new(DocId(195));
+        let track = curve(&mut doc);
+        let mut history = HistoryStack::with_limits(HistoryLimits {
+            max_bytes: 16 * 1024,
+            oversized_entry: policy,
+            ..HistoryLimits::default()
+        });
+        for n in 1..=3 {
+            publish(
+                &mut doc,
+                &mut history,
+                EditOp::SetCurveDefaultValue {
+                    track,
+                    value: f64::from(n),
+                },
+            );
+        }
+        publish(
+            &mut doc,
+            &mut history,
+            EditOp::SetTrackProperties {
+                track,
+                properties: TrackProperties {
+                    name: "x".repeat(64 * 1024),
+                    ..TrackProperties::default()
+                },
+            },
+        );
+        assert_eq!(history.undo_len(), 4);
+        assert_eq!(jump(&mut doc, &mut history, 0).len(), 4);
+        assert_eq!(doc.curve_track(track).unwrap().default_value().to_bits(), 0);
+        assert!(!history.over_budget());
+        assert_eq!(history.redo_len(), 3);
+        assert!(history.is_current(&doc));
+        history.set_limits(HistoryLimits {
+            max_bytes: 1,
+            ..history.limits()
+        });
+        let keep = policy == OversizedEntryPolicy::KeepNewest;
+        assert_eq!(history.redo_len(), usize::from(keep));
+        assert_eq!(history.over_budget(), keep);
+        publish(
+            &mut doc,
+            &mut history,
+            EditOp::SetCurveDefaultValue { track, value: 7. },
+        );
+        assert_eq!(history.undo_len(), usize::from(keep));
+        assert_eq!(history.redo_bytes(), 0);
+        assert_eq!(history.over_budget(), keep);
+        assert!(history.is_current(&doc));
+    }
+}

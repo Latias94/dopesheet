@@ -4,12 +4,49 @@ use crate::error::{CoreError, Result};
 use crate::id::{DocumentStamp, HistoryHeadId};
 use crate::model::TimelineDoc;
 
-use super::{AppliedDelta, ApplyReceipt, EditDelta, apply_delta};
+use super::{AppliedDelta, ApplyReceipt, EditOp, RestoreEdit, SelectionRemap, receipt};
+use crate::{KeyId, TrackId};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OversizedEntryPolicy {
+    /// Retain a single oversized edit so the most recent action is reversible.
+    #[default]
+    KeepNewest,
+    /// Forget the chain when even the most recent action cannot fit.
+    DropAndReset,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryLimits {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub oversized_entry: OversizedEntryPolicy,
+}
+
+impl Default for HistoryLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 100,
+            max_bytes: 64 * 1024 * 1024,
+            oversized_entry: OversizedEntryPolicy::KeepNewest,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Entry {
-    delta: EditDelta,
+    restore: RestoreEdit,
+    replaced_keys: Vec<(TrackId, KeyId, KeyId)>,
     label: String,
+}
+
+impl Entry {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.label.capacity()
+            + self.restore.heap_bytes()
+            + self.replaced_keys.capacity() * size_of::<(TrackId, KeyId, KeyId)>()
+    }
 }
 
 /// A recorded edit in chronological order. Position zero is the state before the first entry.
@@ -23,33 +60,95 @@ pub struct HistoryEntrySummary<'a> {
 /// Bounded history for one document chain. Recording an edit after undo drops the redo branch.
 #[derive(Debug)]
 pub struct HistoryStack {
-    max_depth: usize,
+    limits: HistoryLimits,
+    undo_bytes: usize,
+    redo_bytes: usize,
     head: Option<DocumentStamp>,
     undo: VecDeque<Entry>,
-    redo: Vec<Entry>,
+    redo: VecDeque<Entry>,
 }
 
 impl Default for HistoryStack {
     fn default() -> Self {
-        Self::new(100)
+        Self::with_limits(HistoryLimits::default())
     }
 }
 
 impl HistoryStack {
     pub const fn new(max_depth: usize) -> Self {
+        Self::with_limits(HistoryLimits {
+            max_entries: max_depth,
+            max_bytes: 64 * 1024 * 1024,
+            oversized_entry: OversizedEntryPolicy::KeepNewest,
+        })
+    }
+
+    pub const fn with_limits(limits: HistoryLimits) -> Self {
         Self {
-            max_depth,
+            limits,
+            undo_bytes: 0,
+            redo_bytes: 0,
             head: None,
             undo: VecDeque::new(),
-            redo: Vec::new(),
+            redo: VecDeque::new(),
         }
     }
 
     /// Drop undo and redo entries and unbind this stack.
     pub fn clear(&mut self) {
+        self.undo_bytes = 0;
+        self.redo_bytes = 0;
         self.head = None;
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// Unbind and release both queue buffers as well as their entries.
+    pub fn clear_and_release(&mut self) {
+        *self = Self::with_limits(self.limits);
+    }
+
+    pub const fn limits(&self) -> HistoryLimits {
+        self.limits
+    }
+
+    pub fn set_limits(&mut self, limits: HistoryLimits) {
+        self.limits = limits;
+        self.evict(false);
+    }
+
+    /// Estimated retained entry storage, excluding unused queue slots and allocator metadata.
+    pub const fn estimated_bytes(&self) -> usize {
+        self.undo_bytes.saturating_add(self.redo_bytes)
+    }
+    pub const fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+    pub const fn redo_bytes(&self) -> usize {
+        self.redo_bytes
+    }
+    pub const fn over_budget(&self) -> bool {
+        self.estimated_bytes() > self.limits.max_bytes
+    }
+
+    // Evict only at the ends of the chain. Keep the most recently replayed
+    // inverse adjacent to the cursor even if it grew during the exchange.
+    fn evict(&mut self, prefer_redo: bool) {
+        while self.undo.len() + self.redo.len() > self.limits.max_entries || self.over_budget() {
+            if self.undo.len() + self.redo.len() == 1
+                && self.limits.max_entries != 0
+                && self.limits.oversized_entry == OversizedEntryPolicy::KeepNewest
+            {
+                break;
+            }
+            if self.undo.len() > self.redo.len()
+                || (prefer_redo && self.undo.len() == self.redo.len())
+            {
+                self.undo_bytes -= self.undo.pop_front().expect("oldest undo").bytes();
+            } else {
+                self.redo_bytes -= self.redo.pop_front().expect("furthest redo").bytes();
+            }
+        }
     }
 
     /// Start a new chain at the current publication.
@@ -72,7 +171,7 @@ impl HistoryStack {
 
     /// Records a publication extending this chain. Explicitly reset after external edits.
     pub fn record(&mut self, applied: AppliedDelta, label: impl Into<String>) -> Result<()> {
-        let AppliedDelta { receipt, delta } = applied;
+        let AppliedDelta { receipt, mut delta } = applied;
         if let Some(head) = self.head {
             head.validate(delta.stamp)?;
         }
@@ -81,16 +180,21 @@ impl HistoryStack {
             ..delta.stamp
         };
         published.validate(receipt.stamp)?;
+        let Some(EditOp::Restore(restore)) = delta.inverse_ops.pop() else {
+            return Err(CoreError::InvariantViolation("missing history restore"));
+        };
         self.head = Some(published);
         self.redo.clear();
-        if self.max_depth != 0 {
-            if self.undo.len() == self.max_depth {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(Entry {
-                delta,
+        self.redo_bytes = 0;
+        if self.limits.max_entries != 0 {
+            let entry = Entry {
+                restore,
                 label: label.into(),
-            });
+                replaced_keys: delta.selection.replaced_keys,
+            };
+            self.undo_bytes += entry.bytes();
+            self.undo.push_back(entry);
+            self.evict(false);
         }
         Ok(())
     }
@@ -100,7 +204,7 @@ impl HistoryStack {
     }
 
     pub fn redo_label(&self) -> Option<&str> {
-        self.redo.last().map(|entry| entry.label.as_str())
+        self.redo.back().map(|entry| entry.label.as_str())
     }
 
     /// Returns the document and publication stamp of the history chain, if bound.
@@ -161,61 +265,63 @@ impl HistoryStack {
         {
             return Err(CoreError::ArithmeticOverflow);
         }
-        let step = if target_position < current {
-            Self::undo
-        } else {
-            Self::redo
-        };
+        let undo = target_position < current;
         let mut receipts = Vec::with_capacity(steps);
         for _ in 0..steps {
-            receipts.push(step(self, doc)?.expect("validated history position"));
+            receipts.push(self.step(doc, undo)?.expect("validated history position"));
         }
+        self.evict(undo);
         Ok(receipts)
     }
 
     pub fn undo(&mut self, doc: &mut TimelineDoc) -> Result<Option<ApplyReceipt>> {
         self.validate(doc)?;
-        let Some(entry) = self.undo.back() else {
-            return Ok(None);
-        };
-        let applied = Self::replay(doc, entry, true)?;
-        self.head = Some(doc.stamp());
-        let mut entry = self.undo.pop_back().expect("replayed undo entry");
-        let AppliedDelta { receipt, delta } = applied;
-        entry.delta.forward_ops = delta.inverse_ops;
-        self.redo.push(entry);
-        Ok(Some(receipt))
+        let result = self.step(doc, true)?;
+        self.evict(true);
+        Ok(result)
     }
 
     pub fn redo(&mut self, doc: &mut TimelineDoc) -> Result<Option<ApplyReceipt>> {
         self.validate(doc)?;
-        let Some(entry) = self.redo.last() else {
-            return Ok(None);
-        };
-        let applied = Self::replay(doc, entry, false)?;
-        self.head = Some(doc.stamp());
-        let mut entry = self.redo.pop().expect("replayed redo entry");
-        entry.delta = applied.delta;
-        self.undo.push_back(entry);
-        Ok(Some(applied.receipt))
+        let result = self.step(doc, false)?;
+        self.evict(false);
+        Ok(result)
     }
 
-    fn replay(doc: &mut TimelineDoc, entry: &Entry, undo: bool) -> Result<AppliedDelta> {
-        let ops = if undo {
-            &entry.delta.inverse_ops
+    fn step(&mut self, doc: &mut TimelineDoc, undo: bool) -> Result<Option<ApplyReceipt>> {
+        let (source, source_bytes, dest, dest_bytes) = if undo {
+            (
+                &mut self.undo,
+                &mut self.undo_bytes,
+                &mut self.redo,
+                &mut self.redo_bytes,
+            )
         } else {
-            &entry.delta.forward_ops
+            (
+                &mut self.redo,
+                &mut self.redo_bytes,
+                &mut self.undo,
+                &mut self.undo_bytes,
+            )
         };
-        let mut delta = EditDelta::new(doc, ops.clone());
-        delta.dirty_tracks.clone_from(&entry.delta.dirty_tracks);
+        let Some(entry) = source.back() else {
+            return Ok(None);
+        };
+        entry.restore.check(doc)?;
+        let before = doc.publication_stamp();
+        let mut entry = source.pop_back().expect("checked history entry");
+        *source_bytes -= entry.bytes();
+        let (inverse, mut changes) = entry.restore.replay(doc);
+        entry.restore = inverse;
         if !undo {
-            delta
-                .selection
-                .replaced_keys
-                .clone_from(&entry.delta.selection.replaced_keys);
+            changes.selection = SelectionRemap {
+                replaced_keys: entry.replaced_keys.clone(),
+                ..SelectionRemap::default()
+            };
         }
-        apply_delta(doc, &delta)?
-            .into_inner()
-            .ok_or(CoreError::InvariantViolation("empty history restore"))
+        self.head = Some(doc.stamp());
+        *dest_bytes += entry.bytes();
+        dest.push_back(entry);
+        Ok(Some(receipt(doc, before, changes)))
     }
 }

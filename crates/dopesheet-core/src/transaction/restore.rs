@@ -37,7 +37,7 @@ type Transitions = (
 
 #[derive(Clone, Debug)]
 enum Tracks {
-    Arena(Arena<TrackId, TrackEntry>),
+    Arena(Arena<TrackId, TrackEntry>, BTreeSet<TrackId>),
     Entries(Vec<(TrackId, TrackEntry)>),
 }
 
@@ -45,7 +45,6 @@ enum Tracks {
 /// Key tracks retain exact `SoA` values, including already-normalized quaternion components.
 #[derive(Clone, Debug)]
 pub(super) struct StatePatch {
-    pub dirty: BTreeSet<TrackId>,
     tracks: Tracks,
     roots: Option<Vec<TrackId>>,
     layer_order: Option<Vec<TrackId>>,
@@ -58,12 +57,8 @@ pub(super) struct StatePatch {
 }
 
 impl StatePatch {
-    pub fn from_track_entries(
-        dirty: BTreeSet<TrackId>,
-        entries: Vec<(TrackId, TrackEntry)>,
-    ) -> Self {
+    pub fn from_track_entries(entries: Vec<(TrackId, TrackEntry)>) -> Self {
         Self {
-            dirty,
             tracks: Tracks::Entries(entries),
             roots: None,
             layer_order: None,
@@ -76,19 +71,18 @@ impl StatePatch {
         }
     }
 
-    pub fn from_staged(mut doc: TimelineDoc, changes: Changes, dirty: BTreeSet<TrackId>) -> Self {
+    pub fn from_staged(mut doc: TimelineDoc, changes: Changes, owned: &BTreeSet<TrackId>) -> Self {
         let tracks = if changes.track_arena {
-            Tracks::Arena((doc.tracks, doc.vacancies.tracks))
+            Tracks::Arena((doc.tracks, doc.vacancies.tracks), owned.clone())
         } else {
             Tracks::Entries(
-                dirty
+                owned
                     .iter()
                     .filter_map(|&id| doc.tracks.remove(id).map(|entry| (id, entry)))
                     .collect(),
             )
         };
         Self {
-            dirty,
             tracks,
             layer_order: changes.track_arena.then_some(doc.explicit_layer_order),
             roots: changes.roots.then_some(doc.root_tracks),
@@ -113,11 +107,16 @@ impl StatePatch {
         }
     }
 
-    pub fn exchange(mut self, doc: &mut TimelineDoc) -> Self {
+    fn exchange(&mut self, doc: &mut TimelineDoc) {
         match &mut self.tracks {
-            Tracks::Arena(arena) => {
+            Tracks::Arena(arena, owned) => {
                 for (id, entry) in arena.0.iter_mut() {
-                    if let Some(current) = doc.tracks.get(id) {
+                    if let Some(current) = doc.tracks.get_mut(id) {
+                        if !owned.contains(&id) {
+                            mem::swap(&mut current.kind, &mut entry.kind);
+                            entry.revision = current.revision;
+                            continue;
+                        }
                         entry.revision = current.revision;
                         sync_track_key_high_water(entry, current);
                     }
@@ -174,7 +173,6 @@ impl StatePatch {
         if let Some(timebase) = &mut self.timebase {
             mem::swap(timebase, &mut doc.timebase);
         }
-        self
     }
 }
 
@@ -212,4 +210,425 @@ fn swap_arena<K: SlotKey, T>(
     mem::swap(&mut patch.0, arena);
     mem::swap(&mut patch.1, vacancies);
     arena.sync_high_water_from(&patch.0);
+}
+
+use crate::Tick;
+use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation, QuatInterp};
+use crate::id::{KeyId, PayloadId};
+use crate::model::{CurveKey, TrackKind, TrackProperties, TransitionEnvelope};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Settings {
+    pub smooth: CurveSmoothMode,
+    pub pre: Extrapolation,
+    pub post: Extrapolation,
+    pub cyclic: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct QuatPoint {
+    pub tick: Tick,
+    pub quat: [f64; 4],
+    pub interp: QuatInterp,
+    pub derivatives: Option<[[f64; 4]; 2]>,
+}
+
+impl QuatPoint {
+    pub fn read(track: &crate::model::QuatTrack, i: usize) -> Self {
+        Self {
+            tick: track.times[i],
+            quat: track.quats[i],
+            interp: track.interps[i],
+            derivatives: track
+                .in_tangents
+                .get(i)
+                .map(|&v| [v, track.out_tangents[i]]),
+        }
+    }
+
+    fn exchange(&mut self, track: &mut crate::model::QuatTrack, id: KeyId) {
+        let i = track.dense_index(id).expect("validated key");
+        let old = Self::read(track, i);
+        let to = crate::model::update_index(&track.times, i, self.tick).expect("validated time");
+        if i == to {
+            track.times[i] = self.tick;
+            track.quats[i] = self.quat;
+            track.interps[i] = self.interp;
+        } else {
+            track.times.remove(i);
+            track.quats.remove(i);
+            track.interps.remove(i);
+            track.times.insert(to, self.tick);
+            track.quats.insert(to, self.quat);
+            track.interps.insert(to, self.interp);
+            track.keys.move_key(id, i, to);
+        }
+        if let Some([incoming, outgoing]) = self.derivatives {
+            if track.in_tangents.is_empty() {
+                track.in_tangents.resize(track.times.len(), [0.; 4]);
+                track.out_tangents.resize(track.times.len(), [0.; 4]);
+            }
+            if i == to {
+                track.in_tangents[i] = incoming;
+                track.out_tangents[i] = outgoing;
+            } else {
+                track.in_tangents.remove(i);
+                track.out_tangents.remove(i);
+                track.in_tangents.insert(to, incoming);
+                track.out_tangents.insert(to, outgoing);
+            }
+        } else {
+            track.in_tangents.clear();
+            track.out_tangents.clear();
+        }
+        *self = old;
+    }
+}
+
+/// Each record holds the values to install. Exchange turns it into the inverse.
+#[derive(Clone, Debug)]
+pub(super) enum RestoreBatch {
+    CurvePoints(TrackId, Vec<(usize, CurveKey)>),
+    CurveSettings(TrackId, Settings),
+    CurveDefault(TrackId, f64),
+    ModifierSplice(TrackId, usize, usize, Vec<CurveModifier>),
+    QuatPoints(TrackId, KeyId, QuatPoint),
+    DiscretePoints(TrackId, KeyId, Tick, PayloadId),
+    TrackProperties(TrackId, TrackProperties),
+    TrackFlags(TrackId, TrackFlags),
+    SiblingMove(Option<TrackId>, usize, usize),
+    Reparent(TrackId, Option<TrackId>, usize, Option<TrackId>, usize),
+    MarkerValue(Marker),
+    MarkerPlacement(TrackId, Marker),
+    ClipFields(Clip),
+    ClipSource(Clip),
+    TransitionValue(TransitionId, TransitionEnvelope),
+    LinkMembership(LinkGroupId, Option<LinkGroup>),
+    ChannelGroupSlot(ChannelGroupId, Option<ChannelGroup>),
+    TimebaseSwap(Timebase),
+    Snapshot(alloc::boxed::Box<StatePatch>),
+}
+
+fn swap_slot<K: SlotKey, T>(
+    arena: &mut SlotArena<K, T>,
+    vacancies: &mut Vacancies<K>,
+    id: K,
+    value: &mut Option<T>,
+) {
+    if let Some(current) = arena.get_mut(id)
+        && let Some(next) = value
+    {
+        mem::swap(current, next);
+    } else if let Some(next) = value.take() {
+        if let Some(i) = vacancies
+            .0
+            .iter()
+            .position(|&k| k.into_raw_slot().index == id.into_raw_slot().index)
+        {
+            vacancies.0.remove(i);
+        }
+        assert!(arena.insert_at(id, next));
+    } else {
+        *value = vacancies.remove(arena, id);
+    }
+}
+
+fn entry(doc: &mut TimelineDoc, id: TrackId) -> &mut TrackEntry {
+    doc.tracks.get_mut(id).expect("validated restore track")
+}
+
+fn curve(doc: &mut TimelineDoc, id: TrackId) -> &mut crate::model::CurveTrack {
+    let TrackKind::Curve(c) = &mut entry(doc, id).kind else {
+        unreachable!("validated scalar track")
+    };
+    c
+}
+
+impl RestoreBatch {
+    pub fn exchange(&mut self, doc: &mut TimelineDoc) {
+        match self {
+            Self::Snapshot(patch) => patch.exchange(doc),
+            Self::CurvePoints(track, points) => {
+                let c = curve(doc, *track);
+                for (index, key) in points {
+                    let i = *index;
+                    mem::swap(&mut c.times[i], &mut key.tick);
+                    mem::swap(&mut c.values[i], &mut key.value);
+                    mem::swap(&mut c.tangents[i], &mut key.tangent);
+                    if let Some(v) = &mut key.pre_value {
+                        let id = c.keys.dense_to_key[i];
+                        let j = c
+                            .pre_values
+                            .binary_search_by_key(&id, |p| p.0)
+                            .expect("stable incoming value");
+                        mem::swap(v, &mut c.pre_values[j].1);
+                    }
+                    c.envelope.invalidate_spans(i.saturating_sub(1), i);
+                }
+            }
+            Self::CurveDefault(track, value) => {
+                mem::swap(&mut curve(doc, *track).default_value, value);
+            }
+            Self::CurveSettings(track, settings) => {
+                let c = curve(doc, *track);
+                mem::swap(&mut c.smooth_mode, &mut settings.smooth);
+                mem::swap(&mut c.pre_extrapolation, &mut settings.pre);
+                mem::swap(&mut c.post_extrapolation, &mut settings.post);
+                mem::swap(&mut c.cyclic_handles, &mut settings.cyclic);
+            }
+            Self::ModifierSplice(track, index, len, values) => {
+                let modifiers = &mut curve(doc, *track).modifiers;
+                let end = *index + *len;
+                *len = values.len();
+                *values = modifiers.splice(*index..end, mem::take(values)).collect();
+            }
+            Self::QuatPoints(track, id, key) => {
+                let TrackKind::Quat(q) = &mut entry(doc, *track).kind else {
+                    unreachable!()
+                };
+                key.exchange(q, *id);
+            }
+            Self::DiscretePoints(track, id, tick, payload) => {
+                let TrackKind::Discrete(d) = &mut entry(doc, *track).kind else {
+                    unreachable!()
+                };
+                let i = d.dense_index(*id).expect("validated key");
+                let old = (d.times[i], d.payloads[i]);
+                d.update_key(*id, *tick, *payload)
+                    .expect("validated discrete key");
+                (*tick, *payload) = old;
+            }
+            Self::TrackFlags(track, _) | Self::TrackProperties(track, _) => {
+                let props = &mut entry(doc, *track).properties;
+                let old = props.flags.contains(TrackFlags::SOLO);
+                match self {
+                    Self::TrackProperties(_, p) => mem::swap(props, p),
+                    Self::TrackFlags(_, flags) => mem::swap(&mut props.flags, flags),
+                    _ => unreachable!(),
+                }
+                let new = props.flags.contains(TrackFlags::SOLO);
+                doc.solo_track_count = doc.solo_track_count - u32::from(old) + u32::from(new);
+            }
+            Self::SiblingMove(parent, from, to) => {
+                let siblings = doc.siblings_mut(*parent);
+                let id = siblings.remove(*from);
+                siblings.insert(*to, id);
+                mem::swap(from, to);
+            }
+            Self::Reparent(id, old, from, new, to) => {
+                doc.siblings_mut(*old).remove(*from);
+                doc.siblings_mut(*new).insert(*to, *id);
+                entry(doc, *id).parent = *new;
+                mem::swap(old, new);
+                mem::swap(from, to);
+            }
+            Self::MarkerValue(marker) => {
+                mem::swap(doc.markers.get_mut(marker.id).expect("live marker"), marker);
+            }
+            Self::MarkerPlacement(track, marker) => {
+                let id = marker.id;
+                mem::swap(doc.markers.get_mut(id).expect("live marker"), marker);
+                let TrackKind::Marker(index) =
+                    &mut doc.tracks.get_mut(*track).expect("live track").kind
+                else {
+                    unreachable!()
+                };
+                let range = |key: MarkerId| doc.markers.get(key).expect("live marker").range;
+                index.markers.retain(|&k| k != id);
+                let pos = index
+                    .markers
+                    .partition_point(|&k| (range(k).start(), k) < (range(id).start(), id));
+                index.markers.insert(pos, id);
+                let mut end = Tick::MIN;
+                index.has_ranges = false;
+                for (&key, bound) in index.markers.iter().zip(&mut index.max_end) {
+                    let r = range(key);
+                    end = end.max(r.end());
+                    *bound = end;
+                    index.has_ranges |= !r.is_empty();
+                }
+            }
+            Self::ClipFields(clip) | Self::ClipSource(clip) => {
+                let old = doc.require_clip(clip.id).expect("live clip").clone();
+                if old.time_warp != clip.time_warp || old.link_group != clip.link_group {
+                    doc.update_clip_refs(Some(&old), Some(clip));
+                }
+                mem::swap(doc.clips.get_mut(clip.id).expect("live clip"), clip);
+            }
+            Self::TransitionValue(id, envelope) => mem::swap(
+                &mut doc.transitions.get_mut(*id).expect("live edge").envelope,
+                envelope,
+            ),
+            Self::LinkMembership(id, group) => {
+                if let Some(old) = doc.link_groups.get(*id) {
+                    for &clip in &old.clips {
+                        doc.clips.get_mut(clip).expect("member").link_group = None;
+                    }
+                }
+                if let Some(new) = group.as_ref() {
+                    for &clip in &new.clips {
+                        doc.clips.get_mut(clip).expect("member").link_group = Some(*id);
+                    }
+                }
+                swap_slot(
+                    &mut doc.link_groups,
+                    &mut doc.vacancies.link_groups,
+                    *id,
+                    group,
+                );
+            }
+            Self::ChannelGroupSlot(id, group) => swap_slot(
+                &mut doc.channel_groups,
+                &mut doc.vacancies.channel_groups,
+                *id,
+                group,
+            ),
+            Self::TimebaseSwap(timebase) => mem::swap(&mut doc.timebase, timebase),
+        }
+    }
+}
+
+/// Owned heap storage only. Private arena and tree buffers are estimated
+/// from their logical slot counts, including vacancies and secondary indices.
+pub(super) trait HeapFootprint {
+    fn heap_bytes(&self) -> usize;
+}
+
+impl<T> HeapFootprint for Vec<T> {
+    fn heap_bytes(&self) -> usize {
+        self.capacity() * size_of::<T>()
+    }
+}
+
+impl<K: SlotKey, T> HeapFootprint for SlotArena<K, T> {
+    fn heap_bytes(&self) -> usize {
+        self.slot_count() * size_of::<(u32, u32, Option<T>)>()
+            + self.free_count() * size_of::<u32>()
+    }
+}
+
+impl<K: SlotKey, T> HeapFootprint for Arena<K, T> {
+    fn heap_bytes(&self) -> usize {
+        self.0.heap_bytes() + self.1.0.heap_bytes()
+    }
+}
+
+impl HeapFootprint for crate::model::arena::KeyIndex {
+    fn heap_bytes(&self) -> usize {
+        self.dense_to_key.heap_bytes() + self.key_slots.heap_bytes() + self.vacancies.0.heap_bytes()
+    }
+}
+
+impl HeapFootprint for TrackEntry {
+    fn heap_bytes(&self) -> usize {
+        self.properties.name.capacity()
+            + self.children.heap_bytes()
+            + match &self.kind {
+                TrackKind::Group => 0,
+                TrackKind::Curve(c) => {
+                    c.keys.heap_bytes()
+                        + c.times.heap_bytes()
+                        + c.values.heap_bytes()
+                        + c.tangents.heap_bytes()
+                        + c.pre_values.heap_bytes()
+                        + c.modifiers.heap_bytes()
+                }
+                TrackKind::Quat(q) => {
+                    q.keys.heap_bytes()
+                        + q.times.heap_bytes()
+                        + q.quats.heap_bytes()
+                        + q.interps.heap_bytes()
+                        + q.in_tangents.heap_bytes()
+                        + q.out_tangents.heap_bytes()
+                }
+                TrackKind::Discrete(d) => {
+                    d.keys.heap_bytes() + d.times.heap_bytes() + d.payloads.heap_bytes()
+                }
+                TrackKind::Clip(c) => {
+                    c.clips.heap_bytes()
+                        + c.starts.heap_bytes()
+                        + c.ends.heap_bytes()
+                        + c.max_end.heap_bytes()
+                }
+                TrackKind::Marker(m) => m.markers.heap_bytes() + m.max_end.heap_bytes(),
+            }
+    }
+}
+
+impl HeapFootprint for Timebase {
+    fn heap_bytes(&self) -> usize {
+        // Tempo segments and meter prefixes are built once per authored point.
+        let tempo = self.tempo_map.points();
+        let meter = self.time_sig_map.changes();
+        size_of_val(tempo)
+            + tempo.len() * size_of::<(crate::TickReal, Option<[f64; 3]>)>()
+            + size_of_val(meter)
+            + meter.len()
+                * (size_of::<(i128, i128)>() + size_of::<f64>() + size_of::<(i128, f64)>())
+    }
+}
+
+impl HeapFootprint for StatePatch {
+    fn heap_bytes(&self) -> usize {
+        let mut bytes = match &self.tracks {
+            Tracks::Entries(entries) => {
+                entries.heap_bytes() + entries.iter().map(|(_, e)| e.heap_bytes()).sum::<usize>()
+            }
+            Tracks::Arena(arena, owned) => {
+                arena.heap_bytes()
+                    + owned.len() * size_of::<TrackId>()
+                    + arena.0.iter().map(|(_, e)| e.heap_bytes()).sum::<usize>()
+            }
+        };
+        for ids in [&self.roots, &self.layer_order].into_iter().flatten() {
+            bytes += ids.heap_bytes();
+        }
+        if let Some(((arena, owners), dependents)) = &self.clips {
+            bytes += arena.heap_bytes()
+                + owners.heap_bytes()
+                + dependents.len() * size_of::<(TrackId, BTreeSet<ClipId>)>()
+                + dependents
+                    .values()
+                    .map(|ids| ids.len() * size_of::<ClipId>())
+                    .sum::<usize>();
+        }
+        if let Some((arena, owners)) = &self.markers {
+            bytes += arena.heap_bytes()
+                + owners.heap_bytes()
+                + arena
+                    .0
+                    .iter()
+                    .map(|(_, m)| m.label.capacity())
+                    .sum::<usize>();
+        }
+        if let Some((arena, pairs)) = &self.transitions {
+            bytes += arena.heap_bytes() + pairs.len() * size_of::<(TransitionPair, TransitionId)>();
+        }
+        if let Some(arena) = &self.links {
+            bytes += arena.heap_bytes()
+                + arena
+                    .0
+                    .iter()
+                    .map(|(_, g)| g.clips.heap_bytes())
+                    .sum::<usize>();
+        }
+        bytes
+            + self.channels.as_ref().map_or(0, HeapFootprint::heap_bytes)
+            + self.timebase.as_ref().map_or(0, HeapFootprint::heap_bytes)
+    }
+}
+
+impl HeapFootprint for RestoreBatch {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::CurvePoints(_, points) => points.heap_bytes(),
+            Self::ModifierSplice(_, _, _, values) => values.heap_bytes(),
+            Self::TrackProperties(_, properties) => properties.name.capacity(),
+            Self::MarkerValue(marker) | Self::MarkerPlacement(_, marker) => marker.label.capacity(),
+            Self::LinkMembership(_, Some(group)) => group.clips.heap_bytes(),
+            Self::TimebaseSwap(timebase) => timebase.heap_bytes(),
+            Self::Snapshot(state) => size_of::<StatePatch>() + state.heap_bytes(),
+            _ => 0,
+        }
+    }
 }
