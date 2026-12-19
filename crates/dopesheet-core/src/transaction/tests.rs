@@ -1229,9 +1229,20 @@ fn directed_transition_and_clip_fades_validate_atomically_and_restore() {
         (0.25, 0.75)
     );
     #[cfg(feature = "binary")]
-    assert!(crate::binary::encode_doc(&doc).is_err());
+    {
+        let bytes = crate::binary::encode_doc(&doc).unwrap();
+        let decoded = crate::binary::decode_doc(&bytes).unwrap();
+        assert_eq!(decoded.clip(a).unwrap().fades, fades);
+        assert_eq!(decoded.transition(edge.id).unwrap().envelope, envelope);
+        assert!(crate::binary::encode_doc_v1_compatible(&doc).is_err());
+    }
     #[cfg(feature = "serde")]
-    assert!(serde_json::to_string(&doc).is_err());
+    {
+        let json = serde_json::to_string(&doc).unwrap();
+        let decoded: TimelineDoc = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.clip(a).unwrap().fades, fades);
+        assert_eq!(decoded.transition(edge.id).unwrap().envelope, envelope);
+    }
     let inverse = EditDelta::new(&doc, applied.into_delta().inverse_ops);
     apply_delta(&mut doc, &inverse).unwrap();
     assert_eq!(doc.clip(a).unwrap().fades, ClipFades::none());

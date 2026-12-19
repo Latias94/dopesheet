@@ -444,7 +444,7 @@ fn legacy_transition_refits_when_the_overlap_changes() {
     let restored = TimelineDoc::try_from(dto::TimelineDocDto::from(&doc)).unwrap();
     assert_eq!(
         restored.layer_order_policy(),
-        LayerOrderPolicy::LegacySlotOrder
+        LayerOrderPolicy::TrackTreePreorder
     );
     assert_eq!(restored.clip(a).unwrap().fades, doc.clip(a).unwrap().fades);
     assert_eq!(restored.transition(id).unwrap().envelope, expected);
@@ -454,20 +454,37 @@ fn legacy_transition_refits_when_the_overlap_changes() {
         let decoded = crate::binary::decode_doc(&bytes).unwrap();
         assert_eq!(
             decoded.layer_order_policy(),
-            LayerOrderPolicy::LegacySlotOrder
+            LayerOrderPolicy::TrackTreePreorder
         );
         assert_eq!(crate::binary::encode_doc(&decoded).unwrap(), bytes);
+
+        let mut legacy_doc = doc.clone();
+        legacy_doc
+            .set_layer_order_policy(LayerOrderPolicy::LegacySlotOrder)
+            .unwrap();
+        let v1_bytes = crate::binary::encode_doc_v1_compatible(&legacy_doc).unwrap();
+        let v1_decoded = crate::binary::decode_doc(&v1_bytes).unwrap();
+        assert_eq!(
+            v1_decoded.layer_order_policy(),
+            LayerOrderPolicy::LegacySlotOrder
+        );
+        assert_eq!(
+            v1_decoded.clip(a).unwrap().fades,
+            doc.clip(a).unwrap().fades
+        );
+        assert_eq!(v1_decoded.transition(id).unwrap().envelope, expected);
     }
     #[cfg(feature = "serde")]
     {
         let json = serde_json::to_string(&doc).unwrap();
-        assert!(json.contains("\"fade_in\":10"));
-        assert!(!json.contains("\"fades\""));
+        assert!(json.contains("\"schema_version\":2"));
         let decoded: TimelineDoc = serde_json::from_str(&json).unwrap();
         assert_eq!(
             decoded.layer_order_policy(),
-            LayerOrderPolicy::LegacySlotOrder
+            LayerOrderPolicy::TrackTreePreorder
         );
+        assert_eq!(decoded.clip(a).unwrap().fades, doc.clip(a).unwrap().fades);
+        assert_eq!(decoded.transition(id).unwrap().envelope, expected);
         assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
     }
 }
