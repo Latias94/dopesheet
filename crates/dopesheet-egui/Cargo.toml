@@ -21,7 +21,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [dependencies]
-dopesheet = { version = "0.2.0", path = "../dopesheet", features = ["edit", "std"] }
+dopesheet = { version = "0.3.0", path = "../dopesheet", features = ["edit", "std"] }
 egui = "0.38"
 
 [dev-dependencies]

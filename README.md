@@ -4,7 +4,7 @@
 
 - **Renderer-agnostic kernel** (`dopesheet-core`): zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
 - **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event sampling, adaptive rulers, live drag previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
-- **Verified for production**: 357+ tests across 7 crates, 161 Criterion benchmarks, 1M-key & 10k-step soak suites, **4.67M** ASan `cargo-fuzz` executions across 5 targets, and Miri Tree-Borrows verification on the C99 FFI boundary.
+- **Verified for production**: 433+ tests across 7 crates, 162 Criterion benchmarks, 1M-key & 10k-step soak suites, **4.67M** ASan `cargo-fuzz` executions across 5 targets, and Miri Tree-Borrows verification on the C99 FFI boundary.
 
 ---
 
@@ -86,7 +86,7 @@ flowchart TB
 
 ```toml
 [dependencies]
-dopesheet-core = { version = "0.2", default-features = false, features = ["eval", "binary"] }
+dopesheet-core = { version = "0.3", default-features = false, features = ["eval", "binary"] }
 ```
 
 ```rust
@@ -132,7 +132,7 @@ assert!((out[0] - 5.0).abs() < 1e-12);
 
 ```toml
 [dependencies]
-dopesheet = { version = "0.2", features = ["edit", "binary", "gltf", "otio", "parallel"] }
+dopesheet = { version = "0.3", features = ["edit", "binary", "gltf", "otio", "parallel"] }
 ```
 
 ```rust
