@@ -461,3 +461,72 @@ fn hundred_thousand_keys_live_publish_record_and_reuse() {
     assert!(moves.bytes_total < 64 * 1024, "{moves:?}");
     assert_eq!(doc.root_tracks(), &[sibling, track]);
 }
+
+#[test]
+fn reordered_vector_keys_repair_the_old_gap_without_allocating() {
+    let mut doc = TimelineDoc::new(DocId(181));
+    let mut curve = CurveTrack::default();
+    let ids = [0, 10, 20, 30, 40].map(|t| {
+        let mut point = key(t, t as f64);
+        point.tangent.tangent_mode = crate::curve::TangentMode::Vector;
+        curve.insert_key(point).unwrap()
+    });
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let lease = doc
+        .begin_local_lease(
+            SessionId(1),
+            &[(track, vec![ids[1]])],
+            LocalEditIntent {
+                recalculate_tangents: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for tick in [35, 30] {
+        let alloc = allocation_counter::measure(|| {
+            doc.update_local_lease(lease, |_, k| {
+                Ok(CurveKey {
+                    tick: Tick(tick),
+                    ..k.begin
+                })
+            })
+            .unwrap();
+        });
+        assert_eq!(alloc.bytes_total, 0);
+        let keys = active(&doc, track).gesture_keys();
+        assert!((keys[0].current.tangent.out_dt - 20.0 / 3.0).abs() < 1e-12);
+        assert!((keys[2].current.tangent.in_dt + 20.0 / 3.0).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn preview_revision_follows_every_capture_and_breakdown_publication() {
+    let (mut doc, track) = fixture([0, 10, 20].into_iter());
+    let id = doc.curve_track(track).unwrap().dense_to_key()[1];
+    let check =
+        |doc: &TimelineDoc| assert_eq!(active(doc, track).track_preview_rev(), doc.preview_seq());
+    for _ in 0..2 {
+        let lease = doc
+            .begin_local_lease(
+                SessionId(1),
+                &[(track, vec![id])],
+                LocalEditIntent::default(),
+            )
+            .unwrap();
+        check(&doc);
+        doc.cancel_lease(lease).unwrap();
+    }
+    let lease = doc
+        .begin_lease(SessionId(1), &[track], KeyCollisionPolicy::Reject)
+        .unwrap();
+    check(&doc);
+    doc.cancel_lease(lease).unwrap();
+    let lease = doc
+        .begin_breakdown_lease(SessionId(1), &[track], Tick(10), None)
+        .unwrap();
+    check(&doc);
+    for factor in [0.25, 0.75] {
+        doc.update_lease_breakdown(lease, factor).unwrap();
+        check(&doc);
+    }
+}

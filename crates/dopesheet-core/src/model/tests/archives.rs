@@ -452,3 +452,25 @@ fn bounded_json_applies_raw_and_canonical_limits() {
     }
     assert!(TimelineDoc::from_json_str_with_limits(&(v2 + "{}"), &limits).is_err());
 }
+
+#[cfg(feature = "binary")]
+#[test]
+fn bounded_json_counts_externally_tagged_enums_towards_depth() {
+    let (doc, _, _) = curve_document();
+    let mut value = serde_json::to_value(doc).unwrap();
+    // The document, arena, live list, entry, track, enum and payload use seven levels.
+    let limits = crate::binary::DecodeLimits::default();
+    let mut nested = Value::Null;
+    for _ in 0..57 {
+        nested = json!({"Nested": nested});
+    }
+    for valid in [true, false] {
+        value["tracks"]["live"][0][1]["kind"]["Curve"]["extra"] = nested.clone();
+        let input = serde_json::to_string(&value).unwrap();
+        assert_eq!(
+            TimelineDoc::from_json_str_with_limits(&input, &limits).is_ok(),
+            valid
+        );
+        nested = json!({"Nested": nested});
+    }
+}

@@ -1210,30 +1210,9 @@ impl<'a> Staging<'a> {
 
     fn rebuild_clip_index(&mut self, track: TrackId) -> Result<()> {
         let policy = self.doc.clip_track(track)?.policy;
-        let mut plan = self
+        let plan = self
             .doc
             .plan_clip_index(self.original, track, policy, None, None)?;
-        let mut reversed = BTreeSet::new();
-        plan.added.retain(|&(left, right)| {
-            let pair = (track, right, left);
-            if let Some(id) = self.doc.transitions_by_pair.remove(&pair) {
-                let edge = self
-                    .doc
-                    .transitions
-                    .get_mut(id)
-                    .expect("indexed transition");
-                edge.left_clip = left;
-                edge.right_clip = right;
-                self.doc
-                    .transitions_by_pair
-                    .insert((track, left, right), id);
-                reversed.insert(pair);
-                false
-            } else {
-                true
-            }
-        });
-        plan.removed.retain(|(pair, _)| !reversed.contains(pair));
         self.doc.publish_clip_index(track, plan);
         self.changes.transitions = true;
         self.owned.insert(track);
@@ -1435,7 +1414,10 @@ fn same_timebase(a: &Timebase, b: &Timebase) -> bool {
             })
 }
 
-fn same_modifiers(a: &[crate::curve::CurveModifier], b: &[crate::curve::CurveModifier]) -> bool {
+pub(crate) fn same_modifiers(
+    a: &[crate::curve::CurveModifier],
+    b: &[crate::curve::CurveModifier],
+) -> bool {
     use crate::curve::CurveModifier;
     fn bits(m: CurveModifier) -> [u64; 4] {
         match m {
@@ -1594,13 +1576,7 @@ fn authored_quat(q: &QuatTrack, index: usize, op: &EditOp) -> Result<QuatPoint> 
     };
     crate::model::update_index(&q.times, index, tick)?;
     // Use the model's scale-safe normalization exactly once, on authored input.
-    let quat = if old.quat.map(f64::to_bits) == quat.map(f64::to_bits) {
-        old.quat
-    } else {
-        let mut one = QuatTrack::default();
-        one.insert_key(tick, quat, interp)?;
-        one.quats[0]
-    };
+    let quat = q.normalized_update(index, quat)?;
     let mut derivatives = explicit.or(old.derivatives);
     if derivatives
         .iter()

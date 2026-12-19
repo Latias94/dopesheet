@@ -412,7 +412,8 @@ impl PreviewCurveTrack {
         for (j, &i) in selected.iter().enumerate() {
             let key = self.keys[i];
             let previous = i.checked_sub(1).map(|p| self.keys[p].begin);
-            let next = transform(key, previous)?;
+            let previous_selected = j.checked_sub(1).map(|p| self.keys[selected[p]].begin);
+            let next = transform(key, previous_selected)?;
             next.validate()?;
             // Adjacent selected keys move simultaneously. Only fixed neighbors
             // and the already staged predecessor constrain this slot.
@@ -474,18 +475,30 @@ impl PreviewCurveTrack {
         let local = &mut self.local;
         local.sorted.clear();
         local.edited.clear();
+        let mut previous = None;
+        let mut previous_dirty = false;
         for group in self
             .order
             .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
         {
-            let (_, key) = project_group(&self.keys, &self.staged, group, policy);
-            if group
-                .iter()
-                .any(|i| local.selected.binary_search(i).is_ok())
-            {
-                local.edited.push(local.sorted.len());
+            let (survivor, key) = project_group(&self.keys, &self.staged, group, policy);
+            // Compare Begin adjacency in survivor order. Delay each mark until
+            // both neighbors are known so the scratch holds at most N indices.
+            let changed_pair = survivor.checked_sub(1) != previous;
+            if previous.is_some() && (previous_dirty || changed_pair) {
+                local.edited.push(local.sorted.len() - 1);
             }
+            previous_dirty = changed_pair
+                || group
+                    .iter()
+                    .any(|i| local.selected.binary_search(i).is_ok());
+            previous = Some(survivor);
             local.sorted.push(key);
+        }
+        if let Some(last) = previous
+            && (previous_dirty || last + 1 != self.keys.len())
+        {
+            local.edited.push(local.sorted.len() - 1);
         }
         self.tangent_recalc.run(
             &mut local.sorted,
@@ -1111,6 +1124,7 @@ impl TimelineDoc {
                 return Err(CoreError::TrackKindMismatch { track });
             };
             self.preview.tracks[i].capture(track, curve);
+            self.preview.tracks[i].track_preview_rev = seq;
         }
         let lease = LeaseId {
             instance_id: self.instance_id(),
@@ -1174,6 +1188,7 @@ impl TimelineDoc {
         let mut changed = false;
         for preview in tracks {
             preview.publish(active.policy);
+            preview.track_preview_rev = seq;
             changed |= preview
                 .keys
                 .iter()

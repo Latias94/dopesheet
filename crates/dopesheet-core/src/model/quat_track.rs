@@ -92,7 +92,7 @@ impl QuatTrack {
     ) -> Result<()> {
         let from = self.keys.require(key)?;
         let to = update_index(&self.times, from, tick)?;
-        let quat = normalize(quat)?;
+        let quat = self.normalized_update(from, quat)?;
         let old_interp = self.interps[from];
         if interp == QuatInterp::CubicHermite {
             self.materialize_tangents();
@@ -146,7 +146,7 @@ impl QuatTrack {
         } else {
             let incoming = self.in_tangents.remove(index);
             let outgoing = self.out_tangents.remove(index);
-            incoming.iter().chain(&outgoing).any(|&v| v != 0.)
+            incoming.iter().chain(&outgoing).any(|v| v.to_bits() != 0)
         };
         let removed = (
             self.times.remove(index),
@@ -172,7 +172,7 @@ impl QuatTrack {
     ) -> Result<KeyId> {
         validate_tangents(incoming, outgoing)?;
         let derivatives = interp == QuatInterp::CubicHermite
-            || incoming.iter().chain(&outgoing).any(|&v| v != 0.0);
+            || incoming.iter().chain(&outgoing).any(|v| v.to_bits() != 0);
         // Keep the tangent arrays alive during permutations, including temporary parking moves.
         let storage = if derivatives || !self.in_tangents.is_empty() {
             QuatInterp::CubicHermite
@@ -194,6 +194,14 @@ impl QuatTrack {
         Ok(id)
     }
 
+    pub(crate) fn normalized_update(&self, index: usize, quat: [f64; 4]) -> Result<[f64; 4]> {
+        if self.quats[index].map(f64::to_bits) == quat.map(f64::to_bits) {
+            Ok(quat)
+        } else {
+            normalize(quat)
+        }
+    }
+
     fn materialize_tangents(&mut self) {
         if self.in_tangents.is_empty() {
             self.in_tangents.resize(self.times.len(), [0.0; 4]);
@@ -208,7 +216,7 @@ impl QuatTrack {
                 .iter()
                 .chain(&self.out_tangents)
                 .flatten()
-                .all(|&v| v == 0.0)
+                .all(|v| v.to_bits() == 0)
         {
             self.in_tangents = Vec::new();
             self.out_tangents = Vec::new();

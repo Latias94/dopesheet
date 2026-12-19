@@ -1057,17 +1057,27 @@ impl TimelineDoc {
                 }
             }
         }
+        let mut reversed = Vec::new();
         let removed: Vec<_> = self
             .transitions_by_pair
             .iter()
             .filter_map(|(&(owner, left, right), &id)| {
-                (owner == track && pairs.binary_search(&(left, right)).is_err())
-                    .then_some(((owner, left, right), id))
+                if owner != track || pairs.binary_search(&(left, right)).is_ok() {
+                    return None;
+                }
+                if pairs.binary_search(&(right, left)).is_ok() {
+                    reversed.push(id);
+                    return None;
+                }
+                Some(((owner, left, right), id))
             })
             .collect();
         let added: Vec<_> = pairs
             .into_iter()
-            .filter(|&(left, right)| !self.transitions_by_pair.contains_key(&(track, left, right)))
+            .filter(|&(left, right)| {
+                !self.transitions_by_pair.contains_key(&(track, left, right))
+                    && !self.transitions_by_pair.contains_key(&(track, right, left))
+            })
             .collect();
         let reusable = removed
             .iter()
@@ -1080,6 +1090,7 @@ impl TimelineDoc {
             return Err(CoreError::ArithmeticOverflow);
         }
         Ok(ClipIndexPlan {
+            reversed,
             refitted,
             index,
             removed,
@@ -1089,6 +1100,14 @@ impl TimelineDoc {
 
     fn publish_clip_index(&mut self, track: TrackId, plan: ClipIndexPlan) {
         self.changed_track(track).kind = TrackKind::Clip(plan.index);
+        for id in plan.reversed {
+            let edge = self.transitions.get_mut(id).expect("retained transition");
+            self.transitions_by_pair
+                .remove(&(track, edge.left_clip, edge.right_clip));
+            core::mem::swap(&mut edge.left_clip, &mut edge.right_clip);
+            self.transitions_by_pair
+                .insert((track, edge.left_clip, edge.right_clip), id);
+        }
         for (id, duration) in plan.refitted {
             self.transitions
                 .get_mut(id)
@@ -1223,6 +1242,7 @@ impl TimelineDoc {
 }
 
 struct ClipIndexPlan {
+    reversed: Vec<TransitionId>,
     refitted: Vec<(TransitionId, Tick)>,
     index: ClipTrack,
     removed: Vec<(TransitionPair, TransitionId)>,

@@ -257,3 +257,84 @@ proptest! {
         prop_assert_eq!(play.playhead, TickReal(origin.0 + (start.0 - origin.0 + delta.0).rem_euclid(period_real.0)));
     }
 }
+
+#[test]
+fn scrub_keeps_fractional_grid_time_and_obeys_live_snap_policy() {
+    use crate::interaction::{DragModifier, SnapTieBreak};
+    let mut doc = setup(633);
+    let tempo_map = TempoMap::try_new(
+        201,
+        vec![TempoPoint::try_new(0., 120., TempoCurve::Constant).unwrap()],
+    )
+    .unwrap();
+    let exact = tempo_map.beat_to_tick_real(1.).unwrap();
+    doc.set_timebase(Timebase {
+        ticks_per_second: 201,
+        tempo_map,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut view = session(1);
+    view.snap_config.enabled_time = true;
+    view.snap_config.snap_frame_grid = false;
+    view.snap_config.snap_musical_grid = true;
+    view.profile.disable_snap = DragModifier::Alt;
+    view.handle_input(&mut doc, down((101., 10.), Modifiers::default()))
+        .unwrap();
+    assert_eq!(view.playback.playhead, exact);
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: (103., 10.),
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(view.playback.playhead, real(103));
+    view.handle_input(&mut doc, up((103., 10.))).unwrap();
+    assert_eq!(view.playback.playhead, exact);
+
+    add_curve(&mut doc, None, [key(150, 0.), key(160, 0.)]);
+    view.profile.snap_policy.tie_break = SnapTieBreak::DragDirection;
+    view.snap_config.snap_musical_grid = false;
+    view.handle_input(&mut doc, down((130., 10.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((155., 10.))).unwrap();
+    assert_eq!(view.playback.playhead, real(160));
+}
+
+#[test]
+fn temporarily_unsnapping_a_value_releases_the_old_grid_lock() {
+    use crate::view::{ViewMode, YAxisMode};
+    let mut doc = setup(634);
+    let (track, _) = add_curve(&mut doc, None, [key(80, 0.)]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.profile.disable_snap = crate::interaction::DragModifier::Alt;
+    view.snap_config.enabled_value = true;
+    super::projection::begin_immediate(&mut view, &mut doc, (80., 154.));
+    view.handle_input(&mut doc, motion((80., 114.))).unwrap();
+    let value = |doc: &TimelineDoc| preview_keys(doc, track, ReadView::ActivePreview)[0].1.value;
+    assert!((value(&doc) - 1.).abs() < 1e-10);
+    let point = (80., 102.);
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: point,
+            modifiers: Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let free = value(&doc);
+    assert!(free > 1.2);
+    view.handle_input(&mut doc, motion(point)).unwrap();
+    assert_eq!(value(&doc).to_bits(), free.to_bits());
+}

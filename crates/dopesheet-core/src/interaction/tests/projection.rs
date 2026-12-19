@@ -1255,3 +1255,160 @@ fn incremental_warp_and_cyclic_edits_preserve_other_tracks_and_normalization() {
         }
     }
 }
+
+#[test]
+fn dropping_the_graph_invalidates_retained_curves() {
+    let mut doc = setup(620);
+    add_curve(&mut doc, None, [key(80, 0.), key(140, 1.)]);
+    let mut view = session(1);
+    let mut out = TimelineViewSnapshot::default();
+    for mode in [
+        ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        },
+        ViewMode::Split {
+            split_ratio: 0.5,
+            y_mode: YAxisMode::Raw,
+        },
+    ] {
+        view.viewport.mode = mode;
+        check_projection(&mut doc, &view, &mut out);
+        assert_eq!(out.graph_keys.len(), 2);
+        view.viewport.mode = ViewMode::DopeSheet;
+        assert!(check_projection(&mut doc, &view, &mut out).curves);
+        assert!(out.damage().contains(&Damage::Transform));
+        assert_eq!(out.graph_keys.len(), 0);
+    }
+}
+
+#[test]
+fn clipped_crossfade_carries_full_phase_direction_and_local_offset() {
+    use crate::{FadeCurve, FadeEnvelope, TransitionEnvelope, model::ClipPlacementPolicy};
+    let mut doc = setup(621);
+    let lane = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let a = clip(&mut doc, lane, 0, 100);
+    let b = clip(&mut doc, lane, 50, 150);
+    let id = doc.crossfade(lane, a, b).unwrap().id;
+    let envelope = TransitionEnvelope {
+        rising_clip: a,
+        phase: FadeEnvelope {
+            start: Tick(-3),
+            duration: Tick(60),
+            curve: FadeCurve::Linear,
+        },
+    };
+    doc.set_transition_envelope(id, envelope).unwrap();
+    let mut view = session(1);
+    let mut out = TimelineViewSnapshot::default();
+    for start in [0, 65] {
+        view.viewport.time_min = real(start);
+        check_projection(&mut doc, &view, &mut out);
+        let edge = out.crossfades[0];
+        assert_eq!(edge.envelope, envelope);
+        assert_eq!(edge.visible_offset, Tick((start - 50).max(0)));
+    }
+}
+
+#[test]
+fn row_selection_updates_during_a_horizontal_pan() {
+    let mut doc = setup(622);
+    let (track, _) = add_curve(&mut doc, None, [key(80, 0.)]);
+    let mut view = session(1);
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    view.selection.tracks.push(track);
+    view.viewport.time_min = real(10);
+    check_projection(&mut doc, &view, &mut out);
+    assert!(out.visible_rows[0].selected);
+}
+
+#[test]
+fn unit_change_reprojects_the_cage_on_a_new_grouped_axis() {
+    let mut doc = setup(623);
+    let (track, [a, b]) = add_curve(&mut doc, None, [key(80, -1.), key(140, 1.)]);
+    let (other, _) = add_curve(&mut doc, None, [key(90, 0.)]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::GroupedByUnit,
+    };
+    view.retime_cage_enabled = true;
+    view.selection.keys = vec![(track, a), (track, b)];
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let old = out.retime_cage_px.unwrap().y_range_px;
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::SetTrackProperties {
+            track: other,
+            properties: TrackProperties {
+                unit: crate::model::UnitTag::Meters,
+                ..Default::default()
+            },
+        }],
+    );
+    let receipt = doc
+        .apply_owned(delta)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .receipt;
+    view.sync_document(&mut doc).unwrap();
+    let update =
+        update_view_snapshot_with_changes(&mut doc, &view, &mut out, [receipt.change_scope()])
+            .unwrap();
+    assert!(update.layers.overlay && !update.full_rebuild);
+    assert_eq!(out.y_axis_info.effective_mode, YAxisMode::Normalized);
+    assert_ne!(old, out.retime_cage_px.unwrap().y_range_px);
+    assert_reference(&mut doc, &view, &out);
+}
+
+#[test]
+fn marquee_uses_graph_survivors_and_merges_sheet_gesture_keys_once() {
+    let mut doc = setup(624);
+    let (track, [a, b]) = add_curve(&mut doc, None, [key(80, 0.), key(140, 0.)]);
+    let lease = doc
+        .begin_lease(
+            SessionId(2),
+            &[track],
+            crate::model::preview::KeyCollisionPolicy::KeepExisting,
+        )
+        .unwrap();
+    doc.update_lease_curve(lease, track, |k| {
+        Ok(CurveKey {
+            tick: Tick(140),
+            ..k.begin
+        })
+    })
+    .unwrap();
+    let mut view = session(1);
+    view.follow_active_preview = true;
+    for (mode, expected) in [
+        (
+            ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            vec![(track, b)],
+        ),
+        (
+            ViewMode::Split {
+                split_ratio: 0.5,
+                y_mode: YAxisMode::Raw,
+            },
+            vec![(track, a), (track, b)],
+        ),
+        (ViewMode::DopeSheet, vec![(track, a), (track, b)]),
+    ] {
+        view.viewport.mode = mode;
+        view.selection.keys.clear();
+        view.handle_input(&mut doc, down((110., 32.), Modifiers::default()))
+            .unwrap();
+        view.handle_input(&mut doc, motion((170., 275.))).unwrap();
+        assert_eq!(view.selection.keys, expected);
+        view.handle_input(&mut doc, up((170., 275.))).unwrap();
+    }
+}

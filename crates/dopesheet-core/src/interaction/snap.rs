@@ -128,12 +128,20 @@ impl ClipSnapAnchor {
         selection: TickRange,
         grab: TickReal,
     ) -> impl Iterator<Item = Tick> {
-        let bounds = if self == Self::SelectionBounds {
+        self.anchors_for_bounds(clip, (selection.start(), selection.end()), grab)
+    }
+
+    pub(super) fn anchors_for_bounds(
+        self,
+        clip: TickRange,
+        selection: (Tick, Tick),
+        grab: TickReal,
+    ) -> impl Iterator<Item = Tick> {
+        let (start, end) = if self == Self::SelectionBounds {
             selection
         } else {
-            clip
+            (clip.start(), clip.end())
         };
-        let (start, end) = (bounds.start(), bounds.end());
         let first = match self {
             Self::End => end,
             Self::NearestEdge
@@ -260,7 +268,7 @@ pub struct SnapResult {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SnapEngine {
-    time: Option<SnapTargetId>,
+    time: Option<(Tick, SnapTargetId)>,
     value: Option<(f64, f64, UnitTag)>,
 }
 
@@ -309,8 +317,45 @@ impl SnapEngine {
         policy: &SnapPolicy<'_>,
         scope: SnapScope<'_>,
         visibility: Option<&VisibilityQuery<'_>>,
-        filter: impl FnMut(&SnapCandidate) -> bool,
+        mut filter: impl FnMut(&SnapCandidate) -> bool,
     ) -> SnapResult {
+        let target = self
+            .snap_sources(
+                config,
+                [(Tick(0), candidate)],
+                context,
+                policy,
+                scope,
+                visibility,
+                None,
+                |_, target| filter(target),
+            )
+            .map(|(_, target)| target);
+        let time = target.map_or(candidate, |target| target.time);
+        let tick = round_tick(time);
+        SnapResult {
+            time,
+            tick,
+            target,
+            guide: target.map(|target| SnapGuide {
+                tick,
+                kind: target.kind,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snap_sources(
+        &mut self,
+        config: &SnapConfig,
+        sources: impl IntoIterator<Item = (Tick, TickReal)>,
+        context: SnapContext<'_>,
+        policy: &SnapPolicy<'_>,
+        scope: SnapScope<'_>,
+        visibility: Option<&VisibilityQuery<'_>>,
+        feasible: Option<(i64, i64)>,
+        filter: impl FnMut(Tick, &SnapCandidate) -> bool,
+    ) -> Option<(Tick, SnapTargetId)> {
         let px_per_tick = context.viewport.px_per_tick();
         let radii = policy.hysteresis;
         let previous = self
@@ -319,7 +364,8 @@ impl SnapEngine {
             .filter(|_| radii.release_px > radii.acquire_px);
         if config.enabled_time && valid_metric(px_per_tick) && radii.valid() {
             let mut search = Search {
-                candidate,
+                anchor: Tick(0),
+                candidate: Tick(0).into(),
                 px_per_tick,
                 policy,
                 bounds: scope.time_bounds,
@@ -328,41 +374,43 @@ impl SnapEngine {
                 sticky: None,
                 best: None,
             };
-            if config.snap_playhead && !context.exclusions.playhead {
-                search.consider(SnapTargetId {
-                    time: context.playhead,
-                    kind: SnapTargetKind::Playhead,
-                    track: None,
-                    target_object: SnapObjectId::Playhead,
-                    edge: SnapEdgeKind::Point,
-                    grid_index: None,
+            for (anchor, candidate) in sources {
+                search.anchor = anchor;
+                search.candidate = candidate;
+                if config.snap_playhead && !context.exclusions.playhead {
+                    search.consider(SnapTargetId {
+                        time: context.playhead,
+                        kind: SnapTargetKind::Playhead,
+                        track: None,
+                        target_object: SnapObjectId::Playhead,
+                        edge: SnapEdgeKind::Point,
+                        grid_index: None,
+                    });
+                }
+                let timebase = context.doc.timebase();
+                // Project the neighboring grid lines at the feasible boundary.
+                // Measure acquisition and retention from the actual pointer.
+                let grid_origin = feasible.map_or(candidate, |(min, max)| {
+                    candidate.clamp(
+                        Tick(anchor.0.saturating_add(min)).into(),
+                        Tick(anchor.0.saturating_add(max)).into(),
+                    )
                 });
-            }
-            let timebase = context.doc.timebase();
-            if config.snap_frame_grid {
-                search.frames(timebase);
-            }
-            if config.snap_musical_grid {
-                search.musical(timebase, config.musical_subdivision_beats);
-            }
-            if config.snap_keys || config.snap_clip_edges || config.snap_markers {
-                search.items(config, context, scope, visibility);
+                if config.snap_frame_grid {
+                    search.frames(timebase, grid_origin);
+                }
+                if config.snap_musical_grid {
+                    search.musical(timebase, grid_origin, config.musical_subdivision_beats);
+                }
+                if config.snap_keys || config.snap_clip_edges || config.snap_markers {
+                    search.items(config, context, scope, visibility);
+                }
             }
             self.time = search
                 .sticky
-                .or_else(|| search.best.map(|best| best.target));
+                .or_else(|| search.best.map(|(anchor, best)| (anchor, best.target)));
         }
-        let time = self.time.map_or(candidate, |target| target.time);
-        let tick = round_tick(time);
-        SnapResult {
-            time,
-            tick,
-            target: self.time,
-            guide: self.time.map(|target| SnapGuide {
-                tick,
-                kind: target.kind,
-            }),
-        }
+        self.time
     }
 
     pub fn snap_value(&mut self, config: &SnapConfig, candidate: f64, px_per_value: f64) -> f64 {
@@ -410,23 +458,28 @@ impl SnapEngine {
         self.value.map_or(candidate, |(value, _, _)| value)
     }
 
+    pub(super) fn release_value(&mut self) {
+        self.value = None;
+    }
+
     pub(super) fn release_time(&mut self) {
         self.time = None;
     }
 }
 
 struct Search<'a, F> {
+    anchor: Tick,
     candidate: TickReal,
     px_per_tick: f64,
     policy: &'a SnapPolicy<'a>,
     bounds: Option<TickRange>,
-    previous: Option<SnapTargetId>,
+    previous: Option<(Tick, SnapTargetId)>,
     filter: F,
-    sticky: Option<SnapTargetId>,
-    best: Option<SnapCandidate>,
+    sticky: Option<(Tick, SnapTargetId)>,
+    best: Option<(Tick, SnapCandidate)>,
 }
 
-impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
+impl<F: FnMut(Tick, &SnapCandidate) -> bool> Search<'_, F> {
     fn consider(&mut self, target: SnapTargetId) {
         if self
             .bounds
@@ -437,7 +490,7 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
         let distance = self.candidate.diff_signed_u128(target.time).1;
         let distance_px =
             distance as f64 / (1_u128 << TickReal::FRAC_BITS) as f64 * self.px_per_tick;
-        let retained = self.previous == Some(target);
+        let retained = self.previous == Some((self.anchor, target));
         let radii = self.policy.hysteresis;
         let radius = if retained {
             radii.release_px
@@ -453,17 +506,17 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
             distance,
             distance_px,
         };
-        if !(self.filter)(&next) {
+        if !(self.filter)(self.anchor, &next) {
             return;
         }
         if retained {
-            self.sticky = Some(target);
+            self.sticky = Some((self.anchor, target));
         } else if self
             .best
             .as_ref()
-            .is_none_or(|best| self.prefer(&next, best))
+            .is_none_or(|(_, best)| self.prefer(&next, best))
         {
-            self.best = Some(next);
+            self.best = Some((self.anchor, next));
         }
     }
 
@@ -493,7 +546,7 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
             .is_lt()
     }
 
-    fn frames(&mut self, timebase: &Timebase) {
+    fn frames(&mut self, timebase: &Timebase, origin: TickReal) {
         let num = i128::from(timebase.frame_rate.num());
         let den = i128::from(timebase.ticks_per_second) * i128::from(timebase.frame_rate.den());
         if den <= 0 {
@@ -501,8 +554,8 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
         }
         // Split the Q64.64 product into limbs before multiplying. The integer
         // part fits in 96 bits even for frame indices wider than i64.
-        let whole = i128::from(self.candidate.floor_tick().0) * num;
-        let fraction = i128::from(self.candidate.0 as u64) * num;
+        let whole = i128::from(origin.floor_tick().0) * num;
+        let fraction = i128::from(origin.0 as u64) * num;
         let scaled = whole + (fraction >> TickReal::FRAC_BITS);
         let floor = scaled.div_euclid(den);
         let exact = scaled.rem_euclid(den) == 0 && fraction as u64 == 0;
@@ -517,12 +570,12 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
         });
     }
 
-    fn musical(&mut self, timebase: &Timebase, step: f64) {
+    fn musical(&mut self, timebase: &Timebase, origin: TickReal, step: f64) {
         let map = &timebase.tempo_map;
         if !valid_metric(step) {
             return;
         }
-        let Ok(beat) = map.tick_real_to_beat(self.candidate) else {
+        let Ok(beat) = map.tick_real_to_beat(origin) else {
             return;
         };
         let position = beat / step;
@@ -554,7 +607,9 @@ impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
                 grid_index: Some(index),
             })
         };
-        if let Some(previous) = self.previous.filter(|id| id.kind == kind)
+        if let Some((anchor, previous)) = self.previous
+            && anchor == self.anchor
+            && previous.kind == kind
             && let Some(index) = previous.grid_index
             && index != floor
             && index != ceil

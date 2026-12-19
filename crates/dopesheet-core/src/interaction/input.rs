@@ -98,6 +98,8 @@ pub struct InputOutcome {
     pub nle_plan: Option<EditPlan>,
     /// Undo or redo requested from the host that owns the history stack.
     pub history_command: Option<TimelineCommand>,
+    /// Publication observed when the session requested Undo or Redo.
+    pub history_command_stamp: Option<crate::DocumentStamp>,
     pub playback_interval: Option<EvalInterval>,
 }
 
@@ -280,7 +282,7 @@ impl EditCapabilities {
             {
                 caps |= Self::KEY_EDIT;
             }
-            if old.tangent != key.tangent {
+            if !crate::transaction::same_tangent(old, *key) {
                 caps |= Self::TANGENT_EDIT;
             }
             caps
@@ -308,6 +310,38 @@ impl EditCapabilities {
                 SetTrackProperties { .. } | SetTimebase { .. } => Self::TRACK_PROPERTIES,
                 Restore(_) => Self::HISTORY,
                 UpdateCurveKey { track, id, key } => curve_edit(*track, *id, key),
+                EditOp::SetCurveTrackKeys { track, keys } => {
+                    let mut caps = Self::empty();
+                    if !doc
+                        .curve_track(*track)
+                        .is_ok_and(|curve| curve.times().len() == keys.len())
+                    {
+                        caps |= Self::KEY_EDIT;
+                    }
+                    keys.iter()
+                        .fold(caps, |caps, (id, key)| caps | curve_edit(*track, *id, key))
+                }
+                EditOp::ReplaceCurveRange {
+                    track,
+                    min_tick,
+                    max_tick,
+                    keys,
+                } => {
+                    let Ok(curve) = doc.curve_track(*track) else {
+                        return false;
+                    };
+                    let times = curve.times();
+                    let start = times.partition_point(|t| t < min_tick);
+                    let end = times.partition_point(|t| t <= max_tick);
+                    let mut caps = Self::empty();
+                    if end.checked_sub(start) != Some(keys.len()) {
+                        caps |= Self::KEY_EDIT;
+                    }
+                    for &(id, key) in keys {
+                        caps |= id.map_or(Self::KEY_EDIT, |id| curve_edit(*track, id, &key));
+                    }
+                    caps
+                }
                 UpdateCurveKeys { track, changes } => {
                     changes.iter().fold(Self::empty(), |caps, (id, key)| {
                         caps | curve_edit(*track, *id, key)

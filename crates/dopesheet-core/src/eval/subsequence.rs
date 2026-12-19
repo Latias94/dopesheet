@@ -185,16 +185,22 @@ impl<'a, R: SubSequenceResolver> Compiler<'a, '_, R> {
         let ordinal = self.instances;
         consume(&mut self.instances, 1, self.limits.max_instances)?;
         consume(&mut self.work, doc.track_slot_count(), self.max_work)?;
-        let mut tracks = ordered_tracks(doc);
-        if let Some(ids) = selected {
+        let tracks = if let Some(ids) = selected {
             consume(&mut self.work, ids.len(), self.max_work)?;
             let mut selected_slots = vec![false; doc.track_slot_count()];
+            let mut tracks = Vec::with_capacity(ids.len().min(doc.track_slot_count()));
             for &id in ids {
                 doc.clip_track(id)?;
-                selected_slots[id.index() as usize] = true;
+                let seen = &mut selected_slots[id.index() as usize];
+                if !*seen {
+                    tracks.push(id);
+                    *seen = true;
+                }
             }
-            tracks.retain(|id| selected_slots[id.index() as usize]);
-        }
+            tracks
+        } else {
+            ordered_tracks(doc)
+        };
         let mut layers = Vec::new();
         let mut solo = false;
         if self.policy.solo_scope == SoloScope::Document {
@@ -578,6 +584,7 @@ impl Mixer<'_> {
 
 impl CompiledSubSequencePlan<'_> {
     /// Copies the input once, then publishes only slots written by active layers.
+    /// Errors leave every output slot untouched.
     pub fn evaluate_curves(
         &self,
         time: TickReal,
@@ -590,7 +597,6 @@ impl CompiledSubSequencePlan<'_> {
                 "sub-sequence base and output lengths differ",
             ));
         }
-        out.copy_from_slice(base);
         capacity(self.slots, base.len().min(workspace.limits.max_slots))?;
         capacity(self.depth, workspace.limits.max_depth)?;
         workspace.nodes = 0;
@@ -603,6 +609,7 @@ impl CompiledSubSequencePlan<'_> {
             max_nodes,
         }
         .visit(&self.root, time, 0, 1.0)?;
+        out.copy_from_slice(base);
         let root = &workspace.frames[0];
         for &slot in &root.touched_slots {
             out[slot as usize] = root.values[slot as usize];
@@ -758,6 +765,9 @@ impl Exact {
     fn speed(speed: f64) -> Result<Self> {
         if speed == 0.0 {
             return Ok(Self { n: 0, d: 1 });
+        }
+        if !speed.is_finite() || speed.is_subnormal() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("sub-sequence speed"));
         }
         let bits = speed.to_bits();
         let mut mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
@@ -1477,4 +1487,21 @@ pub fn sample_subsequence_events(
     )?;
     out.extend_from_slice(plan.sample_events(interval, &mut plan.workspace()?)?);
     Ok(())
+}
+
+#[test]
+fn exact_speed_rejects_non_finite_and_subnormal_inputs() {
+    for speed in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+    ] {
+        assert!(matches!(
+            Exact::speed(speed),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
+    }
+    assert_eq!(Exact::speed(-0.0).unwrap().n, 0);
 }

@@ -274,6 +274,9 @@ pub struct VisibleClipMediaSegment {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleCrossfade {
+    pub envelope: crate::TransitionEnvelope,
+    /// Whole ticks from the overlap start to the first visible position.
+    pub visible_offset: Tick,
     pub transition_id: TransitionId,
     pub track_id: TrackId,
     pub x0: f32,
@@ -538,6 +541,7 @@ pub fn update_view_snapshot_with_changes<'a, 'c>(
 
 #[derive(Default)]
 struct Invalidation {
+    clear_graph: bool,
     rows: bool,
     layout: bool,
     curves: bool,
@@ -652,6 +656,8 @@ fn update<'c>(
             || stamp_before.view.visibility != stamp.view.visibility
             || old.visibility != state.visibility;
         flags.transform = x || y || axis;
+        flags.clear_graph =
+            old.viewport.pane_y_ranges().graph.is_some() && vp.pane_y_ranges().graph.is_none();
         flags.ruler = x
             || old.viewport.ruler_mode != vp.ruler_mode
             || stamp_before.document.timebase != stamp.document.timebase;
@@ -790,9 +796,12 @@ fn update<'c>(
                 || dirty_sheet
                 || (graph && (flags.curves || flags.layout))
                 || dirty_graph,
-            curves: (graph && (flags.curves || flags.layout)) || dirty_graph,
+            curves: flags.clear_graph || (graph && (flags.curves || flags.layout)) || dirty_graph,
             playhead: flags.playhead,
             overlay: flags.overlay
+                || (graph
+                    && (flags.curves || flags.layout || dirty_graph)
+                    && session.overlay_input().retime_cage.is_some())
                 || (flags.layout && !session.overlay_input().ripple_ghosts.is_empty()),
         }
     };
@@ -992,6 +1001,11 @@ fn render(
     }
     if sheet && flags.styles && !redraw_sheet {
         super::summary::restyle(doc, input, snapshot, flags.selection)?;
+    }
+    if sheet && flags.selection && !layers.rows {
+        for row in &mut snapshot.visible_rows {
+            row.selected = input.overlay.selected_tracks.contains(&row.track_id);
+        }
     }
     let redraw_graph = full || flags.layout || flags.curves;
     if redraw_graph {

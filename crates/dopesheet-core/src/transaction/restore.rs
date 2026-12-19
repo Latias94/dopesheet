@@ -532,6 +532,7 @@ impl HeapFootprint for TrackEntry {
                         + c.tangents.heap_bytes()
                         + c.pre_values.heap_bytes()
                         + c.modifiers.heap_bytes()
+                        + c.envelope.retained_bytes()
                 }
                 TrackKind::Quat(q) => {
                     q.keys.heap_bytes()

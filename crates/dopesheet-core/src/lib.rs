@@ -107,6 +107,8 @@ pub use model::preview::PreviewLimits;
 #[cfg(feature = "edit")]
 pub use nle::{CrossfadeEditPolicy, FadeSplitPolicy, NleEditOptions};
 #[cfg(feature = "edit")]
-pub use transaction::{ChangeScope, ChangeSet, HistoryLimits, OversizedEntryPolicy, PreparedEdit};
+pub use transaction::{
+    ChangeScope, ChangeSet, HistoryJumpStamp, HistoryLimits, OversizedEntryPolicy, PreparedEdit,
+};
 #[cfg(feature = "edit")]
 pub use view::{ExpandedRowIndex, FilterWorkspace, ProjectionDamage, UpdatedLayers, ViewUpdate};

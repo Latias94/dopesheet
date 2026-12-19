@@ -356,8 +356,15 @@ impl Marquee {
                 (f64::from(pane.0)..f64::from(pane.1)).contains(&center) && y_inside(center)
             });
             if self.targets.contains(Targets::KEYS) {
+                // The sheet includes every gesture key, hence also every graph survivor
+                // at the same x. A row hit already covers the union in Split mode.
+                let keys = if row_key {
+                    geometry.keys(track, entry)
+                } else {
+                    geometry.graph_keys(track, entry)
+                };
                 let axis = panes.graph.map(|_| geometry.axis(track, None));
-                for key in geometry.keys(track, entry).within(min, max) {
+                for key in keys.within(min, max) {
                     let x = geometry.x(key.tick);
                     let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
                         |((pane, axis), value)| {

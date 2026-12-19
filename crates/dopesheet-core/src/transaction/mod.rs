@@ -26,7 +26,9 @@ pub use crate::DocumentStamp;
 /// A structural edit or an explicitly unchanged NLE request.
 pub type PlanOutcome = EditOutcome<crate::nle::EditPlan>;
 pub use edit::RestoreEdit;
-pub use history::{HistoryEntrySummary, HistoryLimits, HistoryStack, OversizedEntryPolicy};
+pub use history::{
+    HistoryEntrySummary, HistoryJumpStamp, HistoryLimits, HistoryStack, OversizedEntryPolicy,
+};
 
 /// Canonical mutations. Inserts allocate the same handles as the corresponding document APIs.
 #[derive(Clone, Debug)]
@@ -395,6 +397,12 @@ pub struct PreparedEdit {
     staged: edit::StagedEdit,
 }
 
+impl PreparedEdit {
+    pub(crate) fn delta(&self) -> &EditDelta {
+        &self.delta
+    }
+}
+
 pub(crate) fn prepare(
     doc: &TimelineDoc,
     mut delta: EditDelta,
@@ -452,9 +460,15 @@ fn receipt(doc: &TimelineDoc, before_stamp: PublicationStamp, changes: ChangeSet
 }
 
 pub(crate) fn same_key(a: CurveKey, b: CurveKey) -> bool {
-    a == b
+    a.tick == b.tick
         && a.value.to_bits() == b.value.to_bits()
         && a.pre_value.map(f64::to_bits) == b.pre_value.map(f64::to_bits)
+        && same_tangent(a, b)
+}
+
+pub(crate) fn same_tangent(a: CurveKey, b: CurveKey) -> bool {
+    a.tangent.interpolation == b.tangent.interpolation
+        && a.tangent.tangent_mode == b.tangent.tangent_mode
         && tangent_bits(a) == tangent_bits(b)
 }
 

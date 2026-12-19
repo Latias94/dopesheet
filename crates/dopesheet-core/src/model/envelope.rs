@@ -28,6 +28,16 @@ pub struct CurveEnvelopeTree {
 }
 
 impl CurveEnvelopeTree {
+    /// Heap storage retained by the level array and its node buffers.
+    pub fn retained_bytes(&self) -> usize {
+        self.levels.capacity() * size_of::<Level>()
+            + self
+                .levels
+                .iter()
+                .map(|level| level.bounds.capacity() * size_of::<Option<SpanValueBounds>>())
+                .sum::<usize>()
+    }
+
     /// Reserves pyramid storage for a curve of at most `keys` keys.
     pub fn prewarm(&mut self, keys: usize) {
         let mut count = keys.saturating_sub(1).div_ceil(LEAF_SPAN_COUNT);

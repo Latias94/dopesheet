@@ -792,3 +792,225 @@ fn multi_track_normalized_drag_locks_and_scales_each_track_independently_zero_al
     assert_eq!(allocs.count_total, 0);
     assert_eq!(allocs.bytes_total, 0);
 }
+
+#[test]
+fn reflection_uses_the_previous_selected_knot_across_a_constant_gap() {
+    let mut doc = setup(601);
+    let mut middle = key(120, 9.);
+    middle.tangent.interpolation = Interpolation::Constant;
+    let (track, [a, _, c]) = add_curve(&mut doc, None, [key(100, 1.), middle, key(140, 3.)]);
+    let mut view = session(1);
+    view.retime_cage_enabled = true;
+    view.selection.keys = vec![(track, a), (track, c)];
+    begin(&mut view, &mut doc, (140., 40.));
+    view.handle_input(&mut doc, motion((60., 40.))).unwrap();
+    let keys = preview_keys(&doc, track, view.read_view());
+    assert_eq!(keys[1].1, middle);
+    let reflected = keys[2].1;
+    assert_eq!(reflected.tick, Tick(60));
+    assert_eq!(reflected.value.to_bits(), 3.0_f64.to_bits());
+    assert_eq!(reflected.tangent.interpolation, Interpolation::Linear);
+}
+
+#[test]
+fn delayed_history_command_rejects_a_new_publication() {
+    use crate::interaction::TimelineCommand;
+    let mut doc = setup(602);
+    let mut view = session(1);
+    let mut history = HistoryStack::default();
+    let mut outcome = view
+        .execute_command(&mut doc, TimelineCommand::Undo)
+        .unwrap();
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    history
+        .record(doc.apply_owned(delta).unwrap().into_inner().unwrap(), "add")
+        .unwrap();
+    let stamp = doc.stamp();
+    assert!(
+        view.apply_input_outcome(&mut doc, &mut history, &mut outcome)
+            .is_err()
+    );
+    assert_eq!(doc.stamp(), stamp);
+    assert_eq!(history.undo_len(), 1);
+    assert_eq!(outcome.history_command, Some(TimelineCommand::Undo));
+}
+
+#[test]
+fn curve_permissions_follow_identity_and_tangent_bits_for_all_replacements() {
+    use crate::interaction::EditCapabilities as Caps;
+    let mut doc = setup(603);
+    let original = key(80, 1.);
+    let (track, [id]) = add_curve(&mut doc, None, [original]);
+    let mut signed = original;
+    signed.tangent.out_dv = -0.;
+    let range = |keys| EditOp::ReplaceCurveRange {
+        track,
+        min_tick: Tick(0),
+        max_tick: Tick(100),
+        keys,
+    };
+    let allows = |caps: Caps, op| caps.allows_delta(&doc, &EditDelta::new(&doc, vec![op]));
+    for op in [
+        EditOp::UpdateCurveKey {
+            track,
+            id,
+            key: signed,
+        },
+        EditOp::SetCurveTrackKeys {
+            track,
+            keys: vec![(id, signed)],
+        },
+        range(vec![(Some(id), signed)]),
+    ] {
+        assert!(!allows(Caps::KEY_EDIT, op.clone()));
+        assert!(allows(Caps::TANGENT_EDIT, op));
+    }
+    for op in [
+        EditOp::SetCurveTrackKeys {
+            track,
+            keys: vec![],
+        },
+        range(vec![]),
+        range(vec![(None, original)]),
+        range(vec![(Some(id), key(81, 1.))]),
+    ] {
+        assert!(allows(Caps::KEY_EDIT, op.clone()));
+        assert!(!allows(Caps::TANGENT_EDIT, op));
+    }
+    signed.value = 2.;
+    let mixed = range(vec![(Some(id), signed)]);
+    assert!(!allows(Caps::KEY_EDIT, mixed.clone()));
+    assert!(!allows(Caps::TANGENT_EDIT, mixed.clone()));
+    assert!(allows(Caps::KEY_EDIT | Caps::TANGENT_EDIT, mixed));
+}
+
+#[test]
+fn key_only_sessions_reject_tangent_scaling_on_every_commit_path() {
+    use crate::interaction::EditCapabilities as Caps;
+    for path in 0..3 {
+        let mut doc = setup(604);
+        let mut left = key(100, 1.);
+        left.tangent.out_dt = 5.;
+        let (track, [a, b]) = add_curve(&mut doc, None, [left, key(140, 2.)]);
+        let mut view = session(1);
+        view.set_edit_capabilities(&mut doc, Caps::SELECTION | Caps::KEY_EDIT)
+            .unwrap();
+        view.retime_cage_enabled = true;
+        view.selection.keys = vec![(track, a), (track, b)];
+        let mut history = HistoryStack::default();
+        let stamp = doc.stamp();
+        begin(&mut view, &mut doc, (140., 40.));
+        view.handle_input(&mut doc, motion((180., 40.))).unwrap();
+        let release = up((180., 40.));
+        match path {
+            0 => {
+                let mut outcome = view.handle_input(&mut doc, release).unwrap();
+                assert!(
+                    view.apply_input_outcome(&mut doc, &mut history, &mut outcome)
+                        .is_err()
+                );
+            }
+            1 => assert!(
+                view.handle_input_uncontrolled(&mut doc, &mut history, release)
+                    .is_err()
+            ),
+            _ => assert!(
+                view.commit_and_apply_uncontrolled(&mut doc, &mut history)
+                    .is_err()
+            ),
+        }
+        assert_eq!(doc.stamp(), stamp);
+        assert_eq!(doc.preview().active_lease(), None);
+        assert_eq!(view.captured_button(), None);
+        assert_eq!(history.undo_len(), 0);
+    }
+}
+
+#[test]
+fn pending_drag_cancels_when_a_peer_updates_or_releases_preview() {
+    for cancel in [false, true] {
+        let mut doc = setup(605);
+        let (track, _) = add_curve(&mut doc, None, [key(80, 1.)]);
+        let lease = doc
+            .begin_lease(SessionId(2), &[track], KeyCollisionPolicy::Reject)
+            .unwrap();
+        let mut view = session(1);
+        view.follow_active_preview = true;
+        view.handle_input(&mut doc, down((80., 40.), Modifiers::default()))
+            .unwrap();
+        assert_eq!(view.captured_button(), Some(PointerButton::Primary));
+        if cancel {
+            doc.cancel_lease(lease).unwrap();
+        } else {
+            doc.update_lease_curve(lease, track, |k| {
+                Ok(CurveKey {
+                    tick: Tick(85),
+                    ..k.begin
+                })
+            })
+            .unwrap();
+        }
+        let peer = doc.active_preview_stamp();
+        view.handle_input(&mut doc, motion((115., 40.))).unwrap();
+        assert_eq!(view.captured_button(), None);
+        assert_eq!(doc.active_preview_stamp(), peer);
+    }
+}
+
+#[test]
+fn failed_warp_release_cancels_the_pointer_and_lease() {
+    use crate::view::{TimelineViewSnapshot, update_view_snapshot};
+    let mut doc = setup(606);
+    let (track, _) = add_curve(&mut doc, None, [key(0, 0.), key(80, 1.), key(160, 0.)]);
+    let lane = clip_track(&mut doc);
+    let mut media = Clip::new(range(0, 160), Tick(0), FrameRate::default(), PayloadId(1)).unwrap();
+    media.time_warp = crate::model::ClipTimeWarp::Curve(crate::ScalarCurveRef(track));
+    media.available_range = Some(range(0, 2));
+    doc.add_clip(lane, media).unwrap();
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    let [x, y] = out.graph_keys[1].position_px;
+    begin(&mut view, &mut doc, (x, y));
+    let mut history = HistoryStack::default();
+    let stamp = doc.stamp();
+    view.handle_input(&mut doc, motion((x, 30.))).unwrap();
+    assert!(
+        view.handle_input_uncontrolled(&mut doc, &mut history, up((x, 30.)))
+            .is_err()
+    );
+    assert_eq!(view.captured_button(), None);
+    assert_eq!(doc.active_preview_stamp(), None);
+    assert_eq!(doc.stamp(), stamp);
+}
+
+#[test]
+fn same_position_release_reapplies_fine_drag_modifiers() {
+    let mut doc = setup(607);
+    let (track, _) = add_curve(&mut doc, None, [key(80, 1.)]);
+    let mut view = session(1);
+    view.profile.fine_drag = crate::interaction::DragModifier::Ctrl;
+    view.profile.fine_drag_scale = 0.5;
+    begin(&mut view, &mut doc, (80., 40.));
+    view.handle_input(&mut doc, motion((120., 40.))).unwrap();
+    let release = TimelineInput::PointerUp {
+        button: PointerButton::Primary,
+        pointer_px: (120., 40.),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    };
+    view.handle_input_uncontrolled(&mut doc, &mut HistoryStack::default(), release)
+        .unwrap();
+    assert_eq!(doc.curve_track(track).unwrap().times(), [Tick(100)]);
+}

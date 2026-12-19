@@ -29,7 +29,7 @@ pub use crate::view::TrackFilter;
 use super::clip_gesture::{ClipAction, ClipDrag};
 use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
 use super::geometry::{
-    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
+    Geometry, Point, editable, in_pane, round_tick, rounded_delta, selection_rect, shifted_time,
 };
 use super::hit::{CageHandle, ClipEdge, HitRadii, HitTarget, HitTest};
 use super::input::{
@@ -88,6 +88,7 @@ pub struct TimelineSession {
     hovered_key: Option<(TrackId, KeyId)>,
     hovered_clip: Option<ClipId>,
     last_pointer: Option<Point>,
+    last_modifiers: Modifiers,
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +101,8 @@ struct LogicalCage {
 #[derive(Debug)]
 struct PendingDrag {
     stamp: crate::PublicationStamp,
+    view: ReadView,
+    preview: Option<crate::PreviewStamp>,
     selection: u64,
     capabilities: Caps,
     origin: Point,
@@ -165,6 +168,7 @@ impl TimelineSession {
             hovered_key: None,
             hovered_clip: None,
             last_pointer: None,
+            last_modifiers: Modifiers::default(),
         };
         session.revisions();
         session
@@ -752,7 +756,7 @@ impl TimelineSession {
                 modifiers,
             } if self.captured_button() == Some(button) => {
                 if finite_point(pointer_px)
-                    && Some(pointer_px) != self.last_pointer
+                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut outcome)
                 {
                     self.cancel_if_active(doc)?;
@@ -813,7 +817,7 @@ impl TimelineSession {
             };
             if self.gesture.is_some() {
                 if finite_point(pointer_px)
-                    && Some(pointer_px) != self.last_pointer
+                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut out)
                 {
                     self.cancel_if_active(doc)?;
@@ -851,13 +855,20 @@ impl TimelineSession {
         self.sync_document(doc)?;
         if let Some(Gesture::Curve(drag)) = &self.gesture {
             let lease = drag.lease;
-            history.validate(doc)?;
-            let Some(edit) = doc.prepare_lease(lease)?.into_inner() else {
+            let publish = (|| -> Result<_> {
+                history.validate(doc)?;
+                let Some(edit) = doc.prepare_lease(lease)?.into_inner() else {
+                    return Ok(None);
+                };
+                if !self.capabilities.allows_delta(doc, edit.delta()) {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                Ok(doc.publish_prepared(edit)?.into_inner())
+            })();
+            if !matches!(publish, Ok(Some(_))) {
                 self.cancel_gesture(doc)?;
-                return Ok(None);
-            };
-            let Some(applied) = doc.publish_prepared(edit)?.into_inner() else {
-                self.cancel_gesture(doc)?;
+            }
+            let Some(applied) = publish? else {
                 return Ok(None);
             };
             let receipt = applied.receipt.clone();
@@ -909,6 +920,11 @@ impl TimelineSession {
     ) -> Result<Option<ApplyReceipt>> {
         self.check_document(doc)?;
         if let Some(command) = outcome.history_command {
+            doc.validate_stamp(
+                outcome
+                    .history_command_stamp
+                    .ok_or(CoreError::EditRejected("missing history command stamp"))?,
+            )?;
             if !self.capabilities.contains(Caps::HISTORY) {
                 return Err(CoreError::EditRejected("history disabled"));
             }
@@ -919,6 +935,7 @@ impl TimelineSession {
                 _ => return Err(CoreError::EditRejected("invalid history command")),
             };
             outcome.history_command = None;
+            outcome.history_command_stamp = None;
             if receipt.is_some() {
                 self.reconcile_publication(doc, receipt.as_slice(), false)?;
             }
@@ -983,6 +1000,7 @@ impl TimelineSession {
         self.viewport.validate()?;
         self.snap.reset();
         self.last_pointer = Some(pointer);
+        self.last_modifiers = modifiers;
         outcome.consumed = true;
         outcome.needs_redraw = true;
         if button == PointerButton::Middle {
@@ -1006,7 +1024,12 @@ impl TimelineSession {
         outcome.cursor = hint(hit);
         match hit {
             HitTarget::Ruler | HitTarget::Playhead => {
-                outcome.playback_interval = Some(self.scrub(doc, pointer)?);
+                outcome.playback_interval = Some(self.scrub(
+                    doc,
+                    pointer,
+                    self.profile,
+                    self.profile.drag_config(self.snap_config, modifiers),
+                )?);
                 self.gesture = Some(Gesture::Scrub);
             }
             HitTarget::TrackRow { track } => {
@@ -1200,6 +1223,8 @@ impl TimelineSession {
         }
         let pending = PendingDrag {
             stamp: doc.publication_stamp(),
+            view: self.read_view(),
+            preview: peer_preview(doc),
             selection: self.selection.version,
             capabilities: self.capabilities,
             origin: pointer,
@@ -1386,7 +1411,7 @@ impl TimelineSession {
                     .is_some_and(|owner| visible.contains(&owner))
             });
             let clips: Vec<_> = clips.collect();
-            let mut selection = range;
+            let mut selection = (range.start(), range.end());
             if self.profile.snap_policy.clip_anchor == super::ClipSnapAnchor::SelectionBounds {
                 let mut start = range.start();
                 let mut end = range.end();
@@ -1397,11 +1422,9 @@ impl TimelineSession {
                         end = end.max(bounds.end());
                     }
                 }
-                if let Some(duration) = end.checked_sub(start) {
-                    selection = TickRange::try_new(start, duration)?;
-                }
+                selection = (start, end);
             }
-            let mut anchors = self.profile.snap_policy.clip_anchor.anchors(
+            let mut anchors = self.profile.snap_policy.clip_anchor.anchors_for_bounds(
                 range,
                 selection,
                 self.viewport.x_to_tick_real(pointer.0.into())?,
@@ -1438,8 +1461,11 @@ impl TimelineSession {
         outcome: &mut InputOutcome,
     ) -> Result<()> {
         let prior = self.last_pointer.replace(pointer);
+        self.last_modifiers = modifiers;
         if let Some(Gesture::Pending(pending)) = &self.gesture {
             if pending.stamp != doc.publication_stamp()
+                || pending.view != self.read_view()
+                || pending.preview != peer_preview(doc)
                 || pending.selection != self.selection.version
                 || pending.capabilities != self.capabilities
                 || !pending.keys.iter().all(|&(track, key)| {
@@ -1477,7 +1503,9 @@ impl TimelineSession {
         let view = self.read_view();
         match &mut self.gesture {
             Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
-            Some(Gesture::Scrub) => outcome.playback_interval = Some(self.scrub(doc, pointer)?),
+            Some(Gesture::Scrub) => {
+                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
+            }
             Some(Gesture::Pan) => {
                 if let Some(prior) = prior {
                     self.viewport.pan_x(prior.0 - pointer.0)?;
@@ -1528,42 +1556,41 @@ impl TimelineSession {
                 let rows = self.rows.borrow();
                 let visibility = rows.query(&self.viewport, false);
                 let policy = profile.policy(&config);
-                let mut best = None;
-                let mut distance = u128::MAX;
-                let mut chosen = self.snap;
-                if dx != 0.0 {
-                    for anchor in core::iter::once(drag.anchor).chain(drag.second_anchor) {
-                        let candidate = shifted_time(&self.viewport, anchor.into(), dx);
-                        let mut engine = self.snap;
-                        let result = engine.snap_time_with_policy_and_filter(
-                            &config,
-                            candidate,
-                            SnapContext {
-                                doc,
-                                viewport: &self.viewport,
-                                read_view: ReadView::Committed,
-                                playhead: self.playback.playhead,
-                                exclusions: drag.exclusions(),
+                let anchors = core::iter::once(drag.anchor)
+                    .chain(drag.second_anchor)
+                    .filter(|_| dx != 0.0)
+                    .map(|anchor| (anchor, shifted_time(&self.viewport, anchor.into(), dx)));
+                let best = self
+                    .snap
+                    .snap_sources(
+                        &config,
+                        anchors,
+                        SnapContext {
+                            doc,
+                            viewport: &self.viewport,
+                            read_view: ReadView::Committed,
+                            playhead: self.playback.playhead,
+                            exclusions: drag.exclusions(),
+                        },
+                        &policy,
+                        SnapScope {
+                            tracks: profile.snap_scope.into(),
+                            ..Default::default()
+                        },
+                        Some(&visibility),
+                        Some(drag.feasibility.contiguous_delta_range),
+                        |anchor, target| drag.feasible(target.tick.diff_i128(anchor)),
+                    )
+                    .map(|(anchor, target)| {
+                        let tick = round_tick(target.time);
+                        (
+                            SnapGuide {
+                                tick,
+                                kind: target.kind,
                             },
-                            &policy,
-                            SnapScope {
-                                tracks: profile.snap_scope.into(),
-                                ..Default::default()
-                            },
-                            Some(&visibility),
-                            |target| drag.feasible(target.tick.diff_i128(anchor)),
-                        );
-                        let d = result.time.diff_signed_u128(candidate).1;
-                        if let Some(guide) = result.guide
-                            && d < distance
-                        {
-                            chosen = engine;
-                            best = Some((guide, guide.tick.diff_i128(anchor)));
-                            distance = d;
-                        }
-                    }
-                }
-                self.snap = chosen;
+                            tick.diff_i128(anchor),
+                        )
+                    });
                 let anchor = TickReal::from_tick(drag.anchor);
                 let guide = best.map(|(guide, _)| guide);
                 let used = drag.update(
@@ -1654,12 +1681,18 @@ impl TimelineSession {
         Ok(())
     }
 
-    fn scrub(&mut self, doc: &TimelineDoc, pointer: Point) -> Result<crate::eval::EvalInterval> {
+    fn scrub(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<crate::eval::EvalInterval> {
         let candidate = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
         self.refresh_rows(doc);
         let rows = self.rows.borrow();
         let result = self.snap.snap_time_with_policy_and_filter(
-            &self.snap_config,
+            &config,
             candidate,
             SnapContext {
                 doc,
@@ -1671,9 +1704,9 @@ impl TimelineSession {
                     ..SnapExclusions::default()
                 },
             },
-            &self.profile.policy(&self.snap_config),
+            &profile.policy(&config),
             SnapScope {
-                tracks: self.profile.snap_scope.into(),
+                tracks: profile.snap_scope.into(),
                 ..Default::default()
             },
             Some(&rows.query(
@@ -1683,9 +1716,7 @@ impl TimelineSession {
             |_| true,
         );
         self.guide = result.guide;
-        Ok(self
-            .playback
-            .seek(result.guide.map_or(candidate, |guide| guide.tick.into())))
+        Ok(self.playback.seek(result.time))
     }
 
     fn clear_drag_overlays(&mut self) {
@@ -1990,6 +2021,7 @@ impl TimelineSession {
                     return Ok(());
                 }
                 outcome.history_command = Some(cmd);
+                outcome.history_command_stamp = Some(doc.stamp());
             }
             FrameAll => {
                 self.frame_all(doc)?;
@@ -2307,6 +2339,11 @@ fn cage_cursor(handle: CageHandle) -> CursorHint {
         CageHandle::Top | CageHandle::Bottom => CursorHint::ResizeNs,
         CageHandle::Move => CursorHint::Move,
     }
+}
+
+fn peer_preview(doc: &TimelineDoc) -> Option<crate::PreviewStamp> {
+    doc.active_preview_stamp()
+        .map(|(lease, preview_seq)| crate::PreviewStamp { lease, preview_seq })
 }
 
 fn finite_point(pointer: Point) -> bool {

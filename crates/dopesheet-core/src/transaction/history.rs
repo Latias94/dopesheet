@@ -57,9 +57,17 @@ pub struct HistoryEntrySummary<'a> {
     pub applied: bool,
 }
 
+/// Identity of the publication and retained positions shown by a history view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryJumpStamp {
+    pub doc: DocumentStamp,
+    pub epoch: u64,
+}
+
 /// Bounded history for one document chain. Recording an edit after undo drops the redo branch.
 #[derive(Debug)]
 pub struct HistoryStack {
+    epoch: u64,
     limits: HistoryLimits,
     undo_bytes: usize,
     redo_bytes: usize,
@@ -85,6 +93,7 @@ impl HistoryStack {
 
     pub const fn with_limits(limits: HistoryLimits) -> Self {
         Self {
+            epoch: 0,
             limits,
             undo_bytes: 0,
             redo_bytes: 0,
@@ -96,6 +105,7 @@ impl HistoryStack {
 
     /// Drop undo and redo entries and unbind this stack.
     pub fn clear(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
         self.undo_bytes = 0;
         self.redo_bytes = 0;
         self.head = None;
@@ -105,7 +115,9 @@ impl HistoryStack {
 
     /// Unbind and release both queue buffers as well as their entries.
     pub fn clear_and_release(&mut self) {
-        *self = Self::with_limits(self.limits);
+        self.clear();
+        self.undo = VecDeque::new();
+        self.redo = VecDeque::new();
     }
 
     pub const fn limits(&self) -> HistoryLimits {
@@ -141,6 +153,7 @@ impl HistoryStack {
             {
                 break;
             }
+            self.epoch = self.epoch.saturating_add(1);
             if self.undo.len() > self.redo.len()
                 || (prefer_redo && self.undo.len() == self.redo.len())
             {
@@ -184,6 +197,9 @@ impl HistoryStack {
             return Err(CoreError::InvariantViolation("missing history restore"));
         };
         self.head = Some(published);
+        if !self.redo.is_empty() {
+            self.epoch = self.epoch.saturating_add(1);
+        }
         self.redo.clear();
         self.redo_bytes = 0;
         if self.limits.max_entries != 0 {
@@ -238,8 +254,30 @@ impl HistoryStack {
             .collect()
     }
 
+    /// Capture alongside entries when a position will be used later.
+    pub fn jump_stamp(&self) -> Option<HistoryJumpStamp> {
+        self.head.map(|doc| HistoryJumpStamp {
+            doc,
+            epoch: self.epoch,
+        })
+    }
+
+    /// Reject a delayed jump if the document or the retained positions changed.
+    pub fn jump_to_stamped(
+        &mut self,
+        doc: &mut TimelineDoc,
+        stamp: HistoryJumpStamp,
+        target_position: usize,
+    ) -> Result<Vec<ApplyReceipt>> {
+        if stamp.epoch != self.epoch || self.epoch == u64::MAX {
+            return Err(CoreError::EditRejected("stale history positions"));
+        }
+        self.jump_to(doc, stamp.doc, target_position)
+    }
+
     /// Replays the steps to a retained position and returns receipts in publication order.
     /// The caller must supply the full document stamp observed when choosing the position.
+    /// Use [`Self::jump_to_stamped`] if limits can change between selection and replay.
     pub fn jump_to(
         &mut self,
         doc: &mut TimelineDoc,

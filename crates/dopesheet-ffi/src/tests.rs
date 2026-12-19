@@ -12,6 +12,16 @@ fn last_error_text() -> String {
 }
 
 #[test]
+fn plan_requirements_saturate_both_output_and_total_bytes() {
+    let mut req = dopesheet_core::eval::PlaybackRequirements::default();
+    req.output_slots = usize::MAX / size_of::<f64>() + 1;
+    assert_eq!(DsPlaybackRequirements::from(req).scratch_bytes, usize::MAX);
+    req.output_slots = 1;
+    req.scratch_bytes = usize::MAX - 1;
+    assert_eq!(DsPlaybackRequirements::from(req).scratch_bytes, usize::MAX);
+}
+
+#[test]
 fn errors_are_local_to_each_thread_and_cleared_by_success() {
     let mut count = 42;
     // SAFETY: A null document is a checked error and count is a writable slot.

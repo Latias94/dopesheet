@@ -326,9 +326,6 @@ pub(super) fn restyle(
         }
     }
     if selection {
-        for row in &mut out.visible_rows {
-            row.selected = input.overlay.selected_tracks.contains(&row.track_id);
-        }
         for marker in &mut out.markers {
             marker.selected = input.overlay.selected_markers.contains(&marker.marker_id);
         }
@@ -769,6 +766,13 @@ fn project_clips(
             && let Some(edge) = doc.crossfade(row.track_id, left, id)
         {
             snapshot.crossfades.push(VisibleCrossfade {
+                envelope: edge.envelope,
+                visible_offset: window
+                    .min
+                    .floor_tick()
+                    .max(overlap.start())
+                    .checked_sub(overlap.start())
+                    .expect("offset within the overlap"),
                 transition_id: edge.id,
                 track_id: row.track_id,
                 x0,

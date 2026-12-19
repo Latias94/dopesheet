@@ -108,19 +108,25 @@ pub unsafe extern "C" fn ds_curve_plan_requirements(
         check_pointer(out, "out")?;
         // SAFETY: Caller holds the live shared plan throughout this call.
         let req = unsafe { &*plan }.0.requirements();
-        let result = DsPlaybackRequirements {
+        let result = DsPlaybackRequirements::from(req);
+        // SAFETY: The checked result struct is writable and disjoint from the plan.
+        unsafe { out.write(result) };
+        Ok(())
+    })
+}
+
+impl From<dopesheet_core::eval::PlaybackRequirements> for DsPlaybackRequirements {
+    fn from(req: dopesheet_core::eval::PlaybackRequirements) -> Self {
+        Self {
             sources: req.sources,
             writes: req.writes,
             controls: req.controls,
             output_slots: req.output_slots,
             scratch_bytes: req
                 .scratch_bytes
-                .saturating_add(req.output_slots * size_of::<f64>()),
-        };
-        // SAFETY: The checked result struct is writable and disjoint from the plan.
-        unsafe { out.write(result) };
-        Ok(())
-    })
+                .saturating_add(req.output_slots.saturating_mul(size_of::<f64>())),
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

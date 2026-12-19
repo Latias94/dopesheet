@@ -464,3 +464,110 @@ fn oversized_entries_obey_policy_after_the_entire_jump() {
         assert!(history.is_current(&doc));
     }
 }
+
+#[test]
+fn stamped_jump_rejects_reindexed_positions_even_when_the_head_matches() {
+    let mut doc = TimelineDoc::new(DocId(191));
+    let mut history = HistoryStack::new(3);
+    for _ in 0..3 {
+        publish(
+            &mut doc,
+            &mut history,
+            EditOp::AddTrack {
+                parent: None,
+                kind: TrackKind::Group,
+            },
+        );
+    }
+    let stamp = history.jump_stamp().unwrap();
+    history.set_limits(HistoryLimits {
+        max_entries: 2,
+        ..history.limits()
+    });
+    assert!(history.jump_to_stamped(&mut doc, stamp, 1).is_err());
+    assert_eq!(doc.stamp(), stamp.doc);
+    let fresh = history.jump_stamp().unwrap();
+    assert_eq!(
+        history.jump_to_stamped(&mut doc, fresh, 1).unwrap().len(),
+        1
+    );
+    let old = history.jump_stamp().unwrap();
+    history.clear_and_release();
+    history.reset_to_document(&doc);
+    assert!(history.jump_to_stamped(&mut doc, old, 0).is_err());
+}
+
+#[test]
+fn removed_track_history_counts_the_warmed_envelope() {
+    let estimate = |warm| {
+        let mut doc = TimelineDoc::new(DocId(195));
+        let mut c = CurveTrack::default();
+        for t in 0..1024 {
+            c.insert_key(key(t, t as f64)).unwrap();
+        }
+        if warm {
+            c.query_range_bounds(Tick(0), Tick(1023)).unwrap();
+        }
+        let track = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+        let mut history = HistoryStack::default();
+        publish(&mut doc, &mut history, EditOp::RemoveTrack { track });
+        let bytes = history.estimated_bytes();
+        history.undo(&mut doc).unwrap();
+        assert_eq!(doc.curve_track(track).unwrap().times().len(), 1024);
+        bytes
+    };
+    assert!(estimate(true) > estimate(false));
+}
+
+#[test]
+fn quaternion_updates_preserve_normalized_bits_and_negative_zero_in_both_paths() {
+    for count in [1, 2] {
+        let mut doc = TimelineDoc::new(DocId(196));
+        let mut q = QuatTrack::default();
+        let tick = Tick(0);
+        let interp = QuatInterp::Slerp;
+        let id = q.insert_key(tick, [0.1, 0.01, 0.99, 1.0], interp).unwrap();
+        let quat = q.quats()[0];
+        let track = doc.add_track(None, TrackKind::Quat(q)).unwrap();
+        let same = EditOp::UpdateQuatKey {
+            track,
+            id,
+            tick,
+            quat,
+            interp,
+        };
+        assert!(
+            doc.apply_owned(EditDelta::new(&doc, vec![same; count]))
+                .unwrap()
+                .is_no_change()
+        );
+        let signed = EditOp::UpdateQuatHermiteKey {
+            track,
+            id,
+            tick,
+            quat,
+            interp,
+            in_tangent: [-0.; 4],
+            out_tangent: [0.; 4],
+        };
+        let ops = vec![signed; count];
+        assert!(
+            !doc.apply_owned(EditDelta::new(&doc, ops.clone()))
+                .unwrap()
+                .is_no_change()
+        );
+        let TrackKind::Quat(q) = doc.track(track).unwrap().kind() else {
+            unreachable!()
+        };
+        assert_eq!(
+            q.in_tangents()[0].map(f64::to_bits),
+            [(-0.0_f64).to_bits(); 4]
+        );
+        assert_eq!(q.quats()[0].map(f64::to_bits), quat.map(f64::to_bits));
+        assert!(
+            doc.apply_owned(EditDelta::new(&doc, ops))
+                .unwrap()
+                .is_no_change()
+        );
+    }
+}

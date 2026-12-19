@@ -665,8 +665,10 @@ fn plan_curve_values(
         (inserted_index != Some(i))
             .then(|| i - usize::from(inserted_index.is_some_and(|inserted| inserted < i)))
     };
-    let changed =
-        |&i: &usize| source_index(i).is_none_or(|source| keys[i] != curve_key(curve, source));
+    let changed = |&i: &usize| {
+        source_index(i)
+            .is_none_or(|source| !crate::transaction::same_key(keys[i], curve_key(curve, source)))
+    };
     let mut indices = 0..keys.len();
     let Some(first) = indices.find(changed) else {
         return Ok(());

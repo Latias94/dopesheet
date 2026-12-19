@@ -1390,27 +1390,42 @@ mod bounded_json {
         check(dto.timebase.tempo_points.len(), limits.max_total_keys)?;
         check(dto.timebase.time_signatures.len(), limits.max_total_keys)?;
         check(
-            dto.tracks.live.len() + dto.tracks.vacant.len(),
+            dto.tracks
+                .live
+                .len()
+                .saturating_add(dto.tracks.vacant.len()),
             limits.max_tracks,
         )?;
         check(
-            dto.clips.live.len() + dto.clips.vacant.len(),
+            dto.clips.live.len().saturating_add(dto.clips.vacant.len()),
             limits.max_total_clips,
         )?;
         check(
-            dto.transitions.live.len() + dto.transitions.vacant.len(),
+            dto.transitions
+                .live
+                .len()
+                .saturating_add(dto.transitions.vacant.len()),
             limits.max_total_clips,
         )?;
         check(
-            dto.link_groups.live.len() + dto.link_groups.vacant.len(),
+            dto.link_groups
+                .live
+                .len()
+                .saturating_add(dto.link_groups.vacant.len()),
             limits.max_total_clips,
         )?;
         check(
-            dto.channel_groups.live.len() + dto.channel_groups.vacant.len(),
+            dto.channel_groups
+                .live
+                .len()
+                .saturating_add(dto.channel_groups.vacant.len()),
             limits.max_tracks,
         )?;
         check(
-            dto.markers.live.len() + dto.markers.vacant.len(),
+            dto.markers
+                .live
+                .len()
+                .saturating_add(dto.markers.vacant.len()),
             limits.max_total_markers,
         )?;
         for (_, marker) in &dto.markers.live {
@@ -1662,6 +1677,7 @@ mod bounded_json {
         }
         fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Parsed<V::Value> {
             if self.peek() == Some(b'n') {
+                self.charge(16)?;
                 self.take("null")?;
                 visitor.visit_none()
             } else {
@@ -1681,14 +1697,21 @@ mod bounded_json {
             _: &'static [&'static str],
             visitor: V,
         ) -> Parsed<V::Value> {
+            self.charge(16)?;
             if self.peek() == Some(b'"') {
                 return visitor.visit_enum(de::value::StringDeserializer::new(self.string()?));
             }
+            if self.depth >= 64 {
+                return Err(invalid());
+            }
             self.take("{")?;
+            self.depth += 1;
             let value = visitor.visit_enum(de::value::MapAccessDeserializer::new(Items {
                 parser: self,
                 first: true,
-            }))?;
+            }));
+            self.depth -= 1;
+            let value = value?;
             self.peek();
             self.take("}")?;
             Ok(value)
@@ -1696,6 +1719,32 @@ mod bounded_json {
         serde::forward_to_deserialize_any! {
             bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
             unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn null_and_enum_nodes_consume_their_own_budget() {
+        for rest in ["null", r#"{"Curve":{}}"#] {
+            let mut parser = Parser {
+                rest,
+                depth: 0,
+                memory: 15,
+                work: 10,
+                error: None,
+            };
+            if rest == "null" {
+                assert!(Option::<u8>::deserialize(&mut parser).is_err());
+            } else {
+                assert!(TrackKindDto::deserialize(&mut parser).is_err());
+            }
+            assert_eq!(parser.rest, rest);
+            assert_eq!(
+                parser.error,
+                Some(CoreError::CapacityExceeded {
+                    required: 16,
+                    available: 15
+                })
+            );
         }
     }
 }

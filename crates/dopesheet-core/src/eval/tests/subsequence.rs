@@ -845,7 +845,92 @@ fn compiled_target_bindings_obey_ancestor_filters_solo_and_budgets() {
         plan.evaluate_curves(t(1), &[3.0], &mut out, &mut plan.workspace().unwrap()),
         Err(CoreError::CapacityExceeded { .. })
     ));
-    assert_eq!(out[0].to_bits(), 3.0_f64.to_bits());
+    assert_eq!(out[0].to_bits(), 0.0_f64.to_bits());
+}
+
+#[test]
+fn workspace_capacity_errors_preserve_every_output_bit() {
+    use crate::eval::subsequence::SubSequenceWorkspace;
+    let mut root = doc(1, 10);
+    let lane = track(&mut root);
+    root.add_clip(lane, clip(0, 100, 0)).unwrap();
+    let mut child = doc(2, 10);
+    let curve = scalar(&mut child, None, 2.);
+    let refs = [(root.doc_id(), SEQUENCE, &child)];
+    let resolver = Resolver(&refs);
+    let plan = CompiledSubSequencePlan::compile(
+        &root,
+        &resolver,
+        &[lane],
+        &[bind(curve)[0].into()],
+        EvalPolicy::playback(),
+        SubSequenceBudgets::default(),
+    )
+    .unwrap();
+    for (max_depth, max_slots, max_nodes) in [(0, 1, 100), (1, 0, 100), (1, 1, 0)] {
+        let mut workspace = SubSequenceWorkspace::new(SubSequenceBudgets {
+            max_depth,
+            max_slots,
+            max_nodes,
+            max_hits: 0,
+            ..SubSequenceBudgets::default()
+        })
+        .unwrap();
+        let mut out = [-0., f64::from_bits(0x7ff8_0000_0000_0001)];
+        let before = out.map(f64::to_bits);
+        assert!(matches!(
+            plan.evaluate_curves(t(1), &[3., 4.], &mut out, &mut workspace),
+            Err(CoreError::CapacityExceeded { .. })
+        ));
+        assert_eq!(out.map(f64::to_bits), before);
+    }
+}
+
+#[test]
+fn explicit_root_order_is_independent_of_child_order() {
+    let mut root = doc(1, 10);
+    let a = track(&mut root);
+    let b = track(&mut root);
+    let mut child = doc(2, 10);
+    let x = track(&mut child);
+    let y = track(&mut child);
+    for id in [a, b] {
+        root.add_clip(id, clip(0, 100, 0)).unwrap();
+    }
+    for id in [x, y] {
+        child.add_clip(id, clip(0, 100, 0)).unwrap();
+    }
+    child.move_track(y, None, Some(x)).unwrap();
+    let leaf = doc(3, 10);
+    for (policy, expected) in [
+        (LayerOrderPolicy::LegacySlotOrder, [x, y]),
+        (LayerOrderPolicy::default(), [y, x]),
+    ] {
+        child.set_layer_order_policy(policy).unwrap();
+        let refs = [
+            (root.doc_id(), SEQUENCE, &child),
+            (child.doc_id(), SEQUENCE, &leaf),
+        ];
+        let mut samples = Vec::new();
+        sample_subsequence_clips(
+            &root,
+            &Resolver(&refs),
+            &[b, a, b],
+            t(1),
+            SubSequenceConfig::default(),
+            &mut samples,
+        )
+        .unwrap();
+        let tracks = |depth| {
+            samples
+                .iter()
+                .filter(|s| s.depth == depth)
+                .map(|s| s.parent_track)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tracks(1), [b, a]);
+        assert_eq!(tracks(2), expected.repeat(2));
+    }
 }
 
 #[test]

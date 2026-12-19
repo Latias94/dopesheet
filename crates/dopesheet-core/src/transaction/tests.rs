@@ -1302,3 +1302,31 @@ fn batch_updates_in_mixed_staging_reorder_handles_and_preserve_untouched_keys() 
     assert_eq!(doc.clip(id).unwrap().fades, fades);
     assert_eq!(applied.receipt.changes.tracks.len(), 2);
 }
+
+#[test]
+fn direct_clip_reversal_preserves_the_directed_envelope() {
+    let mut doc = TimelineDoc::new(DocId(111));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let a = doc.add_clip(track, clip(0, 20)).unwrap();
+    let b = doc.add_clip(track, clip(10, 30)).unwrap();
+    let id = doc.crossfade(track, a, b).unwrap().id;
+    let envelope = TransitionEnvelope {
+        phase: crate::FadeEnvelope {
+            start: Tick(-5),
+            duration: Tick(24),
+            curve: crate::FadeCurve::Linear,
+        },
+        rising_clip: b,
+    };
+    doc.set_transition_envelope(id, envelope).unwrap();
+    doc.replace_clip(track, a, clip(15, 35)).unwrap();
+    let edge = doc.crossfade(track, b, a).unwrap();
+    assert_eq!((edge.id, edge.envelope), (id, envelope));
+    assert_eq!((edge.left_clip, edge.right_clip), (b, a));
+    assert!(doc.crossfade(track, a, b).is_none());
+}

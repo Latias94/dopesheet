@@ -240,6 +240,9 @@ impl CurveDrag {
                     rounded_delta(candidate, anchor.into())
                 }
             };
+        if !config.enabled_value {
+            snap.release_value();
+        }
         let transform = match self.action {
             _ if dx == 0.0 && dy == 0.0 => {
                 snap.reset();

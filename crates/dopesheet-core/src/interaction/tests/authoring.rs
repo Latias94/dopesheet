@@ -427,3 +427,66 @@ fn deleting_last_hermite_keeps_authored_slerp_endpoint_through_copy_and_archive(
     })
     .unwrap();
 }
+
+#[test]
+fn field_plans_keep_signed_zero_in_keys_modifiers_and_fades() {
+    use crate::{FadeCurve, FadeEnvelope};
+    let mut doc = setup(611);
+    let (track, [id]) = add_curve(&mut doc, None, [key(10, 0.)]);
+    let signed = key(10, -0.);
+    assert!(
+        !plan_replace_curve_keys(&doc, track, &[signed])
+            .unwrap()
+            .is_no_change()
+    );
+    let plan = plan_update_curve_key(&doc, track, id, signed).unwrap();
+    publish(&mut doc, plan);
+    assert_eq!(
+        doc.curve_track(track).unwrap().values()[0].to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    let lane = clip_track(&mut doc);
+    let id = clip(&mut doc, lane, 0, 30);
+    for zero in [0., -0.] {
+        let modifier = CurveModifier::Limits {
+            min_v: Some(zero),
+            max_v: None,
+            range: None,
+        };
+        let plan = plan_set_curve_modifiers(&doc, track, vec![modifier]).unwrap();
+        publish(&mut doc, plan);
+        let mut updated = doc.clip(id).unwrap().clone();
+        updated.fades.incoming = Some(FadeEnvelope {
+            start: Tick(0),
+            duration: Tick(10),
+            curve: FadeCurve::CubicBezier {
+                x1: zero,
+                y1: 0.,
+                x2: 1.,
+                y2: 1.,
+            },
+        });
+        let plan = plan_update_clip(&doc, id, updated).unwrap();
+        publish(&mut doc, plan);
+    }
+    let FadeCurve::CubicBezier { x1, .. } = doc.clip(id).unwrap().fades.incoming.unwrap().curve
+    else {
+        unreachable!()
+    };
+    assert_eq!(x1.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn duration_field_edit_preserves_the_supplied_fade_domain() {
+    let mut doc = setup(612);
+    let track = clip_track(&mut doc);
+    let id = clip(&mut doc, track, 0, 30);
+    let mut updated = doc.clip(id).unwrap().clone();
+    updated.set_legacy_fades(Tick(0), Tick(5)).unwrap();
+    doc.replace_clip(track, id, updated.clone()).unwrap();
+    let fades = updated.fades;
+    updated.duration = Tick(60);
+    let plan = plan_update_clip(&doc, id, updated).unwrap();
+    publish(&mut doc, plan);
+    assert_eq!(doc.clip(id).unwrap().fades, fades);
+}

@@ -307,3 +307,92 @@ fn marker_only_marquee_selects_points_and_overlapping_regions() {
     assert_eq!(view.selection.markers, ids[..2]);
     assert_eq!(view.selection.keys.len(), 0);
 }
+
+#[test]
+fn both_clip_anchors_share_priority_ties_and_one_identity_lock() {
+    use crate::interaction::{ClipSnapAnchor, SnapRanking, SnapTieBreak};
+    let mut doc = setup(630);
+    let lane = clip_track(&mut doc);
+    clip(&mut doc, lane, 60, 100);
+    let cues = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.add_marker(cues, Marker::new(range(99, 99), PayloadId(1), "cue".into()))
+        .unwrap();
+    for anchor in [ClipSnapAnchor::BothEdges, ClipSnapAnchor::SelectionBounds] {
+        let start = |doc: &mut TimelineDoc, ranking, playhead| {
+            let mut view = session(1);
+            view.snap_config.enabled_time = true;
+            view.snap_config.snap_frame_grid = false;
+            view.profile.snap_policy.clip_anchor = anchor;
+            view.profile.snap_policy.ranking = ranking;
+            view.profile.snap_policy.tie_break = SnapTieBreak::Later;
+            view.profile.snap_policy.priorities = &[(crate::view::SnapTargetKind::Playhead, 1)];
+            view.playback.playhead = real(playhead);
+            view.handle_input(doc, down((75., 40.), Modifiers::default()))
+                .unwrap();
+            view
+        };
+        let mut ranked = start(&mut doc, SnapRanking::PriorityThenDistance, 145);
+        ranked.profile.snap_policy.priorities = &[];
+        ranked.handle_input(&mut doc, motion((115., 40.))).unwrap();
+        assert_eq!(ranked.overlay_input().snap_guides[0].tick, Tick(145));
+        let mut tie = start(&mut doc, SnapRanking::DistanceThenPriority, 141);
+        tie.handle_input(&mut doc, motion((115., 40.))).unwrap();
+        assert_eq!(tie.overlay_input().snap_guides[0].tick, Tick(141));
+        let mut sticky = start(&mut doc, SnapRanking::DistanceThenPriority, 145);
+        for x in [115., 120.] {
+            sticky.handle_input(&mut doc, motion((x, 40.))).unwrap();
+            assert_eq!(sticky.overlay_input().snap_guides[0].tick, Tick(99));
+        }
+        // The end is now ten pixels from the previous start target, outside acquisition.
+        sticky.handle_input(&mut doc, motion((84., 40.))).unwrap();
+        assert_eq!(sticky.overlay_input().snap_guides, []);
+    }
+}
+
+#[test]
+fn frame_grid_checks_the_feasible_side_of_an_exact_but_blocked_line() {
+    use crate::time::{TempoMap, Timebase};
+    let mut doc = setup(631);
+    doc.set_timebase(Timebase {
+        ticks_per_second: 96,
+        frame_rate: FrameRate::FPS_24,
+        tempo_map: TempoMap::try_new(96, TempoMap::default().points().to_vec()).unwrap(),
+        ..Default::default()
+    })
+    .unwrap();
+    let lane = clip_track(&mut doc);
+    clip(&mut doc, lane, 60, 100);
+    clip(&mut doc, lane, 150, 190);
+    let mut view = session(1);
+    view.snap_config.enabled_time = true;
+    view.snap_config.snap_clip_edges = false;
+    view.handle_input(&mut doc, down((70., 40.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((122., 40.))).unwrap();
+    assert_eq!(view.overlay_input().snap_guides[0].tick, Tick(108));
+    assert_eq!(view.overlay_input().ripple_ghosts[0].range, range(108, 148));
+}
+
+#[test]
+fn selection_bounds_retain_the_far_edge_across_more_than_i64_ticks() {
+    use crate::interaction::ClipSnapAnchor;
+    let mut doc = setup(632);
+    let lane = clip_track(&mut doc);
+    let far = clip(&mut doc, lane, i64::MIN + 10, i64::MIN + 50);
+    let near = clip(&mut doc, lane, 60, 100);
+    let mut view = session(1);
+    view.selection.clips = vec![far, near];
+    view.profile.snap_policy.clip_anchor = ClipSnapAnchor::SelectionBounds;
+    view.snap_config.enabled_time = true;
+    view.snap_config.snap_frame_grid = false;
+    view.playback.playhead = real(i64::MIN + 35);
+    view.handle_input(&mut doc, down((75., 40.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((98., 40.))).unwrap();
+    assert_eq!(
+        view.overlay_input().snap_guides[0].tick,
+        Tick(i64::MIN + 35)
+    );
+}

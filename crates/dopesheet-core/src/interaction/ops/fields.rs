@@ -1,7 +1,9 @@
 //! Field and hierarchy edits with the same lock and no-change contracts as key gestures.
 use crate::curve::{CurveModifier, CurveSmoothMode, Extrapolation};
+use crate::model::doc::edit::{same_clip, same_modifiers};
 use crate::model::preview::{CommitProposal, validate_curve_key};
 use crate::model::{Clip, CurveKey, CurveTrack, TimelineDoc, TrackFlags};
+use crate::transaction::same_key;
 use crate::transaction::{EditDelta, EditOp, EditOutcome, delta_from_commit_proposal};
 use crate::{ClipId, CoreError, KeyId, Result, Tick, TrackId};
 use alloc::{vec, vec::Vec};
@@ -42,7 +44,7 @@ pub fn plan_update_curve_key(
     let old = curve
         .key(key)
         .ok_or(CoreError::InvalidHandle("curve key"))?;
-    if old == updated {
+    if same_key(old, updated) {
         return Ok(EditOutcome::NoChange);
     }
     validate_curve_key(updated)?;
@@ -68,13 +70,7 @@ pub fn plan_update_clip(doc: &TimelineDoc, clip: ClipId, mut updated: Clip) -> R
     doc.ensure_track_editable(track)?;
     updated.id = clip;
     let original = doc.clip(clip).ok_or(CoreError::InvalidHandle("clip"))?;
-    if original.duration != updated.duration
-        && original.fades == updated.fades
-        && original.has_legacy_fades()
-    {
-        updated.set_legacy_fades(original.fade_in_duration(), original.fade_out_duration())?;
-    }
-    if original == &updated {
+    if same_clip(original, &updated) {
         return Ok(EditOutcome::NoChange);
     }
     doc.validate_clip_replacement(track, clip, &updated)?;
@@ -123,7 +119,7 @@ pub fn plan_set_curve_modifiers(
     modifiers: Vec<CurveModifier>,
 ) -> Result<EditOutcome> {
     doc.ensure_track_editable(track)?;
-    if doc.curve_track(track)?.modifiers() == modifiers {
+    if same_modifiers(doc.curve_track(track)?.modifiers(), &modifiers) {
         return Ok(EditOutcome::NoChange);
     }
     for modifier in &modifiers {
@@ -241,7 +237,7 @@ pub fn plan_replace_curve_keys(
         && keys
             .iter()
             .zip(curve.dense_to_key())
-            .all(|(&key, &id)| curve.key(id) == Some(key))
+            .all(|(&key, &id)| curve.key(id).is_some_and(|old| same_key(old, key)))
     {
         return Ok(EditOutcome::NoChange);
     }
