@@ -12,6 +12,7 @@ pub mod selection;
 pub mod session;
 pub mod snap;
 pub mod soft_select;
+pub mod visibility;
 
 pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit};
@@ -24,8 +25,13 @@ pub use ops::*;
 pub use playback::{LoopMode, PlayState, PlaybackController};
 pub use selection::{SelectionIntent, SelectionScope, SelectionSet};
 pub use session::{TimelineSession, TrackFilter};
-pub use snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions, SnapResult};
+pub use snap::{
+    ClipSnapAnchor, HysteresisPolicy, SnapCandidate, SnapConfig, SnapContext, SnapEdgeKind,
+    SnapEngine, SnapExclusions, SnapObjectId, SnapPolicy, SnapRanking, SnapResult, SnapScope,
+    SnapTargetId, SnapTieBreak,
+};
 pub use soft_select::{FalloffCurve, SoftSelectionConfig, SoftSelectionScope};
+pub use visibility::{TrackVisibilityScope, VisibilityQuery};
 
 #[cfg(test)]
 mod tests;

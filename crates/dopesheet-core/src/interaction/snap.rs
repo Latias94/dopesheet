@@ -2,12 +2,13 @@
 
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::ReadView;
-use crate::model::{TimelineDoc, TrackKind};
-use crate::time::{Tick, TickReal};
+use crate::model::{TimelineDoc, TrackEntry, TrackKind, UnitTag};
+use crate::time::{Tick, TickRange, TickReal, Timebase};
 use crate::view::{SnapGuide, SnapTargetKind, Viewport2D};
+use core::cmp::Ordering;
 
 use super::geometry::{Geometry, round_tick};
-use super::playback::nearest_frame;
+use super::visibility::{TrackVisibilityScope, VisibilityQuery};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapConfig {
@@ -64,16 +65,203 @@ pub struct SnapContext<'a> {
     pub exclusions: SnapExclusions<'a>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SnapRanking {
+    #[default]
+    DistanceThenPriority,
+    PriorityThenDistance,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SnapTieBreak {
+    #[default]
+    Earlier,
+    Later,
+    /// Prefer later times when moving forward, earlier otherwise.
+    DragDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HysteresisPolicy {
+    pub acquire_px: f32,
+    /// Equal radii disable retention of the previous target.
+    pub release_px: f32,
+}
+
+impl HysteresisPolicy {
+    fn from_radius(radius: f32, extra: f32) -> Self {
+        let extra = if extra.is_finite() {
+            extra.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            acquire_px: radius,
+            release_px: (radius + extra).min(f32::MAX),
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.acquire_px.is_finite()
+            && self.acquire_px >= 0.0
+            && self.release_px.is_finite()
+            && self.release_px >= self.acquire_px
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClipSnapAnchor {
+    #[default]
+    NearestEdge,
+    Start,
+    End,
+    BothEdges,
+    SelectionBounds,
+}
+
+impl ClipSnapAnchor {
+    /// Source anchors for a drag. The gesture supplies the original grab time
+    /// so the chosen edge stays stable as the pointer moves.
+    pub fn anchors(
+        self,
+        clip: TickRange,
+        selection: TickRange,
+        grab: TickReal,
+    ) -> impl Iterator<Item = Tick> {
+        let bounds = if self == Self::SelectionBounds {
+            selection
+        } else {
+            clip
+        };
+        let (start, end) = (bounds.start(), bounds.end());
+        let first = match self {
+            Self::End => end,
+            Self::NearestEdge
+                if grab.diff_signed_u128(end.into()).1 < grab.diff_signed_u128(start.into()).1 =>
+            {
+                end
+            }
+            _ => start,
+        };
+        let both = matches!(self, Self::BothEdges | Self::SelectionBounds) && start != end;
+        core::iter::once(first).chain(both.then_some(end))
+    }
+}
+
+/// Borrowed overrides use the first matching entry. Lower ranks win.
+#[derive(Clone, Copy, Debug)]
+pub struct SnapPolicy<'a> {
+    pub priorities: &'a [(SnapTargetKind, u8)],
+    pub ranking: SnapRanking,
+    pub tie_break: SnapTieBreak,
+    /// Ordering of the current pointer time relative to the preceding sample.
+    pub drag_direction: Ordering,
+    pub hysteresis: HysteresisPolicy,
+    pub clip_anchor: ClipSnapAnchor,
+    pub value_snap_per_unit: &'a [(UnitTag, f64)],
+}
+
+impl Default for SnapPolicy<'_> {
+    fn default() -> Self {
+        Self::from_config(&SnapConfig::default())
+    }
+}
+
+impl SnapPolicy<'_> {
+    pub fn from_config(config: &SnapConfig) -> Self {
+        Self {
+            priorities: &[],
+            ranking: SnapRanking::default(),
+            tie_break: SnapTieBreak::default(),
+            drag_direction: Ordering::Equal,
+            hysteresis: HysteresisPolicy::from_radius(config.time_radius_px, config.hysteresis_px),
+            clip_anchor: ClipSnapAnchor::default(),
+            value_snap_per_unit: &[],
+        }
+    }
+
+    pub fn priority_rank(&self, kind: SnapTargetKind) -> u8 {
+        self.priorities
+            .iter()
+            .find_map(|&(source, rank)| (source == kind).then_some(rank))
+            .unwrap_or_else(|| priority(kind))
+    }
+
+    pub fn value_snap_step(&self, unit: UnitTag) -> Option<f64> {
+        self.value_snap_per_unit
+            .iter()
+            .find_map(|&(tag, step)| (tag == unit).then_some(step))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SnapScope<'a> {
+    pub tracks: TrackVisibilityScope<'a>,
+    pub include_locked: bool,
+    pub include_summary_descendants: bool,
+    /// Half-open target interval, checked before rounding.
+    pub time_bounds: Option<TickRange>,
+}
+
+impl Default for SnapScope<'_> {
+    fn default() -> Self {
+        Self {
+            tracks: TrackVisibilityScope::FilteredTree,
+            include_locked: true,
+            include_summary_descendants: false,
+            time_bounds: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapObjectId {
+    Playhead,
+    Grid,
+    Key(KeyId),
+    Clip(ClipId),
+    Marker(MarkerId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapEdgeKind {
+    Point,
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapTargetId {
+    pub kind: SnapTargetKind,
+    pub time: TickReal,
+    pub track: Option<TrackId>,
+    pub target_object: SnapObjectId,
+    pub edge: SnapEdgeKind,
+    pub grid_index: Option<i128>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapCandidate {
+    pub target: SnapTargetId,
+    pub tick: Tick,
+    /// Exact absolute distance in raw Q64.64 units.
+    pub distance: u128,
+    pub distance_px: f64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapResult {
+    /// Full-precision scrub position, including when no target was acquired.
+    pub time: TickReal,
     pub tick: Tick,
     pub guide: Option<SnapGuide>,
+    pub target: Option<SnapTargetId>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SnapEngine {
-    time: Option<Target>,
-    value: Option<(f64, f64)>,
+    time: Option<SnapTargetId>,
+    value: Option<(f64, f64, UnitTag)>,
 }
 
 impl SnapEngine {
@@ -88,99 +276,138 @@ impl SnapEngine {
         *self = Self::new();
     }
 
-    /// Resolves all enabled time sources without allocating. Equal distances prefer the
-    /// playhead, marker, clip edge, key, frame grid, then musical grid. Earlier times break
-    /// ties within a source kind.
+    /// Compatibility entry point covering every non-hidden track.
     pub fn snap_time(
         &mut self,
         config: &SnapConfig,
         candidate: TickReal,
         context: SnapContext<'_>,
     ) -> SnapResult {
-        let fallback = SnapResult {
-            tick: round_tick(candidate),
-            guide: None,
-        };
-        let px_per_tick = context.viewport.px_per_tick();
-        let radius = f64::from(config.time_radius_px);
-        if !config.enabled_time || !valid_metric(px_per_tick, radius) {
-            self.time = None;
-            return fallback;
-        }
-        let mut search = Search {
+        self.snap_time_with_policy_and_filter(
+            config,
             candidate,
-            px_per_tick,
-            radius,
-            sticky_radius: radius + extra_radius(config),
-            previous: self.time,
-            sticky: None,
-            nearest: None,
-        };
-        if config.snap_playhead && !context.exclusions.playhead {
-            search.consider(context.playhead, SnapTargetKind::Playhead);
-        }
-        if config.snap_frame_grid {
-            let timebase = context.doc.timebase();
-            let frame_tick = |position| {
-                nearest_frame(timebase, position)
-                    .ok()
-                    .and_then(|frame| {
-                        timebase
-                            .frame_rate
-                            .frame_to_tick(frame, timebase.ticks_per_second)
-                            .ok()
-                    })
-                    .map(TickReal::from_tick)
-            };
-            search.grid(SnapTargetKind::FrameGrid, frame_tick);
-        }
-        if config.snap_musical_grid {
-            let map = &context.doc.timebase().tempo_map;
-            search.grid(SnapTargetKind::MusicalGrid, |time| {
-                map.snap_musical_tick(time, config.musical_subdivision_beats)
-                    .ok()
-            });
-        }
-        search.items(config, context);
-        self.time = search
-            .sticky
-            .or_else(|| search.nearest.map(|(target, _)| target));
-        self.time.map_or(fallback, |target| {
-            let tick = round_tick(target.time);
-            SnapResult {
-                tick,
-                guide: Some(SnapGuide {
-                    tick,
-                    kind: target.kind,
-                }),
-            }
-        })
+            context,
+            &SnapPolicy::from_config(config),
+            SnapScope {
+                tracks: TrackVisibilityScope::AllTracks,
+                ..SnapScope::default()
+            },
+            None,
+            |_| true,
+        )
     }
 
-    /// Resolves a channel value against the value grid using that channel's pixels per unit.
+    /// Pane scopes require a current visibility query. Without one, only
+    /// all-track and custom scopes search document items. Global targets
+    /// remain available. The filter also revalidates retained candidates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_time_with_policy_and_filter(
+        &mut self,
+        config: &SnapConfig,
+        candidate: TickReal,
+        context: SnapContext<'_>,
+        policy: &SnapPolicy<'_>,
+        scope: SnapScope<'_>,
+        visibility: Option<&VisibilityQuery<'_>>,
+        filter: impl FnMut(&SnapCandidate) -> bool,
+    ) -> SnapResult {
+        let px_per_tick = context.viewport.px_per_tick();
+        let radii = policy.hysteresis;
+        let previous = self
+            .time
+            .take()
+            .filter(|_| radii.release_px > radii.acquire_px);
+        if config.enabled_time && valid_metric(px_per_tick) && radii.valid() {
+            let mut search = Search {
+                candidate,
+                px_per_tick,
+                policy,
+                bounds: scope.time_bounds,
+                previous,
+                filter,
+                sticky: None,
+                best: None,
+            };
+            if config.snap_playhead && !context.exclusions.playhead {
+                search.consider(SnapTargetId {
+                    time: context.playhead,
+                    kind: SnapTargetKind::Playhead,
+                    track: None,
+                    target_object: SnapObjectId::Playhead,
+                    edge: SnapEdgeKind::Point,
+                    grid_index: None,
+                });
+            }
+            let timebase = context.doc.timebase();
+            if config.snap_frame_grid {
+                search.frames(timebase);
+            }
+            if config.snap_musical_grid {
+                search.musical(timebase, config.musical_subdivision_beats);
+            }
+            if config.snap_keys || config.snap_clip_edges || config.snap_markers {
+                search.items(config, context, scope, visibility);
+            }
+            self.time = search
+                .sticky
+                .or_else(|| search.best.map(|best| best.target));
+        }
+        let time = self.time.map_or(candidate, |target| target.time);
+        let tick = round_tick(time);
+        SnapResult {
+            time,
+            tick,
+            target: self.time,
+            guide: self.time.map(|target| SnapGuide {
+                tick,
+                kind: target.kind,
+            }),
+        }
+    }
+
     pub fn snap_value(&mut self, config: &SnapConfig, candidate: f64, px_per_value: f64) -> f64 {
-        let step = config.value_step;
-        let radius = f64::from(config.value_radius_px);
+        self.snap_value_for_unit(
+            config,
+            &SnapPolicy::from_config(config),
+            UnitTag::Unitless,
+            candidate,
+            px_per_value,
+        )
+    }
+
+    /// Looks up a unit-specific step with the configured value grid as fallback.
+    pub fn snap_value_for_unit(
+        &mut self,
+        config: &SnapConfig,
+        policy: &SnapPolicy<'_>,
+        unit: UnitTag,
+        candidate: f64,
+        px_per_value: f64,
+    ) -> f64 {
+        let step = policy.value_snap_step(unit).unwrap_or(config.value_step);
+        let radii = HysteresisPolicy::from_radius(config.value_radius_px, config.hysteresis_px);
         let distance = |grid: f64| (candidate - grid).abs() * px_per_value;
         self.value = if config.enabled_value
-            && valid_metric(px_per_value, radius)
-            && step.is_finite()
-            && step > 0.0
+            && valid_metric(px_per_value)
+            && radii.valid()
+            && valid_metric(step)
             && candidate.is_finite()
         {
             self.value
-                .filter(|&(previous, previous_step)| {
-                    step.to_bits() == previous_step.to_bits()
-                        && distance(previous) <= radius + extra_radius(config)
+                .filter(|&(previous, previous_step, previous_unit)| {
+                    radii.release_px > radii.acquire_px
+                        && previous_unit == unit
+                        && step.to_bits() == previous_step.to_bits()
+                        && distance(previous) <= f64::from(radii.release_px)
                 })
                 .or_else(|| {
                     let grid = libm::round(candidate / step) * step;
-                    (distance(grid) <= radius).then_some((grid, step))
+                    (distance(grid) <= f64::from(radii.acquire_px)).then_some((grid, step, unit))
                 })
         } else {
             None
         };
-        self.value.map_or(candidate, |(value, _)| value)
+        self.value.map_or(candidate, |(value, _, _)| value)
     }
 
     pub(super) fn release_time(&mut self) {
@@ -188,54 +415,170 @@ impl SnapEngine {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Target {
-    time: TickReal,
-    kind: SnapTargetKind,
-}
-
-struct Search {
+struct Search<'a, F> {
     candidate: TickReal,
     px_per_tick: f64,
-    radius: f64,
-    sticky_radius: f64,
-    previous: Option<Target>,
-    sticky: Option<Target>,
-    nearest: Option<(Target, f64)>,
+    policy: &'a SnapPolicy<'a>,
+    bounds: Option<TickRange>,
+    previous: Option<SnapTargetId>,
+    filter: F,
+    sticky: Option<SnapTargetId>,
+    best: Option<SnapCandidate>,
 }
 
-impl Search {
-    fn consider(&mut self, time: TickReal, kind: SnapTargetKind) {
-        let target = Target { time, kind };
-        let distance = time.diff_f64(self.candidate).abs() * self.px_per_tick;
-        if Some(target) == self.previous && distance <= self.sticky_radius {
+impl<F: FnMut(&SnapCandidate) -> bool> Search<'_, F> {
+    fn consider(&mut self, target: SnapTargetId) {
+        if self
+            .bounds
+            .is_some_and(|range| !range.contains_real(target.time))
+        {
+            return;
+        }
+        let distance = self.candidate.diff_signed_u128(target.time).1;
+        let distance_px =
+            distance as f64 / (1_u128 << TickReal::FRAC_BITS) as f64 * self.px_per_tick;
+        let retained = self.previous == Some(target);
+        let radii = self.policy.hysteresis;
+        let radius = if retained {
+            radii.release_px
+        } else {
+            radii.acquire_px
+        };
+        if distance_px > f64::from(radius) {
+            return;
+        }
+        let next = SnapCandidate {
+            target,
+            tick: round_tick(target.time),
+            distance,
+            distance_px,
+        };
+        if !(self.filter)(&next) {
+            return;
+        }
+        if retained {
             self.sticky = Some(target);
+        } else if self
+            .best
+            .as_ref()
+            .is_none_or(|best| self.prefer(&next, best))
+        {
+            self.best = Some(next);
         }
-        if distance <= self.radius
-            && self.nearest.is_none_or(|(best, pixels)| {
-                distance
-                    .total_cmp(&pixels)
-                    .then_with(|| priority(kind).cmp(&priority(best.kind)))
-                    .then_with(|| time.cmp(&best.time))
-                    .is_lt()
+    }
+
+    fn prefer(&self, next: &SnapCandidate, best: &SnapCandidate) -> bool {
+        let distance = next.distance.cmp(&best.distance);
+        let next = next.target;
+        let best = best.target;
+        let priority = self
+            .policy
+            .priority_rank(next.kind)
+            .cmp(&self.policy.priority_rank(best.kind));
+        let ordering = match self.policy.ranking {
+            SnapRanking::DistanceThenPriority => distance.then(priority),
+            SnapRanking::PriorityThenDistance => priority.then(distance),
+        };
+        ordering
+            .then_with(|| {
+                let earlier = next.time.cmp(&best.time);
+                match self.policy.tie_break {
+                    SnapTieBreak::Later => earlier.reverse(),
+                    SnapTieBreak::DragDirection if self.policy.drag_direction.is_gt() => {
+                        earlier.reverse()
+                    }
+                    _ => earlier,
+                }
             })
+            .is_lt()
+    }
+
+    fn frames(&mut self, timebase: &Timebase) {
+        let num = i128::from(timebase.frame_rate.num());
+        let den = i128::from(timebase.ticks_per_second) * i128::from(timebase.frame_rate.den());
+        if den <= 0 {
+            return;
+        }
+        // Split the Q64.64 product into limbs before multiplying. The integer
+        // part fits in 96 bits even for frame indices wider than i64.
+        let whole = i128::from(self.candidate.floor_tick().0) * num;
+        let fraction = i128::from(self.candidate.0 as u64) * num;
+        let scaled = whole + (fraction >> TickReal::FRAC_BITS);
+        let floor = scaled.div_euclid(den);
+        let exact = scaled.rem_euclid(den) == 0 && fraction as u64 == 0;
+        let ceil = floor + i128::from(!exact);
+        self.grid(SnapTargetKind::FrameGrid, floor, ceil, |frame| {
+            // Match FrameRate::frame_to_tick's ties away from zero, narrowing
+            // only the projected tick, independently for each side.
+            let product = frame.checked_mul(den)?;
+            let round = (product % num).abs() * 2 >= num;
+            let tick = product / num + i128::from(round) * product.signum();
+            Some(Tick(i64::try_from(tick).ok()?).into())
+        });
+    }
+
+    fn musical(&mut self, timebase: &Timebase, step: f64) {
+        let map = &timebase.tempo_map;
+        if !valid_metric(step) {
+            return;
+        }
+        let Ok(beat) = map.tick_real_to_beat(self.candidate) else {
+            return;
+        };
+        let position = beat / step;
+        if !(i128::MIN as f64..i128::MAX as f64).contains(&position) {
+            return;
+        }
+        self.grid(
+            SnapTargetKind::MusicalGrid,
+            libm::floor(position) as i128,
+            libm::ceil(position) as i128,
+            |index| map.beat_to_tick_real(index as f64 * step).ok(),
+        );
+    }
+
+    fn grid(
+        &mut self,
+        kind: SnapTargetKind,
+        floor: i128,
+        ceil: i128,
+        project: impl Fn(i128) -> Option<TickReal>,
+    ) {
+        let target = |index| {
+            Some(SnapTargetId {
+                time: project(index)?,
+                kind,
+                track: None,
+                target_object: SnapObjectId::Grid,
+                edge: SnapEdgeKind::Point,
+                grid_index: Some(index),
+            })
+        };
+        if let Some(previous) = self.previous.filter(|id| id.kind == kind)
+            && let Some(index) = previous.grid_index
+            && index != floor
+            && index != ceil
+            && target(index) == Some(previous)
         {
-            self.nearest = Some((target, distance));
+            self.consider(previous);
+        }
+        if let Some(earlier) = target(floor) {
+            self.consider(earlier);
+        }
+        if ceil != floor
+            && let Some(later) = target(ceil)
+        {
+            self.consider(later);
         }
     }
 
-    fn grid(&mut self, kind: SnapTargetKind, grid_point: impl Fn(TickReal) -> Option<TickReal>) {
-        if let Some(previous) = self.previous.filter(|target| target.kind == kind)
-            && grid_point(previous.time) == Some(previous.time)
-        {
-            self.consider(previous.time, kind);
-        }
-        if let Some(time) = grid_point(self.candidate) {
-            self.consider(time, kind);
-        }
-    }
-
-    fn items(&mut self, config: &SnapConfig, context: SnapContext<'_>) {
+    fn items(
+        &mut self,
+        config: &SnapConfig,
+        context: SnapContext<'_>,
+        scope: SnapScope<'_>,
+        visibility: Option<&VisibilityQuery<'_>>,
+    ) {
         let doc = context.doc;
         let geometry = Geometry {
             doc,
@@ -243,8 +586,7 @@ impl Search {
             view: context.read_view,
             visibility: crate::view::TrackVisibility::default(),
         };
-        let exclusions = context.exclusions;
-        let spread = libm::ceil(self.sticky_radius / self.px_per_tick);
+        let spread = libm::ceil(f64::from(self.policy.hysteresis.release_px) / self.px_per_tick);
         let (min, max) = TickReal::try_from_f64(spread).map_or((Tick::MIN, Tick::MAX), |span| {
             (
                 self.candidate
@@ -256,7 +598,18 @@ impl Search {
                     .unwrap_or(Tick::MAX),
             )
         });
-        for (track, entry) in geometry.rows() {
+        let exclusions = context.exclusions;
+        let mut visit = |track: TrackId, entry: &TrackEntry| {
+            let mut item = |kind, time, target_object, edge| {
+                self.consider(SnapTargetId {
+                    kind,
+                    time: TickReal::from_tick(time),
+                    track: Some(track),
+                    target_object,
+                    edge,
+                    grid_index: None,
+                });
+            };
             match entry.kind() {
                 TrackKind::Clip(index) if config.snap_clip_edges => {
                     let first = index.max_end().partition_point(|&end| end < min);
@@ -266,15 +619,28 @@ impl Search {
                             break;
                         }
                         if !exclusions.clips.contains(&id) {
-                            self.consider(clip.start.into(), SnapTargetKind::ClipEdge);
+                            let object = SnapObjectId::Clip(id);
+                            item(
+                                SnapTargetKind::ClipEdge,
+                                clip.start,
+                                object,
+                                SnapEdgeKind::Start,
+                            );
                             if let Ok(range) = clip.range() {
-                                self.consider(range.end().into(), SnapTargetKind::ClipEdge);
+                                item(
+                                    SnapTargetKind::ClipEdge,
+                                    range.end(),
+                                    object,
+                                    SnapEdgeKind::End,
+                                );
                             }
                         }
                     }
                 }
                 TrackKind::Marker(index) if config.snap_markers => {
-                    for &id in index.markers() {
+                    // A long earlier marker can still end inside the search interval.
+                    let first = index.max_end().partition_point(|&end| end < min);
+                    for &id in &index.markers()[first..] {
                         let Some(marker) = doc.marker(id) else {
                             continue;
                         };
@@ -282,34 +648,81 @@ impl Search {
                             break;
                         }
                         if !exclusions.markers.contains(&id) {
-                            self.consider(marker.range.start().into(), SnapTargetKind::Marker);
-                            self.consider(marker.range.end().into(), SnapTargetKind::Marker);
+                            let object = SnapObjectId::Marker(id);
+                            if marker.range.is_empty() {
+                                item(
+                                    SnapTargetKind::Marker,
+                                    marker.range.start(),
+                                    object,
+                                    SnapEdgeKind::Point,
+                                );
+                            } else {
+                                item(
+                                    SnapTargetKind::Marker,
+                                    marker.range.start(),
+                                    object,
+                                    SnapEdgeKind::Start,
+                                );
+                                item(
+                                    SnapTargetKind::Marker,
+                                    marker.range.end(),
+                                    object,
+                                    SnapEdgeKind::End,
+                                );
+                            }
                         }
                     }
                 }
                 _ if config.snap_keys => {
                     for key in geometry.keys(track, entry).within(min, max) {
                         if !exclusions.keys.contains(&(track, key.id)) {
-                            self.consider(key.tick.into(), SnapTargetKind::Key);
+                            item(
+                                SnapTargetKind::Key,
+                                key.tick,
+                                SnapObjectId::Key(key.id),
+                                SnapEdgeKind::Point,
+                            );
                         }
                     }
                 }
                 _ => {}
             }
+        };
+        if let Some(query) = visibility {
+            if !query.topology().is_current(doc) {
+                return;
+            }
+            for track in query.tracks(scope.tracks, scope.include_summary_descendants) {
+                if (scope.include_locked
+                    || query
+                        .topology()
+                        .get(track)
+                        .is_some_and(|node| !node.effective_locked))
+                    && let Some(entry) = doc.track(track)
+                {
+                    visit(track, entry);
+                }
+            }
+        } else if matches!(
+            scope.tracks,
+            TrackVisibilityScope::AllTracks | TrackVisibilityScope::Custom(_)
+        ) {
+            for (track, entry) in geometry.rows() {
+                if let TrackVisibilityScope::Custom(accept) = scope.tracks
+                    && !accept(track)
+                {
+                    continue;
+                }
+                if scope.include_locked || matches!(doc.locking_track(track), Ok(None)) {
+                    visit(track, entry);
+                }
+            }
         }
     }
 }
 
-fn valid_metric(scale: f64, radius: f64) -> bool {
-    scale.is_finite() && scale > 0.0 && radius.is_finite() && radius >= 0.0
-}
-
-fn extra_radius(config: &SnapConfig) -> f64 {
-    if config.hysteresis_px.is_finite() {
-        f64::from(config.hysteresis_px.max(0.0))
-    } else {
-        0.0
-    }
+fn valid_metric(scale: f64) -> bool {
+    scale.is_finite() && scale > 0.0
 }
 
 const fn priority(kind: SnapTargetKind) -> u8 {

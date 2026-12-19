@@ -1,8 +1,8 @@
 //! A flat snapshot of the committed track tree, independent of pane filters.
 
 use super::{TimelineDoc, TrackFlags};
-use crate::TrackId;
-use alloc::{vec, vec::Vec};
+use crate::{InstanceId, TrackId};
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TopologyNode {
@@ -20,42 +20,68 @@ pub struct TopologyNode {
 pub struct TopologyIndex {
     nodes: Vec<TopologyNode>,
     by_slot: Vec<Option<usize>>,
+    source: Option<(InstanceId, u64)>,
 }
 
 impl TopologyIndex {
     pub fn build(doc: &TimelineDoc) -> Self {
-        let mut nodes: Vec<TopologyNode> = Vec::with_capacity(doc.tracks.len());
-        let mut by_slot = vec![None; doc.track_slot_count()];
-        // Each stack frame owns the remaining siblings and the open parent.
-        let mut stack = vec![(None::<usize>, doc.root_tracks().iter())];
-        while let Some((parent, children)) = stack.last_mut() {
-            let parent = *parent;
-            let Some(&track) = children.next() else {
-                if let Some(index) = parent {
-                    nodes[index].subtree_end = nodes.len();
-                }
-                stack.pop();
+        let mut index = Self::default();
+        index.rebuild(doc);
+        index
+    }
+
+    pub fn is_current(&self, doc: &TimelineDoc) -> bool {
+        self.source == Some((doc.instance_id(), doc.revisions().structure))
+    }
+
+    /// Reuses the preorder and slot buffers, including when the tree grows deeper.
+    pub fn rebuild(&mut self, doc: &TimelineDoc) {
+        self.nodes.clear();
+        self.nodes.reserve(doc.tracks.len());
+        self.by_slot.clear();
+        self.by_slot.resize(doc.track_slot_count(), None);
+        let nodes = &mut self.nodes;
+        let mut parent: Option<usize> = None;
+        let mut roots = doc.root_tracks().iter();
+        loop {
+            // Open nodes form the DFS stack. Until a node closes, its end field
+            // stores the next child offset, so even a deep chain needs no scratch.
+            let next = if let Some(index) = parent {
+                let node = &mut nodes[index];
+                let children = doc.children_of(node.track).expect("validated track tree");
+                let child = children.get(node.subtree_end);
+                node.subtree_end += 1;
+                child
+            } else {
+                roots.next()
+            };
+            let Some(&track) = next else {
+                let Some(index) = parent else { break };
+                nodes[index].subtree_end = nodes.len();
+                parent = nodes[index].parent;
                 continue;
             };
             let entry = doc.track(track).expect("validated track tree");
             let flags = entry.properties().flags;
             let index = nodes.len();
-            by_slot[track.index() as usize] = Some(index);
+            self.by_slot[track.index() as usize] = Some(index);
             nodes.push(TopologyNode {
                 track,
                 parent,
-                subtree_end: index + 1,
-                depth: stack.len() - 1,
+                subtree_end: 0,
+                depth: parent.map_or(0, |i| nodes[i].depth + 1),
                 effective_hidden: flags.contains(TrackFlags::HIDDEN)
                     || parent.is_some_and(|i| nodes[i].effective_hidden),
                 effective_locked: flags.contains(TrackFlags::LOCKED)
                     || parent.is_some_and(|i| nodes[i].effective_locked),
             });
-            if !entry.children().is_empty() {
-                stack.push((Some(index), entry.children().iter()));
+            if entry.children().is_empty() {
+                nodes[index].subtree_end = index + 1;
+            } else {
+                parent = Some(index);
             }
         }
-        Self { nodes, by_slot }
+        self.source = Some((doc.instance_id(), doc.revisions().structure));
     }
 
     pub fn nodes(&self) -> &[TopologyNode] {
@@ -79,6 +105,7 @@ mod tests {
         DocId, LayerOrderPolicy, LayerStackDirection,
         model::{TrackKind, TrackProperties},
     };
+    use alloc::vec;
 
     #[test]
     fn deep_preorder_inherits_flags_and_closes_subtrees_before_siblings() {
