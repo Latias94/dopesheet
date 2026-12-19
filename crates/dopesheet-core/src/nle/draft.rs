@@ -5,7 +5,7 @@ use alloc::{
 
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, LinkGroupId, TrackId};
-use crate::model::doc::edit::{apply, clip_id_at, link_id_at};
+use crate::model::doc::edit::{clip_id_at, link_id_at};
 use crate::model::{Clip, Marker, TimelineDoc};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
@@ -335,7 +335,8 @@ impl<'a> Draft<'a> {
             } else {
                 if layout.is_none() {
                     let mut snapshot = self.doc.clone();
-                    apply(&mut snapshot, &ops, &[])?;
+                    let delta = EditDelta::new(&snapshot, ops.clone());
+                    snapshot.apply_owned(delta)?;
                     layout = Some(snapshot);
                 }
                 layout
