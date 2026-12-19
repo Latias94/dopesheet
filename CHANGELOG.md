@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+Major evaluation architecture, local-cost editing, phase-preserving NLE envelopes, incremental retained view projection, customizable interaction/snap/capability policies, and `.dsbin` v2 tagged-section archive release across all crates while preserving `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` in `dopesheet-core`, `0 B` steady-state hot paths, transparent `.dsbin` v1 & legacy JSON migration, and tiered MSRV (`1.88` core/facade/ffi/wasm/bench, `1.95` egui, `1.97.1` imgui).
+
+### Added
+
+- **Immutable Concurrent Evaluation Plans & Unified `EvalPolicy` (`dopesheet-core`, `dopesheet`, `dopesheet-ffi`, `dopesheet-wasm`)**:
+  - Split compiled playback topology from per-player mutable state: immutable `CompiledCurvePlan`, `CompiledQuatPlan`, and `CompiledGroupPlan` (carrying process-unique `PlanId`, `PublicationStamp`, `EvalPolicy`, `WriteLayout`, and `PlaybackRequirements`) share safely across threads/windows while each reader prepares an exclusive `0 B` `PlaybackScratch` + `PlaybackParams`.
+  - Added orthogonal `EvalPolicy` (`MuteBehavior`, `LockEvalBehavior`, `SoloScope`, `SoloInheritance`, `SoloActivation`, `ZeroWeightEventPolicy`) with `EvalPolicy::playback()` (default: `SelfAndAncestors` mute, `EditOnly` lock, `Request` effective solo with ancestor inheritance), `EvalPolicy::raw()`, and `EvalPolicy::legacy_v03_*()` presets.
+  - Added `PublishedPlayback` in `dopesheet`, concurrent C99 `DsCurvePlan` / `DsPlaybackScratch` handles in `dopesheet-ffi`, and compiled scalar batch evaluation (integer ticks & Q64.64 `TickReal`) in `dopesheet-wasm`.
+- **SubSequence Composition Redesign (`dopesheet-core`)**:
+  - Added document-level `LayerOrderPolicy { TrackTreePreorder, Explicit, LegacySlotOrder }` and `LayerStackDirection { TopDown, BottomUp }` (new docs default to `TrackTreePreorder`; migrated v1 docs preserve `LegacySlotOrder`).
+  - Added 2D logical bindings (`LogicalSubSequenceBinding` with `InstanceSelector` × `ChannelSelector`), deterministic `InstancePathId` on `NestedEventHit`, pre-compiled `CompiledSubSequencePlan`, and pre-warmed `0 B` `SubSequenceWorkspace` with sparse `written_bits` / `touched_slots` preserving unbound slots bit-for-bit under clip fades.
+- **Selection-Scoped Local Preview, Sparse Restore & Byte-Bounded History (`dopesheet-core`, `dopesheet`)**:
+  - Added revision-bound SoA preview mirrors (`PreviewLimits`), `begin_local_lease` / `update_local_lease` (`22.6 ns` / `0 B` Live on 100k-key tracks), `PreparedEdit` bound to `PublicationStamp + Option<PreviewStamp>`, `prepare_lease` / `publish_prepared` (`690 ns` / `5,012 B` commit + history record; `5,825 B` end-to-end through `DopesheetWorkspace` & `WasmStudio`), `apply_owned`, and atomic simultaneous `EditOp::UpdateCurveKeys`.
+  - Added full sparse `RestoreBatch` variants (`CurvePoints`, `QuatPoints`, `DiscretePoints`, `TrackProperties`, `TrackFlags`, `SiblingMove`, `Reparent`, `MarkerValue`, `ClipFields`, `TransitionValue`, `LinkMembership`, `ChannelGroupSlot`, `TimebaseSwap`) decoupling dirty `ChangeSet` from undo storage.
+  - Added dual-bounded `HistoryLimits { max_entries, max_bytes, oversized_entry }` (`KeepNewest` / `DropAndReset`), `HeapFootprint` accounting (including `CurveEnvelopeTree::retained_bytes`), `HistoryJumpStamp` / `jump_to_stamped`, `Arc::try_unwrap` swap replay, and `clear_and_release`.
+- **Decoupled NLE `FadeEnvelope` & `TransitionEnvelope` (`dopesheet-core`, `dopesheet`)**:
+  - Added `FadeCurve { Linear, SmoothStep, CubicBezier, Exponential }`, clip-local signed-offset `FadeEnvelope`, `ClipFades`, and directed `TransitionEnvelope { phase, rising_clip }`.
+  - Added customizable `NleEditOptions` (`FadeSplitPolicy { PreserveEnvelopePhase, RefitToClipBounds, RejectInsideFade }` and `CrossfadeEditPolicy { PreserveEnvelopePhase, RefitOverlap, RejectInsideTransition }`) shared across all NLE planners, feasibility bounds, `LiveReflow`, and `sample_clips`, plus OTIO split lineage & downgrade diagnostics.
+- **Shared Row/Filter Index, Per-Layer Incremental Projection & Customizable Interaction (`dopesheet-core`, `dopesheet`, `dopesheet-egui`, `dopesheet-imgui`, `dopesheet-wasm`)**:
+  - Added `TopologyIndex`, bottom-up `0 B` `FilterWorkspace` (`subtree_match` + `expanded_match` + temporary search expansion), `ExpandedRowIndex` (`128.4 µs` rebuild on 16,384 grouped rows, `11.4 ns` scroll window), and unified `TrackVisibilityScope` / `VisibilityQuery`.
+  - Added owned `ChangeSet` + borrowed `ChangeScope<'a>`, bounded `PublicationLog` on `MultiViewHost` (preserving pane snapshots across commits), `ProjectionDamage` + `ViewUpdate<'a>`, and `0 B` per-layer fast paths (`107–200 ns` for hover, marquee, vertical scroll, Committed peer preview isolation, and WASM `update_snapshot`).
+  - Added customizable `SnapPolicy`, `SnapScope`, `SnapTargetId`, `HysteresisPolicy`, `EditCapabilities` bitflags, `InteractionProfile` (`PendingDrag`, live axis-lock/temp-unsnap/fine-drag modifiers, `PlayheadHitMode`, `ArrowStepMode`, `MarqueeTargetMask`, `TimelineCommand`), `PaneLinkPolicy` with per-field echo prevention, and WASM `update_snapshot` / `snapshot_identity` / `dirty_ranges` / `copy_range_into`.
+- **`.dsbin` v2 Tagged Sections & Bounded JSON v2 (`dopesheet-core`)**:
+  - Added `.dsbin` v2 with length-delimited required/optional sections (`Core`, `FadeEnvelopes`, `TransitionEnvelopes`, `Composition`) under shared cumulative `DecodeLimits`, explicit `encode_doc_v1_compatible` (rejecting lossy downgrades), JSON `schema_version: 2`, and `TimelineDoc::from_json_str_with_limits` / `from_json_slice_with_limits`.
+  - Expanded `dopesheet-bench` with the `incremental` Criterion suite (`179` total benchmarks across 8 suites) and 7 Release allocation gates.
+
+### Changed (**Breaking**)
+
+- Migrated canonical `Clip` to own `fades: ClipFades` and `CrossfadeEdge` to own `envelope: TransitionEnvelope` (legacy `fade_in`/`fade_out` and `TransitionCurve` remain via helpers and `LegacyClipDto`/`LegacyTransitionDto`).
+- Default `.dsbin` encoding (`encode_doc`) now emits v2 (while `decode_doc` transparently auto-migrates v1 archives to `LegacySlotOrder` + linear envelopes); new `TimelineDoc`s default to `LayerOrderPolicy::TrackTreePreorder` and `NleEditOptions::preserve_phase()`.
+- Deprecated `CompiledCurveBatch::evaluate_sync` in favor of immutable `CompiledCurvePlan` + explicit recompilation on topology changes.
+- `TimelineHistoryPanel::jump_to` (ImGui) and stamped host jump APIs now accept `HistoryJumpStamp` to reject stale clicks after `HistoryLimits` eviction; WASM `copy_range_into` validates JS numeric parameters via `f64` before `usize` conversion.
+
+### Fixed
+
+- **P0**: Fixed `CompiledCurveBatch` / `ShardedCurveBatch` / C FFI silent unwritten output slots when distinct tracks issued duplicate full-weight `Override` writes to the same slot (replaced overlapping booleans with mutually exclusive `WriteLayout`).
+- **P1**: Fixed `CurveBatchPlan::build` corrupting previous valid plans on out-of-bounds rebuilds and inverting write order on cross-1024-block slot remapping with equal request count.
+- **P1**: Fixed multi-level non-divisible SubSequence timebases (`3 -> 1 -> 3 ticks/s`) dropping nested events depending on playback step size, eliminated 1-ULP unbound slot drift under clip fades, and preserved caller root `tracks` order & error atomicity.
+- **P1**: Fixed overflow to `+∞` in partial-weight scalar `blend_override` for large finite inputs (`-1e308` / `+1e308` / `0.5`).
+- **P1**: Fixed positive half-frame snap tie-break asymmetry, `Tick::MAX` frame bracketing, sub-tick Q64.64 ranking, long marker culling via `max_end()`, candidate feasibility filtering before snap ranking, multi-anchor `BothEdges`/`SelectionBounds` ranking, and grid fallback on infeasible grid points.
+- **P1**: Fixed non-contiguous selection negative-scale reflection, post-reorder/collision auto-tangent neighbor recalculation, direct `replace_clip` losing reversed crossfade identity/phase, controlled `HistoryCommand` stale `DocumentStamp`, per-field tangent capability enforcement on `ReplaceCurveRange`/`SetCurveTrackKeys` and non-controlled gestures, linked-pane playback dropping `EvalInterval`s, and WASM curve buffer retention when leaving Graph/Split modes.
+- Decoupled Time Snap vs Value Snap toggles, unified shortcuts/wheel scaling, fixed Graph marquee survivor consistency, and eliminated redundant per-frame row re-projection across `dopesheet-egui` and `dopesheet-imgui`.
+
 ## [0.3.0] - 2026-12-19
 
 Host-ergonomics, anti-ABA runtime identity, NLE consolidation, and O(1) zero-allocation incremental playback snapshot release across `dopesheet-core`, `dopesheet`, `dopesheet-egui`, `dopesheet-imgui`, and `dopesheet-wasm` while keeping `.dsbin` v1 / JSON compatibility and tiered MSRV (`1.88` core/facade/ffi/wasm, `1.95` egui, `1.97.1` imgui).
