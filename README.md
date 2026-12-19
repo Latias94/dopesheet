@@ -4,9 +4,16 @@
 
 - **Renderer-agnostic kernel** (`dopesheet-core`): zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
 - **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event sampling, adaptive rulers, live drag previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
-- **Verified for production**: 433+ tests across 7 crates, 162 Criterion benchmarks, 1M-key & 10k-step soak suites, **4.67M** ASan `cargo-fuzz` executions across 5 targets, and Miri Tree-Borrows verification on the C99 FFI boundary.
+- **Verification** includes 179 Criterion benchmarks across 8 suites, allocation gates, a million-key pipeline, 10,000-step edit and parser soaks, and concurrent C99 playback.
 
 ---
+
+## v0.4.0 development highlights
+
+- **Playback.** Share immutable curve, quaternion and group plans across readers with one `PlaybackScratch` per reader. `EvalPolicy` controls mixing, and a warmed `SubSequenceWorkspace` evaluates nested curves and events without heap allocation.
+- **Editing.** Local leases update selected keys. `PreparedEdit` validates the exact preview before publication. Sparse Undo and Redo records have entry and byte limits. Clip fades and directed transitions preserve phase across cuts by default.
+- **Multi-view projection.** A bounded `PublicationLog` lets panes catch up incrementally. `ProjectionDamage` identifies affected layers and tracks. Grouped views reuse an expanded row index while scrolling.
+- **Interchange and embedding.** Tagged `.dsbin` v2 archives retain layer order and envelope phase. Readers migrate v1 automatically. C99 exposes concurrent plans and per-player scratch. WASM exposes compiled batch evaluation and incremental snapshot transfers.
 
 ## Core Capabilities
 
@@ -14,7 +21,7 @@
 - **Production F-Curves, Processing & Modifiers**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` & `AutoSmoothC2` tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation, offline curve processing (`bake`, `resample`, closed-form & weighted Bezier `simplify`, `smooth`, `clean`), bulk authoring ops (`KeyClipboard`, `Mirror`, `Quantize`, `Breakdown`, `SoftSelection`), non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 bounds, and `Quat` Slerp / Squad / native lazy `CubicHermite` + Euler unrolling.
 - **Transactional NLE, Loops & Sub-Sequences**: Two-phase connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete`, single-authority crossfades, half-open `ClipLoopMode` (`Clamp`, `Loop`, `PingPong`), hierarchical `SubSequenceResolver` with exact rational `i128` timebase conversion and cycle detection, document-owned `PreviewWorkspace` leases, and anti-ABA branch-safe `HistoryStack` Undo/Redo (`jump_to`).
 - **Compiled & Parallel Runtime Evaluation**: Ownership-first `CompiledCurveBatch` (64 B cache-line `CachedSpan` + L1-tiled blending + animated `LayerCurveRequest` + live `ReadView`), `CompiledQuatBatch`, `CompiledGroupBatch` (shared-axis deduplication), and opt-in Rayon `ShardedCurveBatch` / `ShardedQuatBatch` with bitwise parity across shard counts.
-- **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v1 binary archive (CRC-32 framing, sparse generation high-water marks, `DecodeLimits` peak-memory and validation-work budgets), zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`), and OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
+- **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v2 binary archive with v1 compatibility (CRC-32 framing, sparse generation high-water marks, `DecodeLimits` peak-memory and validation-work budgets), zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`), and OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
 - **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) with synchronized `MultiViewHost` panes, Inspector, History panel, Outliner filtering/reordering, and `ClipContentPainter` hooks; strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`) and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm`) powering a zero-bundler 100k-key HTML5 Canvas2D playground (`examples/web-playground/`).
 
 ---
@@ -29,7 +36,7 @@
 | [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.38` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.95` |
 | [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `eval`, `binary` | No | — | `1.88` |
 | [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned typed-array WASM bridge for `examples/web-playground` | `wasm-bindgen`, `js-sys` | No | Yes | `1.88` |
-| [`dopesheet-bench`](crates/dopesheet-bench) | 7-suite Criterion harness (161 cases), `0 B` gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 8-suite Criterion harness (179 cases), `0 B` gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
 
 Standalone companions (excluded from the main workspace): [`examples/web-playground/`](examples/web-playground/README.md) (100k-key zero-bundler Canvas2D app) and [`fuzz/`](fuzz/README.md) (5 `cargo-fuzz` libFuzzer targets).
 
@@ -46,8 +53,8 @@ flowchart TB
             Id["id: Generational SlotArena + Runtime InstanceId"]
             Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker, Modifiers, Loops"]
             Curve["curve: Monotonic Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad/Hermite"]
-            Runtime["eval: CompiledCurve/Quat/GroupBatch, Layers, SubSequences, Clips, Events"]
-            Binary["binary: Zero-dep .dsbin v1 (CRC-32, high-water marks, DecodeLimits)"]
+            Runtime["eval: Immutable plans, PlaybackScratch, batches, nested sequences, clips, events"]
+            Binary["binary: .dsbin v2, v1 migration, CRC-32, DecodeLimits"]
         end
         subgraph Edit["edit (Default Authoring Kernel, MSRV 1.88)"]
             Process["curve::process & interaction::ops (Bake, Simplify, Smooth, SoftSelect, Clipboard)"]
@@ -175,7 +182,11 @@ gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
 
 ## Performance & Verification
 
-Selected `v0.1.0` release medians on a desktop x86_64 CPU (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all **161 Criterion cases**, soak telemetry, fuzzing stats, and Miri reports):
+The v0.4.0 development run measured a single-key Live update on a 100,000-key curve at **22.58 ns and 0 B**. Preparing, publishing and recording the edit took **689.88 ns and 5,012 B**. Rebuilding 16,384 grouped rows took **128.39 µs** and querying a 40-row window took **11.36 ns**, both at **0 B**. The report includes the full measurement conditions, confidence intervals and commands for enumerating all 179 cases. [Benchmark report](docs/BENCHMARKS.md)
+
+### Historical v0.1.0 release medians
+
+The following measurements and hardening results were recorded for v0.1.0 on a desktop x86-64 CPU.
 
 | Workload | Median | Throughput / Notes | Heap Alloc |
 |---|---:|---|---:|
@@ -194,7 +205,8 @@ Selected `v0.1.0` release medians on a desktop x86_64 CPU (see [`docs/BENCHMARKS
 | `dopesheet::gltf` 64-joint `CUBICSPLINE` export / import | **3.92 ms / 11.35 ms** | **5.87 M / 2.03 M elems/s**, zero new deps | — |
 | `dopesheet-ffi` 16,384-ch C99 batch / 8-thread concurrent | **181.8 µs / 1.24 M fps** | **`1.12×`** vs pure Rust (`162.3 µs`) | `0 B` |
 
-**Hardening & Verification**:
+### Historical v0.1.0 verification
+
 - **Industrial Soak Suite** (`--release -- --ignored`): 1,000,000-key end-to-end pipeline (`bit_exact`, `0 B` snapshot), 65,536-track × 20 hot recompiles, 10,000-step randomized edit/undo/preview state machine (`172k steps/s`, `bit_exact`), 10,000 adversarial parser bombs (`0` panics), and 8-thread × 50,000-frame C99 FFI concurrency (`bit_exact`).
 - **ASan Fuzzing** ([`fuzz/`](fuzz/README.md)): **4,668,586** coverage-guided libFuzzer + ASan executions across `dsbin_decode`, `gltf_import`, `otio_import`, `curve_simplify`, and `nle_ops` with **0 crashes and 0 invariant violations**.
 - **Miri**: All **7/7** `dopesheet-ffi` unit and multithreaded/aliasing/lifecycle stress tests pass under `-Zmiri-strict-provenance -Zmiri-tree-borrows` with **0 UB, 0 data races, and 0 memory leaks**.

@@ -15,9 +15,15 @@ Logical archive identities and publication counters can coincide across separate
 
 `InstanceId` is issued by a process-local monotonic `AtomicU64` starting at one. Every `TimelineDoc::new`, canonical restore, and clone receives a fresh instance ID. A clone copies committed canonical state and starts with an empty preview workspace. Instance identity is excluded from the archive.
 
-`DocumentStamp` combines this instance with `DocId` and `HistoryHeadId`. Lease identity includes the instance even if owner, sequence and base head coincide. Deltas, plans, proposals, sessions and history reject a foreign instance. Intentional replay requires explicit `EditDelta::rebind_to_doc`. Runtime stamps and revision watermarks stay outside JSON and `.dsbin` v1.
+`DocumentStamp` combines this instance with `DocId` and `HistoryHeadId`. Lease identity includes the instance even if owner, sequence and base head coincide. Deltas, plans, proposals, sessions and history reject a foreign instance. Intentional replay requires explicit `EditDelta::rebind_to_doc`. Archives preserve logical counters. Each load creates a fresh runtime instance.
 
 `EvalCursor` binds the instance, logical document, publication head and revision, track ID and revision, and selected preview sequence. Span reuse additionally checks the mapped time against the cached span. `CompiledCurveBatch` validates the same document instance and committed publication before reading its prevalidated slot indices and descriptors. `SnapshotIdentity` includes the instance alongside its publication and read-view stamps.
+
+### Sharing a compiled publication
+
+`CompiledCurvePlan`, `CompiledQuatPlan` and `CompiledGroupPlan` hold immutable compilation results bound to a publication. Each concurrent reader prepares a separate `PlaybackScratch` from `plan.requirements()` and supplies its own output. Plan clones share a `PlanId`. Scratch checks plan identity before reusing mutable span state. A stale publication requires recompilation. Undersized scratch fails before output writes. The mutable batch APIs retain their own playback state.
+
+`EvalPolicy` unifies mute inheritance, lock behavior, solo scope, inheritance and activation, and zero-weight event handling. `playback()` inherits mute and solo from ancestors, treats locks as edit constraints and activates request-scoped solo for eligible writers with nonzero gain. Zero-gain events trigger by default. `raw()` bypasses mute and solo filters for export. Compatibility batches use family-specific `legacy_v03_*` presets.
 
 ### Ordered scalar modifiers and analytic bounds
 
@@ -62,7 +68,11 @@ The v0.1 archive defaults are empty high-water, modifier, and tangent arrays and
 
 ### Typed composition contracts
 
-`SubSequenceRef` pairs a logical document scope with a host payload key. `SubSequenceResolver` borrows the resolved child document from the host. `SubSequenceBinding` maps a child track to an output slot, and `SubSequenceConfig` defaults the recursion limit to eight. These schema types carry no renderer or host resource ownership.
+`LayerOrderPolicy` defaults to `TrackTreePreorder` on new documents. `Explicit` requires a complete permutation of live tracks. `LegacySlotOrder` preserves historical archive order. `LayerStackDirection::TopDown` lets later layers override earlier ones, and `BottomUp` reverses traversal.
+
+`SubSequenceRef` pairs a logical document scope with a host payload key. `SubSequenceResolver` lends child documents to the compiler. `LogicalSubSequenceBinding` selects an asset, a generational clip path or any instance, then maps a target binding, document-scoped track or legacy track to an output slot. The original `SubSequenceBinding` converts to `AnyInstance` plus `LegacyTrack`. Scoped selectors disambiguate equal track handles in distinct child documents.
+
+`CompiledSubSequencePlan` resolves reachable instances in layer order, checks ancestor cycles and bounds compile work. `plan.workspace()` provisions a `SubSequenceWorkspace` for reachable depth, bound slots and traversal budgets. Warmed `evaluate_curves` and `sample_events` allocate 0 B. Event hits borrow workspace storage and retain the instance path. Consume them before reusing the workspace. ADR-0001 defines nested time projection.
 
 `LayerCurveRequest` adds an optional scalar weight track to the existing fixed weight and blend settings. The existing `CurveEvalRequest` layout and calls remain source-compatible across reference and compiled composition evaluation.
 

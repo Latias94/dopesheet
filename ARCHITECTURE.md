@@ -18,11 +18,11 @@
 |  - `curve`  : correct_bezpart, RTSAFE Newton-Bisection, AutoClamped,            |
 |               segmented AutoSmoothC2, Easing, i128 extrapolation, Quat Squad /  |
 |               CubicHermite, CurveModifier (Stepped/Noise/Wave/Limits)           |
-|  - `eval`   : EvalCursor, CompiledCurveBatch (+ LayerCurveRequest + ReadView),  |
-|               CompiledQuatBatch, CompiledGroupBatch, SubSequenceResolver,       |
+|  - `eval`   : EvalCursor, immutable curve/quat/group plans, PlaybackScratch,    |
+|               EvalPolicy, CompiledSubSequencePlan, SubSequenceWorkspace,        |
 |               sample_clips (prefix-max + loop/warp), sample_events_interval     |
 |                                                                                 |
-|  [feature = "binary"]  (Zero-dep compact runtime & editable `.dsbin` v1)        |
+|  [feature = "binary"]  (Zero-dep `.dsbin` v2 archive and v1 migration)          |
 |  - `binary` : CRC-32 framed binary archive preserving sparse live-slot          |
 |               `max_generation` marks under `DecodeLimits` peak-RAM/work budgets |
 |                                                                                 |
@@ -31,11 +31,11 @@
 |  - `curve::process`: bake, resample, Bezier simplify, C2 smooth, clean keys     |
 |  - `model::envelope`: Lazy 4-ary M4 CurveEnvelopeTree (analytic modifier bounds)|
 |  - `nle`         : Two-phase feasibility + deterministic structural EditPlan    |
-|  - `transaction` : Branch-safe EditDelta (`ReplaceCurveRange`, `MoveTrack`),    |
+|  - `transaction` : EditDelta, PreparedEdit, sparse restore, HistoryLimits,      |
 |                    `EditOutcome::NoChange`, `HistoryStack::jump_to`             |
 |  - `interaction` : TimelineSession, PreviewWorkspace leases (+ ephemeral drag), |
 |                    SoftSelection, Clipboard/Mirror/Quantize/Breakdown, HitTest  |
-|  - `view`        : Viewport2D, MultiViewHost, TrackFilter, 0-B ViewSnapshot     |
+|  - `view`        : FilterWorkspace, ExpandedRowIndex, ProjectionDamage          |
 +----------------------------------------+----------------------------------------+
                                          |
         +--------------------------------+--------------------------------+
@@ -43,7 +43,7 @@
 +------------------------------+ +------------------------------+ +------------------------------+
 |  dopesheet (Facade Crate)    | |  Thin Studio UI Adapters     | |  Native & Web ABI Crates     |
 |  - Re-exports dopesheet-core | |  - `dopesheet-imgui`         | |  - `dopesheet-ffi` (C99 ABI, |
-|  - `DopesheetWorkspace`      | |    (dear-imgui-rs 0.24 WGPU) | |    `include/dopesheet.h`)    |
+|  - Workspace, MultiViewHost  | |    (dear-imgui-rs 0.24 WGPU) | |    `include/dopesheet.h`)    |
 |  - `format` (shared readouts)| |  - `dopesheet-egui`          | |  - `dopesheet-wasm` (JS-owned|
 |  - `gltf` (glTF 2.0 I/O)     | |    (egui 0.38, MSRV 1.95)    | |    typed-array bridge)       |
 |  - `otio` (OTIO + Stack.1)   | |  - Custom engines / Bevy ... | |  - `examples/web-playground` |
@@ -58,22 +58,26 @@
    - `MultiViewHost` owns panes by `SessionId` and advances shared playback once per frame. `TimelineEditor` borrows a pane or single-view workspace. `reload_doc` preserves pane IDs, preferences and snapshot capacity while resetting history, transport and transient interaction state.
    - `EditPolicy::ReadOnly` preserves selection, navigation and playback. `InputChanges` records actual effects, and `captured_button` reports the final capture state. After publication, `SelectionRemap::replaced_keys` follows disappeared identities in every pane. `initiating_view` redirects only the origin when a duplicate or paste leaves the source alive.
    - `Live` gestures (including soft-selection drags and blank-tick ephemeral scrubbing) mutate only `PreviewWorkspace` via short `&mut TimelineDoc` calls; readers explicitly choose `ReadView::Committed` or `ReadView::Preview(lease_id)` (or `ReadView::ActivePreview`).
-   - Any committed mutation or host Undo invalidates active leases first, preventing stale `Cancel` rollbacks from clobbering host edits.
+   - Local leases reuse track mirrors and transform selected keys in Begin order. All affected tracks stage changes before a Live update becomes visible. Committed mutations invalidate active leases before publication.
+   - `EditCapabilities` controls which operations a session accepts. `PaneLinkPolicy` controls shared navigation, selection, visibility and preview following.
 2. **Strict Separation of Gesture Keys vs. Projected Eval Spans (`ADR-0002`, `ADR-0003`, `ADR-0005`)**:
    - Coincident keys created while box-scaling through `0.0` retain all `KeyId`s in `PreviewWorkspace`'s gesture buffer while projecting into a strictly increasing (`t[i] < t[i+1]`) eval view shared identically by 3D eval, GraphEditor, DopeSheet, and M4 envelopes.
    - Offline curve processing (`bake_curve`, `resample_curve`, `simplify_curve_bezier`, `smooth_curve`, `clean_redundant_keys`) and bulk authoring ops commit atomically via `EditOp::ReplaceCurveRange`, returning `EditOutcome::NoChange` without clearing Redo on genuine no-ops.
 3. **Branch-Safe Atomic Transactions & Runtime Identity (`ADR-0003`, `ADR-0006`)**:
    - `DocumentStamp { instance_id, doc_id, history_head }` binds leases, deltas, plans, proposals, history and sessions. `apply_delta` validates identity even for empty input. `EditOutcome<T>::NoChange` leaves history, Redo, revisions and peer leases intact.
-   - `DocumentRevisions` tracks structure, data and timebase publication watermarks. `ViewRevisions` tracks viewport, visibility, selection, playhead and overlays. `project_track_rows` supplies a filtered hierarchy in any view mode. With unchanged dependencies, `update_view_snapshot` moves the playhead in O(1) and allocates 0 B.
-   - `TimelineDoc` carries a process-unique runtime `InstanceId`; compiled batches (`CompiledCurveBatch`, `CompiledQuatBatch`, `CompiledGroupBatch`, `ShardedCurveBatch`, `ShardedQuatBatch`) validate `(InstanceId, doc_id, history_head, publish_rev)` in $O(1)$ before reusing cached spans.
+   - `prepare_lease` captures the publication and exact `PreviewStamp`. `publish_prepared` revalidates both before applying the staged `PreparedEdit`. Sparse `RestoreBatch` records support Undo and Redo under entry and estimated byte limits.
+   - The facade's bounded `PublicationLog` supplies contiguous changes to lagging panes. A gap forces a full rebuild. `DocumentRevisions` and `ViewRevisions` drive layer invalidation. `update_view_snapshot` can advance a committed peer's preview identity without geometry work or move just the playhead in O(1). Detailed updates expose `ProjectionDamage`.
+   - `FilterWorkspace` uses a shared `TopologyIndex` to populate `ExpandedRowIndex`. Vertical scroll queries a visible window in the retained order.
+   - `CompiledCurvePlan`, `CompiledQuatPlan` and `CompiledGroupPlan` are immutable and publication-bound. Each reader supplies exclusive `PlaybackScratch` prepared for the plan's requirements. `EvalPolicy` controls mute, locks, solo and zero-gain events. Mutable compatibility batches retain their own scratch and legacy policies.
 4. **Transactional Two-Phase NLE, Loops, Composition & Spike-Exact Visualization (`ADR-0004`, `ADR-0006`)**:
    - `move_feasibility` and `plan_move` share the NLE boundary search with other clip edits. NLE operators validate unified clip source maps `phi(u)` (including interior warp extrema, loop/ping-pong source folds, and crossfade handle margins), link groups, and spanning-clip policies to emit a deterministic structural `EditPlan` with explicit `ClipId` and `LinkGroupId` maps.
    - `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) compose cleanly onto scalar curves while preserving conservative analytic M4 envelope bounds (`CurveEnvelopeTree`) and excluding modifier noise from `ClipTimeWarp::Curve`.
-   - `SubSequenceResolver` evaluates nested sequences with exact rational `i128` timebase conversion, ancestor-only cycle checks, separate-branch crossfade blending, and interval child event propagation.
+   - Clip-local `FadeEnvelope` values and directed, overlap-local `TransitionEnvelope` values retain their phase through structural edits by default. `NleEditOptions` selects refit or rejection policies independently.
+   - `LayerOrderPolicy` and stack direction define composition order. `CompiledSubSequencePlan` resolves logical bindings through `SubSequenceResolver` with ancestor-only cycle checks. Warmed `SubSequenceWorkspace` storage serves nested curves and interval events. Directed event projection carries exact rational times through linear rate changes (ADR-0001).
 5. **Bounded Binary Persistence & Explicit FFI/WASM ABI Contracts (`ADR-0007`, `ADR-0008`)**:
-   - `.dsbin` v1 enforces CRC-32 framing, sparse `max_generation` preservation, and `DecodeLimits` peak-RAM/work budgets with `try_reserve_exact`.
+   - `.dsbin` writes tagged v2 sections and migrates flat v1 inputs. Both share CRC-32 framing, sparse `max_generation` preservation and `DecodeLimits` budgets. `encode_doc_v1_compatible` checks lossless representability. Bounded JSON readers share the canonical migration and validation path.
    - `dopesheet-ffi` isolates all `unsafe` code behind explicit C99 ownership/aliasing/concurrency/`panic=unwind` contracts, rejecting partially overlapping `base`/`out` buffers while safely supporting exact in-place mode.
-   - `dopesheet-wasm` copies snapshots into JS-owned reusable `Float32Array`/`Uint32Array` buffers with exact `u32` generational IDs and `i64` ticks, avoiding linear-memory UAF views.
+   - C99 readers share `DsCurvePlan` with one `DsPlaybackScratch` per player. `dopesheet-wasm` exposes compiled playback, `update_snapshot`, `snapshot_identity` and dirty ranges for checked `copy_range_into` transfers into JS-owned arrays.
 
 ## Non-Goals
 

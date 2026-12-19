@@ -1,25 +1,72 @@
-# Dopesheet Benchmark & Verification Report (`v0.1.0`)
+# Dopesheet benchmark and verification report
 
-`crates/dopesheet-bench` is a non-published workspace crate housing **7 Criterion benchmark suites** (161 measured cases), two centralized `allocation-counter` steady-state **`0 B`** regression gates (`all_hot_path_benchmarks_allocate_zero_bytes_in_steady_state` and `all_composition_and_parallel_hot_paths_allocate_zero_bytes_in_steady_state`), and an industrial stress/soak suite (`tests/stress_suite.rs`).
+Criterion lists **179 unique benchmarks across 8 suites** in `dopesheet-bench`. The v0.4.0 measurements below cover the 14 cases in `incremental`. The v0.1.0 tables preserve historical timings and verification results.
 
 ## Reproducing Benchmarks & Stress Soaks
 
 ```sh
-# Run all 7 Criterion suites
+# Enumerate cases, then run all eight suites
+cargo bench -p dopesheet-bench --all-features -- --list
 cargo bench -p dopesheet-bench
 
-# Run a single suite with quick sampling
+# Reproduce the v0.4.0 timings and allocation checks
+cargo bench -p dopesheet-bench --all-features --bench incremental -- --warm-up-time 1 --measurement-time 2 --sample-size 30 --noplot
+cargo test --release -p dopesheet-bench --lib incremental:: -- --nocapture --test-threads=1
+
+# Sample the runtime suite
 cargo bench -p dopesheet-bench --bench eval_runtime -- --warm-up-time 1 --measurement-time 2 --sample-size 30
 
 # Verify centralized 0 B steady-state allocation gates & default stress tests
 cargo nextest run -p dopesheet-bench -p dopesheet-ffi
 
-# Run heavy release industrial soak tests (1M keys, 65k tracks, 10k state-machine steps, 10k parser bombs, 8-thread FFI)
-cargo test --release -p dopesheet-bench --test stress_suite -- --ignored --nocapture --test-threads=1
-cargo test --release -p dopesheet-ffi --test ffi_stress -- --ignored --nocapture --test-threads=1
+# Run the five ignored release soaks one at a time, with telemetry
+cargo nextest run --release -p dopesheet-bench -p dopesheet-ffi --all-features --run-ignored only --test-threads 1 --success-output immediate
 ```
 
-## Reference Baseline (`v0.1.0`)
+### Counting cases
+
+The listing produced 179 lines ending in `: benchmark` and 179 distinct names. In PowerShell, count only those lines so setup diagnostics and test listings cannot affect the result.
+
+```powershell
+$cases = @(cargo bench -p dopesheet-bench --all-features -- --list | Where-Object { $_ -match ': benchmark$' })
+$cases.Count
+($cases | Sort-Object -Unique).Count
+```
+
+## v0.4.0 measurements · 2026-12-20
+
+Measured on Windows x86-64 with Rust 1.100.0 and Criterion 0.8.2 in the optimized bench profile. Each case used 1 s warmup, 2 s measurement and 30 samples. Times are Criterion point estimates with 95% confidence intervals. Rust heap bytes come from separate release tests using `allocation-counter`. A dash indicates that the new tests did not measure that entire operation.
+
+| Criterion case | Estimate | 95% interval | Heap |
+|---|---:|---:|---:|
+| `edit/local_100k/live` | 22.58 ns | 22.31–22.79 ns | 0 B |
+| `edit/local_100k/commit_record` | 689.88 ns | 680.86–702.02 ns | 5,012 B |
+| `view/grouped_16384/rebuild` | 128.39 µs | 125.37–131.88 µs | 0 B |
+| `view/grouped_16384/window` | 11.36 ns | 10.29–12.35 ns | 0 B |
+| `view/incremental/hover` | 200.00 ns | 199.07–201.26 ns | 0 B |
+| `view/incremental/marquee` | 135.50 ns | 134.95–136.11 ns | 0 B |
+| `view/incremental/scroll_y` | 198.39 ns | 197.50–199.51 ns | 0 B |
+| `view/incremental/committed_peer` | 107.15 ns | 106.66–107.70 ns | 0 B |
+| `view/incremental/wasm_update_snapshot` | 339.79 ns | 313.45–366.69 ns | 0 B |
+| `playback/4096/legacy_batch` | 21.34 µs | 21.22–21.47 µs | — |
+| `playback/4096/prepared_plan` | 22.02 µs | 21.57–22.60 µs | 0 B |
+| `playback/4096/shared_plan_2_readers` | 34.19 µs | 33.24–35.61 µs | — |
+| `subsequence/prepared/curves` | 151.93 ns | 151.16–152.56 ns | 0 B |
+| `subsequence/prepared/events` | 2.608 µs | 2.602–2.615 µs | 0 B |
+
+### What each measurement includes
+
+- **Single-key edit.** A local lease moves the middle key of a 100,000-key curve by one tick in alternating directions, with default `LocalEditIntent` and no collision. Live times `update_local_lease`. Commit times `prepare_lease`, `publish_prepared` and `HistoryStack::record` into an empty stack. The allocation gate requires less than 64 KiB for that sequence.
+- **Grouped rows.** Each of 8,192 parent groups has one child. Rebuild runs `FilterWorkspace::rebuild` with the default filter and an existing `TopologyIndex`. The window case queries 40 visible rows through `ExpandedRowIndex` at changing offsets with 20 px rows and an 800 px pane.
+- **Incremental projection.** A 400 × 280 split view contains one two-key curve. The four `update_view_snapshot` cases check hover styles and overlay, marquee overlay, 7 px vertical scrolling, and committed identity refresh during another session's preview. The last case updates zero layers. The WASM case runs `WasmStudio::update_snapshot` natively on the 100k-key demo after a 1/60 s playback step. Only the playhead layer changes. Browser execution and JS transfer are outside this measurement.
+- **Timing boundaries.** Commit and incremental snapshot cases use per-operation `Instant` timing inside Criterion. Lease acquisition, trigger dispatch and teardown occur outside the measured interval. Timer overhead is included.
+- **Prepared playback.** Each reader samples 4,096 distinct eight-key curves. The two-reader figure covers two complete evaluations and Rayon dispatch on a two-thread pool. The allocation test measures each reader inside its thread and checks bitwise parity against `CompiledCurveBatch`. The nested plan traverses two clip levels to one 128-key curve or eight event hits using a warmed `SubSequenceWorkspace`.
+
+### Release soaks
+
+All five release soaks passed. The parser corpus rejected 5,000 `.dsbin`, 2,500 glTF and 2,500 OTIO inputs with zero panics. Binary cases cover v1 compatibility and v2 section headers, manifests, payload counts, oversized lengths and empty-section floods. Structural mutations carry a fresh CRC. Each `.dsbin` rejection checks the measured peak against 128 KiB. The million-key pipeline retained bitwise parity and allocated 0 B for warmed snapshots. The 65,536-track recompile, 10,000-step history and eight-thread FFI workloads also passed their parity checks.
+
+## Historical reference baseline (`v0.1.0`)
 
 Measured under `--profile bench` (`opt-level = 3`, 1 s warmup / 1–2 s measurement per case) on a desktop hybrid x86_64 Windows workstation. P-core isolated medians are noted in parentheses where hybrid scheduling introduces variance.
 
@@ -195,7 +242,7 @@ Measured under `--profile bench` (`opt-level = 3`, 1 s warmup / 1–2 s measurem
 | `multiview_and_filter/multiview_2pane_filtered_snapshot_100k` | `3.01 ms` | `664.4 snaps/s` (2 linked panes + active `TrackFilter`, `0 B` steady-state) |
 | `wasm_bridge/wasm_studio_100k_rebuild_snapshot_native` | `1.72 ms` | 100k-key `WasmStudio` snapshot rebuild + typed-array pack (`0 B` steady-state) |
 
-## Industrial Stress Soaks, ASan Fuzzing & Miri Verification
+## Historical stress soaks, ASan fuzzing and Miri (`v0.1.0`)
 
 ### Heavy Release Soak Telemetry (`--release -- --ignored --nocapture --test-threads=1`)
 

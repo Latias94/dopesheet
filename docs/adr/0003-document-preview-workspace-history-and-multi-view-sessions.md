@@ -14,7 +14,8 @@
    - All lease operations (`begin_lease`, `update_lease`, `commit_lease`, `cancel_lease`) take short-lived `&mut TimelineDoc` borrows per call (never held across frames).
    - A `LeaseId` binds `(instance_id: InstanceId, doc_id: DocId, owner: SessionId, lease_seq: u64, base_head: HistoryHeadId)`.
    - Readers explicitly select `ReadView::Committed`, `ReadView::Preview(LeaseId)`, or `ReadView::ActivePreview` (falling back to `Committed` when no lease is active).
-   - Any committed mutation (including external host Undo or `apply_delta`) invalidates and discards any active `PreviewWorkspace` first (bumping `preview_seq` and `history_head`), so a delayed `Cancel` from a stale view is a safe no-op and can never overwrite committed host state.
+   - A committed mutation invalidates the active lease before publication. A delayed cancel cannot roll back a host edit. The workspace can reuse the underlying storage.
+   - `begin_local_lease` validates selected generational IDs, budgets mirrors for the affected tracks under `PreviewLimits` and records dense Begin order. `update_local_lease` visits selected keys only, stages all tracks before exposing changes and reports per-track damage. The mirror retains unselected neighbors for evaluation and tangent work. Reordering or collisions can require full projection. `LocalEditIntent` controls tangent recalculation and collision handling.
 2. **Gesture Key Buffer vs. Strictly Increasing Projected Eval View**:
    - Inside `PreviewWorkspace`, touched `CurveTrack`s retain two pre-allocated scratch representations:
      1. **Gesture Buffer**: preserves every original `KeyId` and its immutable `Begin` snapshot so box-scaling through `0.0` (and negative reflection swapping handles and interval ownership) never crushes or deletes keys, and hit-testing lists every key in a coincident stack.
@@ -30,12 +31,24 @@
    - `DocumentStamp` combines instance, logical document and history head. Deltas, proposals, plans, restore edits, session bindings and history validate this identity. Deferred history jumps carry the stamp observed by the caller and validate it before synchronization or replay. A stale empty delta fails validation. A current empty delta without a restore patch returns `EditOutcome::NoChange`.
    - `TimelineEditor::handle_input` produces controlled proposals and plans. `apply_input_outcome` accepts them once. `dispatch_input` combines both steps. Only published edits enter history, and Undo and Redo issue fresh heads.
 4. **Explicit Cache & Cursor Binding**:
-   - `EvalCursor` stores `(doc_id, track_id, track_rev, preview_seq, seg_idx, CursorState)` and verifies `t` still sits inside `[times[seg_idx], times[seg_idx + 1])` before reusing `seg_idx`.
+   - `EvalCursor` checks instance, publication, track identity and revision, preview sequence and cached span bounds before reusing a segment.
    - `EditPolicy::ReadOnly` cancels the local mutation while allowing selection, framing, transport and peer previews. `InputChanges` reports actual changes across synchronization and dispatch. Visibility covers filtering and collapse independently of scrolling. Preview changes compare the active lease and its sequence, so a publication without a preview leaves that flag clear. Use the final `captured_button` for pointer routing and `cancel_gesture` for explicit cancellation.
 5. **Pane ownership and publication order**
    - `MultiViewHost` owns panes keyed by `SessionId`. `TimelineEditor` borrows a workspace or one pane. Advance shared playback once and process each traversal and seek in order.
    - After publishing, cancel interrupted gestures before applying `SelectionRemap`. Replay `replaced_keys` for every pane in publication order, including Redo and forward jumps. Only the origin consumes `initiating_view` for surviving duplicate or paste sources, including new destinations. Skipped writes preserve their sources. Prune stale handles after the last mapping.
    - Adoption invalidates incoming previews. `reload_doc` preserves pane IDs, preferences and reusable snapshot storage, clears gestures and selections, resets history and pauses transport. Call `reconcile_external_doc_edit` after direct document writes.
+
+### Preparing a gesture and recording history
+
+`prepare_lease` builds a `PreparedEdit` against the current `PublicationStamp` and `PreviewStamp { lease, preview_seq }`. `publish_prepared` checks both again. Even a later Live update under the same lease makes the prepared gesture stale. Record the resulting `AppliedDelta` once after successful publication. A genuine `NoChange` preserves Redo.
+
+Internal `RestoreBatch` variants retain sparse point changes, settings, splices and hierarchy moves for reversible edits. `HistoryLimits` bounds the combined Undo and Redo chain by entry count and estimated retained bytes. The defaults are 100 entries and 64 MiB. `KeepNewest` permits a single oversized edit and exposes `over_budget()`. `DropAndReset` discards the chain when that edit cannot fit.
+
+### Catching up a pane
+
+The facade's `PublicationLog` retains ordered before/after stamps and `ChangeSet` values for 64 publications by default. A pane at the head is current. A contiguous suffix supplies incremental changes. A gap, eviction or discontinuity requires a full rebuild. This log serves projection independently of Undo retention.
+
+`PaneLinkPolicy` links time window, playhead, selection, collapse, filter, graph Y and preview following independently. `EditCapabilities` gates selection, transport, keys, tangents, clips, markers, hierarchy, track properties, history and clipboard operations at the interaction boundary.
 
 ## Consequences & Trade-offs
 - **Gains**: Zero split-brain ownership between editor previews and host Undo, bit-identical preview reads across all views and 3D runtime, lossless scale-through-zero gestures, and mathematically sound branched Undo/Redo.

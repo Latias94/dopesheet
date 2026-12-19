@@ -52,3 +52,7 @@ harness = false
 [[bench]]
 name = "interop_and_abi"
 harness = false
+
+[[bench]]
+name = "incremental"
+harness = false

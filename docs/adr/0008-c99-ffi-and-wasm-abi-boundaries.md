@@ -36,6 +36,12 @@ The caller supplies correctly aligned pointers to live storage covering the spec
 
 The batch input and output ranges must be entirely disjoint or start at exactly the same address. The adapter checks addresses and byte extents before forming Rust slices and returns `DS_STATUS_INVALID_ARGUMENT` for partial overlap. In-place evaluation uses a single mutable view of caller storage. Scalar evaluation copies the active base slots into batch-owned scratch before applying writes. Quaternion evaluation applies writes directly to the initialized slots. Disjoint outputs can be uninitialized on entry. Scalar writes are staged in scratch and copied into the output. For quaternions, the adapter seeds the output via a raw copy before creating the mutable slice. Evaluation uses the allocation made at compilation and preserves base values in unused slots.
 
+### Concurrent scalar playback
+
+`ds_curve_plan_compile_with_policy` creates an immutable `DsCurvePlan` for a document publication. Choose compatible `DS_EVAL_*` flags and query `ds_curve_plan_requirements` for capacities and staging bytes. Each reader creates an exclusive `DsPlaybackScratch` with `ds_playback_scratch_create` and calls `ds_playback_scratch_prepare` before evaluation or after switching plans.
+
+Readers may call `ds_curve_plan_evaluate` concurrently against the same read-only document and plan with independent scratch and outputs. Each call accepts disjoint or exactly in-place buffers and preserves unbound base slots. Recompile after publication. Join readers before mutation or destruction, then release each handle once with `ds_playback_scratch_destroy` or `ds_curve_plan_destroy`. Both accept `NULL`.
+
 ### C99 error and panic reporting
 
 Each C entry point catches unwinding Rust panics with `catch_unwind` when built with `panic = "unwind"`. Status-returning calls report `DS_STATUS_INTERNAL_PANIC`. Constructors returning a direct pointer return `NULL`, the ABI version query returns zero, and void calls report the error through the thread-local message. The error getter always returns a non-null NUL-terminated UTF-8 string, including an empty string when no error is recorded. Its pointer is valid until the next `ds_*` call on the same thread. The getter leaves the message available for repeated queries.
@@ -47,6 +53,14 @@ The caller remains responsible for pointer validity, lifetimes, aliasing, and th
 The WASM adapter keeps `TimelineViewSnapshot` and its projection scratch inside the module. JavaScript allocates and reuses typed arrays backed by its own `ArrayBuffer` storage. For each snapshot, the adapter checks destination capacities, copies the initialized projected fields into those arrays, and reports the written counts and snapshot identity. JavaScript renders the written ranges and may retain them across later module calls and WASM memory growth. A retained snapshot's contents remain valid until JavaScript overwrites or reuses its buffers.
 
 Keep any temporary view into linear memory inside the synchronous copy and obtain it after operations that may grow memory. Module growth can detach old views, and the next projection can reuse Rust's scratch storage. Carry ticks and 64-bit identities losslessly if exposed to JavaScript. Positions projected into screen space can use floating-point typed arrays.
+
+### Incremental WASM transfer and compiled evaluation
+
+`update_snapshot` repacks affected layers. Read `dirty_layers_mask` and `dirty_ranges` before the next update. Each triple identifies a buffer, first element and replacement length. The current adapter replaces whole affected buffers, with zero length indicating removal. `copy_range_into` copies a checked element range to the prefix of a matching typed array. Invalid type, bounds or capacity returns zero and leaves the destination intact.
+
+`snapshot_identity` is empty before projection. It then returns low/high `u32` pairs for instance, document, history head, publication revision, preview sequence, lease owner and lease sequence. Committed reads use zero for the last two pairs. Interactive layer changes can occur under the same document identity.
+
+`compile_curve_plan` takes four `u32` values per request (track index, generation, slot, blend), one weight per request and the output slot count. Blend codes 0 and 1 select override and additive writes in request order. `WasmCurvePlan::evaluate` reuses the player's scratch and accepts a signed floor tick and unsigned fractional limb as JavaScript `BigInt` values with `f64` base and output arrays.
 
 ## Consequences
 

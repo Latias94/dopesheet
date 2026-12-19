@@ -23,11 +23,21 @@
      - Inverse beat uses a 4-term Taylor series for `|x| < 1e-6` and scaled `libm::expm1` / `exp` with bounded argument verification on segment compilation.
    - Prefix sums store `start_tick: TickReal` accumulated directly from local segment durations as the **single authoritative time index** (never an absolute `f64` seconds lookup); intra-segment conversions subtract `start_tick` first so local deltas stay exact.
    - `TimeSigMap` anchors changes by strictly increasing `bar: i64` (deriving exact rational quarter-note `start_beat` from bar `0` with Euclidean division for negative bars) and supports optional beat-grouping descriptors (`[3, 3]` for `6/8`, `[2, 2, 3]` for `7/8`).
-   - Musical mouse snapping projects both surrounding candidate grid beats back to `Tick`/pixels and selects the closer candidate in viewport metric space.
+   - Musical snapping maps the surrounding grid beats through the local tempo segments into `TickReal` for comparison.
 4. **Adaptive Multi-Scale `RulerSolver` (`edit` feature)**:
    - Implements Rerun-style 3-tier smooth fade (`Small`, `Medium`, `Big` with continuous `line_strength` and `label_alpha`) over integer grid-index enumeration (never `f64` `beat += 1` loops that stall at `2^53`).
    - Supports `Seconds`, `Frames`, `Smpte` (validating drop-frame strictly on legal rates `29.97` / `59.94` with the 10-minute rule), and `Musical` (partitioning step selection across tempo/time-signature segments while preserving phase).
    - Emits zero-allocation `RulerLabel` enum payloads formatted into caller stack buffers by UI adapters.
+
+### Frame bracketing and snap ranking
+
+Frame snapping brackets the original Q64.64 candidate with exact rational frame indices. Split the whole and fractional limbs before multiplying by the frame numerator. Euclidean division by `ticks_per_second * den` gives the lower index even at negative times. Advance the upper index only when a remainder or fractional limb survives. Project each side independently, round half ticks away from zero and narrow the resulting tick. This keeps a valid neighbor available near the limits of `i64`.
+
+`TickReal::diff_signed_u128` supplies the exact magnitude for ranking, including sub-tick differences across the signed range. Pixel distances determine acquisition and release radii. A retained target has hysteresis, and `SnapRanking` orders eligible candidates by distance or priority first.
+
+### Multi-level event projection
+
+Nested traversal carries directed endpoints, open/closed flags and reduced `i128` rational times across rate conversions, linear speeds, offsets and lap reflections. Cross-cancellation precedes checked multiplication. Project a child event back through its ancestor chain before flooring the result to Q64.64. This preserves boundary ownership when a host splits a traversal into adjacent steps. Nonlinear warp crossings use the original knot pair and identified monotone branch for a repeatable inverse. Unrepresentable arithmetic returns `ArithmeticOverflow`.
 
 ## Consequences & Trade-offs
 - **Gains**: Bit-exact frame/audio/NTSC alignment, shift-invariant ±414-year arithmetic, full DAW-grade variable tempo integration in `no_std + alloc`, and zero-pop continuous ruler zooming.

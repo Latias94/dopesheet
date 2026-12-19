@@ -7,7 +7,8 @@ use std::panic::{UnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use dopesheet::binary::{
-    DSBIN_HEADER_LEN, DecodeLimits, decode_doc, decode_doc_with_limits, encode_doc, inspect_header,
+    DSBIN_HEADER_LEN, DecodeLimits, decode_doc, decode_doc_with_limits, encode_doc,
+    encode_doc_v1_compatible, inspect_header,
 };
 use dopesheet::curve::{
     BakeOptions, BakeStep, CurveModifier, CurveSmoothMode, Interpolation, KeyTangent, QuatInterp,
@@ -1403,12 +1404,14 @@ fn reframe_dsbin(bytes: &mut [u8]) {
     write_u32(bytes, 12, !crc);
 }
 
+const WARP_CLIPS: usize = 24;
+
 fn shared_warp_archive(distinct_windows: bool) -> Vec<u8> {
     let mut doc = TimelineDoc::new(DocId(510));
     let keys: Vec<_> = (0..64).map(|i| (i * 4, (i * 4) as f64)).collect();
     let warp = add_curve(&mut doc, None, &keys);
     let track = add_clip_track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
-    for i in 0..24 {
+    for i in 0..WARP_CLIPS as i64 {
         let mut clip = Clip::new(
             range(i * 192, 128),
             Tick::ZERO,
@@ -1444,9 +1447,20 @@ fn dsbin_corpus(cases: usize, rng: &mut Xorshift64) {
         max_validation_work_units: 450,
     };
 
+    const CORE: usize = DSBIN_HEADER_LEN;
+    const MANIFEST: usize = CORE + 8;
+    const V2_PREFIX: usize = 8 + 1;
     let mut doc = TimelineDoc::new(DocId(500));
     add_curve(&mut doc, None, &[]);
-    let seed = encode_doc(&doc).unwrap();
+    let tagged = encode_doc(&doc).unwrap();
+    assert_eq!(inspect_header(&tagged).unwrap().version, 2);
+    assert_eq!(&tagged[CORE..CORE + 4], &[1, 0, 1, 0]);
+    assert_eq!(tagged[MANIFEST], 0);
+    decode_doc_with_limits(&tagged, LIMITS).unwrap();
+    doc.set_layer_order_policy(dopesheet::LayerOrderPolicy::LegacySlotOrder)
+        .unwrap();
+    let seed = encode_doc_v1_compatible(&doc).unwrap();
+    assert_eq!(inspect_header(&seed).unwrap().version, 1);
     assert_eq!(&seed[TRACK_COUNT..TRACK_COUNT + 4], &1_u32.to_le_bytes());
     for offset in [KEY_COUNT, TRACK_HIGH_WATER, CLIP_COUNT] {
         assert_eq!(&seed[offset..offset + 4], &0_u32.to_le_bytes());
@@ -1465,11 +1479,11 @@ fn dsbin_corpus(cases: usize, rng: &mut Xorshift64) {
     .unwrap();
 
     for case in 0..cases {
-        let family = case % 10;
-        let mut bytes = if family == 9 {
-            distinct_windows.clone()
-        } else {
-            seed.clone()
+        let family = case % 20;
+        let mut bytes = match family {
+            0..=8 => seed.clone(),
+            9 => distinct_windows.clone(),
+            _ => tagged.clone(),
         };
         let large = u32::MAX - rng.below(1 << 12) as u32;
         let mask = 1 << rng.below(8);
@@ -1512,18 +1526,70 @@ fn dsbin_corpus(cases: usize, rng: &mut Xorshift64) {
                 bytes.splice(TRACK_HIGH_WATER + 4..TRACK_HIGH_WATER + 4, pair);
                 None
             }
-            _ => {
+            9 => {
                 // Vary the document stamp while retaining valid counts and warp references.
-                bytes[DSBIN_HEADER_LEN..DSBIN_HEADER_LEN + 8]
-                    .copy_from_slice(&rng.next().to_le_bytes());
-                Some(LIMITS.max_validation_work_units as usize)
+                bytes[MANIFEST + 1..MANIFEST + 9].copy_from_slice(&rng.next().to_le_bytes());
+                // Core + Fades and one envelope record per clip precede warp validation.
+                Some(LIMITS.max_validation_work_units as usize - 2 - WARP_CLIPS)
+            }
+            10 => {
+                bytes[CORE] = 128 | mask; // Unknown required section.
+                None
+            }
+            11 => {
+                bytes[CORE + 2] = 0; // Core cannot be optional.
+                None
+            }
+            12 => {
+                bytes[CORE + 3] = mask; // Reserved flag.
+                None
+            }
+            13 => {
+                write_u32(&mut bytes, CORE + 4, large);
+                None
+            }
+            14 => {
+                bytes.truncate(CORE + 1 + rng.below(7));
+                None
+            }
+            15 => {
+                bytes[MANIFEST] ^= mask;
+                None
+            }
+            16 => {
+                write_u32(&mut bytes, V2_PREFIX + KEY_COUNT, large);
+                Some(LIMITS.max_total_keys)
+            }
+            17 => {
+                bytes.extend_from_slice(&tagged[CORE..]);
+                None
+            }
+            18 => {
+                // Empty, skippable sections must still consume the section budget.
+                bytes.extend_from_slice(&[99, 0, 0, 0, 0, 0, 0, 0].repeat(LIMITS.max_sections()));
+                Some(LIMITS.max_sections())
+            }
+            _ => {
+                bytes.extend_from_slice(&[99, 0, 0, 0]);
+                bytes.extend_from_slice(&large.to_le_bytes());
+                None
             }
         };
         if family >= 5 {
             reframe_dsbin(&mut bytes);
             inspect_header(&bytes).unwrap();
         }
-        let error = assert_rejected("dsbin", case, || decode_doc_with_limits(&bytes, LIMITS));
+        let mut rejection = None;
+        let allocations = allocation_counter::measure(|| {
+            rejection = Some(assert_rejected("dsbin", case, || {
+                decode_doc_with_limits(&bytes, LIMITS)
+            }));
+        });
+        assert!(
+            allocations.bytes_max <= LIMITS.max_peak_memory_bytes as u64,
+            "case {case}: {allocations:?}"
+        );
+        let error = rejection.unwrap();
         if let Some(limit) = capacity_limit {
             assert!(
                 matches!(error, CoreError::CapacityExceeded { required, available } if required > limit && available == limit),

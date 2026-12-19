@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod incremental;
+
 use dopesheet::curve::{
     AngleUnit, CurveModifier, CurveSmoothMode, EasingDir, EasingKind, EasingSpec, EulerOrder,
     Extrapolation, Interpolation, KeyTangent, QuatInterp, TangentMode, TangentScratch, WaveBlend,

@@ -13,7 +13,8 @@
    - `ClipTrack` stores sorted clip intervals with **implicit gaps** (explicit OTIO `Gap`s exist only in optional OTIO JSON export).
    - A maintained `max_end: Vec<Tick>` prefix-maximum array guarantees `O(log N + k)` active-clip queries even when short clips nest inside long spanning clips (`A=[0,100), B=[1,2), C=[3,4)`).
    - `ClipPlacementPolicy::{StrictNonOverlapping, AllowCrossfadeOverlap}` enforces at most 2 overlapping clips at any tick (validated against sorted `(tick, End before Start)` half-open boundaries).
-   - Crossfade weight has **one single authoritative source**: overlapping spans `[B.start, A.end)` resolve via an explicit `CrossfadeEdge { left, right, curve }` (default linear ramp), while non-overlapping clip `fade_in` / `fade_out` apply exclusively outside crossfade overlaps (preventing double-fading).
+   - `ClipFades` stores optional incoming and outgoing `FadeEnvelope { start, duration, curve }` values in clip-local time. A positive-duration phase can extend beyond the visible clip bounds. During an overlap, `TransitionEnvelope { phase, rising_clip }` owns the blend. Its phase uses overlap-local time and the explicit rising ID preserves direction across structural edits. Clip fades apply outside the overlap.
+   - `NleEditOptions` independently selects `FadeSplitPolicy` and `CrossfadeEditPolicy`. Both default to `PreserveEnvelopePhase`. Cutting a fragment shifts the local origin so the surviving portion keeps its original gain. Hosts can opt into `RefitToClipBounds` or `RefitOverlap`, or reject edits inside a fade or transition.
 2. **Unified Clip Source Map `φ(u)` & Typed Acyclic Time Warp**:
    - Every clip defines one authoritative source-time map `φ(u)` over clip-local `u ∈ [0, duration]` combining `source_in`, `source_rate`, `warp_phase_offset`, and `ClipTimeWarp::{Linear(f64), Curve(ScalarCurveRef)}`.
    - `ScalarCurveRef` references only a generational scalar leaf `CurveTrack` (excluding recursion by type), registered in a reverse-dependency table so editing or deleting a warp curve re-validates dependent clips atomically in the same transaction.
@@ -38,7 +39,9 @@
 6. **Projection and invalidation**
    - `project_track_rows` writes ordered, filtered rows into a reusable buffer, with own and effective locks and scroll metrics. Graph-only views use the same hierarchy.
    - `DocumentRevisions` holds per-domain publication watermarks, including fresh stamps on restore. `ViewRevisions` separates viewport, visibility, selection, playhead and overlay changes. `ViewStamp` complements document-scoped `SnapshotIdentity`.
-   - `update_view_snapshot` validates viewport and read view first. A pure playhead move updates only its coordinate and view stamp in O(1) with 0 B allocated. Other dependency changes use the full `build_view_snapshot` projection. Errors clear the snapshot.
+   - `TopologyIndex` supplies the shared tree traversal. `FilterWorkspace` applies filters and collapse state to build an `ExpandedRowIndex` with generational lookup and half-open `visible_window` queries. Scrolling reuses the expanded order. A warmed filter rebuild and window lookup allocate 0 B.
+   - `update_view_snapshot` validates the viewport and read view and returns `UpdatedLayers` for ruler, rows, geometry, curves, playhead and overlay. A pure playhead update takes O(1). Hover updates styles and overlay, marquee motion updates the overlay, and vertical scroll updates visible rows and dependent geometry. A committed peer advances snapshot identity through another pane's Live updates with no layer damage.
+   - `update_view_snapshot_detailed` returns a `ViewUpdate` with borrowed `ProjectionDamage` records for rows, individual tracks or handles, styles, transforms, overlays, playhead or a full rebuild. `update_view_snapshot_with_changes` consumes contiguous change scopes. Missing history or incompatible identity forces conservative reprojection. Errors clear the snapshot.
 
 ## Consequences & Trade-offs
 - **Gains**: Eliminates NLE feasibility, event-edge, mocap-rendering, and ImGui-allocation failure modes mechanically by design.
