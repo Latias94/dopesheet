@@ -12,7 +12,7 @@ mod summary;
 
 pub(crate) use graph::curve_normalization_bounds;
 pub use m4::DENSE_SPANS_PER_PX;
-pub use rows::TrackFilter;
+pub use rows::{ExpandedRowIndex, FilterWorkspace, TrackFilter};
 pub(crate) use rows::{TrackVisibility, row_bounds};
 pub use snapshot::{
     DensitySpan, SnapshotIdentity, SummaryKeyMarker, TangentSide, TimelineViewSnapshot,
