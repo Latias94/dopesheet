@@ -6,7 +6,7 @@ WebAssembly bindings for Dopesheet's single-view authoring workspace. The crate 
 
 1. Initialize the generated ES module and call `WasmStudio.new_studio_demo(width, height)` with logical pixels.
 2. Forward input, viewport changes, and playback deltas. Pointer buttons use DOM numbers and keyboard commands use `KeyboardEvent.code`. The host supplies elapsed seconds. The studio uses `performance.now()` to measure snapshot rebuilds in the browser.
-3. Call `rebuild_snapshot()` after a change. Read the `SnapshotStats` fields and `playhead_readout`, then call `stats.free()`. `rebuild_us` includes projection and Rust-side buffer packing.
+3. Call `update_snapshot()` after a change or `rebuild_snapshot()` to force a full refresh. Read the read-only `SnapshotStats` fields and `playhead_readout`, then call `stats.free()`. `rebuild_us` includes projection and Rust-side buffer packing.
 4. Query the desired `*_len()` and `*_stride()`, grow the destination when needed, and call `copy_*_into(dst)`. The returned length is the number of elements written. An undersized destination returns zero and stays unchanged. Oversized destinations retain the unused suffix. Out-of-bounds positions and rejected edits are reported through JavaScript errors or unconsumed input.
 
 The host owns each destination array. Its contents remain valid across Rust reallocations, new snapshots, and WebAssembly memory growth. Each rebuild replaces the contents available from the extractors. An import clears them until the next rebuild. `playhead_x_px()` is projected geometry. `playhead_tick()` and `playhead_subtick()` return the signed whole-tick floor and unsigned Q64.64 fraction as JavaScript `bigint` values.
@@ -14,6 +14,36 @@ The host owns each destination array. Its contents remain valid across Rust real
 `load_dsbin(bytes, max_bytes)` checks the byte length and uses the core's bounded decoder. The original workspace survives rejection. A successful import starts fresh history and selection and fits the loaded document. `export_dsbin()` returns a JS-owned `Uint8Array` of the committed archive.
 
 `fit_all()` frames time and scalar values. Shift+F calls `frame_selection()`. `scroll_tracks(delta)` accepts logical pixels in every view mode. `move_sibling(index, generation, forward)` and `toggle_track_flag(index, generation, flag)` use the same lock checks as the desktop editors. Flag codes 0, 1 and 2 toggle mute, solo and lock. Bake has an independent one-million-key output budget.
+
+## Schema 2 host contract
+
+Check `SCHEMA_VERSION` in Rust or `studio.schema_version() === 2` in JavaScript. Buffer IDs 0 through 36 retain their layouts. IDs 37 and 38 add row coordinates, and ID 39 contains the retime cage.
+
+Discrete Number inputs must be finite, nonnegative integers within their field width. This includes button and mode codes, capability bits, handle components, slot counts, buffer ranges and decoder caps. The maximum wasm32 count is 4,294,967,295. Pass a `Float64Array` of four-element records to `compile_curve_plan(requests, weights, slots)` so the binding can validate each track index, generation, slot and blend code. An invalid `buffer_name(id)` returns `undefined`. An invalid `copy_range_into(id, start, len, dst)` returns zero without writing.
+
+`load_dsbin_with_limits` takes the archive bytes followed by nine caps in this order.
+
+1. Input bytes
+2. Track slots
+3. Total key slots
+4. Total clip slots
+5. Total marker slots
+6. Modifiers per track
+7. Bytes per UTF-8 string
+8. Peak memory bytes
+9. Validation work units
+
+Both load methods apply the smaller of each requested cap and its core default. Zero grants no capacity.
+
+Read `capture_effect_code()` immediately after each mutation, including rejected commands, before projecting. Codes 0, 1 and 2 mean unchanged, acquire and release. `captured_button_code()` returns the current DOM button or -1. `last_commit_label()` and `last_commit_total_count()` report the last publication. `last_commit_kind_code()` returns 0 before a commit, 1 for undo, 2 for redo, and 3 through 13 for edit, delete, insert, move, trim, roll, ripple, retime, tangent edit, breakdown and reorder. Code 255 is reserved for unknown kinds.
+
+### Retained rendering
+
+Compare revision getters as JavaScript `bigint` values within one `snapshot_instance_id()`. `static_content_revision()` covers the ruler, rows, geometry and curves. `non_playhead_revision()` also covers overlays. Track `playhead_revision()` separately and refresh cached array offsets when `storage_revision()` changes. Use `rows_revision()` and `header_rows_revision()` to follow row updates, including the graph-only outliner.
+
+After projection, `total_rows()`, `content_height_px()` and `max_scroll_y_px()` describe the expanded, filtered tree. `set_row_height_anchored(height, y)` scales around a canvas Y coordinate. `scroll_to_track(index, generation, alignment)` accepts nearest (0), top (1), center (2) or bottom (3).
+
+Read `dirty_ranges()` before the next update. Each triple gives the buffer ID, first element and replacement length. A zero length clears the previous buffer. On projection failure the studio clears its packed arrays and dirty mask. Discard retained copies and retry after correcting the input. The next successful projection repopulates all arrays.
 
 ## Snapshot layouts
 
@@ -24,6 +54,8 @@ Signed ticks and laps use two's-complement `(lo, hi)` words. Reconstruct a signe
 | Buffer | Element | Record fields in order |
 | --- | --- | --- |
 | `rows` | `f32` | Top Y, height |
+| `row_indices` | `u32` | Zero-based expanded row index, independent of scroll |
+| `row_content_y` | `f32` | Row top in pixels from the content origin, independent of scroll |
 | `row_data` | `u32` | Track, tree depth, kind, flags, track item count, name in `track_names` |
 | `track_names` | `u8` | UTF-8 bytes |
 | `keys_xy` | `f32` | X, center Y |
@@ -60,5 +92,6 @@ Signed ticks and laps use two's-complement `(lo, hi)` words. Reconstruct a signe
 | `snap_guides` | `f32` | X |
 | `snap_guide_data` | `u32` | Tick, target kind |
 | `marquee_rect` | `f32` | Minimum X/Y, maximum X/Y, or empty |
+| `retime_cage` | `f32` | Left X, right X, pivot X, graph present, graph top, graph bottom, sheet present, sheet top, sheet bottom. Empty without a cage. Each absent range uses three zeros. |
 
 Row kinds `0` through `5` denote group, scalar curve, quaternion, discrete, clip, and marker. Row flag bits `0` through `4` denote selected, collapsed, muted, solo, and locked. Bit `5` reports an effective lock from the track or an ancestor. Interpolation codes `0` through `3` denote constant, linear, cubic Bézier, and easing. Curve primitive codes `0` through `3` denote line, step, cubic Bézier, and polyline. Clip loop modes `0` through `2` denote clamp, loop, and ping-pong. The first two flags in key, graph key, tangent, and clip records denote selected and hovered. Bit `2` denotes a dual-valued Dope Sheet key or a warped clip. Ruler tiers `0` through `2` denote small, medium, and big. Snap kinds `0` through `5` denote playhead, frame grid, musical grid, marker, clip edge, and key.

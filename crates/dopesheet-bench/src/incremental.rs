@@ -402,8 +402,8 @@ mod tests {
     fn wasm_studio_drag_release_budget() {
         let bytes = dopesheet::binary::encode_doc(&KeyDrag::dense().doc).unwrap();
         let mut studio = dopesheet_wasm::WasmStudio::new_studio_demo(1200., 400.);
-        studio.load_dsbin(&bytes, bytes.len()).unwrap();
-        studio.set_view_mode(0).unwrap();
+        studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
+        studio.set_view_mode(0.).unwrap();
         // Zoom about the midpoint until the middle two keys are individually pickable.
         for _ in 0..2 {
             studio
@@ -416,14 +416,14 @@ mod tests {
         // The centered keys straddle x=600. Move the right key into the gap.
         assert!(
             studio
-                .pointer_down(613., 54., 0, false, false, false)
+                .pointer_down(613., 54., 0., false, false, false)
                 .unwrap()
         );
         assert!(studio.pointer_move(601., 54., false, false, false).unwrap());
         let stats = allocation_counter::measure(|| {
             assert!(
                 studio
-                    .pointer_up(601., 54., 0, false, false, false)
+                    .pointer_up(601., 54., 0., false, false, false)
                     .unwrap()
             );
         });
@@ -470,6 +470,81 @@ mod tests {
                 assert_eq!(studio.dirty_layers_mask(), 1 << 4);
             });
         }
+    }
+
+    #[test]
+    fn retained_static_content_revision_playhead_zero_alloc() {
+        let mut studio = playing_studio();
+        let retained = |s: &dopesheet_wasm::WasmStudio| {
+            (
+                s.snapshot_instance_id(),
+                s.static_content_revision(),
+                s.non_playhead_revision(),
+                s.storage_revision(),
+                s.rows_revision(),
+                s.header_rows_revision(),
+            )
+        };
+        let before = retained(&studio);
+        let mut playhead = studio.playhead_revision();
+        assert_zero("retained playback at 60 Hz", || {
+            for _ in 0..60 {
+                studio.step_playback(1. / 60.).unwrap();
+                studio.update_snapshot().unwrap();
+                assert_eq!(studio.dirty_layers_mask(), 1 << 4);
+                assert_eq!(retained(&studio), before);
+                assert!(studio.playhead_revision() > playhead);
+                playhead = studio.playhead_revision();
+            }
+        });
+    }
+
+    #[test]
+    fn retained_row_ranges_pane_query_and_history_iter_zero_alloc() {
+        use dopesheet::{DopesheetWorkspace, OutlinerCommand, model::TrackFlags};
+        let mut doc = TimelineDoc::new(DocId(54));
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        let curve = build_dense_curve_track(8, 8, Extrapolation::Hold);
+        let track = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
+        let mut workspace = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+        for flag in [TrackFlags::MUTE, TrackFlags::SOLO] {
+            workspace
+                .execute_outliner_command(OutlinerCommand::ToggleFlag { track, flag })
+                .unwrap();
+        }
+        workspace.undo().unwrap().unwrap();
+        workspace.rebuild_snapshot().unwrap();
+        let mut query = || {
+            assert!(!workspace.reconcile_viewport().unwrap());
+            let pane = workspace.pane_query().unwrap();
+            assert_eq!(pane.row_count(), 2);
+            assert_eq!(pane.parent_of(track), Some(group));
+            let snapshot = workspace.snapshot();
+            assert_eq!(snapshot.visible_rows.len(), 2);
+            for (index, row) in snapshot.visible_rows.iter().enumerate() {
+                assert_eq!(
+                    pane.track_at_row(row.row_index as usize),
+                    Some(row.track_id)
+                );
+                let ranges = snapshot.row_ranges(index).unwrap();
+                let keys = snapshot.row_dopesheet_keys(index);
+                assert_eq!(keys, &snapshot.dopesheet_keys[ranges.dopesheet_keys]);
+                assert_eq!(keys.is_empty(), row.track_id == group);
+            }
+            let entries = workspace.history().entries_iter();
+            assert_eq!(entries.len(), 2);
+            for (index, entry) in entries.enumerate() {
+                assert_eq!(entry.position, index + 1);
+                assert_eq!(entry.applied, index == 0);
+                assert_eq!(entry.label, "Toggle track flag");
+            }
+        };
+        query();
+        assert_zero("retained rows and history", || {
+            for _ in 0..60 {
+                query();
+            }
+        });
     }
 
     #[test]
