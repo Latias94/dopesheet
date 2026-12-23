@@ -339,3 +339,371 @@ fn archived_muted_curve_has_shared_plan_and_independent_players() {
         ds_doc_free(decoded);
     }
 }
+
+#[test]
+fn discover_recycled_and_sparse_tracks_after_archive_reload() {
+    let mut source = TimelineDoc::new(DocId(51));
+    let old = source.add_track(None, TrackKind::Group).unwrap();
+    let hole = source.add_track(None, TrackKind::Group).unwrap();
+    let group = source.add_track(None, TrackKind::Group).unwrap();
+    let quat = source
+        .add_track(Some(group), TrackKind::Quat(Default::default()))
+        .unwrap();
+    let discrete = source
+        .add_track(None, TrackKind::Discrete(Default::default()))
+        .unwrap();
+    let clip = source
+        .add_track(None, TrackKind::Clip(Default::default()))
+        .unwrap();
+    let marker = source
+        .add_track(None, TrackKind::Marker(Default::default()))
+        .unwrap();
+    source.remove_track(old).unwrap();
+    let curve = source
+        .add_track(None, TrackKind::Curve(Default::default()))
+        .unwrap();
+    assert_eq!(curve.index(), 0);
+    assert_ne!(curve.generation(), old.generation());
+    source.remove_track(hole).unwrap();
+    let expected = [
+        (curve, DS_TRACK_KIND_CURVE),
+        (group, DS_TRACK_KIND_GROUP),
+        (quat, DS_TRACK_KIND_QUAT),
+        (discrete, DS_TRACK_KIND_DISCRETE),
+        (clip, DS_TRACK_KIND_CLIP),
+        (marker, DS_TRACK_KIND_MARKER),
+    ];
+    let bytes = encode_doc(&source).unwrap();
+    let mut doc = ptr::null_mut();
+    let mut count = 0;
+    let mut track = DsTrackId::from(old);
+    let mut kind = DS_TRACK_KIND_GROUP;
+    // SAFETY: The archive stays live through decode. Each output is a distinct local,
+    // and the returned document is owned here until the final free.
+    unsafe {
+        assert_eq!(
+            ds_doc_decode_dsbin(bytes.as_ptr(), bytes.len(), ptr::null(), &mut doc),
+            DS_STATUS_OK
+        );
+        assert_eq!(ds_doc_track_count(doc, &mut count), DS_STATUS_OK);
+        assert_eq!(count, expected.len());
+        for (ordinal, (id, tag)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                ds_doc_track_at(doc, ordinal, &mut track, &mut kind),
+                DS_STATUS_OK
+            );
+            assert_eq!((track, kind), (id.into(), tag));
+        }
+        assert_eq!(
+            ds_doc_track_at(doc, 0, &mut track, ptr::null_mut()),
+            DS_STATUS_OK
+        );
+        assert_eq!(track, curve.into());
+        let mut value = 42.0;
+        assert_eq!(ds_eval_curve_at(doc, track, 0, &mut value), DS_STATUS_OK);
+        assert_eq!(value, 0.0);
+        for ordinal in [count, usize::MAX] {
+            assert_eq!(
+                ds_doc_track_at(doc, ordinal, &mut track, &mut kind),
+                DS_STATUS_OUT_OF_RANGE
+            );
+            assert_eq!((track, kind), (curve.into(), DS_TRACK_KIND_MARKER));
+        }
+        assert_eq!(
+            ds_doc_track_at(doc, 0, ptr::null_mut(), &mut kind),
+            DS_STATUS_NULL_POINTER
+        );
+        assert_eq!(
+            ds_doc_track_at(ptr::null(), 0, &mut track, &mut kind),
+            DS_STATUS_NULL_POINTER
+        );
+        ds_doc_free(doc);
+    }
+}
+
+#[test]
+fn custom_timebase_supports_independent_optional_outputs() {
+    use dopesheet_core::time::{FrameRate, TempoMap, Timebase};
+    let mut doc = DsDoc(TimelineDoc::new(DocId(52)));
+    doc.0
+        .set_timebase(Timebase {
+            ticks_per_second: 48_000,
+            frame_rate: FrameRate::NTSC_29_97,
+            tempo_map: TempoMap::try_new(48_000, TempoMap::default().points().to_vec()).unwrap(),
+            ..Timebase::default()
+        })
+        .unwrap();
+    // SAFETY: The document is shared. Outputs are distinct writable locals or null.
+    unsafe {
+        for mask in 0..8 {
+            let (mut ticks, mut num, mut den) = (0, 0, 0);
+            assert_eq!(
+                ds_doc_timebase(
+                    &doc,
+                    if mask & 1 != 0 {
+                        &mut ticks
+                    } else {
+                        ptr::null_mut()
+                    },
+                    if mask & 2 != 0 {
+                        &mut num
+                    } else {
+                        ptr::null_mut()
+                    },
+                    if mask & 4 != 0 {
+                        &mut den
+                    } else {
+                        ptr::null_mut()
+                    }
+                ),
+                DS_STATUS_OK
+            );
+            assert_eq!(ticks, if mask & 1 != 0 { 48_000 } else { 0 });
+            assert_eq!(num, if mask & 2 != 0 { 30_000 } else { 0 });
+            assert_eq!(den, if mask & 4 != 0 { 1001 } else { 0 });
+        }
+        assert_eq!(
+            ds_doc_timebase(
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            DS_STATUS_NULL_POINTER
+        );
+    }
+}
+
+#[test]
+fn tightening_is_monotone_commutative_and_idempotent_for_every_budget() {
+    let a = DsDecodeLimits {
+        max_input_bytes: 0,
+        max_tracks: 21,
+        max_total_keys: 2,
+        max_total_clips: 23,
+        max_total_markers: 4,
+        max_modifiers_per_track: 25,
+        max_string_bytes: 6,
+        max_peak_memory_bytes: 27,
+        max_validation_work_units: u64::MAX,
+    };
+    let b = DsDecodeLimits {
+        max_input_bytes: 20,
+        max_tracks: 1,
+        max_total_keys: 22,
+        max_total_clips: 3,
+        max_total_markers: 24,
+        max_modifiers_per_track: 5,
+        max_string_bytes: 26,
+        max_peak_memory_bytes: 7,
+        max_validation_work_units: 1 << 48,
+    };
+    let tight = ds_decode_limits_tighten(a, b);
+    assert_eq!(
+        tight,
+        DsDecodeLimits {
+            max_input_bytes: 0,
+            max_tracks: 1,
+            max_total_keys: 2,
+            max_total_clips: 3,
+            max_total_markers: 4,
+            max_modifiers_per_track: 5,
+            max_string_bytes: 6,
+            max_peak_memory_bytes: 7,
+            max_validation_work_units: 1 << 48,
+        }
+    );
+    assert_eq!(ds_decode_limits_tighten(b, a), tight);
+    for limits in [a, b, tight] {
+        assert_eq!(ds_decode_limits_tighten(limits, limits), limits);
+        assert_eq!(ds_decode_limits_tighten(tight, limits), tight);
+    }
+}
+
+#[test]
+fn signed_floor_and_unsigned_fraction_cover_the_full_q64_64_range() {
+    use dopesheet_core::time::TickReal;
+    for (floor, value) in [(-1, -0.5), (0, 0.5)] {
+        assert_eq!(
+            plan::tick_real(floor, 1 << 63),
+            TickReal::try_from_f64(value).unwrap()
+        );
+    }
+    assert_eq!(plan::tick_real(-1, 1 << 63).0, -(1i128 << 63));
+    assert_eq!(plan::tick_real(i64::MIN, 0).0, i128::MIN);
+    assert_eq!(plan::tick_real(i64::MAX, u64::MAX).0, i128::MAX);
+    assert_eq!(plan::tick_real(-1, u64::MAX).0, -1);
+}
+
+#[test]
+fn half_tick_plan_outputs_match_core_bit_for_bit() {
+    use dopesheet_core::eval::{
+        CompiledGroupPlan, GroupEvalRequest, PlaybackParams, PlaybackScratch,
+    };
+    use dopesheet_core::model::ChannelGroup;
+    use dopesheet_core::time::TickReal;
+
+    let mut doc = DsDoc(TimelineDoc::new(DocId(53)));
+    let [x, y] = [0, 1].map(|_| {
+        doc.0
+            .add_track(None, TrackKind::Curve(Default::default()))
+            .unwrap()
+    });
+    let rotation = doc
+        .0
+        .add_track(None, TrackKind::Quat(Default::default()))
+        .unwrap();
+    let group = doc.0.add_channel_group(ChannelGroup::Vec2([x, y])).unwrap();
+    let curve_req = DsCurveEvalRequest {
+        track: x.into(),
+        slot: 0,
+        weight: 1.0,
+        blend: 0,
+    };
+    let quat_req = DsQuatEvalRequest {
+        track: rotation.into(),
+        slot: 0,
+        weight: 1.0,
+        blend: 0,
+    };
+    let group_req = DsGroupEvalRequest {
+        index: group.index(),
+        generation: group.generation(),
+        weight: 0.5,
+    };
+    let mut curve_plan = ptr::null_mut();
+    let mut quat_plan = ptr::null_mut();
+    let mut group_plan = ptr::null_mut();
+    let mut scratch = DsPlaybackScratch::default();
+    let half = 1 << 63;
+    // SAFETY: This test owns all handles, keeps the document live and uses distinct
+    // initialized arrays or exact in-place buffers. All plans are released once.
+    unsafe {
+        for (tick, pose) in [(-1, [0., 0., 0., 1.]), (1, [0., 0., 1., 0.])] {
+            assert_eq!(
+                ds_doc_insert_curve_key(&mut doc, x.into(), tick, tick as f64, 1),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_doc_insert_curve_key(&mut doc, y.into(), tick, 4.0 - tick as f64, 1),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_doc_insert_quat_key(&mut doc, rotation.into(), tick, pose.as_ptr(), 1),
+                DS_STATUS_OK
+            );
+        }
+        assert_eq!(
+            ds_curve_plan_compile_with_policy(
+                &doc,
+                &curve_req,
+                1,
+                1,
+                DS_EVAL_PLAYBACK,
+                &mut curve_plan
+            ),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            ds_quat_plan_compile_with_policy(&doc, &quat_req, 1, DS_EVAL_PLAYBACK, &mut quat_plan),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            ds_group_plan_compile_with_policy(
+                &doc,
+                &group_req,
+                1,
+                DS_EVAL_PLAYBACK,
+                &mut group_plan
+            ),
+            DS_STATUS_OK
+        );
+        let reference =
+            CompiledGroupPlan::compile(&doc.0, &[GroupEvalRequest { group, weight: 0.5 }]).unwrap();
+        let mut player = PlaybackScratch::new();
+        player.prepare(&reference.requirements()).unwrap();
+        for (floor, value) in [(-1, -0.5), (0, 0.5)] {
+            let time = TickReal::try_from_f64(value).unwrap();
+            let base = [7.0, -0.0];
+            let mut out = [42.0; 3];
+            assert_eq!(
+                ds_playback_scratch_prepare(&mut scratch, curve_plan),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_curve_plan_evaluate_real(
+                    curve_plan,
+                    &doc,
+                    &mut scratch,
+                    floor,
+                    half,
+                    base.as_ptr(),
+                    2,
+                    out.as_mut_ptr(),
+                    3
+                ),
+                DS_STATUS_OK
+            );
+            let scalar = evaluate_curve_at(&doc.0, x, time, None).unwrap();
+            assert_eq!(
+                out.map(f64::to_bits),
+                [scalar, -0.0, 42.0].map(f64::to_bits)
+            );
+
+            let mut pose = [0., 0., 0., 1.];
+            assert_eq!(
+                ds_playback_scratch_prepare_quat(&mut scratch, quat_plan),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_quat_plan_evaluate_real(
+                    quat_plan,
+                    &doc,
+                    &mut scratch,
+                    floor,
+                    half,
+                    pose.as_ptr(),
+                    4,
+                    pose.as_mut_ptr(),
+                    4
+                ),
+                DS_STATUS_OK
+            );
+            let expected = evaluate_quat_at(&doc.0, rotation, time, None).unwrap();
+            assert_eq!(pose.map(f64::to_bits), expected.map(f64::to_bits));
+
+            let mut packed = base;
+            let mut expected = base;
+            reference
+                .evaluate(
+                    &doc.0,
+                    PlaybackParams::new(time),
+                    &mut player,
+                    &mut expected,
+                )
+                .unwrap();
+            assert_eq!(
+                ds_playback_scratch_prepare_group(&mut scratch, group_plan),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_group_plan_evaluate_real(
+                    group_plan,
+                    &doc,
+                    &mut scratch,
+                    floor,
+                    half,
+                    packed.as_ptr(),
+                    2,
+                    packed.as_mut_ptr(),
+                    2
+                ),
+                DS_STATUS_OK
+            );
+            assert_eq!(packed.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        ds_curve_plan_destroy(curve_plan);
+        ds_quat_plan_destroy(quat_plan);
+        ds_group_plan_destroy(group_plan);
+    }
+}

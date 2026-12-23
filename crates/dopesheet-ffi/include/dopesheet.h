@@ -20,9 +20,9 @@ extern "C" {
  * indicated range in a single live allocation. Inputs must be initialized and
  * readable. Outputs must be writable and may be uninitialized. Keep the memory
  * valid throughout the call. Writable ranges must be disjoint from all other
- * arguments, except for the exact in-place batch mode described below.
- * NULL is permitted for empty input and batch arrays, optional limits and free
- * calls. Other required pointers produce DS_STATUS_NULL_POINTER when NULL.
+ * arguments, except for the in-place batch and plan modes described below.
+ * NULL is permitted for empty arrays, optional inputs and outputs, and free
+ * or destroy calls. Required pointers produce DS_STATUS_NULL_POINTER when NULL.
  * Status functions write result slots only on success. Batch evaluation writes
  * to its output buffer as described below.
  *
@@ -46,6 +46,8 @@ extern "C" {
 
 typedef struct DsDoc DsDoc;
 typedef struct DsCurvePlan DsCurvePlan;
+typedef struct DsQuatPlan DsQuatPlan;
+typedef struct DsGroupPlan DsGroupPlan;
 typedef struct DsPlaybackScratch DsPlaybackScratch;
 typedef struct DsCurveBatch DsCurveBatch;
 typedef struct DsQuatBatch DsQuatBatch;
@@ -76,6 +78,17 @@ typedef struct DsTrackId {
     uint32_t index;
     uint32_t generation;
 } DsTrackId;
+
+/* Track tags returned by ds_doc_track_at. A group track is a hierarchy node. */
+typedef int32_t DsTrackKind;
+enum {
+    DS_TRACK_KIND_GROUP = 0,
+    DS_TRACK_KIND_CURVE = 1,
+    DS_TRACK_KIND_QUAT = 2,
+    DS_TRACK_KIND_DISCRETE = 3,
+    DS_TRACK_KIND_CLIP = 4,
+    DS_TRACK_KIND_MARKER = 5
+};
 
 enum {
     DS_CURVE_INTERP_CONSTANT = 0,
@@ -113,6 +126,10 @@ typedef struct DsDecodeLimits {
     uint64_t max_validation_work_units;
 } DsDecodeLimits;
 
+/* Returns the smaller of the two limits for each field, preserving zeros.
+ * An intercepted panic returns all zeros and records the error. */
+DsDecodeLimits ds_decode_limits_tighten(DsDecodeLimits a, DsDecodeLimits b);
+
 typedef struct DsCurveEvalRequest {
     DsTrackId track;
     size_t slot;
@@ -126,6 +143,14 @@ typedef struct DsQuatEvalRequest {
     double weight;
     uint8_t blend;
 } DsQuatEvalRequest;
+
+/* Supply the semantic channel group ID from the archive producer. Channel
+ * groups have their own arena, separate from hierarchy tracks. */
+typedef struct DsGroupEvalRequest {
+    uint32_t index;
+    uint32_t generation;
+    double weight;
+} DsGroupEvalRequest;
 
 uint32_t ds_abi_version(void);
 
@@ -152,6 +177,15 @@ void ds_doc_free(DsDoc *doc);
 
 DsStatus ds_doc_id(const DsDoc *doc, uint64_t *out_doc_id);
 DsStatus ds_doc_track_count(const DsDoc *doc, size_t *out_count);
+/* Enumerates live tracks in arena order, skipping vacant slots. Pass the
+ * returned ID unchanged to track APIs. out_track is required, out_kind may
+ * be NULL. Ordinals >= ds_doc_track_count's result return DS_STATUS_OUT_OF_RANGE. */
+DsStatus ds_doc_track_at(const DsDoc *doc, size_t ordinal, DsTrackId *out_track,
+                         DsTrackKind *out_kind);
+/* Reads canonical ticks per second and display frames per second (num / den).
+ * doc is required. Any or all outputs may be NULL. */
+DsStatus ds_doc_timebase(const DsDoc *doc, int64_t *out_ticks_per_second,
+                         uint32_t *out_fps_num, uint32_t *out_fps_den);
 DsStatus ds_doc_add_curve_track(DsDoc *doc, double default_value, DsTrackId *out_track);
 
 /*
@@ -195,7 +229,7 @@ void ds_curve_batch_free(DsCurveBatch *batch);
 
 /* Plans share immutable document publications across threads. Each concurrent
  * player owns one exclusive scratch. Prepare before evaluation or after changing
- * plans. Release handles once, after joining readers. Both destroy calls accept NULL.
+ * plans. Release handles once, after joining readers. All destroy calls accept NULL.
  * Scratch bytes include the output staging buffer. Evaluation accepts identical
  * or disjoint buffers and copies extra slots from base, as for scalar batches. */
 typedef struct DsPlaybackRequirements {
@@ -227,6 +261,47 @@ void ds_playback_scratch_destroy(DsPlaybackScratch *scratch);
 DsStatus ds_curve_plan_evaluate(const DsCurvePlan *plan, const DsDoc *doc,
                                 DsPlaybackScratch *scratch, int64_t tick,
                                 const double *base, double *out, size_t slot_len);
+
+/* Compile quaternion writes with the selected DS_EVAL_* flags. The highest
+ * requested slot plus one determines output_slots (zero for no requests).
+ * Query requirements, prepare each reader's scratch, and destroy the owned
+ * plan after use. The request array is borrowed only during compilation. */
+DsStatus ds_quat_plan_compile_with_policy(const DsDoc *doc, const DsQuatEvalRequest *reqs,
+                                          size_t req_len, uint32_t flags, DsQuatPlan **out_plan);
+DsStatus ds_quat_plan_requirements(const DsQuatPlan *plan, DsPlaybackRequirements *out);
+DsStatus ds_playback_scratch_prepare_quat(DsPlaybackScratch *scratch, const DsQuatPlan *plan);
+void ds_quat_plan_destroy(DsQuatPlan *plan);
+
+/* Compile channel groups with the same flags and lifetime rules. The plan
+ * packs components in request order. Vectors and colors use their axis count,
+ * Euler rotations use four xyzw components. output_slots counts doubles.
+ * Finite weights are clamped to [0, 1]. */
+DsStatus ds_group_plan_compile_with_policy(const DsDoc *doc, const DsGroupEvalRequest *reqs,
+                                           size_t req_len, uint32_t flags, DsGroupPlan **out_plan);
+DsStatus ds_group_plan_requirements(const DsGroupPlan *plan, DsPlaybackRequirements *out);
+DsStatus ds_playback_scratch_prepare_group(DsPlaybackScratch *scratch, const DsGroupPlan *plan);
+void ds_group_plan_destroy(DsGroupPlan *plan);
+
+/* Sample at exactly floor_tick + frac_u64 / 2^64 ticks. For -0.5 ticks use
+ * floor_tick = -1 and frac_u64 = UINT64_C(1) << 63. Zero fraction samples an
+ * integer tick. All three calls take lengths in doubles. Both arrays must
+ * cover output_slots doubles for curves and groups, or 4 * output_slots for
+ * quaternions. Supply unit base rotations for blends that read them.
+ * Arrays may be disjoint or start at the same address. Partial overlap is
+ * rejected. Extra base values are copied through min(base_len, out_len),
+ * leaving any further output untouched. Recompile after document mutation. */
+DsStatus ds_curve_plan_evaluate_real(const DsCurvePlan *plan, const DsDoc *doc,
+                                     DsPlaybackScratch *scratch, int64_t floor_tick,
+                                     uint64_t frac_u64, const double *base, size_t base_len,
+                                     double *out, size_t out_len);
+DsStatus ds_quat_plan_evaluate_real(const DsQuatPlan *plan, const DsDoc *doc,
+                                    DsPlaybackScratch *scratch, int64_t floor_tick,
+                                    uint64_t frac_u64, const double *base_xyzw, size_t base_len,
+                                    double *out_xyzw, size_t out_len);
+DsStatus ds_group_plan_evaluate_real(const DsGroupPlan *plan, const DsDoc *doc,
+                                     DsPlaybackScratch *scratch, int64_t floor_tick,
+                                     uint64_t frac_u64, const double *base, size_t base_len,
+                                     double *out, size_t out_len);
 
 /*
  * Each quaternion slot contains four consecutive doubles in x, y, z, w order.

@@ -76,9 +76,14 @@ static DsDoc *round_trip(const DsDoc *doc)
     CHECK(ds_last_error()[0] != '\0' && decoded == NULL);
     bytes[len - 1] ^= 1;
 
-    limits.max_tracks = 1;
-    CHECK(ds_doc_decode_dsbin(bytes, len, &limits, &decoded) == DS_STATUS_CAPACITY_EXCEEDED);
-    limits.max_tracks = 2;
+    DsDecodeLimits cap = limits;
+    cap.max_tracks = 1;
+    cap.max_input_bytes = SIZE_MAX;
+    cap.max_validation_work_units = UINT64_MAX;
+    DsDecodeLimits tight = ds_decode_limits_tighten(limits, cap);
+    CHECK(tight.max_input_bytes == len && tight.max_tracks == 1);
+    CHECK(tight.max_validation_work_units == 1024);
+    CHECK(ds_doc_decode_dsbin(bytes, len, &tight, &decoded) == DS_STATUS_CAPACITY_EXCEEDED);
     CHECK(ds_doc_decode_dsbin(bytes, len, &limits, &decoded) == DS_STATUS_OK);
     CHECK(decoded != NULL && ds_last_error()[0] == '\0');
 
@@ -242,6 +247,54 @@ static void check_shared_plan(const DsDoc *doc, DsTrackId track, int64_t start)
     ds_curve_plan_destroy(plan);
 }
 
+static void check_real_plans(const DsDoc *doc, DsTrackId curve, DsTrackId quat, int64_t start)
+{
+    const uint64_t half = UINT64_C(1) << 63;
+    const DsCurveEvalRequest scalar = {curve, 0, 1.0, DS_CURVE_BLEND_OVERRIDE};
+    const DsQuatEvalRequest rotation = {quat, 0, 1.0, DS_QUAT_BLEND_OVERRIDE};
+    const double angle = acos(-1.0) * 10.5 / 40.0;
+    const double expected[] = {0.0, 0.0, sin(angle), cos(angle)};
+    double values[] = {0.0, 0.0, 0.0, 1.0};
+    double out[] = {42.0, 42.0, 42.0, 42.0};
+    DsPlaybackRequirements req;
+    DsPlaybackScratch *scratch = ds_playback_scratch_create();
+    DsCurvePlan *cp = NULL;
+    DsQuatPlan *qp = NULL;
+    DsGroupPlan *gp = NULL;
+    CHECK(scratch != NULL);
+    CHECK(ds_curve_plan_compile_with_policy(doc, &scalar, 1, 1, DS_EVAL_PLAYBACK, &cp) == DS_STATUS_OK);
+    CHECK(ds_playback_scratch_prepare(scratch, cp) == DS_STATUS_OK);
+    CHECK(ds_curve_plan_evaluate_real(cp, doc, scratch, start + 10, half, values, 2, values + 1, 1)
+          == DS_STATUS_INVALID_ARGUMENT);
+    CHECK(ds_curve_plan_evaluate_real(cp, doc, scratch, start + 10, half, values, 1, out, 4)
+          == DS_STATUS_OK);
+    check_near(out[0], 4.1);
+    CHECK(out[1] == 42.0);
+    ds_curve_plan_destroy(cp);
+
+    CHECK(ds_quat_plan_compile_with_policy(doc, &rotation, 1, DS_EVAL_PLAYBACK, &qp) == DS_STATUS_OK);
+    CHECK(ds_quat_plan_requirements(qp, &req) == DS_STATUS_OK && req.output_slots == 1);
+    CHECK(ds_playback_scratch_prepare_quat(scratch, qp) == DS_STATUS_OK);
+    CHECK(ds_quat_plan_evaluate_real(qp, doc, scratch, start + 10, half, values, 3, out, 4)
+          == DS_STATUS_CAPACITY_EXCEEDED);
+    CHECK(ds_quat_plan_evaluate_real(qp, doc, scratch, start + 10, half, values, 4, out, 3)
+          == DS_STATUS_CAPACITY_EXCEEDED);
+    check_near(out[0], 4.1);
+    CHECK(ds_quat_plan_evaluate_real(qp, doc, scratch, start + 10, half, values, 4, values, 4)
+          == DS_STATUS_OK);
+    check_quat(values, expected);
+    ds_quat_plan_destroy(qp);
+
+    /* This archive has no channel groups. An empty plan passes through the base. */
+    CHECK(ds_group_plan_compile_with_policy(doc, NULL, 0, DS_EVAL_PLAYBACK, &gp) == DS_STATUS_OK);
+    CHECK(ds_group_plan_requirements(gp, &req) == DS_STATUS_OK && req.output_slots == 0);
+    CHECK(ds_playback_scratch_prepare_group(scratch, gp) == DS_STATUS_OK);
+    CHECK(ds_group_plan_evaluate_real(gp, doc, scratch, -1, half, values, 4, out, 4) == DS_STATUS_OK);
+    check_quat(out, expected);
+    ds_group_plan_destroy(gp);
+    ds_playback_scratch_destroy(scratch);
+}
+
 int main(void)
 {
     const uint64_t doc_id = UINT64_C(0xfedcba9876543210);
@@ -278,6 +331,21 @@ int main(void)
     decoded = round_trip(doc);
     CHECK(ds_doc_id(decoded, &decoded_id) == DS_STATUS_OK && decoded_id == doc_id);
     CHECK(ds_doc_track_count(decoded, &count) == DS_STATUS_OK && count == 2);
+    DsTrackKind kind;
+    DsTrackId found;
+    int64_t ticks;
+    uint32_t num, den;
+    CHECK(ds_doc_timebase(decoded, &ticks, &num, &den) == DS_STATUS_OK);
+    CHECK(ticks == 705600000 && num == 60 && den == 1);
+    CHECK(ds_doc_timebase(decoded, NULL, NULL, NULL) == DS_STATUS_OK);
+    CHECK(ds_doc_timebase(NULL, NULL, NULL, NULL) == DS_STATUS_NULL_POINTER);
+    CHECK(ds_doc_track_at(decoded, 0, &found, &kind) == DS_STATUS_OK);
+    CHECK(kind == DS_TRACK_KIND_CURVE && found.index == curve.index && found.generation == curve.generation);
+    CHECK(ds_doc_track_at(decoded, 1, &quat, &kind) == DS_STATUS_OK && kind == DS_TRACK_KIND_QUAT);
+    CHECK(ds_doc_track_at(decoded, 0, &curve, NULL) == DS_STATUS_OK);
+    CHECK(ds_doc_track_at(decoded, count, &found, &kind) == DS_STATUS_OUT_OF_RANGE);
+    CHECK(kind == DS_TRACK_KIND_QUAT && found.index == curve.index);
+    check_real_plans(decoded, curve, quat, start);
     CHECK(ds_eval_curve_at(decoded, curve, start + 10, &value) == DS_STATUS_OK);
     check_near(value, 4.0);
     CHECK(ds_eval_quat_at(decoded, quat, start + 10, rotation) == DS_STATUS_OK);

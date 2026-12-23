@@ -108,9 +108,39 @@ impl From<TrackId> for DsTrackId {
     }
 }
 
+/// Stable C tags independent of the declaration order of the core variants.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DsTrackKind {
+    Group = 0,
+    Curve = 1,
+    Quat = 2,
+    Discrete = 3,
+    Clip = 4,
+    Marker = 5,
+}
+
+pub use DsTrackKind::{
+    Clip as DS_TRACK_KIND_CLIP, Curve as DS_TRACK_KIND_CURVE, Discrete as DS_TRACK_KIND_DISCRETE,
+    Group as DS_TRACK_KIND_GROUP, Marker as DS_TRACK_KIND_MARKER, Quat as DS_TRACK_KIND_QUAT,
+};
+
+impl From<&TrackKind> for DsTrackKind {
+    fn from(kind: &TrackKind) -> Self {
+        match kind {
+            TrackKind::Group => Self::Group,
+            TrackKind::Curve(_) => Self::Curve,
+            TrackKind::Quat(_) => Self::Quat,
+            TrackKind::Discrete(_) => Self::Discrete,
+            TrackKind::Clip(_) => Self::Clip,
+            TrackKind::Marker(_) => Self::Marker,
+        }
+    }
+}
+
 /// C layout of the `.dsbin` resource budgets.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DsDecodeLimits {
     pub max_input_bytes: usize,
     pub max_tracks: usize,
@@ -137,6 +167,42 @@ impl From<DsDecodeLimits> for DecodeLimits {
             max_validation_work_units: limits.max_validation_work_units,
         }
     }
+}
+
+impl From<DecodeLimits> for DsDecodeLimits {
+    fn from(limits: DecodeLimits) -> Self {
+        let DecodeLimits {
+            max_input_bytes,
+            max_tracks,
+            max_total_keys,
+            max_total_clips,
+            max_total_markers,
+            max_modifiers_per_track,
+            max_string_bytes,
+            max_peak_memory_bytes,
+            max_validation_work_units,
+        } = limits;
+        Self {
+            max_input_bytes,
+            max_tracks,
+            max_total_keys,
+            max_total_clips,
+            max_total_markers,
+            max_modifiers_per_track,
+            max_string_bytes,
+            max_peak_memory_bytes,
+            max_validation_work_units,
+        }
+    }
+}
+
+/// Returns the tighter limit for every resource. Zero remains a hard limit.
+#[unsafe(no_mangle)]
+pub extern "C" fn ds_decode_limits_tighten(a: DsDecodeLimits, b: DsDecodeLimits) -> DsDecodeLimits {
+    error::call(
+        |_| DsDecodeLimits::default(),
+        || Ok(DecodeLimits::from(a).tighten(DecodeLimits::from(b)).into()),
+    )
 }
 
 /// C layout of one weighted scalar write.
@@ -205,8 +271,12 @@ unsafe fn input_slice<'a, T>(pointer: *const T, len: usize, name: &str) -> Resul
 }
 
 fn buffers_are_in_place<T>(base: *const T, out: *mut T, len: usize) -> Result<bool> {
-    let base_range = array_range(base, len, "base_values")?;
-    let out_range = array_range(out, len, "out_values")?;
+    check_buffers(base, len, out, len)
+}
+
+fn check_buffers<T>(base: *const T, base_len: usize, out: *mut T, out_len: usize) -> Result<bool> {
+    let base_range = array_range(base, base_len, "base_values")?;
+    let out_range = array_range(out, out_len, "out_values")?;
     if ptr::eq(base, out.cast_const()) {
         return Ok(true);
     }
@@ -397,6 +467,82 @@ pub unsafe extern "C" fn ds_doc_track_count(doc: *const DsDoc, out_count: *mut u
         check_pointer(out_count, "out_count")?;
         // SAFETY: The caller supplies a live shared handle and a separate writable slot.
         unsafe { out_count.write((*doc).0.tracks().count()) };
+        Ok(())
+    })
+}
+
+/// Reads a live track by zero-based ordinal, skipping vacant arena slots.
+///
+/// # Safety
+/// Borrow a live document. Provide a writable track ID and optionally a writable
+/// kind. All result slots must be disjoint from each other and the document.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ds_doc_track_at(
+    doc: *const DsDoc,
+    ordinal: usize,
+    out_track: *mut DsTrackId,
+    out_kind: *mut DsTrackKind,
+) -> DsStatus {
+    error::status(|| {
+        check_pointer(doc, "doc")?;
+        check_pointer(out_track, "out_track")?;
+        if !out_kind.is_null() {
+            check_pointer(out_kind, "out_kind")?;
+        }
+        // SAFETY: The caller keeps the checked document live and shared.
+        let doc = unsafe { &(*doc).0 };
+        let (id, entry) = doc
+            .tracks()
+            .nth(ordinal)
+            .ok_or_else(|| Error::new(DS_STATUS_OUT_OF_RANGE, "track ordinal out of range"))?;
+        // SAFETY: All supplied outputs are checked, writable and disjoint.
+        unsafe {
+            out_track.write(id.into());
+            if !out_kind.is_null() {
+                out_kind.write(entry.kind().into());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Reads the canonical tick rate and reduced display frame rate.
+///
+/// # Safety
+/// Borrow a live document. Non-null outputs must be writable and disjoint
+/// from each other and the document.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ds_doc_timebase(
+    doc: *const DsDoc,
+    out_ticks_per_second: *mut i64,
+    out_fps_num: *mut u32,
+    out_fps_den: *mut u32,
+) -> DsStatus {
+    error::status(|| {
+        check_pointer(doc, "doc")?;
+        if !out_ticks_per_second.is_null() {
+            check_pointer(out_ticks_per_second, "out_ticks_per_second")?;
+        }
+        if !out_fps_num.is_null() {
+            check_pointer(out_fps_num, "out_fps_num")?;
+        }
+        if !out_fps_den.is_null() {
+            check_pointer(out_fps_den, "out_fps_den")?;
+        }
+        // SAFETY: The document is shared and all supplied outputs are checked,
+        // writable and disjoint. No reference is formed to uninitialized storage.
+        unsafe {
+            let timebase = (*doc).0.timebase();
+            if !out_ticks_per_second.is_null() {
+                out_ticks_per_second.write(timebase.ticks_per_second);
+            }
+            if !out_fps_num.is_null() {
+                out_fps_num.write(timebase.frame_rate.num());
+            }
+            if !out_fps_den.is_null() {
+                out_fps_den.write(timebase.frame_rate.den());
+            }
+        }
         Ok(())
     })
 }
@@ -678,6 +824,31 @@ pub unsafe extern "C" fn ds_curve_batch_free(batch: *mut DsCurveBatch) {
     );
 }
 
+fn quat_requests(requests: &[DsQuatEvalRequest]) -> Result<Vec<QuatEvalRequest>> {
+    requests
+        .iter()
+        .map(|req| {
+            check_slot::<[f64; 4]>(req.slot)?;
+            let blend = match req.blend {
+                0 => QuatBlendMode::Override,
+                1 => QuatBlendMode::Slerp,
+                _ => {
+                    return Err(Error::new(
+                        DS_STATUS_INVALID_ARGUMENT,
+                        "unknown quaternion blend mode",
+                    ));
+                }
+            };
+            Ok(QuatEvalRequest {
+                track: req.track.into(),
+                slot: req.slot,
+                weight: req.weight,
+                blend,
+            })
+        })
+        .collect()
+}
+
 /// Compiles quaternion requests against the document's committed state.
 ///
 /// # Safety
@@ -695,28 +866,7 @@ pub unsafe extern "C" fn ds_quat_batch_compile(
         check_pointer(out_batch, "out_batch")?;
         // SAFETY: The caller provides an initialized array or zero requests.
         let requests = unsafe { input_slice(reqs, req_len, "reqs")? };
-        let requests = requests
-            .iter()
-            .map(|req| {
-                check_slot::<[f64; 4]>(req.slot)?;
-                let blend = match req.blend {
-                    0 => QuatBlendMode::Override,
-                    1 => QuatBlendMode::Slerp,
-                    _ => {
-                        return Err(Error::new(
-                            DS_STATUS_INVALID_ARGUMENT,
-                            "unknown quaternion blend mode",
-                        ));
-                    }
-                };
-                Ok(QuatEvalRequest {
-                    track: req.track.into(),
-                    slot: req.slot,
-                    weight: req.weight,
-                    blend,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let requests = quat_requests(requests)?;
         let mut batch = CompiledQuatBatch::new();
         // SAFETY: The caller keeps the checked document live and shared for the call.
         batch.compile_into(unsafe { &(*doc).0 }, &requests)?;
