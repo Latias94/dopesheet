@@ -4,7 +4,7 @@ use super::{
 };
 use dopesheet::interaction::SelectionIntent;
 use dopesheet::model::TrackFlags;
-use dopesheet::view::TrackFilter;
+use dopesheet::view::{RowHeightPolicy, TrackFilter, TrackKindHeights};
 use dopesheet::{OutlinerCommand, ScrollAlignment};
 use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
@@ -143,6 +143,67 @@ impl WasmStudio {
             studio
                 .workspace
                 .set_row_height_anchored(new_row_height_px, anchor_y_px)
+                .map_err(js_error)
+        })
+    }
+
+    /// Replace the base height and policy in one anchored layout change.
+    pub fn set_row_height_policy_uniform(
+        &mut self,
+        height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let mut layout = studio.workspace.session().viewport.layout;
+            layout.height_policy = RowHeightPolicy::Uniform;
+            layout.row_height_px = height_px;
+            studio
+                .workspace
+                .set_layout_anchored(layout, anchor_y_px)
+                .map_err(js_error)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_row_height_policy_by_kind(
+        &mut self,
+        group: f32,
+        curve: f32,
+        quat: f32,
+        discrete: f32,
+        clip: f32,
+        marker: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let heights = TrackKindHeights {
+                group,
+                curve,
+                quat,
+                discrete,
+                clip,
+                marker,
+            };
+            studio
+                .workspace
+                .set_row_height_policy(RowHeightPolicy::ByKind(heights), Some(anchor_y_px))
+                .map_err(js_error)
+        })
+    }
+
+    /// Pass null or undefined to remove a track's absolute height override.
+    pub fn set_track_row_height(
+        &mut self,
+        index: f64,
+        generation: f64,
+        height_px: Option<f32>,
+        anchor_y_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let track = track_id(index, generation)?;
+            studio
+                .workspace
+                .set_track_row_height(track, height_px, Some(anchor_y_px))
                 .map_err(js_error)
         })
     }

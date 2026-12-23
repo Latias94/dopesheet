@@ -81,6 +81,11 @@ impl WasmStudio {
     fn mutate<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> T {
         let before = self.active_button;
         let result = action(self);
+        // Safe viewport and profile mutations can interrupt a gesture without
+        // returning an InputOutcome. Drain the notification exactly once.
+        if let CaptureEffect::Release(_) = self.workspace.take_pending_capture_release() {
+            self.cursor = CursorHint::Default;
+        }
         self.active_button = self.workspace.captured_button();
         self.last_capture = CaptureEffect::from_transition(before, self.active_button);
         result

@@ -1,6 +1,8 @@
 const element = (id) => document.getElementById(id);
 const canvas = element("timeline");
 const context = canvas.getContext("2d", { alpha: false });
+const staticCanvas = document.createElement("canvas");
+const staticContext = staticCanvas.getContext("2d", { alpha: false });
 const tracks = element("track-rows");
 const decoder = new TextDecoder();
 const integers = new Intl.NumberFormat("en-US");
@@ -16,18 +18,20 @@ const solid = [];
 
 const layouts = {
   rows: Float32Array, row_data: Uint32Array, track_names: Uint8Array,
+  row_indices: Uint32Array, row_content_y: Float32Array,
   keys_xy: Float32Array, key_ids: Uint32Array,
-  summary_keys: Float32Array, summary_data: Uint32Array, density_spans: Float32Array,
+  summary_keys: Float32Array, summary_data: Uint32Array, density_spans: Float32Array, density_data: Uint32Array,
   curve_lines: Float32Array, curve_data: Uint32Array, polyline_points: Float32Array,
   m4_strips: Uint32Array, m4_points: Float32Array,
   graph_keys: Float32Array, graph_key_ids: Uint32Array,
   tangent_handles: Float32Array, tangent_data: Uint32Array,
   clips: Float32Array, clip_data: Uint32Array, clip_labels: Uint8Array,
   media_segments: Float32Array, media_segment_data: Uint32Array,
-  crossfades: Float32Array, crossfade_data: Uint32Array,
+  crossfades: Float32Array, crossfade_data: Uint32Array, crossfade_envelopes: Uint32Array,
   markers: Float32Array, marker_data: Uint32Array, marker_labels: Uint8Array,
   ruler_ticks: Float32Array, ruler_data: Uint32Array, ruler_labels: Uint8Array,
   playhead_x: Float32Array, loop_range: Float32Array, snap_guides: Float32Array, marquee_rect: Float32Array,
+  snap_guide_data: Uint32Array, retime_cage: Float32Array,
 };
 
 const buffers = {};
@@ -39,7 +43,11 @@ let dpr = 0;
 let playing = false;
 let dirty = true;
 let pointer = null;
-let pointerButton = -1;
+let lastInstanceId;
+let lastStaticRev;
+let lastRowsRev;
+let lastPlayheadRev;
+let lastOverlayRev;
 let lastFrame = 0;
 let fpsStart = 0;
 let fpsFrames = 0;
@@ -47,29 +55,41 @@ let sourcePeriod = 1n;
 let sourceUnitsPerSecond = 1;
 
 function prepareBuffers() {
-  for (const [name, ArrayType] of Object.entries(layouts)) {
+  if (studio.schema_version() !== 2) throw new Error("Dopesheet Studio requires snapshot schema 2.");
+  for (let id = 0; id < 40; id++) {
+    const name = studio.buffer_name(id);
+    const ArrayType = layouts[name];
+    if (!ArrayType || buffers[name]) throw new Error(`Unknown or duplicate snapshot buffer ${id}`);
     buffers[name] = {
       data: new ArrayType(0),
       length: 0,
       stride: studio[`${name}_stride`](),
-      readLength: studio[`${name}_len`].bind(studio),
-      copy: studio[`copy_${name}_into`].bind(studio),
     };
-    bufferList.push(buffers[name]);
+    bufferList[id] = buffers[name];
   }
 }
 
-function ensureCapacity(data, needed) {
-  return needed > data.length
-    ? new data.constructor(Math.max(needed, data.length * 2, 32))
-    : data;
-}
-
-function pullBuffers() {
-  for (const buffer of bufferList) {
-    const needed = buffer.readLength();
-    buffer.data = ensureCapacity(buffer.data, needed);
-    buffer.length = needed ? buffer.copy(buffer.data) : 0;
+function syncBuffers() {
+  const ranges = studio.dirty_ranges();
+  for (let i = 0; i < ranges.length; i += 3) {
+    const id = ranges[i];
+    const start = ranges[i + 1];
+    const len = ranges[i + 2];
+    const buf = bufferList[id];
+    if (!len) {
+      buf.length = 0;
+      continue;
+    }
+    const end = start + len;
+    if (end > buf.data.length) {
+      const grown = new buf.data.constructor(Math.max(end, buf.data.length * 2, 32));
+      if (start) grown.set(buf.data.subarray(0, buf.length));
+      buf.data = grown;
+    }
+    // The binding always writes to the destination prefix.
+    const dst = start ? buf.data.subarray(start) : buf.data;
+    if (studio.copy_range_into(id, start, len, dst) !== len) throw new Error(`Cannot copy buffer ${id}`);
+    buf.length = start ? Math.max(buf.length, end) : len;
   }
 }
 
@@ -95,7 +115,7 @@ function clipRect(x, y, w, h) {
 }
 
 function drawRows(top, bottom) {
-  const { rows, row_data: info } = buffers;
+  const { rows, row_data: info, row_indices } = buffers;
   context.save();
   clipRect(0, top, width, bottom - top);
   for (let i = 0, m = 0; i < rows.length; i += rows.stride, m += info.stride) {
@@ -103,7 +123,8 @@ function drawRows(top, bottom) {
     const h = rows.data[i + 1];
     const flags = info.data[m + 4];
     const group = info.data[m + 3] === 0;
-    context.fillStyle = flags & 1 ? "#2a2530" : group ? "#232631" : m / info.stride % 2 ? "#1b1e27" : "#1f222c";
+    const r = i / rows.stride;
+    context.fillStyle = flags & 1 ? "#2a2530" : group ? "#232631" : row_indices.data[r] % 2 ? "#1b1e27" : "#1f222c";
     context.fillRect(0, y, width, h);
     context.fillStyle = "#30333d";
     context.fillRect(0, y + h - 1, width, 1);
@@ -112,17 +133,9 @@ function drawRows(top, bottom) {
 }
 
 function drawRuler(top) {
-  const { ruler_ticks: ticks, ruler_data: info, ruler_labels: labels, loop_range: loop } = buffers;
+  const { ruler_ticks: ticks, ruler_data: info, ruler_labels: labels } = buffers;
   context.fillStyle = "#222530";
   context.fillRect(0, 0, width, top);
-  if (loop.length) {
-    const left = loop.data[0];
-    const span = loop.data[1] - left;
-    context.fillStyle = "#382e48";
-    context.fillRect(left, 0, span, 5);
-    context.fillStyle = "#a285c6";
-    context.fillRect(left, 0, span, 2);
-  }
   context.font = `11px ${mono}`;
   context.textBaseline = "middle";
   context.lineWidth = 1;
@@ -379,7 +392,8 @@ function drawGraph(top) {
   const { m4_strips: strips, m4_points: points, curve_lines: lines, curve_data: info, polyline_points: polyline } = buffers;
   context.save();
   clipRect(0, top, width, height - top);
-  drawValueGrid(top);
+  const ticks = studio.value_axis_ticks(56);
+  drawValueGrid(ticks);
   context.lineJoin = "round";
   context.lineCap = "round";
   for (let i = 0; i < strips.length; i += strips.stride) {
@@ -424,37 +438,34 @@ function drawGraph(top) {
   }
   if (lastTrack >= 0) context.stroke();
   context.globalAlpha = 1;
+  drawValueLabels(ticks, top);
   drawGraphKeys();
   context.restore();
   context.fillStyle = "#424453";
   context.fillRect(0, top, width, 1);
 }
 
-function drawValueGrid(top) {
-  const min = studio.graph_value_min();
-  const max = studio.graph_value_max();
-  const span = max - min;
-  const intervals = Math.max(2, Math.min(7, Math.floor((height - top) / 46)));
-  const base = 10 ** Math.floor(Math.log10(span / intervals));
-  const approx = span / intervals / base;
-  const step = (approx <= 1 ? 1 : approx <= 2 ? 2 : approx <= 5 ? 5 : 10) * base;
+function drawValueGrid(ticks) {
   context.lineWidth = 1;
+  for (let i = 0; i < ticks.length; i += 4) {
+    const y = Math.floor(ticks[i + 1]) + 0.5;
+    context.strokeStyle = ticks[i + 3] ? "#515a70" : "#2a2e3a";
+    strokeLine(0, y, width, y);
+  }
+}
+
+function drawValueLabels(ticks, top) {
   context.font = `10px ${mono}`;
   context.textBaseline = "middle";
-  if (Number.isFinite(step) && step > 0) {
-    const start = Math.floor(max / step);
-    for (let i = 0; i <= intervals + 2; i++) {
-      const value = (start - i) * step;
-      const y = Math.floor(top + (max - value) / span * (height - top)) + 0.5;
-      if (y < top + 27 || y > height - 8) continue;
-      context.strokeStyle = value === 0 ? "#414757" : "#2a2e3a";
-      strokeLine(0, y, width, y);
-      context.fillStyle = "#161922";
-      context.fillRect(5, y - 6, 49, 12);
-      context.fillStyle = "#a8b0c2";
-      const text = step < 0.01 || Math.abs(value) >= 10000 ? value.toExponential(1) : Number(value.toFixed(2)).toString();
-      context.fillText(text, 9, y, 42);
-    }
+  for (let i = 0; i < ticks.length; i += 4) {
+    const y = Math.floor(ticks[i + 1]) + 0.5;
+    const zero = ticks[i + 3];
+    if (y < top + 27 || y > height - 8) continue;
+    const text = zero ? "0" : Number(ticks[i].toPrecision(12)).toString();
+    context.fillStyle = "#161922";
+    context.fillRect(5, y - 6, context.measureText(text).width + 8, 12);
+    context.fillStyle = zero ? "#d4dbef" : "#a8b0c2";
+    context.fillText(text, 9, y);
   }
   context.font = `600 11px ${sans}`;
   context.fillStyle = "#bfc7da";
@@ -484,8 +495,52 @@ function drawGraphKeys() {
   }
 }
 
+function drawCagePane(data, offset, paneTop, paneBottom) {
+  if (!data[offset] || paneTop === undefined || paneBottom === undefined) return;
+  const [left, right, pivot] = data;
+  const top = data[offset + 1];
+  const bottom = data[offset + 2];
+  context.save();
+  clipRect(0, paneTop, width, paneBottom - paneTop);
+  context.strokeStyle = "#f6bd75";
+  context.lineWidth = 1.5;
+  if (left === right || top === bottom) {
+    strokeLine(left, top, right, bottom);
+  } else {
+    context.fillStyle = "#f6bd7510";
+    context.fillRect(left, top, right - left, bottom - top);
+    context.strokeRect(left, top, right - left, bottom - top);
+  }
+  context.setLineDash(guideDash);
+  context.strokeStyle = "#ffdda4";
+  strokeLine(pivot, top, pivot, bottom);
+  context.setLineDash(solid);
+  context.fillStyle = "#ffdda4";
+  context.strokeStyle = "#372819";
+  context.lineWidth = 1;
+  for (const x of [left, right]) {
+    for (const y of [top, bottom]) {
+      context.fillRect(x - 3, y - 3, 6, 6);
+      context.strokeRect(x - 3, y - 3, 6, 6);
+    }
+  }
+  context.restore();
+}
+
 function drawOverlays(rulerHeight) {
-  const { marquee_rect: marquee, snap_guides: guides } = buffers;
+  const { marquee_rect: marquee, snap_guides: guides, loop_range: loop, retime_cage: cage } = buffers;
+  if (loop.length) {
+    const left = loop.data[0];
+    const span = loop.data[1] - left;
+    context.fillStyle = "#382e48";
+    context.fillRect(left, 0, span, 5);
+    context.fillStyle = "#a285c6";
+    context.fillRect(left, 0, span, 2);
+  }
+  if (cage.length) {
+    drawCagePane(cage.data, 6, rulerHeight, studio.dopesheet_bottom_px());
+    drawCagePane(cage.data, 3, studio.graph_top_px(), height);
+  }
   if (marquee.length) {
     const [x0, y0, x1, y1] = marquee.data;
     context.fillStyle = "#89b2ff26";
@@ -514,7 +569,7 @@ function drawOverlays(rulerHeight) {
   context.fill();
 }
 
-function draw() {
+function drawStatic() {
   const rulerHeight = studio.ruler_height_px();
   const sheetBottom = studio.dopesheet_bottom_px();
   const graphTop = studio.graph_top_px();
@@ -525,7 +580,38 @@ function draw() {
   drawRuler(rulerHeight);
   if (sheetBottom !== undefined) drawSheet(rulerHeight, sheetBottom);
   if (graphTop !== undefined) drawGraph(graphTop);
-  drawOverlays(rulerHeight);
+  staticContext.drawImage(canvas, 0, 0);
+}
+
+function renderSnapshot(force) {
+  const stats = mutate(() => force ? studio.rebuild_snapshot() : studio.update_snapshot());
+  try {
+    syncBuffers();
+    const instance = studio.snapshot_instance_id();
+    const fresh = force || instance !== lastInstanceId;
+    const rows = studio.rows_revision();
+    const content = studio.static_content_revision();
+    const overlay = studio.non_playhead_revision();
+    const playhead = studio.playhead_revision();
+    if (fresh || rows !== lastRowsRev) updateTracks(stats.rows);
+    if (fresh || content !== lastStaticRev) {
+      drawStatic();
+      drawOverlays(studio.ruler_height_px());
+    } else if (overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
+      context.resetTransform();
+      context.drawImage(staticCanvas, 0, 0);
+      context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+      drawOverlays(studio.ruler_height_px());
+    }
+    updateToolbar(stats, fresh || dirty);
+    lastInstanceId = instance;
+    lastStaticRev = content;
+    lastRowsRev = rows;
+    lastOverlayRev = overlay;
+    lastPlayheadRev = playhead;
+  } finally {
+    stats.free();
+  }
 }
 
 function makeTrackRow() {
@@ -566,6 +652,7 @@ function updateTracks(count) {
     node.dataset.track = index;
     node.dataset.generation = info.data[m + 1];
     node.dataset.kind = kind;
+    node.dataset.odd = Boolean(buffers.row_indices.data[row] % 2);
     node.setAttribute("aria-pressed", Boolean(info.data[m + 4] & 1));
     if (node.children[1].textContent !== name) node.children[1].textContent = name;
     if (node.children[2].textContent !== size) node.children[2].textContent = size;
@@ -576,12 +663,17 @@ function updateTracks(count) {
   }
 }
 
-function updateToolbar(stats) {
-  playing = stats.is_playing;
-  element("play").setAttribute("aria-pressed", playing);
-  element("play-label").textContent = playing ? "Pause" : "Play";
-  element("loop").setAttribute("aria-pressed", studio.loop_enabled());
+function updateToolbar(stats, refresh) {
+  if (refresh || playing !== stats.is_playing) {
+    playing = stats.is_playing;
+    element("play").setAttribute("aria-pressed", playing);
+    element("play-label").textContent = playing ? "Pause" : "Play";
+  }
   element("playhead").textContent = stats.playhead_readout;
+  element("rebuild-time").textContent = `Rebuild: ${(stats.rebuild_us / 1000).toFixed(2)} ms`;
+  if (!refresh) return;
+  element("loop").setAttribute("aria-pressed", studio.loop_enabled());
+  element("retime").setAttribute("aria-pressed", studio.retime_cage_enabled());
   element("undo").disabled = !stats.can_undo;
   element("redo").disabled = !stats.can_redo;
   const canProcess = studio.can_process_selection();
@@ -597,7 +689,6 @@ function updateToolbar(stats) {
   const m4 = element("m4-count");
   m4.hidden = !stats.m4_strips;
   m4.textContent = `${integers.format(buffers.m4_points.length / buffers.m4_points.stride)} M4 points`;
-  element("rebuild-time").textContent = `Rebuild: ${(stats.rebuild_us / 1000).toFixed(2)} ms`;
 }
 
 function status(error) {
@@ -606,9 +697,33 @@ function status(error) {
   node.textContent = error ? error.message ?? String(error) : "";
 }
 
-function perform(action) {
+// Read the effect even on rejection, before another studio call can replace it.
+function mutate(action, pointerId) {
   try {
-    action();
+    return action();
+  } finally {
+    const effect = studio.capture_effect_code();
+    if (effect === 1 && pointerId !== undefined && studio.captured_button_code() >= 0) {
+      try {
+        canvas.setPointerCapture(pointerId);
+        pointer = pointerId;
+      } catch (error) {
+        // The browser can retire a pointer before capture is established.
+        studio.cancel_interaction();
+        throw error;
+      }
+    } else if (effect === 2 && pointer !== null) {
+      const released = pointer;
+      pointer = null;
+      if (canvas.hasPointerCapture(released)) canvas.releasePointerCapture(released);
+      canvas.style.cursor = studio.cursor();
+    }
+  }
+}
+
+function perform(action, pointerId) {
+  try {
+    mutate(action, pointerId);
     status();
     return true;
   } catch (error) {
@@ -628,27 +743,30 @@ function resize() {
   dpr = window.devicePixelRatio;
   canvas.width = Math.max(1, Math.round(width * dpr));
   canvas.height = Math.max(1, Math.round(height * dpr));
-  studio.resize(width, height);
+  staticCanvas.width = canvas.width;
+  staticCanvas.height = canvas.height;
+  lastStaticRev = undefined;
+  mutate(() => studio.resize(width, height));
   dirty = true;
 }
 
 function frame(now) {
   try {
     if (dpr !== window.devicePixelRatio) resize();
-    if (playing && lastFrame) studio.step_playback(Math.min(Math.max(0, (now - lastFrame) / 1000), 0.1));
+    if (playing && lastFrame) mutate(() => studio.step_playback(Math.min(Math.max(0, (now - lastFrame) / 1000), 0.1)));
     if (dirty || playing) {
-      dirty = false;
-      const stats = studio.rebuild_snapshot();
       try {
-        pullBuffers();
-        updateTracks(stats.rows);
-        updateToolbar(stats);
-        draw();
-      } finally {
-        stats.free();
+        renderSnapshot(false);
+      } catch {
+        // A failed projection or partial transfer invalidates retained arrays.
+        lastInstanceId = undefined;
+        for (const buf of bufferList) buf.length = 0;
+        renderSnapshot(true);
       }
+      dirty = false;
     }
   } catch (error) {
+    dirty = false;
     playing = false;
     status(error);
   }
@@ -672,16 +790,12 @@ function wheelFactor(event) {
 }
 
 function cancelPointer() {
-  const captured = pointer;
-  pointer = null;
-  pointerButton = -1;
   try {
-    dirty = studio.cancel_interaction() || dirty;
+    dirty = mutate(() => studio.cancel_interaction()) || dirty;
     canvas.style.cursor = "default";
   } catch (error) {
     status(error);
   }
-  if (captured !== null && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
 }
 
 function bindCanvas() {
@@ -692,19 +806,15 @@ function bindCanvas() {
     canvas.focus({ preventScroll: true });
     const rect = canvas.getBoundingClientRect();
     perform(() => {
-      if (studio.pointer_down(event.clientX - rect.left, event.clientY - rect.top, event.button, event.shiftKey, control(event), event.altKey)) {
-        pointer = event.pointerId;
-        pointerButton = event.button;
-        canvas.setPointerCapture(pointer);
-      }
+      studio.pointer_down(event.clientX - rect.left, event.clientY - rect.top, event.button, event.shiftKey, control(event), event.altKey);
       canvas.style.cursor = studio.cursor();
-    });
+    }, event.pointerId);
   });
   canvas.addEventListener("pointermove", (event) => {
     if (pointer !== null && pointer !== event.pointerId) return;
     const rect = canvas.getBoundingClientRect();
     try {
-      dirty = studio.pointer_move(event.clientX - rect.left, event.clientY - rect.top, event.shiftKey, control(event), event.altKey) || dirty;
+      dirty = mutate(() => studio.pointer_move(event.clientX - rect.left, event.clientY - rect.top, event.shiftKey, control(event), event.altKey), event.pointerId) || dirty;
       canvas.style.cursor = studio.cursor();
     } catch (error) {
       cancelPointer();
@@ -712,9 +822,7 @@ function bindCanvas() {
     }
   });
   canvas.addEventListener("pointerup", (event) => {
-    if (pointer !== event.pointerId || pointerButton !== event.button) return;
-    pointer = null;
-    pointerButton = -1;
+    if (pointer !== event.pointerId || studio.captured_button_code() !== event.button) return;
     const rect = canvas.getBoundingClientRect();
     perform(() => {
       studio.pointer_up(event.clientX - rect.left, event.clientY - rect.top, event.button, event.shiftKey, control(event), event.altKey);
@@ -745,7 +853,7 @@ function bindCanvas() {
       return;
     }
     try {
-      if (studio.key_down(event.code, event.shiftKey, control(event), event.altKey)) {
+      if (mutate(() => studio.key_down(event.code, event.shiftKey, control(event), event.altKey))) {
         event.preventDefault();
         dirty = true;
         status();
@@ -769,6 +877,7 @@ function bindControls() {
     play: () => studio.toggle_play(),
     stop: () => studio.stop_playback(),
     loop: () => studio.set_loop_enabled(!studio.loop_enabled()),
+    retime: () => studio.set_retime_cage_enabled(!studio.retime_cage_enabled()),
     undo: () => studio.undo(),
     redo: () => studio.redo(),
     fit: () => studio.fit_all(),
@@ -852,7 +961,7 @@ function bindControls() {
 
 async function start() {
   try {
-    if (!context) throw new Error("A Canvas2D context is required.");
+    if (!context || !staticContext) throw new Error("A Canvas2D context is required.");
     const { default: init, WasmStudio } = await import("./pkg/dopesheet_wasm.js");
     await init();
     studio = WasmStudio.new_studio_demo(canvas.clientWidth, canvas.clientHeight);

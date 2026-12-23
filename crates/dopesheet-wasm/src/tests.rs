@@ -43,6 +43,115 @@ fn small_studio() -> (WasmStudio, TrackId) {
 }
 
 #[test]
+fn presets_and_commands_use_the_workspace_bindings() {
+    let (mut studio, _) = small_studio();
+    for invalid in [f64::NAN, -1., 1.5, 256.] {
+        assert!(studio.set_key_map_preset(invalid).is_err());
+        assert!(studio.execute_command(invalid).is_err());
+    }
+    assert!(studio.set_key_map_preset(4.).is_err());
+    assert!(studio.execute_command(6.).is_err());
+    studio.set_key_map_preset(1.).unwrap();
+    assert!(studio.key_down("KeyR", false, false, false).unwrap());
+    assert!(studio.retime_cage_enabled());
+    assert!(studio.execute_command(0.).unwrap());
+    assert!(studio.key_down("KeyC", false, true, false).unwrap());
+    assert!(studio.workspace.clipboard().is_some());
+    assert!(studio.key_down("KeyA", false, false, true).unwrap());
+    studio.set_key_map_preset(2.).unwrap();
+    assert_eq!(
+        studio.workspace.session().key_map,
+        dopesheet::KeyMap::maya()
+    );
+    studio.set_key_map_preset(3.).unwrap();
+    assert!(studio.key_down("Digit0", false, false, false).unwrap());
+    studio.set_key_map_preset(0.).unwrap();
+    assert!(studio.key_down("KeyA", false, true, false).unwrap());
+    assert!(studio.execute_command(1.).unwrap());
+    assert!(!studio.key_down("KeyR", false, false, false).unwrap());
+}
+
+#[test]
+fn anchored_heights_and_graph_queries_follow_the_projection() {
+    let (mut studio, track) = small_studio();
+    let [i, g] = id_words(track.raw()).map(f64::from);
+    studio.set_view_mode(0.).unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.value_axis_ticks(56.), [0.; 0]);
+    for bad in [0., -1., f32::INFINITY, f32::NAN] {
+        assert!(studio.set_row_height_policy_uniform(bad, 48.).is_err());
+        assert!(
+            studio
+                .set_row_height_policy_by_kind(24., bad, 24., 24., 24., 24., 48.)
+                .is_err()
+        );
+        assert!(studio.set_track_row_height(i, g, Some(bad), 48.).is_err());
+    }
+    assert!(studio.set_track_row_height(i, g, None, f32::NAN).is_err());
+    assert!(
+        studio
+            .set_row_height_policy_by_kind(20., 33., 24., 28., 36., 26., 48.)
+            .unwrap()
+    );
+    for (height, expected) in [(Some(44.), 44.), (None, 33.)] {
+        assert!(studio.set_track_row_height(i, g, height, 48.).unwrap());
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.rows[1], expected);
+    }
+    assert!(studio.set_row_height_policy_uniform(31., 48.).unwrap());
+    studio.set_view_mode(1.).unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffers.rows[1], 31.);
+    for bad in [0., -1., f32::NAN, f32::INFINITY] {
+        assert_eq!(studio.value_axis_ticks(bad), [0.; 0]);
+    }
+    let ticks = studio.value_axis_ticks(56.);
+
+    assert_eq!(ticks.len() % 4, 0);
+    let zero = ticks
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .find(|t| t[0] == 0.)
+        .unwrap();
+    assert_eq!(zero[3], 1.);
+    let words = studio.curve_ranges();
+    assert_eq!(words.len(), 14);
+    assert_eq!(words[..2], id_words(track.raw()));
+    let snapshot = studio.workspace.snapshot();
+    for (pair, len) in words[2..].as_chunks::<2>().0.iter().zip([
+        snapshot.curve_segments.len(),
+        snapshot.polyline_points.len(),
+        snapshot.m4_strips.len(),
+        snapshot.m4_points.len(),
+        snapshot.graph_keys.len(),
+        snapshot.tangent_handles.len(),
+    ]) {
+        assert_eq!(*pair, [0, len as u32]);
+    }
+}
+
+#[test]
+fn mode_change_drains_the_queued_capture_release() {
+    let (mut studio, _) = small_studio();
+    studio.set_view_mode(0.).unwrap();
+    assert!(
+        studio
+            .pointer_down(90., 70., 1., false, false, false)
+            .unwrap()
+    );
+    studio.set_view_mode(1.).unwrap();
+    assert_eq!(studio.capture_effect_code(), 2);
+    assert_eq!(studio.captured_button_code(), -1);
+    assert_eq!(
+        studio.workspace.take_pending_capture_release(),
+        CaptureEffect::NoChange
+    );
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.capture_effect_code(), 0);
+}
+
+#[test]
 fn projects_the_complete_studio_and_reuses_dense_buffers() {
     let mut studio = WasmStudio::new_studio_demo(1080.0, 640.0);
     let stats = studio.rebuild_snapshot().unwrap();

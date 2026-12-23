@@ -3,7 +3,7 @@ use super::{
     abi::{checked_u8, js_error},
 };
 use dopesheet::interaction::{
-    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineInput, TimelineKey,
+    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineCommand, TimelineInput, TimelineKey,
 };
 use dopesheet::{CaptureEffect, CoreError};
 use wasm_bindgen::prelude::*;
@@ -125,13 +125,23 @@ impl WasmStudio {
                 "Escape" => return studio.cancel_interaction(),
                 "KeyZ" => TimelineKey::KeyZ,
                 "KeyY" => TimelineKey::KeyY,
-                _ if ctrl || alt => return Ok(false),
-                "KeyF" if !shift => {
-                    studio.fit_all()?;
-                    return Ok(true);
-                }
                 "KeyF" => TimelineKey::KeyF,
-                "Delete" | "Backspace" => TimelineKey::Delete,
+                "KeyA" => TimelineKey::KeyA,
+                "KeyC" => TimelineKey::KeyC,
+                "KeyV" => TimelineKey::KeyV,
+                "KeyD" => TimelineKey::KeyD,
+                "KeyR" => TimelineKey::KeyR,
+                "KeyK" => TimelineKey::KeyK,
+                "KeyS" => TimelineKey::KeyS,
+                "BracketLeft" => TimelineKey::BracketLeft,
+                "BracketRight" => TimelineKey::BracketRight,
+                "Comma" => TimelineKey::Comma,
+                "Period" => TimelineKey::Period,
+                "Equal" | "NumpadAdd" => TimelineKey::Plus,
+                "Minus" | "NumpadSubtract" => TimelineKey::Minus,
+                "Digit0" => TimelineKey::Zero,
+                "Backspace" => TimelineKey::Backspace,
+                "Delete" => TimelineKey::Delete,
                 "Space" => TimelineKey::Space,
                 "ArrowLeft" => TimelineKey::Left,
                 "ArrowRight" => TimelineKey::Right,
@@ -139,14 +149,43 @@ impl WasmStudio {
                 "End" => TimelineKey::End,
                 _ => return Ok(false),
             };
+            let modifiers = modifiers(shift, ctrl, alt);
+            // Studio's Fit All also restores the graph value bounds. Respect
+            // presets that bind F to a different command (e.g. Maya).
+            if key == TimelineKey::KeyF
+                && studio.workspace.session().key_map.resolve(key, modifiers)
+                    == Some(TimelineCommand::FrameAll)
+            {
+                studio.fit_all()?;
+                return Ok(true);
+            }
             Ok(studio
-                .dispatch(TimelineInput::KeyDown {
-                    key,
-                    modifiers: modifiers(shift, ctrl, alt),
-                })?
+                .dispatch(TimelineInput::KeyDown { key, modifiers })?
                 .consumed)
         })
     }
+
+    /// Execute a command independently of the current keyboard bindings.
+    pub fn execute_command(&mut self, command_code: f64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let command = match checked_u8(command_code)? {
+                0 => TimelineCommand::SelectAll,
+                1 => TimelineCommand::ClearSelection,
+                2 => TimelineCommand::CopySelection,
+                3 => TimelineCommand::PasteAtPlayhead,
+                4 => TimelineCommand::DuplicateSelection,
+                5 => TimelineCommand::SplitAtPlayhead,
+                _ => return Err(js_error("invalid command code")),
+            };
+            let outcome = studio
+                .workspace
+                .execute_command(command)
+                .map_err(js_error)?;
+            studio.cursor = outcome.cursor;
+            Ok(outcome.consumed)
+        })
+    }
+
     pub fn cursor(&self) -> String {
         match self.cursor {
             CursorHint::Default => "default",

@@ -58,6 +58,47 @@ impl WasmStudio {
         self.project(false)
     }
 
+    /// Graph ticks as value, canvas Y, fraction from the minimum, and zero bit.
+    pub fn value_axis_ticks(&self, target_spacing_px: f32) -> Vec<f64> {
+        let Ok(axis) = self
+            .workspace
+            .snapshot()
+            .value_axis(&self.workspace.session().viewport)
+        else {
+            return Vec::new();
+        };
+        axis.ticks_iter(target_spacing_px)
+            .flat_map(|tick| {
+                [
+                    tick.value,
+                    f64::from(tick.y_px),
+                    tick.fraction,
+                    f64::from(tick.is_zero),
+                ]
+            })
+            .collect()
+    }
+
+    /// Track handle and six (first record, record count) pairs per visible curve.
+    pub fn curve_ranges(&self) -> Vec<u32> {
+        let snapshot = self.workspace.snapshot();
+        let mut words = Vec::with_capacity(snapshot.curve_count() * 14);
+        for ranges in (0..snapshot.curve_count()).filter_map(|i| snapshot.curve_ranges(i)) {
+            words.extend(super::pack::id_words(ranges.track_id.raw()));
+            for range in [
+                &ranges.curve_segments,
+                &ranges.polyline_points,
+                &ranges.m4_strips,
+                &ranges.m4_points,
+                &ranges.graph_keys,
+                &ranges.tangent_handles,
+            ] {
+                words.extend([range.start as u32, range.len() as u32]);
+            }
+        }
+        words
+    }
+
     /// Low/high u32 pairs for instance, document, history head, publication,
     /// preview sequence, preview owner and lease sequence. Empty before projection.
     pub fn snapshot_identity(&self) -> Vec<u32> {

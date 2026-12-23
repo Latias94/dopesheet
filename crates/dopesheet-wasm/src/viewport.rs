@@ -17,11 +17,15 @@ impl WasmStudio {
             {
                 return Err(js_error(CoreError::NonFiniteOrOutOfDomain("canvas size")));
             }
-            let viewport = &mut studio.workspace.session_mut().viewport;
-            viewport.canvas_px = (width_px, height_px);
-            if matches!(viewport.mode, ViewMode::Split { .. }) {
-                viewport.mode = split_mode(*viewport);
-            }
+            studio
+                .workspace
+                .mutate_viewport(|viewport| {
+                    viewport.canvas_px = (width_px, height_px);
+                    if matches!(viewport.mode, ViewMode::Split { .. }) {
+                        viewport.mode = split_mode(*viewport);
+                    }
+                })
+                .map_err(js_error)?;
             Ok(())
         })
     }
@@ -52,10 +56,7 @@ impl WasmStudio {
                 2 => split_mode(viewport),
                 _ => return Err(js_error(CoreError::NonFiniteOrOutOfDomain("view mode"))),
             };
-            studio.cancel_interaction()?;
-            let viewport = &mut studio.workspace.session_mut().viewport;
-            viewport.mode = mode;
-            viewport.scroll_y_px = 0.0;
+            studio.workspace.set_view_mode(mode).map_err(js_error)?;
             Ok(())
         })
     }
@@ -78,7 +79,7 @@ impl WasmStudio {
                 3 => RulerMode::Musical,
                 _ => return Err(js_error(CoreError::NonFiniteOrOutOfDomain("ruler mode"))),
             };
-            studio.workspace.session_mut().viewport.ruler_mode = mode;
+            studio.workspace.set_ruler_mode(mode).map_err(js_error)?;
             Ok(())
         })
     }
