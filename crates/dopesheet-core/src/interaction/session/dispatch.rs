@@ -1,0 +1,334 @@
+use super::{
+    ApplyReceipt, BeforeInput, Caps, CommitKind, CommitProposal, CommitSummary, CoreError,
+    DocumentStamp, Gesture, HistoryCommand, HistoryStack, InputOutcome, LeaseEvent, PendingAction,
+    PlanResult, PlayState, PointerButton, Result, TimelineDoc, TimelineInput, TimelineKey,
+    TimelineSession, delta_from_commit_proposal, finite_point,
+};
+
+impl TimelineSession {
+    /// Handles input in controlled mode. The host publishes proposals and plans through
+    /// the transaction layer. Alt starts a ripple or cage skew; Shift on a clip edge rolls.
+    pub fn handle_input(
+        &mut self,
+        doc: &mut TimelineDoc,
+        input: TimelineInput,
+    ) -> PlanResult<InputOutcome> {
+        let before = BeforeInput::capture(self, doc);
+        let was_active = self.gesture.is_some();
+        let lease_event = self.sync_document(doc)?;
+        let cancelled = was_active && self.gesture.is_none();
+        let rows_before = self.row_versions();
+        let mut outcome = InputOutcome {
+            lease_event,
+            needs_redraw: cancelled,
+            ..InputOutcome::default()
+        };
+        match input {
+            TimelineInput::WindowBlur
+            | TimelineInput::KeyDown {
+                key: TimelineKey::Escape,
+                ..
+            } => {
+                if outcome.lease_event.is_none() {
+                    outcome.lease_event = self.cancel_if_active(doc)?;
+                }
+                outcome.consumed = was_active;
+                outcome.needs_redraw |=
+                    was_active || self.hovered_key.is_some() || self.hovered_clip.is_some();
+                self.hovered_key = None;
+                self.hovered_clip = None;
+            }
+            TimelineInput::TickDt(dt)
+                if self.capabilities.contains(Caps::TRANSPORT)
+                    && self.playback.state == PlayState::Playing =>
+            {
+                outcome.playback_interval = Some(self.playback.step(dt));
+                outcome.needs_redraw = true;
+            }
+            TimelineInput::PointerDown {
+                button,
+                pointer_px,
+                modifiers,
+            } if self.gesture.is_none() && !cancelled => {
+                self.pointer_down(doc, button, pointer_px, modifiers, &mut outcome)?;
+            }
+            TimelineInput::PointerMove {
+                pointer_px,
+                modifiers,
+            } if finite_point(pointer_px) => {
+                self.pointer_move(doc, pointer_px, modifiers, &mut outcome)?;
+            }
+            TimelineInput::PointerUp {
+                button,
+                pointer_px,
+                modifiers,
+            } if self.captured_button() == Some(button) => {
+                if finite_point(pointer_px)
+                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
+                    && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut outcome)
+                {
+                    self.cancel_if_active(doc)?;
+                    return Err(err.into());
+                }
+                self.finish(doc, &mut outcome)?;
+            }
+            TimelineInput::Wheel {
+                delta_x,
+                delta_y,
+                pointer_px,
+                modifiers,
+            } if self.gesture.is_none() && self.contains(pointer_px) => {
+                self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers)?;
+                outcome.consumed = true;
+                outcome.needs_redraw = true;
+            }
+            TimelineInput::KeyDown { key, modifiers } if self.gesture.is_none() => {
+                self.key_down(doc, key, modifiers, &mut outcome)?;
+            }
+            _ => {}
+        }
+        if self.track_filter.selected_only
+            && rows_before != self.row_versions()
+            && self.viewport.validate_for_projection().is_ok()
+        {
+            self.reconcile_viewport(doc)?;
+        }
+        self.refresh_cage(doc);
+        before.finish(self, doc, &mut outcome);
+        outcome.needs_tick = self.playback.state == PlayState::Playing;
+        Ok(outcome)
+    }
+
+    /// Handles input and publishes any resulting transaction once through the supplied history.
+    pub fn handle_input_uncontrolled(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+        input: TimelineInput,
+    ) -> PlanResult<InputOutcome> {
+        self.dispatch_with_receipt(doc, history, input)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Publish pointer releases directly from the lease while the last Live stamp is valid.
+    pub fn dispatch_with_receipt(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+        input: TimelineInput,
+    ) -> PlanResult<(InputOutcome, Option<ApplyReceipt>)> {
+        if let TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px,
+            modifiers,
+        } = input
+            && matches!(self.gesture, Some(Gesture::Curve(_) | Gesture::Pending(_)))
+        {
+            let before = BeforeInput::capture(self, doc);
+            let mut out = InputOutcome {
+                lease_event: self.sync_document(doc)?,
+                ..Default::default()
+            };
+            if self.gesture.is_some() {
+                if finite_point(pointer_px)
+                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
+                    && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut out)
+                {
+                    self.cancel_if_active(doc)?;
+                    return Err(err.into());
+                }
+                let lease = self.gesture.as_ref().and_then(Gesture::lease);
+                let receipt = self.commit_gesture(doc, history, &mut out)?;
+                out.consumed = true;
+                out.needs_redraw = true;
+                out.needs_tick = self.playback.state == PlayState::Playing;
+                out.lease_event = lease.map(|id| {
+                    if receipt.is_some() {
+                        LeaseEvent::ProposedCommit(id)
+                    } else {
+                        LeaseEvent::Cancelled(id)
+                    }
+                });
+                before.finish(self, doc, &mut out);
+                return Ok((out, receipt));
+            }
+            before.finish(self, doc, &mut out);
+            return Ok((out, None));
+        }
+        let mut outcome = self.handle_input(doc, input)?;
+        let receipt = self.apply_input_outcome(doc, history, &mut outcome)?;
+        Ok((outcome, receipt))
+    }
+
+    /// Commits an in-progress gesture at its last live position and records one history entry.
+    pub fn commit_and_apply_uncontrolled(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+    ) -> PlanResult<Option<ApplyReceipt>> {
+        self.sync_document(doc)?;
+        self.commit_gesture(doc, history, &mut InputOutcome::default())
+    }
+
+    fn commit_gesture(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+        outcome: &mut InputOutcome,
+    ) -> PlanResult<Option<ApplyReceipt>> {
+        if let Some(Gesture::Curve(drag)) = &self.gesture {
+            let (kind, label) = drag.action.commit_intent();
+            let lease = drag.lease;
+            let publish = (|| -> Result<_> {
+                history.validate(doc)?;
+                let Some(edit) = doc.prepare_lease(lease)?.into_inner() else {
+                    return Ok(None);
+                };
+                if !self.capabilities.allows_delta(doc, edit.delta()) {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                Ok(doc.publish_prepared(edit)?.into_inner())
+            })();
+            if !matches!(publish, Ok(Some(_))) {
+                self.cancel_gesture(doc)?;
+            }
+            let Some(applied) = publish? else {
+                return Ok(None);
+            };
+            self.gesture = None;
+            self.clear_drag_overlays();
+            return Ok(Some(
+                self.record_commit(doc, history, outcome, applied, kind, label)?,
+            ));
+        }
+        self.finish(doc, outcome)?;
+        self.apply_input_outcome(doc, history, outcome)
+            .map_err(Into::into)
+    }
+
+    /// Updates selection after the host successfully applies a controlled proposal. Call
+    /// this before processing the next input so colliding key IDs can be remapped before pruning.
+    pub fn accept_commit(
+        &mut self,
+        doc: &TimelineDoc,
+        proposal: &CommitProposal,
+        receipt: &ApplyReceipt,
+    ) -> Result<()> {
+        self.check_document(doc)?;
+        doc.validate_stamp(receipt.stamp)?;
+        doc.validate_stamp(DocumentStamp {
+            history_head: receipt.new_head,
+            ..proposal.stamp
+        })?;
+        if proposal.stamp.history_head != receipt.old_head {
+            return Err(CoreError::HistoryHeadMismatch {
+                expected: proposal.stamp.history_head,
+                actual: receipt.old_head,
+            });
+        }
+        self.selection
+            .update(|set| set.apply_commit(proposal) | set.prune_stale(doc));
+        if self.viewport.validate_for_projection().is_ok() {
+            self.reconcile_viewport(doc)?;
+        }
+        self.refresh_cage(doc);
+        Ok(())
+    }
+
+    /// Publishes a controlled input outcome, records it, and remaps this session's selection.
+    /// A rejected proposal or plan remains in the outcome for the caller to inspect.
+    pub fn apply_input_outcome(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+        outcome: &mut InputOutcome,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.check_document(doc)?;
+        let Some(action) = &outcome.pending_action else {
+            return Ok(None);
+        };
+        let before = BeforeInput::capture(self, doc);
+        let receipt = match action {
+            PendingAction::History { command, stamp } => {
+                doc.validate_stamp(*stamp)?;
+                if !self.capabilities.contains(Caps::HISTORY) {
+                    return Err(CoreError::EditRejected("history disabled"));
+                }
+                let (kind, label, receipt) = match command {
+                    HistoryCommand::Undo => (
+                        CommitKind::Undo,
+                        history.undo_label().map(alloc::string::String::from),
+                        history.undo(doc)?,
+                    ),
+                    HistoryCommand::Redo => (
+                        CommitKind::Redo,
+                        history.redo_label().map(alloc::string::String::from),
+                        history.redo(doc)?,
+                    ),
+                };
+                if let Some(receipt) = &receipt {
+                    outcome.committed = Some(CommitSummary::from_history(
+                        kind,
+                        label.unwrap_or_default(),
+                        receipt,
+                    ));
+                    self.reconcile_publication(doc, core::slice::from_ref(receipt), false)?;
+                }
+                receipt
+            }
+            PendingAction::Curve {
+                proposal,
+                kind,
+                label,
+            } => {
+                if !self
+                    .capabilities
+                    .intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT)
+                {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                history.validate(doc)?;
+                let delta = delta_from_commit_proposal(doc, proposal)?;
+                if !self.capabilities.allows_delta(doc, &delta) {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                let applied = doc.apply_owned(delta)?.into_inner();
+                let (kind, label) = (*kind, *label);
+                applied
+                    .map(|edit| self.record_commit(doc, history, outcome, edit, kind, label))
+                    .transpose()?
+            }
+            PendingAction::Timeline { plan, kind, label } => {
+                if !self.capabilities.allows_delta(doc, &plan.delta) {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                history.validate(doc)?;
+                let applied = crate::nle::apply_plan(doc, plan)?.into_inner();
+                let (kind, label) = (*kind, *label);
+                applied
+                    .map(|edit| self.record_commit(doc, history, outcome, edit, kind, label))
+                    .transpose()?
+            }
+        };
+        outcome.pending_action = None;
+        before.finish(self, doc, outcome);
+        Ok(receipt)
+    }
+
+    fn record_commit(
+        &mut self,
+        doc: &mut TimelineDoc,
+        history: &mut HistoryStack,
+        outcome: &mut InputOutcome,
+        applied: crate::transaction::AppliedDelta,
+        kind: CommitKind,
+        label: &'static str,
+    ) -> Result<ApplyReceipt> {
+        let receipt = applied.receipt.clone();
+        let summary = CommitSummary::from_delta(kind, label, applied.delta(), &receipt);
+        history.record(applied, label)?;
+        outcome.committed = Some(summary);
+        self.reconcile_publication(doc, core::slice::from_ref(&receipt), true)?;
+        Ok(receipt)
+    }
+}

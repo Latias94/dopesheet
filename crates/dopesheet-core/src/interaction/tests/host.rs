@@ -88,7 +88,7 @@ fn read_only_preserves_navigation_and_locked_selection_and_never_cancels_a_peer(
         assert!(
             view.handle_input(&mut doc, up(p))
                 .unwrap()
-                .nle_plan
+                .nle_plan()
                 .is_none()
         );
     }
@@ -96,7 +96,7 @@ fn read_only_preserves_navigation_and_locked_selection_and_never_cancels_a_peer(
     assert!(
         view.handle_input(&mut doc, press(TimelineKey::Delete, false))
             .unwrap()
-            .nle_plan
+            .nle_plan()
             .is_none()
     );
     assert!(
@@ -285,7 +285,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
             ..Default::default()
         }
     );
-    assert!(out.commit_proposal.is_some());
+    assert!(out.commit_proposal().is_some());
     assert_eq!(view.selection.primary_key(), Some((track, a)));
     let mut history = HistoryStack::default();
     view.apply_input_outcome(&mut doc, &mut history, &mut out)
@@ -395,11 +395,8 @@ fn filtered_drag_and_cage_transform_only_the_visible_hard_selection() {
                 GestureKind::MoveKeys
             })
         );
-        let proposal = view
-            .handle_input(&mut doc, up((160., 40.)))
-            .unwrap()
-            .commit_proposal
-            .unwrap();
+        let out = view.handle_input(&mut doc, up((160., 40.))).unwrap();
+        let proposal = out.commit_proposal().unwrap();
         assert_eq!(proposal.curves.len(), 1);
         assert_eq!(proposal.curves[0].track, track);
         assert_eq!(proposal.curves[0].keys[1].1.tick, Tick(160));
@@ -671,7 +668,7 @@ fn clamped_tangent_proposal_neither_publishes_nor_reports_a_preview_update() {
     let update = view.handle_input(&mut doc, motion((110., 96.))).unwrap();
     assert!(!update.changes.preview_changed);
     let mut out = view.handle_input(&mut doc, up((110., 96.))).unwrap();
-    assert!(out.commit_proposal.is_some());
+    assert!(out.commit_proposal().is_some());
     let mut history = HistoryStack::default();
     assert!(
         view.apply_input_outcome(&mut doc, &mut history, &mut out)
@@ -709,7 +706,7 @@ fn policy_interrupts_breakdown_and_blocks_a_pending_controlled_publication() {
         view.apply_input_outcome(&mut doc, &mut history, &mut out)
             .is_err()
     );
-    assert!(out.commit_proposal.is_some());
+    assert!(out.commit_proposal().is_some());
     assert!(!out.changes.document_changed);
 }
 

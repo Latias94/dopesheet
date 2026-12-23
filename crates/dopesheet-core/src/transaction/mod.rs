@@ -30,6 +30,252 @@ pub use history::{
     HistoryEntrySummary, HistoryJumpStamp, HistoryLimits, HistoryStack, OversizedEntryPolicy,
 };
 
+/// User-facing intent of a successful publication.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitKind {
+    Undo,
+    Redo,
+    Edited,
+    Deleted,
+    Inserted,
+    Moved,
+    Trimmed,
+    Rolled,
+    Rippled,
+    Retimed,
+    TangentEdited,
+    Breakdown,
+    Reordered,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommitCounts {
+    pub keys: usize,
+    pub clips: usize,
+    pub markers: usize,
+    pub tracks: usize,
+}
+
+impl CommitCounts {
+    pub const fn total(self) -> usize {
+        self.keys + self.clips + self.markers + self.tracks
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitPrimary {
+    Key { track: TrackId, key: KeyId },
+    Clip { track: TrackId, clip: ClipId },
+    Marker { track: TrackId, marker: MarkerId },
+    Track(TrackId),
+}
+
+/// A publication's intent, subject and resulting identity. Labels are owned only at commit time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommitSummary {
+    pub kind: CommitKind,
+    pub label: alloc::string::String,
+    pub counts: CommitCounts,
+    pub primary: Option<CommitPrimary>,
+    pub stamp: PublicationStamp,
+}
+
+impl CommitSummary {
+    /// Counts explicit forward targets, including individual entries of batched key edits.
+    /// Inserts without an assigned handle fall back to their owning track.
+    pub fn from_delta(
+        kind: CommitKind,
+        label: impl Into<alloc::string::String>,
+        delta: &EditDelta,
+        receipt: &ApplyReceipt,
+    ) -> Self {
+        use CommitPrimary as Primary;
+        let mut counts = CommitCounts::default();
+        let mut primary = None;
+        for op in &delta.forward_ops {
+            let target = match op {
+                EditOp::UpdateCurveKey { track, id, .. }
+                | EditOp::RemoveCurveKey { track, id }
+                | EditOp::UpdateQuatKey { track, id, .. }
+                | EditOp::UpdateQuatHermiteKey { track, id, .. }
+                | EditOp::RemoveQuatKey { track, id }
+                | EditOp::UpdateDiscreteKey { track, id, .. }
+                | EditOp::RemoveDiscreteKey { track, id } => {
+                    counts.keys += 1;
+                    Some(Primary::Key {
+                        track: *track,
+                        key: *id,
+                    })
+                }
+                EditOp::UpdateCurveKeys {
+                    track,
+                    changes: keys,
+                }
+                | EditOp::SetCurveTrackKeys { track, keys } => {
+                    counts.keys += keys.len();
+                    keys.first()
+                        .map(|&(key, _)| Primary::Key { track: *track, key })
+                }
+                EditOp::ReplaceCurveRange { track, keys, .. } => {
+                    counts.keys += keys.len();
+                    keys.iter()
+                        .find_map(|&(key, _)| key)
+                        .map(|key| Primary::Key { track: *track, key })
+                }
+                EditOp::InsertCurveKey { track, .. }
+                | EditOp::InsertQuatKey { track, .. }
+                | EditOp::InsertQuatHermiteKey { track, .. }
+                | EditOp::InsertDiscreteKey { track, .. } => {
+                    counts.keys += 1;
+                    Some(Primary::Track(*track))
+                }
+                EditOp::ReplaceClip { track, id, .. } | EditOp::RemoveClip { track, id } => {
+                    counts.clips += 1;
+                    Some(Primary::Clip {
+                        track: *track,
+                        clip: *id,
+                    })
+                }
+                EditOp::AddClip { track, .. } => {
+                    counts.clips += 1;
+                    Some(Primary::Track(*track))
+                }
+                EditOp::SetClipFades { clip, .. } => {
+                    counts.clips += 1;
+                    receipt
+                        .changes
+                        .tracks
+                        .first()
+                        .filter(|_| receipt.changes.tracks.len() == 1)
+                        .map(|c| Primary::Clip {
+                            track: c.track,
+                            clip: *clip,
+                        })
+                }
+                EditOp::ReplaceMarker { track, id, .. } | EditOp::RemoveMarker { track, id } => {
+                    counts.markers += 1;
+                    Some(Primary::Marker {
+                        track: *track,
+                        marker: *id,
+                    })
+                }
+                EditOp::AddMarker { track, .. } => {
+                    counts.markers += 1;
+                    Some(Primary::Track(*track))
+                }
+                EditOp::AddTrack { .. } => {
+                    counts.tracks += 1;
+                    receipt
+                        .changes
+                        .rows
+                        .iter()
+                        .find(|row| row.old_index.is_none())
+                        .map(|row| Primary::Track(row.track))
+                }
+                EditOp::RemoveTrack { track }
+                | EditOp::ReparentTrack { track, .. }
+                | EditOp::MoveTrack { track, .. }
+                | EditOp::SetTrackProperties { track, .. }
+                | EditOp::SetCurveSettings { track, .. }
+                | EditOp::SetCurveDefaultValue { track, .. }
+                | EditOp::AddCurveModifier { track, .. }
+                | EditOp::UpdateCurveModifier { track, .. }
+                | EditOp::RemoveCurveModifier { track, .. }
+                | EditOp::ReorderCurveModifiers { track, .. }
+                | EditOp::SetCurveModifiers { track, .. }
+                | EditOp::SetClipPolicy { track, .. } => {
+                    counts.tracks += 1;
+                    Some(Primary::Track(*track))
+                }
+                EditOp::SetTransitionEnvelope { .. }
+                | EditOp::SetTransitionCurve { .. }
+                | EditOp::SetCrossfadeCurve { .. }
+                | EditOp::AddLinkGroup { .. }
+                | EditOp::ReplaceLinkGroup { .. }
+                | EditOp::RemoveLinkGroup { .. }
+                | EditOp::AddChannelGroup { .. }
+                | EditOp::RemoveChannelGroup { .. }
+                | EditOp::SetTimebase { .. }
+                | EditOp::Restore(_) => None,
+            };
+            primary = primary.or(target);
+        }
+        if counts.is_empty() {
+            return Self::from_history(kind, label, receipt);
+        }
+        Self {
+            kind,
+            label: label.into(),
+            counts,
+            primary: primary.or_else(|| {
+                receipt
+                    .changes
+                    .tracks
+                    .first()
+                    .map(|c| Primary::Track(c.track))
+            }),
+            stamp: receipt.after_stamp,
+        }
+    }
+
+    /// Restore receipts expose per-track damage. Count each affected category once per track.
+    pub fn from_history(
+        kind: CommitKind,
+        label: impl Into<alloc::string::String>,
+        receipt: &ApplyReceipt,
+    ) -> Self {
+        use TrackChangeMask as Mask;
+        let mut counts = CommitCounts::default();
+        for change in &receipt.changes.tracks {
+            let mask = change.mask;
+            if mask == Mask::ALL {
+                counts.tracks += 1;
+                continue;
+            }
+            let keys = mask
+                .intersects(Mask::KEY_TIME | Mask::KEY_VALUE | Mask::TANGENT | Mask::INTERPOLATION);
+            let clips = mask.intersects(
+                Mask::CLIP_PLACEMENT
+                    | Mask::MEDIA_MAPPING
+                    | Mask::TRANSITION
+                    | Mask::LINK_MEMBERSHIP,
+            );
+            let markers = mask.intersects(Mask::MARKER);
+            counts.keys += usize::from(keys);
+            counts.clips += usize::from(clips);
+            counts.markers += usize::from(markers);
+            counts.tracks += usize::from(
+                !(keys || clips || markers)
+                    || mask.intersects(
+                        Mask::NAME
+                            | Mask::FLAGS
+                            | Mask::UNIT
+                            | Mask::HIERARCHY
+                            | Mask::MODIFIERS
+                            | Mask::CHANNEL_GROUP
+                            | Mask::BINDING,
+                    ),
+            );
+        }
+        Self {
+            kind,
+            label: label.into(),
+            counts,
+            primary: receipt
+                .changes
+                .tracks
+                .first()
+                .map(|c| CommitPrimary::Track(c.track)),
+            stamp: receipt.after_stamp,
+        }
+    }
+}
 /// Canonical mutations. Inserts allocate the same handles as the corresponding document APIs.
 #[derive(Clone, Debug)]
 pub enum EditOp {

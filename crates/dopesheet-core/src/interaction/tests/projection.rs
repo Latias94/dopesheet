@@ -313,7 +313,7 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     );
     check_projection(&mut doc, &view, &mut snapshot);
     let mut out = view.handle_input(&mut doc, up((240., 64.))).unwrap();
-    assert!(out.nle_plan.is_some() && !out.changes.document_changed);
+    assert!(out.nle_plan().is_some() && !out.changes.document_changed);
     view.apply_input_outcome(&mut doc, &mut history, &mut out)
         .unwrap()
         .unwrap();

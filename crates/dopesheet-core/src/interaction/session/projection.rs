@@ -1,0 +1,164 @@
+use super::{
+    Caps, EditFeasibility, Geometry, Gesture, HitTarget, HitTest, MarkerId, PaneRows, Point,
+    ReadView, Result, RippleGhostClip, RipplePreviewMode, TickRange, TimelineDoc, TimelineSession,
+    TrackVisibility, ViewOverlayInput,
+};
+
+impl TimelineSession {
+    pub fn overlay_input(&self) -> ViewOverlayInput<'_> {
+        let (
+            ripple_ghosts,
+            live_reflow_clips,
+            live_reflow_clip_data,
+            live_reflow_markers,
+            extremum_lock,
+            track_extremum_locks,
+        ) = match &self.gesture {
+            Some(Gesture::Curve(drag)) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                drag.extremum_lock,
+                drag.track_extremum_locks.as_slice(),
+            ),
+            Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => (
+                drag.placements.as_slice(),
+                &[][..],
+                &[][..],
+                &[][..],
+                None,
+                &[][..],
+            ),
+            Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::LiveReflow => (
+                &[][..],
+                drag.placements.as_slice(),
+                drag.clip_data.as_slice(),
+                drag.marker_placements.as_slice(),
+                None,
+                &[][..],
+            ),
+            _ => (&[][..], &[][..], &[][..], &[][..], None, &[][..]),
+        };
+        ViewOverlayInput {
+            collapsed_tracks: &self.collapsed_tracks,
+            track_filter: Some(&self.track_filter),
+            track_filter_selection: match &self.gesture {
+                Some(Gesture::Marquee(marquee)) if self.track_filter.selected_only => {
+                    Some(&marquee.baseline)
+                }
+                _ => None,
+            },
+            selected_tracks: &self.selection.tracks,
+            selected_keys: &self.selection.keys,
+            selected_clips: &self.selection.clips,
+            selected_markers: &self.selection.markers,
+            hovered_key: self.hovered_key,
+            hovered_clip: self.hovered_clip,
+            playhead: self.playback.playhead,
+            loop_range: self.playback.loop_mode.range(),
+            snap_guides: self.guide.as_slice(),
+            selection_rect: self.selection_rect,
+            retime_cage: self.cage.get(),
+            ripple_ghosts,
+            live_reflow_clips,
+            live_reflow_clip_data,
+            live_reflow_markers,
+            extremum_lock,
+            track_extremum_locks,
+        }
+    }
+
+    /// In live reflow, the renderer substitutes these ranges for committed placements and
+    /// draws new split fragments by ID. An empty slice means the Begin layout is in effect.
+    pub fn live_reflow_clips(&self) -> &[RippleGhostClip] {
+        if let Some(Gesture::Clip { drag, .. }) = &self.gesture
+            && drag.mode == RipplePreviewMode::LiveReflow
+        {
+            &drag.placements
+        } else {
+            &[]
+        }
+    }
+
+    pub fn live_reflow_markers(&self) -> &[(MarkerId, TickRange)] {
+        if let Some(Gesture::Clip { drag, .. }) = &self.gesture
+            && drag.mode == RipplePreviewMode::LiveReflow
+        {
+            &drag.marker_placements
+        } else {
+            &[]
+        }
+    }
+
+    pub fn clip_feasibility(&self) -> Option<EditFeasibility> {
+        if let Some(Gesture::Clip { drag, .. }) = &self.gesture {
+            Some(drag.feasibility)
+        } else {
+            None
+        }
+    }
+
+    pub fn hit_test(&self, doc: &TimelineDoc, pointer_px: Point) -> HitTarget {
+        self.refresh_cage(doc);
+        self.oracle(doc, true).hit_test(pointer_px)
+    }
+
+    /// Resolves a canvas-local point using this pane's current projection and hit radii.
+    /// Synchronize the session with the document after external edits before calling this method.
+    pub fn hit_test_point(&self, doc: &TimelineDoc, point_px: (f32, f32)) -> Result<HitTarget> {
+        self.check_document(doc)?;
+        self.viewport.validate_for_projection()?;
+        if let ReadView::Preview(lease) = self.read_view() {
+            doc.validate_lease(lease)?;
+        }
+        Ok(self.hit_test(doc, point_px))
+    }
+
+    pub(super) fn oracle<'a>(&'a self, doc: &'a TimelineDoc, cage: bool) -> HitTest<'a> {
+        let mut overlay = self.overlay_input();
+        // A noninteractive cage must not intercept keys or empty-space marquee starts.
+        if !cage || !self.capabilities.contains(Caps::KEY_EDIT) {
+            overlay.retime_cage = None;
+        }
+        let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), overlay);
+        self.refresh_rows(doc);
+        oracle.rows = Some(&self.rows);
+        oracle.playhead_hit_mode = self.profile.playhead_hit_mode;
+        oracle.radii = self.hit_radii;
+        oracle
+    }
+
+    pub(super) fn refresh_rows(&self, doc: &TimelineDoc) {
+        let data = if self.track_filter.animated_only || self.track_filter.selected_only {
+            doc.revisions().data
+        } else {
+            0
+        };
+        let source = (data, self.row_versions());
+        let current = self.rows.borrow();
+        if !current.topology.is_current(doc) || current.source != Some(source) {
+            drop(current);
+            let mut rows = self.rows.borrow_mut();
+            rows.rebuild(doc, &self.overlay_input());
+            rows.source = Some(source);
+        }
+    }
+    pub(crate) fn indexed_rows(&self, doc: &TimelineDoc) -> core::cell::Ref<'_, PaneRows> {
+        self.refresh_rows(doc);
+        self.rows.borrow()
+    }
+
+    pub(super) fn geometry<'a>(&'a self, doc: &'a TimelineDoc) -> Geometry<'a> {
+        self.refresh_rows(doc);
+        Geometry::new(
+            doc,
+            &self.viewport,
+            self.read_view(),
+            TrackVisibility {
+                raw: self.overlay_input().track_visibility(),
+                cache: Some(&self.rows),
+            },
+        )
+    }
+}

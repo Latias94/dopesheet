@@ -53,16 +53,13 @@ fn body_drag_stops_at_the_connected_overlap_boundary_and_moves_linked_peers() {
         range(270, 300)
     );
     assert_eq!(doc.clip(moving).unwrap().range().unwrap(), range(0, 30));
-    let plan = view
-        .handle_input(&mut doc, up((190.0, 40.0)))
-        .unwrap()
-        .nle_plan
-        .unwrap();
+    let outcome = view.handle_input(&mut doc, up((190.0, 40.0))).unwrap();
+    let plan = outcome.nle_plan().unwrap();
     assert_eq!(doc.history_head(), committed);
-    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(moving).unwrap().range().unwrap(), range(70, 100));
     assert_eq!(doc.clip(peer).unwrap().range().unwrap(), range(270, 300));
-    assert!(apply_plan(&mut doc, &plan).is_err());
+    assert!(apply_plan(&mut doc, plan).is_err());
 }
 
 #[test]
@@ -76,12 +73,9 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
         .unwrap();
     view.handle_input(&mut doc, motion((105.0, 40.0))).unwrap();
     assert_eq!(view.overlay_input().ripple_ghosts[0].range, range(105, 160));
-    let plan = view
-        .handle_input(&mut doc, up((105.0, 40.0)))
-        .unwrap()
-        .nle_plan
-        .unwrap();
-    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    let outcome = view.handle_input(&mut doc, up((105.0, 40.0))).unwrap();
+    let plan = outcome.nle_plan().unwrap();
+    apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().warp_phase_offset, Tick(15));
     view.handle_input(
         &mut doc,
@@ -94,12 +88,9 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
         ),
     )
     .unwrap();
-    let plan = view
-        .handle_input(&mut doc, up((180.0, 40.0)))
-        .unwrap()
-        .nle_plan
-        .unwrap();
-    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    let outcome = view.handle_input(&mut doc, up((180.0, 40.0))).unwrap();
+    let plan = outcome.nle_plan().unwrap();
+    apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(105, 180));
     assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(180, 230));
     assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(20));
@@ -164,14 +155,11 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
         let live_clips = view.overlay_input().live_reflow_clip_data.to_vec();
         assert_eq!(doc.clip(driver).unwrap().range().unwrap(), range(100, 150));
         assert_eq!(doc.clip(spanning).unwrap().range().unwrap(), range(80, 120));
-        let plan = view
-            .handle_input(&mut doc, up((145.0, 40.0)))
-            .unwrap()
-            .nle_plan
-            .unwrap();
+        let outcome = view.handle_input(&mut doc, up((145.0, 40.0))).unwrap();
+        let plan = outcome.nle_plan().unwrap();
         assert_eq!(plan.splits.len(), 1);
         assert_eq!(plan.splits[0].original, spanning);
-        apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+        apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
         for clip in live_clips {
             assert_eq!(doc.clip(clip.id), Some(&clip));
         }
@@ -202,7 +190,7 @@ fn external_edit_discards_structural_preview_and_delayed_release() {
     doc.remove_clip(row, id).unwrap();
     let outcome = view.handle_input(&mut doc, up((180.0, 40.0))).unwrap();
     assert!(outcome.needs_redraw);
-    assert!(outcome.nle_plan.is_none());
+    assert!(outcome.nle_plan().is_none());
     assert_eq!(view.overlay_input().ripple_ghosts.len(), 0);
     assert_eq!(view.selection.clips.len(), 0);
 }
@@ -251,12 +239,9 @@ fn live_head_trim_keeps_the_exact_envelope_phase_of_the_commit() {
         });
         assert_eq!(alloc.bytes_total, 0);
         let live = view.overlay_input().live_reflow_clip_data[0].clone();
-        let plan = view
-            .handle_input(&mut doc, up((95., 40.)))
-            .unwrap()
-            .nle_plan
-            .unwrap();
-        apply_plan(&mut doc, &plan).unwrap();
+        let outcome = view.handle_input(&mut doc, up((95., 40.))).unwrap();
+        let plan = outcome.nle_plan().unwrap();
+        apply_plan(&mut doc, plan).unwrap();
         assert_eq!(doc.clip(id), Some(&live));
     }
 }

@@ -280,18 +280,36 @@ impl HistoryStack {
         self.redo.len()
     }
 
+    /// Borrows the entry at a one-based chronological position. Zero denotes the initial state.
+    pub fn entry_at(&self, position: usize) -> Option<HistoryEntrySummary<'_>> {
+        let index = position.checked_sub(1)?;
+        let applied = index < self.undo.len();
+        let entry = if applied {
+            self.undo.get(index)?
+        } else {
+            self.redo
+                .get(self.redo.len().checked_sub(position - self.undo.len())?)?
+        };
+        Some(HistoryEntrySummary {
+            position,
+            label: &entry.label,
+            applied,
+        })
+    }
+
+    /// Borrows edits oldest first, followed by redo entries in replay order, without allocating.
+    pub fn entries_iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = HistoryEntrySummary<'_>> + DoubleEndedIterator + '_ {
+        (0..self.undo.len() + self.redo.len()).map(|index| {
+            self.entry_at(index + 1)
+                .expect("position within retained history")
+        })
+    }
+
     /// Lists the retained edits oldest first, followed by the redo entries in replay order.
     pub fn entries(&self) -> Vec<HistoryEntrySummary<'_>> {
-        self.undo
-            .iter()
-            .chain(self.redo.iter().rev())
-            .enumerate()
-            .map(|(index, entry)| HistoryEntrySummary {
-                position: index + 1,
-                label: &entry.label,
-                applied: index < self.undo_len(),
-            })
-            .collect()
+        self.entries_iter().collect()
     }
 
     /// Capture alongside entries when a position will be used later.

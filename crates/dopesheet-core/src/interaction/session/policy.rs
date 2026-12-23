@@ -1,0 +1,236 @@
+use super::{
+    Caps, ClipAction, CoreError, CurveAction, EditPolicy, FrameKeyBehavior, Gesture,
+    GestureCancellation, GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers,
+    PointerButton, ReadView, Result, RippleOptions, SelectionIntent, SelectionSet,
+    ShiftClickBehavior, SnapConfig, SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession,
+    TrackFilter,
+};
+
+impl TimelineSession {
+    pub fn edit_policy(&self) -> EditPolicy {
+        if self.capabilities.intersects(
+            Caps::KEY_EDIT
+                | Caps::TANGENT_EDIT
+                | Caps::CLIP_EDIT
+                | Caps::MARKER_EDIT
+                | Caps::HIERARCHY
+                | Caps::TRACK_PROPERTIES
+                | Caps::HISTORY
+                | Caps::CLIPBOARD,
+        ) {
+            EditPolicy::Editable
+        } else {
+            EditPolicy::ReadOnly
+        }
+    }
+
+    pub fn edit_capabilities(&self) -> Caps {
+        self.capabilities
+    }
+
+    pub fn set_edit_capabilities(
+        &mut self,
+        doc: &mut TimelineDoc,
+        capabilities: Caps,
+    ) -> Result<GestureCancellation> {
+        self.check_document(doc)?;
+        let mut result = GestureCancellation::default();
+        if self.capabilities != capabilities
+            && (self.has_active_mutation()
+                || (matches!(self.gesture, Some(Gesture::Marquee(_)))
+                    && !capabilities.contains(Caps::SELECTION))
+                || (matches!(self.gesture, Some(Gesture::Scrub))
+                    && !capabilities.contains(Caps::TRANSPORT)))
+        {
+            result = self.cancel_gesture(doc)?;
+        }
+        self.capabilities = capabilities;
+        Ok(result)
+    }
+
+    pub fn loop_selection(&self) -> Option<TickRange> {
+        self.loop_range().or(self.remembered_loop)
+    }
+    pub fn loop_enabled(&self) -> bool {
+        self.loop_range().is_some()
+    }
+    pub fn loop_range(&self) -> Option<TickRange> {
+        self.playback.loop_mode.range()
+    }
+    pub fn set_loop_range(&mut self, range: Option<TickRange>) {
+        self.remembered_loop = range.or_else(|| self.loop_selection());
+        self.playback.set_loop_range(range);
+    }
+    /// Edit the remembered range independently of playback looping.
+    pub fn set_loop_selection(&mut self, range: Option<TickRange>) {
+        self.remembered_loop = range;
+        if self.loop_enabled() {
+            self.playback.set_loop_range(range);
+        }
+    }
+    pub fn set_loop_enabled(&mut self, enabled: bool) {
+        self.remembered_loop = self.loop_selection();
+        self.playback
+            .set_loop_range(self.remembered_loop.filter(|_| enabled));
+    }
+
+    /// Switching to read-only preserves navigation and selection gestures. Only a
+    /// local mutation gesture is cancelled, even when a peer owns the preview.
+    pub fn set_edit_policy(
+        &mut self,
+        doc: &mut TimelineDoc,
+        policy: EditPolicy,
+    ) -> Result<GestureCancellation> {
+        self.set_edit_capabilities(doc, policy.into())
+    }
+
+    pub fn active_gesture(&self) -> Option<GestureKind> {
+        Some(match self.gesture.as_ref()? {
+            Gesture::Scrub => GestureKind::Scrub,
+            Gesture::Pan => GestureKind::Pan,
+            Gesture::Marquee(_) => GestureKind::Marquee,
+            Gesture::Breakdown { .. } => GestureKind::Breakdown,
+            Gesture::Pending(pending) => match pending.action {
+                CurveAction::Move { .. } => GestureKind::MoveKeys,
+                CurveAction::Tangent { .. } => GestureKind::Tangent,
+                CurveAction::Cage { .. } => GestureKind::RetimeCage,
+            },
+            Gesture::Curve(drag) => match drag.action {
+                CurveAction::Move { .. } => GestureKind::MoveKeys,
+                CurveAction::Tangent { .. } => GestureKind::Tangent,
+                CurveAction::Cage { .. } => GestureKind::RetimeCage,
+            },
+            Gesture::Clip { drag, .. } => match drag.action {
+                ClipAction::Move(_) => GestureKind::MoveClips,
+                ClipAction::Trim(..) => GestureKind::Trim,
+                ClipAction::Roll { .. } => GestureKind::Roll,
+                ClipAction::Ripple { .. } => GestureKind::Ripple,
+            },
+        })
+    }
+
+    pub fn has_active_mutation(&self) -> bool {
+        matches!(
+            self.gesture,
+            Some(
+                Gesture::Pending(_)
+                    | Gesture::Curve(_)
+                    | Gesture::Clip { .. }
+                    | Gesture::Breakdown { .. }
+            )
+        )
+    }
+
+    pub fn captured_button(&self) -> Option<PointerButton> {
+        match self.gesture {
+            Some(Gesture::Pan) => Some(PointerButton::Middle),
+            None | Some(Gesture::Breakdown { .. }) => None,
+            _ => Some(PointerButton::Primary),
+        }
+    }
+
+    pub(super) fn intent(&self, modifiers: Modifiers) -> SelectionIntent {
+        if modifiers.toggle()
+            || (modifiers.shift && self.shift_click_behavior == ShiftClickBehavior::Toggle)
+        {
+            SelectionIntent::Toggle
+        } else if modifiers.shift {
+            SelectionIntent::Extend
+        } else {
+            SelectionIntent::Replace
+        }
+    }
+
+    pub(super) fn choose(&mut self, picked: SelectionSet, intent: SelectionIntent) {
+        self.selection.update(|set| set.choose(picked, intent));
+    }
+
+    pub(super) fn require_editable(&self) -> Result<()> {
+        if !self.capabilities.contains(Caps::KEY_EDIT) {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
+        Ok(())
+    }
+
+    /// Call [`Self::sync_document`] after an external document edit before building a snapshot.
+    pub fn read_view(&self) -> ReadView {
+        if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
+            ReadView::Preview(lease)
+        } else if self.follow_active_preview {
+            ReadView::ActivePreview
+        } else {
+            ReadView::Committed
+        }
+    }
+}
+
+/// Pane settings that survive a document reload. Document handles and live state stay local.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPreferences {
+    pub snap_config: SnapConfig,
+    pub hit_radii: HitRadii,
+    pub frame_key_behavior: FrameKeyBehavior,
+    pub shift_click_behavior: ShiftClickBehavior,
+    pub ripple_options: RippleOptions,
+    pub soft_selection: SoftSelectionConfig,
+    pub key_collision_policy: KeyCollisionPolicy,
+    pub retime_cage_enabled: bool,
+    pub follow_active_preview: bool,
+    pub track_filter: TrackFilter,
+    pub profile: InteractionProfile,
+    pub capabilities: Caps,
+}
+
+impl TimelineSession {
+    pub fn preferences(&self) -> SessionPreferences {
+        SessionPreferences {
+            snap_config: self.snap_config,
+            hit_radii: self.hit_radii,
+            frame_key_behavior: self.frame_key_behavior,
+            shift_click_behavior: self.shift_click_behavior,
+            ripple_options: self.ripple_options,
+            soft_selection: self.soft_selection,
+            key_collision_policy: self.key_collision_policy,
+            retime_cage_enabled: self.retime_cage_enabled,
+            follow_active_preview: self.follow_active_preview,
+            track_filter: self.track_filter.clone(),
+            profile: self.profile,
+            capabilities: self.capabilities,
+        }
+    }
+
+    pub fn apply_preferences(
+        &mut self,
+        doc: &mut TimelineDoc,
+        prefs: SessionPreferences,
+    ) -> Result<GestureCancellation> {
+        self.viewport.validate_for_projection()?;
+        let SessionPreferences {
+            snap_config,
+            hit_radii,
+            frame_key_behavior,
+            shift_click_behavior,
+            ripple_options,
+            soft_selection,
+            key_collision_policy,
+            retime_cage_enabled,
+            follow_active_preview,
+            track_filter,
+            profile,
+            capabilities,
+        } = prefs;
+        let cancellation = self.set_edit_capabilities(doc, capabilities)?;
+        self.snap_config = snap_config;
+        self.hit_radii = hit_radii;
+        self.frame_key_behavior = frame_key_behavior;
+        self.shift_click_behavior = shift_click_behavior;
+        self.ripple_options = ripple_options;
+        self.soft_selection = soft_selection;
+        self.key_collision_policy = key_collision_policy;
+        self.retime_cage_enabled = retime_cage_enabled;
+        self.follow_active_preview = follow_active_preview;
+        self.profile = profile;
+        self.set_track_filter(doc, track_filter)?;
+        Ok(cancellation)
+    }
+}

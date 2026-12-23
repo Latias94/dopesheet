@@ -1,0 +1,321 @@
+use super::{
+    ClipAction, CommitKind, CursorHint, CurveAction, EPHEMERAL_KEY, Geometry, Gesture, HitTarget,
+    InputOutcome, InteractionProfile, LeaseEvent, Modifiers, PendingAction, PlanResult, Point,
+    ReadView, Result, SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions,
+    SnapGuide, SnapScope, TickReal, TimelineDoc, TimelineSession, TrackVisibility,
+    finish_breakdown, hint, in_pane, peer_preview, round_tick, rounded_delta, shifted_time, vec,
+};
+
+impl TimelineSession {
+    pub(super) fn pointer_move(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        outcome: &mut InputOutcome,
+    ) -> Result<()> {
+        let prior = self.last_pointer.replace(pointer);
+        self.last_modifiers = modifiers;
+        if let Some(Gesture::Pending(pending)) = &self.gesture {
+            if pending.stamp != doc.publication_stamp()
+                || pending.view != self.read_view()
+                || pending.preview != peer_preview(doc)
+                || pending.selection != self.selection.version
+                || pending.capabilities != self.capabilities
+                || !pending.keys.iter().all(|&(track, key)| {
+                    doc.curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(key).is_some())
+                })
+            {
+                self.cancel_if_active(doc)?;
+                return Ok(());
+            }
+            let threshold = self.profile.drag_threshold_px;
+            if libm::hypotf(pointer.0 - pending.origin.0, pointer.1 - pending.origin.1) < threshold
+            {
+                outcome.consumed = true;
+                outcome.cursor = CursorHint::Grab;
+                return Ok(());
+            }
+            let Some(Gesture::Pending(pending)) = self.gesture.take() else {
+                unreachable!()
+            };
+            match self.activate_drag(doc, pending) {
+                Ok(lease) => outcome.lease_event = Some(LeaseEvent::Begun(lease)),
+                Err(error) => {
+                    self.clear_drag_overlays();
+                    return Err(error);
+                }
+            }
+        }
+        self.refresh_rows(doc);
+        let mut profile = self.profile;
+        if let Some(previous) = prior {
+            profile.snap_policy.drag_direction = pointer.0.total_cmp(&previous.0);
+        }
+        let config = profile.drag_config(self.snap_config, modifiers);
+        let view = self.read_view();
+        match &mut self.gesture {
+            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
+            Some(Gesture::Scrub) => {
+                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
+            }
+            Some(Gesture::Pan) => {
+                if let Some(prior) = prior {
+                    self.viewport.pan_x(prior.0 - pointer.0)?;
+                    self.pan_vertical(doc, pointer.1, prior.1 - pointer.1)?;
+                }
+            }
+            Some(Gesture::Marquee(marquee)) => {
+                let geometry = Geometry::new(
+                    doc,
+                    &self.viewport,
+                    view,
+                    TrackVisibility {
+                        cache: Some(&self.rows),
+                        ..TrackVisibility::default()
+                    },
+                );
+                self.selection.update(|set| {
+                    let (rect, changed) = marquee.update(geometry, set, pointer);
+                    self.selection_rect = Some(rect);
+                    changed
+                });
+            }
+            Some(Gesture::Curve(drag)) => {
+                self.guide = None;
+                self.guide = drag.update(
+                    doc,
+                    pointer,
+                    &mut self.snap,
+                    &config,
+                    self.playback.playhead,
+                    profile,
+                    modifiers,
+                    &self.rows.borrow().query(
+                        &self.viewport,
+                        self.viewport
+                            .pane_y_ranges()
+                            .graph
+                            .is_some_and(|pane| in_pane(drag.origin.1, pane)),
+                    ),
+                )?;
+                outcome
+                    .lease_event
+                    .get_or_insert(LeaseEvent::Updated(drag.lease));
+            }
+            Some(Gesture::Clip { drag, origin, .. }) => {
+                let pointer = profile.drag_point(*origin, pointer, modifiers);
+                let dx = f64::from(pointer.0) - f64::from(origin.0);
+                let rows = self.rows.borrow();
+                let visibility = rows.query(&self.viewport, false);
+                let policy = profile.policy(&config);
+                let anchors = core::iter::once(drag.anchor)
+                    .chain(drag.second_anchor)
+                    .filter(|_| dx != 0.0)
+                    .map(|anchor| (anchor, shifted_time(&self.viewport, anchor.into(), dx)));
+                let best = self
+                    .snap
+                    .snap_sources(
+                        &config,
+                        anchors,
+                        SnapContext {
+                            doc,
+                            viewport: &self.viewport,
+                            read_view: ReadView::Committed,
+                            playhead: self.playback.playhead,
+                            exclusions: drag.exclusions(),
+                        },
+                        &policy,
+                        SnapScope {
+                            tracks: profile.snap_scope.into(),
+                            ..Default::default()
+                        },
+                        Some(&visibility),
+                        Some(drag.feasibility.contiguous_delta_range),
+                        |anchor, target| drag.feasible(target.tick.diff_i128(anchor)),
+                    )
+                    .map(|(anchor, target)| {
+                        let tick = round_tick(target.time);
+                        (
+                            SnapGuide {
+                                tick,
+                                kind: target.kind,
+                            },
+                            tick.diff_i128(anchor),
+                        )
+                    });
+                let anchor = TickReal::from_tick(drag.anchor);
+                let guide = best.map(|(guide, _)| guide);
+                let used = drag.update(
+                    rounded_delta(shifted_time(&self.viewport, anchor, dx), anchor),
+                    best.map(|(_, delta)| delta),
+                )?;
+                self.guide = if used {
+                    guide
+                } else {
+                    self.snap.release_time();
+                    None
+                };
+            }
+            None => {
+                let hit = self.hit_test(doc, pointer);
+                let key = match hit {
+                    HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
+                        Some((track, keys.primary))
+                    }
+                    HitTarget::TangentHandle { track, key, .. } if key != EPHEMERAL_KEY => {
+                        Some((track, key))
+                    }
+                    _ => None,
+                };
+                let clip = match hit {
+                    HitTarget::ClipEdge { clip, .. } | HitTarget::ClipBody { clip, .. } => {
+                        Some(clip)
+                    }
+                    _ => None,
+                };
+                outcome.cursor = hint(hit);
+                outcome.needs_redraw |= self.hovered_key != key || self.hovered_clip != clip;
+                self.hovered_key = key;
+                self.hovered_clip = clip;
+                return Ok(());
+            }
+        }
+        outcome.consumed = true;
+        outcome.needs_redraw = true;
+        outcome.cursor = self
+            .gesture
+            .as_ref()
+            .map_or(CursorHint::Default, Gesture::cursor);
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        doc: &mut TimelineDoc,
+        outcome: &mut InputOutcome,
+    ) -> PlanResult<()> {
+        let Some(gesture) = self.gesture.take() else {
+            return Ok(());
+        };
+        self.clear_drag_overlays();
+        match gesture {
+            Gesture::Curve(drag) if drag.changed() => {
+                let (kind, label) = drag.action.commit_intent();
+                outcome.pending_action = Some(PendingAction::Curve {
+                    proposal: doc.commit_lease(drag.lease)?,
+                    kind,
+                    label,
+                });
+                outcome.lease_event = Some(LeaseEvent::ProposedCommit(drag.lease));
+            }
+            Gesture::Curve(drag) => {
+                doc.cancel_lease(drag.lease)?;
+                outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
+            }
+            Gesture::Breakdown { lease, changed } => {
+                outcome.pending_action =
+                    finish_breakdown(doc, lease, changed)?.map(|proposal| PendingAction::Curve {
+                        proposal,
+                        kind: CommitKind::Breakdown,
+                        label: "Breakdown tween",
+                    });
+                outcome.lease_event = Some(if changed {
+                    LeaseEvent::ProposedCommit(lease)
+                } else {
+                    LeaseEvent::Cancelled(lease)
+                });
+            }
+            Gesture::Clip { drag, .. } => {
+                let (kind, label) = match drag.action {
+                    ClipAction::Move(_) => (CommitKind::Moved, "Move clips"),
+                    ClipAction::Trim(..) => (CommitKind::Trimmed, "Trim clip"),
+                    ClipAction::Roll { .. } => (CommitKind::Rolled, "Roll edit"),
+                    ClipAction::Ripple { .. } => (CommitKind::Rippled, "Ripple edit"),
+                };
+                outcome.pending_action =
+                    drag.finish(doc)?
+                        .map(|plan| PendingAction::Timeline { plan, kind, label });
+            }
+            Gesture::Marquee(marquee) if !marquee.moved => {
+                if let Some(track) = marquee.row {
+                    self.choose(
+                        SelectionSet {
+                            tracks: vec![track],
+                            ..SelectionSet::default()
+                        },
+                        marquee.intent,
+                    );
+                } else if marquee.intent == SelectionIntent::Replace {
+                    self.selection.update(SelectionSet::clear);
+                }
+            }
+            _ => {}
+        }
+        outcome.consumed = true;
+        outcome.needs_redraw = true;
+        outcome.cursor = CursorHint::Default;
+        Ok(())
+    }
+
+    pub(super) fn scrub(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<crate::eval::EvalInterval> {
+        let candidate = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+        self.refresh_rows(doc);
+        let rows = self.rows.borrow();
+        let result = self.snap.snap_time_with_policy_and_filter(
+            &config,
+            candidate,
+            SnapContext {
+                doc,
+                viewport: &self.viewport,
+                read_view: self.read_view(),
+                playhead: self.playback.playhead,
+                exclusions: SnapExclusions {
+                    playhead: true,
+                    ..SnapExclusions::default()
+                },
+            },
+            &profile.policy(&config),
+            SnapScope {
+                tracks: profile.snap_scope.into(),
+                ..Default::default()
+            },
+            Some(&rows.query(
+                &self.viewport,
+                self.viewport.pane_y_ranges().dopesheet.is_none(),
+            )),
+            |_| true,
+        );
+        self.guide = result.guide;
+        Ok(self.playback.seek(result.time))
+    }
+
+    pub(super) fn clear_drag_overlays(&mut self) {
+        self.guide = None;
+        self.selection_rect = None;
+        self.last_pointer = None;
+        self.snap.reset();
+    }
+
+    pub(super) fn contains(&self, pointer: Point) -> bool {
+        (0.0..self.viewport.canvas_px.0).contains(&pointer.0)
+            && (0.0..self.viewport.canvas_px.1).contains(&pointer.1)
+    }
+}
+
+impl CurveAction {
+    pub(super) fn commit_intent(&self) -> (CommitKind, &'static str) {
+        match self {
+            Self::Move { .. } => (CommitKind::Moved, "Move keys"),
+            Self::Tangent { .. } => (CommitKind::TangentEdited, "Edit tangent"),
+            Self::Cage { .. } => (CommitKind::Retimed, "Retime keys"),
+        }
+    }
+}

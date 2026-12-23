@@ -229,6 +229,7 @@ impl TimelineSession {
 }
 
 pub(super) struct BeforeInput {
+    button: Option<super::PointerButton>,
     view: ViewState,
     head: crate::HistoryHeadId,
     preview: Option<(crate::id::LeaseId, u64)>,
@@ -240,6 +241,7 @@ impl BeforeInput {
     pub(super) fn capture(session: &TimelineSession, doc: &TimelineDoc) -> Self {
         session.revisions();
         Self {
+            button: session.captured_button(),
             view: session.view_state(),
             head: doc.history_head(),
             preview: doc.active_preview_stamp(),
@@ -256,13 +258,25 @@ impl BeforeInput {
         let after = session.view_state();
         session.revisions();
         out.captured_button = session.captured_button();
+        // Applying a controlled outcome may finish the same input twice.
+        let effect = super::CaptureEffect::from_transition(self.button, out.captured_button);
+        if effect != super::CaptureEffect::NoChange {
+            out.capture = effect;
+        }
+        let old = self.view.viewport;
+        let new = after.viewport;
+        let b = old.value_max - old.value_min;
+        let a = new.value_max - new.value_min;
         out.changes.or_assign(crate::interaction::InputChanges {
             document_changed: self.head != doc.history_head(),
             selection_changed: self.view.selection != after.selection,
             playhead_changed: self.view.playhead != after.playhead,
             playback_changed: self.state != session.playback.state
                 || self.loop_mode != session.playback.loop_mode,
-            viewport_changed: self.view.viewport != after.viewport,
+            viewport_changed: old != new,
+            zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
+                || (a - b).abs() > 1e-12 * a.abs().max(b.abs()).max(1.0),
+            scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: self.view.visibility != after.visibility
                 || (session.track_filter.selected_only && self.view.selection != after.selection),
             preview_changed: self.preview != doc.active_preview_stamp(),

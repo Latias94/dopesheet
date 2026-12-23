@@ -1,0 +1,490 @@
+use super::{
+    Caps, ClipAction, ClipDrag, ClipEdge, ClipId, CoreError, CursorHint, CurveAction, CurveDrag,
+    CurveStart, EPHEMERAL_KEY, EditPolicy, Gesture, HitTarget, InputOutcome, KeyId, LeaseEvent,
+    LeaseId, Marquee, Modifiers, PendingDrag, PlanResult, Point, PointerButton, PreparedCurveDrag,
+    Result, SelectionIntent, SelectionScope, SelectionSet, TimelineDoc, TimelineSession, TrackId,
+    TrackKind, TrimEdge, Vec, editable, hint, peer_preview, selection_rect, state, vec,
+};
+
+impl TimelineSession {
+    pub(super) fn pointer_down(
+        &mut self,
+        doc: &mut TimelineDoc,
+        button: PointerButton,
+        pointer: Point,
+        modifiers: Modifiers,
+        outcome: &mut InputOutcome,
+    ) -> PlanResult<()> {
+        if !self.contains(pointer) || button == PointerButton::Secondary {
+            return Ok(());
+        }
+        self.viewport.validate()?;
+        self.snap.reset();
+        self.last_pointer = Some(pointer);
+        self.last_modifiers = modifiers;
+        outcome.consumed = true;
+        outcome.needs_redraw = true;
+        if button == PointerButton::Middle {
+            self.gesture = Some(Gesture::Pan);
+            outcome.cursor = CursorHint::Grabbing;
+            return Ok(());
+        }
+        self.refresh_cage(doc);
+        let hit = self
+            .oracle(doc, self.intent(modifiers) != SelectionIntent::Toggle)
+            .hit_test(pointer);
+        if matches!(hit, HitTarget::Ruler | HitTarget::Playhead) {
+            if !self.capabilities.contains(Caps::TRANSPORT) {
+                outcome.consumed = false;
+                return Ok(());
+            }
+        } else if !self.capabilities.contains(Caps::SELECTION) {
+            outcome.consumed = false;
+            return Ok(());
+        }
+        outcome.cursor = hint(hit);
+        match hit {
+            HitTarget::Ruler | HitTarget::Playhead => {
+                outcome.playback_interval = Some(self.scrub(
+                    doc,
+                    pointer,
+                    self.profile,
+                    self.profile.drag_config(self.snap_config, modifiers),
+                )?);
+                self.gesture = Some(Gesture::Scrub);
+            }
+            HitTarget::TrackRow { track } => {
+                self.start_marquee(doc, pointer, Some(track), modifiers);
+            }
+            HitTarget::Empty => self.start_marquee(doc, pointer, None, modifiers),
+            HitTarget::Marker { marker, .. } => self.choose(
+                SelectionSet {
+                    markers: vec![marker],
+                    ..SelectionSet::default()
+                },
+                self.intent(modifiers),
+            ),
+            _ => {
+                // Gestures derive their drag set from the proposed selection. Roll back
+                // that choice (including its revision) if preparation rejects the drag.
+                let saved = (self.selection.value.clone(), self.selection.version);
+                let result = match hit {
+                    HitTarget::ClipEdge { track, clip, edge } => self.start_clip(
+                        doc,
+                        ClipStart {
+                            track,
+                            clip,
+                            edge: Some(edge),
+                            pointer,
+                            modifiers,
+                        },
+                    ),
+                    HitTarget::ClipBody { track, clip } => self.start_clip(
+                        doc,
+                        ClipStart {
+                            track,
+                            clip,
+                            edge: None,
+                            pointer,
+                            modifiers,
+                        },
+                    ),
+                    _ => self
+                        .start_key(doc, hit, pointer, modifiers)
+                        .map(|lease| outcome.lease_event = lease)
+                        .map_err(Into::into),
+                };
+                if let Err(err) = result {
+                    (self.selection.value, self.selection.version) = saved;
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(gesture) = &self.gesture {
+            outcome.cursor = gesture.cursor();
+        }
+        Ok(())
+    }
+
+    fn start_key(
+        &mut self,
+        doc: &mut TimelineDoc,
+        hit: HitTarget,
+        pointer: Point,
+        modifiers: Modifiers,
+    ) -> Result<Option<LeaseEvent>> {
+        let intent = self.intent(modifiers);
+        // Proportional editing of an existing selection opts into eager falloff capture.
+        let proportional = self.soft_selection.active()
+            && matches!(hit,HitTarget::Key {track,keys}
+            if self.selection.keys.contains(&(track,keys.primary)));
+        let permission = if matches!(hit, HitTarget::TangentHandle { .. }) {
+            Caps::TANGENT_EDIT
+        } else {
+            Caps::KEY_EDIT
+        };
+        let select_only =
+            intent == SelectionIntent::Toggle || !self.capabilities.contains(permission);
+        let (action, focus, keys) = match hit {
+            HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
+                let mut picked = Vec::with_capacity(keys.companion_count + 1);
+                self.oracle(doc, true).visit_key_stack(track, keys, |id| {
+                    if id != EPHEMERAL_KEY {
+                        picked.push((track, id));
+                    }
+                });
+                self.choose(
+                    SelectionSet {
+                        keys: picked,
+                        ..SelectionSet::default()
+                    },
+                    intent,
+                );
+                if select_only || !editable(doc, track) {
+                    return Ok(None);
+                }
+                let value = doc
+                    .curve_track(track)
+                    .ok()
+                    .and_then(|curve| curve.key(keys.primary))
+                    .map(|key| key.value);
+                if value.is_none() {
+                    return Ok(None);
+                }
+                (
+                    CurveAction::Move {
+                        anchor: keys.tick,
+                        value,
+                    },
+                    track,
+                    self.curve_selection(doc, SelectionScope::VisibleEditable),
+                )
+            }
+            HitTarget::SummaryKey { group_track, tick } => {
+                let geometry = self.geometry(doc);
+                let picked: Vec<_> = geometry
+                    .visibility
+                    .summary_rows(doc, group_track)
+                    .map(|row| (row.id, row.entry))
+                    .filter(|&(track, _)| {
+                        self.edit_policy() == EditPolicy::ReadOnly || editable(doc, track)
+                    })
+                    .flat_map(|(track, entry)| {
+                        geometry
+                            .keys(track, entry)
+                            .within(tick, tick)
+                            .filter(|key| key.id != EPHEMERAL_KEY)
+                            .map(move |key| (track, key.id))
+                    })
+                    .collect();
+                let focus = picked
+                    .iter()
+                    .find(|&&(track, _)| doc.curve_track(track).is_ok())
+                    .map(|&(track, _)| track);
+                self.choose(
+                    SelectionSet {
+                        keys: picked,
+                        ..SelectionSet::default()
+                    },
+                    intent,
+                );
+                let Some(focus) = focus.filter(|_| !select_only) else {
+                    return Ok(None);
+                };
+                let keys = self.curve_selection(doc, SelectionScope::GroupSummary(group_track));
+                (
+                    CurveAction::Move {
+                        anchor: tick,
+                        value: None,
+                    },
+                    focus,
+                    keys,
+                )
+            }
+            HitTarget::TangentHandle { track, key, side }
+                if key != EPHEMERAL_KEY
+                    && doc
+                        .curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(key).is_some()) =>
+            {
+                self.choose(
+                    SelectionSet {
+                        keys: vec![(track, key)],
+                        ..SelectionSet::default()
+                    },
+                    intent,
+                );
+                if select_only || !editable(doc, track) {
+                    return Ok(None);
+                }
+                (CurveAction::Tangent { side }, track, vec![(track, key)])
+            }
+            HitTarget::RetimeCageHandle(handle) if !select_only => {
+                let Some(bounds) = self.cage.get() else {
+                    return Ok(None);
+                };
+                let keys = self.curve_selection(doc, SelectionScope::VisibleEditable);
+                let Some(&(focus, _)) = keys.first() else {
+                    return Ok(None);
+                };
+                (
+                    CurveAction::Cage {
+                        handle,
+                        bounds,
+                        skew: modifiers.alt,
+                    },
+                    focus,
+                    keys,
+                )
+            }
+            _ => return Ok(None),
+        };
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let pending = PendingDrag {
+            stamp: doc.publication_stamp(),
+            view: self.read_view(),
+            preview: peer_preview(doc),
+            selection: self.selection.version,
+            capabilities: self.capabilities,
+            origin: pointer,
+            focus,
+            action,
+            keys,
+        };
+        if self.profile.drag_threshold_px > 0.0 && !proportional {
+            self.gesture = Some(Gesture::Pending(pending));
+            return Ok(None);
+        }
+        self.activate_drag(doc, pending)
+            .map(|lease| Some(LeaseEvent::Begun(lease)))
+    }
+
+    pub(super) fn activate_drag(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pending: PendingDrag,
+    ) -> Result<LeaseId> {
+        let PendingDrag {
+            origin: pointer,
+            focus,
+            action,
+            keys,
+            ..
+        } = pending;
+        let prepared = PreparedCurveDrag::new(
+            CurveStart {
+                origin: pointer,
+                geometry: self.geometry(doc),
+                focus,
+            },
+            action,
+            keys,
+            self.soft_selection,
+            &self.selection.tracks,
+        )?;
+        let drag = CurveDrag::begin(doc, self.id, self.key_collision_policy, prepared)?;
+        let lease = drag.lease;
+        self.gesture = Some(Gesture::Curve(drag));
+        Ok(lease)
+    }
+
+    /// Collects live scalar keys in the requested scope. Gesture preparation uses
+    /// visible editable tracks, with a group exception for collapsed summaries.
+    pub fn curve_selection(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+    ) -> Vec<(TrackId, KeyId)> {
+        if scope == SelectionScope::AllSelected {
+            return self
+                .selection
+                .keys
+                .iter()
+                .copied()
+                .filter(|&(track, key)| {
+                    doc.curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(key).is_some())
+                })
+                .collect();
+        }
+        let rows = self.indexed_rows(doc);
+        let summary = match scope {
+            SelectionScope::GroupSummary(group) => rows
+                .topology
+                .index_of(group)
+                .map(|i| i + 1..rows.topology.nodes()[i].subtree_end),
+            _ => None,
+        };
+        let mut keys: Vec<_> = self
+            .selection
+            .keys
+            .iter()
+            .copied()
+            .filter(|&(track, id)| {
+                let Some(index) = rows.topology.index_of(track) else {
+                    return false;
+                };
+                let visible = rows.expanded.is_visible_curve(track)
+                    || (summary.as_ref().is_some_and(|range| range.contains(&index))
+                        && rows.filter.self_match(index));
+                visible
+                    && !rows.topology.nodes()[index].effective_locked
+                    && doc
+                        .curve_track(track)
+                        .is_ok_and(|curve| curve.dense_index(id).is_some())
+            })
+            .collect();
+        keys.sort_by_key(|&(track, _)| rows.topology.index_of(track));
+        keys
+    }
+
+    fn start_marquee(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        row: Option<TrackId>,
+        modifiers: Modifiers,
+    ) {
+        self.selection_rect = Some(selection_rect(pointer, pointer));
+        self.gesture_token = state::token();
+        let marquee = Marquee::new(
+            self.geometry(doc),
+            &self.selection,
+            pointer,
+            row,
+            self.intent(modifiers),
+            self.edit_policy() == EditPolicy::ReadOnly,
+            self.profile.marquee_targets,
+        );
+        marquee.reserve_selection(&mut self.selection.value);
+        self.gesture = Some(Gesture::Marquee(marquee));
+    }
+
+    fn start_clip(&mut self, doc: &TimelineDoc, start: ClipStart) -> PlanResult<()> {
+        let ClipStart {
+            track,
+            clip,
+            edge,
+            pointer,
+            modifiers,
+        } = start;
+        let intent = if edge.is_some() && modifiers.shift && !modifiers.toggle() {
+            SelectionIntent::Extend
+        } else {
+            self.intent(modifiers)
+        };
+        self.choose(
+            SelectionSet {
+                clips: vec![clip],
+                ..SelectionSet::default()
+            },
+            intent,
+        );
+        if !self.capabilities.contains(Caps::CLIP_EDIT)
+            || intent == SelectionIntent::Toggle
+            || !editable(doc, track)
+        {
+            return Ok(());
+        }
+        let range = doc
+            .clip(clip)
+            .ok_or(CoreError::InvalidHandle("clip"))?
+            .range()?;
+        let cursor = if edge.is_some() && !modifiers.alt {
+            CursorHint::ResizeEw
+        } else {
+            CursorHint::Grabbing
+        };
+        let mut second_anchor = None;
+        let (action, anchor) = if modifiers.alt {
+            let mut tracks = self.ripple_tracks.clone();
+            tracks.push(track);
+            tracks.sort_unstable();
+            tracks.dedup();
+            (
+                ClipAction::Ripple {
+                    tracks,
+                    pivot: range.start(),
+                    options: self.ripple_options,
+                },
+                range.start(),
+            )
+        } else if let Some(edge) = edge {
+            let (edge_kind, anchor) = match edge {
+                ClipEdge::Start => (TrimEdge::Head, range.start()),
+                ClipEdge::End => (TrimEdge::Tail, range.end()),
+            };
+            let action = if modifiers.shift {
+                ClipAction::roll(doc, track, clip, edge)?
+            } else {
+                ClipAction::Trim(clip, edge_kind)
+            };
+            (action, anchor)
+        } else {
+            let geometry = self.geometry(doc);
+            let visible: alloc::collections::BTreeSet<_> = geometry
+                .rows()
+                .filter(|&(track, entry)| {
+                    matches!(entry.kind(), TrackKind::Clip(_)) && editable(doc, track)
+                })
+                .map(|(track, _)| track)
+                .collect();
+            let clips = self.selection.clips.iter().copied().filter(|&id| {
+                doc.clip_owner(id)
+                    .is_some_and(|owner| visible.contains(&owner))
+            });
+            let clips: Vec<_> = clips.collect();
+            let mut selection = (range.start(), range.end());
+            if self.profile.snap_policy.clip_anchor
+                == crate::interaction::ClipSnapAnchor::SelectionBounds
+            {
+                let mut start = range.start();
+                let mut end = range.end();
+                for &id in &clips {
+                    if let Some(clip) = doc.clip(id) {
+                        let bounds = clip.range()?;
+                        start = start.min(bounds.start());
+                        end = end.max(bounds.end());
+                    }
+                }
+                selection = (start, end);
+            }
+            let mut anchors = self.profile.snap_policy.clip_anchor.anchors_for_bounds(
+                range,
+                selection,
+                self.viewport.x_to_tick_real(pointer.0.into())?,
+            );
+            let first = anchors.next().expect("clip anchor");
+            second_anchor = anchors.next();
+            (ClipAction::Move(clips), first)
+        };
+        let mut drag = ClipDrag::new(
+            doc,
+            action,
+            anchor,
+            self.ripple_options.preview,
+            self.profile.nle_options,
+        )?;
+        if !self.capabilities.contains(Caps::MARKER_EDIT) && !drag.exclusions().markers.is_empty() {
+            return Err(CoreError::EditRejected("marker edits disabled").into());
+        }
+        drag.second_anchor = second_anchor;
+        self.gesture_token = state::token();
+        self.gesture = Some(Gesture::Clip {
+            drag,
+            origin: pointer,
+            cursor,
+        });
+        Ok(())
+    }
+}
+#[derive(Clone, Copy)]
+struct ClipStart {
+    track: TrackId,
+    clip: ClipId,
+    edge: Option<ClipEdge>,
+    pointer: Point,
+    modifiers: Modifiers,
+}

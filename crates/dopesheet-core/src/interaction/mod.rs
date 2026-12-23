@@ -17,15 +17,15 @@ pub mod visibility;
 pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit};
 pub use input::{
-    ArrowStepMode, CursorHint, DragModifier, EditCapabilities, EditPolicy, FrameKeyBehavior,
-    GestureCancellation, GestureKind, InputChanges, InputOutcome, InteractionProfile, LeaseEvent,
-    MarqueeTargetMask, Modifiers, PlayheadHitMode, PointerButton, ShiftClickBehavior,
-    SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
+    ArrowStepMode, CaptureEffect, CursorHint, DragModifier, EditCapabilities, EditPolicy,
+    FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,
+    InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction, PlayheadHitMode,
+    PointerButton, ShiftClickBehavior, SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
 };
 pub use ops::*;
 pub use playback::{LoopMode, PlayState, PlaybackController};
 pub use selection::{SelectionIntent, SelectionScope, SelectionSet};
-pub use session::{TimelineSession, TrackFilter};
+pub use session::{PaneQuery, SessionPreferences, TimelineSession, TrackFilter};
 pub use snap::{
     ClipSnapAnchor, HysteresisPolicy, SnapCandidate, SnapConfig, SnapContext, SnapEdgeKind,
     SnapEngine, SnapExclusions, SnapObjectId, SnapPolicy, SnapRanking, SnapResult, SnapScope,

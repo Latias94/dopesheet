@@ -157,7 +157,7 @@ impl ClipSnapAnchor {
 }
 
 /// Borrowed overrides use the first matching entry. Lower ranks win.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapPolicy<'a> {
     pub priorities: &'a [(SnapTargetKind, u8)],
     pub ranking: SnapRanking,

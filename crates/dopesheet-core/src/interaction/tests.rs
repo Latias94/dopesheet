@@ -14,7 +14,9 @@ use super::{
 
 mod authoring;
 mod clips;
+mod effects;
 mod host;
+mod pane;
 mod playback_snap;
 mod projection;
 mod sessions;

@@ -112,7 +112,7 @@ fn cancel_leaves_committed_bytes_and_history_unchanged() {
         let sequence = doc.preview_seq();
         let outcome = view.handle_input(&mut doc, cancel).unwrap();
         assert_eq!(outcome.lease_event, Some(LeaseEvent::Cancelled(lease)));
-        assert!(outcome.commit_proposal.is_none());
+        assert!(outcome.commit_proposal().is_none());
         assert_eq!(view.read_view(), ReadView::Committed);
         assert_eq!(doc.preview().active_lease(), None);
         assert!(doc.preview_seq() > sequence);
@@ -138,10 +138,10 @@ fn controlled_collision_remaps_only_the_affected_track_after_apply() {
     assert_eq!(outcome.lease_event, Some(LeaseEvent::ProposedCommit(lease)));
     assert_eq!(doc.history_head(), head);
     assert_eq!(view.selection.keys, [(track, moving), (other, same_id)]);
-    let proposal = outcome.commit_proposal.unwrap();
-    let delta = delta_from_commit_proposal(&doc, &proposal).unwrap();
+    let proposal = outcome.commit_proposal().unwrap();
+    let delta = delta_from_commit_proposal(&doc, proposal).unwrap();
     let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
-    view.accept_commit(&doc, &proposal, &applied.receipt)
+    view.accept_commit(&doc, proposal, &applied.receipt)
         .unwrap();
     assert_eq!(view.selection.keys, [(track, stationary), (other, same_id)]);
     assert!(apply_delta(&mut doc, &delta).is_err());
@@ -485,7 +485,7 @@ proptest! {
         prop_assert_eq!(doc.preview().active_lease(), Some(current));
         prop_assert_eq!(doc.curve_track(track).unwrap().key(id), Some(expected));
         prop_assert_eq!((doc.history_head(), doc.publish_rev(), doc.preview_seq()), stamp);
-        prop_assert!(a.handle_input(&mut doc, up((290.0, 40.0))).unwrap().commit_proposal.is_none());
+        prop_assert!(a.handle_input(&mut doc, up((290.0, 40.0))).unwrap().commit_proposal().is_none());
     }
 
     #[test]
@@ -818,6 +818,7 @@ fn delayed_history_command_rejects_a_new_publication() {
     let mut doc = setup(602);
     let mut view = session(1);
     let mut history = HistoryStack::default();
+    let requested_at = doc.stamp();
     let mut outcome = view
         .execute_command(&mut doc, TimelineCommand::Undo)
         .unwrap();
@@ -838,7 +839,10 @@ fn delayed_history_command_rejects_a_new_publication() {
     );
     assert_eq!(doc.stamp(), stamp);
     assert_eq!(history.undo_len(), 1);
-    assert_eq!(outcome.history_command, Some(TimelineCommand::Undo));
+    assert_eq!(
+        outcome.history_command(),
+        Some((crate::HistoryCommand::Undo, requested_at))
+    );
 }
 
 #[test]

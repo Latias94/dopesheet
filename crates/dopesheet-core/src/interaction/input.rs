@@ -1,10 +1,11 @@
 //! Renderer-independent input and the effects a timeline host can consume.
 
 use crate::eval::EvalInterval;
-use crate::id::LeaseId;
+use crate::id::{DocumentStamp, LeaseId};
 use crate::model::preview::CommitProposal;
 use crate::nle::EditPlan;
 use crate::time::TickReal;
+use crate::transaction::{CommitKind, CommitSummary};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Modifiers {
@@ -84,9 +85,60 @@ pub enum CursorHint {
     Move,
 }
 
+/// Transition requested of the host's pointer capture for this event.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CaptureEffect {
+    #[default]
+    NoChange,
+    Acquire(PointerButton),
+    Release(PointerButton),
+}
+
+impl CaptureEffect {
+    pub const fn from_transition(
+        before: Option<PointerButton>,
+        after: Option<PointerButton>,
+    ) -> Self {
+        match (before, after) {
+            (Some(a), Some(b)) if a as u8 == b as u8 => Self::NoChange,
+            (_, Some(b)) => Self::Acquire(b),
+            (Some(b), None) => Self::Release(b),
+            (None, None) => Self::NoChange,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryCommand {
+    Undo,
+    Redo,
+}
+
+/// A controlled event requests at most one publication.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum PendingAction {
+    Curve {
+        proposal: CommitProposal,
+        kind: CommitKind,
+        label: &'static str,
+    },
+    Timeline {
+        plan: EditPlan,
+        kind: CommitKind,
+        label: &'static str,
+    },
+    History {
+        command: HistoryCommand,
+        stamp: DocumentStamp,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct InputOutcome {
     pub changes: InputChanges,
+    pub capture: CaptureEffect,
     /// Capture at the end of this event, including any cancellation during synchronization.
     pub captured_button: Option<PointerButton>,
     pub consumed: bool,
@@ -94,12 +146,9 @@ pub struct InputOutcome {
     pub needs_tick: bool,
     pub cursor: CursorHint,
     pub lease_event: Option<LeaseEvent>,
-    pub commit_proposal: Option<CommitProposal>,
-    pub nle_plan: Option<EditPlan>,
-    /// Undo or redo requested from the host that owns the history stack.
-    pub history_command: Option<TimelineCommand>,
-    /// Publication observed when the session requested Undo or Redo.
-    pub history_command_stamp: Option<crate::DocumentStamp>,
+    pub pending_action: Option<PendingAction>,
+    /// Present only after a successful publication.
+    pub committed: Option<CommitSummary>,
     pub playback_interval: Option<EvalInterval>,
 }
 
@@ -112,6 +161,54 @@ pub enum LeaseEvent {
 }
 
 impl InputOutcome {
+    pub fn commit_proposal(&self) -> Option<&CommitProposal> {
+        match &self.pending_action {
+            Some(PendingAction::Curve { proposal, .. }) => Some(proposal),
+            _ => None,
+        }
+    }
+
+    pub fn nle_plan(&self) -> Option<&EditPlan> {
+        match &self.pending_action {
+            Some(PendingAction::Timeline { plan, .. }) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub fn history_command(&self) -> Option<(HistoryCommand, DocumentStamp)> {
+        match self.pending_action {
+            Some(PendingAction::History { command, stamp }) => Some((command, stamp)),
+            _ => None,
+        }
+    }
+
+    pub const fn has_pending_action(&self) -> bool {
+        self.pending_action.is_some()
+    }
+
+    pub const fn pending_kind(&self) -> Option<CommitKind> {
+        match self.pending_action {
+            Some(PendingAction::Curve { kind, .. } | PendingAction::Timeline { kind, .. }) => {
+                Some(kind)
+            }
+            Some(PendingAction::History { command, .. }) => Some(match command {
+                HistoryCommand::Undo => CommitKind::Undo,
+                HistoryCommand::Redo => CommitKind::Redo,
+            }),
+            None => None,
+        }
+    }
+
+    /// History labels become available from the history stack at publication time.
+    pub const fn pending_label(&self) -> Option<&'static str> {
+        match self.pending_action {
+            Some(PendingAction::Curve { label, .. } | PendingAction::Timeline { label, .. }) => {
+                Some(label)
+            }
+            _ => None,
+        }
+    }
+
     pub const fn capture_active(&self) -> bool {
         self.captured_button.is_some()
     }
@@ -124,6 +221,8 @@ pub struct InputChanges {
     pub playhead_changed: bool,
     pub playback_changed: bool,
     pub viewport_changed: bool,
+    pub zoom_changed: bool,
+    pub scroll_changed: bool,
     pub visibility_changed: bool,
     pub preview_changed: bool,
     pub overlay_changed: bool,
@@ -140,6 +239,8 @@ impl InputChanges {
         self.playhead_changed |= other.playhead_changed;
         self.playback_changed |= other.playback_changed;
         self.viewport_changed |= other.viewport_changed;
+        self.zoom_changed |= other.zoom_changed;
+        self.scroll_changed |= other.scroll_changed;
         self.visibility_changed |= other.visibility_changed;
         self.preview_changed |= other.preview_changed;
         self.overlay_changed |= other.overlay_changed;
@@ -148,6 +249,7 @@ impl InputChanges {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GestureCancellation {
+    pub capture: CaptureEffect,
     pub gesture: Option<GestureKind>,
     pub lease_event: Option<LeaseEvent>,
     pub selection_changed: bool,
@@ -406,7 +508,7 @@ impl DragModifier {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InteractionProfile {
     pub drag_threshold_px: f32,
     pub playhead_hit_mode: PlayheadHitMode,

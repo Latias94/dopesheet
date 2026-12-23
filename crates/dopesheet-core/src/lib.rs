@@ -99,8 +99,8 @@ pub use time::{
 
 #[cfg(feature = "edit")]
 pub use interaction::{
-    EditCapabilities, InteractionProfile, SnapPolicy, SnapScope, TimelineCommand,
-    TrackVisibilityScope,
+    CaptureEffect, EditCapabilities, HistoryCommand, InteractionProfile, PaneQuery, PendingAction,
+    SessionPreferences, SnapPolicy, SnapScope, TimelineCommand, TrackVisibilityScope,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
@@ -108,7 +108,8 @@ pub use model::preview::PreviewLimits;
 pub use nle::{CrossfadeEditPolicy, FadeSplitPolicy, NleEditOptions};
 #[cfg(feature = "edit")]
 pub use transaction::{
-    ChangeScope, ChangeSet, HistoryJumpStamp, HistoryLimits, OversizedEntryPolicy, PreparedEdit,
+    ChangeScope, ChangeSet, CommitCounts, CommitKind, CommitPrimary, CommitSummary,
+    HistoryJumpStamp, HistoryLimits, OversizedEntryPolicy, PreparedEdit,
 };
 #[cfg(feature = "edit")]
 pub use view::{

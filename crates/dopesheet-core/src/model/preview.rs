@@ -814,7 +814,7 @@ impl PreviewWorkspace {
         &self.tracks[..self.active.map_or(0, |active| active.tracks)]
     }
 
-    /// Iterates tracks currently backed by an active preview lease in O(active_tracks).
+    /// Iterates tracks currently backed by an active preview lease in `O(active_tracks)`.
     pub fn active_track_ids(&self) -> impl Iterator<Item = TrackId> + '_ {
         self.active_tracks()
             .iter()
