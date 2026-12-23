@@ -385,6 +385,22 @@ fn bake_simplify_and_keyboard_history_share_one_workspace() {
 }
 
 #[test]
+fn shifted_equals_and_plus_aliases_zoom_with_the_default_keymap() {
+    let mut studio = WasmStudio::new_studio_demo(960.0, 540.0);
+    let span = |studio: &WasmStudio| studio.workspace.session().viewport.time_spanned;
+    for (code, shift) in [("Equal", true), ("NumpadAdd", false), ("+", true)] {
+        let before = span(&studio);
+        assert!(studio.key_down(code, shift, false, false).unwrap());
+        assert!(span(&studio) < before, "{code}");
+    }
+    for code in ["Minus", "NumpadSubtract", "-"] {
+        let before = span(&studio);
+        assert!(studio.key_down(code, false, false, false).unwrap());
+        assert!(span(&studio) > before, "{code}");
+    }
+}
+
+#[test]
 fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
     let mut studio = WasmStudio::new_studio_demo(960.0, 540.0);
     assert_eq!(studio.modifier_mode(), Some(0));

@@ -87,7 +87,7 @@ impl LockedTarget {
     }
 }
 
-/// A branch-bound context menu and a value-owned key clipboard.
+/// A branch-bound context menu for a timeline editor.
 ///
 /// Right-click captures a key independently of the pane selection. Key commands act on the hit's
 /// primary key. Track processing and extrapolation act on the curve that owns that hit.
@@ -95,6 +95,7 @@ impl LockedTarget {
 pub struct ContextMenuState {
     target: Option<LockedTarget>,
     clipboard: Option<KeyClipboard>,
+    clipboard_pending: bool,
 }
 
 impl ContextMenuState {
@@ -154,12 +155,15 @@ impl ContextMenuState {
         self.target.map(|target| target.hit)
     }
 
+    /// Clipboard last staged here or observed during a clipboard action.
     pub fn clipboard(&self) -> Option<&KeyClipboard> {
         self.clipboard.as_ref()
     }
 
+    /// Stages a clipboard for the workspace on the next successful target validation.
     pub fn set_clipboard(&mut self, clipboard: KeyClipboard) {
         self.clipboard = Some(clipboard);
+        self.clipboard_pending = true;
     }
 
     pub(crate) fn clear_target(&mut self) {
@@ -194,8 +198,12 @@ impl ContextMenuState {
         let locked = self
             .target
             .ok_or(CoreError::EditRejected("no context menu target"))?;
+        locked.validate(target.doc())?;
+        if self.clipboard_pending {
+            target.set_clipboard(self.clipboard.clone());
+            self.clipboard_pending = false;
+        }
         let doc = target.doc();
-        locked.validate(doc)?;
         let track = locked.track;
         let collision_policy = target.session().key_collision_policy;
         let (outcome, label) = match action {
@@ -203,23 +211,22 @@ impl ContextMenuState {
                 if !target.edit_capabilities().contains(Caps::CLIPBOARD) {
                     return Err(CoreError::EditRejected("clipboard disabled"));
                 }
-                self.clipboard = Some(plan_copy_keys(doc, &locked.selection()?)?);
+                let clipboard = plan_copy_keys(doc, &locked.selection()?)?;
+                self.clipboard = Some(clipboard.clone());
+                target.set_clipboard(Some(clipboard));
                 return Ok(false);
             }
             ContextAction::Paste => {
-                let clipboard = self
-                    .clipboard
-                    .as_ref()
-                    .ok_or(CoreError::EditRejected("key clipboard is empty"))?;
-                return target.paste_keys(
-                    clipboard,
-                    PasteOptions {
-                        time_mode: PasteTimeMode::AtPlayhead(locked.tick),
-                        track_mapping: TrackMapping::SingleTargetTrack(track),
-                        collision_policy,
-                        ..PasteOptions::default()
-                    },
-                );
+                self.clipboard = target.clipboard().cloned();
+                if self.clipboard.is_none() {
+                    return Err(CoreError::EditRejected("key clipboard is empty"));
+                }
+                return target.paste_from_clipboard(PasteOptions {
+                    time_mode: PasteTimeMode::AtPlayhead(locked.tick),
+                    track_mapping: TrackMapping::SingleTargetTrack(track),
+                    collision_policy,
+                    ..PasteOptions::default()
+                });
             }
             ContextAction::Interpolation(interpolation) => (
                 plan_set_key_tangents(doc, &locked.selection()?, Some(interpolation), None, true)?,
@@ -279,6 +286,7 @@ impl ContextMenuState {
         ui: &mut Ui,
         doc: &TimelineDoc,
         session: &TimelineSession,
+        has_clipboard: bool,
     ) -> Option<ContextAction> {
         let Some(target) = self.target else {
             ui.label("Right-click a key or curve track");
@@ -394,7 +402,8 @@ impl ContextMenuState {
             },
         );
         ui.add_enabled_ui(
-            self.clipboard.is_some() && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
+            (has_clipboard || self.clipboard_pending)
+                && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
             |ui| {
                 command(ui, &mut action, "Paste at hit", ContextAction::Paste);
             },

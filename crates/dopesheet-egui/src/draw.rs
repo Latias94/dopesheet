@@ -2,7 +2,8 @@ use core::fmt::Write as _;
 
 use dopesheet::curve::Interpolation;
 use dopesheet::format::{
-    StackLabel, format_axis_value, format_grid_label, format_ruler_tick, format_unit_suffix,
+    StackLabel, format_axis_value_with_step, format_grid_label, format_ruler_tick,
+    format_unit_suffix,
 };
 use dopesheet::model::{ClipLoopMode, TimelineDoc, TrackKind, UnitTag};
 use dopesheet::time::ruler::TickTier;
@@ -149,11 +150,10 @@ pub(crate) fn render_timeline(
         graph.curves(snapshot);
         graph.graph_controls(snapshot);
         if let Some(axis) = axis {
-            graph.axis_labels(w, axis, snapshot);
+            graph.axis_labels(w, axis, snapshot, panes.dopesheet.is_some());
         }
         if panes.dopesheet.is_some() {
             graph.line([0.0, top], [w, top], theme.border, 1.0);
-            graph.badge([9.0, top + 8.0], "GRAPH EDITOR");
         }
     }
     canvas.overlays(viewport, doc, snapshot);
@@ -407,36 +407,59 @@ impl Canvas<'_> {
                 );
             }
         }
-        for marker in &snapshot.markers {
-            let top = marker.row_y + 4.0;
-            let bottom = marker.row_y + (viewport.layout.row_height_px - 4.0).max(4.0);
-            let color = if marker.selected {
-                theme.playhead
-            } else {
-                theme.marker
-            };
-            if marker.x1 > marker.x0 {
-                self.fill([marker.x0, top], [marker.x1, bottom], alpha(color, 0.16), 3);
-                self.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
-                self.line(
-                    [marker.x1, top],
-                    [marker.x1, bottom],
-                    alpha(color, 0.60),
-                    1.0,
-                );
+        for (index, row) in snapshot.visible_rows.iter().enumerate() {
+            let markers = snapshot.row_markers(index);
+            if markers.is_empty() {
+                continue;
             }
-            self.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
-            self.painter.add(Shape::convex_polygon(
-                vec![
-                    self.point([marker.x0, top]),
-                    self.point([marker.x0 + 6.0, top]),
-                    self.point([marker.x0, top + 6.0]),
-                ],
-                color,
-                Stroke::NONE,
+            let center = row.row_y_px + row.height_px * 0.5;
+            let half = (row.height_px * 0.5 - 1.0).max(0.0);
+            let (top, bottom) = (center - half, center + half);
+            let painter = self.painter.with_clip_rect(self.rect(
+                [0.0, row.row_y_px],
+                [viewport.canvas_px.0, row.row_y_px + row.height_px],
             ));
-            if let Some(data) = doc.marker(marker.marker_id) {
-                self.text([marker.x0 + 10.0, top + 1.0], color, &data.label);
+            let row_canvas = Canvas {
+                painter: &painter,
+                ..self
+            };
+            for marker in markers {
+                let color = if marker.selected {
+                    theme.playhead
+                } else {
+                    theme.marker
+                };
+                let range = marker.x1 > marker.x0;
+                if range {
+                    row_canvas.fill([marker.x0, top], [marker.x1, bottom], alpha(color, 0.16), 3);
+                    row_canvas.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
+                    row_canvas.line(
+                        [marker.x1, top],
+                        [marker.x1, bottom],
+                        alpha(color, 0.60),
+                        1.0,
+                    );
+                }
+                row_canvas.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
+                let flag = 6.0_f32.min(bottom - top);
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        self.point([marker.x0, top]),
+                        self.point([marker.x0 + flag, top]),
+                        self.point([marker.x0, top + flag]),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                if let Some(data) = doc.marker(marker.marker_id) {
+                    painter.text(
+                        self.point([marker.x0 + 10.0, center]),
+                        Align2::LEFT_CENTER,
+                        &data.label,
+                        FontId::proportional(11.0),
+                        theme.text,
+                    );
+                }
             }
         }
     }
@@ -663,8 +686,10 @@ impl Canvas<'_> {
         w: f32,
         values: dopesheet::view::ValueAxis,
         snapshot: &TimelineViewSnapshot,
+        split: bool,
     ) {
         let (top, bottom) = (values.top_px() as f32, values.bottom_px() as f32);
+        let bounds = self.rect([0.0, top], [w, bottom]);
         let mut label = StackLabel::<64>::new();
         let axis = &snapshot.y_axis_info;
         if axis.effective_mode == YAxisMode::Normalized {
@@ -672,55 +697,79 @@ impl Canvas<'_> {
         } else if let Some(unit) = axis.unit {
             format_unit_suffix(unit, &mut label);
         }
-        if !label.as_str().is_empty() {
-            let text_width = self
-                .painter
-                .layout_no_wrap(
-                    label.as_str().to_owned(),
-                    FontId::proportional(12.0),
-                    self.theme.muted_text,
-                )
-                .size()
-                .x;
-            self.badge(
-                [(w - text_width - 21.0).max(0.0), top + 8.0],
-                label.as_str(),
-            );
-        }
-        for tick in values.ticks_iter(56.0) {
-            let y = tick.y_px;
-            if y < top + 31.0 || y > bottom - 8.0 {
-                continue;
+        let badge_galley = |text: &str| {
+            self.painter.layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(12.0),
+                self.theme.muted_text,
+            )
+        };
+        let axis = badge_galley(if label.as_str().is_empty() {
+            "VALUE AXIS"
+        } else {
+            label.as_str()
+        });
+        let padding = vec2(12.0, 6.0);
+        let axis_rect = Rect::from_min_size(
+            self.point([(w - axis.size().x - 20.0).max(0.0), top + 8.0]),
+            axis.size() + padding,
+        );
+        self.badge(axis_rect, axis);
+        let mut title_rect = None;
+        if split {
+            let title = badge_galley("GRAPH EDITOR");
+            let rect = Rect::from_min_size(self.point([9.0, top + 8.0]), title.size() + padding);
+            if rect.right() + 6.0 <= axis_rect.left() {
+                self.badge(rect, title);
+                title_rect = Some(rect);
             }
-            format_axis_value(tick.value, None, &mut label);
+        }
+        let ticks = values.ticks_iter(56.0);
+        let mut sample = ticks.clone();
+        let step = sample.next().zip(sample.next()).map_or_else(
+            || values.max_value() - values.min_value(),
+            |(first, next)| next.value - first.value,
+        );
+        let mut draw_label = |value, y, step| {
+            format_axis_value_with_step(value, step, None, &mut label);
             let galley = self.painter.layout_no_wrap(
                 label.as_str().to_owned(),
                 FontId::monospace(11.0),
                 self.theme.muted_text,
             );
             let size = galley.size();
-            let p = self.point([w - size.x - 10.0, y - size.y * 0.5]);
-            self.painter.rect_filled(
-                Rect::from_min_size(p, size).expand2(vec2(4.0, 1.0)),
-                3,
-                alpha(self.theme.canvas, 0.90),
-            );
-            self.painter.galley(p, galley, self.theme.muted_text);
+            for x in [w - size.x - 10.0, 9.0] {
+                let pos = self.point([x, y - size.y * 0.5]);
+                let rect = Rect::from_min_size(pos, size).expand2(vec2(4.0, 1.0));
+                if bounds.contains_rect(rect)
+                    && !rect.intersects(axis_rect)
+                    && title_rect.is_none_or(|title| !rect.intersects(title))
+                {
+                    self.painter
+                        .rect_filled(rect, 3, alpha(self.theme.canvas, 0.90));
+                    self.painter.galley(pos, galley, self.theme.muted_text);
+                    return true;
+                }
+            }
+            false
+        };
+        let mut drawn = false;
+        for tick in ticks {
+            drawn |= draw_label(tick.value, tick.y_px, step);
+        }
+        if !drawn {
+            let mid = values.min_value().midpoint(values.max_value());
+            let y = top.midpoint(bottom);
+            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.26), 1.0);
+            draw_label(mid, y, step * 0.1);
         }
     }
 
-    fn badge(self, p: [f32; 2], text: &str) {
-        let galley = self.painter.layout_no_wrap(
-            text.to_owned(),
-            FontId::proportional(12.0),
-            self.theme.muted_text,
-        );
-        let p = self.point(p);
-        let rect = Rect::from_min_size(p, galley.size() + vec2(12.0, 6.0));
+    fn badge(self, rect: Rect, galley: std::sync::Arc<egui::Galley>) {
         self.painter.rect_filled(rect, 4, self.theme.header);
         self.outline(rect, self.theme.border, 4);
         self.painter
-            .galley(p + vec2(6.0, 3.0), galley, self.theme.muted_text);
+            .galley(rect.min + vec2(6.0, 3.0), galley, self.theme.muted_text);
     }
 
     fn overlays(self, viewport: &Viewport2D, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot) {
@@ -888,11 +937,11 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
         pos2(header.left(), header.top() + row.row_y_px),
         vec2(header.width(), row.height_px),
     );
-    let flags = (header.width() >= 144.0).then(|| {
+    let flags = (header.width() >= 144.0 && row.height_px >= 14.0).then(|| {
         std::array::from_fn(|index| {
             Rect::from_center_size(
                 pos2(header.right() - 65.0 + index as f32 * 24.0, rect.center().y),
-                vec2(22.0, row.height_px.clamp(20.0, 24.0)),
+                vec2(22.0, row.height_px.min(22.0)),
             )
         })
     });
@@ -961,7 +1010,7 @@ pub(crate) fn render_headers(
     let (pointer, pressed) = painter
         .ctx()
         .input(|i| (i.pointer.hover_pos(), i.pointer.primary_down()));
-    let feedback = |rect: Rect, enabled: bool| {
+    let feedback = |rows_painter: &Painter, rect: Rect, enabled: bool| {
         let hovered =
             pointer.is_some_and(|p| rect.contains(p) && rows_painter.clip_rect().contains(p));
         if enabled || hovered {
@@ -983,9 +1032,10 @@ pub(crate) fn render_headers(
             [layout.row.left_bottom(), layout.row.right_bottom()],
             Stroke::new(1.0_f32, alpha(theme.border, 0.55)),
         );
+        let rows_painter = rows_painter.with_clip_rect(layout.row);
         let center = layout.row.center().y;
         if let Some(rect) = layout.collapse {
-            feedback(rect, false);
+            feedback(&rows_painter, rect, false);
             let p = rect.center();
             let points = if row.collapsed {
                 [
@@ -1070,7 +1120,7 @@ pub(crate) fn render_headers(
                 .zip(["M", "S", "L"])
                 .zip([row.muted, row.solo, row.locked])
             {
-                feedback(rect, enabled);
+                feedback(&rows_painter, rect, enabled);
                 rows_painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,

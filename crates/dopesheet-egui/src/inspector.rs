@@ -1,7 +1,10 @@
 use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
-use dopesheet::{ClipFieldEdit, CoalesceKey, KeyFieldEdit, MarkerFieldEdit, MarkerId};
+use dopesheet::{
+    ClipFieldEdit, CoalesceKey, FadeCurve, FadeEnvelope, InstanceId, KeyFieldEdit, MarkerFieldEdit,
+    MarkerId,
+};
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
 
@@ -64,6 +67,7 @@ enum Field {
     FadeIn,
     FadeOut,
     Speed,
+    Fade(bool, FadeField),
 }
 
 impl Field {
@@ -78,6 +82,7 @@ impl Field {
             Self::FadeIn => "Fade in",
             Self::FadeOut => "Fade out",
             Self::Speed => "Speed",
+            Self::Fade(_, field) => field.label(),
         }
     }
 
@@ -115,6 +120,9 @@ impl Field {
                     Self::FadeOut => Ok(FieldValue::Ticks(
                         clip.fades.outgoing.map_or(Tick::ZERO, |fade| fade.duration),
                     )),
+                    Self::Fade(incoming, field) => field
+                        .value(fade_envelope(clip, incoming)?)
+                        .ok_or(CoreError::EditRejected("fade field no longer exists")),
                     Self::Speed => match clip.time_warp {
                         ClipTimeWarp::Linear(speed) => Ok(FieldValue::Scalar(speed)),
                         ClipTimeWarp::Curve(_) => Err(CoreError::EditRejected(
@@ -167,6 +175,8 @@ impl FieldValue {
 struct FieldDraft {
     id: Id,
     stamp: DocumentStamp,
+    instance: InstanceId,
+    session: SessionId,
     item: SelectedItem,
     field: Field,
     text: String,
@@ -178,7 +188,9 @@ struct FieldDraft {
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     draft: Option<FieldDraft>,
-    dragging: bool,
+    fade_drag: Option<FadeDrag>,
+    last_frame: Option<(u64, InstanceId, SessionId)>,
+    frame_changed: bool,
 }
 
 impl TimelineInspector {
@@ -209,32 +221,48 @@ impl TimelineInspector {
     }
 
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
-        let item = SelectedItem::from_selection(target);
-        if self.dragging
-            && (!ui.input(|i| i.focused && i.pointer.primary_down())
-                || !matches!(item, Some(SelectedItem::Clip(..))))
-        {
-            target.break_history_coalescing();
-            self.dragging = false;
+        let stamp = target.doc().stamp();
+        let session = target.session().id();
+        let frame = (ui.ctx().cumulative_frame_nr(), stamp.instance_id, session);
+        if self.last_frame != Some(frame) {
+            self.last_frame = Some(frame);
+            self.frame_changed = false;
         }
-        let mut dragging = false;
-        let mut changed = false;
+        let item = SelectedItem::from_selection(target);
+        let cancelled = ui.input(|input| !input.focused || input.key_pressed(Key::Escape));
+        if let Some(drag) = &self.fade_drag
+            && (cancelled
+                || drag.stamp != stamp
+                || drag.session != session
+                || item != Some(drag.item)
+                || !can_edit(target, drag.item)
+                || drag.field.value(target.doc(), drag.item).is_err()
+                || !ui.input(|input| {
+                    input.pointer.primary_down() || input.pointer.primary_released()
+                }))
+        {
+            self.end_fade_drag(target);
+        }
         if let Some(draft) = &self.draft {
-            if !target.edit_capabilities().contains(draft.item.capability())
-                || target.doc().validate_stamp(draft.stamp).is_err()
-                || ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
+            if cancelled
+                || draft.stamp != stamp
+                || draft.instance != stamp.instance_id
+                || draft.session != session
+                || !can_edit(target, draft.item)
+                || draft.field.value(target.doc(), draft.item).is_err()
             {
                 self.cancel(ui.ctx());
             } else if item != Some(draft.item) {
                 let id = draft.id;
-                changed |= self.commit(target)?;
+                let changed = self.commit(target)?;
+                self.frame_changed |= changed;
                 ui.memory_mut(|memory| memory.surrender_focus(id));
             }
         }
         ui.heading("Inspector");
         let Some(item) = item else {
             ui.label("Select a scalar key, clip or marker.");
-            return Ok(changed);
+            return Ok(self.frame_changed);
         };
         if let Some(entry) = target.doc().track(item.track()) {
             let mut label = StackLabel::<32>::new();
@@ -251,11 +279,13 @@ impl TimelineInspector {
             SelectedItem::Clip(_, _) => "Clip · Times in ticks",
             SelectedItem::Marker(..) => "Marker · Times in ticks",
         });
-        let locked = !target.edit_capabilities().contains(item.capability())
-            || target.doc().locking_track(item.track())?.is_some();
-        if !target.edit_capabilities().contains(item.capability()) {
+        let editable = can_edit(target, item);
+        if !target
+            .edit_capabilities()
+            .contains(item.capability() | Caps::HISTORY)
+        {
             ui.weak("Read only");
-        } else if locked {
+        } else if !editable {
             ui.weak("Track is locked");
         }
         let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
@@ -270,139 +300,251 @@ impl TimelineInspector {
                 Field::FadeOut,
             ],
         };
-        let scope = (
-            "inspector",
-            target.doc().instance_id(),
-            target.session().id(),
-            item,
-        );
         let edited = ui
-            .push_id(scope, |ui| {
-                ui.add_enabled_ui(!locked, |ui| -> Result<bool> {
-                    let mut edited = false;
-                    egui::Grid::new("numeric-fields")
-                        .num_columns(2)
-                        .spacing([10.0, 5.0])
-                        .show(ui, |ui| -> Result<()> {
+            .push_id(("inspector", stamp.instance_id, session, item), |ui| {
+                ui.add_enabled_ui(editable, |ui| -> Result<bool> {
+                    let mut changed = field_grid("numeric-fields")
+                        .show(ui, |ui| -> Result<bool> {
+                            let mut changed = false;
                             for &field in fields {
-                                edited |= self.field(ui, target, item, field, width)?;
+                                changed |= self.field(ui, target, item, field, width)?;
                             }
-                            if let SelectedItem::Clip(_, id) = item {
-                                let clip = target
-                                    .doc()
-                                    .clip(id)
-                                    .ok_or(CoreError::InvalidHandle("clip"))?;
-                                let mut fades = clip.fades;
-                                let mut mode = clip.loop_mode;
-                                let warp = clip.time_warp;
-                                for (incoming, label, slot) in [
-                                    (true, "In curve", &mut fades.incoming),
-                                    (false, "Out curve", &mut fades.outgoing),
-                                ] {
-                                    if let Some(fade) = slot {
-                                        let before = *fade;
-                                        let mut active = None;
-                                        fade_fields(ui, label, fade, width, &mut active);
-                                        if before != *fade {
-                                            self.commit(target)?;
-                                            edited |= target
-                                                .apply_clip_field_edit(
-                                                    id,
-                                                    ClipFieldEdit::FadeEnvelope {
-                                                        incoming,
-                                                        envelope: Some(*fade),
-                                                    },
-                                                    active,
-                                                )?
-                                                .is_some();
-                                        }
-                                        dragging |= active.is_some();
-                                    }
-                                }
-                                ui.label("Loop mode");
-                                ComboBox::from_id_salt("loop-mode")
-                                    .width(width - 12.0)
-                                    .selected_text(loop_label(mode))
-                                    .show_ui(ui, |ui| {
-                                        for choice in [
-                                            ClipLoopMode::Clamp,
-                                            ClipLoopMode::Loop,
-                                            ClipLoopMode::PingPong,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut mode,
-                                                choice,
-                                                loop_label(choice),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                if mode
-                                    != target
-                                        .doc()
-                                        .clip(id)
-                                        .ok_or(CoreError::InvalidHandle("clip"))?
-                                        .loop_mode
-                                {
-                                    self.commit(target)?;
-                                    edited |= target
-                                        .apply_clip_field_edit(
-                                            id,
-                                            ClipFieldEdit::LoopMode(mode),
-                                            None,
-                                        )?
-                                        .is_some();
-                                }
-                                match warp {
-                                    ClipTimeWarp::Linear(_) => {
-                                        edited |=
-                                            self.field(ui, target, item, Field::Speed, width)?;
-                                    }
-                                    ClipTimeWarp::Curve(reference) => {
-                                        ui.label("Warp");
-                                        let name = target
-                                            .doc()
-                                            .track(reference.0)
-                                            .map_or("Curve", |entry| {
-                                                entry.properties().name.as_str()
-                                            });
-                                        ui.label(name);
-                                        ui.end_row();
-                                    }
-                                }
-                            }
-                            Ok(())
+                            Ok(changed)
                         })
                         .inner?;
                     if let SelectedItem::Clip(_, id) = item {
-                        let clip = target
-                            .doc()
-                            .clip(id)
-                            .ok_or(CoreError::InvalidHandle("clip"))?;
-                        if matches!(clip.time_warp, ClipTimeWarp::Curve(_))
-                            && ui
-                                .button("Convert to linear (1x)")
-                                .on_hover_text(
-                                    "Replace the curve warp with 1 source tick per timeline tick",
-                                )
-                                .clicked()
-                        {
-                            self.commit(target)?;
-                            edited |= target
-                                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
-                                .is_some();
+                        for incoming in [true, false] {
+                            let clip = target
+                                .doc()
+                                .clip(id)
+                                .ok_or(CoreError::InvalidHandle("clip"))?;
+                            if let Ok(fade) = fade_envelope(clip, incoming) {
+                                changed |= ui
+                                    .push_id(("fade", incoming), |ui| {
+                                        field_grid("envelope")
+                                            .show(ui, |ui| {
+                                                self.fade_fields(
+                                                    ui, target, item, incoming, fade, width,
+                                                )
+                                            })
+                                            .inner
+                                    })
+                                    .inner?;
+                            }
                         }
+                        changed |= self.clip_fields(ui, target, item, id, width)?;
                     }
-                    Ok(edited)
+                    Ok(changed)
                 })
                 .inner
             })
             .inner?;
-        if self.dragging && !dragging {
+        self.frame_changed |= edited;
+        Ok(self.frame_changed)
+    }
+
+    fn clip_fields(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        item: SelectedItem,
+        id: ClipId,
+        width: f32,
+    ) -> Result<bool> {
+        let clip = target
+            .doc()
+            .clip(id)
+            .ok_or(CoreError::InvalidHandle("clip"))?;
+        let warp = clip.time_warp;
+        let before = clip.loop_mode;
+        let mut mode = before;
+        let mut changed = field_grid("clip-fields")
+            .show(ui, |ui| -> Result<bool> {
+                ui.label("Loop mode");
+                ComboBox::from_id_salt("loop-mode")
+                    .width(width - 12.0)
+                    .selected_text(loop_label(mode))
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            ClipLoopMode::Clamp,
+                            ClipLoopMode::Loop,
+                            ClipLoopMode::PingPong,
+                        ] {
+                            ui.selectable_value(&mut mode, choice, loop_label(choice));
+                        }
+                    });
+                ui.end_row();
+                match warp {
+                    ClipTimeWarp::Linear(_) => self.field(ui, target, item, Field::Speed, width),
+                    ClipTimeWarp::Curve(reference) => {
+                        ui.label("Warp");
+                        let name = target
+                            .doc()
+                            .track(reference.0)
+                            .map_or("Curve", |entry| entry.properties().name.as_str());
+                        ui.label(name);
+                        ui.end_row();
+                        Ok(false)
+                    }
+                }
+            })
+            .inner?;
+        if mode != before {
+            changed |= self.commit(target)?;
+            changed |= target
+                .apply_clip_field_edit(id, ClipFieldEdit::LoopMode(mode), None)?
+                .is_some();
+        }
+        if matches!(warp, ClipTimeWarp::Curve(_))
+            && ui
+                .button("Convert to linear (1x)")
+                .on_hover_text("Replace the curve warp with 1 source tick per timeline tick")
+                .clicked()
+        {
+            changed |= self.commit(target)?;
+            changed |= target
+                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
+                .is_some();
+        }
+        Ok(changed)
+    }
+
+    fn fade_fields(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        item: SelectedItem,
+        incoming: bool,
+        fade: FadeEnvelope,
+        width: f32,
+    ) -> Result<bool> {
+        use FadeCurve::{CubicBezier, Exponential, Linear, SmoothStep};
+        let (name, fields): (_, &[FadeField]) = match fade.curve {
+            Linear => ("Linear", &[]),
+            SmoothStep => ("SmoothStep", &[]),
+            CubicBezier { .. } => (
+                "CubicBezier",
+                &[FadeField::X1, FadeField::Y1, FadeField::X2, FadeField::Y2],
+            ),
+            Exponential { .. } => ("Exponential", &[FadeField::Exponent]),
+        };
+        let mut curve = None;
+        ui.label(if incoming { "In curve" } else { "Out curve" });
+        ComboBox::from_id_salt("curve")
+            .width(width - 12.0)
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                for (option, choice) in [
+                    ("Linear", Linear),
+                    ("SmoothStep", SmoothStep),
+                    (
+                        "CubicBezier",
+                        CubicBezier {
+                            x1: 0.25,
+                            y1: 0.,
+                            x2: 0.75,
+                            y2: 1.,
+                        },
+                    ),
+                    ("Exponential", Exponential { exponent: 2. }),
+                ] {
+                    if ui.selectable_label(name == option, option).clicked() && name != option {
+                        curve = Some(choice);
+                    }
+                }
+            });
+        ui.end_row();
+        let mut changed = false;
+        for field in core::iter::once(FadeField::Start).chain(fields.iter().copied()) {
+            let binding = Field::Fade(incoming, field);
+            let response = ui
+                .push_id(("scrub", field.id()), |ui| {
+                    ui.add(egui::Label::new(field.label()).sense(egui::Sense::drag()))
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text("Drag the label to adjust the value")
+                })
+                .inner;
+            changed |= self.scrub_fade(ui, target, item, binding, &response)?;
+            let id = ui.make_persistent_id(field.id());
+            changed |= self.text_field(ui, target, item, binding, id, width)?;
+        }
+        if let Some(curve) = curve
+            && let SelectedItem::Clip(_, id) = item
+        {
+            changed |= self.commit(target)?;
+            self.end_fade_drag(target);
+            let clip = target
+                .doc()
+                .clip(id)
+                .ok_or(CoreError::InvalidHandle("clip"))?;
+            let envelope = Some(FadeEnvelope {
+                curve,
+                ..fade_envelope(clip, incoming)?
+            });
+            changed |= target
+                .apply_clip_field_edit(
+                    id,
+                    ClipFieldEdit::FadeEnvelope { incoming, envelope },
+                    None,
+                )?
+                .is_some();
+        }
+        Ok(changed)
+    }
+
+    fn scrub_fade(
+        &mut self,
+        ui: &Ui,
+        target: &mut TimelineEditor<'_>,
+        item: SelectedItem,
+        field: Field,
+        response: &egui::Response,
+    ) -> Result<bool> {
+        let primary = egui::PointerButton::Primary;
+        let mut changed = false;
+        if response.drag_started_by(primary)
+            && ui.input(|input| input.focused && !input.key_pressed(Key::Escape))
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        {
+            changed |= self.commit(target)?;
+            self.end_fade_drag(target);
+            self.fade_drag = Some(FadeDrag {
+                id: response.id,
+                item,
+                field,
+                session: target.session().id(),
+                stamp: target.doc().stamp(),
+                start_x: origin.x,
+                start_value: field.value(target.doc(), item)?,
+            });
+        }
+        if let Some(drag) = &mut self.fade_drag
+            && drag.id == response.id
+            && (response.dragged() || response.drag_stopped())
+        {
+            if let Some(pos) = response.interact_pointer_pos()
+                && let Some(value) = drag.value_at(pos.x)
+                && value != field.value(target.doc(), item)?
+                && let SelectedItem::Clip(_, clip) = item
+                && let Field::Fade(incoming, field) = field
+            {
+                let edit = fade_edit(target.doc(), clip, incoming, field, value)?;
+                changed |= target
+                    .apply_clip_field_edit(clip, edit, Some(CoalesceKey(drag.id.value())))?
+                    .is_some();
+                drag.stamp = target.doc().stamp();
+            }
+            if response.drag_stopped() {
+                self.end_fade_drag(target);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn end_fade_drag(&mut self, target: &mut TimelineEditor<'_>) {
+        if self.fade_drag.take().is_some() {
             target.break_history_coalescing();
         }
-        self.dragging = dragging;
-        Ok(changed || edited)
     }
 
     fn field(
@@ -415,6 +557,18 @@ impl TimelineInspector {
     ) -> Result<bool> {
         ui.label(field.label());
         let id = ui.make_persistent_id(field);
+        self.text_field(ui, target, item, field, id, width)
+    }
+
+    fn text_field(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        item: SelectedItem,
+        field: Field,
+        id: Id,
+        width: f32,
+    ) -> Result<bool> {
         let current = field.value(target.doc(), item)?;
         let mut text = self
             .draft
@@ -440,6 +594,8 @@ impl TimelineInspector {
             self.draft = Some(FieldDraft {
                 id,
                 stamp: target.doc().stamp(),
+                instance: target.doc().instance_id(),
+                session: target.session().id(),
                 item,
                 field,
                 text,
@@ -490,6 +646,9 @@ impl TimelineInspector {
                     (Field::FadeIn, FieldValue::Ticks(v)) => ClipFieldEdit::FadeIn(v),
                     (Field::FadeOut, FieldValue::Ticks(v)) => ClipFieldEdit::FadeOut(v),
                     (Field::Speed, FieldValue::Scalar(v)) => ClipFieldEdit::LinearSpeed(v),
+                    (Field::Fade(incoming, field), value) => {
+                        fade_edit(doc, id, incoming, field, value)?
+                    }
                     _ => return Err(CoreError::EditRejected("invalid clip field")),
                 };
                 target.apply_clip_field_edit(id, edit, coalesce)
@@ -509,74 +668,136 @@ fn loop_label(mode: ClipLoopMode) -> &'static str {
     }
 }
 
-fn fade_fields(
-    ui: &mut Ui,
-    label: &str,
-    fade: &mut dopesheet::FadeEnvelope,
-    width: f32,
-    active: &mut Option<CoalesceKey>,
-) {
-    use dopesheet::FadeCurve::{CubicBezier, Exponential, Linear, SmoothStep};
-    let mut track_drag = |response: egui::Response| {
-        if response.dragged() {
-            *active = Some(CoalesceKey(response.id.value()));
-        }
-    };
+fn can_edit(target: &TimelineEditor<'_>, item: SelectedItem) -> bool {
+    target
+        .edit_capabilities()
+        .contains(item.capability() | Caps::HISTORY)
+        && target.doc().ensure_track_editable(item.track()).is_ok()
+}
 
-    let name = match fade.curve {
-        Linear => "Linear",
-        SmoothStep => "SmoothStep",
-        CubicBezier { .. } => "CubicBezier",
-        Exponential { .. } => "Exponential",
-    };
-    ui.label(label);
-    ComboBox::from_id_salt(label)
-        .width(width - 12.)
-        .selected_text(name)
-        .show_ui(ui, |ui| {
-            for (option, curve) in [
-                ("Linear", Linear),
-                ("SmoothStep", SmoothStep),
-                (
-                    "CubicBezier",
-                    CubicBezier {
-                        x1: 0.25,
-                        y1: 0.,
-                        x2: 0.75,
-                        y2: 1.,
-                    },
-                ),
-                ("Exponential", Exponential { exponent: 2. }),
-            ] {
-                if ui.selectable_label(name == option, option).clicked() && name != option {
-                    fade.curve = curve;
-                }
-            }
-        });
-    ui.end_row();
-    ui.label("Start tick");
-    track_drag(ui.add(egui::DragValue::new(&mut fade.start.0).speed(1.)));
-    ui.end_row();
-    match &mut fade.curve {
-        CubicBezier { x1, y1, x2, y2 } => {
-            for (axis, value) in [("X1", x1), ("Y1", y1), ("X2", x2), ("Y2", y2)] {
-                ui.label(axis);
-                track_drag(ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0)));
-                ui.end_row();
-            }
+fn field_grid(id: &'static str) -> egui::Grid {
+    egui::Grid::new(id)
+        .min_col_width(82.0)
+        .num_columns(2)
+        .spacing([10.0, 5.0])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FadeField {
+    Start,
+    X1,
+    Y1,
+    X2,
+    Y2,
+    Exponent,
+}
+
+impl FadeField {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::X1 => "x1",
+            Self::Y1 => "y1",
+            Self::X2 => "x2",
+            Self::Y2 => "y2",
+            Self::Exponent => "exponent",
         }
-        Exponential { exponent } => {
-            ui.label("Exponent");
-            track_drag(
-                ui.add(
-                    egui::DragValue::new(exponent)
-                        .speed(0.01)
-                        .range(f64::MIN_POSITIVE..=f64::MAX)
-                        .clamp_existing_to_range(false),
-                ),
-            );
-            ui.end_row();
-        }
-        _ => {}
     }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Start tick",
+            Self::X1 => "X1",
+            Self::Y1 => "Y1",
+            Self::X2 => "X2",
+            Self::Y2 => "Y2",
+            Self::Exponent => "Exponent",
+        }
+    }
+
+    fn value(self, mut fade: FadeEnvelope) -> Option<FieldValue> {
+        if self == Self::Start {
+            Some(FieldValue::Ticks(fade.start))
+        } else {
+            self.parameter(&mut fade.curve)
+                .map(|value| FieldValue::Scalar(*value))
+        }
+    }
+
+    fn parameter(self, curve: &mut FadeCurve) -> Option<&mut f64> {
+        match (self, curve) {
+            (Self::X1, FadeCurve::CubicBezier { x1, .. }) => Some(x1),
+            (Self::Y1, FadeCurve::CubicBezier { y1, .. }) => Some(y1),
+            (Self::X2, FadeCurve::CubicBezier { x2, .. }) => Some(x2),
+            (Self::Y2, FadeCurve::CubicBezier { y2, .. }) => Some(y2),
+            (Self::Exponent, FadeCurve::Exponential { exponent }) => Some(exponent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FadeDrag {
+    id: Id,
+    item: SelectedItem,
+    field: Field,
+    session: SessionId,
+    stamp: DocumentStamp,
+    start_x: f32,
+    start_value: FieldValue,
+}
+
+impl FadeDrag {
+    fn value_at(&self, x: f32) -> Option<FieldValue> {
+        let dx = x - self.start_x;
+        match self.start_value {
+            FieldValue::Ticks(tick) => tick
+                .0
+                .checked_add(dx.round() as i64)
+                .map(|v| FieldValue::Ticks(Tick(v))),
+            FieldValue::Scalar(value) => {
+                let value = value + f64::from(dx) * 0.01;
+                let value = if matches!(self.field, Field::Fade(_, FadeField::Exponent)) {
+                    value.max(f64::MIN_POSITIVE)
+                } else {
+                    value.clamp(0.0, 1.0)
+                };
+                Some(FieldValue::Scalar(value))
+            }
+            FieldValue::Label(_) => None,
+        }
+    }
+}
+
+fn fade_envelope(clip: &dopesheet::model::Clip, incoming: bool) -> Result<FadeEnvelope> {
+    (if incoming {
+        clip.fades.incoming
+    } else {
+        clip.fades.outgoing
+    })
+    .ok_or(CoreError::EditRejected("fade no longer exists"))
+}
+
+fn fade_edit(
+    doc: &TimelineDoc,
+    id: ClipId,
+    incoming: bool,
+    field: FadeField,
+    value: FieldValue,
+) -> Result<ClipFieldEdit> {
+    let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+    let mut fade = fade_envelope(clip, incoming)?;
+    match (field, value) {
+        (FadeField::Start, FieldValue::Ticks(tick)) => fade.start = tick,
+        (field, FieldValue::Scalar(value)) => {
+            *field
+                .parameter(&mut fade.curve)
+                .ok_or(CoreError::EditRejected("fade field no longer exists"))? = value;
+        }
+        _ => return Err(CoreError::EditRejected("invalid fade field")),
+    }
+    Ok(ClipFieldEdit::FadeEnvelope {
+        incoming,
+        envelope: Some(fade),
+    })
 }

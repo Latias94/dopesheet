@@ -1,4 +1,4 @@
-use dear_imgui_rs::{DragFlags, Id, NumericFormat, Ui};
+use dear_imgui_rs::{DragFlags, Id, Key, NumericFormat, Ui};
 use dopesheet::DocumentStamp;
 use dopesheet::curve::Interpolation;
 use dopesheet::error::Result;
@@ -6,7 +6,7 @@ use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
 use dopesheet::time::Tick;
 use dopesheet::{ClipFieldEdit, CoalesceKey, KeyFieldEdit, MarkerFieldEdit};
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, TrackId};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MarkerId, MultiViewHost, SessionId, TrackId};
 
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
 use dopesheet::TimelineEditor;
@@ -35,7 +35,7 @@ pub fn apply_clip_field_edit(
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     pending: Option<NumericDraft>,
-    label_edit: Option<Id>,
+    label: Option<LabelDraft>,
 }
 
 impl TimelineInspector {
@@ -64,12 +64,16 @@ impl TimelineInspector {
         let _width = ui.push_item_width((ui.content_region_avail()[0] * 0.56).max(1.0));
         let doc = view.doc();
         let stamp = doc.stamp();
+        let session = view.session().id();
+        let identity = format!(
+            "{}/{}/{}",
+            doc.instance_id().as_u64(),
+            session.0,
+            stamp.history_head.0
+        );
+        let _identity = ui.push_id(identity.as_str());
         let caps = view.edit_capabilities();
-        if !caps
-            .intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::CLIP_EDIT | Caps::MARKER_EDIT)
-        {
-            self.pending = None;
-        }
+        let cancelled = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
         let selection = &view.session().selection;
         let key = selection
             .keys
@@ -82,8 +86,15 @@ impl TimelineInspector {
         let mut fields = NumericFields {
             ui,
             stamp,
+            session,
+            target: None,
+            editable: false,
             committed: None,
-            previous: self.pending.take().filter(|draft| draft.stamp == stamp),
+            // A draft whose target or field is absent from this frame is discarded.
+            previous: self
+                .pending
+                .take()
+                .filter(|draft| !cancelled && draft.stamp == stamp && draft.session == session),
             next: None,
         };
         let key_edit = key.and_then(|(track, id, key)| {
@@ -93,6 +104,7 @@ impl TimelineInspector {
             let _key_generation = ui.push_id(id.generation() as i32);
             ui.text("Curve Key");
             let _disabled = ui.begin_disabled_with_cond(doc.ensure_track_editable(track).is_err());
+            fields.target = Some(NumericTarget::Key(track, id));
             draw_key_fields(&mut fields, key, caps).map(|edit| (track, id, edit))
         });
         let clip_edit = clip.and_then(|(track, clip)| {
@@ -100,13 +112,15 @@ impl TimelineInspector {
             let _slot = ui.push_id(clip.id.index() as i32);
             let _generation = ui.push_id(clip.id.generation() as i32);
             ui.text("Clip");
-            let _disabled = ui.begin_disabled_with_cond(
-                !caps.contains(Caps::CLIP_EDIT) || doc.ensure_track_editable(track).is_err(),
-            );
+            fields.target = Some(NumericTarget::Clip(clip.id));
+            fields.editable = caps.contains(Caps::CLIP_EDIT | Caps::HISTORY)
+                && doc.ensure_track_editable(track).is_ok();
+            let _disabled = ui.begin_disabled_with_cond(!fields.editable);
             draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
         });
         let marker = selection.primary_marker().filter(|_| selection.len() == 1);
-        let mut active_label = None;
+        let label_draft = self.label.take();
+        let mut label_edit = None;
         let mut marker_edit = None;
         if let Some(id) = marker
             && let Some(m) = doc.marker(id)
@@ -115,21 +129,44 @@ impl TimelineInspector {
             let _scope = ui.push_id("marker");
             let _slot = ui.push_id(id.index() as i32);
             let _generation = ui.push_id(id.generation() as i32);
-            let _disabled = ui.begin_disabled_with_cond(
-                !caps.contains(Caps::MARKER_EDIT) || doc.ensure_track_editable(track).is_err(),
-            );
+            fields.target = Some(NumericTarget::Marker(id));
+            fields.editable = caps.contains(Caps::MARKER_EDIT | Caps::HISTORY)
+                && doc.ensure_track_editable(track).is_ok();
+            let _disabled = ui.begin_disabled_with_cond(!fields.editable);
             ui.text("Marker");
-            let mut label = m.label.clone();
-            let label_id = ui.get_id("Label");
-            if ui.input_text("Label", &mut label).build() {
-                marker_edit = Some((
-                    id,
-                    MarkerFieldEdit::Label(label),
-                    Some(CoalesceKey(u64::from(label_id.raw()))),
-                ));
-            }
-            if ui.is_item_active() {
-                active_label = Some(label_id);
+            if m.label.contains('\0') {
+                ui.text_disabled("Label editing unavailable (contains NUL bytes)");
+            } else {
+                let label_id = ui.get_id("Label");
+                let previous = label_draft.filter(|draft| {
+                    !cancelled
+                        && fields.editable
+                        && draft.id == label_id
+                        && draft.marker == id
+                        && draft.session == session
+                        && draft.stamp == stamp
+                });
+                let had_draft = previous.is_some();
+                let mut text = previous.map_or_else(|| m.label.clone(), |draft| draft.text);
+                let confirmed = ui
+                    .input_text("Label", &mut text)
+                    .enter_returns_true(true)
+                    .build();
+                if fields.editable && !cancelled {
+                    if had_draft && (confirmed || ui.is_item_deactivated_after_edit()) {
+                        if text != m.label {
+                            label_edit = Some((id, MarkerFieldEdit::Label(text)));
+                        }
+                    } else if ui.is_item_active() && (had_draft || ui.is_item_activated()) {
+                        self.label = Some(LabelDraft {
+                            id: label_id,
+                            marker: id,
+                            session,
+                            stamp,
+                            text,
+                        });
+                    }
+                }
             }
             if let Some(start) = fields.tick("Start (ticks)", m.range.start()) {
                 marker_edit = Some((id, MarkerFieldEdit::Start(start), fields.committed));
@@ -140,10 +177,6 @@ impl TimelineInspector {
         } else if key.is_none() && clip.is_none() {
             ui.text_disabled("Select a curve key, clip or marker.");
         }
-        if self.label_edit.is_some() && self.label_edit != active_label {
-            view.break_history_coalescing();
-        }
-        self.label_edit = active_label;
         let mut changed = false;
         if let Some((track, id, edit)) = key_edit {
             changed |= view
@@ -158,22 +191,41 @@ impl TimelineInspector {
         if let Some((id, edit, coalesce)) = marker_edit {
             changed |= view.apply_marker_field_edit(id, edit, coalesce)?.is_some();
         }
-        if fields.committed.is_some() || (changed && active_label.is_none()) {
+        if let Some((id, edit)) = label_edit {
+            changed |= view.apply_marker_field_edit(id, edit, None)?.is_some();
+        }
+        if fields.committed.is_some() || changed {
             view.break_history_coalescing();
         }
-        // A new field can gain focus in the same frame an earlier field commits.
-        self.pending = fields.next.map(|draft| NumericDraft {
-            stamp: view.doc().stamp(),
-            ..draft
-        });
+        self.pending = fields.next;
         Ok(changed)
     }
+}
+
+#[derive(Debug)]
+struct LabelDraft {
+    id: Id,
+    marker: MarkerId,
+    session: SessionId,
+    stamp: DocumentStamp,
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumericTarget {
+    Key(TrackId, KeyId),
+    Clip(ClipId),
+    Fade(ClipId, bool),
+    Marker(MarkerId),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct NumericDraft {
     id: Id,
     stamp: DocumentStamp,
+    session: SessionId,
+    target: NumericTarget,
+    field: &'static str,
     value: Number,
 }
 
@@ -186,30 +238,36 @@ enum Number {
 struct NumericFields<'a> {
     ui: &'a Ui,
     stamp: DocumentStamp,
+    session: SessionId,
+    target: Option<NumericTarget>,
+    editable: bool,
     previous: Option<NumericDraft>,
     committed: Option<CoalesceKey>,
     next: Option<NumericDraft>,
 }
 
 impl NumericFields<'_> {
-    fn tick(&mut self, label: &str, value: Tick) -> Option<Tick> {
+    fn tick(&mut self, label: &'static str, value: Tick) -> Option<Tick> {
         match self.number(label, Number::Integer(value.0), 0.0)? {
             Number::Integer(value) => Some(Tick(value)),
             Number::Float(_) => None,
         }
     }
 
-    fn float(&mut self, label: &str, value: f64, speed: f32) -> Option<f64> {
+    fn float(&mut self, label: &'static str, value: f64, speed: f32) -> Option<f64> {
         match self.number(label, Number::Float(value), speed)? {
             Number::Float(value) => Some(value),
             Number::Integer(_) => None,
         }
     }
 
-    fn number(&mut self, label: &str, canonical: Number, speed: f32) -> Option<Number> {
+    fn number(&mut self, label: &'static str, canonical: Number, speed: f32) -> Option<Number> {
         let ui = self.ui;
         let id = ui.get_id(label);
-        let previous = self.previous.filter(|draft| draft.id == id);
+        let target = self.target?;
+        let previous = self.previous.filter(|draft| {
+            self.editable && draft.id == id && draft.target == target && draft.field == label
+        });
         let mut value = previous.map_or(canonical, |draft| draft.value);
         match &mut value {
             Number::Integer(value) => ui.input_scalar(label, value).build(),
@@ -225,7 +283,7 @@ impl NumericFields<'_> {
             }
         };
         let began = ui.is_item_activated();
-        if began || previous.is_some() {
+        if self.editable && (began || previous.is_some()) && !ui.is_key_pressed(Key::Escape) {
             if ui.is_item_deactivated_after_edit() {
                 self.committed = Some(CoalesceKey(u64::from(id.raw())));
                 return Some(value);
@@ -234,6 +292,9 @@ impl NumericFields<'_> {
                 self.next = Some(NumericDraft {
                     id,
                     stamp: self.stamp,
+                    session: self.session,
+                    target,
+                    field: label,
                     value,
                 });
             }
@@ -249,14 +310,16 @@ fn draw_key_fields(
 ) -> Option<KeyFieldEdit> {
     use KeyFieldEdit as Edit;
     let ui = fields.ui;
-    let key_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::KEY_EDIT));
+    fields.editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
+    let key_disabled = ui.begin_disabled_with_cond(!fields.editable);
     let mut edit = fields.tick("Tick", key.tick).map(Edit::Tick);
     edit = fields
         .float("Value", key.value, 0.01)
         .map(Edit::Value)
         .or(edit);
     drop(key_disabled);
-    let tangents_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT));
+    fields.editable = caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY);
+    let tangents_disabled = ui.begin_disabled_with_cond(!fields.editable);
     for (label, value, speed, field) in [
         (
             "In dt (ticks)",
@@ -276,7 +339,8 @@ fn draw_key_fields(
         edit = fields.float(label, value, speed).map(field).or(edit);
     }
     drop(tangents_disabled);
-    let key_disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::KEY_EDIT));
+    fields.editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
+    let key_disabled = ui.begin_disabled_with_cond(!fields.editable);
     if let Some(value) = key.pre_value {
         edit = fields
             .float("Pre-value", value, 0.01)
@@ -288,7 +352,7 @@ fn draw_key_fields(
         edit = Some(Edit::PreValue(has_pre_value.then_some(key.value)));
     }
     drop(key_disabled);
-    let _disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT));
+    let _disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY));
     let interp = key.tangent.interpolation;
     let custom;
     let fallback = if let Interpolation::Easing(spec) = interp {
@@ -336,6 +400,7 @@ fn draw_clip_fields(
     ] {
         if let Some(fade) = fade {
             let _scope = ui.push_id(label);
+            fields.target = Some(NumericTarget::Fade(clip.id, incoming));
             if let Some(envelope) = fade_fields(fields, label, fade) {
                 edit = Some(Edit::FadeEnvelope {
                     incoming,
@@ -344,6 +409,7 @@ fn draw_clip_fields(
             }
         }
     }
+    fields.target = Some(NumericTarget::Clip(clip.id));
     edit = choice(
         ui,
         "Loop mode",

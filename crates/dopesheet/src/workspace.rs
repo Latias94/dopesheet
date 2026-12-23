@@ -918,6 +918,12 @@ impl TimelineEditor<'_> {
         Ok(host.paste_keys_from(id, clipboard, options)?.is_some())
     }
 
+    /// Pastes the shared clipboard with caller-supplied time and track mapping.
+    pub fn paste_from_clipboard(&mut self, options: PasteOptions<'_>) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        Ok(host.paste_keys_into(id, None, options)?.is_some())
+    }
+
     /// Scroll the outliner with the same logical pixel scale as canvas wheel panning.
     pub fn scroll_tracks_wheel(&mut self, delta_px: f32) -> Result<bool> {
         let scaled = delta_px * self.session().profile.wheel_pan_px_per_line;

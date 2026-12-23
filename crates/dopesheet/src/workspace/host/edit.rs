@@ -376,7 +376,7 @@ impl MultiViewHost {
 
     /// Use the shared clipboard when no explicit source was supplied. Plan while
     /// borrowing the source so a paste never needs to clone the clipboard.
-    pub(super) fn paste_keys_into(
+    pub(in crate::workspace) fn paste_keys_into(
         &mut self,
         id: SessionId,
         source: Option<&KeyClipboard>,

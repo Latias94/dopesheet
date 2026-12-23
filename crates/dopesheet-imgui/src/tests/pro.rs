@@ -19,6 +19,9 @@ use crate::{
     apply_clip_field_edit, apply_key_field_edit, render_snapshot_to_draw_list_with_painter,
 };
 
+#[path = "audit.rs"]
+mod audit;
+
 struct Headless {
     context: Context,
     size: [f32; 2],
@@ -555,10 +558,13 @@ fn outliner_context_menu_and_drag_reorder_siblings_with_undo_redo() {
     assert_eq!(proj_order(&mut ws), [group, a, c, b]);
     assert_eq!(ws.history().current_position(), 2);
     imgui.mouse([origin[0] + config.track_header_width + 40., y(&ws, a)]);
-    imgui.frame(|ui| {
-        let idle = widget.show(ui, "timeline", &mut ws, &config).unwrap();
-        assert!(idle.committed.is_none());
-    });
+    for down in [true, false] {
+        imgui.button(MouseButton::Middle, down);
+        imgui.frame(|ui| {
+            let idle = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+            assert!(idle.committed.is_none());
+        });
+    }
     imgui.context.io_mut().add_key_event(Key::ModCtrl, true);
     imgui.context.io_mut().add_key_event(Key::Z, true);
     imgui.frame(|ui| {
@@ -1549,7 +1555,7 @@ fn nice_axis_grid_vertices_land_at_the_projected_values() {
 }
 
 #[test]
-fn marker_label_typing_coalesces_until_deactivation() {
+fn marker_label_typing_commits_once_on_deactivation() {
     let (mut ws, _, _, _, marker) = mixed_rows();
     ws.session_mut().selection.markers.push(marker);
     let mut imgui = Headless::new();
@@ -1576,6 +1582,8 @@ fn marker_label_typing_coalesces_until_deactivation() {
             inspector.show(ui, "marker", &mut ws).unwrap();
         });
     }
+    assert_eq!(ws.doc().marker(marker).unwrap().label, "Cue");
+    assert_eq!(ws.history().undo_len(), 0);
     imgui.mouse([700.0, 300.0]);
     imgui.button(MouseButton::Left, true);
     imgui.frame(|ui| {

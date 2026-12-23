@@ -14,7 +14,7 @@ use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
 use crate::context_menu::ContextMenuState;
 use crate::draw::{Canvas, PayloadLabel};
 use crate::input::{CanvasInput, advance_playback};
-use crate::outliner::track_headers;
+use crate::outliner::{header_input, track_headers};
 use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_readout};
 use dopesheet::TimelineEditor;
 use dopesheet::view::Viewport2D;
@@ -75,13 +75,9 @@ impl TimelineWidgetOutput {
         target: &mut TimelineEditor<'_>,
         start: Option<dopesheet::interaction::PointerButton>,
     ) {
-        use dopesheet::CaptureEffect;
-        let pending = target.take_pending_capture_release();
+        target.take_pending_capture_release();
         self.captured_button = target.captured_button();
-        self.capture = match (pending, self.captured_button) {
-            (CaptureEffect::Release(button), None) => CaptureEffect::Release(button),
-            (_, end) => CaptureEffect::from_transition(start, end),
-        };
+        self.capture = dopesheet::CaptureEffect::from_transition(start, self.captured_button);
     }
 
     fn project(&mut self, editor: &mut TimelineEditor<'_>) -> dopesheet::Result<()> {
@@ -130,51 +126,33 @@ enum Divider {
     Split(f32),
 }
 
-impl Divider {
-    // Store the distance from the press to the line to avoid a jump on grab.
-    fn hit(view: &Viewport2D, x: f32, y: f32) -> Option<Self> {
-        let width = view.layout.header_width_px;
-        if width > 0.0 && (x - width).abs() <= 4.0 {
-            return Some(Self::Header(x - width));
-        }
-        if x >= width && matches!(view.mode, ViewMode::Split { .. }) {
-            let (top, bottom) = view.pane_y_ranges().graph?;
-            if bottom > top && (y - top).abs() <= 4.0 {
-                return Some(Self::Split(y - top));
-            }
-        }
+const SASH_HALF_WIDTH: f32 = 4.0;
+
+fn header_width(width: f32, preferred: f32) -> f32 {
+    let canvas_min = if width >= 120.0 { 64.0 } else { width * 0.5 };
+    preferred
+        .max(0.0)
+        .min((width - canvas_min).min((width * 0.48).max(120.0)))
+}
+
+fn split_sash_top(view: &Viewport2D) -> Option<f32> {
+    if matches!(view.mode, ViewMode::Split { .. }) {
+        view.pane_y_ranges()
+            .graph
+            .filter(|(top, bottom)| top < bottom)
+            .map(|(top, _)| top)
+    } else {
         None
     }
+}
 
-    fn drag(
-        self,
-        target: &mut TimelineEditor<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> dopesheet::Result<f32> {
-        let view = target.session().viewport;
-        let ruler = view.layout.ruler_height_px;
-        match self {
-            Self::Header(offset) => {
-                return Ok((x - offset)
-                    .clamp(120.0, (width * 0.48).max(120.0))
-                    .min(width - 1.0));
-            }
-            Self::Split(offset) if view.canvas_px.1 > ruler => {
-                let ratio = Viewport2D::clamp_split_ratio(
-                    (y - offset - ruler) / (view.canvas_px.1 - ruler),
-                );
-                target.mutate_viewport(|v| {
-                    if let ViewMode::Split { split_ratio, .. } = &mut v.mode {
-                        *split_ratio = ratio;
-                    }
-                })?;
-            }
-            Self::Split(_) => {}
-        }
-        Ok(view.layout.header_width_px)
+fn sash(ui: &Ui, id: &str, pos: [f32; 2], size: [f32; 2]) -> (bool, bool) {
+    if size.into_iter().any(|side| side <= 0.0) {
+        return (false, false);
     }
+    ui.set_cursor_screen_pos(pos);
+    ui.invisible_button(id, size);
+    (ui.is_item_hovered(), ui.is_item_activated())
 }
 
 // Reconcile externally supplied modes before playback, readout or input validates the viewport.
@@ -379,42 +357,57 @@ impl TimelineWidget {
             out.needs_redraw = true;
         }
         drop(transport);
-        toolbar.item(108.0);
         let mut readout = StackLabel::<64>::new();
+        let mode = ws.session().viewport.ruler_mode;
         format_playhead_readout(
             ws.doc().timebase(),
-            ws.session().viewport.ruler_mode,
-            ws.session().playback.playhead,
+            mode,
+            ws.playback().playhead,
             &mut readout,
         );
+        // Hosts can supply proportional digits. Reserve equal columns at the widest digit.
+        let digit_width = (b'0'..=b'9')
+            .map(|digit| {
+                let mut bytes = [0; 4];
+                ui.calc_text_size(&*char::from(digit).encode_utf8(&mut bytes))[0]
+            })
+            .fold(0.0, f32::max);
+        let advance = |ch: char, measured: f32| {
+            if ch.is_ascii_digit() {
+                digit_width
+            } else {
+                measured
+            }
+        };
+        let measure = |text: &str| {
+            text.chars()
+                .map(|ch| {
+                    let mut bytes = [0; 4];
+                    advance(ch, ui.calc_text_size(&*ch.encode_utf8(&mut bytes))[0])
+                })
+                .sum::<f32>()
+        };
+        let baseline = dopesheet::format::playhead_readout_baseline(mode);
+        let width = measure(baseline).max(measure(readout.as_str())) + 8.0;
+        toolbar.item(width);
         let [x, y] = ui.cursor_screen_pos();
         let height = ui.frame_height();
-        ui.dummy([108.0, height]);
+        ui.dummy([width, height]);
         ui.with_window_draw_list(|draw| {
-            let _clip = draw.push_clip_rect([x, y], [x + 108.0, y + height], true);
-            // Hosts can replace the default fixed-width font. Keep digit columns
-            // aligned to the right edge even with proportional numerals.
-            let digit_width = ui.calc_text_size("0")[0];
-            let mut right = x + 108.0;
+            let _clip = draw.push_clip_rect([x, y], [x + width, y + height], true);
+            let mut right = x + width - 4.0;
             let top = y + (height - ui.text_line_height()) * 0.5;
             for ch in readout.as_str().chars().rev() {
                 let mut bytes = [0; 4];
                 let glyph = ch.encode_utf8(&mut bytes);
                 let width = ui.calc_text_size(&*glyph)[0];
-                let advance = if ch.is_ascii_digit() {
-                    digit_width
-                } else {
-                    width
-                };
+                let advance = advance(ch, width);
                 right -= advance;
                 draw.add_text(
                     [right + (advance - width) * 0.5, top],
                     config.theme.playhead,
                     glyph,
                 );
-                if right < x {
-                    break;
-                }
             }
         });
         toolbar.item(50.0);
@@ -563,40 +556,86 @@ impl TimelineWidget {
             self.configured_width = Some(config.track_header_width);
             self.header_width = config.track_header_width;
         }
-        let mut headers = self
-            .header_width
-            .max(0.0)
-            .min((width - 1.0).min((width * 0.48).max(120.0)));
+        let mut headers = header_width(width, self.header_width);
         let origin = ui.cursor_screen_pos();
-        let view = &mut ws.session_mut().viewport;
-        view.canvas_px = (width - headers, height);
-        view.layout.header_width_px = headers;
+        let viewport = &mut ws.session_mut().viewport;
+        viewport.canvas_px = (width - headers, height);
+        viewport.layout.header_width_px = headers;
+        let split_top = split_sash_top(viewport);
         let [mx, my] = ui.mouse_pos();
         let (x, y) = (mx - origin[0], my - origin[1]);
-        let pressed = ui.is_mouse_clicked(MouseButton::Left);
-        if !ui.is_window_focused() || !ui.is_mouse_pos_valid() {
+        if !ui.is_window_focused() || !ui.is_mouse_pos_valid() || ws.captured_button().is_some() {
             self.resizing = None;
         }
-        let hovered = if ui.is_window_hovered()
-            && (0.0..=width).contains(&x)
-            && (0.0..=height).contains(&y)
-            && (pressed || (!ui.is_any_item_active() && ws.captured_button().is_none()))
-        {
-            Divider::hit(&ws.session().viewport, x, y)
-        } else {
-            None
-        };
-        if pressed && let Some(divider) = hovered {
-            self.input.cancel(ws, out)?;
-            self.resizing = Some(divider);
+        let mut hovered = None;
+        if ws.captured_button().is_none() && ui.drag_drop_payload().is_none() {
+            let half = SASH_HALF_WIDTH;
+            let header_left = if headers > 0.0 {
+                (headers - half).max(0.0)
+            } else {
+                0.0
+            };
+            let canvas_left = if headers > 0.0 {
+                (headers + half).min(width)
+            } else {
+                0.0
+            };
+            if headers > 0.0 {
+                let (over, active) = sash(
+                    ui,
+                    "##header-sash",
+                    [origin[0] + header_left, origin[1]],
+                    [canvas_left - header_left, height],
+                );
+                if over || active {
+                    hovered = Some(Divider::Header(x - headers));
+                }
+                if active && ui.is_window_focused() {
+                    self.resizing = hovered;
+                }
+            }
+            if let Some(top) = split_top {
+                let (over, active) = sash(
+                    ui,
+                    "##split-sash",
+                    [origin[0] + canvas_left, origin[1] + top - half],
+                    [width - canvas_left, half * 2.0],
+                );
+                if over || active {
+                    hovered = Some(Divider::Split(y - top));
+                }
+                if active && ui.is_window_focused() {
+                    self.resizing = hovered;
+                }
+            }
         }
         let divider = self.resizing.or(hovered);
-        if let Some(drag) = self.resizing {
-            headers = drag.drag(ws, x, y, width)?;
-            if matches!(drag, Divider::Header(_)) {
-                self.header_width = headers;
+        if !ui.is_mouse_clicked(MouseButton::Left)
+            && let Some(drag) = self.resizing
+        {
+            match drag {
+                Divider::Header(offset) => {
+                    let next = header_width(width, (x - offset).max(4.0));
+                    if next.to_bits() != headers.to_bits() {
+                        headers = next;
+                        self.header_width = next;
+                        out.needs_redraw = true;
+                    }
+                }
+                Divider::Split(offset) => {
+                    let ruler = ws.session().viewport.layout.ruler_height_px;
+                    if height > ruler {
+                        let ratio =
+                            Viewport2D::clamp_split_ratio((y - offset - ruler) / (height - ruler));
+                        self.split_ratio = Some(ratio);
+                        out.needs_redraw |= ws.mutate_viewport(|view| {
+                            if let ViewMode::Split { split_ratio, .. } = &mut view.mode {
+                                *split_ratio = ratio;
+                            }
+                        })?;
+                    }
+                }
             }
-            out.needs_redraw = true;
         }
         if !ui.is_mouse_down(MouseButton::Left) {
             self.resizing = None;
@@ -605,15 +644,29 @@ impl TimelineWidget {
         let viewport = &mut ws.session_mut().viewport;
         viewport.canvas_px = (width - headers, height);
         viewport.layout.header_width_px = headers;
-        ui.set_cursor_screen_pos(canvas_origin);
-        ui.invisible_button_options(
-            "##dopesheet-canvas",
-            [width - headers, height],
-            InvisibleButtonOptions::new().mouse_buttons(
-                InvisibleButtonMouseButtons::LEFT | InvisibleButtonMouseButtons::MIDDLE,
-            ),
-        );
-        out.canvas_hovered = divider.is_none() && ui.is_item_hovered();
+        let left = if headers > 0.0 {
+            (headers + SASH_HALF_WIDTH).min(width)
+        } else {
+            0.0
+        };
+        let buttons = InvisibleButtonOptions::new()
+            .mouse_buttons(InvisibleButtonMouseButtons::LEFT | InvisibleButtonMouseButtons::MIDDLE);
+        let canvas_item = |id, top: f32, bottom: f32| {
+            if left >= width || top >= bottom {
+                return false;
+            }
+            ui.set_cursor_screen_pos([origin[0] + left, origin[1] + top]);
+            ui.invisible_button_options(id, [width - left, bottom - top], buttons);
+            ui.is_item_hovered()
+        };
+        let canvas_hovered = if let Some(split) = split_sash_top(viewport) {
+            let above = canvas_item("##dopesheet-sheet-canvas", 0.0, split - SASH_HALF_WIDTH);
+            let below = canvas_item("##dopesheet-graph-canvas", split + SASH_HALF_WIDTH, height);
+            above || below
+        } else {
+            canvas_item("##dopesheet-canvas", 0.0, height)
+        };
+        out.canvas_hovered = divider.is_none() && canvas_hovered;
         self.input.update(ui, ws, canvas_origin, out)?;
         if out.canvas_hovered
             && ui.is_mouse_clicked(MouseButton::Right)
@@ -629,6 +682,9 @@ impl TimelineWidget {
             let [x, y] = ui.mouse_pos();
             let wheel = ui.io().mouse_wheel();
             if wheel != 0.
+                && ws.captured_button().is_none()
+                && self.resizing.is_none()
+                && ui.drag_drop_payload().is_none()
                 && ui.is_window_hovered()
                 && x >= origin[0]
                 && x < canvas_origin[0]
@@ -641,50 +697,22 @@ impl TimelineWidget {
             }
         }
         out.project(ws)?;
-        let row_action = ui.with_window_draw_list(|draw| {
-            let canvas = Canvas {
-                draw,
-                origin: canvas_origin,
-                theme: &config.theme,
-            };
-            canvas.render(
-                ui,
-                &ws.session().viewport,
-                ws.doc(),
-                ws.snapshot(),
-                config.payload_label,
-                painter,
-            );
-            if let Some(divider) = divider {
-                use dear_imgui_rs::MouseCursor;
-                match divider {
-                    Divider::Header(_) => {
-                        ui.set_mouse_cursor(Some(MouseCursor::ResizeEW));
-                        canvas.line([0.0, 0.0], [0.0, height], config.theme.snap, 1.0);
-                    }
-                    Divider::Split(_) => {
-                        ui.set_mouse_cursor(Some(MouseCursor::ResizeNS));
-                        if let Some((top, _)) = ws.session().viewport.pane_y_ranges().graph {
-                            canvas.line([0.0, top], [width - headers, top], config.theme.snap, 1.0);
-                        }
-                    }
-                }
-            }
-            if headers > 0.0 {
-                let action = track_headers(
+        let row_action = if headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
+            ui.with_window_draw_list(|draw| {
+                header_input(
                     ui,
-                    Canvas { origin, ..canvas },
+                    Canvas {
+                        draw,
+                        origin,
+                        theme: &config.theme,
+                    },
                     headers,
                     ws,
-                    ws.header_rows(),
-                );
-                ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
-                ui.dummy([0.0, 0.0]);
-                action
-            } else {
-                None
-            }
-        });
+                )
+            })
+        } else {
+            None
+        };
         let mut changed = false;
         if let Some(action) = row_action {
             let outcome = ws.execute_outliner_command(action)?;
@@ -699,6 +727,50 @@ impl TimelineWidget {
         if changed {
             out.project(ws)?;
             out.needs_redraw = true;
+        }
+        ui.with_window_draw_list(|draw| {
+            let canvas = Canvas {
+                draw,
+                origin: canvas_origin,
+                theme: &config.theme,
+            };
+            let viewport = &ws.session().viewport;
+            canvas.render(
+                ui,
+                viewport,
+                ws.doc(),
+                ws.snapshot(),
+                config.payload_label,
+                painter,
+            );
+            if headers > 0.0 {
+                track_headers(
+                    ui,
+                    Canvas { origin, ..canvas },
+                    headers,
+                    ws,
+                    ws.header_rows(),
+                );
+            }
+            if let Some(divider) = divider {
+                use dear_imgui_rs::MouseCursor;
+                match divider {
+                    Divider::Header(_) => {
+                        ui.set_mouse_cursor(Some(MouseCursor::ResizeEW));
+                        canvas.line([0.0, 0.0], [0.0, height], config.theme.snap, 1.0);
+                    }
+                    Divider::Split(_) => {
+                        ui.set_mouse_cursor(Some(MouseCursor::ResizeNS));
+                        if let Some((top, _)) = viewport.pane_y_ranges().graph {
+                            canvas.line([0.0, top], [width - headers, top], config.theme.snap, 1.0);
+                        }
+                    }
+                }
+            }
+        });
+        if headers > 0.0 {
+            ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
+            ui.dummy([0.0, 0.0]);
         }
         Ok(())
     }

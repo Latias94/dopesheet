@@ -1,10 +1,11 @@
-use dear_imgui_rs::{Key, MouseButton, MouseCursor, Ui};
-use dopesheet::DopesheetWorkspace;
+use dear_imgui_rs::{Id, Key, MouseButton, MouseCursor, PopupQueryFlags, Ui};
 use dopesheet::interaction::{
     CursorHint, Modifiers, PlayState, PointerButton, TimelineInput, TimelineKey,
 };
 use dopesheet::nle::PlanResult;
 use dopesheet::time::TickReal;
+use dopesheet::view::{ViewRevisions, Viewport2D};
+use dopesheet::{DocumentStamp, DopesheetWorkspace, LeaseId};
 
 use crate::TimelineWidgetOutput;
 use dopesheet::TimelineEditor;
@@ -14,14 +15,52 @@ const BUTTONS: [(MouseButton, PointerButton); 2] = [
     (MouseButton::Middle, PointerButton::Middle),
 ];
 
+fn mouse_binding(button: PointerButton) -> (MouseButton, PointerButton) {
+    let mouse = match button {
+        PointerButton::Primary => MouseButton::Left,
+        PointerButton::Middle => MouseButton::Middle,
+        PointerButton::Secondary => MouseButton::Right,
+    };
+    (mouse, button)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CanvasInput {
     grabbed: Option<(MouseButton, PointerButton)>,
     hovered: bool,
-    last_pointer_px: Option<(f32, f32)>,
-    last_modifiers: Modifiers,
+    hover_sample: Option<HoverSample>,
     last_cursor: Option<CursorHint>,
-    keyboard: bool,
+    keyboard: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HoverSample {
+    position: (f32, f32),
+    modifiers: Modifiers,
+    document: DocumentStamp,
+    preview: Option<(LeaseId, u64)>,
+    view: ViewRevisions,
+    viewport: Viewport2D,
+    header_rows: u64,
+}
+
+impl HoverSample {
+    fn new(ws: &TimelineEditor<'_>, position: (f32, f32), modifiers: Modifiers) -> Self {
+        Self {
+            position,
+            modifiers,
+            document: ws.doc().stamp(),
+            preview: ws.doc().active_preview_stamp(),
+            view: ws.session().revisions(),
+            viewport: ws.session().viewport,
+            header_rows: ws.header_rows_revision(),
+        }
+    }
+}
+
+// Storage belongs to the window, independent of the current widget's ID stack.
+fn keyboard_owner_key() -> Id {
+    Id::from(0x7d05_a321_u32)
 }
 
 impl CanvasInput {
@@ -36,9 +75,9 @@ impl CanvasInput {
     ) -> PlanResult<()> {
         self.grabbed = None;
         self.hovered = false;
-        self.last_pointer_px = None;
+        self.hover_sample = None;
         self.last_cursor = None;
-        self.keyboard = false;
+        self.keyboard = None;
         let cancelled = ws.cancel_gesture()?;
         out.needs_redraw |= cancelled.gesture.is_some();
         out.changes.selection_changed |= cancelled.selection_changed;
@@ -53,12 +92,13 @@ impl CanvasInput {
         origin: [f32; 2],
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
-        self.grabbed = self
-            .grabbed
-            .filter(|(_, button)| Some(*button) == ws.captured_button());
+        let canvas_id = ui.get_id("##dopesheet-canvas");
+        let owner_key = keyboard_owner_key();
+        self.grabbed = ws.captured_button().map(mouse_binding);
         let mouse_valid = ui.is_mouse_pos_valid();
         if !ui.is_window_focused() || (!mouse_valid && self.grabbed.is_some()) {
-            if self.keyboard || self.hovered || self.grabbed.is_some() {
+            self.clear_keyboard(ui, canvas_id);
+            if self.hovered || self.grabbed.is_some() {
                 if !ui.is_window_focused() {
                     out.accept(&ws.dispatch_input(TimelineInput::WindowBlur)?);
                 }
@@ -76,12 +116,22 @@ impl CanvasInput {
         };
         let [x, y] = ui.mouse_pos();
         let pointer_px = (x - origin[0], y - origin[1]);
+        let click = [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+            .into_iter()
+            .any(|button| ui.is_mouse_clicked(button));
+        if self.grabbed.is_some() || (click && hovered) {
+            self.keyboard = Some(canvas_id);
+            ui.with_current_state_storage(|mut storage| {
+                storage.set_int(owner_key, canvas_id.raw() as i32);
+            });
+        } else if click || self.keyboard != Some(canvas_id) {
+            self.clear_keyboard(ui, canvas_id);
+        }
         let mut pressed_here = false;
         for (mouse, button) in BUTTONS {
             if !ui.is_mouse_clicked(mouse) {
                 continue;
             }
-            self.keyboard = hovered;
             if hovered && self.grabbed.is_none() {
                 let outcome = ws.dispatch_input(TimelineInput::PointerDown {
                     button,
@@ -90,45 +140,19 @@ impl CanvasInput {
                 })?;
                 // The down event already delivered this frame's sampled position.
                 pressed_here = true;
-                self.last_pointer_px = None;
-                set_cursor(ui, outcome.cursor);
-                self.grabbed = outcome.captured_button.map(|captured| (mouse, captured));
-                out.accept(&outcome);
-            }
-        }
-        if !pressed_here && (hovered || self.grabbed.is_some() || self.hovered) {
-            let pointer_px = if hovered || self.grabbed.is_some() {
-                pointer_px
-            } else {
-                (-1.0, -1.0)
-            };
-            if self.last_pointer_px != Some(pointer_px)
-                || self.last_modifiers != modifiers
-                || self.grabbed.is_some()
-            {
-                let outcome = ws.dispatch_input(TimelineInput::PointerMove {
-                    pointer_px,
-                    modifiers,
-                })?;
-                self.last_pointer_px = Some(pointer_px);
-                self.last_modifiers = modifiers;
+                self.hover_sample = None;
                 self.last_cursor = Some(outcome.cursor);
+                self.grabbed = outcome.captured_button.map(mouse_binding);
                 out.accept(&outcome);
             }
-            if (hovered || self.grabbed.is_some())
-                && let Some(cursor) = self.last_cursor
-            {
-                set_cursor(ui, cursor);
-            }
         }
-        self.hovered = hovered;
         if let Some((_, button)) = self
             .grabbed
             .filter(|(mouse, _)| ui.is_mouse_released(*mouse))
         {
             self.grabbed = None;
             // Re-evaluate hover after releasing a drag, even at the same position.
-            self.last_pointer_px = None;
+            self.hover_sample = None;
             self.hovered = true;
             out.accept(&ws.dispatch_input(TimelineInput::PointerUp {
                 button,
@@ -148,13 +172,54 @@ impl CanvasInput {
                     .wheel_input(pointer_px, (-wheel.0 * 40., -wheel.1 * 40.), modifiers);
             out.accept(&ws.dispatch_input(input)?);
         }
-        if (hovered || self.keyboard)
+        let owner = self.keyboard == Some(canvas_id)
+            && ui.with_current_state_storage(|storage| {
+                storage.get_int(owner_key, 0) as u32 == canvas_id.raw()
+            });
+        if owner
             && !io.want_text_input()
+            && !ui.is_popup_open_with_flags("", PopupQueryFlags::ANY_POPUP)
             && (self.has_capture() || !ui.is_any_item_active())
         {
             self.shortcuts(ui, ws, modifiers, out)?;
+            if ui.is_key_pressed(Key::Escape) {
+                self.clear_keyboard(ui, canvas_id);
+            }
         }
+        if !pressed_here && (hovered || self.grabbed.is_some() || self.hovered) {
+            let position = if hovered || self.grabbed.is_some() {
+                pointer_px
+            } else {
+                (-1.0, -1.0)
+            };
+            let sample = HoverSample::new(ws, position, modifiers);
+            if self.hover_sample != Some(sample) || self.grabbed.is_some() {
+                let outcome = ws.dispatch_input(TimelineInput::PointerMove {
+                    pointer_px: position,
+                    modifiers,
+                })?;
+                self.hover_sample = Some(HoverSample::new(ws, position, modifiers));
+                self.last_cursor = Some(outcome.cursor);
+                out.accept(&outcome);
+            }
+        }
+        if (hovered || self.grabbed.is_some())
+            && let Some(cursor) = self.last_cursor
+        {
+            set_cursor(ui, cursor);
+        }
+        self.hovered = hovered;
         Ok(())
+    }
+
+    fn clear_keyboard(&mut self, ui: &Ui, canvas_id: Id) {
+        ui.with_current_state_storage(|mut storage| {
+            let key = keyboard_owner_key();
+            if storage.get_int(key, 0) as u32 == canvas_id.raw() {
+                storage.set_int(key, 0);
+            }
+        });
+        self.keyboard = None;
     }
 
     fn shortcuts(
@@ -204,7 +269,8 @@ impl CanvasInput {
                     modifiers,
                 })?);
                 if mapped == TimelineKey::Escape {
-                    self.grabbed = None;
+                    self.grabbed = ws.captured_button().map(mouse_binding);
+                    break;
                 }
             }
         }

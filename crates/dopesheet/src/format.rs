@@ -252,6 +252,53 @@ pub fn format_value_axis_label<const N: usize>(
 
 pub use format_value_axis_label as format_axis_value;
 
+/// Formats graph values at the precision of the grid step, using scientific
+/// notation when the decimal representation would be too long.
+pub fn format_axis_value_with_step<const N: usize>(
+    value: f64,
+    step: f64,
+    unit: Option<UnitTag>,
+    buf: &mut StackLabel<N>,
+) {
+    if !value.is_finite() || value == 0.0 || !step.is_finite() || step <= 0.0 {
+        format_axis_value(value, unit, buf);
+        return;
+    }
+    buf.clear();
+    let exponent = libm::floor(libm::log10(value.abs())) as i32;
+    let step_exponent = libm::floor(libm::log10(step) + 1e-10) as i32;
+    let decimals = (-step_exponent).max(0);
+    if decimals <= 9 && exponent + decimals <= 12 && exponent < 9 {
+        let decimals = decimals as usize;
+        let _ = write!(buf, "{value:.decimals$}");
+        if decimals > 0 {
+            while buf.as_str().ends_with('0') {
+                buf.len -= 1;
+            }
+            if buf.as_str().ends_with('.') {
+                buf.len -= 1;
+            }
+        }
+    } else {
+        let precision = (exponent - step_exponent).clamp(0, 16) as usize;
+        let _ = write!(buf, "{value:.precision$e}");
+    }
+    if let Some(unit) = unit.filter(|unit| *unit != UnitTag::Unitless) {
+        let _ = buf.write_char(' ');
+        format_unit_suffix(unit, buf);
+    }
+}
+
+/// A representative readout used to reserve space before transport moves.
+pub const fn playhead_readout_baseline(mode: RulerMode) -> &'static str {
+    match mode {
+        RulerMode::Seconds => "-00:00:00.000",
+        RulerMode::Frames => "-00000000",
+        RulerMode::Smpte { .. } => "-00:00:00:00",
+        RulerMode::Musical => "-0000:00.000",
+    }
+}
+
 /// Appends a unit abbreviation to the label.
 pub fn format_unit_suffix<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>) {
     let _ = match unit {
@@ -272,6 +319,28 @@ mod tests {
 
     use super::*;
     use crate::time::{FrameRate, TimeSigChange, TimeSigMap};
+
+    #[test]
+    fn axis_step_labels_keep_nearby_values_distinct_without_allocating() {
+        let mut label = StackLabel::<64>::new();
+        let mut next = StackLabel::<64>::new();
+        let allocation = allocation_counter::measure(|| {
+            for (value, expected) in [
+                (1.0001, "1.0001 m"),
+                (1.0002, "1.0002 m"),
+                (1.0003, "1.0003 m"),
+            ] {
+                format_axis_value_with_step(value, 0.0001, Some(UnitTag::Meters), &mut label);
+                assert_eq!(label.as_str(), expected);
+            }
+            for (value, step) in [(1e14, 0.03125), (1e-12, 1e-14)] {
+                format_axis_value_with_step(value, step, None, &mut label);
+                format_axis_value_with_step(value + step, step, None, &mut next);
+                assert_ne!(label.as_str(), next.as_str());
+            }
+        });
+        assert_eq!(allocation.bytes_total, 0);
+    }
 
     #[test]
     fn ruler_and_transport_labels_allocate_nothing() {

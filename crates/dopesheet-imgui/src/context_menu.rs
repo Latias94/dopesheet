@@ -15,7 +15,7 @@ use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_c
 use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
 use dopesheet::model::{TimelineDoc, TrackKind};
 use dopesheet::transaction::EditOutcome;
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, TrackId};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, Tick, TrackId};
 
 use dopesheet::TimelineEditor;
 
@@ -62,6 +62,7 @@ pub enum ContextMenuAction {
     PostExtrapolation(Extrapolation),
     Copy,
     PasteAtPlayhead,
+    PasteAtHit,
     /// Offsets by one document frame. A collision rejects the edit.
     Duplicate,
     /// Reflects selected times about the playhead.
@@ -76,17 +77,17 @@ pub enum ContextMenuAction {
     CleanRedundantKeys,
 }
 
-/// Per-widget context menu target and key clipboard.
+/// Per-widget context menu target.
 #[derive(Debug, Default)]
 pub struct ContextMenuState {
     locked: Option<LockedTarget>,
-    clipboard: Option<KeyClipboard>,
 }
 
 #[derive(Debug)]
 struct LockedTarget {
     stamp: DocumentStamp,
     target: HitTarget,
+    tick: Tick,
     item: MenuItem,
     keys: SelectionSet,
 }
@@ -136,9 +137,24 @@ impl ContextMenuState {
         } else {
             Vec::new()
         };
+        let tick = match target {
+            HitTarget::Key { keys, .. } => keys.tick,
+            HitTarget::TangentHandle { track, key, .. } => {
+                doc.curve_track(track)?
+                    .key(key)
+                    .ok_or(CoreError::InvalidHandle("key"))?
+                    .tick
+            }
+            _ => session
+                .viewport
+                .x_to_tick_real(f64::from(local_px.0))?
+                .round_tick()
+                .ok_or(CoreError::ArithmeticOverflow)?,
+        };
         self.locked = Some(LockedTarget {
             stamp: doc.stamp(),
             target,
+            tick,
             item,
             keys: SelectionSet {
                 keys,
@@ -158,7 +174,7 @@ impl ContextMenuState {
     }
 
     /// Dispatches an action through workspace history after validating the captured target.
-    /// Returns whether the document or selection changed. Copy updates the menu's clipboard.
+    /// Returns whether the document or selection changed. Copy updates the workspace clipboard.
     pub fn dispatch(
         &mut self,
         ws: &mut DopesheetWorkspace,
@@ -199,23 +215,25 @@ impl ContextMenuState {
                     return Err(CoreError::EditRejected("clipboard disabled"));
                 }
                 locked.validate_keys(doc)?;
-                self.clipboard = Some(plan_copy_keys(doc, keys)?);
+                let clipboard = plan_copy_keys(doc, keys)?;
+                view.set_clipboard(Some(clipboard));
                 return Ok(false);
             }
-            Action::PasteAtPlayhead => {
-                let clipboard = self
-                    .clipboard
-                    .as_ref()
+            Action::PasteAtPlayhead | Action::PasteAtHit => {
+                let clipboard = view
+                    .clipboard()
                     .ok_or(CoreError::EditRejected("key clipboard is empty"))?;
                 let track_mapping = locked.paste_mapping(doc, clipboard)?;
-                return view.paste_keys(
-                    clipboard,
-                    PasteOptions {
-                        time_mode: PasteTimeMode::AtPlayhead(playhead),
-                        track_mapping,
-                        ..PasteOptions::default()
-                    },
-                );
+                let tick = if action == Action::PasteAtHit {
+                    locked.tick
+                } else {
+                    playhead
+                };
+                return view.paste_from_clipboard(PasteOptions {
+                    time_mode: PasteTimeMode::AtPlayhead(tick),
+                    track_mapping,
+                    ..PasteOptions::default()
+                });
             }
             Action::Duplicate => {
                 locked.validate_keys(doc)?;
@@ -318,9 +336,8 @@ impl ContextMenuState {
                 return Ok(false);
             }
         };
-        let can_paste = self
-            .clipboard
-            .as_ref()
+        let can_paste = view
+            .clipboard()
             .is_some_and(|clipboard| locked.paste_mapping(doc, clipboard).is_ok());
         let scalar_keys = !locked.keys.keys.is_empty()
             && locked
@@ -559,9 +576,9 @@ fn menu(
             Action::Copy,
         ),
         (
-            "Paste (At Playhead)",
+            "Paste at hit",
             can_paste && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
-            Action::PasteAtPlayhead,
+            Action::PasteAtHit,
         ),
         ("Duplicate", has_keys, Action::Duplicate),
         ("Mirror Time", has_keys, Action::MirrorTime),

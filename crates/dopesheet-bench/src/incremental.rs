@@ -534,14 +534,47 @@ mod tests {
 
     #[test]
     fn curve_primitive_ranges_zero_alloc() {
+        use dopesheet::curve::{CurveModifier, Interpolation, TangentMode};
+        use dopesheet::view::VisibleCurveSegment;
+
+        const WIDTH: f32 = 128.0;
+        const TICKS: i64 = 1024;
         let mut doc = TimelineDoc::new(DocId(56));
-        for count in [5, 11, 23] {
-            doc.add_track(
-                None,
-                TrackKind::Curve(build_dense_curve_track(count, 4, Extrapolation::Hold)),
-            )
-            .unwrap();
-        }
+        let mut selection = Vec::new();
+        let tracks = [
+            // value, authored spans, modified, expected segments/polyline/M4/keys/handles
+            (-2.0, 4, false, [4, 0, 0, 0, 5, 2]),
+            (-1.0, 8, true, [1, 257, 0, 0, 9, 2]),
+            (0.0, 512, false, [0, 0, 1, 257, 1, 2]),
+            (1.0, 16, true, [1, 257, 0, 0, 17, 2]),
+            (2.0, 1024, false, [0, 0, 1, 257, 1, 2]),
+        ]
+        .map(|(value, spans, modified, expected)| {
+            let mut curve = CurveTrack::default();
+            let tangent = KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Free,
+                ..KeyTangent::default()
+            };
+            for i in 0..=spans {
+                curve
+                    .insert_key(CurveKey::new(Tick(i * TICKS / spans), value, tangent))
+                    .unwrap();
+            }
+            if modified {
+                curve
+                    .set_modifiers(vec![CurveModifier::Stepped {
+                        step_ticks: Tick(2),
+                        offset_ticks: Tick::ZERO,
+                        range: None,
+                    }])
+                    .unwrap();
+            }
+            let key = curve.dense_to_key()[spans as usize / 2];
+            let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+            selection.push((track, key));
+            (track, value, key, expected)
+        });
         let mut snapshot = TimelineViewSnapshot::default();
         for mode in [
             ViewMode::Split {
@@ -552,33 +585,98 @@ mod tests {
                 y_mode: YAxisMode::Raw,
             },
         ] {
-            let view = TimelineSession::new(
+            let mut view = TimelineSession::new(
                 SessionId(1),
                 Viewport2D {
                     mode,
-                    time_spanned: (5 * SEC) as f64,
-                    canvas_px: (1200., 600.),
+                    time_spanned: TICKS as f64,
+                    canvas_px: (WIDTH, 600.),
                     value_min: -3.,
                     value_max: 3.,
                     ..Default::default()
                 },
             );
+            view.selection.keys.clone_from(&selection);
             update_view_snapshot(&mut doc, &view, &mut snapshot).unwrap();
-            assert_eq!(snapshot.curve_count(), 3);
+            let axis = snapshot.value_axis(&view.viewport).unwrap();
+            assert_eq!(snapshot.curve_count(), tracks.len());
             assert_zero("indexed curve slices", || {
-                for i in 0..snapshot.curve_count() {
-                    let ranges = snapshot.curve_ranges(i).unwrap();
-                    assert_eq!(ranges.track_id, doc.root_tracks()[i]);
-                    assert!(!ranges.curve_segments.is_empty() && !ranges.graph_keys.is_empty());
-                    assert_eq!(
-                        snapshot.curve_segments_for(i).as_ptr_range(),
-                        snapshot.curve_segments[ranges.curve_segments.clone()].as_ptr_range()
-                    );
-                    assert_eq!(
-                        snapshot.graph_keys_for(i).as_ptr_range(),
-                        snapshot.graph_keys[ranges.graph_keys.clone()].as_ptr_range()
-                    );
+                let mut ends = [0; 6];
+                for (i, (track, value, selected, counts)) in tracks.into_iter().enumerate() {
+                    let entry = snapshot.curve_ranges(i).unwrap();
+                    assert_eq!(entry.track_id, track);
+                    assert_eq!(snapshot.curve_ranges_for_track(track), Some(entry));
+                    let bounds = [
+                        &entry.curve_segments,
+                        &entry.polyline_points,
+                        &entry.m4_strips,
+                        &entry.m4_points,
+                        &entry.graph_keys,
+                        &entry.tangent_handles,
+                    ];
+                    for ((end, range), count) in ends.iter_mut().zip(bounds).zip(counts) {
+                        assert_eq!(*range, *end..*end + count, "track {track:?}");
+                        *end += count;
+                    }
+                    let y = axis.value_to_y_f32(value);
+                    for segment in snapshot.curve_segments_for(i) {
+                        match *segment {
+                            VisibleCurveSegment::CubicBezier {
+                                track_id, p0, p3, ..
+                            } => {
+                                assert_eq!(track_id, track);
+                                assert_eq!([p0[1].to_bits(), p3[1].to_bits()], [y.to_bits(); 2]);
+                            }
+                            VisibleCurveSegment::Polyline {
+                                track_id,
+                                point_start,
+                                point_len,
+                                ..
+                            } => {
+                                assert_eq!(track_id, track);
+                                assert_eq!(
+                                    point_start..point_start + point_len,
+                                    entry.polyline_points
+                                );
+                            }
+                            _ => panic!("unexpected segment for {track:?}: {segment:?}"),
+                        }
+                    }
+                    for strip in snapshot.m4_strips_for(i) {
+                        assert_eq!(strip.track_id, track);
+                        assert_eq!(
+                            strip.point_start..strip.point_start + strip.point_len,
+                            entry.m4_points
+                        );
+                    }
+                    for points in [
+                        &snapshot.polyline_points[entry.polyline_points.clone()],
+                        &snapshot.m4_points[entry.m4_points.clone()],
+                    ] {
+                        assert!(points.iter().all(|point| point[1].to_bits() == y.to_bits()));
+                    }
+                    let curve = doc.curve_track(track).unwrap();
+                    for key in snapshot.graph_keys_for(i) {
+                        assert_eq!(key.track_id, track);
+                        assert_eq!(curve.key(key.key_id).unwrap().tick, key.tick);
+                        assert_eq!(key.value.to_bits(), value.to_bits());
+                    }
+                    for handle in snapshot.tangent_handles_for(i) {
+                        assert_eq!((handle.track_id, handle.key_id), (track, selected));
+                        assert_eq!(handle.knot_px[1].to_bits(), y.to_bits());
+                    }
                 }
+                assert_eq!(
+                    ends,
+                    [
+                        snapshot.curve_segments.len(),
+                        snapshot.polyline_points.len(),
+                        snapshot.m4_strips.len(),
+                        snapshot.m4_points.len(),
+                        snapshot.graph_keys.len(),
+                        snapshot.tangent_handles.len()
+                    ]
+                );
             });
         }
     }
@@ -703,8 +801,7 @@ mod tests {
         let key = curve.insert_key(original).unwrap();
         let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
         let mut workspace = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
-        let mut first_bytes = None;
-        for i in 1..=200 {
+        let edit = |workspace: &mut DopesheetWorkspace, i| {
             workspace
                 .apply_key_field_edit(
                     track,
@@ -715,14 +812,35 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(workspace.history().undo_len(), 1);
-            let bytes = workspace.history().total_bytes();
-            assert_eq!(bytes, *first_bytes.get_or_insert(bytes));
             assert_eq!(
                 workspace.doc().curve_track(track).unwrap().values(),
                 &[f64::from(i)]
             );
+        };
+        edit(&mut workspace, 1);
+        let bytes = workspace.history().total_bytes();
+        assert!(bytes <= 4096, "coalesced history retained {bytes} B");
+        // Warm history and the bounded publication log before measuring retained growth.
+        for i in 2..=200 {
+            edit(&mut workspace, i);
+            assert_eq!(workspace.history().total_bytes(), bytes);
         }
-        println!("coalesced history: {} B", first_bytes.unwrap());
+        let stats = allocation_counter::measure(|| {
+            for i in 201..=400 {
+                edit(&mut workspace, i);
+                assert_eq!(workspace.history().total_bytes(), bytes);
+            }
+        });
+        assert_eq!(stats.bytes_current, 0, "coalesced history grew: {stats:?}");
+        assert!(stats.bytes_max <= 4096, "coalesced history peak: {stats:?}");
+        assert!(
+            stats.bytes_total <= 200 * 4096,
+            "coalesced edits exceeded allocation budget: {stats:?}"
+        );
+        println!(
+            "coalesced history: {bytes} B retained, {} B peak across 200 edits",
+            stats.bytes_max
+        );
         workspace.undo().unwrap().unwrap();
         assert_eq!(workspace.history().undo_len(), 0);
         assert_eq!(

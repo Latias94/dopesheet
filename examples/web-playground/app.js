@@ -15,6 +15,7 @@ const maxImportBytes = 64 * 1024 * 1024;
 const tangentDash = [3, 3];
 const guideDash = [4, 3];
 const solid = [];
+const repeatingKeys = new Set(["ArrowLeft", "ArrowRight", "Equal", "NumpadAdd", "Minus", "NumpadSubtract"]);
 
 const layouts = {
   rows: Float32Array, row_data: Uint32Array, track_names: Uint8Array,
@@ -43,6 +44,9 @@ let dpr = 0;
 let playing = false;
 let dirty = true;
 let pointer = null;
+let capturedMask = 0;
+let lastPointer = null;
+let fullResyncRequired = true;
 let lastInstanceId;
 let lastStaticRev;
 let lastRowsRev;
@@ -331,50 +335,68 @@ function drawClips() {
 }
 
 function drawMarkers() {
-  const { markers, marker_data: info, marker_labels: labels } = buffers;
+  const { markers, marker_data: info, marker_labels: labels, rows, row_data: rowInfo } = buffers;
+  const rowOffsets = new Map();
+  for (let i = 0, r = 0; i < rows.length; i += rows.stride, r += rowInfo.stride) {
+    rowOffsets.set(rowInfo.data[r], i);
+  }
   for (let i = 0, m = 0; i < markers.length; i += markers.stride, m += info.stride) {
+    const row = rowOffsets.get(info.data[m]);
+    if (row === undefined) continue;
+    const rowTop = rows.data[row];
+    const rowHeight = rows.data[row + 1];
+    const center = rowTop + rowHeight * 0.5;
     const x0 = markers.data[i];
     const x1 = markers.data[i + 1];
-    const y = markers.data[i + 2] + 8;
     const token = info.data[m + 4] & 0xffffff;
-    const color = token ? `#${token.toString(16).padStart(6, "0")}` : "#b8a8f3";
+    const color = token ? "#" + token.toString(16).padStart(6, "0") : "#b8a8f3";
     const text = label(labels, info.data[m + 7], info.data[m + 8]);
+    context.save();
+    clipRect(0, rowTop, width, rowHeight);
     context.fillStyle = color;
     if (info.data[m + 6]) {
       const span = x1 - x0;
+      const band = Math.min(16, rowHeight);
+      const y = center - band * 0.5;
       context.globalAlpha = 0.16;
-      context.fillRect(x0, y, span, 16);
+      context.fillRect(x0, y, span, band);
       context.globalAlpha = 1;
       context.fillRect(x0, y, span, 1);
-      context.fillRect(x0, y, 2, 16);
-      context.fillRect(x1 - 1, y, 1, 16);
-      if (span < 13) continue;
-      context.font = `11px ${sans}`;
-      context.textBaseline = "middle";
-      context.fillText(text, x0 + 6, y + 8, span - 12);
+      context.fillRect(x0, y, 2, band);
+      context.fillRect(x1 - 1, y, 1, band);
+      if (span >= 13) {
+        context.fillStyle = "#eef1f9";
+        context.font = "11px " + sans;
+        context.textBaseline = "middle";
+        context.fillText(text, x0 + 6, center, span - 12);
+      }
     } else {
+      const flag = Math.min(13, rowHeight);
+      const y = center - flag * 0.5;
       context.beginPath();
       context.moveTo(x0 - 4, y);
       context.lineTo(x0 + 4, y);
-      context.lineTo(x0 + 4, y + 8);
-      context.lineTo(x0, y + 13);
-      context.lineTo(x0 - 4, y + 8);
+      context.lineTo(x0 + 4, y + flag * 0.6);
+      context.lineTo(x0, y + flag);
+      context.lineTo(x0 - 4, y + flag * 0.6);
       context.closePath();
       context.fill();
       const next = i + markers.stride;
-      const labelEnd = next < markers.length && markers.data[next + 2] === markers.data[i + 2]
+      const labelEnd = next < markers.length && info.data[m + info.stride] === info.data[m]
         ? markers.data[next] - 6 : width;
       const labelWidth = labelEnd - x0 - 8;
       if (labelWidth > 23) {
-        context.font = `11px ${sans}`;
+        context.font = "11px " + sans;
         context.textBaseline = "middle";
-        context.fillText(text, x0 + 8, y + 6, labelWidth);
+        context.fillText(text, x0 + 8, center, labelWidth);
       }
     }
     if (info.data[m + 5]) {
       context.fillStyle = "#f8e6fa";
-      context.fillRect(x0 - 2, y + 18, Math.max(4, x1 - x0), 1);
+      const y = Math.min(rowTop + rowHeight - 1, center + 10);
+      context.fillRect(x0 - 2, y, Math.max(4, x1 - x0), 1);
     }
+    context.restore();
   }
 }
 
@@ -454,22 +476,71 @@ function drawValueGrid(ticks) {
   }
 }
 
+function formatAxisValue(value, step) {
+  if (!Number.isFinite(value)) return "--";
+  if (value === 0) return "0";
+  const exponent = Math.floor(Math.log10(Math.abs(value)));
+  const stepExponent = step > 0 && Number.isFinite(step) ? Math.floor(Math.log10(step)) : exponent - 2;
+  const decimals = Math.max(0, -stepExponent);
+  if (decimals <= 9 && exponent + decimals <= 12 && exponent < 9) {
+    const fixed = value.toFixed(decimals);
+    return decimals ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
+  }
+  return value.toExponential(Math.max(0, Math.min(16, exponent - stepExponent)));
+}
+
 function drawValueLabels(ticks, top) {
-  context.font = `10px ${mono}`;
   context.textBaseline = "middle";
-  for (let i = 0; i < ticks.length; i += 4) {
-    const y = Math.floor(ticks[i + 1]) + 0.5;
-    const zero = ticks[i + 3];
-    if (y < top + 27 || y > height - 8) continue;
-    const text = zero ? "0" : Number(ticks[i].toPrecision(12)).toString();
+  context.font = "600 11px " + sans;
+  function badge(text, right) {
+    const metrics = context.measureText(text);
+    const w = metrics.width + 12;
+    const h = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent + 6;
+    return { text, x: right ? Math.max(0, width - w - 8) : 9, y: top + 8, w, h };
+  }
+  const axis = badge("VALUE AXIS", true);
+  const title = badge("GRAPH EDITOR", false);
+  const badges = title.x + title.w + 6 <= axis.x ? [title, axis] : [axis];
+  for (const { text, x, y, w, h } of badges) {
+    context.fillStyle = "#262c3a";
+    context.fillRect(x, y, w, h);
+    context.fillStyle = "#bfc7da";
+    context.fillText(text, x + 6, y + h * 0.5);
+  }
+
+  context.font = "10px " + mono;
+  const min = studio.graph_value_min();
+  const max = studio.graph_value_max();
+  const step = ticks.length >= 8 ? ticks[4] - ticks[0] : max - min;
+  function drawLabel(value, y, zero, labelStep) {
+    const text = formatAxisValue(value, labelStep);
+    const metrics = context.measureText(text);
+    const h = metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent + 2;
+    const x = 5;
+    const w = metrics.width + 8;
+    const y0 = y - h * 0.5;
+    if (x + w > width || y0 < top || y0 + h > height
+        || badges.some(b => x < b.x + b.w && x + w > b.x && y0 < b.y + b.h && y0 + h > b.y)) return false;
     context.fillStyle = "#161922";
-    context.fillRect(5, y - 6, context.measureText(text).width + 8, 12);
+    context.fillRect(x, y0, w, h);
     context.fillStyle = zero ? "#d4dbef" : "#a8b0c2";
     context.fillText(text, 9, y);
+    return true;
   }
-  context.font = `600 11px ${sans}`;
-  context.fillStyle = "#bfc7da";
-  context.fillText("Graph Editor", 10, top + 15);
+  let drawn = false;
+  for (let i = 0; i < ticks.length; i += 4) {
+    drawn = drawLabel(ticks[i], ticks[i + 1], ticks[i + 3], step) || drawn;
+  }
+  if (!drawn) {
+    const y = (top + height) * 0.5;
+    const middle = min * 0.5 + max * 0.5;
+    if (drawLabel(middle, y, middle === 0, step / 10)) {
+      context.strokeStyle = "#2a2e3a";
+      // Keep the grid line clear of the label at the left.
+      const text = formatAxisValue(middle, step / 10);
+      strokeLine(13 + context.measureText(text).width, y, width, y);
+    }
+  }
 }
 
 function drawGraphKeys() {
@@ -583,9 +654,12 @@ function drawStatic() {
   staticContext.drawImage(canvas, 0, 0);
 }
 
-function renderSnapshot(force) {
-  const stats = mutate(() => force ? studio.rebuild_snapshot() : studio.update_snapshot());
+function renderSnapshot() {
+  const force = fullResyncRequired;
+  let stats;
   try {
+    if (force) for (const buf of bufferList) buf.length = 0;
+    stats = mutate(() => force ? studio.rebuild_snapshot() : studio.update_snapshot());
     syncBuffers();
     const instance = studio.snapshot_instance_id();
     const fresh = force || instance !== lastInstanceId;
@@ -609,8 +683,13 @@ function renderSnapshot(force) {
     lastRowsRev = rows;
     lastOverlayRev = overlay;
     lastPlayheadRev = playhead;
+    fullResyncRequired = false;
+    if (force) status();
+  } catch (error) {
+    fullResyncRequired = true;
+    throw error;
   } finally {
-    stats.free();
+    stats?.free();
   }
 }
 
@@ -707,6 +786,7 @@ function mutate(action, pointerId) {
       try {
         canvas.setPointerCapture(pointerId);
         pointer = pointerId;
+        capturedMask = studio.captured_button_code() === 0 ? 1 : 4;
       } catch (error) {
         // The browser can retire a pointer before capture is established.
         studio.cancel_interaction();
@@ -715,6 +795,7 @@ function mutate(action, pointerId) {
     } else if (effect === 2 && pointer !== null) {
       const released = pointer;
       pointer = null;
+      capturedMask = 0;
       if (canvas.hasPointerCapture(released)) canvas.releasePointerCapture(released);
       canvas.style.cursor = studio.cursor();
     }
@@ -754,15 +835,9 @@ function frame(now) {
   try {
     if (dpr !== window.devicePixelRatio) resize();
     if (playing && lastFrame) mutate(() => studio.step_playback(Math.min(Math.max(0, (now - lastFrame) / 1000), 0.1)));
-    if (dirty || playing) {
-      try {
-        renderSnapshot(false);
-      } catch {
-        // A failed projection or partial transfer invalidates retained arrays.
-        lastInstanceId = undefined;
-        for (const buf of bufferList) buf.length = 0;
-        renderSnapshot(true);
-      }
+    if (dirty || playing || fullResyncRequired) {
+      if (pointer === null && lastPointer) sampleHover(lastPointer);
+      renderSnapshot();
       dirty = false;
     }
   } catch (error) {
@@ -789,7 +864,39 @@ function wheelFactor(event) {
   return event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1;
 }
 
+function rememberPointer(event) {
+  lastPointer = {
+    clientX: event.clientX, clientY: event.clientY,
+    shift: event.shiftKey, ctrl: control(event), alt: event.altKey,
+  };
+  return lastPointer;
+}
+
+function canvasPoint(sample) {
+  const rect = canvas.getBoundingClientRect();
+  return [sample.clientX - rect.left, sample.clientY - rect.top];
+}
+
+function sampleHover(sample) {
+  const [x, y] = canvasPoint(sample);
+  if (x < 0 || x >= width || y < 0 || y >= height) {
+    cancelPointer();
+    return false;
+  }
+  const changed = mutate(() => studio.pointer_move(x, y, sample.shift, sample.ctrl, sample.alt));
+  canvas.style.cursor = studio.cursor();
+  return changed;
+}
+
+function finishPointer(sample) {
+  const [x, y] = canvasPoint(sample);
+  const button = studio.captured_button_code();
+  perform(() => studio.pointer_up(x, y, button, sample.shift, sample.ctrl, sample.alt));
+  canvas.style.cursor = studio.cursor();
+}
+
 function cancelPointer() {
+  lastPointer = null;
   try {
     dirty = mutate(() => studio.cancel_interaction()) || dirty;
     canvas.style.cursor = "default";
@@ -804,30 +911,38 @@ function bindCanvas() {
     if (pointer !== null || (event.button !== 0 && event.button !== 1)) return;
     event.preventDefault();
     canvas.focus({ preventScroll: true });
-    const rect = canvas.getBoundingClientRect();
+    const sample = rememberPointer(event);
+    const [x, y] = canvasPoint(sample);
     perform(() => {
-      studio.pointer_down(event.clientX - rect.left, event.clientY - rect.top, event.button, event.shiftKey, control(event), event.altKey);
+      studio.pointer_down(x, y, event.button, sample.shift, sample.ctrl, sample.alt);
       canvas.style.cursor = studio.cursor();
     }, event.pointerId);
   });
   canvas.addEventListener("pointermove", (event) => {
     if (pointer !== null && pointer !== event.pointerId) return;
-    const rect = canvas.getBoundingClientRect();
+    const sample = rememberPointer(event);
+    if (pointer === event.pointerId && (event.buttons & capturedMask) === 0) {
+      // Pointer Events reports intermediate chord changes as moves.
+      finishPointer(sample);
+      return;
+    }
     try {
-      dirty = mutate(() => studio.pointer_move(event.clientX - rect.left, event.clientY - rect.top, event.shiftKey, control(event), event.altKey), event.pointerId) || dirty;
-      canvas.style.cursor = studio.cursor();
+      if (pointer === null) {
+        dirty = sampleHover(sample) || dirty;
+      } else {
+        const [x, y] = canvasPoint(sample);
+        dirty = mutate(() => studio.pointer_move(x, y, sample.shift, sample.ctrl, sample.alt)) || dirty;
+        canvas.style.cursor = studio.cursor();
+      }
     } catch (error) {
       cancelPointer();
       status(error);
     }
   });
   canvas.addEventListener("pointerup", (event) => {
-    if (pointer !== event.pointerId || studio.captured_button_code() !== event.button) return;
-    const rect = canvas.getBoundingClientRect();
-    perform(() => {
-      studio.pointer_up(event.clientX - rect.left, event.clientY - rect.top, event.button, event.shiftKey, control(event), event.altKey);
-      canvas.style.cursor = studio.cursor();
-    });
+    if (pointer === event.pointerId && (event.buttons & capturedMask) === 0) {
+      finishPointer(rememberPointer(event));
+    }
   });
   canvas.addEventListener("pointerleave", () => {
     if (pointer === null) cancelPointer();
@@ -839,14 +954,16 @@ function bindCanvas() {
   }
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
-    const rect = canvas.getBoundingClientRect();
+    const sample = rememberPointer(event);
+    const [x, y] = canvasPoint(sample);
     const factor = wheelFactor(event);
-    perform(() => studio.wheel(event.clientX - rect.left, event.clientY - rect.top, event.deltaX * factor, event.deltaY * factor, event.shiftKey, control(event), event.altKey));
+    perform(() => studio.wheel(x, y, event.deltaX * factor, event.deltaY * factor, sample.shift, sample.ctrl, sample.alt));
   }, { passive: false });
   window.addEventListener("blur", cancelPointer);
   window.addEventListener("keydown", (event) => {
     if (event.target.matches?.("input, select, textarea, [contenteditable]")) return;
-    if (event.code === "Space" && (event.repeat || event.target.matches?.("button"))) return;
+    if (event.repeat && !repeatingKeys.has(event.code)) return;
+    if (event.code === "Space" && event.target.matches?.("button")) return;
     if (event.code === "Escape" && pointer !== null) {
       cancelPointer();
       event.preventDefault();

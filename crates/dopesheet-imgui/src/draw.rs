@@ -12,7 +12,9 @@ use dopesheet::view::{
 
 use crate::theme::alpha;
 use crate::{StackLabel, TimelineTheme};
-use dopesheet::format::{format_axis_value, format_grid_label, format_unit_suffix as append_unit};
+use dopesheet::format::{
+    format_axis_value_with_step, format_grid_label, format_unit_suffix as append_unit,
+};
 
 pub(crate) type PayloadLabel = fn(PayloadId) -> Option<&'static str>;
 
@@ -180,11 +182,10 @@ impl Canvas<'_, '_> {
             self.curves(snapshot);
             self.graph_controls(snapshot);
             if let Some(axis) = axis {
-                self.axis_labels(ui, w, axis, snapshot);
+                self.axis_labels(ui, w, axis, snapshot, panes.dopesheet.is_some());
             }
             if panes.dopesheet.is_some() {
                 self.line([0.0, top], [w, top], self.theme.border, 1.0);
-                self.badge(ui, [10.0, top + 8.0], "GRAPH EDITOR");
             }
         }
         self.overlays(viewport, snapshot);
@@ -489,44 +490,61 @@ impl Canvas<'_, '_> {
                 );
             }
         }
-        for marker in &snapshot.markers {
-            let top = marker.row_y + 5.0;
-            let color = if marker.selected {
-                theme.playhead
-            } else {
-                theme.marker
-            };
-            let bottom = marker.row_y + (viewport.layout.row_height_px - 5.0).max(5.0);
-            if marker.x1 > marker.x0 {
-                self.fill(
-                    [marker.x0, top],
-                    [marker.x1, bottom],
-                    alpha(color, 0.16),
-                    3.0,
-                );
-                self.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
-                self.line(
-                    [marker.x1, top],
-                    [marker.x1, bottom],
-                    alpha(color, 0.60),
-                    1.0,
-                );
+        for (index, row) in snapshot.visible_rows.iter().enumerate() {
+            let markers = snapshot.row_markers(index);
+            if markers.is_empty() {
+                continue;
             }
-            self.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
-            self.draw
-                .add_triangle(
-                    self.point([marker.x0, top]),
-                    self.point([marker.x0 + 6.0, top]),
-                    self.point([marker.x0, top + 6.0]),
-                    color,
-                )
-                .filled(true)
-                .build();
-            if let Some(marker_doc) = doc.marker(marker.marker_id) {
-                let label = payload_label
-                    .and_then(|resolve| resolve(marker.payload))
-                    .unwrap_or(&marker_doc.label);
-                self.text([marker.x0 + 10.0, top + 2.0], color, label);
+            let center = row.row_y_px + row.height_px * 0.5;
+            let half = (row.height_px * 0.5 - 1.0).max(0.0);
+            let (top, bottom) = (center - half, center + half);
+            let _row_clip = self.draw.push_clip_rect(
+                self.point([0.0, row.row_y_px]),
+                self.point([viewport.canvas_px.0, row.row_y_px + row.height_px]),
+                true,
+            );
+            for marker in markers {
+                let color = if marker.selected {
+                    theme.playhead
+                } else {
+                    theme.marker
+                };
+                if marker.x1 > marker.x0 {
+                    self.fill(
+                        [marker.x0, top],
+                        [marker.x1, bottom],
+                        alpha(color, 0.16),
+                        3.0,
+                    );
+                    self.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
+                    self.line(
+                        [marker.x1, top],
+                        [marker.x1, bottom],
+                        alpha(color, 0.60),
+                        1.0,
+                    );
+                }
+                self.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
+                let flag = 6.0_f32.min(bottom - top);
+                self.draw
+                    .add_triangle(
+                        self.point([marker.x0, top]),
+                        self.point([marker.x0 + flag, top]),
+                        self.point([marker.x0, top + flag]),
+                        color,
+                    )
+                    .filled(true)
+                    .build();
+                if let Some(marker_doc) = doc.marker(marker.marker_id) {
+                    let label = payload_label
+                        .and_then(|resolve| resolve(marker.payload))
+                        .unwrap_or(&marker_doc.label);
+                    self.text(
+                        [marker.x0 + 10.0, center - ui.text_line_height() * 0.5],
+                        theme.text,
+                        label,
+                    );
+                }
             }
         }
     }
@@ -691,6 +709,7 @@ impl Canvas<'_, '_> {
         w: f32,
         values: dopesheet::view::ValueAxis,
         snapshot: &TimelineViewSnapshot,
+        split: bool,
     ) {
         let (top, bottom) = (values.top_px() as f32, values.bottom_px() as f32);
         let mut label = StackLabel::<64>::new();
@@ -700,41 +719,76 @@ impl Canvas<'_, '_> {
         } else if let Some(unit) = axis.unit {
             append_unit(unit, &mut label);
         }
-        let text_height = ui.text_line_height();
-        if !label.as_str().is_empty() {
-            self.badge(
-                ui,
-                [w - ui.calc_text_size(label.as_str())[0] - 22.0, top + 8.0],
-                label.as_str(),
-            );
-        }
-        for tick in values.ticks_iter(56.0) {
-            let y = tick.y_px;
-            if y < top + text_height + 14.0 || y > bottom - text_height * 0.5 {
-                continue;
+        let badge = if label.as_str().is_empty() {
+            "VALUE AXIS"
+        } else {
+            label.as_str()
+        };
+        let [badge_width, badge_height] = ui.calc_text_size(badge);
+        let badge_x = (w - badge_width - 20.0).max(0.0);
+        let badge_min = [badge_x, top + 8.0];
+        let badge_max = [
+            badge_x + badge_width + 12.0,
+            badge_min[1] + badge_height + 6.0,
+        ];
+        self.badge(badge_min, badge_max, badge);
+        let mut title_rect = None;
+        if split {
+            let title = "GRAPH EDITOR";
+            let [width, height] = ui.calc_text_size(title);
+            let min = [9.0, badge_min[1]];
+            let max = [min[0] + width + 12.0, min[1] + height + 6.0];
+            if max[0] + 6.0 <= badge_x {
+                self.badge(min, max, title);
+                title_rect = Some((min, max));
             }
-            format_axis_value(tick.value, None, &mut label);
-            let text_w = ui.calc_text_size(label.as_str())[0];
-            self.fill(
-                [w - text_w - 17.0, y - text_height * 0.5 - 1.0],
-                [w - 6.0, y + text_height * 0.5 + 1.0],
-                alpha(self.theme.canvas, 0.88),
-                3.0,
-            );
-            self.text(
-                [w - text_w - 11.0, y - text_height * 0.5],
-                self.theme.muted_text,
-                &label,
-            );
+        }
+        let ticks = values.ticks_iter(56.0);
+        let mut sample = ticks.clone();
+        let step = sample.next().zip(sample.next()).map_or_else(
+            || values.max_value() - values.min_value(),
+            |(first, next)| next.value - first.value,
+        );
+        let mut draw_label = |value, y, step| {
+            format_axis_value_with_step(value, step, None, &mut label);
+            let [width, height] = ui.calc_text_size(label.as_str());
+            for x in [w - width - 10.0, 9.0] {
+                let pos = [x, y - height * 0.5];
+                let min = [x - 4.0, pos[1] - 1.0];
+                let max = [x + width + 4.0, pos[1] + height + 1.0];
+                let intersects = |a: [f32; 2], b: [f32; 2]| {
+                    min[0] <= b[0] && max[0] >= a[0] && min[1] <= b[1] && max[1] >= a[1]
+                };
+                if min[0] >= 0.0
+                    && max[0] <= w
+                    && min[1] >= top
+                    && max[1] <= bottom
+                    && !intersects(badge_min, badge_max)
+                    && !title_rect.is_some_and(|(a, b)| intersects(a, b))
+                {
+                    self.fill(min, max, alpha(self.theme.canvas, 0.88), 3.0);
+                    self.text(pos, self.theme.muted_text, &label);
+                    return true;
+                }
+            }
+            false
+        };
+        let mut drawn = false;
+        for tick in ticks {
+            drawn |= draw_label(tick.value, tick.y_px, step);
+        }
+        if !drawn {
+            let mid = values.min_value().midpoint(values.max_value());
+            let y = top.midpoint(bottom);
+            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.26), 1.0);
+            draw_label(mid, y, step * 0.1);
         }
     }
 
-    fn badge(self, ui: &Ui, p: [f32; 2], text: &str) {
-        let [w, h] = ui.calc_text_size(text);
-        let end = [p[0] + w + 12.0, p[1] + h + 6.0];
-        self.fill(p, end, self.theme.header, 4.0);
-        self.outline(p, end, self.theme.border, 4.0);
-        self.text([p[0] + 6.0, p[1] + 3.0], self.theme.muted_text, text);
+    fn badge(self, min: [f32; 2], max: [f32; 2], text: &str) {
+        self.fill(min, max, self.theme.header, 4.0);
+        self.outline(min, max, self.theme.border, 4.0);
+        self.text([min[0] + 6.0, min[1] + 3.0], self.theme.muted_text, text);
     }
 
     fn overlays(self, viewport: &Viewport2D, snapshot: &TimelineViewSnapshot) {

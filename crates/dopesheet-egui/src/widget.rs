@@ -13,7 +13,7 @@ use dopesheet::nle::PlanResult;
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::view::Viewport2D;
 
-use dopesheet::view::{ViewMode, VisibleTrackRow, YAxisMode};
+use dopesheet::view::{ViewMode, ViewRevisions, VisibleTrackRow, YAxisMode};
 use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, TickRange, TickReal, TrackId};
 use egui::{
     ComboBox, CursorIcon, Event, Id, Key, MouseWheelUnit, Pos2, Rect, Response, Sense, Ui, Vec2,
@@ -82,13 +82,11 @@ impl TimelineWidgetOutput {
         target: &mut TimelineEditor<'_>,
         start: Option<dopesheet::interaction::PointerButton>,
     ) {
-        use dopesheet::CaptureEffect;
-        let pending = target.take_pending_capture_release();
+        // The start button includes a release queued before this frame. Any
+        // release queued since then belongs to the transition below.
+        target.take_pending_capture_release();
         self.captured_button = target.captured_button();
-        self.capture = match (pending, self.captured_button) {
-            (CaptureEffect::Release(button), None) => CaptureEffect::Release(button),
-            (_, end) => CaptureEffect::from_transition(start, end),
-        };
+        self.capture = dopesheet::CaptureEffect::from_transition(start, self.captured_button);
     }
 
     fn project(&mut self, editor: &mut TimelineEditor<'_>) -> Result<()> {
@@ -125,8 +123,7 @@ pub struct TimelineWidget {
     context_menu: ContextMenuState,
     grabbed: Option<egui::PointerButton>,
     hovered: bool,
-    last_pointer_px: Option<(f32, f32)>,
-    last_modifiers: Modifiers,
+    hover_sample: Option<HoverSample>,
     last_cursor: Option<CursorIcon>,
     last_frame: Option<u64>,
     last_input_frame: Option<u64>,
@@ -137,6 +134,38 @@ pub struct TimelineWidget {
     resizing: Option<Divider>,
     filter_scratch: dopesheet::view::TrackFilter,
     row_drag: Option<RowDrag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HoverSample {
+    pointer_px: (f32, f32),
+    modifiers: Modifiers,
+    document: DocumentStamp,
+    preview: Option<(dopesheet::LeaseId, u64)>,
+    view: ViewRevisions,
+    viewport: Viewport2D,
+    header_rows: u64,
+}
+
+impl HoverSample {
+    fn new(target: &TimelineEditor<'_>, pointer_px: (f32, f32), modifiers: Modifiers) -> Self {
+        Self {
+            pointer_px,
+            modifiers,
+            document: target.doc().stamp(),
+            preview: target.doc().active_preview_stamp(),
+            view: target.session().revisions(),
+            viewport: target.session().viewport,
+            header_rows: target.header_rows_revision(),
+        }
+    }
+}
+
+fn header_width(width: f32, preferred: f32) -> f32 {
+    let canvas_min = if width >= 120.0 { 64.0 } else { width * 0.5 };
+    preferred
+        .max(0.0)
+        .min((width - canvas_min).min((width * 0.48).max(120.0)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,36 +188,6 @@ impl Divider {
             }
         }
         None
-    }
-
-    fn drag(
-        self,
-        target: &mut TimelineEditor<'_>,
-        x: f32,
-        y: f32,
-        width: f32,
-    ) -> dopesheet::Result<f32> {
-        let view = target.session().viewport;
-        let ruler = view.layout.ruler_height_px;
-        match self {
-            Self::Header(offset) => {
-                return Ok((x - offset)
-                    .clamp(120.0, (width * 0.48).max(120.0))
-                    .min(width - 1.0));
-            }
-            Self::Split(offset) if view.canvas_px.1 > ruler => {
-                let ratio = Viewport2D::clamp_split_ratio(
-                    (y - offset - ruler) / (view.canvas_px.1 - ruler),
-                );
-                target.mutate_viewport(|v| {
-                    if let ViewMode::Split { split_ratio, .. } = &mut v.mode {
-                        *split_ratio = ratio;
-                    }
-                })?;
-            }
-            Self::Split(_) => {}
-        }
-        Ok(view.layout.header_width_px)
     }
 }
 
@@ -286,7 +285,7 @@ impl TimelineWidget {
     fn cancel_target(&mut self, target: &mut TimelineEditor<'_>) -> PlanResult<()> {
         self.grabbed = None;
         self.hovered = false;
-        self.last_pointer_px = None;
+        self.hover_sample = None;
         self.last_cursor = None;
         self.row_drag = None;
         self.resizing = None;
@@ -309,7 +308,7 @@ impl TimelineWidget {
             let old = target.session().viewport;
             let playback = target.playback();
             let preview = target.doc().active_preview_stamp();
-            let frame = frame_id(ui);
+            let frame = ui.ctx().cumulative_frame_nr();
             let new_frame = self.last_frame != Some(frame);
             let mut out = if new_frame {
                 self.last_frame = Some(frame);
@@ -402,21 +401,29 @@ impl TimelineWidget {
                 out.needs_redraw = true;
             }
             let mut readout = StackLabel::<64>::new();
+            let mode = target.session().viewport.ruler_mode;
             format_playhead_readout(
                 target.doc().timebase(),
-                target.session().viewport.ruler_mode,
-                target.session().playback.playhead,
+                mode,
+                target.playback().playhead,
                 &mut readout,
             );
-            let (cell, _) =
-                ui.allocate_exact_size(vec2(108.0, ui.spacing().interact_size.y), Sense::hover());
-            ui.painter().with_clip_rect(cell).text(
-                cell.right_center(),
-                egui::Align2::RIGHT_CENTER,
-                readout.as_str(),
-                egui::FontId::monospace(13.0),
-                self.config.theme.playhead,
-            );
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let color = self.config.theme.playhead;
+            let baseline = dopesheet::format::playhead_readout_baseline(mode);
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(readout.as_str().to_owned(), font.clone(), color);
+            let baseline_width = ui
+                .painter()
+                .layout_no_wrap(baseline.to_owned(), font, color)
+                .size()
+                .x;
+            let width = baseline_width.max(galley.size().x) + 8.0;
+            let height = ui.spacing().interact_size.y.max(galley.size().y);
+            let (cell, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            let pos = cell.right_center() - vec2(galley.size().x + 4.0, galley.size().y * 0.5);
+            ui.painter().with_clip_rect(cell).galley(pos, galley, color);
             ui.separator();
             for undo in [true, false] {
                 let label = if undo {
@@ -661,13 +668,10 @@ impl TimelineWidget {
         };
         let size = vec2(dimension(size.x), dimension(size.y));
         let (full_rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let mut header_width = self
-            .config
-            .track_header_width
-            .clamp(0.0, (size.x - 1.0).min((size.x * 0.48).max(120.0)));
+        let mut headers = header_width(size.x, self.config.track_header_width);
         let view = &mut target.session_mut().viewport;
-        view.canvas_px = (size.x - header_width, size.y);
-        view.layout.header_width_px = header_width;
+        view.canvas_px = (size.x - headers, size.y);
+        view.layout.header_width_px = headers;
         let (pointer, pressed, down, focused) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
@@ -677,6 +681,7 @@ impl TimelineWidget {
             )
         });
         let local = pointer.map(|p| p - full_rect.min);
+        let first_input = self.last_input_frame != Some(ui.ctx().cumulative_frame_nr());
         if !focused || !ui.is_enabled() || local.is_none() {
             self.resizing = None;
         }
@@ -686,28 +691,49 @@ impl TimelineWidget {
                     && ui.is_enabled()
                     && ui.rect_contains_pointer(full_rect)
                     && self.row_drag.is_none()
-                    && (pressed || target.captured_button().is_none())
+                    && target.captured_button().is_none()
             })
             .and_then(|p| Divider::hit(&target.session().viewport, p.x, p.y));
-        if pressed && let Some(divider) = hovered {
-            self.cancel_target(target)?;
+        if first_input
+            && pressed
+            && let Some(divider) = hovered
+        {
             self.resizing = Some(divider);
         }
         let divider = self.resizing.or(hovered);
-        if let (Some(drag), Some(p)) = (self.resizing, local) {
-            header_width = drag.drag(target, p.x, p.y, size.x)?;
-            if matches!(drag, Divider::Header(_)) {
-                self.config.track_header_width = header_width;
+        if first_input && let (Some(drag), Some(p)) = (self.resizing, local) {
+            match drag {
+                Divider::Header(offset) => {
+                    let next = header_width(size.x, (p.x - offset).max(4.0));
+                    if next.to_bits() != headers.to_bits() && !pressed {
+                        headers = next;
+                        self.config.track_header_width = next;
+                        out.needs_redraw = true;
+                    }
+                }
+                Divider::Split(offset) => {
+                    let ruler = target.session().viewport.layout.ruler_height_px;
+                    if size.y > ruler && !pressed {
+                        let ratio = Viewport2D::clamp_split_ratio(
+                            (p.y - offset - ruler) / (size.y - ruler),
+                        );
+                        self.split_ratio = Some(ratio);
+                        out.needs_redraw |= target.mutate_viewport(|v| {
+                            if let ViewMode::Split { split_ratio, .. } = &mut v.mode {
+                                *split_ratio = ratio;
+                            }
+                        })?;
+                    }
+                }
             }
-            out.needs_redraw = true;
         }
         if !down {
             self.resizing = None;
         }
-        let canvas = Rect::from_min_max(full_rect.min + vec2(header_width, 0.0), full_rect.max);
+        let canvas = Rect::from_min_max(full_rect.min + vec2(headers, 0.0), full_rect.max);
         let viewport = &mut target.session_mut().viewport;
         viewport.canvas_px = (canvas.width(), canvas.height());
-        viewport.layout.header_width_px = header_width;
+        viewport.layout.header_width_px = headers;
         let response = ui.interact(
             canvas,
             ui.scope_id().with("timeline-canvas"),
@@ -715,25 +741,71 @@ impl TimelineWidget {
         );
         out.canvas_rect = Some(canvas);
         out.canvas_hovered = divider.is_none() && response.hovered();
+        if !response.context_menu_opened() {
+            self.context_menu.clear_target();
+        }
+        if first_input
+            && divider.is_some()
+            && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary))
+        {
+            self.context_menu.clear_target();
+            egui::Popup::close_id(ui.ctx(), egui::Popup::context_menu(&response).get_id());
+        }
+        if first_input && response.secondary_clicked() {
+            self.context_menu.clear_target();
+            if divider.is_none()
+                && target.captured_button().is_none()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let local = pos - canvas.min;
+                self.context_menu.lock_target(
+                    target.doc(),
+                    target.session(),
+                    (local.x, local.y),
+                )?;
+            }
+            if self.context_menu.hit().is_none() {
+                egui::Popup::close_id(ui.ctx(), egui::Popup::context_menu(&response).get_id());
+            }
+        }
         self.canvas_input(ui, &response, target, out, divider.is_some())?;
         let mut menu_action = None;
-        response.context_menu(|ui| {
-            menu_action = self.context_menu.menu(ui, target.doc(), target.session());
-        });
-        if let Some(action) = menu_action
+        if self.context_menu.hit().is_some() {
+            response.context_menu(|ui| {
+                menu_action = self.context_menu.menu(
+                    ui,
+                    target.doc(),
+                    target.session(),
+                    target.clipboard().is_some(),
+                );
+            });
+        }
+        if first_input
+            && let Some(action) = menu_action
             && self.context_menu.apply(target, action)?
         {
             out.needs_redraw = true;
             out.committed = target.last_commit().cloned();
         }
-        self.scroll_headers(ui, canvas, target, out)?;
+        if !response.context_menu_opened() {
+            self.context_menu.clear_target();
+        }
+        if first_input {
+            self.scroll_headers(ui, canvas, target, out)?;
+        }
         out.project(target)?;
+        if divider.is_none() && headers > 0.0 {
+            let action = self.header_input(ui, canvas, target);
+            if first_input && let Some(action) = action {
+                out.accept(&target.execute_outliner_command(action)?);
+                out.project(target)?;
+            }
+        }
         if divider.is_none()
-            && header_width > 0.0
-            && let Some(action) = self.header_input(ui, canvas, target)
+            && (out.canvas_hovered || target.captured_button().is_some())
+            && let Some(icon) = self.last_cursor
         {
-            out.accept(&target.execute_outliner_command(action)?);
-            out.project(target)?;
+            ui.ctx().set_cursor_icon(icon);
         }
         let viewport = &target.session().viewport;
         let theme = &self.config.theme;
@@ -850,16 +922,18 @@ impl TimelineWidget {
         pointer_px: (f32, f32),
         modifiers: Modifiers,
     ) -> PlanResult<()> {
-        if self.last_pointer_px != Some(pointer_px)
-            || self.last_modifiers != modifiers
-            || self.grabbed.is_some()
-        {
+        let sample = HoverSample::new(target, pointer_px, modifiers);
+        let exiting = pointer_px == (-1.0, -1.0) && self.grabbed.is_none();
+        let already_outside = exiting
+            && self
+                .hover_sample
+                .is_some_and(|last| last.pointer_px == pointer_px);
+        if !already_outside && (self.hover_sample != Some(sample) || self.grabbed.is_some()) {
             let outcome = target.dispatch_input(TimelineInput::PointerMove {
                 pointer_px,
                 modifiers,
             })?;
-            self.last_pointer_px = Some(pointer_px);
-            self.last_modifiers = modifiers;
+            self.hover_sample = Some(HoverSample::new(target, pointer_px, modifiers));
             self.last_cursor = Some(cursor_icon(outcome.cursor));
             out.accept(&outcome);
         }
@@ -875,7 +949,10 @@ impl TimelineWidget {
         on_divider: bool,
     ) -> PlanResult<()> {
         let (focused, pointer) = ui.input(|input| (input.focused, input.pointer.interact_pos()));
-        let frame = frame_id(ui);
+        let frame = ui.ctx().cumulative_frame_nr();
+        if response.has_focus() {
+            lock_canvas_focus(ui, response.id);
+        }
         if self.last_input_frame == Some(frame) {
             return Ok(());
         }
@@ -897,12 +974,22 @@ impl TimelineWidget {
         };
         let mut current = pointer;
         let mut key_focus = response.has_focus();
-        let menu_open = response.context_menu_opened();
+        let menu_open = egui::Popup::is_any_open(ui.ctx())
+            || (response.secondary_clicked() && self.context_menu.hit().is_some());
         let mut request_focus = false;
         // egui 0.38 counts our focusable canvas as keyboard input too.
-        let keyboard_available = !ui.ctx().text_edit_focused()
-            && (!ui.ctx().egui_wants_keyboard_input() || response.has_focus());
+        let text_focused = ui.ctx().text_edit_focused();
+        let keyboard_available =
+            !text_focused && (!ui.ctx().egui_wants_keyboard_input() || response.has_focus());
         ui.input(|input| -> PlanResult<()> {
+            let mut copy = input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Copy));
+            let mut paste = input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Paste(_)));
             for event in &input.events {
                 match *event {
                     Event::PointerMoved(pos) => {
@@ -926,13 +1013,7 @@ impl TimelineWidget {
                         {
                             request_focus = true;
                             key_focus = true;
-                            if button == egui::PointerButton::Secondary {
-                                self.context_menu.lock_target(
-                                    target.doc(),
-                                    target.session(),
-                                    local(pos),
-                                )?;
-                            } else if let Some(mapped) = pointer_button(button) {
+                            if let Some(mapped) = pointer_button(button) {
                                 let outcome =
                                     target.dispatch_input(TimelineInput::PointerDown {
                                         button: mapped,
@@ -940,11 +1021,12 @@ impl TimelineWidget {
                                         modifiers: mods,
                                     })?;
                                 self.grabbed = outcome.captured_button.map(egui_button);
+                                self.last_cursor = Some(cursor_icon(outcome.cursor));
                                 out.accept(&outcome);
                             }
                         } else if !pressed && self.grabbed == Some(button) {
                             self.grabbed = None;
-                            self.last_pointer_px = None;
+                            self.hover_sample = None;
                             if let Some(mapped) = pointer_button(button) {
                                 out.accept(&target.dispatch_input(TimelineInput::PointerUp {
                                     button: mapped,
@@ -985,15 +1067,51 @@ impl TimelineWidget {
                             out.accept(&target.dispatch_input(input)?);
                         }
                     }
+                    Event::Copy if key_focus && keyboard_available && !menu_open => {
+                        if copy {
+                            out.accept(&target.execute_command(TimelineCommand::CopySelection)?);
+                            copy = false;
+                        }
+                    }
+                    Event::Paste(_) if key_focus && keyboard_available && !menu_open => {
+                        if paste {
+                            out.accept(&target.execute_command(TimelineCommand::PasteAtPlayhead)?);
+                            paste = false;
+                        }
+                    }
                     Event::Key {
                         key,
                         pressed: true,
                         repeat,
                         modifiers: egui_modifiers,
                         ..
-                    } if key_focus && keyboard_available && !menu_open => {
+                    } => {
                         let mods = modifiers(egui_modifiers);
-                        if let Some(key) = timeline_key(key)
+                        let capture_escape = key == Key::Escape
+                            && !text_focused
+                            && (self.grabbed.is_some() || target.captured_button().is_some());
+                        if capture_escape && !menu_open && !repeat {
+                            out.accept(&target.execute_command(TimelineCommand::Cancel)?);
+                            self.grabbed = target.captured_button().map(egui_button);
+                            continue;
+                        }
+                        let raw_clipboard = (mods.command || mods.ctrl)
+                            && match key {
+                                Key::C => input
+                                    .events
+                                    .iter()
+                                    .any(|event| matches!(event, Event::Copy)),
+                                Key::V => input
+                                    .events
+                                    .iter()
+                                    .any(|event| matches!(event, Event::Paste(_))),
+                                _ => false,
+                            };
+                        if !menu_open
+                            && !raw_clipboard
+                            && key_focus
+                            && keyboard_available
+                            && let Some(key) = timeline_key(key)
                             && (!repeat
                                 || matches!(
                                     key,
@@ -1008,7 +1126,7 @@ impl TimelineWidget {
                                 modifiers: mods,
                             })?);
                             if key == TimelineKey::Escape {
-                                self.grabbed = None;
+                                self.grabbed = target.captured_button().map(egui_button);
                             }
                         }
                     }
@@ -1019,6 +1137,7 @@ impl TimelineWidget {
         })?;
         if request_focus {
             response.request_focus();
+            lock_canvas_focus(ui, response.id);
         }
 
         if self
@@ -1037,11 +1156,6 @@ impl TimelineWidget {
                 pointer_px,
                 ui.input(|input| modifiers(input.modifiers)),
             )?;
-        }
-        if (eligible || self.grabbed.is_some())
-            && let Some(icon) = self.last_cursor
-        {
-            ui.ctx().set_cursor_icon(icon);
         }
         self.hovered = eligible && current.is_some_and(|pos| response.rect.contains(pos));
         Ok(())
@@ -1067,6 +1181,7 @@ impl TimelineWidget {
         let rows = target.header_rows();
         for &row in rows {
             let layout = header_row_layout(header, row);
+            let clip = clip.intersect(layout.row);
             let id = ui.scope_id().with(("track", row.track_id));
             if let Some(rect) = layout.collapse
                 && interact_rect(ui, rect, clip, id.with("collapse"), Sense::click())
@@ -1118,6 +1233,21 @@ impl TimelineWidget {
                             ui.close();
                         }
                     }
+                    for (flag, label, active) in track_flag_actions(row) {
+                        if ui
+                            .add_enabled(
+                                flag_editable(target, row, flag),
+                                egui::Button::selectable(active, label),
+                            )
+                            .clicked()
+                        {
+                            action = Some(OutlinerCommand::ToggleFlag {
+                                track: row.track_id,
+                                flag,
+                            });
+                            ui.close();
+                        }
+                    }
                 });
                 if let Some(entry) = target.doc().track(row.track_id) {
                     response.on_hover_text(format!(
@@ -1127,20 +1257,8 @@ impl TimelineWidget {
                 }
             }
             if let Some(rects) = layout.flags {
-                for ((rect, flag), label) in rects
-                    .into_iter()
-                    .zip([TrackFlags::MUTE, TrackFlags::SOLO, TrackFlags::LOCKED])
-                    .zip(["Mute track", "Solo track", "Lock track"])
-                {
-                    if caps.contains(Caps::TRACK_PROPERTIES)
-                        && (!row.effective_locked
-                            || (row.locked
-                                && flag == TrackFlags::LOCKED
-                                && target
-                                    .doc()
-                                    .track(row.track_id)
-                                    .and_then(dopesheet::model::TrackEntry::parent)
-                                    .is_none_or(|p| target.doc().ensure_track_editable(p).is_ok())))
+                for (rect, (flag, label, _)) in rects.into_iter().zip(track_flag_actions(row)) {
+                    if flag_editable(target, row, flag)
                         && interact_rect(ui, rect, clip, id.with(label), Sense::click())
                             .is_some_and(|response| response.on_hover_text(label).clicked())
                     {
@@ -1178,6 +1296,26 @@ impl TimelineWidget {
         }
         action
     }
+}
+
+fn track_flag_actions(row: VisibleTrackRow) -> [(TrackFlags, &'static str, bool); 3] {
+    [
+        (TrackFlags::MUTE, "Mute track", row.muted),
+        (TrackFlags::SOLO, "Solo track", row.solo),
+        (TrackFlags::LOCKED, "Lock track", row.locked),
+    ]
+}
+
+fn flag_editable(target: &TimelineEditor<'_>, row: VisibleTrackRow, flag: TrackFlags) -> bool {
+    target.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+        && (!row.effective_locked
+            || (flag == TrackFlags::LOCKED
+                && row.locked
+                && target
+                    .doc()
+                    .track(row.track_id)
+                    .and_then(dopesheet::model::TrackEntry::parent)
+                    .is_none_or(|parent| target.doc().ensure_track_editable(parent).is_ok())))
 }
 
 fn interact_rect(ui: &Ui, rect: Rect, clip: Rect, id: Id, sense: Sense) -> Option<Response> {
@@ -1243,10 +1381,18 @@ fn modifiers(mods: egui::Modifiers) -> Modifiers {
     }
 }
 
-fn frame_id(ui: &Ui) -> u64 {
-    // egui can discard the first layout pass and call the frame closure again.
-    // The cumulative count includes those passes, so subtract the in-frame count.
-    ui.ctx().cumulative_pass_nr() - ui.ctx().output(|output| output.num_completed_passes as u64)
+fn lock_canvas_focus(ui: &Ui, id: Id) {
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                escape: true,
+                horizontal_arrows: true,
+                vertical_arrows: false,
+                tab: false,
+            },
+        );
+    });
 }
 
 fn egui_button(button: PointerButton) -> egui::PointerButton {

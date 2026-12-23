@@ -32,6 +32,9 @@ use crate::{
 #[path = "../examples/egui_studio.rs"]
 mod studio_example;
 
+#[path = "tests/audit.rs"]
+mod audit;
+
 struct Headless {
     ctx: Context,
     time: f64,
@@ -756,14 +759,11 @@ fn context_menu_uses_right_clicked_key_and_rejects_stale_or_locked_target() {
         curve.key(keys[1]).unwrap().tangent.interpolation,
         Interpolation::Constant
     );
-    let head = ws.doc().history_head();
-    assert!(matches!(
-        widget
-            .context_menu_mut()
-            .execute(&mut ws, ContextAction::Interpolation(Interpolation::Linear)),
-        Err(CoreError::HistoryHeadMismatch { .. })
-    ));
-    assert_eq!(ws.doc().history_head(), head);
+    assert!(widget.context_menu().hit().is_none());
+    let local = point - canvas.min;
+    let mut menu = crate::ContextMenuState::new();
+    menu.lock_target(ws.doc(), ws.session(), (local.x, local.y))
+        .unwrap();
     let mut properties = ws.doc().track(parent).unwrap().properties().clone();
     properties.flags.set(TrackFlags::LOCKED, true);
     let delta = EditDelta::new(
@@ -774,8 +774,10 @@ fn context_menu_uses_right_clicked_key_and_rejects_stale_or_locked_target() {
         }],
     );
     ws.apply_edit(&delta, "Lock group").unwrap();
-    let local = point - canvas.min;
-    let mut menu = crate::ContextMenuState::new();
+    assert!(matches!(
+        menu.execute(&mut ws, ContextAction::Interpolation(Interpolation::Linear)),
+        Err(CoreError::HistoryHeadMismatch { .. })
+    ));
     menu.lock_target(ws.doc(), ws.session(), (local.x, local.y))
         .unwrap();
     let head = ws.doc().history_head();
