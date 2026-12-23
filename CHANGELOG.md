@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+Retained-layer UI architecture, structured host effects & semantic commit summaries, symmetric coordinate-axis and row-scaling abstractions, compiler-enforced budget tightening, WASM Schema 2, expanded C99 FFI track discovery & Q64.64 real-time evaluation, modularized session/WASM crates, and full cross-model adversarial audit hardening — preserving `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` in `dopesheet-core`, `0 B` steady-state hot paths, `.dsbin` v2/v1 compatibility, and tiered MSRV (`1.88` core/facade/ffi/wasm/bench, `1.95` egui, `1.97.1` imgui).
+
+### Added
+
+- **Retained-Layer Snapshot Contract (`dopesheet-core`, `dopesheet`, `dopesheet-egui`, `dopesheet-imgui`, `dopesheet-wasm`)**:
+  - Added anti-ABA monotonic `LayerRevisions` (`snapshot_id`, `ruler`, `rows`, `geometry`, `curves`, `playhead`, `overlay`, `static_content`, `non_playhead`, `storage`) on `TimelineViewSnapshot`, advancing on `clear()` and rebasing cleanly on every buffer shift — letting retained hosts skip static-layer rebuilds in O(1) during 60 Hz playback without cloning snapshots.
+  - Added scroll-independent `VisibleTrackRow::{row_index, content_y_px}`, `TimelineViewSnapshot::row_metrics`, `RowPrimitiveRanges` + O(1) slice accessors (`row_ranges`, `row_dopesheet_keys`, `row_summary_keys`, `row_density_spans`, `row_clips`, `row_crossfades`, `row_markers`), and `row_index` on all dopesheet primitives.
+  - Enriched projected primitives with `VisibleGraphKey::{tick, value}`, `VisibleClip::{range, media_segments_truncated}`, `VisibleMarker::range`, `VisibleCrossfade::{left_clip, right_clip, visible_start_local, visible_end_local, weight_for_clip}`, `VisibleRetimeCage::sheet_y_range_px`, `PreviewWorkspace::active_track_ids()`, `TimelineViewSnapshot::mark_rows_updated()`, `ProjectionDamage::{Layout, StorageRebased}`, and anti-ABA `header_rows_revision` / `header_row_metrics` on `MultiViewHost` and `DopesheetWorkspace`.
+- **Structured Host Effects, Semantic Commits & Zero-Alloc Queries (`dopesheet-core`, `dopesheet`)**:
+  - Added `CaptureEffect { NoChange, Acquire(PointerButton), Release(PointerButton) }` (with deferred delivery via `take_pending_capture_release()` when cross-pane publications cancel an active drag), `InputChanges::{zoom_changed, scroll_changed}` (backed by unified `Viewport2D::zoom_changed_from`), and `CommitSummary` (`CommitKind`, `CommitCounts`, `CommitPrimary`, `label`, `stamp`, `0 B` on non-commit frames) surfaced on `InputOutcome` and `last_commit()`.
+  - Added mutually exclusive `PendingAction { Commit(CommitProposal), Plan(EditPlan), History(HistoryCommand) }` replacing three overlapping `Option` fields on `InputOutcome`, plus `SessionPreferences`, `OutlinerCommand`, `PaneQuery`, `reconcile_viewport()`, `primary_editable_curve()`, and zero-allocation `HistoryStack::{entry_at, entries_iter}`.
+- **Symmetric Coordinate Axes, Anchored Row Scaling & Budget Semilattice (`dopesheet-core`, `dopesheet`)**:
+  - Added first-class `TimeAxis` (`delta_ticks_f64`, exact `[0, width_px]` endpoint clamping, `range_x`) and `RowAxis` (`row_y`, `row_index_at_y`, `scroll_y_for_row`) with `ScrollAlignment { Nearest, Top, Center, Bottom }`, `Viewport2D::{MIN_SPLIT_RATIO, MAX_SPLIT_RATIO, clamp_split_ratio, time_axis, row_axis, set_row_height_anchored, set_layout_anchored}`, `RowLayoutConfig::scaled`, `HitRadii::scaled`, `RulerMode::resolve_for_timebase`, `scroll_to_track`, and `Geometry::with_resolved_axis`.
+  - Tightened `Viewport2D::validate_for_projection()` to reject non-finite `px_per_tick()` and out-of-range `ViewMode::Split { split_ratio }` (`!(0.1..=0.9)`).
+  - Implemented compiler-enforced exhaustive-destructure `const fn intersect` & `tighten` across all five budget structs (`DecodeLimits`, `HistoryLimits`, `PreviewLimits`, `SubSequenceBudgets` + `PartialEq, Eq`, `GltfImportLimits`), and hoisted `png` and `rayon` to `[workspace.dependencies]`.
+- **C99 FFI & WASM Schema 2 (`dopesheet-ffi`, `dopesheet-wasm`, `dopesheet-bench`)**:
+  - `dopesheet-ffi`: added `DsTrackKind`, `ds_doc_track_at`, O(N) paginated `ds_doc_tracks`, `ds_doc_timebase`, `DsQuatPlan` / `DsGroupPlan` + Q64.64 `ds_{curve,quat,group}_plan_evaluate_real`, and `ds_decode_limits_tighten` with strict `-std=c99 -pedantic-errors -Wall -Wextra -Werror` smoke coverage.
+  - `dopesheet-wasm`: upgraded to `SCHEMA_VERSION = 2` (40 buffers adding `row_indices`, `row_content_y`, and `retime_cage`), checked `f64` JS integer validation across all exported entry points, `capture_effect_code()`, `last_commit_*()`, retained revision & row-metric getters, `set_row_height_anchored`, `scroll_to_track`, `retime_cage_enabled` / `set_retime_cage_enabled`, `load_dsbin_with_limits`, and `WasmStudio` modularization (`lib.rs` reduced from 2,042 to 98 LOC across 14 modules).
+  - `dopesheet-egui` & `dopesheet-imgui`: surfaced `layer_revisions`, `header_rows_revision`, `row_metrics`, `capture`, and `committed` on `TimelineWidgetOutput`, adopted `OutlinerCommand`, `HistoryStack::entries_iter`, `sheet_y_range_px`, `weight_for_clip`, and `RulerMode::resolve_for_timebase`.
+  - `dopesheet-bench`: expanded Release zero-allocation gates to 9 tests (covering 60 Hz retained static-content revisions, scrolled multi-curve `RowPrimitiveRanges` + `PaneQuery` + `entries_iter`, and post-edit storage rebasing).
+
+### Changed (**Breaking**)
+
+- Replaced `InputOutcome`'s three separate pending fields (`pending_commit`, `pending_plan`, `pending_history`) with a single `pending: Option<PendingAction>` and added `capture: CaptureEffect` and `committed: Option<CommitSummary>`.
+- `Viewport2D::validate_for_projection()` now rejects non-finite `px_per_tick()` and `ViewMode::Split { split_ratio }` outside `0.1..=0.9` (use `Viewport2D::clamp_split_ratio`).
+- Upgraded `MultiViewHost`'s `PublicationLog` to `VecDeque` (`PendingPaneChanges::Incremental(PublicationChanges<'_>)`) and modularized `dopesheet-core::interaction::session` into focused submodules without altering public paths.
+- `dopesheet-wasm` bumped `SCHEMA_VERSION` from `1` to `2` (buffers `0..=36` keep identical layouts; buffers `37..=39` add `row_indices`, `row_content_y`, and `retime_cage`; discrete JS `Number` parameters reject negative, fractional, non-finite, or out-of-width inputs).
+
+### Fixed
+
+- **P0**: Fixed Split-mode downward marquee dragging across the pane boundary dropping clips, and prevented invalid linked peers from leaving partial state during atomic host publications.
+- **P1**: Fixed `PaneQuery` cross-document `RefCell` borrow panics across `hit_test_point`, `project_track_rows`, `hit_test`, `curve_selection`, and `geometry` (returning `Err` on fallible APIs and falling back to uncached visibility on infallible APIs).
+- **P1**: Clipped horizontal marquee selection hit bounds to `[0, canvas_px.0]` while preserving the raw drag overlay rectangle, and fixed clip vertical half-open row intersection (`hi > rect.min_y`) on shared row and Split boundaries.
+- **P1**: Fixed DopeSheet `VisibleRetimeCage::sheet_y_range_px` going stale on group collapse, track reorder, filter changes, and same-value cross-track selection switches.
+- **P1**: Fixed unoriginated publications (`apply_edit`, `undo`, `redo`, `jump_history`) failing to propagate restored marquee selection to linked peers, and fixed cross-pane publications / early `sync_document` swallowing `CaptureEffect::Release`.
+- **P1**: Fixed `reload_doc` leaving incompatible SMPTE drop-frame rulers on non-drop-frame timebases, propagated capability-change cancellations to linked peers, and restored `WasmStudio::playhead_x_px()`.
+- **P2**: Unified `TimeAxis::delta_ticks_f64` 1-ULP rounding across picking/pan/drag and exact `[0, width_px]` endpoint clamping; eliminated large-offset `pan_y` false-positive `zoom_changed`; marked per-track `graph::restyle` control-point migrations and zero-body-height DopeSheet clears as `StorageRebased`; recorded `ProjectionDamage::Rows` on GraphEditor independent header updates; eliminated `ScrollAlignment::Nearest` oscillation on rows taller than the pane; preserved precision in `VisibleCrossfade::weight_for_clip` past `2^53` ticks; clipped `egui`/`ImGui` retime cages strictly to their owning panes and rendered degenerate zero-width/zero-height cage handles cleanly in `egui`.
+
 ## [0.4.0] - 2026-12-20
 
 Major evaluation architecture, local-cost editing, phase-preserving NLE envelopes, incremental retained view projection, customizable interaction/snap/capability policies, and `.dsbin` v2 tagged-section archive release across all crates while preserving `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` in `dopesheet-core`, `0 B` steady-state hot paths, transparent `.dsbin` v1 & legacy JSON migration, and tiered MSRV (`1.88` core/facade/ffi/wasm/bench, `1.95` egui, `1.97.1` imgui).

@@ -8,12 +8,12 @@
 
 ---
 
-## v0.4.0 development highlights
+## v0.5.0 highlights
 
-- **Playback.** Share immutable curve, quaternion and group plans across readers with one `PlaybackScratch` per reader. `EvalPolicy` controls mixing, and a warmed `SubSequenceWorkspace` evaluates nested curves and events without heap allocation.
-- **Editing.** Local leases update selected keys. `PreparedEdit` validates the exact preview before publication. Sparse Undo and Redo records have entry and byte limits. Clip fades and directed transitions preserve phase across cuts by default.
-- **Multi-view projection.** A bounded `PublicationLog` lets panes catch up incrementally. `ProjectionDamage` identifies affected layers and tracks. Grouped views reuse an expanded row index while scrolling.
-- **Interchange and embedding.** Tagged `.dsbin` v2 archives retain layer order and envelope phase. Readers migrate v1 automatically. C99 exposes concurrent plans and per-player scratch. WASM exposes compiled batch evaluation and incremental snapshot transfers.
+- **Retained-layer snapshot contract.** `TimelineViewSnapshot` exposes monotonic anti-ABA `LayerRevisions` (`snapshot_id`, `static_content`, `non_playhead`, `ruler`, `rows`, `geometry`, `curves`, `playhead`, `overlay`, `storage`), `RowMetrics`, scroll-independent `VisibleTrackRow::{row_index, content_y_px}`, and O(1) per-row primitive slices (`row_ranges` / `row_*`) so retained UI hosts skip static-layer rebuilds in O(1) without cloning snapshots.
+- **Structured host effects & commits.** `InputOutcome` reports explicit pointer capture transitions (`CaptureEffect`), fine-grained `InputChanges` (`zoom_changed`, `scroll_changed`), and semantic `CommitSummary` (Undo/Redo/operation kind, counts, primary target, `PublicationStamp`, `0 B` on non-commit frames), unified with mutually exclusive `PendingAction`, `OutlinerCommand`, `SessionPreferences`, and `PaneQuery`.
+- **Symmetric axis math & budget tightening.** First-class `TimeAxis` and `RowAxis` unify pixel/tick/row projection, picking, anchored row-height scaling (`set_row_height_anchored`, `set_layout_anchored`), and `ScrollAlignment`; `Viewport2D::validate_for_projection()` enforces finite `px_per_tick()` and `split_ratio` in `0.1..=0.9`; all five resource-budget structs (`DecodeLimits`, `HistoryLimits`, `PreviewLimits`, `SubSequenceBudgets`, `GltfImportLimits`) implement compiler-enforced `const fn intersect` / `tighten`.
+- **ABI & adapter parity.** `dopesheet-ffi` adds O(N) batch track discovery (`ds_doc_tracks`, `ds_doc_track_at`, `ds_doc_timebase`), Q64.64 real-time evaluation across curve/quat/group plans (`*_evaluate_real`), and `ds_decode_limits_tighten`; `dopesheet-wasm` ships Schema 2 (40 buffers, checked JS numeric boundaries, retained revisions, capture transitions, retime-cage toggle); `dopesheet-egui` and `dopesheet-imgui` surface full retained metadata and pane-clipped retime cages.
 
 ## Core Capabilities
 
@@ -93,7 +93,7 @@ flowchart TB
 
 ```toml
 [dependencies]
-dopesheet-core = { version = "0.3", default-features = false, features = ["eval", "binary"] }
+dopesheet-core = { version = "0.5", default-features = false, features = ["eval", "binary"] }
 ```
 
 ```rust
@@ -139,7 +139,7 @@ assert!((out[0] - 5.0).abs() < 1e-12);
 
 ```toml
 [dependencies]
-dopesheet = { version = "0.3", features = ["edit", "binary", "gltf", "otio", "parallel"] }
+dopesheet = { version = "0.5", features = ["edit", "binary", "gltf", "otio", "parallel"] }
 ```
 
 ```rust

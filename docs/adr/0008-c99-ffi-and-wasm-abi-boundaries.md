@@ -36,11 +36,13 @@ The caller supplies correctly aligned pointers to live storage covering the spec
 
 The batch input and output ranges must be entirely disjoint or start at exactly the same address. The adapter checks addresses and byte extents before forming Rust slices and returns `DS_STATUS_INVALID_ARGUMENT` for partial overlap. In-place evaluation uses a single mutable view of caller storage. Scalar evaluation copies the active base slots into batch-owned scratch before applying writes. Quaternion evaluation applies writes directly to the initialized slots. Disjoint outputs can be uninitialized on entry. Scalar writes are staged in scratch and copied into the output. For quaternions, the adapter seeds the output via a raw copy before creating the mutable slice. Evaluation uses the allocation made at compilation and preserves base values in unused slots.
 
-### Concurrent scalar playback
+### Concurrent playback, archive discovery, and budget tightening
 
-`ds_curve_plan_compile_with_policy` creates an immutable `DsCurvePlan` for a document publication. Choose compatible `DS_EVAL_*` flags and query `ds_curve_plan_requirements` for capacities and staging bytes. Each reader creates an exclusive `DsPlaybackScratch` with `ds_playback_scratch_create` and calls `ds_playback_scratch_prepare` before evaluation or after switching plans.
+`ds_doc_tracks` (O(N) paginated batch enumeration), `ds_doc_track_at`, and `ds_doc_timebase` let native hosts inspect decoded archives without out-of-band manifests, while `ds_decode_limits_tighten` intersects dual-layer decode budgets monotonically across every field.
 
-Readers may call `ds_curve_plan_evaluate` concurrently against the same read-only document and plan with independent scratch and outputs. Each call accepts disjoint or exactly in-place buffers and preserves unbound base slots. Recompile after publication. Join readers before mutation or destruction, then release each handle once with `ds_playback_scratch_destroy` or `ds_curve_plan_destroy`. Both accept `NULL`.
+`ds_curve_plan_compile_with_policy`, `ds_quat_plan_compile_with_policy`, and `ds_group_plan_compile_with_policy` create immutable `DsCurvePlan`, `DsQuatPlan`, and `DsGroupPlan` handles for a document publication. Choose compatible `DS_EVAL_*` flags and query `ds_*_plan_requirements` for capacities and staging bytes. Each reader creates an exclusive `DsPlaybackScratch` with `ds_playback_scratch_create` and calls the matching `ds_playback_scratch_prepare*` before evaluation or after switching plans.
+
+Readers may call `ds_curve_plan_evaluate` or Q64.64 `ds_{curve,quat,group}_plan_evaluate_real(floor_tick, frac_u64)` concurrently against the same read-only document and plan with independent scratch and outputs. Each call accepts disjoint or exactly in-place buffers and preserves unbound base slots. Recompile after publication. Join readers before mutation or destruction, then release each handle once with `ds_playback_scratch_destroy` or `ds_*_plan_destroy`. All destroy calls accept `NULL`.
 
 ### C99 error and panic reporting
 
@@ -54,7 +56,9 @@ The WASM adapter keeps `TimelineViewSnapshot` and its projection scratch inside 
 
 Keep any temporary view into linear memory inside the synchronous copy and obtain it after operations that may grow memory. Module growth can detach old views, and the next projection can reuse Rust's scratch storage. Carry ticks and 64-bit identities losslessly if exposed to JavaScript. Positions projected into screen space can use floating-point typed arrays.
 
-### Incremental WASM transfer and compiled evaluation
+### Incremental WASM transfer (Schema 2) and compiled evaluation
+
+`SCHEMA_VERSION = 2` retains buffers `0..=36` and adds `row_indices` (37), `row_content_y` (38), and `retime_cage` (39). All discrete JavaScript `Number` inputs (IDs, button/mode codes, capability bits, slot counts, buffer ranges, and the 9 `load_dsbin_with_limits` caps) are validated as finite non-negative integers within width before conversion. Retained revision getters (`snapshot_instance_id`, `static_content_revision`, `non_playhead_revision`, `playhead_revision`, `rows_revision`, `storage_revision`, `header_rows_revision`) and capture/commit getters (`capture_effect_code`, `captured_button_code`, `last_commit_*`) mirror the core retained contract. On projection failure, packed arrays and dirty state are cleared until the next successful projection.
 
 `update_snapshot` repacks affected layers. Read `dirty_layers_mask` and `dirty_ranges` before the next update. Each triple identifies a buffer, first element and replacement length. The current adapter replaces whole affected buffers, with zero length indicating removal. `copy_range_into` copies a checked element range to the prefix of a matching typed array. The exported binding accepts `id`, `start` and `len` as JavaScript numbers (`f64`). It checks that each is a finite integer in `0..=4294967295` before converting it to an index. This prevents modulo conversion at the Wasm boundary. Invalid indices, types, bounds or capacity return zero and leave the destination intact.
 

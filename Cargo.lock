@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "dopesheet"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "allocation-counter",
  "dopesheet-core",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-bench"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "allocation-counter",
  "libm",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-egui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "allocation-counter",
  "dopesheet",
@@ -744,14 +744,14 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dopesheet-core",
 ]
 
 [[package]]
 name = "dopesheet-imgui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "allocation-counter",
  "dear-app",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "dopesheet-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dopesheet",
  "js-sys",

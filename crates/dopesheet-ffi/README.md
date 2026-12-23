@@ -12,9 +12,9 @@ The build produces dynamic and static libraries for the Rust target. Use a C com
 
 ## Document and evaluation lifetime
 
-Create a document with `ds_doc_new`, or load it with `ds_doc_decode_dsbin`. Pass `NULL` for the decoder defaults or populate every field of `DsDecodeLimits` for a custom budget. The encoded archive returned by `ds_doc_encode_dsbin` has its own lifetime. Release it with `ds_bytes_free` using the original pointer and byte length.
+Create a document with `ds_doc_new`, or load it with `ds_doc_decode_dsbin`. Pass `NULL` for the decoder defaults or populate every field of `DsDecodeLimits` for a custom budget (use `ds_decode_limits_tighten` to intersect dual-layer budgets). Inspect decoded archives with `ds_doc_track_count`, O(N) paginated `ds_doc_tracks`, `ds_doc_track_at`, and `ds_doc_timebase`. The encoded archive returned by `ds_doc_encode_dsbin` has its own lifetime. Release it with `ds_bytes_free` using the original pointer and byte length.
 
-Mutating a document invalidates its compiled batches. Compile a new batch for the current document publication and give each concurrently evaluating thread its own batch or synchronize access to the shared batch. Curve output slots contain one double each. Quaternion slots contain four doubles in x, y, z, w order. Batch inputs and outputs can use separate ranges or the same writable buffer. Read or copy `ds_last_error()` before calling another function in the ABI.
+Mutating a document invalidates its compiled batches and plans. For single-threaded batches, compile a `DsCurveBatch` or `DsQuatBatch` and serialize access per handle; for concurrent multi-threaded playback, share immutable `DsCurvePlan` / `DsQuatPlan` / `DsGroupPlan` handles with one exclusive `DsPlaybackScratch` per reader (including Q64.64 `ds_*_plan_evaluate_real`). Curve output slots contain one double each. Quaternion slots contain four doubles in x, y, z, w order. Batch inputs and outputs can use separate ranges or the same writable buffer. Read or copy `ds_last_error()` before calling another function in the ABI.
 
 ## Run the C99 smoke test
 

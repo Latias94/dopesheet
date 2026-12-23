@@ -15,7 +15,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -30,7 +30,7 @@ lto = "thin"
 codegen-units = 1
 
 [workspace.dependencies]
-dopesheet-core = { version = "0.4.0", path = "crates/dopesheet-core", default-features = false }
+dopesheet-core = { version = "0.5.0", path = "crates/dopesheet-core", default-features = false }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "html_reports"] }
 libm = "0.2.16"
 png = "0.18"
