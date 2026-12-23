@@ -7,58 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.0] - 2026-12-23
 
-Dopesheet 0.5 focuses on making retained UI integration effortless, bringing multi-track live editing to all track types, and polishing the desktop (`egui` / Dear ImGui), WebAssembly, and C99 adapters.
+Dopesheet 0.5 makes retained UI integration zero-diff, brings live zero-allocation editing to every track type, adds customizable keymaps and coalesced undo history, and ships major usability upgrades across the `egui`, Dear ImGui, WebAssembly, and C99 adapters.
+
+### Highlights
+
+- **Retained-layer snapshots without cloning**: `TimelineViewSnapshot` now exposes monotonic per-layer revisions, scroll-independent row coordinates, and O(1) per-row and per-curve slices so renderers can cache static layers and redraw only the playhead at 60 Hz.
+- **Variable row heights and numeric Y-axis grids**: Tracks now support per-kind and per-track heights (`>= 1.0 px`) across Dope Sheet, Graph Editor, and Split views, paired with a public 1-2-5 `ValueAxis` tick solver.
+- **Multi-track live editing across every track kind**: Live zero-allocation previews now cover quaternion, discrete, marker, and clip reflow drags alongside scalar curves, with live-aware runtime evaluators (`evaluate_quat_at_view`, `sample_clips_view`, `sample_events_interval_view`).
+- **Unified property editing, coalesced undo, and keymaps**: Inspectors now share authoritative field planners and constant-memory undo coalescing (`CoalesceKey`), while sessions gain `KeyMap` presets (`default`, `blender`, `maya`, `daw`), a shared key clipboard, and `serde` persistence.
+- **Upgraded desktop, WebAssembly, and C99 adapters**: `dopesheet-egui` and `dopesheet-imgui` gain Light Studio / High Contrast themes and draggable Split/Outliner sashes; `dopesheet-wasm` ships Schema 2 with offscreen static-layer caching in `examples/web-playground/`; `dopesheet-ffi` adds archive track discovery and Q64.64 real-time evaluation.
+
+### Breaking Changes & Migration
+
+- **`InputOutcome` pending actions**: The three separate pending fields (`pending_commit`, `pending_plan`, `pending_history`) are replaced by a single `pending_action: Option<PendingAction>` (`Clipboard`, `Curve`, `Timeline`, `History`), and `InputOutcome` adds `capture: CaptureEffect` and `committed: Option<CommitSummary>`. Match on `outcome.pending_action` (or use `DopesheetWorkspace::dispatch_input` / `MultiViewHost::dispatch_input`) when upgrading.
+- **`dopesheet-imgui::ClipFieldEdit`**: Now re-exports `dopesheet::ClipFieldEdit`, where `FadeEnvelope` accepts `Option<FadeEnvelope>` so callers can also clear fades:
+
+```rust
+// Before (0.4)
+ClipFieldEdit::FadeEnvelope { incoming, envelope }
+// After (0.5)
+ClipFieldEdit::FadeEnvelope { incoming, envelope: Some(envelope) }
+```
+
+- **Stricter viewport validation**: `Viewport2D::validate_for_projection()` now rejects non-finite `px_per_tick()`, row heights below `1.0 px`, and `ViewMode::Split { split_ratio }` outside `0.1..=0.9` (use `Viewport2D::clamp_split_ratio`). `Viewport2D::set_layout_anchored` is limited to uniform row heights; use `TimelineSession` for variable-height anchoring.
+- **Cross-instance paste safety**: `TrackMapping::SameTracks` now requires matching `InstanceId` in addition to `DocId`; pass `TrackMapping::SingleTargetTrack` or `TrackMapping::Remap` when pasting across distinct document instances.
+- **WASM Schema 2**: `dopesheet-wasm` bumped `SCHEMA_VERSION` from `1` to `2`. Existing buffers `0..=36` keep the same layout, while buffers `37..=39` add `row_indices`, `row_content_y`, and `retime_cage`. Discrete JS number arguments now reject negative, fractional, non-finite, or out-of-range values.
 
 ### Added
 
-#### Retained Rendering & Coordinate Axes
-- **Per-layer snapshot revisions (`LayerRevisions`)**: `TimelineViewSnapshot` now tracks monotonic revisions per layer (`static_content`, `non_playhead`, `ruler`, `rows`, `geometry`, `curves`, `playhead`, `overlay`, `storage`), allowing renderers to cache static layers and redraw only the playhead at 60 Hz without cloning snapshots.
-- **Variable row heights & unified row list**: Added `RowHeightPolicy` (`Uniform` / `ByKind`) and per-track height overrides (`>= 1.0 px`). `TimelineViewSnapshot::visible_rows` is now shared across Dope Sheet, Graph Editor, and Split modes, with scroll-independent `row_index` and `content_y_px` fields.
-- **O(1) per-row and per-curve primitive slicing**: Added `RowPrimitiveRanges` and Graph-side `CurvePrimitiveRanges` (`row_ranges`, `row_*`, `curve_ranges`, `*_for`), plus an optional zero-allocation `SnapshotTextPool` for packed labels.
-- **Numeric `ValueAxis` & 1-2-5 grid ticks**: Added `ValueAxis`, `TrackValueAxis`, `ValueTickSolver`, and step-aware `format_axis_value_with_step`, alongside symmetric `TimeAxis`, `RowAxis`, `ScrollAlignment`, and anchored row-height scaling (`set_row_height_anchored`).
-
-#### Multi-Track Live Editing & Evaluation
-- **Unified live previews across all track kinds**: `PreviewWorkspace` now supports live, zero-allocation dragging for `Quat`, `Discrete`, `Marker`, and `Clip` (`LiveReflow`) tracks in addition to scalar curves.
-- **Live-aware runtime evaluators**: Added `evaluate_quat_at_view`, `sample_clips_view` (including live curve time-warps), and `sample_events_interval_view` so runtime playback can read directly from an active preview lease.
-- **Multi-track & marker gestures**: Added Dope Sheet multi-track key and group summary dragging, Retime Cage across all timed tracks (preserving quaternion Hermite curve shapes under time scaling and negative reversal), and interactive marker body drag and range-marker edge trimming.
-
-#### Property Editing, History Coalescing & Keymaps
-- **Unified property edits**: Added `KeyFieldEdit`, `ClipFieldEdit`, and `MarkerFieldEdit` planners and workspace helpers so inspectors edit keys, clips, fades, and markers through one validated path.
-- **Coalesced undo history**: Added `HistoryStack::record_coalesced` (`CoalesceKey` + `break_coalescing`) so continuous inspector scrubs fold into a single undo entry with constant memory usage.
-- **Customizable keymaps & session persistence**: Added `KeyMap` with built-in `default`, `blender`, `maya`, and `daw` presets, 13 new `TimelineCommand`s (copy/paste, duplicate, jump key, nudge, zoom, split, retime cage toggle, select/clear all), a shared workspace key clipboard, and `serde` support for `Viewport2D`, `KeyMap`, `TrackFilter`, and `SessionPreferences`.
-
-#### Host Ergonomics & Safety
-- **Structured input effects**: `InputOutcome` now reports pointer-capture transitions (`CaptureEffect`), fine-grained `InputChanges` (`zoom_changed`, `scroll_changed`), and semantic `CommitSummary` (operation kind, counts, primary item, and label) without requiring hosts to snapshot and diff selections.
-- **Safe pane helpers & budget tightening**: Added auto-linking pane mutators (`mutate_viewport`, `set_view_mode`, `set_ruler_mode`, `set_retime_cage_enabled`, `set_row_height_policy`, `set_track_row_height`, `set_key_map`), `OutlinerCommand`, `PaneQuery`, zero-allocation `HistoryStack::entries_iter`, and `const fn intersect` / `tighten` across all five resource-budget structs (`DecodeLimits`, `HistoryLimits`, `PreviewLimits`, `SubSequenceBudgets`, `GltfImportLimits`).
-
-#### Desktop UI, C99 FFI & WebAssembly
-- **`dopesheet-egui` & `dopesheet-imgui`**: Added Light Studio and High Contrast themes, draggable Split and Outliner sashes, variable-height zebra striping and markers, 1-2-5 `ValueAxis` grids with badge collision avoidance, dynamic-width playhead readouts, clip label scrims, unified context-menu and shortcut clipboards, coalesced Inspector editing with `Esc` cancel, and full retained metadata on `TimelineWidgetOutput`.
-- **`dopesheet-ffi`**: Added archive track discovery (`ds_doc_tracks`, `ds_doc_track_at`, `ds_doc_timebase`), Q64.64 real-time evaluation for curve, quaternion, and group plans (`*_evaluate_real`), and `ds_decode_limits_tighten`.
-- **`dopesheet-wasm` & Web Playground**: Upgraded to `SCHEMA_VERSION = 2` (40 buffers adding `row_indices`, `row_content_y`, and `retime_cage`), strict JS numeric boundary checks, retained revision and capture getters, `value_axis_ticks`, and offscreen static-layer caching in `examples/web-playground/` (`0.00 ms` static rebuild during 100k-key playback).
-
-### Changed (**Breaking**)
-
-- **`InputOutcome` pending actions**: Replaced the three separate pending fields (`pending_commit`, `pending_plan`, `pending_history`) with a single `pending_action: Option<PendingAction>` (`Clipboard`, `Curve`, `Timeline`, `History`), and added `capture: CaptureEffect` and `committed: Option<CommitSummary>`.
-- **`dopesheet-imgui::ClipFieldEdit`**: Now re-exports `dopesheet::ClipFieldEdit`. Update `ClipFieldEdit::FadeEnvelope { incoming, envelope }` call sites to pass `envelope: Some(envelope)` (or `None` to remove the fade).
-- **Stricter viewport & paste validation**:
-  - `Viewport2D::validate_for_projection()` now rejects non-finite `px_per_tick()`, row heights below `1.0 px`, and Split ratios outside `0.1..=0.9` (use `Viewport2D::clamp_split_ratio`).
-  - `Viewport2D::set_layout_anchored` is limited to uniform row heights; use `TimelineSession` for variable-height anchoring.
-  - `TrackMapping::SameTracks` paste now requires matching `InstanceId` as well as `DocId`; use `SingleTargetTrack` or `Remap` across document instances.
-- **WASM Schema 2**: `dopesheet-wasm` bumped `SCHEMA_VERSION` from `1` to `2`. Buffers `0..=36` keep their existing layout; buffers `37..=39` add `row_indices`, `row_content_y`, and `retime_cage`. Discrete JS number inputs now reject negative, fractional, non-finite, or out-of-range values.
-- **Internal layout**: `MultiViewHost`'s publication log now uses `VecDeque`, and Graph-only header rows now share `TimelineViewSnapshot::visible_rows`.
+- **Core — Retained projection & axes**: Added `LayerRevisions` (`static_content`, `non_playhead`, `ruler`, `rows`, `geometry`, `curves`, `playhead`, `overlay`, `storage`), `RowHeightPolicy` (`Uniform`, `ByKind`), per-track height overrides, unified `TimelineViewSnapshot::visible_rows` across all view modes, `VisibleTrackRow::{row_index, content_y_px}`, `RowPrimitiveRanges`, `CurvePrimitiveRanges`, optional zero-allocation `SnapshotTextPool`, `TimeAxis`, `RowAxis`, `ScrollAlignment`, `ValueAxis` / `TrackValueAxis` / `ValueTickSolver`, and `format_axis_value_with_step`.
+- **Core — Multi-track live preview & evaluation**: Extended `PreviewWorkspace` with live leases for `Quat`, `Discrete`, `Marker`, and `Clip` (`LiveReflow`), added `evaluate_quat_at_view`, `sample_clips_view` (reading live curve time-warps), and `sample_events_interval_view`, and enabled multi-track/group summary dragging, Retime Cage across all timed tracks (with Hermite derivative scaling on quaternion tracks), and interactive marker body/edge dragging.
+- **Core & Workspace — Property edits, coalescing & keymaps**: Added `KeyFieldEdit`, `ClipFieldEdit`, and `MarkerFieldEdit` planners, constant-memory `HistoryStack::record_coalesced` (`CoalesceKey` + `break_coalescing`), `KeyMap` presets (`default`, `blender`, `maya`, `daw`), 13 new `TimelineCommand`s, workspace-owned key clipboard, `serde` persistence for `Viewport2D`, `KeyMap`, `TrackFilter`, and `SessionPreferences`, auto-linking pane mutators (`mutate_viewport`, `set_view_mode`, `set_ruler_mode`, `set_retime_cage_enabled`, `set_row_height_policy`, `set_track_row_height`, `set_key_map`), `OutlinerCommand`, `PaneQuery`, zero-allocation `HistoryStack::entries_iter`, and `const fn intersect` / `tighten` across all five resource-budget types (`DecodeLimits`, `HistoryLimits`, `PreviewLimits`, `SubSequenceBudgets`, `GltfImportLimits`).
+- **Desktop UI (`dopesheet-egui`, `dopesheet-imgui`)**: Added Light Studio and High Contrast themes, draggable Split and Outliner sashes, variable-height zebra striping and markers, 1-2-5 `ValueAxis` grids, dynamic-width playhead readouts, clip label scrims, unified context-menu and shortcut clipboards, coalesced Inspector editing with `Esc` cancel, and retained metadata (`layer_revisions`, `row_metrics`, `capture`, `committed`) on `TimelineWidgetOutput`.
+- **C99 FFI (`dopesheet-ffi`)**: Added archive track discovery (`ds_doc_tracks`, `ds_doc_track_at`, `ds_doc_timebase`), Q64.64 real-time evaluation across curve, quaternion, and group plans (`*_evaluate_real`), and `ds_decode_limits_tighten`.
+- **WebAssembly (`dopesheet-wasm`, `examples/web-playground/`)**: Upgraded to Schema 2 (40 buffers), added retained revision/capture/commit getters, `value_axis_ticks`, row-height and keymap APIs, and offscreen static-layer caching in the playground.
 
 ### Fixed
 
-#### Core & Multi-View Workspace
-- **Selection & marquee**: Fixed Split-mode downward marquee drags dropping clips across the pane boundary, clipped horizontal marquee bounds to the canvas, unified marquee and rendering row centers, excluded ephemeral breakdown keys from `SelectAll`, and kept live peer-pane marquee selections aligned with active previews.
-- **Retime Cage & previews**: Kept Dope Sheet cage bounds synchronized across collapse, reorder, filter, and selection changes; ignored scrolled-off cages during hit testing; matched Ripple AutoSplit live crossfade phase with committed NLE results; validated crossfade media handles in `update_clip_preview_lease`; and kept single-key `Quat`/`Discrete` commits sparse.
-- **Controlled editing & capabilities**: Allowed marker-only sessions (`MARKER_EDIT`) to approve marker drags, re-checked command capabilities (`CLIPBOARD`) on controlled `DuplicateSelection`, bound delayed clipboard actions to their original document stamp and playhead tick, and avoided wiping the key clipboard when copying clip/marker-only selections.
-- **Axis math, history & multi-pane sync**: Fixed `ValueAxis` precision under large offsets and extreme zoom, direction-aware scroll rounding for `ScrollAlignment`, SMPTE drop-frame reconciliation on `reload_doc`, cross-pane `CaptureEffect::Release` delivery, external preview reconciliation on empty history jumps and `TickDt`, and bounded memory for coalesced transition edits.
+- **Core & Workspace**: Fixed Split-mode downward marquee drags dropping clips across the pane boundary, clipped horizontal marquee hit bounds to the canvas, preserved atomicity when a linked peer has an invalid viewport, propagated restored marquee selections on unoriginated edits (`apply_edit`, `undo`, `redo`, `jump_history`), resolved incompatible SMPTE drop-frame rulers on `reload_doc`, and preserved `VisibleCrossfade` weight precision past `2^53` ticks.
+- **Desktop UI**: Fixed `dopesheet-egui` missing `egui-winit` native `Event::Copy` / `Event::Paste` and `Esc` / arrow focus retention during canvas drags, prevented two `dopesheet-imgui` timelines in one window from both executing destructive shortcuts, unified context-menu and shortcut clipboards, refreshed hover/cursor state when the timeline moves under a stationary pointer, clipped retime cages strictly to their owning panes, and bound `Shift+=` (`+`) to zoom in on US keyboards.
+- **WebAssembly & Playground**: Restored `WasmStudio::playhead_x_px()`, fixed chorded mouse-button drag release when another button remains held, and blocked keyboard auto-repeat from re-firing destructive edit shortcuts.
 
-#### Desktop UI (`egui` / `ImGui`) & Web Playground
-- **Inspector safety**: Prevented active ImGui marker text inputs from overwriting edits from another pane or reload, staged marker/fade keyboard edits so `Esc` discards cleanly without leaving reverse undo entries, preserved full `i64` tick precision in egui fade fields, guarded embedded NUL characters in ImGui labels, and fixed dynamic incoming/outgoing fade ID collisions.
-- **Shortcuts, focus & hit testing**: Handled `egui` native `Event::Copy`/`Paste` alongside raw shortcuts, kept `Esc` drag cancellation and arrow stepping working under `egui` focus management, scoped ImGui shortcuts to one active timeline per window, prevented Split sash right-clicks from reopening stale context menus, clamped short-row `M/S/L` buttons (exposing flags in row menus when collapsed), and refreshed hover/cursor state when the scene moves under a stationary pointer.
-- **Rendering & Web resilience**: Fixed variable-height marker painting, Light Studio selected range-marker text contrast, narrow-window Outliner width preservation, short/deep-zoom Y-axis labels, and Web Playground chorded mouse-button drag release, key-repeat filtering, and post-error full buffer resync.
+Full diff: https://github.com/Latias94/dopesheet/compare/v0.4.0...v0.5.0
 
 ## [0.4.0] - 2026-12-20
 
