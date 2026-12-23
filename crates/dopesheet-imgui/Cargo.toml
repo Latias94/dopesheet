@@ -28,5 +28,5 @@ dear-imgui-rs = "0.24.0"
 allocation-counter.workspace = true
 dear-app = "0.24.0"
 dear-imgui-wgpu = "0.24.0"
-png = "0.18"
+png.workspace = true
 pollster = "1.0"

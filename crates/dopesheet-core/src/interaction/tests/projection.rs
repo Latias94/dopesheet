@@ -614,7 +614,7 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
                     geometry: true,
                     ..overlay
                 },
-                &[Damage::Rows, Damage::Overlay],
+                &[Damage::Rows, Damage::StorageRebased, Damage::Overlay],
                 warmed,
             );
         }
@@ -636,7 +636,12 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
                     playhead: true,
                     ..overlay
                 },
-                &[Damage::Transform, Damage::Overlay, Damage::Playhead],
+                &[
+                    Damage::Transform,
+                    Damage::StorageRebased,
+                    Damage::Overlay,
+                    Damage::Playhead,
+                ],
                 warmed,
             );
         }
@@ -680,6 +685,12 @@ fn committed_peer_refreshes_identity_while_follower_reprojects_only_leased_track
             true,
         );
         assert_eq!(committed.identity.unwrap().preview_seq, doc.preview_seq());
+        // Colliding at x=200 and separating back at x=110 changes flat primitive counts (rebases storage).
+        let expected_damage: &[Damage] = if i == 4 || i == 5 {
+            &[Damage::Track(track), Damage::StorageRebased]
+        } else {
+            &[Damage::Track(track)]
+        };
         expect_update(
             &mut doc,
             &follower,
@@ -689,7 +700,7 @@ fn committed_peer_refreshes_identity_while_follower_reprojects_only_leased_track
                 curves: true,
                 ..Default::default()
             },
-            &[Damage::Track(track)],
+            expected_damage,
             i > 1,
         );
     }
@@ -837,7 +848,7 @@ fn publication_damage_matches_oracle_after_rename_edit_history_and_collapse() {
                 curves: true,
                 ..Default::default()
             },
-            &[Damage::Rows],
+            &[Damage::Rows, Damage::Layout, Damage::StorageRebased],
             true,
         );
     }
@@ -916,7 +927,11 @@ fn normalized_handles_and_value_drag_match_the_oracle_without_allocating() {
                 geometry: true,
                 ..Default::default()
             },
-            &[Damage::Styles, Damage::Handles(track)],
+            &[
+                Damage::Styles,
+                Damage::Handles(track),
+                Damage::StorageRebased,
+            ],
             i > 1,
         );
         view.selection.keys.clear();
@@ -928,7 +943,11 @@ fn normalized_handles_and_value_drag_match_the_oracle_without_allocating() {
                 geometry: true,
                 ..Default::default()
             },
-            &[Damage::Styles, Damage::Handles(track)],
+            &[
+                Damage::Styles,
+                Damage::Handles(track),
+                Damage::StorageRebased,
+            ],
             i > 1,
         );
     }
@@ -1088,7 +1107,14 @@ fn live_reflow_and_marker_commits_refresh_only_affected_rows() {
                 ..Default::default()
             }
         );
-        assert_eq!(update.damage, [Damage::Rows, Damage::Track(marker_track)]);
+        assert_eq!(
+            update.damage,
+            [
+                Damage::Rows,
+                Damage::Track(marker_track),
+                Damage::StorageRebased
+            ]
+        );
         assert_reference(&mut doc, &view, &out);
     }
 }
@@ -1411,4 +1437,163 @@ fn marquee_uses_graph_survivors_and_merges_sheet_gesture_keys_once() {
         assert_eq!(view.selection.keys, expected);
         view.handle_input(&mut doc, up((170., 275.))).unwrap();
     }
+}
+
+#[test]
+fn retained_layer_revisions_row_ranges_and_metadata_contracts() {
+    use crate::model::{Clip, ClipLoopMode, Marker, MarkerTrack};
+    let mut doc = setup(625);
+    let (curve_a, [ka1, ka2]) = add_curve(&mut doc, None, [key(40, 0.5), key(120, 1.5)]);
+    let (curve_b, [kb1]) = add_curve(&mut doc, None, [key(80, -0.5)]);
+    let clips_t = clip_track(&mut doc);
+    let c1 = clip(&mut doc, clips_t, 50, 150);
+    let markers_t = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.add_marker(
+        markers_t,
+        Marker::new(range(60, 90), PayloadId(7), "cue".into()),
+    )
+    .unwrap();
+
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    };
+    view.retime_cage_enabled = true;
+    let mut out = TimelineViewSnapshot::default();
+    let fresh = TimelineViewSnapshot::default();
+    assert_ne!(
+        out.layer_revisions.snapshot_id,
+        fresh.layer_revisions.snapshot_id
+    );
+
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.row_metrics.total_rows, 4);
+    assert_eq!(out.visible_rows.len(), 4);
+    for (idx, row) in out.visible_rows.iter().enumerate() {
+        assert_eq!(row.row_index, idx as u32);
+        assert_eq!(
+            row.content_y_px,
+            idx as f32 * view.viewport.layout.row_height_px
+        );
+    }
+    assert_eq!(out.row_dopesheet_keys(0).len(), 2);
+    assert_eq!(out.row_dopesheet_keys(1).len(), 1);
+    assert_eq!(out.row_clips(2).len(), 1);
+    assert_eq!(out.row_clips(2)[0].clip_id, c1);
+    assert_eq!(out.row_clips(2)[0].row_index, 2);
+    assert_eq!(out.row_clips(2)[0].range, range(50, 150));
+    assert!(!out.row_clips(2)[0].media_segments_truncated);
+    assert_eq!(out.row_markers(3).len(), 1);
+    assert_eq!(out.row_markers(3)[0].range, range(60, 90));
+    assert_eq!(out.graph_keys[0].tick, Tick(40));
+    assert_eq!(out.graph_keys[0].value, 0.5);
+
+    // 1) Playhead-only update bumps ONLY playhead, leaving static_content/non_playhead/storage O(1)-intact and 0 B alloc!
+    let before_playhead = out.layer_revisions;
+    view.playback.playhead = real(100);
+    let alloc = allocation_counter::measure(|| {
+        update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    });
+    assert_eq!(alloc.bytes_total, 0);
+    assert_eq!(out.layer_revisions.playhead, before_playhead.playhead + 1);
+    assert_eq!(
+        out.layer_revisions.static_content,
+        before_playhead.static_content
+    );
+    assert_eq!(
+        out.layer_revisions.non_playhead,
+        before_playhead.non_playhead
+    );
+    assert_eq!(out.layer_revisions.storage, before_playhead.storage);
+
+    // 2) Selecting a track mutates row.selected AND honestly marks layers.rows + Damage::Rows + bumps rows & static_content!
+    let before_row_sel = out.layer_revisions;
+    view.selection.tracks.push(curve_b);
+    let update = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
+    assert!(update.layers.rows);
+    assert!(update.damage.contains(&Damage::Rows));
+    assert!(out.visible_rows[1].selected);
+    assert_eq!(out.layer_revisions.rows, before_row_sel.rows + 1);
+    assert_eq!(
+        out.layer_revisions.static_content,
+        before_row_sel.static_content + 1
+    );
+    assert_eq!(out.layer_revisions.storage, before_row_sel.storage);
+
+    // 3) Retime cage projects exact sheet_y_range_px matching the selected key rows!
+    view.selection.keys = vec![(curve_a, ka1), (curve_a, ka2)];
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    let cage = out.retime_cage_px.expect("active retime cage");
+    assert_eq!(
+        cage.sheet_y_range_px,
+        Some((
+            out.visible_rows[0].row_y_px,
+            out.visible_rows[0].row_y_px + out.visible_rows[0].height_px
+        ))
+    );
+
+    // 4) Adding a key to row 0 rebases row 1's slice ranges cleanly!
+    let before_rebase = out.layer_revisions;
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::InsertCurveKey {
+            track: curve_a,
+            key: key(80, 1.0),
+        }],
+    );
+    let receipt = doc
+        .apply_owned(delta)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .receipt;
+    view.sync_document(&mut doc).unwrap();
+    let update =
+        update_view_snapshot_with_changes(&mut doc, &view, &mut out, [receipt.change_scope()])
+            .unwrap();
+    assert!(update.damage.contains(&Damage::StorageRebased));
+    assert_eq!(out.layer_revisions.storage, before_rebase.storage + 1);
+    assert_eq!(out.row_dopesheet_keys(0).len(), 3);
+    assert_eq!(out.row_dopesheet_keys(1).len(), 1);
+    assert_eq!(out.row_dopesheet_keys(1)[0].key_id, kb1);
+
+    // 5) Anti-ABA: clear() strictly increments every revision (never resets to 0).
+    let before_clear = out.layer_revisions;
+    out.clear();
+    assert!(out.layer_revisions.static_content > before_clear.static_content);
+    assert!(out.layer_revisions.non_playhead > before_clear.non_playhead);
+    assert!(out.layer_revisions.playhead > before_clear.playhead);
+    assert!(out.layer_revisions.storage > before_clear.storage);
+
+    // 6) Media segment truncation flag: exact 64 spans -> false, 65 spans -> true.
+    let loop_track = clip_track(&mut doc);
+    let mut loop_clip = Clip::new(
+        range(0, 640),
+        Tick::ZERO,
+        crate::FrameRate::default(),
+        PayloadId(99),
+    )
+    .unwrap();
+    loop_clip.available_range = Some(range(0, 10));
+    loop_clip.loop_mode = ClipLoopMode::Loop;
+    let c64 = doc.add_clip(loop_track, loop_clip.clone()).unwrap();
+    view.viewport.time_min = real(0);
+    view.viewport.time_spanned = 700.0;
+    view.sync_document(&mut doc).unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    let vis64 = out.clips.iter().find(|c| c.clip_id == c64).unwrap();
+    assert_eq!(vis64.media_segment_len, 64);
+    assert!(!vis64.media_segments_truncated);
+
+    doc.remove_clip(loop_track, c64).unwrap();
+    loop_clip.duration = Tick(650);
+    let c65 = doc.add_clip(loop_track, loop_clip).unwrap();
+    view.sync_document(&mut doc).unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    let vis65 = out.clips.iter().find(|c| c.clip_id == c65).unwrap();
+    assert_eq!(vis65.media_segment_len, 64);
+    assert!(vis65.media_segments_truncated);
 }

@@ -566,15 +566,15 @@ impl TimelineSession {
 
     fn geometry<'a>(&'a self, doc: &'a TimelineDoc) -> Geometry<'a> {
         self.refresh_rows(doc);
-        Geometry {
+        Geometry::new(
             doc,
-            viewport: &self.viewport,
-            view: self.read_view(),
-            visibility: TrackVisibility {
+            &self.viewport,
+            self.read_view(),
+            TrackVisibility {
                 raw: self.overlay_input().track_visibility(),
                 cache: Some(&self.rows),
             },
-        }
+        )
     }
 
     /// Invalidates local gesture state after host edits, including undo and redo.
@@ -1513,15 +1513,15 @@ impl TimelineSession {
                 }
             }
             Some(Gesture::Marquee(marquee)) => {
-                let geometry = Geometry {
+                let geometry = Geometry::new(
                     doc,
-                    viewport: &self.viewport,
+                    &self.viewport,
                     view,
-                    visibility: TrackVisibility {
+                    TrackVisibility {
                         cache: Some(&self.rows),
                         ..TrackVisibility::default()
                     },
-                };
+                );
                 self.selection.update(|set| {
                     let (rect, changed) = marquee.update(geometry, set, pointer);
                     self.selection_rect = Some(rect);
@@ -1793,7 +1793,7 @@ impl TimelineSession {
         if self.cage_screen.get() != Some(self.viewport) {
             let logical = self.cage_logical.borrow();
             self.cage.set(logical.times.map(|(min_tick, max_tick)| {
-                let geometry = self.geometry(doc);
+                let geometry = self.geometry(doc).with_resolved_axis();
                 let overlay = self.overlay_input();
                 let mut min = f64::INFINITY;
                 let mut max = f64::NEG_INFINITY;

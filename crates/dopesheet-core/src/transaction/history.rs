@@ -33,6 +33,46 @@ impl Default for HistoryLimits {
     }
 }
 
+impl HistoryLimits {
+    /// Monotonically combines two history budgets. `DropAndReset` is strictly tighter than
+    /// `KeepNewest`.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        const fn min_usize(a: usize, b: usize) -> usize {
+            if a < b { a } else { b }
+        }
+        let Self {
+            max_entries: a_entries,
+            max_bytes: a_bytes,
+            oversized_entry: a_policy,
+        } = self;
+        let Self {
+            max_entries: b_entries,
+            max_bytes: b_bytes,
+            oversized_entry: b_policy,
+        } = other;
+        let oversized_entry = match (a_policy, b_policy) {
+            (OversizedEntryPolicy::DropAndReset, _) | (_, OversizedEntryPolicy::DropAndReset) => {
+                OversizedEntryPolicy::DropAndReset
+            }
+            (OversizedEntryPolicy::KeepNewest, OversizedEntryPolicy::KeepNewest) => {
+                OversizedEntryPolicy::KeepNewest
+            }
+        };
+        Self {
+            max_entries: min_usize(a_entries, b_entries),
+            max_bytes: min_usize(a_bytes, b_bytes),
+            oversized_entry,
+        }
+    }
+
+    /// Monotonically tightens this budget against `other`. Alias of [`Self::intersect`].
+    #[must_use]
+    pub const fn tighten(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     restore: RestoreEdit,

@@ -14,9 +14,9 @@ use crate::time::{Tick, TickRange, TickReal};
 
 use super::snapshot::{ProjectionInput, TimeWindow, finite_pixel};
 use super::{
-    DensitySpan, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip,
+    DensitySpan, RowAxis, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip,
     VisibleClipMediaSegment, VisibleCrossfade, VisibleKeyMarker, VisibleMarker, VisibleTrackKind,
-    VisibleTrackRow, row_bounds,
+    VisibleTrackRow,
 };
 
 const MIN_KEY_GAP_PX: f64 = 3.0;
@@ -39,13 +39,7 @@ fn pane(viewport: &Viewport2D) -> (f32, f32) {
 }
 
 pub(crate) fn metrics(viewport: &Viewport2D, total_rows: usize) -> RowMetrics {
-    let (top, bottom) = pane(viewport);
-    let content_height_px = (total_rows as f32 * viewport.layout.row_height_px).min(f32::MAX);
-    RowMetrics {
-        total_rows,
-        content_height_px,
-        max_scroll_y_px: (content_height_px - (bottom - top)).max(0.0),
-    }
+    RowAxis::for_pane(viewport, pane(viewport)).metrics(total_rows)
 }
 
 /// Projects just the on-screen rows and measures the entire filtered tree.
@@ -83,12 +77,14 @@ pub(super) fn project_rows(
     out: &mut Vec<VisibleTrackRow>,
     cached: Option<&super::PaneRows>,
 ) -> Result<usize> {
-    let (top, bottom) = pane(viewport);
+    let row_axis = RowAxis::for_pane(viewport, pane(viewport));
+    let top = row_axis.pane_top_px();
+    let bottom = row_axis.pane_bottom_px();
     let height = viewport.layout.row_height_px;
     let mut total_rows = 0;
     let mut push = |index: usize, track: super::rows::TrackRow<'_>| -> Result<()> {
-        let (y, end_y) = row_bounds(viewport, top, index);
-        if top >= bottom || y >= f64::from(bottom) {
+        let (y, end_y) = row_axis.screen_bounds(index);
+        if top >= bottom || y >= bottom {
             return Ok(());
         }
         let track_id = track.id;
@@ -111,11 +107,14 @@ pub(super) fn project_rows(
                         .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
                 },
             );
-        if end_y > f64::from(top) {
+        if end_y > top {
+            let row_index = u32::try_from(index).unwrap_or(u32::MAX);
             out.push(VisibleTrackRow {
                 track_id,
                 track_rev: entry.revision(),
+                row_index,
                 depth: track.depth,
+                content_y_px: finite_pixel(row_axis.content_y(index)),
                 row_y_px: y as f32,
                 height_px: height,
                 kind,
@@ -140,10 +139,7 @@ pub(super) fn project_rows(
     };
     if let Some(rows) = cached {
         total_rows = rows.expanded.rows().len();
-        for index in rows
-            .expanded
-            .visible_window(viewport.scroll_y_px, bottom - top, height)
-        {
+        for index in row_axis.visible_range(total_rows) {
             let id = rows.expanded.rows()[index];
             push(
                 index,
@@ -168,10 +164,14 @@ pub(super) fn project(
     input: ProjectionInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
     partial: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let tree = doc.track_tree();
     let mut offsets = [0; 7];
     let mut media_changed = false;
+    let mut storage_rebased = !partial;
+    if partial {
+        snapshot.row_offsets.clear();
+    }
     for index in 0..snapshot.visible_rows.len() {
         let row = snapshot.visible_rows[index];
         let old = if partial {
@@ -179,6 +179,7 @@ pub(super) fn project(
         } else {
             [0; 7]
         };
+        snapshot.row_offsets.push(offsets);
         let dirty = !partial || snapshot.dirty_tracks.binary_search(&row.track_id).is_ok();
         if !dirty {
             for (offset, size) in offsets.iter_mut().zip(old) {
@@ -207,9 +208,10 @@ pub(super) fn project(
             TrackKind::Marker(track) => {
                 let reflow = input.overlay.live_reflow_markers;
                 if reflow.is_empty() {
+                    let min_tick = input.window.min.floor_tick();
+                    let first = track.max_end().partition_point(|&end| end < min_tick);
                     snapshot.markers.extend(
-                        track
-                            .markers()
+                        track.markers()[first..]
                             .iter()
                             .map_while(|&id| {
                                 let marker = doc.marker(id)?;
@@ -221,6 +223,8 @@ pub(super) fn project(
                                 Some(VisibleMarker {
                                     marker_id: marker.id,
                                     track_id: row.track_id,
+                                    row_index: row.row_index,
+                                    range: marker.range,
                                     x0,
                                     x1,
                                     row_y: row.row_y_px,
@@ -243,6 +247,8 @@ pub(super) fn project(
                             Some(VisibleMarker {
                                 marker_id: marker.id,
                                 track_id: row.track_id,
+                                row_index: row.row_index,
+                                range,
                                 x0,
                                 x1,
                                 row_y: row.row_y_px,
@@ -276,6 +282,9 @@ pub(super) fn project(
         let added = core::array::from_fn(|i| after[i] - before[i]);
         if partial {
             use super::snapshot::replace_tail;
+            if added != old {
+                storage_rebased = true;
+            }
             replace_tail(&mut snapshot.dopesheet_keys, offsets[0], old[0], before[0]);
             replace_tail(&mut snapshot.summary_keys, offsets[1], old[1], before[1]);
             replace_tail(&mut snapshot.density_spans, offsets[2], old[2], before[2]);
@@ -304,7 +313,7 @@ pub(super) fn project(
             start += clip.media_segment_len;
         }
     }
-    Ok(())
+    Ok(storage_rebased)
 }
 
 pub(super) fn restyle(
@@ -510,7 +519,14 @@ fn project_leaf(
     {
         scratch.clear();
         collect_buckets(input, row.track_id, keys, indices, scratch, false);
-        emit_density(input.window, row.track_id, row_y_px, scratch, density);
+        emit_density(
+            input.window,
+            row.track_id,
+            row.row_index,
+            row_y_px,
+            scratch,
+            density,
+        );
         return;
     }
     markers.extend(indices.map(|index| {
@@ -519,6 +535,7 @@ fn project_leaf(
         VisibleKeyMarker {
             track_id: row.track_id,
             key_id: key.id,
+            row_index: row.row_index,
             tick,
             x_px: input.window.visible_x(tick.into()),
             row_y_px,
@@ -587,6 +604,7 @@ fn project_group(
         emit_density(
             input.window,
             row.track_id,
+            row.row_index,
             y,
             buckets,
             &mut snapshot.density_spans,
@@ -596,6 +614,7 @@ fn project_group(
             .summary_keys
             .extend(buckets.iter().map(|b| SummaryKeyMarker {
                 group_track_id: row.track_id,
+                row_index: row.row_index,
                 tick: b.first,
                 x_px: input.window.visible_x(b.first.into()),
                 row_y_px: y,
@@ -630,8 +649,8 @@ fn collect_buckets(
     count_selected: bool,
 ) {
     let window = input.window;
-    let max_px = libm::floor(window.width);
-    let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width));
+    let max_px = libm::floor(window.width_px);
+    let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width_px));
     let count_selected = count_selected && !input.selected_keys(track).is_empty();
     let mut index = indices.start;
     while index < indices.end {
@@ -695,6 +714,7 @@ fn partition(range: Range<usize>, mut before: impl FnMut(usize) -> bool) -> usiz
 fn emit_density(
     window: TimeWindow,
     track_id: TrackId,
+    row_index: u32,
     row_y_px: f32,
     buckets: &[DensityBucket],
     out: &mut Vec<DensitySpan>,
@@ -702,6 +722,7 @@ fn emit_density(
     let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1) as f32;
     out.extend(buckets.iter().map(|b| DensitySpan {
         track_id,
+        row_index,
         row_y_px,
         min_x_px: window.visible_x(b.first.into()),
         max_x_px: window.visible_x(b.last.into()),
@@ -762,9 +783,10 @@ fn project_clips(
         }
         if let Some((left, left_range)) = previous
             && let Some(overlap) = range.intersection(left_range)
-            && let Some((x0, x1)) = window.range_x(overlap)
+            && let Some((vis_start, vis_end)) = window.intersect(overlap)
             && let Some(edge) = doc.crossfade(row.track_id, left, id)
         {
+            let origin = TickReal::from_tick(overlap.start());
             snapshot.crossfades.push(VisibleCrossfade {
                 envelope: edge.envelope,
                 visible_offset: window
@@ -773,10 +795,15 @@ fn project_clips(
                     .max(overlap.start())
                     .checked_sub(overlap.start())
                     .expect("offset within the overlap"),
+                visible_start_local: TickReal(vis_start.0 - origin.0),
+                visible_end_local: TickReal(vis_end.0 - origin.0),
+                left_clip: left,
+                right_clip: id,
                 transition_id: edge.id,
                 track_id: row.track_id,
-                x0,
-                x1,
+                row_index: row.row_index,
+                x0: window.visible_x(vis_start),
+                x1: window.visible_x(vis_end),
                 row_y: row.row_y_px,
                 height: row.height_px,
                 curve: edge.curve(),
@@ -844,11 +871,16 @@ fn project_clip(
 
     let segments = &mut snapshot.clip_media_segments;
     let media_segment_start = segments.len();
+    let mut media_segments_truncated = false;
     visit_clip_media_spans(
         clip,
         warp,
         local_window,
         |[start, end], [source_start_tick, source_end_tick], lap| {
+            if segments.len() - media_segment_start == MAX_CLIP_MEDIA_SEGMENTS {
+                media_segments_truncated = true;
+                return ControlFlow::Break(());
+            }
             segments.push(VisibleClipMediaSegment {
                 x0: window.visible_x(start),
                 x1: window.visible_x(end),
@@ -857,16 +889,14 @@ fn project_clip(
                 lap,
                 reversed: source_end_tick < source_start_tick,
             });
-            if segments.len() - media_segment_start == MAX_CLIP_MEDIA_SEGMENTS {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            ControlFlow::Continue(())
         },
     )?;
     snapshot.clips.push(VisibleClip {
         clip_id: clip.id,
         track_id: row.track_id,
+        row_index: row.row_index,
+        range,
         payload: clip.payload,
         loop_mode: clip.loop_mode,
         x0: window.visible_x(min),
@@ -879,6 +909,7 @@ fn project_clip(
         source_uv,
         media_segment_start,
         media_segment_len: segments.len() - media_segment_start,
+        media_segments_truncated,
     });
     Ok(true)
 }

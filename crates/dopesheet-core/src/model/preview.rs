@@ -67,6 +67,34 @@ impl Default for PreviewLimits {
     }
 }
 
+impl PreviewLimits {
+    /// Monotonically combines two preview budgets, taking the stricter cap for every field.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        const fn min_usize(a: usize, b: usize) -> usize {
+            if a < b { a } else { b }
+        }
+        let Self {
+            max_mirror_bytes: a_mirror,
+            auto_tangent_local_limit: a_tangent,
+        } = self;
+        let Self {
+            max_mirror_bytes: b_mirror,
+            auto_tangent_local_limit: b_tangent,
+        } = other;
+        Self {
+            max_mirror_bytes: min_usize(a_mirror, b_mirror),
+            auto_tangent_local_limit: min_usize(a_tangent, b_tangent),
+        }
+    }
+
+    /// Monotonically tightens this budget against `other`. Alias of [`Self::intersect`].
+    #[must_use]
+    pub const fn tighten(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+}
+
 /// Explicit tangent writes use the default. Enable recalculation for automatic handles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LocalEditIntent {
@@ -784,6 +812,13 @@ impl PreviewWorkspace {
 
     fn active_tracks(&self) -> &[PreviewCurveTrack] {
         &self.tracks[..self.active.map_or(0, |active| active.tracks)]
+    }
+
+    /// Iterates tracks currently backed by an active preview lease in O(active_tracks).
+    pub fn active_track_ids(&self) -> impl Iterator<Item = TrackId> + '_ {
+        self.active_tracks()
+            .iter()
+            .filter_map(|preview| preview.track)
     }
 
     fn track_index(&self, id: TrackId) -> Option<usize> {

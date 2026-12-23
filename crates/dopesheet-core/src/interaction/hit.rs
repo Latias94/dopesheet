@@ -1,11 +1,12 @@
 //! Allocation-free hit-testing with a consistent priority across panes.
 
 use crate::curve::{Interpolation, monotone_span_handles};
+use crate::error::{CoreError, Result};
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange};
-use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
+use crate::view::{RetimeCageBounds, RowAxis, ViewOverlayInput, Viewport2D};
 
 use super::geometry::{Geometry, KeyPoint, Pane, Point, in_pane, project_y, tick_bounds};
 
@@ -29,6 +30,37 @@ impl Default for HitRadii {
             marker_px: 5.0,
             cage_handle_px: 5.0,
         }
+    }
+}
+
+impl HitRadii {
+    /// Scales all hit radii uniformly by a positive finite factor (e.g. `2.0` for 2x text/touch).
+    pub fn scaled(self, factor: f32) -> Result<Self> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("HitRadii::scaled"));
+        }
+        let next = Self {
+            key_px: self.key_px * factor,
+            handle_px: self.handle_px * factor,
+            clip_edge_px: self.clip_edge_px * factor,
+            playhead_px: self.playhead_px * factor,
+            marker_px: self.marker_px * factor,
+            cage_handle_px: self.cage_handle_px * factor,
+        };
+        if ![
+            next.key_px,
+            next.handle_px,
+            next.clip_edge_px,
+            next.playhead_px,
+            next.marker_px,
+            next.cage_handle_px,
+        ]
+        .into_iter()
+        .all(|r| r.is_finite() && r >= 0.0)
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("HitRadii::scaled"));
+        }
+        Ok(next)
     }
 }
 
@@ -188,15 +220,15 @@ impl<'a> HitTest<'a> {
     }
 
     fn geometry(self) -> Geometry<'a> {
-        Geometry {
-            doc: self.doc,
-            viewport: self.viewport,
-            view: self.view,
-            visibility: crate::view::TrackVisibility {
+        Geometry::new(
+            self.doc,
+            self.viewport,
+            self.view,
+            crate::view::TrackVisibility {
                 raw: self.overlay.track_visibility(),
                 cache: self.rows,
             },
-        }
+        )
     }
 
     fn companions(self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
@@ -250,21 +282,18 @@ impl<'a> HitTest<'a> {
     fn row_hit(self, pointer: Point, pane: Pane) -> HitTarget {
         let y = f64::from(pointer.1);
         let geometry = self.geometry();
+        let row_axis = RowAxis::for_pane(self.viewport, pane);
         let hit = if let Some(cache) = self.rows {
             let rows = cache.borrow();
-            rows.expanded
-                .row_at_y(
-                    pointer.1 - pane.0,
-                    self.viewport.scroll_y_px,
-                    self.viewport.layout.row_height_px,
-                )
+            row_axis
+                .row_at_canvas_y(pointer.1, rows.expanded.rows().len())
                 .and_then(|i| {
                     let track = rows.expanded.rows()[i];
                     Some((i, (track, self.doc.track(track)?)))
                 })
         } else {
             geometry.rows().enumerate().find(|&(index, _)| {
-                let (top, bottom) = geometry.row(pane, index);
+                let (top, bottom) = row_axis.screen_bounds(index);
                 (top..bottom).contains(&y)
             })
         };
@@ -292,7 +321,7 @@ impl<'a> HitTest<'a> {
         let target = match entry.kind() {
             TrackKind::Group => self.summary_key(track, min, max, distance),
             TrackKind::Clip(clips) => self.clip_hit(track, clips, x),
-            TrackKind::Marker(markers) => self.marker_hit(track, markers.markers(), x, center_dy),
+            TrackKind::Marker(markers) => self.marker_hit(track, markers, x, center_dy),
             _ => key_hit(),
         };
         target.unwrap_or(HitTarget::TrackRow { track })
@@ -381,14 +410,21 @@ impl<'a> HitTest<'a> {
     fn marker_hit(
         self,
         track: TrackId,
-        markers: &[MarkerId],
+        markers: &crate::model::MarkerTrack,
         x: f64,
         dy: f64,
     ) -> Option<HitTarget> {
         let mut nearest = None;
         let geometry = self.geometry();
         let reflow = self.overlay.live_reflow_markers;
-        for &id in markers {
+        let radius = f64::from(self.radii.marker_px.max(0.0));
+        let (min, _) = tick_bounds(self.viewport, x - radius, x + radius);
+        let first = if reflow.is_empty() {
+            markers.max_end().partition_point(|&end| end < min)
+        } else {
+            0
+        };
+        for &id in &markers.markers()[first..] {
             let Some(marker) = self.doc.marker(id) else {
                 continue;
             };
@@ -416,7 +452,7 @@ impl<'a> HitTest<'a> {
     }
 
     fn graph_key(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
-        let geometry = self.geometry();
+        let geometry = self.geometry().with_resolved_axis();
         let (x, y) = (f64::from(x), f64::from(y));
         let radius = f64::from(self.radii.key_px);
         let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
@@ -450,7 +486,7 @@ impl<'a> HitTest<'a> {
     }
 
     fn graph_tangent(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
-        let geometry = self.geometry();
+        let geometry = self.geometry().with_resolved_axis();
         let (x, y) = (f64::from(x), f64::from(y));
         let mut closest = None;
         let (min, max) = tick_bounds(self.viewport, 0.0, f64::from(self.viewport.canvas_px.0));
@@ -538,7 +574,7 @@ impl<'a> HitTest<'a> {
                         continue;
                     }
                     let hx = libm::fma(dt, self.viewport.px_per_tick(), time);
-                    let hy = geometry.y(value + dv, axis, pane);
+                    let hy = geometry.y_offset(value, dv, axis, pane);
                     keep_nearest(
                         &mut closest,
                         libm::hypot(hx - x, hy - y),

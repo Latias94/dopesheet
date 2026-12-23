@@ -635,12 +635,12 @@ impl<F: FnMut(Tick, &SnapCandidate) -> bool> Search<'_, F> {
         visibility: Option<&VisibilityQuery<'_>>,
     ) {
         let doc = context.doc;
-        let geometry = Geometry {
+        let geometry = Geometry::new(
             doc,
-            viewport: context.viewport,
-            view: context.read_view,
-            visibility: crate::view::TrackVisibility::default(),
-        };
+            context.viewport,
+            context.read_view,
+            crate::view::TrackVisibility::default(),
+        );
         let spread = libm::ceil(f64::from(self.policy.hysteresis.release_px) / self.px_per_tick);
         let (min, max) = TickReal::try_from_f64(spread).map_or((Tick::MIN, Tick::MAX), |span| {
             (

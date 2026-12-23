@@ -22,7 +22,7 @@ pub enum ViewMode {
     DopeSheet,
     /// Continuous F-Curve editor with tangent handles and M4 envelopes.
     GraphEditor { y_mode: YAxisMode },
-    /// Synchronized split view (`split_ratio` in `(0, 1)` is fraction allocated to `DopeSheet`).
+    /// Synchronized split view (`split_ratio` in `[0.1, 0.9]` is fraction allocated to `DopeSheet`).
     Split { split_ratio: f32, y_mode: YAxisMode },
 }
 
@@ -54,6 +54,120 @@ impl Default for RowLayoutConfig {
             ruler_height_px: 28.0,
             header_width_px: 220.0,
         }
+    }
+}
+
+impl RowLayoutConfig {
+    /// Scales layout dimensions uniformly by a positive finite factor (e.g. `2.0` for 2x text).
+    pub fn scaled(self, factor: f32) -> Result<Self> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("RowLayoutConfig::scaled"));
+        }
+        let next = Self {
+            row_height_px: self.row_height_px * factor,
+            ruler_height_px: self.ruler_height_px * factor,
+            header_width_px: self.header_width_px * factor,
+        };
+        if !next.row_height_px.is_finite()
+            || next.row_height_px <= 0.0
+            || !next.ruler_height_px.is_finite()
+            || next.ruler_height_px < 0.0
+            || !next.header_width_px.is_finite()
+            || next.header_width_px < 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("RowLayoutConfig::scaled"));
+        }
+        Ok(next)
+    }
+}
+
+/// Validated horizontal time-to-pixel transform sharing the exact quantized Q64.64 span
+/// across projection, ruler solving, hit-testing, and gestures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimeAxis {
+    pub min: TickReal,
+    pub max: TickReal,
+    pub width_px: f64,
+    pub px_per_tick: f64,
+    pub ticks_per_px: f64,
+}
+
+impl TimeAxis {
+    pub fn new(viewport: &Viewport2D) -> Result<Self> {
+        let min = viewport.time_min;
+        let max = viewport.time_max()?;
+        let width_px = f64::from(viewport.canvas_px.0);
+        let span = max.diff_f64(min);
+        let px_per_tick = width_px / span;
+        let ticks_per_px = span / width_px;
+        if !span.is_finite()
+            || span <= 0.0
+            || !px_per_tick.is_finite()
+            || px_per_tick <= 0.0
+            || !ticks_per_px.is_finite()
+            || ticks_per_px <= 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("TimeAxis"));
+        }
+        Ok(Self {
+            min,
+            max,
+            width_px,
+            px_per_tick,
+            ticks_per_px,
+        })
+    }
+
+    #[inline]
+    pub fn contains(self, time: TickReal) -> bool {
+        self.min <= time && time <= self.max
+    }
+
+    #[inline]
+    pub fn tick_to_x(self, time: TickReal) -> f64 {
+        time.diff_f64(self.min) * self.px_per_tick
+    }
+
+    #[inline]
+    pub(crate) fn x(self, time: TickReal) -> f64 {
+        self.tick_to_x(time)
+    }
+
+    #[inline]
+    pub fn visible_x(self, time: TickReal) -> f32 {
+        self.tick_to_x(time).clamp(0.0, self.width_px) as f32
+    }
+
+    pub fn x_to_tick_real(self, x_px: f64) -> Result<TickReal> {
+        if !x_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("x_px"));
+        }
+        let offset = x_px * self.ticks_per_px;
+        let delta = Viewport2D::span_delta(offset)?;
+        self.min
+            .checked_add(delta)
+            .ok_or(CoreError::ArithmeticOverflow)
+    }
+
+    pub fn key_indices(self, times: &[Tick]) -> core::ops::Range<usize> {
+        let first = times.partition_point(|&tick| TickReal::from_tick(tick) < self.min);
+        let end = times.partition_point(|&tick| TickReal::from_tick(tick) <= self.max);
+        first..end
+    }
+
+    pub fn intersect(self, range: TickRange) -> Option<(TickReal, TickReal)> {
+        let start = TickReal::from_tick(range.start());
+        if range.is_empty() {
+            return self.contains(start).then_some((start, start));
+        }
+        let min = start.max(self.min);
+        let max = TickReal::from_tick(range.end()).min(self.max);
+        (min < max).then_some((min, max))
+    }
+
+    pub fn range_x(self, range: TickRange) -> Option<(f32, f32)> {
+        let (min, max) = self.intersect(range)?;
+        Some((self.visible_x(min), self.visible_x(max)))
     }
 }
 
@@ -91,13 +205,39 @@ impl Default for Viewport2D {
 }
 
 impl Viewport2D {
-    /// Checks projection, layout, and nonnegative vertical scroll.
+    /// Minimum valid `ViewMode::Split::split_ratio` preventing degenerate zero-height panes.
+    pub const MIN_SPLIT_RATIO: f32 = 0.1;
+    /// Maximum valid `ViewMode::Split::split_ratio` preventing degenerate zero-height panes.
+    pub const MAX_SPLIT_RATIO: f32 = 0.9;
+
+    /// Clamps a candidate split ratio into `[MIN_SPLIT_RATIO, MAX_SPLIT_RATIO]`, falling back to
+    /// `0.5` for non-finite inputs.
+    #[must_use]
+    pub fn clamp_split_ratio(ratio: f32) -> f32 {
+        if ratio.is_finite() {
+            ratio.clamp(Self::MIN_SPLIT_RATIO, Self::MAX_SPLIT_RATIO)
+        } else {
+            0.5
+        }
+    }
+
+    /// Checks projection, layout, `px_per_tick()` finiteness, split bounds, and nonnegative scroll.
     pub fn validate(&self) -> Result<()> {
         self.validate_for_projection()
     }
 
     pub fn validate_for_projection(&self) -> Result<()> {
         self.time_max().map(|_| ())
+    }
+
+    /// Returns the validated horizontal time axis for this viewport.
+    pub fn time_axis(&self) -> Result<TimeAxis> {
+        TimeAxis::new(self)
+    }
+
+    /// Returns the validated vertical row axis for this viewport's dopesheet/outliner pane.
+    pub fn row_axis(&self) -> Result<super::RowAxis> {
+        super::RowAxis::from_viewport(self)
     }
 
     /// Validates the entire viewport and returns its exclusive right coordinate.
@@ -120,7 +260,11 @@ impl Viewport2D {
             || self.layout.row_height_px <= 0.0
             || !self.layout.ruler_height_px.is_finite()
             || self.layout.ruler_height_px < 0.0
-            || matches!(self.mode, ViewMode::Split { split_ratio, .. } if !(split_ratio>0.0 && split_ratio<1.0))
+            || matches!(
+                self.mode,
+                ViewMode::Split { split_ratio, .. }
+                    if !(Self::MIN_SPLIT_RATIO..=Self::MAX_SPLIT_RATIO).contains(&split_ratio)
+            )
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("Viewport2D"));
         }
@@ -128,9 +272,24 @@ impl Viewport2D {
         if delta <= TickReal::ZERO {
             return Err(CoreError::NonFiniteOrOutOfDomain("view time span"));
         }
-        self.time_min
+        let max = self
+            .time_min
             .checked_add(delta)
-            .ok_or(CoreError::ArithmeticOverflow)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let span = max.diff_f64(self.time_min);
+        let width = f64::from(self.canvas_px.0);
+        let px_per_tick = width / span;
+        let ticks_per_px = span / width;
+        if !span.is_finite()
+            || span <= 0.0
+            || !px_per_tick.is_finite()
+            || px_per_tick <= 0.0
+            || !ticks_per_px.is_finite()
+            || ticks_per_px <= 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("Viewport2D"));
+        }
+        Ok(max)
     }
 
     // The largest positive Q64.64 value rounds to exactly 2^63 as f64.
@@ -203,10 +362,14 @@ impl Viewport2D {
         Ok(())
     }
 
-    /// Logical pixels per canonical tick (`width_px / time_spanned`).
+    /// Logical pixels per canonical tick using the exact quantized Q64.64 viewport span.
     #[inline]
     pub fn px_per_tick(&self) -> f64 {
-        f64::from(self.canvas_px.0) / self.time_spanned
+        let span = Self::span_delta(self.time_spanned)
+            .ok()
+            .filter(|&delta| delta > TickReal::ZERO)
+            .map_or(self.time_spanned, |delta| delta.diff_f64(TickReal::ZERO));
+        f64::from(self.canvas_px.0) / span
     }
 
     /// Projects `t` to canvas-local horizontal pixel `x` in `f64` using origin-relative subtraction.
@@ -217,15 +380,60 @@ impl Viewport2D {
 
     /// Maps canvas-local horizontal pixel `x_px` back to `TickReal`.
     pub fn x_to_tick_real(&self, x_px: f64) -> Result<TickReal> {
+        self.time_axis()?.x_to_tick_real(x_px)
+    }
+
+    /// Updates `layout.row_height_px` while keeping the logical row at canvas-local `anchor_y_px`
+    /// stationary on screen (useful for 2x text scaling or density toggles).
+    ///
+    /// Pass `self.layout.ruler_height_px` to anchor the top visible row of the dopesheet pane.
+    /// Callers with document row metrics should clamp `scroll_y_px` afterward (or use
+    /// `TimelineSession::set_row_height_anchored`).
+    pub fn set_row_height_anchored(
+        &mut self,
+        new_row_height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<()> {
+        let next_layout = RowLayoutConfig {
+            row_height_px: new_row_height_px,
+            ..self.layout
+        };
+        self.set_layout_anchored(next_layout, anchor_y_px)
+    }
+
+    /// Updates `layout` (including row height and ruler height) while keeping the logical row
+    /// under canvas-local `anchor_y_px` stationary.
+    pub fn set_layout_anchored(
+        &mut self,
+        new_layout: RowLayoutConfig,
+        anchor_y_px: f32,
+    ) -> Result<()> {
         self.validate()?;
-        if !x_px.is_finite() {
-            return Err(CoreError::NonFiniteOrOutOfDomain("x_px"));
+        if !anchor_y_px.is_finite()
+            || !new_layout.row_height_px.is_finite()
+            || new_layout.row_height_px <= 0.0
+            || !new_layout.ruler_height_px.is_finite()
+            || new_layout.ruler_height_px < 0.0
+            || !new_layout.header_width_px.is_finite()
+            || new_layout.header_width_px < 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("set_layout_anchored"));
         }
-        let offset = (x_px / f64::from(self.canvas_px.0)) * self.time_spanned;
-        let delta = Self::span_delta(offset)?;
-        self.time_min
-            .checked_add(delta)
-            .ok_or(CoreError::ArithmeticOverflow)
+        let old_top = f64::from(self.layout.ruler_height_px);
+        let new_top = f64::from(new_layout.ruler_height_px);
+        let old_offset = (f64::from(anchor_y_px) - old_top).max(0.0);
+        let new_offset = (f64::from(anchor_y_px) - new_top).max(0.0);
+        let anchor_row =
+            (f64::from(self.scroll_y_px) + old_offset) / f64::from(self.layout.row_height_px);
+        let next_scroll = (anchor_row * f64::from(new_layout.row_height_px) - new_offset).max(0.0);
+        if !next_scroll.is_finite() || next_scroll > f64::from(f32::MAX) {
+            return Err(CoreError::NonFiniteOrOutOfDomain("set_layout_anchored"));
+        }
+        self.set_validated(Self {
+            scroll_y_px: next_scroll as f32,
+            layout: new_layout,
+            ..*self
+        })
     }
 
     /// Maps a scalar value to canvas-local vertical pixel `y` (`+y` down, `value_max` at top).
@@ -511,15 +719,9 @@ impl PaneRows {
         if graph {
             return VisibilityQuery::for_graph(&self.topology, &self.expanded, &self.filter);
         }
-        let height = viewport
-            .pane_y_ranges()
-            .dopesheet
-            .map_or(0., |(a, b)| b - a);
-        let window = self.expanded.visible_window(
-            viewport.scroll_y_px,
-            height,
-            viewport.layout.row_height_px,
-        );
+        let window = viewport.pane_y_ranges().dopesheet.map_or(0..0, |pane| {
+            super::RowAxis::for_pane(viewport, pane).visible_range(self.expanded.rows().len())
+        });
         VisibilityQuery::new(&self.topology, &self.expanded, Some(window))
     }
 

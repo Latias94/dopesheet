@@ -5,7 +5,8 @@ use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::interaction::SelectionSet;
 use crate::model::{TimelineDoc, TopologyIndex, TrackEntry, TrackFlags, TrackKind, TrackTree};
 
-use super::{ViewOverlayInput, Viewport2D};
+use super::{RowMetrics, ViewOverlayInput, Viewport2D};
+use crate::error::{CoreError, Result};
 
 /// Pane-local criteria. Active criteria are combined, and groups can expose matching children.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -379,6 +380,7 @@ impl ExpandedRowIndex {
         row_height_px: f32,
     ) -> Range<usize> {
         if !scroll_y_px.is_finite()
+            || scroll_y_px < 0.0
             || !pane_height_px.is_finite()
             || pane_height_px <= 0.0
             || !row_height_px.is_finite()
@@ -386,27 +388,277 @@ impl ExpandedRowIndex {
         {
             return 0..0;
         }
-        let top = f64::from(scroll_y_px);
-        let bottom = top + f64::from(pane_height_px);
-        let height = f64::from(row_height_px);
-        let start = (libm::floor(top / height) as usize).min(self.rows.len());
-        let end = (libm::ceil(bottom / height) as usize).min(self.rows.len());
-        start..end
+        RowAxis {
+            pane_top: 0.0,
+            pane_bottom: f64::from(pane_height_px),
+            scroll_y: f64::from(scroll_y_px),
+            row_height: f64::from(row_height_px),
+        }
+        .visible_range(self.rows.len())
     }
 
     /// Hit test in pane-local coordinates, with a shared edge owned by the lower row.
     pub fn row_at_y(&self, y_px: f32, scroll_y_px: f32, row_height_px: f32) -> Option<usize> {
-        let y = f64::from(y_px) + f64::from(scroll_y_px);
-        if y_px < 0.0
-            || y < 0.0
-            || !y.is_finite()
+        if !y_px.is_finite()
+            || y_px < 0.0
+            || !scroll_y_px.is_finite()
+            || scroll_y_px < 0.0
             || !row_height_px.is_finite()
             || row_height_px <= 0.0
         {
             return None;
         }
-        let row = libm::floor(y / f64::from(row_height_px)) as usize;
-        (row < self.rows.len()).then_some(row)
+        RowAxis {
+            pane_top: 0.0,
+            pane_bottom: f64::INFINITY,
+            scroll_y: f64::from(scroll_y_px),
+            row_height: f64::from(row_height_px),
+        }
+        .row_at_canvas_y(y_px, self.rows.len())
+    }
+}
+
+/// Alignment policy used when scrolling a target track row into view.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScrollAlignment {
+    /// Scroll the minimum distance needed to reveal the full row; no-op if already fully visible.
+    #[default]
+    Nearest,
+    /// Align the row's top edge with the top of the dopesheet/outliner pane.
+    Top,
+    /// Center the row vertically inside the dopesheet/outliner pane.
+    Center,
+    /// Align the row's bottom edge with the bottom of the dopesheet/outliner pane.
+    Bottom,
+}
+
+/// Canonical `f64` vertical row-axis coordinate transform shared by projection, hit-testing,
+/// marquee clipping, scroll clamping, and outliner layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowAxis {
+    pane_top: f64,
+    pane_bottom: f64,
+    scroll_y: f64,
+    row_height: f64,
+}
+
+impl RowAxis {
+    pub fn new(
+        pane_top_px: f32,
+        pane_bottom_px: f32,
+        scroll_y_px: f32,
+        row_height_px: f32,
+    ) -> Result<Self> {
+        if !pane_top_px.is_finite()
+            || !pane_bottom_px.is_finite()
+            || !scroll_y_px.is_finite()
+            || scroll_y_px < 0.0
+            || !row_height_px.is_finite()
+            || row_height_px <= 0.0
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("RowAxis"));
+        }
+        let pane_top = f64::from(pane_top_px);
+        let pane_bottom = f64::from(pane_bottom_px).max(pane_top);
+        Ok(Self {
+            pane_top,
+            pane_bottom,
+            scroll_y: f64::from(scroll_y_px),
+            row_height: f64::from(row_height_px),
+        })
+    }
+
+    /// Constructs the row axis for `viewport`'s dopesheet pane (or full below-ruler body in
+    /// graph-only mode so independent outliners use the exact same coordinates).
+    pub fn from_viewport(viewport: &Viewport2D) -> Result<Self> {
+        viewport.validate_for_projection()?;
+        let top = viewport.layout.ruler_height_px;
+        let pane = viewport
+            .pane_y_ranges()
+            .dopesheet
+            .unwrap_or((top, viewport.canvas_px.1.max(top)));
+        Self::new(
+            pane.0,
+            pane.1,
+            viewport.scroll_y_px,
+            viewport.layout.row_height_px,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn for_pane(viewport: &Viewport2D, pane: (f32, f32)) -> Self {
+        let pane_top = f64::from(pane.0);
+        Self {
+            pane_top,
+            pane_bottom: f64::from(pane.1).max(pane_top),
+            scroll_y: f64::from(viewport.scroll_y_px),
+            row_height: f64::from(viewport.layout.row_height_px),
+        }
+    }
+
+    #[inline]
+    pub const fn pane_top_px(self) -> f64 {
+        self.pane_top
+    }
+
+    #[inline]
+    pub const fn pane_bottom_px(self) -> f64 {
+        self.pane_bottom
+    }
+
+    #[inline]
+    pub fn pane_height_px(self) -> f64 {
+        (self.pane_bottom - self.pane_top).max(0.0)
+    }
+
+    #[inline]
+    pub const fn scroll_y_px(self) -> f64 {
+        self.scroll_y
+    }
+
+    #[inline]
+    pub const fn row_height_px(self) -> f64 {
+        self.row_height
+    }
+
+    /// Scroll-independent top offset of `row_index` from the start of row 0.
+    #[inline]
+    pub fn content_y(self, row_index: usize) -> f64 {
+        row_index as f64 * self.row_height
+    }
+
+    /// Scroll-independent vertical interval `(top, bottom)` of `row_index`.
+    #[inline]
+    pub fn content_bounds(self, row_index: usize) -> (f64, f64) {
+        let top = self.content_y(row_index);
+        (top, top + self.row_height)
+    }
+
+    /// Canvas-local vertical interval `(top, bottom)` before clipping to the pane.
+    #[inline]
+    pub fn screen_bounds(self, row_index: usize) -> (f64, f64) {
+        let top = self.pane_top + self.content_y(row_index) - self.scroll_y;
+        (top, top + self.row_height)
+    }
+
+    /// Canvas-local vertical interval clipped to `[pane_top, pane_bottom)`, or `None` if off-pane.
+    #[inline]
+    pub fn clipped_screen_bounds(self, row_index: usize) -> Option<(f64, f64)> {
+        let (top, bottom) = self.screen_bounds(row_index);
+        let lo = top.max(self.pane_top);
+        let hi = bottom.min(self.pane_bottom);
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Exact row index whose half-open canvas interval `[top, bottom)` contains `canvas_y_px`
+    /// inside `[pane_top, pane_bottom)`. Refined directly against `screen_bounds` so cached
+    /// and uncached hit-testing have 0-ULP parity across all IEEE-754 inputs.
+    pub fn row_at_canvas_y(self, canvas_y_px: f32, total_rows: usize) -> Option<usize> {
+        if total_rows == 0 || !canvas_y_px.is_finite() {
+            return None;
+        }
+        let y = f64::from(canvas_y_px);
+        if y < self.pane_top || y >= self.pane_bottom {
+            return None;
+        }
+        let content_y = (y - self.pane_top) + self.scroll_y;
+        if !content_y.is_finite() || content_y < 0.0 {
+            return None;
+        }
+        let approx = libm::floor(content_y / self.row_height);
+        let mut row = if approx >= total_rows as f64 {
+            total_rows - 1
+        } else {
+            approx as usize
+        };
+        while row > 0 && y < self.screen_bounds(row).0 {
+            row -= 1;
+        }
+        while row < total_rows && y >= self.screen_bounds(row).1 {
+            row += 1;
+        }
+        (row < total_rows && y >= self.screen_bounds(row).0 && y < self.screen_bounds(row).1)
+            .then_some(row)
+    }
+
+    /// Exact contiguous range of rows intersecting `[pane_top, pane_bottom)`, matching
+    /// `clipped_screen_bounds(i).is_some()` bit-for-bit.
+    pub fn visible_range(self, total_rows: usize) -> Range<usize> {
+        if total_rows == 0 || self.pane_top >= self.pane_bottom {
+            return 0..0;
+        }
+        let height = self.row_height;
+        let approx_start = libm::floor(self.scroll_y / height);
+        let approx_end = libm::ceil((self.scroll_y + (self.pane_bottom - self.pane_top)) / height);
+        let mut start = if approx_start <= 0.0 {
+            0
+        } else if approx_start >= total_rows as f64 {
+            total_rows
+        } else {
+            approx_start as usize
+        };
+        while start > 0 && self.screen_bounds(start - 1).1 > self.pane_top {
+            start -= 1;
+        }
+        while start < total_rows && self.screen_bounds(start).1 <= self.pane_top {
+            start += 1;
+        }
+        let mut end = if approx_end <= start as f64 {
+            start
+        } else if approx_end >= total_rows as f64 {
+            total_rows
+        } else {
+            approx_end as usize
+        };
+        while end < total_rows && self.screen_bounds(end).0 < self.pane_bottom {
+            end += 1;
+        }
+        while end > start && self.screen_bounds(end - 1).0 >= self.pane_bottom {
+            end -= 1;
+        }
+        start..end
+    }
+
+    /// Measures total content extent and nonnegative scroll clamp for `total_rows`.
+    pub fn metrics(self, total_rows: usize) -> RowMetrics {
+        let content = (total_rows as f64 * self.row_height).min(f64::from(f32::MAX));
+        let max_scroll = (content - self.pane_height_px())
+            .max(0.0)
+            .min(f64::from(f32::MAX));
+        RowMetrics {
+            total_rows,
+            content_height_px: content as f32,
+            max_scroll_y_px: max_scroll as f32,
+        }
+    }
+
+    /// Computes a clamped `scroll_y_px` that brings `row_index` into view per `alignment`.
+    pub fn scroll_y_for_row(
+        self,
+        row_index: usize,
+        total_rows: usize,
+        alignment: ScrollAlignment,
+    ) -> f32 {
+        let metrics = self.metrics(total_rows);
+        let max_scroll = f64::from(metrics.max_scroll_y_px);
+        let pane_h = self.pane_height_px();
+        let (row_top, row_bottom) = self.content_bounds(row_index);
+        let target = match alignment {
+            ScrollAlignment::Top => row_top,
+            ScrollAlignment::Bottom => row_bottom - pane_h,
+            ScrollAlignment::Center => f64::midpoint(row_top, row_bottom) - pane_h * 0.5,
+            ScrollAlignment::Nearest => {
+                if row_top < self.scroll_y {
+                    row_top
+                } else if row_bottom > self.scroll_y + pane_h {
+                    row_bottom - pane_h
+                } else {
+                    self.scroll_y
+                }
+            }
+        };
+        target.clamp(0.0, max_scroll) as f32
     }
 }
 
@@ -458,9 +710,7 @@ fn walk<'a>(
 }
 
 pub(crate) fn row_bounds(viewport: &Viewport2D, pane_top: f32, index: usize) -> (f64, f64) {
-    let height = f64::from(viewport.layout.row_height_px);
-    let top = f64::from(pane_top) + index as f64 * height - f64::from(viewport.scroll_y_px);
-    (top, top + height)
+    RowAxis::for_pane(viewport, (pane_top, pane_top)).screen_bounds(index)
 }
 
 #[cfg(test)]

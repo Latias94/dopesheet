@@ -61,6 +61,37 @@ impl Default for GltfImportLimits {
     }
 }
 
+impl GltfImportLimits {
+    /// Monotonically combines two glTF import budgets.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        const fn min_usize(a: usize, b: usize) -> usize {
+            if a < b { a } else { b }
+        }
+        let Self {
+            max_buffer_bytes: a_buf,
+            max_keyframes: a_keys,
+            max_channels: a_ch,
+        } = self;
+        let Self {
+            max_buffer_bytes: b_buf,
+            max_keyframes: b_keys,
+            max_channels: b_ch,
+        } = other;
+        Self {
+            max_buffer_bytes: min_usize(a_buf, b_buf),
+            max_keyframes: min_usize(a_keys, b_keys),
+            max_channels: min_usize(a_ch, b_ch),
+        }
+    }
+
+    /// Monotonically tightens this budget against `other`. Alias of [`Self::intersect`].
+    #[must_use]
+    pub const fn tighten(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum GltfTargetPath {

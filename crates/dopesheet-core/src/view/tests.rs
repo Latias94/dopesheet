@@ -978,7 +978,7 @@ fn projection_validation_is_shared_and_viewport_changes_are_atomic() {
     let mut doc = TimelineDoc::new(DocId(101));
     let mut snapshot = TimelineViewSnapshot::default();
     let mut session = crate::interaction::TimelineSession::new(SessionId(3), Viewport2D::default());
-    let invalid: [fn(&mut Viewport2D); 15] = [
+    let invalid: [fn(&mut Viewport2D); 17] = [
         |v| v.time_spanned = 0.0,
         |v| v.time_spanned = f64::MIN_POSITIVE,
         |v| v.time_min = Tick::MAX.into(),
@@ -997,6 +997,18 @@ fn projection_validation_is_shared_and_viewport_changes_are_atomic() {
         |v| {
             v.mode = ViewMode::Split {
                 split_ratio: 0.0,
+                y_mode: YAxisMode::Normalized,
+            }
+        },
+        |v| {
+            v.mode = ViewMode::Split {
+                split_ratio: 0.09,
+                y_mode: YAxisMode::Normalized,
+            }
+        },
+        |v| {
+            v.mode = ViewMode::Split {
+                split_ratio: 0.91,
                 y_mode: YAxisMode::Normalized,
             }
         },
@@ -1031,6 +1043,15 @@ fn projection_validation_is_shared_and_viewport_changes_are_atomic() {
             .is_err()
         );
     }
+    assert_eq!(
+        Viewport2D::clamp_split_ratio(0.01),
+        Viewport2D::MIN_SPLIT_RATIO
+    );
+    assert_eq!(
+        Viewport2D::clamp_split_ratio(0.99),
+        Viewport2D::MAX_SPLIT_RATIO
+    );
+    assert_eq!(Viewport2D::clamp_split_ratio(f32::NAN), 0.5);
     let mut v = Viewport2D {
         time_min: Tick(i64::MAX - 2).into(),
         time_spanned: 2.0,
@@ -1041,4 +1062,262 @@ fn projection_validation_is_shared_and_viewport_changes_are_atomic() {
     assert_eq!(old, v);
     assert!(v.zoom_y_at(1.0, 1.0, 0.0, 10.0, f64::NAN, 10.0).is_err());
     assert_eq!(old, v);
+}
+
+#[test]
+fn row_axis_boundary_parity_and_anchored_layout_scaling() {
+    use crate::view::RowLayoutConfig;
+    use alloc::vec::Vec;
+    let mut doc = TimelineDoc::new(DocId(102));
+    let tracks: Vec<_> = (0..12)
+        .map(|_| {
+            doc.add_track(None, TrackKind::Curve(CurveTrack::default()))
+                .unwrap()
+        })
+        .collect();
+    let mut viewport = Viewport2D {
+        canvas_px: (960.0, 480.0),
+        scroll_y_px: 0.0,
+        layout: RowLayoutConfig {
+            row_height_px: 24.0,
+            ruler_height_px: 28.0_f32.next_up(),
+            header_width_px: 220.0,
+        },
+        ..Viewport2D::default()
+    };
+    let axis = viewport.row_axis().unwrap();
+    let cached_session = crate::interaction::TimelineSession::new(SessionId(9), viewport);
+    let hit_cached = cached_session.hit_test_point(&doc, (50.0, 100.0)).unwrap();
+    let hit_standalone = crate::interaction::HitTest::new(
+        &doc,
+        &viewport,
+        ReadView::Committed,
+        ViewOverlayInput::default(),
+    )
+    .hit_test((50.0, 100.0));
+    assert_eq!(hit_cached, hit_standalone);
+    assert_eq!(axis.row_at_canvas_y(100.0, tracks.len()), Some(2));
+    assert_eq!(
+        hit_cached,
+        crate::interaction::HitTarget::TrackRow { track: tracks[2] }
+    );
+
+    // Non-dyadic DPI scaling and anchored row height transitions preserve the anchor row.
+    viewport.scroll_y_px = 72.0;
+    let anchor_y = 200.0_f32;
+    let before_row = (f64::from(viewport.scroll_y_px)
+        + f64::from(anchor_y - viewport.layout.ruler_height_px))
+        / f64::from(viewport.layout.row_height_px);
+    viewport.set_row_height_anchored(48.0, anchor_y).unwrap();
+    let after_row = (f64::from(viewport.scroll_y_px)
+        + f64::from(anchor_y - viewport.layout.ruler_height_px))
+        / f64::from(viewport.layout.row_height_px);
+    assert!((before_row - after_row).abs() < 1e-5);
+
+    let scaled = RowLayoutConfig::default().scaled(2.0).unwrap();
+    assert_eq!(scaled.row_height_px, 48.0);
+    assert_eq!(scaled.ruler_height_px, 56.0);
+    assert!(RowLayoutConfig::default().scaled(0.0).is_err());
+    assert!(crate::interaction::HitRadii::default().scaled(2.0).is_ok());
+    assert!(
+        crate::interaction::HitRadii::default()
+            .scaled(f32::NAN)
+            .is_err()
+    );
+}
+
+#[test]
+fn marquee_across_split_boundary_never_selects_offpane_clips() {
+    use crate::interaction::{Modifiers, PointerButton, TimelineInput, TimelineSession};
+    use crate::model::{Clip, ClipTrack};
+    use crate::{FrameRate, PayloadId, TickRange};
+    use alloc::vec::Vec;
+
+    let mut doc = TimelineDoc::new(DocId(103));
+    let mut clips = Vec::new();
+    for i in 0..4 {
+        let track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let clip = doc
+            .add_clip(
+                track,
+                Clip::new(
+                    TickRange::try_new(Tick(FLICKS_PER_SECOND / 2), Tick(FLICKS_PER_SECOND / 2))
+                        .unwrap(),
+                    Tick::ZERO,
+                    FrameRate::default(),
+                    PayloadId(i + 1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        clips.push(clip);
+    }
+    // Ruler = 28px, canvas height = 488px -> body = 460px; split_ratio = 0.1 -> dopesheet = [28, 74).
+    // Row 0: [28, 52), Row 1: [52, 76) (partially visible), Row 2: [76, 100) (completely below split!).
+    let viewport = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: (FLICKS_PER_SECOND * 2) as f64,
+        canvas_px: (960.0, 488.0),
+        mode: ViewMode::Split {
+            split_ratio: 0.1,
+            y_mode: YAxisMode::Raw,
+        },
+        ..Viewport2D::default()
+    };
+    let mut session = TimelineSession::new(SessionId(10), viewport);
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (5.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: (600.0, 95.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert!(session.selection.clips.contains(&clips[0]));
+    assert!(session.selection.clips.contains(&clips[1]));
+    assert!(
+        !session.selection.clips.contains(&clips[2]),
+        "row 2 clip outside dopesheet pane must never be marquee-selected"
+    );
+    assert!(!session.selection.clips.contains(&clips[3]));
+}
+
+#[test]
+fn time_axis_matches_quantized_span_and_ruler_resolves_for_timebase() {
+    let tiny = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 1.5 * f64::from_bits(0x3BF0_0000_0000_0000), // 1.5 * 2^-64
+        canvas_px: (960.0, 480.0),
+        ..Viewport2D::default()
+    };
+    let axis = tiny.time_axis().unwrap();
+    assert_eq!(tiny.px_per_tick(), axis.px_per_tick);
+
+    let tb_24 = crate::Timebase {
+        frame_rate: crate::FrameRate::FPS_24,
+        ..crate::Timebase::default()
+    };
+    assert_eq!(
+        crate::time::ruler::RulerMode::Smpte { drop_frame: true }.resolve_for_timebase(&tb_24),
+        crate::time::ruler::RulerMode::Smpte { drop_frame: false }
+    );
+    let tb_ntsc = crate::Timebase {
+        frame_rate: crate::FrameRate::NTSC_29_97,
+        ..crate::Timebase::default()
+    };
+    assert_eq!(
+        crate::time::ruler::RulerMode::Smpte { drop_frame: true }.resolve_for_timebase(&tb_ntsc),
+        crate::time::ruler::RulerMode::Smpte { drop_frame: true }
+    );
+}
+
+#[test]
+fn all_core_budget_types_form_monotonic_meet_semilattices() {
+    use crate::eval::SubSequenceBudgets;
+    use crate::model::preview::PreviewLimits;
+    use crate::transaction::{HistoryLimits, OversizedEntryPolicy};
+
+    let h_a = HistoryLimits {
+        max_entries: 50,
+        max_bytes: 1024,
+        oversized_entry: OversizedEntryPolicy::KeepNewest,
+    };
+    let h_b = HistoryLimits {
+        max_entries: 100,
+        max_bytes: 512,
+        oversized_entry: OversizedEntryPolicy::DropAndReset,
+    };
+    let h_m = h_a.tighten(h_b);
+    assert_eq!(h_m, h_b.tighten(h_a));
+    assert_eq!(h_m, h_m.tighten(h_m));
+    assert_eq!(
+        h_m,
+        HistoryLimits {
+            max_entries: 50,
+            max_bytes: 512,
+            oversized_entry: OversizedEntryPolicy::DropAndReset,
+        }
+    );
+
+    let p_a = PreviewLimits {
+        max_mirror_bytes: 4096,
+        auto_tangent_local_limit: 512,
+    };
+    let p_b = PreviewLimits {
+        max_mirror_bytes: 8192,
+        auto_tangent_local_limit: 128,
+    };
+    assert_eq!(p_a.tighten(p_b), p_b.tighten(p_a));
+    assert_eq!(
+        p_a.tighten(p_b),
+        PreviewLimits {
+            max_mirror_bytes: 4096,
+            auto_tangent_local_limit: 128,
+        }
+    );
+
+    let s_a = SubSequenceBudgets {
+        max_depth: 4,
+        max_slots: 100,
+        max_nodes: 500,
+        max_hits: 64,
+        max_laps: 10,
+        max_instances: 20,
+        max_instructions: 1000,
+    };
+    let s_b = SubSequenceBudgets {
+        max_depth: 8,
+        max_slots: 50,
+        max_nodes: 1000,
+        max_hits: 32,
+        max_laps: 20,
+        max_instances: 10,
+        max_instructions: 2000,
+    };
+    assert_eq!(s_a.tighten(s_b), s_b.tighten(s_a));
+    assert_eq!(s_a.tighten(s_b).tighten(s_a), s_a.tighten(s_b));
+    assert_eq!(
+        s_a.tighten(s_b),
+        SubSequenceBudgets {
+            max_depth: 4,
+            max_slots: 50,
+            max_nodes: 500,
+            max_hits: 32,
+            max_laps: 10,
+            max_instances: 10,
+            max_instructions: 1000,
+        }
+    );
+
+    #[cfg(feature = "binary")]
+    {
+        let d_a = crate::binary::DecodeLimits {
+            max_input_bytes: 1000,
+            max_tracks: 20,
+            ..Default::default()
+        };
+        let d_b = crate::binary::DecodeLimits {
+            max_input_bytes: 2000,
+            max_tracks: 10,
+            max_string_bytes: 64,
+            ..Default::default()
+        };
+        assert_eq!(d_a.tighten(d_b), d_a.intersect(d_b));
+        assert_eq!(d_a.tighten(d_b), d_b.tighten(d_a));
+        assert_eq!(d_a.tighten(d_b).max_tracks, 10);
+        assert_eq!(d_a.tighten(d_b).max_string_bytes, 64);
+    }
 }

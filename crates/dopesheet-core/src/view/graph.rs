@@ -79,7 +79,7 @@ pub(super) fn project(
     (top, bottom): (f32, f32),
     out: &mut TimelineViewSnapshot,
     partial: bool,
-) -> Result<YProjection> {
+) -> Result<(YProjection, bool)> {
     if !partial {
         out.scratch_curve_ranges
             .extend(
@@ -127,7 +127,7 @@ pub(super) fn project(
     };
     let axis = YProjection {
         rect: PixelRect {
-            width: input.window.width,
+            width: input.window.width_px,
             top: f64::from(top),
             bottom: f64::from(bottom),
         },
@@ -137,6 +137,7 @@ pub(super) fn project(
     out.y_axis_info.unit = if mixed || normalized { None } else { unit };
     [out.y_axis_info.min_label, out.y_axis_info.max_label] = bounds;
     let mut offsets = [0; 6];
+    let mut storage_rebased = !partial;
     for index in 0..out.scratch_curve_ranges.len() {
         let CurveRange {
             track: track_id,
@@ -204,6 +205,9 @@ pub(super) fn project(
         let added = core::array::from_fn(|i| after[i] - before[i]);
         if partial {
             use super::snapshot::replace_tail;
+            if added != old {
+                storage_rebased = true;
+            }
             for segment in &mut out.curve_segments[before[0]..] {
                 if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
                     *point_start = *point_start - before[1] + offsets[1];
@@ -237,7 +241,7 @@ pub(super) fn project(
             *offset += size;
         }
     }
-    Ok(axis)
+    Ok((axis, storage_rebased))
 }
 
 /// Refresh control glyphs and endpoint selection using the retained span mapping.
@@ -292,7 +296,7 @@ pub(super) fn restyle(
             });
         let window = input.window;
         let dense = span_indices(curve.samples().times(), window.min, window.max).len() as f64
-            > window.width * super::m4::DENSE_SPANS_PER_PX;
+            > window.width_px * super::m4::DENSE_SPANS_PER_PX;
         let keys = out.graph_keys.len();
         let handles = out.tangent_handles.len();
         project_controls(GraphCurve { input, axis, style }, curve, dense, out);
@@ -433,7 +437,7 @@ fn project_curve(
     let times = samples.times();
     let window = input.window;
     let spans = span_indices(times, window.min, window.max);
-    let dense = spans.len() as f64 > window.width * super::m4::DENSE_SPANS_PER_PX;
+    let dense = spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX;
     project_controls(graph, curve, dense, out);
     let committed = match curve {
         ResolvedCurveTrack::Committed(curve) => curve,
@@ -445,7 +449,7 @@ fn project_curve(
     if times.len() < 2 {
         let y = axis.y(samples.held_value_at(window.min, curve.default_value()));
         bezier_clip::emit_line(
-            [[0.0, y], [window.width, y]],
+            [[0.0, y], [window.width_px, y]],
             axis.rect,
             style,
             &mut out.curve_segments,
@@ -483,7 +487,7 @@ fn project_modified_curve(
 ) -> Result<()> {
     let window = graph.input.window;
     let style = graph.style;
-    let steps = libm::ceil(window.width * 2.0).clamp(2.0, 4096.0) as u128;
+    let steps = libm::ceil(window.width_px * 2.0).clamp(2.0, 4096.0) as u128;
     let extent = window.max.0.abs_diff(window.min.0);
     let whole = extent / steps;
     let remainder = extent % steps;
@@ -639,7 +643,7 @@ fn project_exterior_cyclic(
     let k_end = side_max.floor_tick().diff_i128(first).div_euclid(period);
     let cycle_count = (k_end - k_start + 1).max(0) as u128;
     let authored_spans = (times.len() - 1) as u128;
-    let max_spans = (window.width * super::m4::DENSE_SPANS_PER_PX).max(256.0) as u128;
+    let max_spans = (window.width_px * super::m4::DENSE_SPANS_PER_PX).max(256.0) as u128;
     let rect = graph.axis.rect;
     let style = graph.style;
 
@@ -1134,11 +1138,15 @@ fn project_controls(
         let selected = keys.selected(input, style.track_id, i);
         let hovered = hovered == Some(key_id);
         if !dense || selected || hovered {
-            let position = graph.point(samples.times()[i].into(), samples.values()[i]);
+            let tick = samples.times()[i];
+            let value = samples.values()[i];
+            let position = graph.point(tick.into(), value);
             if axis.rect.contains(position) {
                 out.graph_keys.push(VisibleGraphKey {
                     track_id: style.track_id,
                     key_id,
+                    tick,
+                    value,
                     position_px: position.map(finite_pixel),
                     interpolation: samples.tangents()[i].interpolation,
                     selected,

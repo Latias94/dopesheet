@@ -19,6 +19,22 @@ pub enum RulerMode {
     Musical,
 }
 
+impl RulerMode {
+    /// Returns a mode compatible with `timebase`, downgrading drop-frame SMPTE to
+    /// non-drop-frame when the frame rate does not support drop-frame timecode.
+    #[must_use]
+    pub fn resolve_for_timebase(self, timebase: &Timebase) -> Self {
+        match self {
+            Self::Smpte { drop_frame: true }
+                if timebase.frame_rate.timecode_rate(true).is_err() =>
+            {
+                Self::Smpte { drop_frame: false }
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum TickTier {
     Small,

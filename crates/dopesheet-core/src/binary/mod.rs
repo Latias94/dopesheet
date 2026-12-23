@@ -84,24 +84,55 @@ impl DecodeLimits {
             .min(usize::try_from(self.max_validation_work_units).unwrap_or(usize::MAX))
     }
 
-    /// Applies both budgets. A zero limit never grants any capacity.
+    /// Applies both budgets monotonically. A zero limit never grants any capacity.
     #[must_use]
-    pub fn intersect(self, other: Self) -> Self {
-        Self {
-            max_input_bytes: self.max_input_bytes.min(other.max_input_bytes),
-            max_tracks: self.max_tracks.min(other.max_tracks),
-            max_total_keys: self.max_total_keys.min(other.max_total_keys),
-            max_total_clips: self.max_total_clips.min(other.max_total_clips),
-            max_total_markers: self.max_total_markers.min(other.max_total_markers),
-            max_modifiers_per_track: self
-                .max_modifiers_per_track
-                .min(other.max_modifiers_per_track),
-            max_string_bytes: self.max_string_bytes.min(other.max_string_bytes),
-            max_peak_memory_bytes: self.max_peak_memory_bytes.min(other.max_peak_memory_bytes),
-            max_validation_work_units: self
-                .max_validation_work_units
-                .min(other.max_validation_work_units),
+    pub const fn intersect(self, other: Self) -> Self {
+        const fn min_usize(a: usize, b: usize) -> usize {
+            if a < b { a } else { b }
         }
+        const fn min_u64(a: u64, b: u64) -> u64 {
+            if a < b { a } else { b }
+        }
+        let Self {
+            max_input_bytes: a_input,
+            max_tracks: a_tracks,
+            max_total_keys: a_keys,
+            max_total_clips: a_clips,
+            max_total_markers: a_markers,
+            max_modifiers_per_track: a_mods,
+            max_string_bytes: a_str,
+            max_peak_memory_bytes: a_mem,
+            max_validation_work_units: a_work,
+        } = self;
+        let Self {
+            max_input_bytes: b_input,
+            max_tracks: b_tracks,
+            max_total_keys: b_keys,
+            max_total_clips: b_clips,
+            max_total_markers: b_markers,
+            max_modifiers_per_track: b_mods,
+            max_string_bytes: b_str,
+            max_peak_memory_bytes: b_mem,
+            max_validation_work_units: b_work,
+        } = other;
+        Self {
+            max_input_bytes: min_usize(a_input, b_input),
+            max_tracks: min_usize(a_tracks, b_tracks),
+            max_total_keys: min_usize(a_keys, b_keys),
+            max_total_clips: min_usize(a_clips, b_clips),
+            max_total_markers: min_usize(a_markers, b_markers),
+            max_modifiers_per_track: min_usize(a_mods, b_mods),
+            max_string_bytes: min_usize(a_str, b_str),
+            max_peak_memory_bytes: min_usize(a_mem, b_mem),
+            max_validation_work_units: min_u64(a_work, b_work),
+        }
+    }
+
+    /// Monotonically combines two decode budgets (`self` and `other`), returning the tighter
+    /// limit for every field. Alias of [`Self::intersect`].
+    #[must_use]
+    pub const fn tighten(self, other: Self) -> Self {
+        self.intersect(other)
     }
 }
 impl Default for DecodeLimits {

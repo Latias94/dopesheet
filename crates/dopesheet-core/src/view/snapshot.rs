@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use core::ops::Range;
+use core::sync::atomic::AtomicU64;
 
 use super::PaneRows;
 use crate::curve::Interpolation;
@@ -17,8 +18,109 @@ use crate::transaction::{ChangeScope, TrackChangeMask as Mask};
 use crate::{DocumentRevisions, PublicationStamp, SessionId};
 
 use super::graph::{CurveRange, YProjection};
-use super::summary::{DensityBucket, SummaryTick};
-use super::{SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode};
+use super::summary::{DensityBucket, RowMetrics, SummaryTick};
+use super::{
+    RowAxis, SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
+};
+
+fn next_snapshot_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    crate::id::next_identity(&NEXT).expect("snapshot identities exhausted")
+}
+
+/// Monotonic, anti-ABA per-layer revisions stored directly on [`TimelineViewSnapshot`].
+///
+/// Retained hosts can O(1)-compare [`Self::static_content`] (or [`Self::non_playhead`])
+/// across frames to skip draw-list rebuilds when only the playhead moves. Revisions never
+/// reset to zero on [`TimelineViewSnapshot::clear`] or document reloads, and every fresh
+/// snapshot receives a process-unique [`Self::snapshot_id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerRevisions {
+    /// Process-unique identity of the owning [`TimelineViewSnapshot`] instance.
+    pub snapshot_id: u64,
+    pub ruler: u64,
+    pub rows: u64,
+    pub geometry: u64,
+    pub curves: u64,
+    pub overlay: u64,
+    pub playhead: u64,
+    /// Monotonic counter bumped whenever `ruler`, `rows`, `geometry`, or `curves` changes.
+    pub static_content: u64,
+    /// Monotonic counter bumped whenever any layer other than `playhead` changes.
+    pub non_playhead: u64,
+    /// Monotonic counter bumped whenever flat primitive array offsets/indices are rebased.
+    pub storage: u64,
+}
+
+impl Default for LayerRevisions {
+    fn default() -> Self {
+        Self {
+            snapshot_id: next_snapshot_id(),
+            ruler: 0,
+            rows: 0,
+            geometry: 0,
+            curves: 0,
+            overlay: 0,
+            playhead: 0,
+            static_content: 0,
+            non_playhead: 0,
+            storage: 0,
+        }
+    }
+}
+
+impl LayerRevisions {
+    fn inc(counter: &mut u64) {
+        *counter = counter.checked_add(1).expect("layer revision exhausted");
+    }
+
+    pub(crate) fn bump(&mut self, layers: UpdatedLayers, storage_rebased: bool) {
+        if layers.ruler {
+            Self::inc(&mut self.ruler);
+        }
+        if layers.rows {
+            Self::inc(&mut self.rows);
+        }
+        if layers.geometry {
+            Self::inc(&mut self.geometry);
+        }
+        if layers.curves {
+            Self::inc(&mut self.curves);
+        }
+        if layers.overlay {
+            Self::inc(&mut self.overlay);
+        }
+        if layers.playhead {
+            Self::inc(&mut self.playhead);
+        }
+        let static_changed = layers.ruler || layers.rows || layers.geometry || layers.curves;
+        if static_changed {
+            Self::inc(&mut self.static_content);
+        }
+        if static_changed || layers.overlay {
+            Self::inc(&mut self.non_playhead);
+        }
+        if storage_rebased {
+            Self::inc(&mut self.storage);
+        }
+    }
+
+    pub(crate) fn bump_all(&mut self) {
+        self.bump(UpdatedLayers::ALL, true);
+    }
+}
+
+/// Contiguous slice ranges into [`TimelineViewSnapshot`]'s flat dopesheet buffers for one visible row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowPrimitiveRanges {
+    pub dopesheet_keys: Range<usize>,
+    pub summary_keys: Range<usize>,
+    pub density_spans: Range<usize>,
+    pub clips: Range<usize>,
+    pub clip_media_segments: Range<usize>,
+    pub crossfades: Range<usize>,
+    pub markers: Range<usize>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewRevisions {
@@ -50,10 +152,12 @@ pub struct UpdatedLayers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectionDamage {
     Rows,
+    Layout,
     Track(TrackId),
     Styles,
     Handles(TrackId),
     Transform,
+    StorageRebased,
     Overlay,
     Playhead,
     FullRebuild,
@@ -113,7 +217,11 @@ pub enum VisibleTrackKind {
 pub struct VisibleTrackRow {
     pub track_id: TrackId,
     pub track_rev: u64,
+    /// Zero-based row index in the current filtered/expanded track tree (scroll-independent).
+    pub row_index: u32,
     pub depth: usize,
+    /// Scroll-independent top offset of the row from content origin `0.0`.
+    pub content_y_px: f32,
     /// Top edge of the row in canvas pixels, before clipping to the pane.
     pub row_y_px: f32,
     pub height_px: f32,
@@ -132,6 +240,7 @@ pub struct VisibleTrackRow {
 pub struct VisibleKeyMarker {
     pub track_id: TrackId,
     pub key_id: KeyId,
+    pub row_index: u32,
     pub tick: Tick,
     pub x_px: f32,
     /// Center of the row in canvas pixels.
@@ -146,6 +255,7 @@ pub struct VisibleKeyMarker {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SummaryKeyMarker {
     pub group_track_id: TrackId,
+    pub row_index: u32,
     pub tick: Tick,
     pub x_px: f32,
     pub row_y_px: f32,
@@ -157,6 +267,7 @@ pub struct SummaryKeyMarker {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DensitySpan {
     pub track_id: TrackId,
+    pub row_index: u32,
     pub row_y_px: f32,
     pub min_x_px: f32,
     pub max_x_px: f32,
@@ -234,6 +345,8 @@ pub struct VisibleTangentHandle {
 pub struct VisibleGraphKey {
     pub track_id: TrackId,
     pub key_id: KeyId,
+    pub tick: Tick,
+    pub value: f64,
     pub position_px: [f32; 2],
     pub interpolation: Interpolation,
     pub selected: bool,
@@ -244,6 +357,8 @@ pub struct VisibleGraphKey {
 pub struct VisibleClip {
     pub clip_id: ClipId,
     pub track_id: TrackId,
+    pub row_index: u32,
+    pub range: TickRange,
     pub payload: PayloadId,
     pub loop_mode: ClipLoopMode,
     pub x0: f32,
@@ -257,6 +372,8 @@ pub struct VisibleClip {
     pub source_uv: (f32, f32),
     pub media_segment_start: usize,
     pub media_segment_len: usize,
+    /// `true` when the visible clip contained more than 64 media segments and extra spans were omitted.
+    pub media_segments_truncated: bool,
 }
 
 /// One continuous span of the visible media map. Each seam contributes its own one-sided endpoints.
@@ -277,8 +394,15 @@ pub struct VisibleCrossfade {
     pub envelope: crate::TransitionEnvelope,
     /// Whole ticks from the overlap start to the first visible position.
     pub visible_offset: Tick,
+    /// Exact overlap-local start of the visible crossfade span.
+    pub visible_start_local: TickReal,
+    /// Exact overlap-local end of the visible crossfade span.
+    pub visible_end_local: TickReal,
+    pub left_clip: ClipId,
+    pub right_clip: ClipId,
     pub transition_id: TransitionId,
     pub track_id: TrackId,
+    pub row_index: u32,
     pub x0: f32,
     pub x1: f32,
     pub row_y: f32,
@@ -287,24 +411,24 @@ pub struct VisibleCrossfade {
 }
 
 impl VisibleCrossfade {
-    /// Sample the right clip at a fraction of the visible span. Keep the
-    /// overlap-local origin in fixed point, even for a deeply trimmed fade.
-    pub fn right_weight(&self, viewport: &Viewport2D, right_clip: ClipId, fraction: f64) -> f64 {
-        let offset = TickReal::from_tick(self.visible_offset);
-        let sub_tick = if self.x0 == 0. {
-            viewport.time_min.0 - TickReal::from_tick(viewport.time_min.floor_tick()).0
-        } else {
-            0
-        };
-        let ticks = f64::from(self.x1 - self.x0) * fraction / viewport.px_per_tick();
-        let elapsed = TickReal::try_from_f64(ticks).unwrap_or(TickReal(i128::MAX));
-        let local = TickReal((offset.0 + sub_tick).saturating_add(elapsed.0));
+    /// Sample the normalized weight `[0.0, 1.0]` of `clip` at a fraction along the visible
+    /// crossfade span using exact fixed-point overlap-local coordinates.
+    pub fn weight_for_clip(&self, clip: ClipId, fraction: f64) -> f64 {
+        let span = self.visible_end_local.diff_f64(self.visible_start_local);
+        let elapsed = TickReal::try_from_f64(span * fraction).unwrap_or(TickReal(i128::MAX));
+        let local = TickReal(self.visible_start_local.0.saturating_add(elapsed.0));
         let rising = self.envelope.evaluate_rising_weight(local);
-        if self.envelope.rising_clip == right_clip {
+        if self.envelope.rising_clip == clip {
             rising
         } else {
-            1. - rising
+            1.0 - rising
         }
+    }
+
+    /// Sample the right clip at a fraction of the visible span. Keep the
+    /// overlap-local origin in fixed point, even for a deeply trimmed fade.
+    pub fn right_weight(&self, _viewport: &Viewport2D, right_clip: ClipId, fraction: f64) -> f64 {
+        self.weight_for_clip(right_clip, fraction)
     }
 }
 
@@ -312,6 +436,8 @@ impl VisibleCrossfade {
 pub struct VisibleMarker {
     pub marker_id: MarkerId,
     pub track_id: TrackId,
+    pub row_index: u32,
+    pub range: TickRange,
     pub x0: f32,
     pub x1: f32,
     pub row_y: f32,
@@ -349,14 +475,17 @@ pub struct VisibleRetimeCage {
     pub x0: f32,
     pub x1: f32,
     pub pivot_x_px: f32,
-    /// Top/bottom coordinates when the cage supplies values in the displayed axis units.
+    /// Top/bottom coordinates in the graph pane when the cage supplies values in displayed axis units.
     pub y_range_px: Option<(f32, f32)>,
+    /// Top/bottom coordinates in the dopesheet pane matching the exact interactive cage hit span.
+    pub sheet_y_range_px: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleRippleGhost {
     pub track_id: TrackId,
     pub clip_id: ClipId,
+    pub row_index: u32,
     pub x0: f32,
     pub x1: f32,
     pub row_y: f32,
@@ -369,11 +498,16 @@ pub struct VisibleRippleGhost {
 pub struct TimelineViewSnapshot {
     pub identity: Option<SnapshotIdentity>,
     pub view_stamp: Option<ViewStamp>,
+    /// Anti-ABA monotonic per-layer revisions for O(1) retained draw-list cache checks.
+    pub layer_revisions: LayerRevisions,
+    /// Total filtered row count, content height, and vertical scroll clamp for this projection.
+    pub row_metrics: RowMetrics,
     dependencies: Option<(u64, ViewState)>,
     projected_playhead: TickReal,
     standalone_rows: PaneRows,
     // Each visible row owns consecutive keys, summaries, densities, clips, media, fades and markers.
     pub(super) row_sizes: Vec<[usize; 7]>,
+    pub(super) row_offsets: Vec<[usize; 7]>,
     pub(super) segment_spans: Vec<Option<usize>>,
     pub(super) scratch_handles: Vec<VisibleTangentHandle>,
     pub(super) damage: Vec<ProjectionDamage>,
@@ -415,6 +549,57 @@ impl TimelineViewSnapshot {
         &self.damage
     }
 
+    /// O(1) index ranges into the flat dopesheet primitive buffers for `visible_rows[visible_row_index]`.
+    pub fn row_ranges(&self, visible_row_index: usize) -> Option<RowPrimitiveRanges> {
+        let offsets = *self.row_offsets.get(visible_row_index)?;
+        let sizes = *self.row_sizes.get(visible_row_index)?;
+        Some(RowPrimitiveRanges {
+            dopesheet_keys: offsets[0]..offsets[0] + sizes[0],
+            summary_keys: offsets[1]..offsets[1] + sizes[1],
+            density_spans: offsets[2]..offsets[2] + sizes[2],
+            clips: offsets[3]..offsets[3] + sizes[3],
+            clip_media_segments: offsets[4]..offsets[4] + sizes[4],
+            crossfades: offsets[5]..offsets[5] + sizes[5],
+            markers: offsets[6]..offsets[6] + sizes[6],
+        })
+    }
+
+    pub fn row_dopesheet_keys(&self, visible_row_index: usize) -> &[VisibleKeyMarker] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.dopesheet_keys.get(r.dopesheet_keys))
+            .unwrap_or_default()
+    }
+
+    pub fn row_summary_keys(&self, visible_row_index: usize) -> &[SummaryKeyMarker] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.summary_keys.get(r.summary_keys))
+            .unwrap_or_default()
+    }
+
+    pub fn row_density_spans(&self, visible_row_index: usize) -> &[DensitySpan] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.density_spans.get(r.density_spans))
+            .unwrap_or_default()
+    }
+
+    pub fn row_clips(&self, visible_row_index: usize) -> &[VisibleClip] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.clips.get(r.clips))
+            .unwrap_or_default()
+    }
+
+    pub fn row_crossfades(&self, visible_row_index: usize) -> &[VisibleCrossfade] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.crossfades.get(r.crossfades))
+            .unwrap_or_default()
+    }
+
+    pub fn row_markers(&self, visible_row_index: usize) -> &[VisibleMarker] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.markers.get(r.markers))
+            .unwrap_or_default()
+    }
+
     /// Returns the media spans of a clip in this snapshot, ordered from left to right.
     /// Projection retains the first 64 spans when more fit inside the visible clip.
     pub fn clip_media_segments(&self, clip: &VisibleClip) -> &[VisibleClipMediaSegment] {
@@ -424,12 +609,18 @@ impl TimelineViewSnapshot {
     }
 
     /// Discards projected contents and retains every allocation for reuse.
+    ///
+    /// Monotonically bumps [`Self::layer_revisions`] (never resets to zero) so retained
+    /// caches cannot ABA-collide across clears or document reloads.
     pub fn clear(&mut self) {
         self.identity = None;
         self.view_stamp = None;
+        self.layer_revisions.bump_all();
+        self.row_metrics = RowMetrics::default();
         self.dependencies = None;
         self.projected_playhead = TickReal::ZERO;
         self.row_sizes.clear();
+        self.row_offsets.clear();
         self.segment_spans.clear();
         self.scratch_handles.clear();
         self.damage.clear();
@@ -604,15 +795,7 @@ impl TimelineViewSnapshot {
     fn capture_preview(&mut self, doc: &TimelineDoc, identity: SnapshotIdentity) {
         self.preview_tracks.clear();
         if identity.preview_key().is_some() {
-            self.preview_tracks
-                .extend(doc.tracks().filter_map(|(id, entry)| {
-                    (matches!(entry.kind(), crate::model::TrackKind::Curve(_))
-                        && matches!(
-                            doc.resolve_curve_track(id, identity.read_view),
-                            Ok(crate::model::preview::ResolvedCurveTrack::Preview(_))
-                        ))
-                    .then_some(id)
-                }));
+            self.preview_tracks.extend(doc.preview().active_track_ids());
         }
     }
 
@@ -788,7 +971,14 @@ fn update<'c>(
         }
     }
     if full {
-        build_view_snapshot(doc, session.read_view(), vp, &session.overlay_input(), out)?;
+        build_with_rows(
+            doc,
+            session.read_view(),
+            vp,
+            &session.overlay_input(),
+            Some(&rows),
+            out,
+        )?;
         out.capture_reflow(doc, session);
         out.capture_preview(doc, identity);
         out.damage.push(ProjectionDamage::FullRebuild);
@@ -798,7 +988,7 @@ fn update<'c>(
         out.projected_playhead = session.playback.playhead;
         return Ok((identity, UpdatedLayers::ALL));
     }
-    let layers = {
+    let mut layers = {
         out.dirty_tracks.sort_unstable();
         out.dirty_tracks.dedup();
         let panes = vp.pane_y_ranges();
@@ -854,6 +1044,9 @@ fn update<'c>(
     if layers.rows {
         out.damage.push(ProjectionDamage::Rows);
     }
+    if flags.layout {
+        out.damage.push(ProjectionDamage::Layout);
+    }
     if flags.transform
         || flags.ruler
         || (flags.curves && out.dirty_tracks.is_empty() && layers.curves)
@@ -870,10 +1063,14 @@ fn update<'c>(
     if flags.styles {
         out.damage.push(ProjectionDamage::Styles);
     }
+    let mut storage_rebased = false;
     if layers.rows || layers.geometry || layers.curves || layers.overlay {
         let overlay = session.overlay_input();
         let mut selected = core::mem::take(&mut out.scratch_selected_keys);
-        let keys = if layers.geometry || layers.curves {
+        let keys = if layers.geometry
+            || layers.curves
+            || (layers.overlay && overlay.retime_cage.is_some())
+        {
             sorted_keys(&overlay, &mut selected)
         } else {
             &[]
@@ -885,10 +1082,17 @@ fn update<'c>(
             read_view: identity.read_view,
             rows: &rows,
         };
-        let result = render(doc, vp, input, out, layers, &flags, false);
+        let result = render(doc, vp, input, out, &mut layers, &flags, false);
         selected.clear();
         out.scratch_selected_keys = selected;
-        result?;
+        let outcome = result?;
+        storage_rebased = outcome.storage_rebased;
+        if outcome.row_selection_changed {
+            out.damage.push(ProjectionDamage::Rows);
+        }
+    }
+    if storage_rebased {
+        out.damage.push(ProjectionDamage::StorageRebased);
     }
     if layers.overlay {
         out.damage.push(ProjectionDamage::Overlay);
@@ -900,6 +1104,7 @@ fn update<'c>(
     out.view_stamp = Some(stamp);
     out.dependencies = Some((token, state));
     out.projected_playhead = session.playback.playhead;
+    out.layer_revisions.bump(layers, storage_rebased);
     Ok((identity, layers))
 }
 
@@ -927,8 +1132,19 @@ pub fn build_view_snapshot(
     overlay: &ViewOverlayInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
+    build_with_rows(doc, read_view, viewport, overlay, None, snapshot)
+}
+
+fn build_with_rows(
+    doc: &mut TimelineDoc,
+    read_view: ReadView,
+    viewport: &Viewport2D,
+    overlay: &ViewOverlayInput<'_>,
+    borrowed_rows: Option<&PaneRows>,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
     snapshot.clear();
-    let result = build(doc, read_view, viewport, overlay, snapshot);
+    let result = build(doc, read_view, viewport, overlay, borrowed_rows, snapshot);
     if result.is_err() {
         snapshot.clear();
     }
@@ -940,6 +1156,7 @@ fn build(
     read_view: ReadView,
     viewport: &Viewport2D,
     overlay: &ViewOverlayInput<'_>,
+    borrowed_rows: Option<&PaneRows>,
     snapshot: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let identity = resolve_identity(doc, read_view)?;
@@ -955,8 +1172,14 @@ fn build(
         &mut snapshot.ruler_ticks,
     )?;
 
-    let mut rows = core::mem::take(&mut snapshot.standalone_rows);
-    rows.rebuild(doc, overlay);
+    let mut owned_rows = if borrowed_rows.is_none() {
+        let mut rows = core::mem::take(&mut snapshot.standalone_rows);
+        rows.rebuild(doc, overlay);
+        Some(rows)
+    } else {
+        None
+    };
+    let rows_ref = borrowed_rows.unwrap_or_else(|| owned_rows.as_ref().expect("standalone rows"));
     let mut selected = core::mem::take(&mut snapshot.scratch_selected_keys);
     let keys = sorted_keys(overlay, &mut selected);
     let input = ProjectionInput {
@@ -964,19 +1187,22 @@ fn build(
         overlay,
         keys,
         read_view,
-        rows: &rows,
+        rows: rows_ref,
     };
     snapshot.playhead_x_px = finite_pixel(window.x(overlay.playhead));
+    let mut layers = UpdatedLayers::ALL;
     let result = render(
         doc,
         viewport,
         input,
         snapshot,
-        UpdatedLayers::ALL,
+        &mut layers,
         &Invalidation::default(),
         true,
     );
-    snapshot.standalone_rows = rows;
+    if let Some(rows) = owned_rows.take() {
+        snapshot.standalone_rows = rows;
+    }
     selected.clear();
     snapshot.scratch_selected_keys = selected;
     result?;
@@ -984,32 +1210,43 @@ fn build(
     Ok(())
 }
 
+struct RenderOutcome {
+    storage_rebased: bool,
+    row_selection_changed: bool,
+}
+
 fn render(
     doc: &mut TimelineDoc,
     viewport: &Viewport2D,
     input: ProjectionInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
-    layers: UpdatedLayers,
+    layers: &mut UpdatedLayers,
     flags: &Invalidation,
     full: bool,
-) -> Result<()> {
+) -> Result<RenderOutcome> {
     let panes = viewport.pane_y_ranges();
     let sheet = panes.dopesheet.is_some_and(|(a, b)| a < b);
+    let mut storage_rebased = full;
+    let mut row_selection_changed = false;
     if layers.rows {
         snapshot.visible_rows.clear();
         if sheet {
-            super::summary::project_rows(
+            let total_rows = super::summary::project_rows(
                 doc,
                 viewport,
                 input.overlay,
                 &mut snapshot.visible_rows,
                 Some(input.rows),
             )?;
+            snapshot.row_metrics = super::row_metrics(viewport, total_rows);
+        } else {
+            snapshot.row_metrics = super::row_metrics(viewport, input.rows.expanded.rows().len());
         }
     }
     let redraw_sheet = full || flags.geometry || flags.layout;
     if redraw_sheet {
         snapshot.row_sizes.clear();
+        snapshot.row_offsets.clear();
         snapshot.dopesheet_keys.clear();
         snapshot.summary_keys.clear();
         snapshot.density_spans.clear();
@@ -1017,16 +1254,26 @@ fn render(
         snapshot.clip_media_segments.clear();
         snapshot.crossfades.clear();
         snapshot.markers.clear();
+        if sheet {
+            storage_rebased = true;
+        }
     }
     if sheet && (redraw_sheet || !snapshot.dirty_tracks.is_empty()) {
-        super::summary::project(doc, input, snapshot, !redraw_sheet)?;
+        storage_rebased |= super::summary::project(doc, input, snapshot, !redraw_sheet)?;
     }
     if sheet && flags.styles && !redraw_sheet {
         super::summary::restyle(doc, input, snapshot, flags.selection)?;
     }
     if sheet && flags.selection && !layers.rows {
         for row in &mut snapshot.visible_rows {
-            row.selected = input.overlay.selected_tracks.contains(&row.track_id);
+            let selected = input.overlay.selected_tracks.contains(&row.track_id);
+            if row.selected != selected {
+                row.selected = selected;
+                row_selection_changed = true;
+            }
+        }
+        if row_selection_changed {
+            layers.rows = true;
         }
     }
     let redraw_graph = full || flags.layout || flags.curves;
@@ -1044,6 +1291,9 @@ fn render(
         snapshot.y_axis_info.unit = None;
         snapshot.y_axis_info.min_label = 0.;
         snapshot.y_axis_info.max_label = 0.;
+        if panes.graph.is_some() || flags.clear_graph {
+            storage_rebased = true;
+        }
     }
     if layers.curves
         && let Some(pane) = panes.graph.filter(|(a, b)| a < b)
@@ -1052,7 +1302,7 @@ fn render(
             ViewMode::DopeSheet => YAxisMode::Raw,
             ViewMode::GraphEditor { y_mode } | ViewMode::Split { y_mode, .. } => y_mode,
         };
-        super::graph::project(
+        storage_rebased |= super::graph::project(
             doc,
             input,
             mode,
@@ -1060,24 +1310,32 @@ fn render(
             pane,
             snapshot,
             !redraw_graph,
-        )?;
+        )?
+        .1;
     }
     let axis = super::graph::cached_axis(viewport, snapshot);
     if !redraw_graph
         && flags.graph_styles
         && let Some(axis) = axis
     {
+        let before_controls = (snapshot.graph_keys.len(), snapshot.tangent_handles.len());
         super::graph::restyle(doc, input, axis, snapshot, flags.selection)?;
+        storage_rebased |=
+            before_controls != (snapshot.graph_keys.len(), snapshot.tangent_handles.len());
     }
     if layers.overlay {
         snapshot.snap_guides_px.clear();
         snapshot.ripple_ghosts_px.clear();
-        project_overlays(input, axis, snapshot);
+        project_overlays(viewport, input, axis, snapshot);
     }
-    Ok(())
+    Ok(RenderOutcome {
+        storage_rebased,
+        row_selection_changed,
+    })
 }
 
 fn project_overlays(
+    viewport: &Viewport2D,
     input: ProjectionInput<'_>,
     axis: Option<YProjection>,
     snapshot: &mut TimelineViewSnapshot,
@@ -1096,16 +1354,35 @@ fn project_overlays(
             })
         }));
     snapshot.selection_rect = overlay.selection_rect;
-    snapshot.retime_cage_px = overlay.retime_cage.map(|cage| VisibleRetimeCage {
-        x0: finite_pixel(window.x(cage.min_tick.into())),
-        x1: finite_pixel(window.x(cage.max_tick.into())),
-        pivot_x_px: finite_pixel(window.x(cage.pivot_tick.into())),
-        y_range_px: axis
-            .zip(cage.min_val.zip(cage.max_val))
-            .and_then(|(axis, (min, max))| {
-                (min.is_finite() && max.is_finite())
-                    .then(|| (finite_pixel(axis.y(max)), finite_pixel(axis.y(min))))
-            }),
+    snapshot.retime_cage_px = overlay.retime_cage.map(|cage| {
+        let sheet_y_range_px = viewport.pane_y_ranges().dopesheet.and_then(|pane| {
+            let row_axis = RowAxis::for_pane(viewport, pane);
+            let mut first_top: Option<f64> = None;
+            let mut last_bottom: Option<f64> = None;
+            for (i, &track) in input.rows.expanded.rows().iter().enumerate() {
+                if !input.selected_keys(track).is_empty() {
+                    let (top, bottom) = row_axis.screen_bounds(i);
+                    first_top.get_or_insert(top);
+                    last_bottom = Some(bottom);
+                }
+            }
+            let (top, bottom) = first_top.zip(last_bottom)?;
+            let lo = top.max(row_axis.pane_top_px());
+            let hi = bottom.min(row_axis.pane_bottom_px());
+            (lo < hi).then(|| (finite_pixel(lo), finite_pixel(hi)))
+        });
+        VisibleRetimeCage {
+            x0: finite_pixel(window.x(cage.min_tick.into())),
+            x1: finite_pixel(window.x(cage.max_tick.into())),
+            pivot_x_px: finite_pixel(window.x(cage.pivot_tick.into())),
+            y_range_px: axis
+                .zip(cage.min_val.zip(cage.max_val))
+                .and_then(|(axis, (min, max))| {
+                    (min.is_finite() && max.is_finite())
+                        .then(|| (finite_pixel(axis.y(max)), finite_pixel(axis.y(min))))
+                }),
+            sheet_y_range_px,
+        }
     });
     snapshot
         .ripple_ghosts_px
@@ -1118,6 +1395,7 @@ fn project_overlays(
             Some(VisibleRippleGhost {
                 track_id: ghost.track_id,
                 clip_id: ghost.clip_id,
+                row_index: row.row_index,
                 x0,
                 x1,
                 row_y: row.row_y_px,
@@ -1147,60 +1425,7 @@ impl<'a> ProjectionInput<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct TimeWindow {
-    pub min: TickReal,
-    pub max: TickReal,
-    pub width: f64,
-    pub px_per_tick: f64,
-}
-
-impl TimeWindow {
-    pub fn new(viewport: &Viewport2D) -> Result<Self> {
-        let min = viewport.time_min;
-        let max = viewport.time_max()?;
-        let width = f64::from(viewport.canvas_px.0);
-        Ok(Self {
-            min,
-            max,
-            width,
-            px_per_tick: width / max.diff_f64(min),
-        })
-    }
-
-    pub fn contains(self, time: TickReal) -> bool {
-        self.min <= time && time <= self.max
-    }
-
-    pub fn x(self, time: TickReal) -> f64 {
-        time.diff_f64(self.min) * self.px_per_tick
-    }
-
-    pub fn visible_x(self, time: TickReal) -> f32 {
-        self.x(time).clamp(0.0, self.width) as f32
-    }
-
-    pub fn key_indices(self, times: &[Tick]) -> Range<usize> {
-        let first = times.partition_point(|&tick| TickReal::from_tick(tick) < self.min);
-        let end = times.partition_point(|&tick| TickReal::from_tick(tick) <= self.max);
-        first..end
-    }
-
-    pub fn intersect(self, range: TickRange) -> Option<(TickReal, TickReal)> {
-        let start = TickReal::from_tick(range.start());
-        if range.is_empty() {
-            return self.contains(start).then_some((start, start));
-        }
-        let min = start.max(self.min);
-        let max = TickReal::from_tick(range.end()).min(self.max);
-        (min < max).then_some((min, max))
-    }
-
-    pub fn range_x(self, range: TickRange) -> Option<(f32, f32)> {
-        let (min, max) = self.intersect(range)?;
-        Some((self.visible_x(min), self.visible_x(max)))
-    }
-}
+pub(super) type TimeWindow = super::TimeAxis;
 
 pub(super) fn finite_pixel(value: f64) -> f32 {
     let max = f64::from(f32::MAX);

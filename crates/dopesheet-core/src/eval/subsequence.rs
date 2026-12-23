@@ -62,7 +62,7 @@ pub struct SubSequenceEventHit {
 
 pub type NestedEventHit = SubSequenceEventHit;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubSequenceBudgets {
     pub max_depth: usize,
     pub max_slots: usize,
@@ -88,6 +88,47 @@ impl Default for SubSequenceBudgets {
 }
 
 impl SubSequenceBudgets {
+    /// Monotonically combines two sub-sequence evaluation budgets.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        const fn min_usize(a: usize, b: usize) -> usize {
+            if a < b { a } else { b }
+        }
+        let Self {
+            max_depth: a_depth,
+            max_slots: a_slots,
+            max_nodes: a_nodes,
+            max_hits: a_hits,
+            max_laps: a_laps,
+            max_instances: a_inst,
+            max_instructions: a_insn,
+        } = self;
+        let Self {
+            max_depth: b_depth,
+            max_slots: b_slots,
+            max_nodes: b_nodes,
+            max_hits: b_hits,
+            max_laps: b_laps,
+            max_instances: b_inst,
+            max_instructions: b_insn,
+        } = other;
+        Self {
+            max_depth: min_usize(a_depth, b_depth),
+            max_slots: min_usize(a_slots, b_slots),
+            max_nodes: min_usize(a_nodes, b_nodes),
+            max_hits: min_usize(a_hits, b_hits),
+            max_laps: min_usize(a_laps, b_laps),
+            max_instances: min_usize(a_inst, b_inst),
+            max_instructions: min_usize(a_insn, b_insn),
+        }
+    }
+
+    /// Monotonically tightens this budget against `other`. Alias of [`Self::intersect`].
+    #[must_use]
+    pub const fn tighten(self, other: Self) -> Self {
+        self.intersect(other)
+    }
+
     fn compatibility(config: SubSequenceConfig, slots: usize) -> Self {
         Self {
             max_depth: usize::from(config.max_depth).min(MAX_DEPTH),

@@ -33,7 +33,9 @@ codegen-units = 1
 dopesheet-core = { version = "0.4.0", path = "crates/dopesheet-core", default-features = false }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "html_reports"] }
 libm = "0.2.16"
+png = "0.18"
 proptest = "1.12"
+rayon = "1.12"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 allocation-counter = "0.8"

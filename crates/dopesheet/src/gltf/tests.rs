@@ -811,3 +811,29 @@ fn export_diagnoses_nonrepresentable_curve_features() {
         "LINEAR"
     );
 }
+
+#[test]
+fn gltf_import_limits_tighten_is_monotonic_semilattice() {
+    let a = GltfImportLimits {
+        max_buffer_bytes: 4096,
+        max_keyframes: 1000,
+        max_channels: 16,
+    };
+    let b = GltfImportLimits {
+        max_buffer_bytes: 8192,
+        max_keyframes: 500,
+        max_channels: 32,
+    };
+    let m = a.tighten(b);
+    assert_eq!(m, a.intersect(b));
+    assert_eq!(m, b.tighten(a));
+    assert_eq!(m, m.tighten(m));
+    assert_eq!(
+        m,
+        GltfImportLimits {
+            max_buffer_bytes: 4096,
+            max_keyframes: 500,
+            max_channels: 16,
+        }
+    );
+}

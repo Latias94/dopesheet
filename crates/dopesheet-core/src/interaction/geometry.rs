@@ -5,7 +5,9 @@ use crate::model::preview::{PreviewCurveTrack, ReadView, ResolvedCurveTrack};
 use crate::model::{CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
 use crate::time::{Tick, TickReal};
 use crate::view::curve_normalization_bounds;
-use crate::view::{SelectionRectPx, TrackVisibility, ViewMode, Viewport2D, YAxisMode, row_bounds};
+use crate::view::{
+    RowAxis, SelectionRectPx, TrackVisibility, ViewMode, Viewport2D, YAxisMode, row_bounds,
+};
 
 pub(super) type Point = (f32, f32);
 pub(super) type Pane = (f32, f32);
@@ -16,9 +18,32 @@ pub(super) struct Geometry<'a> {
     pub viewport: &'a Viewport2D,
     pub view: ReadView,
     pub visibility: TrackVisibility<'a>,
+    normalized: Option<bool>,
 }
 
 impl<'a> Geometry<'a> {
+    pub fn new(
+        doc: &'a TimelineDoc,
+        viewport: &'a Viewport2D,
+        view: ReadView,
+        visibility: TrackVisibility<'a>,
+    ) -> Self {
+        Self {
+            doc,
+            viewport,
+            view,
+            visibility,
+            normalized: None,
+        }
+    }
+
+    /// Pre-resolves `YAxisMode::GroupedByUnit` normalization once before iterating tracks,
+    /// avoiding O(T^2) scans during graph hit-testing, marquee updates, and cage projection.
+    pub fn with_resolved_axis(mut self) -> Self {
+        self.normalized = Some(self.normalized());
+        self
+    }
+
     pub fn rows(self) -> impl Iterator<Item = (TrackId, &'a TrackEntry)> + 'a {
         self.visibility
             .rows(self.doc)
@@ -53,7 +78,14 @@ impl<'a> Geometry<'a> {
         row_bounds(self.viewport, pane.0, index)
     }
 
+    pub fn row_axis(self, pane: Pane) -> RowAxis {
+        RowAxis::for_pane(self.viewport, pane)
+    }
+
     pub fn normalized(self) -> bool {
+        if let Some(cached) = self.normalized {
+            return cached;
+        }
         let mode = match self.viewport.mode {
             ViewMode::DopeSheet => YAxisMode::Raw,
             ViewMode::GraphEditor { y_mode } | ViewMode::Split { y_mode, .. } => y_mode,
@@ -101,6 +133,10 @@ impl<'a> Geometry<'a> {
     pub fn y(self, value: f64, axis: ValueAxis, pane: Pane) -> f64 {
         project_y(value, axis.bounds(self.viewport), pane)
     }
+
+    pub fn y_offset(self, value: f64, delta: f64, axis: ValueAxis, pane: Pane) -> f64 {
+        project_y_offset(value, delta, axis.bounds(self.viewport), pane)
+    }
 }
 
 pub(super) fn project_y(value: f64, (min, max): (f64, f64), (top, bottom): Pane) -> f64 {
@@ -115,6 +151,24 @@ pub(super) fn project_y(value: f64, (min, max): (f64, f64), (top, bottom): Pane)
     } else {
         (max * 0.5 - value * 0.5) / (max * 0.5 - min * 0.5)
     };
+    top + fraction * (bottom - top)
+}
+
+pub(super) fn project_y_offset(
+    value: f64,
+    delta: f64,
+    (min, max): (f64, f64),
+    (top, bottom): Pane,
+) -> f64 {
+    let sum = value + delta;
+    if sum.is_finite() {
+        return project_y(sum, (min, max), (top, bottom));
+    }
+    let (top, bottom) = (f64::from(top), f64::from(bottom));
+    if min >= max {
+        return f64::midpoint(top, bottom);
+    }
+    let fraction = ((max * 0.5 - value * 0.5) - delta * 0.5) / (max * 0.5 - min * 0.5);
     top + fraction * (bottom - top)
 }
 

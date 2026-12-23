@@ -336,7 +336,9 @@ impl Marquee {
         }
 
         self.hits.clear();
+        let geometry = geometry.with_resolved_axis();
         let panes = geometry.viewport.pane_y_ranges();
+        let row_axis = panes.dopesheet.map(|pane| geometry.row_axis(pane));
         let (min, max) = tick_bounds(
             geometry.viewport,
             f64::from(rect.min_x),
@@ -347,13 +349,10 @@ impl Marquee {
             if !self.include_locked && !editable(geometry.doc, track) {
                 continue;
             }
-            let row_y = panes.dopesheet.map(|pane| {
-                let (top, bottom) = geometry.row(pane, row);
-                (pane, top, bottom)
-            });
-            let row_key = row_y.is_some_and(|(pane, top, bottom)| {
+            let row_key = row_axis.is_some_and(|axis| {
+                let (top, bottom) = axis.screen_bounds(row);
                 let center = f64::midpoint(top, bottom);
-                (f64::from(pane.0)..f64::from(pane.1)).contains(&center) && y_inside(center)
+                (axis.pane_top_px()..axis.pane_bottom_px()).contains(&center) && y_inside(center)
             });
             if self.targets.contains(Targets::KEYS) {
                 // The sheet includes every gesture key, hence also every graph survivor
@@ -399,10 +398,11 @@ impl Marquee {
             }
             if self.targets.contains(Targets::CLIPS)
                 && let TrackKind::Clip(index) = entry.kind()
-                && row_y.is_some_and(|(pane, top, bottom)| {
-                    top.max(f64::from(pane.0)) <= f64::from(rect.max_y)
-                        && bottom.min(f64::from(pane.1)) >= f64::from(rect.min_y)
-                })
+                && row_axis
+                    .and_then(|axis| axis.clipped_screen_bounds(row))
+                    .is_some_and(|(lo, hi)| {
+                        lo <= f64::from(rect.max_y) && hi >= f64::from(rect.min_y)
+                    })
             {
                 let first = index.max_end().partition_point(|&end| end < min);
                 for &id in &index.clips()[first..] {

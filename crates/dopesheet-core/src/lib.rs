@@ -111,4 +111,7 @@ pub use transaction::{
     ChangeScope, ChangeSet, HistoryJumpStamp, HistoryLimits, OversizedEntryPolicy, PreparedEdit,
 };
 #[cfg(feature = "edit")]
-pub use view::{ExpandedRowIndex, FilterWorkspace, ProjectionDamage, UpdatedLayers, ViewUpdate};
+pub use view::{
+    ExpandedRowIndex, FilterWorkspace, LayerRevisions, ProjectionDamage, RowAxis,
+    RowPrimitiveRanges, ScrollAlignment, TimeAxis, UpdatedLayers, ViewUpdate,
+};
