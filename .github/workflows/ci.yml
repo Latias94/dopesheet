@@ -73,7 +73,7 @@ jobs:
           gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
             -I crates/dopesheet-ffi/include \
             crates/dopesheet-ffi/tests/c99_smoke.c \
-            -L target/debug -ldopesheet_ffi -Wl,-rpath,'$ORIGIN' \
+            -L target/debug -ldopesheet_ffi -lm -Wl,-rpath,'$ORIGIN' \
             -o target/debug/c99_smoke
           ./target/debug/c99_smoke
 
