@@ -1,0 +1,405 @@
+use super::*;
+use crate::model::{CurveKey, CurveTrack, Marker, MarkerTrack, TrackKind, TrackProperties};
+use crate::transaction::EditOp;
+use crate::view::ProjectionDamage as Damage;
+use crate::{PayloadId, Tick, TickRange};
+
+fn fixture() -> (MultiViewHost, SessionId, TrackId, crate::KeyId) {
+    let mut doc = TimelineDoc::new(DocId(601));
+    let mut curve = CurveTrack::default();
+    let key = curve
+        .insert_key(CurveKey::new(
+            Tick(50),
+            1.,
+            crate::curve::KeyTangent::default(),
+        ))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let pane = host
+        .create_pane_with_profile(
+            Viewport2D {
+                time_spanned: 400.,
+                canvas_px: (400., 280.),
+                ..Default::default()
+            },
+            InteractionProfile::default(),
+        )
+        .unwrap();
+    (host, pane, track, key)
+}
+
+fn rename(host: &mut MultiViewHost, track: TrackId, name: &str) {
+    let delta = EditDelta::new(
+        host.doc(),
+        alloc::vec![EditOp::SetTrackProperties {
+            track,
+            properties: TrackProperties {
+                name: name.into(),
+                ..Default::default()
+            }
+        }],
+    );
+    host.apply_edit(&delta, "Rename").unwrap().unwrap();
+}
+
+#[test]
+fn pane_cursors_retain_unaffected_layers_and_detect_gaps() {
+    let (mut host, pane, track, key) = fixture();
+    host.set_publication_log_capacity(2);
+    let slow = host.create_pane(Viewport2D::default()).unwrap();
+    let (all_layers, _) = host.update_snapshot(slow).unwrap();
+    let initial = host.update_snapshot(pane).unwrap().1.identity.unwrap();
+    rename(&mut host, track, "first");
+    assert_eq!(host.pane(pane).unwrap().snapshot.identity, Some(initial));
+    assert!(matches!(
+        host.pending_changes(pane),
+        PendingPaneChanges::Incremental(changes) if changes.len() == 1
+    ));
+    let (layers, out) = host.update_snapshot(pane).unwrap();
+    assert_eq!(
+        layers,
+        UpdatedLayers {
+            rows: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(out.damage(), [Damage::Rows]);
+    assert!(matches!(
+        host.pending_changes(pane),
+        PendingPaneChanges::UpToDate
+    ));
+    let delta = EditDelta::new(
+        host.doc(),
+        alloc::vec![EditOp::UpdateCurveKey {
+            track,
+            id: key,
+            key: CurveKey::new(Tick(100), 2., crate::curve::KeyTangent::default())
+        }],
+    );
+    host.apply_edit(&delta, "Edit").unwrap();
+    assert!(matches!(
+        host.pending_changes(slow),
+        PendingPaneChanges::Incremental(changes) if changes.len() == 2
+    ));
+    let (layers, out) = host.update_snapshot(pane).unwrap();
+    assert!(layers.geometry && !layers.ruler && !layers.curves);
+    assert_eq!(out.dopesheet_keys[0].tick, Tick(100));
+    assert_eq!(out.damage(), [Damage::Rows, Damage::Track(track)]);
+    host.undo().unwrap();
+    assert_eq!(host.pending_changes(slow), PendingPaneChanges::FullRebuild);
+    let overflow = allocation_counter::measure(|| {
+        let (layers, snapshot) = host.update_snapshot(slow).unwrap();
+        assert_eq!(layers, all_layers);
+        assert_eq!(snapshot.damage(), [Damage::FullRebuild]);
+        assert_eq!(snapshot.dopesheet_keys[0].tick, Tick(50));
+    });
+    assert_eq!(overflow.bytes_total, 0);
+    host.redo().unwrap();
+    assert!(matches!(
+        host.pending_changes(pane),
+        PendingPaneChanges::Incremental(changes) if changes.len() == 2
+    ));
+    let alloc = allocation_counter::measure(|| {
+        let (layers, out) = host.update_snapshot(pane).unwrap();
+        assert!(layers.geometry && !layers.ruler);
+        assert_eq!(out.dopesheet_keys[0].tick, Tick(100));
+    });
+    assert_eq!(alloc.bytes_total, 0);
+    host.doc_mut().add_track(None, TrackKind::Group).unwrap();
+    host.reconcile_external_doc_edit().unwrap();
+    assert_eq!(host.pending_changes(pane), PendingPaneChanges::FullRebuild);
+    host.update_snapshot(pane).unwrap();
+    host.reload_doc(host.doc().clone()).unwrap();
+    assert_eq!(host.pending_changes(pane), PendingPaneChanges::FullRebuild);
+}
+
+#[test]
+fn shared_playhead_preserves_laps_and_steps_independent_sources_once() {
+    use crate::interaction::{Modifiers, TimelineKey};
+    let (mut host, a, _, _) = fixture();
+    let b = host.create_pane(Viewport2D::default()).unwrap();
+    let c = host.create_pane(Viewport2D::default()).unwrap();
+    for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+        host.set_pane_link(
+            id,
+            Some(LinkGroupId::from_raw(group, 1)),
+            PaneLinkPolicy::PLAYHEAD,
+        )
+        .unwrap();
+    }
+    let range = TickRange::try_new(Tick(10), Tick(100)).unwrap();
+    let mut editor = host.editor(a).unwrap();
+    editor.set_loop_range(Some(range));
+    editor.seek(Tick(100).into());
+    editor
+        .dispatch_input(TimelineInput::KeyDown {
+            key: TimelineKey::Space,
+            modifiers: Modifiers::default(),
+        })
+        .unwrap();
+    assert_eq!(host.playback().state, PlayState::Paused);
+    let dt = 225. / host.doc().timebase().ticks_per_second as f64;
+    let interval = host.step_playback(dt).unwrap();
+    assert_eq!(interval.start, Tick(100).into());
+    assert_eq!(interval.delta, Tick(225).into());
+    assert_eq!(interval.loop_window, Some(range));
+    for id in [a, b] {
+        assert_eq!(host.panes[&id].session.playback.playhead, Tick(25).into());
+        assert_eq!(host.panes[&id].playback_interval(), Some(interval));
+    }
+    assert_eq!(host.panes[&b].session.playback.state, PlayState::Paused);
+    host.editor(b).unwrap().play();
+    host.editor(c).unwrap().play();
+    let interval = host.step_playback(dt).unwrap();
+    assert_eq!(interval.start, Tick(25).into());
+    assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+    assert_eq!(host.panes[&b].playback_interval(), Some(interval));
+    assert_eq!(
+        host.panes[&c].playback_interval().unwrap().delta,
+        Tick(225).into()
+    );
+    assert_eq!(host.panes[&c].session.playback.playhead, Tick(225).into());
+}
+
+#[test]
+fn pane_transport_respects_capabilities_and_group_boundaries() {
+    let (mut host, a, _, _) = fixture();
+    let b = host.create_pane(Viewport2D::default()).unwrap();
+    let c = host.create_pane(Viewport2D::default()).unwrap();
+    for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+        host.set_pane_link(
+            id,
+            Some(LinkGroupId::from_raw(group, 1)),
+            PaneLinkPolicy::PLAYHEAD,
+        )
+        .unwrap();
+    }
+    let range = TickRange::try_new(Tick(0), Tick(100)).unwrap();
+    let mut editor = host.editor(a).unwrap();
+    editor.play();
+    editor.set_loop_range(Some(range));
+    editor.set_loop_enabled(false);
+    assert_eq!(editor.playback().loop_mode.range(), None);
+    editor.toggle_loop(None);
+    editor.seek(Tick(20).into());
+    let saved = editor.playback();
+    assert_eq!(saved.loop_mode.range(), Some(range));
+    assert_eq!(host.panes[&b].session.playback.playhead, Tick(20).into());
+    assert!(!host.panes[&b].session.loop_enabled());
+    host.set_edit_capabilities(a, EditCapabilities::SELECTION)
+        .unwrap();
+    let mut editor = host.editor(a).unwrap();
+    editor.pause();
+    editor.toggle_playback();
+    editor.stop().unwrap();
+    editor.set_loop_enabled(false);
+    editor.set_loop_range(None);
+    editor.set_playback(PlaybackController::default());
+    assert_eq!(editor.seek(Tick(75).into()).delta, TickReal::ZERO);
+    assert_eq!(editor.playback(), saved);
+    host.set_edit_capabilities(a, EditCapabilities::TRANSPORT)
+        .unwrap();
+    host.editor(a).unwrap().stop().unwrap();
+    assert_eq!(host.panes[&a].session.playback.state, PlayState::Paused);
+    assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+    assert_eq!(
+        host.panes[&c].session.playback,
+        PlaybackController::default()
+    );
+    assert_eq!(host.playback(), PlaybackController::default());
+}
+
+#[test]
+fn selection_delivery_preserves_pending_time_in_intersecting_links() {
+    use PaneLinkPolicy as Link;
+    let (mut host, a, track, _) = fixture();
+    let b = host.create_pane(Viewport2D::default()).unwrap();
+    let c = host.create_pane(Viewport2D::default()).unwrap();
+    let group = Some(LinkGroupId::from_raw(1, 1));
+    host.set_pane_link(a, group, Link::SELECTION).unwrap();
+    host.set_pane_link(b, group, Link::SELECTION | Link::TIME_WINDOW)
+        .unwrap();
+    host.set_pane_link(c, group, Link::TIME_WINDOW).unwrap();
+    host.sync_links(b).unwrap();
+    host.pane_mut(b).unwrap().session.viewport.time_min = Tick(88).into();
+    host.pane_mut(a)
+        .unwrap()
+        .session
+        .selection
+        .tracks
+        .push(track);
+    host.editor(a).unwrap().sync_links().unwrap();
+    assert_eq!(host.panes[&b].session.selection.tracks, [track]);
+    let received = host.panes[&a].last_link();
+    host.sync_links(b).unwrap();
+    assert_eq!(host.panes[&a].last_link(), received);
+    assert_eq!(host.panes[&c].session.viewport.time_min, Tick(88).into());
+}
+
+#[test]
+fn linked_row_changes_and_reload_clamp_outliner_scroll() {
+    let mut doc = TimelineDoc::new(DocId(99));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    for _ in 0..30 {
+        doc.add_track(Some(group), TrackKind::Group).unwrap();
+    }
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let viewport = Viewport2D {
+        canvas_px: (400., 120.),
+        ..Default::default()
+    };
+    let [a, b] = core::array::from_fn(|_| host.create_pane(viewport).unwrap());
+    for id in [a, b] {
+        host.set_pane_link(id, Some(LinkGroupId::from_raw(1, 1)), PaneLinkPolicy::all())
+            .unwrap();
+    }
+    let scroll = |host: &mut MultiViewHost| {
+        assert!(host.scroll_tracks(b, 500.).unwrap());
+        assert!(host.panes[&b].session.viewport.scroll_y_px > 0.);
+    };
+    scroll(&mut host);
+    host.toggle_collapsed(a, group).unwrap();
+    assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+    host.toggle_collapsed(a, group).unwrap();
+    scroll(&mut host);
+    host.set_track_filter(
+        a,
+        TrackFilter {
+            name_query: "missing".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+    let tracks = host.doc().tracks().map(|(id, _)| id).collect();
+    host.pane_mut(a).unwrap().session.selection.tracks = tracks;
+    host.set_track_filter(
+        a,
+        TrackFilter {
+            selected_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    scroll(&mut host);
+    host.pane_mut(a).unwrap().session.selection.clear();
+    host.sync_links(a).unwrap();
+    assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+    host.set_track_filter(a, TrackFilter::default()).unwrap();
+    scroll(&mut host);
+    host.reload_doc(TimelineDoc::new(DocId(100))).unwrap();
+    assert_eq!(host.panes[&b].session.viewport.scroll_y_px, 0.);
+}
+
+#[test]
+fn graph_headers_clear_on_reload_reconciliation_and_failed_projection() {
+    let (mut host, a, _, _) = fixture();
+    host.pane_mut(a).unwrap().session.viewport.mode = crate::view::ViewMode::GraphEditor {
+        y_mode: crate::view::YAxisMode::Raw,
+    };
+    for action in 0..3 {
+        host.update_snapshot(a).unwrap();
+        let capacity = host.panes[&a].snapshot.visible_rows.capacity();
+        assert_ne!(host.panes[&a].header_rows(), []);
+        match action {
+            0 => host.reload_doc(host.doc().clone()).unwrap(),
+            1 => {
+                host.doc_mut().add_track(None, TrackKind::Group).unwrap();
+                host.reconcile_external_doc_edit().unwrap();
+            }
+            _ => {
+                host.pane_mut(a).unwrap().session.viewport.time_spanned = 0.;
+                assert!(host.update_snapshot(a).is_err());
+            }
+        }
+        let pane = &host.panes[&a];
+        assert!(pane.snapshot.identity.is_none() && pane.snapshot.visible_rows.is_empty());
+        assert_eq!(pane.snapshot.visible_rows.capacity(), capacity);
+        assert_eq!(pane.header_row_metrics(), RowMetrics::default());
+    }
+}
+
+#[test]
+fn linked_panes_accept_only_shared_fields_without_echo() {
+    let (mut host, origin, track, key) = fixture();
+    let target = host.create_pane(Viewport2D::default()).unwrap();
+    let group = Some(LinkGroupId::from_raw(3, 1));
+    host.set_pane_link(origin, group, PaneLinkPolicy::all())
+        .unwrap();
+    host.set_pane_link(
+        target,
+        group,
+        PaneLinkPolicy::TIME_WINDOW | PaneLinkPolicy::SELECTION | PaneLinkPolicy::PLAYHEAD,
+    )
+    .unwrap();
+    let source = host.pane_mut(origin).unwrap().session_mut();
+    source.selection.keys.push((track, key));
+    source.viewport.time_min = Tick(14).into();
+    source.viewport.value_max = 36.;
+    source.playback.playhead = Tick(90).into();
+    host.sync_links(origin).unwrap();
+    let target_pane = host.pane(target).unwrap();
+    let stamp = target_pane.last_link().unwrap();
+    assert_eq!(stamp.0, origin);
+    assert_eq!(target_pane.session.viewport.time_min, Tick(14).into());
+    assert_ne!(target_pane.session.viewport.value_max, 36.);
+    assert_eq!(target_pane.session.playback.playhead, Tick(90).into());
+    assert_eq!(target_pane.session.selection.keys, [(track, key)]);
+    host.sync_links(target).unwrap();
+    assert_eq!(host.pane(origin).unwrap().last_link(), Some(stamp));
+
+    host.execute_command(origin, TimelineCommand::TogglePlayback)
+        .unwrap();
+    host.step_playback(0.125).unwrap();
+    let advanced = host.pane(origin).unwrap().session.playback.playhead;
+    assert!(advanced > Tick(90).into());
+    let peer = host.pane(target).unwrap();
+    assert_eq!(peer.session.playback.playhead, advanced);
+    assert_eq!(peer.session.playback.state, PlayState::Paused);
+    let next_stamp = peer.last_link().unwrap();
+    assert_eq!(next_stamp.0, origin);
+    assert!(next_stamp.1 > stamp.1);
+    host.sync_links(target).unwrap();
+    assert_eq!(host.pane(origin).unwrap().last_link(), Some(next_stamp));
+}
+
+#[test]
+fn reviewer_can_publish_markers_but_cannot_edit_keys_clips_or_history() {
+    let (mut host, pane, track, key) = fixture();
+    let row = host
+        .doc_mut()
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    host.reconcile_external_doc_edit().unwrap();
+    host.set_edit_capabilities(pane, EditCapabilities::review_markers_only())
+        .unwrap();
+    let marker = Marker::new(
+        TickRange::try_new(Tick(30), Tick(0)).unwrap(),
+        PayloadId(1),
+        "cue".into(),
+    );
+    let add = EditDelta::new(
+        host.doc(),
+        alloc::vec![EditOp::AddMarker { track: row, marker }],
+    );
+    host.apply_edit_from(Some(pane), &add, "Review")
+        .unwrap()
+        .unwrap();
+    for op in [
+        EditOp::RemoveCurveKey { track, id: key },
+        EditOp::RemoveClip {
+            track,
+            id: crate::ClipId::from_raw(0, 1),
+        },
+    ] {
+        let delta = EditDelta::new(host.doc(), alloc::vec![op]);
+        assert!(matches!(
+            host.apply_edit_from(Some(pane), &delta, "Denied"),
+            Err(CoreError::EditRejected(_))
+        ));
+    }
+    assert!(host.copy_selection_from(pane).is_err());
+    assert!(host.editor(pane).unwrap().undo().is_err());
+    assert_eq!(host.history().undo_len(), 1);
+}

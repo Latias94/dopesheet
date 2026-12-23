@@ -1,0 +1,187 @@
+use super::{
+    EditCapabilities, LinkGroupId, MISSING_PANE, MultiViewHost, PaneLinkPolicy, Result, SessionId,
+    TickReal, TimelineSession,
+};
+
+/// Record only fields actually sent or accepted. A received selection must
+/// never acknowledge a pending time-window, collapse or filter change.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LinkState {
+    time: Option<(TickReal, f64)>,
+    graph: Option<(f64, f64)>,
+    playhead: Option<TickReal>,
+    collapse: Option<u64>,
+    filter: Option<u64>,
+    selection: Option<u64>,
+    follow: Option<bool>,
+}
+
+impl LinkState {
+    fn observe(&mut self, session: &TimelineSession, fields: PaneLinkPolicy) -> PaneLinkPolicy {
+        use PaneLinkPolicy as Link;
+        let viewport = session.viewport;
+        let mut changed = Link::empty();
+        macro_rules! observe {
+            ($policy:ident, $field:ident, $value:expr) => {
+                let next = $value;
+                if fields.contains(Link::$policy) && self.$field.replace(next) != Some(next) {
+                    changed |= Link::$policy;
+                }
+            };
+        }
+        observe!(
+            TIME_WINDOW,
+            time,
+            (viewport.time_min, viewport.time_spanned)
+        );
+        observe!(GRAPH_Y, graph, (viewport.value_min, viewport.value_max));
+        observe!(PLAYHEAD, playhead, session.playback.playhead);
+        observe!(COLLAPSE, collapse, session.collapsed_tracks.revision());
+        observe!(FILTER, filter, session.track_filter.revision());
+        observe!(SELECTION, selection, session.selection.revision());
+        observe!(FOLLOW_PREVIEW, follow, session.follow_active_preview);
+        changed
+    }
+}
+
+impl MultiViewHost {
+    pub fn set_pane_link(
+        &mut self,
+        id: SessionId,
+        group: Option<LinkGroupId>,
+        policy: PaneLinkPolicy,
+    ) -> Result<()> {
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        pane.links = group.map(|group| (group, policy));
+        pane.last_link = None;
+        pane.link_state = LinkState::default();
+        for peer in self
+            .panes
+            .values_mut()
+            .filter(|peer| peer.links.map(|link| link.0) == group)
+        {
+            peer.link_state = LinkState::default();
+        }
+        Ok(())
+    }
+
+    /// Call after direct session writes. Input dispatch and framing propagate automatically.
+    pub fn sync_links(&mut self, origin: SessionId) -> Result<()> {
+        self.sync_fields(origin, PaneLinkPolicy::all())
+    }
+
+    pub(super) fn sync_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) -> Result<()> {
+        if !self.panes.contains_key(&origin) {
+            return Err(MISSING_PANE);
+        }
+        self.sync_known_fields(origin, fields);
+        Ok(())
+    }
+
+    // Publication has already committed. Propagation among existing panes cannot fail.
+    pub(super) fn sync_known_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) {
+        use PaneLinkPolicy as Link;
+        let source = &self.panes[&origin];
+        let Some((group, policy)) = source.links else {
+            return;
+        };
+        let session = &source.session;
+        let mut baseline = source.link_state;
+        let changed = baseline.observe(session, policy & fields);
+        if changed == Link::empty() {
+            return;
+        }
+        let viewport = session.viewport;
+        let playhead = session.playback.playhead;
+        let follow = session.follow_active_preview;
+        let selected = changed
+            .contains(Link::SELECTION)
+            .then(|| session.selection.clone());
+        let collapsed = changed
+            .contains(Link::COLLAPSE)
+            .then(|| session.collapsed_tracks.clone());
+        let filter = changed
+            .contains(Link::FILTER)
+            .then(|| session.track_filter.clone());
+
+        self.link_rev = self.link_rev.saturating_add(1);
+        let stamp = (origin, self.link_rev);
+        for (&id, pane) in &mut self.panes {
+            let Some((target, accept)) = pane.links else {
+                continue;
+            };
+            let link = changed & accept;
+            if id == origin || target != group || link == Link::empty() {
+                continue;
+            }
+            let session = &mut pane.session;
+            let mut accepted = Link::empty();
+            // A peer can have different canvas dimensions, so validate its own scale.
+            let mut candidate = session.viewport;
+            if link.contains(Link::TIME_WINDOW) {
+                candidate.time_min = viewport.time_min;
+                candidate.time_spanned = viewport.time_spanned;
+            }
+            if link.contains(Link::GRAPH_Y) {
+                candidate.value_min = viewport.value_min;
+                candidate.value_max = viewport.value_max;
+            }
+            let axes = link & (Link::TIME_WINDOW | Link::GRAPH_Y);
+            if axes != Link::empty() && candidate.validate_for_projection().is_ok() {
+                session.viewport = candidate;
+                accepted |= axes;
+            }
+            if link.contains(Link::PLAYHEAD) {
+                accepted |= Link::PLAYHEAD;
+                session.playback.playhead = playhead;
+            }
+            if link.contains(Link::FOLLOW_PREVIEW) {
+                accepted |= Link::FOLLOW_PREVIEW;
+                session.follow_active_preview = follow;
+            }
+            let mut rows_changed = false;
+            if let Some(selection) = &selected
+                && link.contains(Link::SELECTION)
+                && session
+                    .edit_capabilities()
+                    .contains(EditCapabilities::SELECTION)
+            {
+                accepted |= Link::SELECTION;
+                if *session.selection != *selection {
+                    session.selection.clone_from(selection);
+                    rows_changed = session.track_filter.selected_only;
+                }
+            }
+            if let Some(collapse) = &collapsed
+                && link.contains(Link::COLLAPSE)
+            {
+                accepted |= Link::COLLAPSE;
+                if *session.collapsed_tracks != *collapse {
+                    session.collapsed_tracks.clone_from(collapse);
+                    rows_changed = true;
+                }
+            }
+            if let Some(filter) = &filter
+                && link.contains(Link::FILTER)
+            {
+                accepted |= Link::FILTER;
+                if *session.track_filter != *filter {
+                    session.track_filter.clone_from(filter);
+                    rows_changed = true;
+                }
+            }
+            if rows_changed && session.viewport.validate_for_projection().is_ok() {
+                // A peer's externally dirty viewport must never reject a published edit.
+                let _ = session.reconcile_viewport(&self.doc);
+            }
+            if accepted != Link::empty() {
+                pane.last_link = Some(stamp);
+                pane.link_state.observe(session, accepted);
+            }
+        }
+        if let Some(source) = self.panes.get_mut(&origin) {
+            source.last_link = Some(stamp);
+            source.link_state = baseline;
+        }
+    }
+}

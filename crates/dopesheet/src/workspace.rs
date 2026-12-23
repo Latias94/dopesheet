@@ -1,5 +1,6 @@
 //! Single-view and controlled multi-view authoring workspaces.
 
+mod controls;
 mod host;
 mod intervals;
 pub use host::{MultiViewHost, TimelinePaneView};
@@ -1137,6 +1138,7 @@ impl TimelineEditor<'_> {
 #[cfg(test)]
 mod tests {
     mod wave4;
+    mod wave8;
 
     use super::*;
     use crate::curve::{Interpolation, KeyTangent};

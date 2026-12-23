@@ -1,0 +1,302 @@
+use super::{
+    GestureKind, HitTarget, MISSING_PANE, MultiViewHost, PaneQuery, PendingPaneChanges,
+    PublicationLog, Result, RowLayoutConfig, RowMetrics, ScrollAlignment, SessionId,
+    TimelineViewSnapshot, TrackFilter, TrackId, UpdatedLayers, Vec, Viewport2D, VisibleTrackRow,
+    update_view_snapshot_with_changes,
+};
+
+use crate::{KeyMap, RowHeightPolicy, time::ruler::RulerMode, view::ViewMode};
+
+impl MultiViewHost {
+    pub fn header_rows(&self, id: SessionId) -> Result<&[VisibleTrackRow]> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.header_rows())
+    }
+
+    pub fn header_row_metrics(&self, id: SessionId) -> Result<RowMetrics> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.header_row_metrics())
+    }
+
+    pub fn header_rows_revision(&self, id: SessionId) -> Result<u64> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.header_rows_revision())
+    }
+
+    /// Validate the entire candidate before changing the pane or interrupting a gesture.
+    pub fn mutate_viewport(
+        &mut self,
+        id: SessionId,
+        mutate: impl FnOnce(&mut Viewport2D),
+    ) -> Result<bool> {
+        self.reconcile_external_doc_edit()?;
+        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        let before = session.viewport;
+        let mut candidate = before;
+        mutate(&mut candidate);
+        candidate.validate_for_projection()?;
+        candidate.ruler_mode = candidate
+            .ruler_mode
+            .resolve_for_timebase(self.doc.timebase());
+        session.viewport = candidate;
+        if let Err(error) = session.reconcile_viewport(&self.doc) {
+            session.viewport = before;
+            return Err(error);
+        }
+        if session.viewport == before {
+            return Ok(false);
+        }
+        if before.mode != candidate.mode {
+            // Keep the capture release queued for adapters that only receive a bool.
+            if let Err(error) = session.cancel_if_active(&mut self.doc) {
+                session.viewport = before;
+                return Err(error);
+            }
+            self.observe_preview();
+        }
+        self.sync_links(id)?;
+        Ok(true)
+    }
+
+    pub fn set_view_mode(&mut self, id: SessionId, mode: ViewMode) -> Result<bool> {
+        self.mutate_viewport(id, |viewport| viewport.mode = mode)
+    }
+
+    /// Resolve unsupported drop-frame requests using the document's frame rate.
+    pub fn set_ruler_mode(&mut self, id: SessionId, mode: RulerMode) -> Result<bool> {
+        self.mutate_viewport(id, |viewport| viewport.ruler_mode = mode)
+    }
+
+    pub fn set_retime_cage_enabled(&mut self, id: SessionId, enabled: bool) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let session = &mut pane.session;
+        let cancel = !enabled && session.active_gesture() == Some(GestureKind::RetimeCage);
+        if !cancel && session.retime_cage_enabled == enabled {
+            return Ok(false);
+        }
+        if cancel {
+            session.cancel_if_active(doc)?;
+        }
+        session.retime_cage_enabled = enabled;
+        session.sync_document(doc)?;
+        self.observe_preview();
+        self.sync_links(id)?;
+        Ok(true)
+    }
+
+    pub fn set_row_height_policy(
+        &mut self,
+        id: SessionId,
+        policy: RowHeightPolicy,
+        anchor_y_px: Option<f32>,
+    ) -> Result<bool> {
+        if let Some(anchor) = anchor_y_px {
+            let mut layout = self.pane(id).ok_or(MISSING_PANE)?.session.viewport.layout;
+            layout.height_policy = policy;
+            self.set_layout_anchored(id, layout, anchor)
+        } else {
+            self.mutate_viewport(id, |viewport| viewport.layout.height_policy = policy)
+        }
+    }
+
+    pub fn set_track_row_height(
+        &mut self,
+        id: SessionId,
+        track: TrackId,
+        height_px: Option<f32>,
+        anchor_y_px: Option<f32>,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane
+            .session
+            .set_track_row_height(doc, track, height_px, anchor_y_px)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_key_map(&mut self, id: SessionId, key_map: KeyMap) -> Result<()> {
+        self.sync_pane(id)?.1.session.key_map = key_map;
+        Ok(())
+    }
+
+    pub fn frame_all(&mut self, id: SessionId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane.session.frame_all(doc)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn frame_selection(&mut self, id: SessionId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane.session.frame_selection(doc)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn frame_visible(&mut self, id: SessionId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane.session.frame_visible(doc)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn toggle_collapsed(&mut self, id: SessionId, track: TrackId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane.session.toggle_collapsed(doc, track)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_track_filter(&mut self, id: SessionId, filter: TrackFilter) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane.session.set_track_filter(doc, filter)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn scroll_tracks(&mut self, id: SessionId, delta_px: f32) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.scroll_tracks(doc, delta_px)
+    }
+
+    pub fn pane_query(&self, id: SessionId) -> Result<PaneQuery<'_>> {
+        self.pane(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .pane_query(&self.doc)
+    }
+
+    pub fn primary_editable_curve(&self, id: SessionId) -> Option<TrackId> {
+        self.pane(id)?.session.primary_editable_curve(&self.doc)
+    }
+
+    pub fn scroll_to_track(
+        &mut self,
+        id: SessionId,
+        track: TrackId,
+        alignment: ScrollAlignment,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.scroll_to_track(doc, track, alignment)
+    }
+
+    pub fn set_row_height_anchored(
+        &mut self,
+        id: SessionId,
+        new_row_height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session
+            .set_row_height_anchored(doc, new_row_height_px, anchor_y_px)
+    }
+
+    pub fn set_layout_anchored(
+        &mut self,
+        id: SessionId,
+        new_layout: RowLayoutConfig,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let changed = pane
+            .session
+            .set_layout_anchored(doc, new_layout, anchor_y_px)?;
+        if changed {
+            self.sync_links(id)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn reconcile_viewport(&mut self, id: SessionId) -> Result<bool> {
+        let before = self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.reconcile_viewport(doc)?;
+        Ok(before != pane.session.viewport)
+    }
+
+    pub fn clamp_track_scroll(&mut self, id: SessionId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.clamp_track_scroll(doc)
+    }
+
+    pub fn hit_test_point(&mut self, id: SessionId, px: (f32, f32)) -> Result<Option<HitTarget>> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let hit = pane.session.hit_test_point(doc, px)?;
+        Ok((hit != HitTarget::Empty).then_some(hit))
+    }
+
+    pub fn rebuild_snapshot(&mut self, id: SessionId) -> Result<&TimelineViewSnapshot> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .clear_projection();
+        Ok(self.update_snapshot(id)?.1)
+    }
+
+    pub fn publication_log(&self) -> &PublicationLog {
+        &self.publications
+    }
+    pub fn set_publication_log_capacity(&mut self, capacity: usize) {
+        self.publications.set_capacity(capacity);
+    }
+
+    pub fn pending_changes(&self, id: SessionId) -> PendingPaneChanges<'_> {
+        let Some(pane) = self.pane(id) else {
+            return PendingPaneChanges::FullRebuild;
+        };
+        if pane.snapshot.identity.is_none() || !self.history.is_current(&self.doc) {
+            return PendingPaneChanges::FullRebuild;
+        }
+        self.publications
+            .pending(pane.consumed_publish_rev, self.doc.publication_stamp())
+    }
+
+    pub fn update_snapshot(
+        &mut self,
+        id: SessionId,
+    ) -> Result<(UpdatedLayers, &TimelineViewSnapshot)> {
+        self.sync_pane(id)?;
+        let (reset, count) = match self.pending_changes(id) {
+            PendingPaneChanges::FullRebuild => (true, 0),
+            PendingPaneChanges::Incremental(changes) => (false, changes.len()),
+            PendingPaneChanges::UpToDate => (false, 0),
+        };
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        if reset {
+            pane.clear_projection();
+        }
+
+        let layers = match update_view_snapshot_with_changes(
+            &mut self.doc,
+            &pane.session,
+            &mut pane.snapshot,
+            self.publications.scopes(count),
+        ) {
+            Ok(update) => update.layers,
+            Err(err) => {
+                pane.clear_projection();
+                return Err(err);
+            }
+        };
+        pane.consumed_publish_rev = self.doc.publish_rev();
+        Ok((layers, &pane.snapshot))
+    }
+
+    pub fn project_track_rows(
+        &mut self,
+        id: SessionId,
+        out: &mut Vec<VisibleTrackRow>,
+    ) -> Result<RowMetrics> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.project_track_rows(doc, out)
+    }
+}

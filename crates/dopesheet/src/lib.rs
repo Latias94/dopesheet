@@ -30,6 +30,13 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
+// Keep the core root's feature-gated projection, property, input and history exports.
+#[cfg(feature = "eval")]
+pub use dopesheet_core::eval::{
+    evaluate_quat_at_view, sample_clips_view, sample_events_interval_view,
+};
+#[cfg(feature = "edit")]
+pub use dopesheet_core::interaction::{MarkerEdge, OwnedSnapPolicy};
 pub use dopesheet_core::*;
 
 #[cfg(all(feature = "std", feature = "eval"))]
