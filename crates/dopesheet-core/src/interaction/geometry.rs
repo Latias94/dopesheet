@@ -55,8 +55,18 @@ impl<'a> Geometry<'a> {
                 Ok(ResolvedCurveTrack::Preview(curve)) => TrackKeys::Preview(curve),
                 Err(_) => TrackKeys::Timed(&[], &[]),
             },
-            TrackKind::Quat(track) => TrackKeys::Timed(track.times(), track.dense_to_key()),
-            TrackKind::Discrete(track) => TrackKeys::Timed(track.times(), track.dense_to_key()),
+            TrackKind::Quat(_) => self
+                .doc
+                .resolve_quat_track(id, self.view)
+                .map_or(TrackKeys::Timed(&[], &[]), |track| {
+                    TrackKeys::Timed(track.times(), track.dense_to_key())
+                }),
+            TrackKind::Discrete(_) => self
+                .doc
+                .resolve_discrete_track(id, self.view)
+                .map_or(TrackKeys::Timed(&[], &[]), |track| {
+                    TrackKeys::Timed(track.times(), track.dense_to_key())
+                }),
             _ => TrackKeys::Timed(&[], &[]),
         }
     }
@@ -351,5 +361,41 @@ pub(super) fn shifted_time(viewport: &Viewport2D, anchor: TickReal, dx: f64) -> 
         TickReal(i128::MIN)
     } else {
         TickReal(i128::MAX)
+    }
+}
+
+pub(super) fn key_tick(
+    doc: &TimelineDoc,
+    track: TrackId,
+    id: KeyId,
+    view: ReadView,
+) -> Option<Tick> {
+    match doc.track(track)?.kind() {
+        TrackKind::Curve(c) => Some(c.times()[c.dense_index(id)?]),
+        TrackKind::Quat(q) => {
+            let i = q.dense_index(id)?;
+            Some(
+                if view != ReadView::Committed
+                    && let Some(p) = doc.preview().quat(track)
+                {
+                    p.gesture_keys()[i].current.tick
+                } else {
+                    q.times()[i]
+                },
+            )
+        }
+        TrackKind::Discrete(d) => {
+            let i = d.dense_index(id)?;
+            Some(
+                if view != ReadView::Committed
+                    && let Some(p) = doc.preview().discrete(track)
+                {
+                    p.gesture_keys()[i].current.0
+                } else {
+                    d.times()[i]
+                },
+            )
+        }
+        _ => None,
     }
 }

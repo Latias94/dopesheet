@@ -106,6 +106,8 @@ impl ClipAction {
 
 #[derive(Debug)]
 pub(super) struct ClipDrag {
+    pub lease: Option<crate::LeaseId>,
+    origins: Vec<(ClipId, ClipId)>,
     pub(super) action: ClipAction,
     pub anchor: Tick,
     pub second_anchor: Option<Tick>,
@@ -145,6 +147,8 @@ impl ClipDrag {
             feasibility.contiguous_delta_range.0.max(-1)
         };
         let mut drag = Self {
+            lease: None,
+            origins: Vec::new(),
             action,
             edit,
             second_anchor: None,
@@ -164,6 +168,8 @@ impl ClipDrag {
             let Some(plan) = drag.action.plan(doc, sample, edit)?.into_inner() else {
                 return Ok(drag);
             };
+            drag.origins
+                .extend(plan.splits.iter().map(|s| (s.right, s.original)));
             for op in &plan.delta.forward_ops {
                 match op {
                     EditOp::AddClip { track, clip } | EditOp::ReplaceClip { track, clip, .. } => {
@@ -212,6 +218,42 @@ impl ClipDrag {
         Ok(drag)
     }
 
+    pub fn begin_reflow(
+        &mut self,
+        doc: &mut TimelineDoc,
+        owner: crate::SessionId,
+    ) -> crate::Result<()> {
+        if self.mode == RipplePreviewMode::LiveReflow {
+            let mut tracks = self
+                .motions
+                .iter()
+                .map(|m| m.track)
+                .chain(self.markers.iter().filter_map(|&id| doc.marker_owner(id)))
+                .collect::<Vec<_>>();
+            tracks.sort_unstable();
+            tracks.dedup();
+            if !tracks.is_empty() {
+                self.lease = Some(doc.begin_clip_preview_lease(owner, &tracks)?);
+            }
+        }
+        Ok(())
+    }
+    pub fn publish_reflow(
+        &self,
+        doc: &mut TimelineDoc,
+        lease: crate::LeaseId,
+    ) -> crate::Result<()> {
+        doc.update_reflow(
+            lease,
+            self.placements
+                .iter()
+                .zip(&self.clip_data)
+                .map(|(p, c)| (p.track_id, c)),
+            &self.marker_placements,
+            self.edit.crossfade_edit,
+            &self.origins,
+        )
+    }
     pub fn feasible(&self, delta: i128) -> bool {
         let (min, max) = self.feasibility.contiguous_delta_range;
         (i128::from(min)..=i128::from(max)).contains(&delta)

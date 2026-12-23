@@ -15,7 +15,7 @@ pub mod soft_select;
 pub mod visibility;
 
 pub use crate::view::ViewRevisions;
-pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit};
+pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, MarkerEdge};
 pub use input::{
     ArrowStepMode, CaptureEffect, CursorHint, DragModifier, EditCapabilities, EditPolicy,
     FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,

@@ -55,6 +55,7 @@ pub(super) struct CurveDrag {
     focus: TrackId,
     moving_keys: Vec<(TrackId, KeyId)>,
     tracks: Vec<CurveMotion>,
+    full_skew: bool,
     last: Transform,
 }
 
@@ -124,35 +125,35 @@ impl CurveDrag {
         policy: KeyCollisionPolicy,
         prepared: PreparedCurveDrag,
     ) -> Result<Self> {
-        // Skew can change both adjacent handles across the entire selection.
-        let lease = if matches!(prepared.action, CurveAction::Cage { skew: true, .. }) {
+        let mut curves = Vec::new();
+        let mut quats = Vec::new();
+        let mut discretes = Vec::new();
+        for motion in &prepared.tracks {
+            let targets = match doc.track(motion.id).map(crate::model::TrackEntry::kind) {
+                Some(crate::model::TrackKind::Curve(_)) => &mut curves,
+                Some(crate::model::TrackKind::Quat(_)) => &mut quats,
+                Some(crate::model::TrackKind::Discrete(_)) => &mut discretes,
+                _ => return Err(CoreError::TrackKindMismatch { track: motion.id }),
+            };
+            targets.push((motion.id, motion.keys.iter().map(|m| m.id).collect()));
+        }
+        let full_skew = quats.is_empty()
+            && discretes.is_empty()
+            && matches!(prepared.action, CurveAction::Cage { skew: true, .. });
+        let lease = if full_skew {
             doc.begin_lease(
                 owner,
-                &prepared
-                    .tracks
-                    .iter()
-                    .map(|motion| motion.id)
-                    .collect::<Vec<_>>(),
+                &curves.iter().map(|p| p.0).collect::<Vec<_>>(),
                 policy,
             )?
         } else {
-            let targets: Vec<_> = prepared
-                .tracks
-                .iter()
-                .map(|motion| {
-                    (
-                        motion.id,
-                        motion.keys.iter().map(|member| member.id).collect(),
-                    )
-                })
-                .collect();
-            doc.begin_local_lease(
+            doc.begin_multi_key_lease(
                 owner,
-                &targets,
-                crate::model::preview::LocalEditIntent {
-                    collision_policy: policy,
-                    recalculate_tangents: false,
-                },
+                &curves,
+                &quats,
+                &discretes,
+                policy,
+                crate::model::preview::LocalEditIntent::default(),
             )?
         };
         Ok(Self {
@@ -168,6 +169,7 @@ impl CurveDrag {
             track_extremum_locks: prepared.track_extremum_locks,
             moving_keys: prepared.moving_keys,
             tracks: prepared.tracks,
+            full_skew,
             last: Transform::Identity,
         })
     }
@@ -361,7 +363,7 @@ impl CurveDrag {
                     }
                 }
             }
-            let result = if matches!(self.action, CurveAction::Cage { skew: true, .. }) {
+            let result = if self.full_skew {
                 doc.update_lease_curves(self.lease, |id, key, _| {
                     let index = self
                         .tracks
@@ -370,15 +372,32 @@ impl CurveDrag {
                     self.tracks[index].apply(key, transform)
                 })
             } else if let Transform::ScaleTime { pivot, factor } = transform {
-                doc.scale_local_lease(self.lease, pivot, factor)
+                doc.scale_multi_key_lease(self.lease, pivot, factor)
             } else {
-                doc.update_local_lease(self.lease, |id, key| {
-                    let index = self
-                        .tracks
-                        .binary_search_by_key(&id, |track| track.id)
-                        .expect("leased motion track");
-                    self.tracks[index].apply(key, transform)
-                })
+                doc.update_multi_key_lease(
+                    self.lease,
+                    |id, key| {
+                        let index = self
+                            .tracks
+                            .binary_search_by_key(&id, |track| track.id)
+                            .expect("leased motion track");
+                        self.tracks[index].apply(key, transform)
+                    },
+                    |track, _, tick| {
+                        let delta = match transform {
+                            Transform::Translate { ticks, .. } => ticks,
+                            Transform::SkewTime { ticks, .. } => {
+                                let i = self
+                                    .tracks
+                                    .binary_search_by_key(&track, |m| m.id)
+                                    .expect("leased track");
+                                scale_ticks(ticks, self.tracks[i].row_fraction)?
+                            }
+                            _ => 0,
+                        };
+                        offset_tick(tick, delta)
+                    },
+                )
             };
             if let Err(error) = result {
                 snap.reset();
@@ -468,11 +487,10 @@ impl PreparedCurveDrag {
                 .then_some(track)
             }));
             for &(track, key) in &keys {
-                let curve = geometry.doc.curve_track(track)?;
-                let index = curve
-                    .dense_index(key)
-                    .ok_or(CoreError::InvalidHandle("curve key"))?;
-                shared_anchors.push(curve.times()[index]);
+                shared_anchors.push(
+                    super::geometry::key_tick(geometry.doc, track, key, ReadView::Committed)
+                        .ok_or(CoreError::InvalidHandle("key"))?,
+                );
             }
             shared_anchors.sort_unstable();
             shared_anchors.dedup();
@@ -498,6 +516,35 @@ impl PreparedCurveDrag {
             let start = keys.partition_point(|&(track, _)| track < id);
             let end = keys.partition_point(|&(track, _)| track <= id);
             let selected = &keys[start..end];
+            let row_fraction = rows
+                .iter()
+                .find(|&&(track, _)| track == id)
+                .zip(rows.first().zip(rows.last()))
+                .map_or(1.0, |(&(_, row), (&(_, first), &(_, last)))| {
+                    if first == last {
+                        1.0
+                    } else {
+                        (row - first) as f64 / (last - first) as f64
+                    }
+                });
+            if geometry.doc.curve_track(id).is_err() {
+                moving_keys.extend_from_slice(selected);
+                tracks.push(CurveMotion {
+                    id,
+                    keys: selected
+                        .iter()
+                        .map(|&(_, id)| Member {
+                            id,
+                            previous: None,
+                            weight: 1.0,
+                        })
+                        .collect(),
+                    axis: ValueAxis::Raw,
+                    row_fraction,
+                    tangent: None,
+                });
+                continue;
+            }
             let curve = geometry.doc.curve_track(id)?;
             let mut ordered: Vec<_> = selected
                 .iter()
@@ -579,17 +626,6 @@ impl PreparedCurveDrag {
             } else {
                 None
             };
-            let row_fraction = rows
-                .iter()
-                .find(|&&(track, _)| track == id)
-                .zip(rows.first().zip(rows.last()))
-                .map_or(1.0, |(&(_, row), (&(_, first), &(_, last)))| {
-                    if first == last {
-                        1.0
-                    } else {
-                        (row - first) as f64 / (last - first) as f64
-                    }
-                });
             members.sort_unstable_by_key(|member| member.id);
             moving_keys.extend(members.iter().map(|member| (id, member.id)));
             tracks.push(CurveMotion {

@@ -770,7 +770,12 @@ pub fn delta_from_commit_proposal(
     proposal: &CommitProposal,
 ) -> Result<EditDelta> {
     doc.validate_stamp(proposal.stamp)?;
-    let mut delta = EditDelta::new(doc, Vec::with_capacity(proposal.curves.len()));
+    let mut delta = if let Some(extra) = &proposal.additional {
+        doc.validate_stamp(extra.stamp)?;
+        (**extra).clone()
+    } else {
+        EditDelta::new(doc, Vec::with_capacity(proposal.curves.len()))
+    };
     let mut tracks = BTreeSet::new();
     for edit in &proposal.curves {
         doc.ensure_track_editable(edit.track)?;

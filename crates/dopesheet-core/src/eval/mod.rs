@@ -3,6 +3,7 @@
 pub mod playback;
 pub mod policy;
 
+pub use crate::ReadView;
 pub use crate::id::{PlanId, PreviewStamp, PublicationStamp};
 pub use playback::{EvalReadView, PlaybackParams, PlaybackRequirements, PlaybackScratch};
 pub use policy::{
@@ -19,7 +20,7 @@ pub mod layer_eval;
 pub mod rotation_eval;
 pub mod subsequence;
 
-pub use clip_eval::{ActiveClipSample, sample_clips};
+pub use clip_eval::{ActiveClipSample, sample_clips, sample_clips_view};
 pub use cursor::{CursorState, EvalCursor};
 pub use curve_eval::{
     BlendMode, CompiledCurveBatch, CompiledCurvePlan, CurveBatchPlan, CurveEvalRequest, CurveFrame,
@@ -30,14 +31,15 @@ pub use curve_eval::{
     evaluate_curve_at_view, evaluate_curves_batch_view, evaluate_curves_batch_view_with_plan,
 };
 pub use events::{
-    EvalInterval, EventHit, EventHitKind, JumpEventPolicy, TraversalMode, sample_events_interval,
-    sample_warped_clip_events, visit_events_interval, visit_warped_clip_events,
+    EvalInterval, EventCursor, EventHit, EventHitKind, JumpEventPolicy, TraversalMode,
+    sample_events_interval, sample_events_interval_view, sample_warped_clip_events,
+    visit_events_interval, visit_warped_clip_events,
 };
 pub use group_eval::{CompiledGroupBatch, CompiledGroupPlan, GroupEvalRequest, GroupOutputLayout};
 pub use layer_eval::{LayerBatchPlan, evaluate_layers_batch, evaluate_layers_batch_with_plan};
 pub use rotation_eval::{
     CompiledQuatBatch, CompiledQuatPlan, QuatBlendMode, QuatEvalRequest,
-    evaluate_euler_group_to_quat, evaluate_quat_at,
+    evaluate_euler_group_to_quat, evaluate_quat_at, evaluate_quat_at_view,
 };
 pub use subsequence::{
     ChannelSelector, CompiledSubSequencePlan, InstancePathId, InstanceSelector,

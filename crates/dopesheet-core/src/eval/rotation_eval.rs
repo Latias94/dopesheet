@@ -56,8 +56,23 @@ pub fn evaluate_quat_at(
     time: TickReal,
     cursor: Option<&mut EvalCursor>,
 ) -> Result<[f64; 4]> {
-    let (entry, track) = quat_entry(doc, track_id)?;
-    let binding = CursorBinding::new(doc, track_id, entry);
+    evaluate_quat_at_view(doc, track_id, time, crate::ReadView::Committed, cursor)
+}
+
+/// Sample a rotation through the requested projection with an explicitly bound cursor.
+pub fn evaluate_quat_at_view(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    time: TickReal,
+    view: crate::ReadView,
+    cursor: Option<&mut EvalCursor>,
+) -> Result<[f64; 4]> {
+    let (entry, committed) = quat_entry(doc, track_id)?;
+    let track = doc.resolve_quat_track(track_id, view)?;
+    let mut binding = CursorBinding::new(doc, track_id, entry);
+    if !core::ptr::eq(track, committed) {
+        binding.preview_seq = doc.preview_seq();
+    }
     let times = track.times();
     let quats = track.quats();
     let held = match times {

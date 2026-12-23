@@ -90,7 +90,7 @@ pub use id::{
 };
 pub use model::{
     ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
-    TopologyIndex, TopologyNode, TransitionEnvelope,
+    ReadView, TopologyIndex, TopologyNode, TransitionEnvelope,
 };
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,

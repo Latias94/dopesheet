@@ -40,6 +40,29 @@ pub(super) struct KeyIndex {
 }
 
 impl KeyIndex {
+    #[cfg(feature = "edit")]
+    pub(super) fn reserve_preview_collisions(&mut self) {
+        self.key_slots.reserve_preview_removals();
+        self.vacancies.0.reserve(self.dense_to_key.len());
+    }
+
+    #[cfg(feature = "edit")]
+    pub(super) fn restore_preview_collisions(&mut self, replaced: &[(KeyId, KeyId)]) {
+        for &(id, _) in replaced.iter().rev() {
+            let removed = self.vacancies.0.pop();
+            debug_assert_eq!(removed, Some(id));
+            self.key_slots.restore_preview_key(id);
+        }
+    }
+
+    #[cfg(feature = "edit")]
+    pub(super) fn project_survivors(&mut self, replaced: &[(KeyId, KeyId)]) {
+        for &(id, _) in replaced {
+            self.vacancies.remove(&mut self.key_slots, id);
+        }
+        self.remap_from(0);
+    }
+
     pub(super) fn dense_index(&self, id: KeyId) -> Option<usize> {
         self.key_slots.get(id).copied()
     }

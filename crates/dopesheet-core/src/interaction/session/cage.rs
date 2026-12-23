@@ -20,7 +20,7 @@ impl TimelineSession {
                 for i in 0..logical.keys.len() {
                     let (track, key) = logical.keys[i];
                     let eligible = if let Some(rows) = &rows {
-                        rows.expanded.is_visible_curve(track)
+                        rows.expanded.row_of_track(track).is_some()
                             && rows
                                 .topology
                                 .get(track)
@@ -33,6 +33,18 @@ impl TimelineSession {
                         continue;
                     }
                     let Ok(curve) = doc.curve_track(track) else {
+                        if self.viewport.pane_y_ranges().dopesheet.is_some()
+                            && let Some(tick) = crate::interaction::geometry::key_tick(
+                                doc,
+                                track,
+                                key,
+                                self.read_view(),
+                            )
+                        {
+                            count += 1;
+                            min = min.min(tick);
+                            max = max.max(tick);
+                        }
                         continue;
                     };
                     let Some(index) = curve.dense_index(key) else {

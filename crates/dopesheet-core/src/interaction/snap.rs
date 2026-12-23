@@ -666,10 +666,15 @@ impl<F: FnMut(Tick, &SnapCandidate) -> bool> Search<'_, F> {
                 });
             };
             match entry.kind() {
-                TrackKind::Clip(index) if config.snap_clip_edges => {
+                TrackKind::Clip(_) if config.snap_clip_edges => {
+                    let Ok(index) = doc.resolve_clip_track(track, context.read_view) else {
+                        return;
+                    };
                     let first = index.max_end().partition_point(|&end| end < min);
                     for &id in &index.clips()[first..] {
-                        let Some(clip) = doc.clip(id) else { continue };
+                        let Some(clip) = doc.resolve_clip(id, context.read_view) else {
+                            continue;
+                        };
                         if clip.start > max {
                             break;
                         }
@@ -692,11 +697,14 @@ impl<F: FnMut(Tick, &SnapCandidate) -> bool> Search<'_, F> {
                         }
                     }
                 }
-                TrackKind::Marker(index) if config.snap_markers => {
+                TrackKind::Marker(_) if config.snap_markers => {
+                    let Ok(index) = doc.resolve_marker_track(track, context.read_view) else {
+                        return;
+                    };
                     // A long earlier marker can still end inside the search interval.
                     let first = index.max_end().partition_point(|&end| end < min);
                     for &id in &index.markers()[first..] {
-                        let Some(marker) = doc.marker(id) else {
+                        let Some(marker) = doc.resolve_marker(id, context.read_view) else {
                             continue;
                         };
                         if marker.range.start() > max {

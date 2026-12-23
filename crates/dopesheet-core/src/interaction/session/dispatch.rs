@@ -122,7 +122,10 @@ impl TimelineSession {
             pointer_px,
             modifiers,
         } = input
-            && matches!(self.gesture, Some(Gesture::Curve(_) | Gesture::Pending(_)))
+            && matches!(
+                self.gesture,
+                Some(Gesture::Curve(_) | Gesture::Marker(_) | Gesture::Pending(_))
+            )
         {
             let before = BeforeInput::capture(self, doc);
             let mut out = InputOutcome {
@@ -176,9 +179,12 @@ impl TimelineSession {
         history: &mut HistoryStack,
         outcome: &mut InputOutcome,
     ) -> PlanResult<Option<ApplyReceipt>> {
-        if let Some(Gesture::Curve(drag)) = &self.gesture {
-            let (kind, label) = drag.action.commit_intent();
-            let lease = drag.lease;
+        let commit = match &self.gesture {
+            Some(Gesture::Curve(drag)) => Some((drag.lease, drag.action.commit_intent())),
+            Some(Gesture::Marker(drag)) => Some((drag.lease, drag.intent())),
+            _ => None,
+        };
+        if let Some((lease, (kind, label))) = commit {
             let publish = (|| -> Result<_> {
                 history.validate(doc)?;
                 let Some(edit) = doc.prepare_lease(lease)?.into_inner() else {
@@ -283,7 +289,7 @@ impl TimelineSession {
             } => {
                 if !self
                     .capabilities
-                    .intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT)
+                    .intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::MARKER_EDIT)
                 {
                     return Err(CoreError::EditRejected("read-only session"));
                 }

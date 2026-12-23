@@ -57,18 +57,21 @@ impl TimelineSession {
                 self.start_marquee(doc, pointer, Some(track), modifiers);
             }
             HitTarget::Empty => self.start_marquee(doc, pointer, None, modifiers),
-            HitTarget::Marker { marker, .. } => self.choose(
-                SelectionSet {
-                    markers: vec![marker],
-                    ..SelectionSet::default()
-                },
-                self.intent(modifiers),
-            ),
             _ => {
                 // Gestures derive their drag set from the proposed selection. Roll back
                 // that choice (including its revision) if preparation rejects the drag.
                 let saved = (self.selection.value.clone(), self.selection.version);
                 let result = match hit {
+                    HitTarget::Marker { track, marker }
+                    | HitTarget::MarkerEdge { track, marker, .. } => {
+                        let edge = if let HitTarget::MarkerEdge { edge, .. } = hit {
+                            Some(edge)
+                        } else {
+                            None
+                        };
+                        self.start_marker(doc, track, marker, edge, pointer, modifiers)
+                            .map_err(Into::into)
+                    }
                     HitTarget::ClipEdge { track, clip, edge } => self.start_clip(
                         doc,
                         ClipStart {
@@ -91,7 +94,6 @@ impl TimelineSession {
                     ),
                     _ => self
                         .start_key(doc, hit, pointer, modifiers)
-                        .map(|lease| outcome.lease_event = lease)
                         .map_err(Into::into),
                 };
                 if let Err(err) = result {
@@ -101,6 +103,9 @@ impl TimelineSession {
             }
         }
         if let Some(gesture) = &self.gesture {
+            if let Some(lease) = gesture.lease() {
+                outcome.lease_event = Some(LeaseEvent::Begun(lease));
+            }
             outcome.cursor = gesture.cursor();
         }
         Ok(())
@@ -112,7 +117,7 @@ impl TimelineSession {
         hit: HitTarget,
         pointer: Point,
         modifiers: Modifiers,
-    ) -> Result<Option<LeaseEvent>> {
+    ) -> Result<()> {
         let intent = self.intent(modifiers);
         // Proportional editing of an existing selection opts into eager falloff capture.
         let proportional = self.soft_selection.active()
@@ -141,23 +146,21 @@ impl TimelineSession {
                     intent,
                 );
                 if select_only || !editable(doc, track) {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let value = doc
                     .curve_track(track)
                     .ok()
                     .and_then(|curve| curve.key(keys.primary))
                     .map(|key| key.value);
-                if value.is_none() {
-                    return Ok(None);
-                }
+
                 (
                     CurveAction::Move {
                         anchor: keys.tick,
                         value,
                     },
                     track,
-                    self.curve_selection(doc, SelectionScope::VisibleEditable),
+                    self.drag_selection(doc, SelectionScope::VisibleEditable, pointer),
                 )
             }
             HitTarget::SummaryKey { group_track, tick } => {
@@ -179,7 +182,7 @@ impl TimelineSession {
                     .collect();
                 let focus = picked
                     .iter()
-                    .find(|&&(track, _)| doc.curve_track(track).is_ok())
+                    .find(|&&(track, _)| editable(doc, track))
                     .map(|&(track, _)| track);
                 self.choose(
                     SelectionSet {
@@ -189,9 +192,10 @@ impl TimelineSession {
                     intent,
                 );
                 let Some(focus) = focus.filter(|_| !select_only) else {
-                    return Ok(None);
+                    return Ok(());
                 };
-                let keys = self.curve_selection(doc, SelectionScope::GroupSummary(group_track));
+                let keys =
+                    self.drag_selection(doc, SelectionScope::GroupSummary(group_track), pointer);
                 (
                     CurveAction::Move {
                         anchor: tick,
@@ -215,17 +219,17 @@ impl TimelineSession {
                     intent,
                 );
                 if select_only || !editable(doc, track) {
-                    return Ok(None);
+                    return Ok(());
                 }
                 (CurveAction::Tangent { side }, track, vec![(track, key)])
             }
             HitTarget::RetimeCageHandle(handle) if !select_only => {
                 let Some(bounds) = self.cage.get() else {
-                    return Ok(None);
+                    return Ok(());
                 };
-                let keys = self.curve_selection(doc, SelectionScope::VisibleEditable);
+                let keys = self.drag_selection(doc, SelectionScope::VisibleEditable, pointer);
                 let Some(&(focus, _)) = keys.first() else {
-                    return Ok(None);
+                    return Ok(());
                 };
                 (
                     CurveAction::Cage {
@@ -237,10 +241,10 @@ impl TimelineSession {
                     keys,
                 )
             }
-            _ => return Ok(None),
+            _ => return Ok(()),
         };
         if keys.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let pending = PendingDrag {
             stamp: doc.publication_stamp(),
@@ -255,10 +259,9 @@ impl TimelineSession {
         };
         if self.profile.drag_threshold_px > 0.0 && !proportional {
             self.gesture = Some(Gesture::Pending(pending));
-            return Ok(None);
+            return Ok(());
         }
-        self.activate_drag(doc, pending)
-            .map(|lease| Some(LeaseEvent::Begun(lease)))
+        self.activate_drag(doc, pending).map(|_| ())
     }
 
     pub(super) fn activate_drag(
@@ -297,16 +300,45 @@ impl TimelineSession {
         doc: &TimelineDoc,
         scope: SelectionScope,
     ) -> Vec<(TrackId, KeyId)> {
+        self.selected_keys_in(doc, scope, false)
+    }
+
+    fn drag_selection(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+        pointer: Point,
+    ) -> Vec<(TrackId, KeyId)> {
+        let sheet = self
+            .viewport
+            .pane_y_ranges()
+            .dopesheet
+            .is_some_and(|pane| super::in_pane(pointer.1, pane));
+        self.selected_keys_in(doc, scope, sheet)
+    }
+
+    fn selected_keys_in(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+        timed: bool,
+    ) -> Vec<(TrackId, KeyId)> {
+        let valid = |track, key| {
+            if timed {
+                crate::interaction::geometry::key_tick(doc, track, key, super::ReadView::Committed)
+                    .is_some()
+            } else {
+                doc.curve_track(track)
+                    .is_ok_and(|c| c.dense_index(key).is_some())
+            }
+        };
         if scope == SelectionScope::AllSelected {
             return self
                 .selection
                 .keys
                 .iter()
                 .copied()
-                .filter(|&(track, key)| {
-                    doc.curve_track(track)
-                        .is_ok_and(|curve| curve.dense_index(key).is_some())
-                })
+                .filter(|&(t, k)| valid(t, k))
                 .collect();
         }
         let Ok(rows) = self.indexed_rows(doc) else {
@@ -316,9 +348,7 @@ impl TimelineSession {
             let mut keys = Vec::new();
             for row in super::TrackVisibility::default().rows(doc) {
                 let track = row.id;
-                let TrackKind::Curve(curve) = row.entry.kind() else {
-                    continue;
-                };
+
                 if self.selection.keys.iter().any(|&(id, _)| id == track)
                     && editable(doc, track)
                     && (visible.rows(doc).any(|r| r.id == track)
@@ -330,7 +360,7 @@ impl TimelineSession {
                             .keys
                             .iter()
                             .copied()
-                            .filter(|&(id, key)| id == track && curve.dense_index(key).is_some()),
+                            .filter(|&(id, key)| id == track && valid(track, key)),
                     );
                 }
             }
@@ -352,14 +382,10 @@ impl TimelineSession {
                 let Some(index) = rows.topology.index_of(track) else {
                     return false;
                 };
-                let visible = rows.expanded.is_visible_curve(track)
+                let visible = rows.expanded.row_of_track(track).is_some()
                     || (summary.as_ref().is_some_and(|range| range.contains(&index))
                         && rows.filter.self_match(index));
-                visible
-                    && !rows.topology.nodes()[index].effective_locked
-                    && doc
-                        .curve_track(track)
-                        .is_ok_and(|curve| curve.dense_index(id).is_some())
+                visible && !rows.topology.nodes()[index].effective_locked && valid(track, id)
             })
             .collect();
         keys.sort_by_key(|&(track, _)| rows.topology.index_of(track));
@@ -388,7 +414,7 @@ impl TimelineSession {
         self.gesture = Some(Gesture::Marquee(marquee));
     }
 
-    fn start_clip(&mut self, doc: &TimelineDoc, start: ClipStart) -> PlanResult<()> {
+    fn start_clip(&mut self, doc: &mut TimelineDoc, start: ClipStart) -> PlanResult<()> {
         let ClipStart {
             track,
             clip,
@@ -496,6 +522,7 @@ impl TimelineSession {
         if !self.capabilities.contains(Caps::MARKER_EDIT) && !drag.exclusions().markers.is_empty() {
             return Err(CoreError::EditRejected("marker edits disabled").into());
         }
+        drag.begin_reflow(doc, self.id)?;
         drag.second_anchor = second_anchor;
         self.gesture_token = state::token();
         self.gesture = Some(Gesture::Clip {

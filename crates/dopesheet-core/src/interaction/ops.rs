@@ -31,6 +31,14 @@ pub struct QuatKey {
     pub out_tangent: [f64; 4],
 }
 
+impl QuatKey {
+    pub(crate) fn reflect(&mut self, previous: Self) {
+        self.interp = previous.interp;
+        (self.in_tangent, self.out_tangent) =
+            (self.out_tangent.map(|v| -v), self.in_tangent.map(|v| -v));
+    }
+}
+
 /// A discrete key's authored data, separate from its track-local handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiscreteKey {
@@ -312,10 +320,8 @@ pub fn plan_mirror_keys(
                         *key = mirrored;
                     }
                     KeySample::Quat(key) => {
-                        (key.in_tangent, key.out_tangent) =
-                            (key.out_tangent.map(|v| -v), key.in_tangent.map(|v| -v));
                         if let Some(KeySample::Quat(previous)) = previous {
-                            key.interp = previous.interp;
+                            key.reflect(previous);
                         }
                     }
                     KeySample::Discrete(_) => {}
@@ -590,6 +596,25 @@ fn plan_transform(
     Ok(edit_outcome(delta))
 }
 
+/// Use the same permutation planner for a projected Live track and an authoring command.
+pub(crate) fn append_timed_projection(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    projected: KeyTrack<'_>,
+) -> Result<()> {
+    let replacement = projected
+        .layout()
+        .1
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, projected.at(i)))
+        .collect::<Vec<_>>();
+    let before = delta.forward_ops.len();
+    plan_timed_moves(delta, track, key_track(doc, track)?, &replacement)?;
+    note_dirty(doc, delta, track, before)
+}
+
 fn plan_timed_moves(
     delta: &mut EditDelta,
     track: TrackId,
@@ -811,7 +836,7 @@ fn finite(value: f64, field: &'static str) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum KeyTrack<'a> {
+pub(crate) enum KeyTrack<'a> {
     Curve(&'a CurveTrack),
     Quat(&'a QuatTrack),
     Discrete(&'a DiscreteTrack),
@@ -871,7 +896,7 @@ fn curve_key(curve: &CurveTrack, i: usize) -> CurveKey {
     curve.key(curve.dense_to_key()[i]).expect("live scalar key")
 }
 
-fn quat_key(track: &QuatTrack, i: usize) -> QuatKey {
+pub(crate) fn quat_key(track: &QuatTrack, i: usize) -> QuatKey {
     QuatKey {
         tick: track.times()[i],
         quat: track.quats()[i],

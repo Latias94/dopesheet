@@ -49,7 +49,9 @@ mod breakdown;
 mod cage;
 mod command;
 mod dispatch;
+mod markers;
 mod navigation;
+use markers::MarkerDrag;
 mod pointer;
 mod policy;
 mod press;
@@ -141,6 +143,7 @@ enum Gesture {
     Pan,
     Marquee(Marquee),
     Curve(CurveDrag),
+    Marker(MarkerDrag),
     Breakdown {
         lease: LeaseId,
         changed: bool,
@@ -208,6 +211,8 @@ impl Gesture {
     fn lease(&self) -> Option<LeaseId> {
         match self {
             Self::Curve(drag) => Some(drag.lease),
+            Self::Marker(drag) => Some(drag.lease),
+            Self::Clip { drag, .. } => drag.lease,
             Self::Breakdown { lease, .. } => Some(*lease),
             _ => None,
         }
@@ -222,6 +227,13 @@ impl Gesture {
                 _ => CursorHint::Grabbing,
             },
             Self::Clip { cursor, .. } => *cursor,
+            Self::Marker(drag) => {
+                if drag.edge.is_some() {
+                    CursorHint::ResizeEw
+                } else {
+                    CursorHint::Grabbing
+                }
+            }
             Self::Pan | Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
         }
     }
@@ -230,15 +242,16 @@ impl Gesture {
 fn hint(target: HitTarget) -> CursorHint {
     match target {
         HitTarget::Key { keys, .. } if keys.primary == EPHEMERAL_KEY => CursorHint::Default,
-        HitTarget::ClipEdge { .. } => CursorHint::ResizeEw,
+        HitTarget::ClipEdge { .. } | HitTarget::MarkerEdge { .. } => CursorHint::ResizeEw,
         HitTarget::RetimeCageHandle(handle) => cage_cursor(handle),
         HitTarget::Playhead
         | HitTarget::Key { .. }
         | HitTarget::SummaryKey { .. }
         | HitTarget::TangentHandle { .. }
+        | HitTarget::Marker { .. }
         | HitTarget::ClipBody { .. } => CursorHint::Grab,
         HitTarget::Empty | HitTarget::TrackRow { .. } => CursorHint::Crosshair,
-        _ => CursorHint::Default,
+        HitTarget::Ruler => CursorHint::Default,
     }
 }
 

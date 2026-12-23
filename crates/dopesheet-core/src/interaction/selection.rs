@@ -169,13 +169,18 @@ impl SelectionSet {
 
     /// Applies a host-accepted proposal in track scope. Key IDs are local to their tracks.
     pub fn apply_commit(&mut self, proposal: &CommitProposal) -> bool {
-        self.remap(|track, key| {
-            proposal
-                .curves
-                .iter()
-                .find(|edit| edit.track == track)
-                .map_or(key, |edit| survivor(&edit.survivor_map, key))
-        })
+        let changed = proposal
+            .additional
+            .as_ref()
+            .is_some_and(|extra| self.apply_remap(&extra.selection, true));
+        changed
+            | self.remap(|track, key| {
+                proposal
+                    .curves
+                    .iter()
+                    .find(|edit| edit.track == track)
+                    .map_or(key, |edit| survivor(&edit.survivor_map, key))
+            })
     }
 
     /// Peer views consume only document-wide replacements.

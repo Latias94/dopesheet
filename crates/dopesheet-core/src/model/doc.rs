@@ -956,7 +956,7 @@ impl TimelineDoc {
         self.require_clip(id)
     }
 
-    fn resolve_warp(&self, warp: ClipTimeWarp) -> Result<Option<&CurveTrack>> {
+    pub(crate) fn resolve_warp(&self, warp: ClipTimeWarp) -> Result<Option<&CurveTrack>> {
         match warp {
             ClipTimeWarp::Linear(_) => Ok(None),
             ClipTimeWarp::Curve(reference) => self.curve_track(reference.track_id()).map(Some),

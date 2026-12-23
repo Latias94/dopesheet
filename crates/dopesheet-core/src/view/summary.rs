@@ -200,8 +200,15 @@ pub(super) fn project(
             .ok_or(CoreError::InvalidHandle("track"))?;
         match entry.kind() {
             TrackKind::Group => project_group(doc, input, row, snapshot)?,
-            TrackKind::Clip(track) => project_clips(doc, input, row, track, snapshot)?,
-            TrackKind::Marker(track) => {
+            TrackKind::Clip(_) => project_clips(
+                doc,
+                input,
+                row,
+                doc.resolve_clip_track(row.track_id, input.read_view)?,
+                snapshot,
+            )?,
+            TrackKind::Marker(_) => {
+                let track = doc.resolve_marker_track(row.track_id, input.read_view)?;
                 let reflow = input.overlay.live_reflow_markers;
                 if reflow.is_empty() {
                     let min_tick = input.window.min.floor_tick();
@@ -210,7 +217,7 @@ pub(super) fn project(
                         track.markers()[first..]
                             .iter()
                             .map_while(|&id| {
-                                let marker = doc.marker(id)?;
+                                let marker = doc.resolve_marker(id, input.read_view)?;
                                 (TickReal::from_tick(marker.range.start()) <= input.window.max)
                                     .then_some(marker)
                             })
@@ -234,7 +241,7 @@ pub(super) fn project(
                     snapshot
                         .markers
                         .extend(track.markers().iter().filter_map(|&id| {
-                            let marker = doc.marker(id)?;
+                            let marker = doc.resolve_marker(id, input.read_view)?;
                             let range = reflow
                                 .iter()
                                 .find_map(|&(mid, r)| (mid == id).then_some(r))
@@ -466,8 +473,10 @@ fn key_series<'a>(
                 KeySeries::Gesture(keys, order)
             }
         },
-        TrackKind::Quat(track) => KeySeries::Quat(track),
-        TrackKind::Discrete(track) => KeySeries::Discrete(track),
+        TrackKind::Quat(_) => KeySeries::Quat(doc.resolve_quat_track(id, input.read_view)?),
+        TrackKind::Discrete(_) => {
+            KeySeries::Discrete(doc.resolve_discrete_track(id, input.read_view)?)
+        }
         _ => return Ok(None),
     }))
 }
@@ -753,7 +762,9 @@ fn project_clips(
     };
     let mut previous: Option<(ClipId, TickRange)> = None;
     for &id in &track.clips()[first..] {
-        let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+        let clip = doc
+            .resolve_clip(id, input.read_view)
+            .ok_or(CoreError::InvalidHandle("clip"))?;
         let override_range = if has_track_reflow {
             reflow.iter().find_map(|ghost| {
                 (ghost.track_id == row.track_id && ghost.clip_id == id).then_some(ghost.range)
@@ -780,7 +791,7 @@ fn project_clips(
         if let Some((left, left_range)) = previous
             && let Some(overlap) = range.intersection(left_range)
             && let Some((vis_start, vis_end)) = window.intersect(overlap)
-            && let Some(edge) = doc.crossfade(row.track_id, left, id)
+            && let Some(edge) = doc.resolve_crossfade(row.track_id, left, id, input.read_view)
         {
             let origin = TickReal::from_tick(overlap.start());
             snapshot.crossfades.push(VisibleCrossfade {
@@ -812,7 +823,7 @@ fn project_clips(
     if has_track_reflow {
         for ghost in reflow {
             if ghost.track_id == row.track_id
-                && doc.clip(ghost.clip_id).is_none()
+                && doc.resolve_clip(ghost.clip_id, input.read_view).is_none()
                 && let Some(clip) = reflow_data(ghost.clip_id)
             {
                 let clip = Clip {

@@ -3,7 +3,7 @@ use core::{ops::ControlFlow, ops::Range};
 
 use crate::error::{CoreError, Result};
 use crate::id::{KeyId, MarkerId, PayloadId, TrackId};
-use crate::model::{DiscreteTrack, TimelineDoc, TrackKind};
+use crate::model::{DiscreteTrack, MarkerTrack, ReadView, TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange, TickReal};
 
 mod warp;
@@ -87,6 +87,43 @@ pub fn sample_events_interval(
     .map(|_| ())
 }
 
+/// Last unfolded event destination, with the same publication binding as a sample cursor.
+pub type EventCursor = super::EvalCursor;
+
+/// Traverse one preview or committed event track using the normal loop and seek rules.
+pub fn sample_events_interval_view(
+    doc: &TimelineDoc,
+    track: TrackId,
+    interval: EvalInterval,
+    view: ReadView,
+    cursor: Option<&mut EventCursor>,
+    out: &mut Vec<EventHit>,
+) -> Result<()> {
+    out.clear();
+    doc.validate_view(view)?;
+    let tracks = [track];
+    let mut events = EventTracks::new(doc, &tracks)?;
+    events.view = view;
+    let traversal = Traversal::new(interval)?;
+    let end = traversal.unfolded_end;
+    let _ = visit_interval(&events, interval, traversal, |hit| {
+        out.push(hit);
+        ControlFlow::Continue(())
+    })?;
+    if let Some(cursor) = cursor {
+        let mut binding = super::cursor::CursorBinding::new(
+            doc,
+            track,
+            doc.track(track).expect("validated event track"),
+        );
+        if view != ReadView::Committed {
+            binding.preview_seq = doc.preview_seq();
+        }
+        cursor.record_sample(binding, end);
+    }
+    Ok(())
+}
+
 /// Visits event edges in travel order without allocating. Return `Break(())` to stop.
 ///
 /// Advance closes the destination and opens the departure unless the step is cold.
@@ -97,10 +134,17 @@ pub fn visit_events_interval(
     doc: &TimelineDoc,
     tracks: &[TrackId],
     interval: EvalInterval,
-    mut visit: impl FnMut(EventHit) -> ControlFlow<()>,
+    visit: impl FnMut(EventHit) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>> {
     let traversal = Traversal::new(interval)?;
-    let events = EventTracks::new(doc, tracks)?;
+    visit_interval(&EventTracks::new(doc, tracks)?, interval, traversal, visit)
+}
+fn visit_interval(
+    events: &EventTracks<'_>,
+    interval: EvalInterval,
+    traversal: Traversal,
+    mut visit: impl FnMut(EventHit) -> ControlFlow<()>,
+) -> VisitResult {
     if interval.mode == TraversalMode::Seek {
         return Ok(events.seek(
             traversal.end.time,
@@ -358,7 +402,12 @@ pub(super) fn shift_time(time: TickReal, ticks: i128) -> Result<TickReal> {
     ))
 }
 
+enum EventTrack<'a> {
+    Discrete(&'a DiscreteTrack),
+    Marker(&'a MarkerTrack),
+}
 pub(super) struct EventTracks<'a> {
+    view: ReadView,
     doc: &'a TimelineDoc,
     tracks: &'a [TrackId],
 }
@@ -371,18 +420,35 @@ impl<'a> EventTracks<'a> {
                 return Err(CoreError::TrackKindMismatch { track });
             }
         }
-        Ok(Self { doc, tracks })
+        Ok(Self {
+            doc,
+            tracks,
+            view: ReadView::Committed,
+        })
     }
 
-    fn kind(&self, track: TrackId) -> &TrackKind {
-        self.doc.track(track).expect("validated event track").kind()
+    fn marker(&self, id: MarkerId) -> Option<&crate::model::Marker> {
+        self.doc.resolve_marker(id, self.view)
     }
-
+    fn kind(&self, track: TrackId) -> EventTrack<'_> {
+        match self.doc.track(track).expect("validated event track").kind() {
+            TrackKind::Discrete(_) => EventTrack::Discrete(
+                self.doc
+                    .resolve_discrete_track(track, self.view)
+                    .expect("validated discrete track"),
+            ),
+            TrackKind::Marker(_) => EventTrack::Marker(
+                self.doc
+                    .resolve_marker_track(track, self.view)
+                    .expect("validated marker track"),
+            ),
+            _ => unreachable!("validated event track"),
+        }
+    }
     fn is_empty(&self) -> bool {
         self.tracks.iter().all(|&track| match self.kind(track) {
-            TrackKind::Discrete(track) => track.times().is_empty(),
-            TrackKind::Marker(track) => track.markers().is_empty(),
-            _ => unreachable!("validated event track kind"),
+            EventTrack::Discrete(track) => track.times().is_empty(),
+            EventTrack::Marker(track) => track.markers().is_empty(),
         })
     }
 
@@ -394,7 +460,7 @@ impl<'a> EventTracks<'a> {
         visit: &mut impl FnMut(EventHit) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         for &track_id in self.tracks {
-            if let TrackKind::Discrete(track) = self.kind(track_id) {
+            if let EventTrack::Discrete(track) = self.kind(track_id) {
                 let upper = track
                     .times()
                     .partition_point(|&tick| TickReal::from_tick(tick) <= target);
@@ -423,7 +489,7 @@ impl<'a> EventTracks<'a> {
         };
         for &track in self.tracks {
             match self.kind(track) {
-                TrackKind::Discrete(track) => {
+                EventTrack::Discrete(track) => {
                     let times = track.times();
                     let mut indices = range.indices(times);
                     let index = if reverse {
@@ -435,7 +501,7 @@ impl<'a> EventTracks<'a> {
                         update(&mut next, times[index]);
                     }
                 }
-                TrackKind::Marker(track) => {
+                EventTrack::Marker(track) => {
                     let markers = track.markers();
                     let max_end = track.max_end();
                     let bounds = range.ascending();
@@ -445,8 +511,7 @@ impl<'a> EventTracks<'a> {
                     });
                     let hi = markers.partition_point(|&id| {
                         let start = TickReal::from_tick(
-                            self.doc
-                                .marker(id)
+                            self.marker(id)
                                 .expect("validated marker index")
                                 .range
                                 .start(),
@@ -458,10 +523,8 @@ impl<'a> EventTracks<'a> {
                             if next.is_some_and(|best| max_end[index] <= best) {
                                 break;
                             }
-                            let marker = self
-                                .doc
-                                .marker(markers[index])
-                                .expect("validated marker index");
+                            let marker =
+                                self.marker(markers[index]).expect("validated marker index");
                             update(&mut next, marker.range.start());
                             if !marker.range.is_empty() {
                                 update(&mut next, marker.range.end());
@@ -469,7 +532,7 @@ impl<'a> EventTracks<'a> {
                         }
                     } else {
                         for &id in &markers[lo..hi] {
-                            let marker = self.doc.marker(id).expect("validated marker index");
+                            let marker = self.marker(id).expect("validated marker index");
                             let start = marker.range.start();
                             if next.is_some_and(|best| start >= best) {
                                 break;
@@ -481,7 +544,6 @@ impl<'a> EventTracks<'a> {
                         }
                     }
                 }
-                _ => unreachable!("validated event track kind"),
             }
         }
         next
@@ -499,7 +561,7 @@ impl<'a> EventTracks<'a> {
         }
         if let &[track_id] = self.tracks {
             match self.kind(track_id) {
-                TrackKind::Discrete(track) => {
+                EventTrack::Discrete(track) => {
                     let mut indices = range.indices(track.times());
                     let mut next = || {
                         if range.reverse() {
@@ -523,13 +585,12 @@ impl<'a> EventTracks<'a> {
                     }
                     return Ok(ControlFlow::Continue(()));
                 }
-                TrackKind::Marker(track) if !track.has_ranges() => {
+                EventTrack::Marker(track) if !track.has_ranges() => {
                     let markers = track.markers();
                     let bounds = range.ascending();
                     let lo = markers.partition_point(|&id| {
                         let start = TickReal::from_tick(
-                            self.doc
-                                .marker(id)
+                            self.marker(id)
                                 .expect("validated marker index")
                                 .range
                                 .start(),
@@ -538,8 +599,7 @@ impl<'a> EventTracks<'a> {
                     });
                     let hi = markers.partition_point(|&id| {
                         let start = TickReal::from_tick(
-                            self.doc
-                                .marker(id)
+                            self.marker(id)
                                 .expect("validated marker index")
                                 .range
                                 .start(),
@@ -550,7 +610,6 @@ impl<'a> EventTracks<'a> {
                         let mut end = hi;
                         while end > lo {
                             let tick = self
-                                .doc
                                 .marker(markers[end - 1])
                                 .expect("validated marker index")
                                 .range
@@ -558,7 +617,6 @@ impl<'a> EventTracks<'a> {
                             let mut start = end - 1;
                             while start > lo
                                 && self
-                                    .doc
                                     .marker(markers[start - 1])
                                     .expect("validated marker index")
                                     .range
@@ -570,7 +628,6 @@ impl<'a> EventTracks<'a> {
                             let timeline_time = time_at(tick)?;
                             for &marker_id in &markers[start..end] {
                                 let payload = self
-                                    .doc
                                     .marker(marker_id)
                                     .expect("validated marker index")
                                     .payload;
@@ -595,7 +652,6 @@ impl<'a> EventTracks<'a> {
                         let mut index = lo;
                         while index < hi {
                             let tick = self
-                                .doc
                                 .marker(markers[index])
                                 .expect("validated marker index")
                                 .range
@@ -604,7 +660,7 @@ impl<'a> EventTracks<'a> {
                             while index < hi {
                                 let marker_id = markers[index];
                                 let marker =
-                                    self.doc.marker(marker_id).expect("validated marker index");
+                                    self.marker(marker_id).expect("validated marker index");
                                 if marker.range.start() != tick {
                                     break;
                                 }
@@ -628,7 +684,7 @@ impl<'a> EventTracks<'a> {
                     }
                     return Ok(ControlFlow::Continue(()));
                 }
-                _ => {}
+                EventTrack::Marker(_) => {}
             }
         }
         while let Some(tick) = self.next_tick(range) {
@@ -659,16 +715,16 @@ impl<'a> EventTracks<'a> {
                 })
             };
             match self.kind(track_id) {
-                TrackKind::Discrete(track) => {
+                EventTrack::Discrete(track) => {
                     if let Ok(index) = track.times().binary_search(&tick) {
                         emit(discrete_hit(track, index))?;
                     }
                 }
-                TrackKind::Marker(track) => {
+                EventTrack::Marker(track) => {
                     let markers = track.markers();
                     let lo = track.max_end().partition_point(|&end| end < tick);
                     for &marker_id in &markers[lo..] {
-                        let marker = self.doc.marker(marker_id).expect("validated marker index");
+                        let marker = self.marker(marker_id).expect("validated marker index");
                         let payload = marker.payload;
                         if marker.range.start() > tick {
                             break;
@@ -688,7 +744,6 @@ impl<'a> EventTracks<'a> {
                         }
                     }
                 }
-                _ => unreachable!("validated event track kind"),
             }
         }
         ControlFlow::Continue(())

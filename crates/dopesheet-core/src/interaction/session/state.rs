@@ -110,6 +110,7 @@ pub(super) struct CageDependencies {
     selection: u64,
     visibility: (u64, u64, Option<u64>),
     enabled: bool,
+    sheet: bool,
 }
 
 impl TimelineSession {
@@ -144,6 +145,7 @@ impl TimelineSession {
             selection: self.selection.version,
             visibility: self.visibility_versions(),
             enabled: self.retime_cage_enabled,
+            sheet: self.viewport.pane_y_ranges().dopesheet.is_some(),
         }
     }
 

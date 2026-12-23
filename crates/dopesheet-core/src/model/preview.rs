@@ -1,4 +1,4 @@
-//! Document-owned leases and allocation-free projection of warmed scalar gestures.
+//! Document-owned leases and allocation-free projection of warmed gestures.
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -20,14 +20,11 @@ use super::{
     scale::scale_offset,
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ReadView {
-    #[default]
-    Committed,
-    Preview(LeaseId),
-    ActivePreview,
-}
-
+#[path = "preview_multi.rs"]
+mod multi;
+pub use super::ReadView;
+use alloc::boxed::Box;
+pub use multi::{PreviewDiscreteTrack, PreviewQuatTrack, TimedPreviewKey};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum KeyCollisionPolicy {
     /// Prefer a moved key over the key originally at the destination. Later keys break ties.
@@ -704,16 +701,15 @@ impl PreviewCurveTrack {
     }
 }
 
-fn project_group(
-    keys: &[PreviewKey],
-    staged: &[CurveKey],
+fn collision_winner(
     group: &[usize],
     policy: KeyCollisionPolicy,
-) -> (usize, CurveKey) {
+    stationary: impl Fn(usize) -> bool,
+) -> usize {
     let first = group[0];
     let last = group[group.len() - 1];
-    let stationary = |index: usize| staged[index].tick == keys[index].begin.tick;
-    let survivor = match policy {
+
+    match policy {
         KeyCollisionPolicy::OverwriteExisting => group
             .iter()
             .copied()
@@ -725,8 +721,18 @@ fn project_group(
             .find(|&i| stationary(i))
             .unwrap_or(first),
         KeyCollisionPolicy::Reject | KeyCollisionPolicy::DualValuedKnot => last,
-    };
+    }
+}
 
+fn project_group(
+    keys: &[PreviewKey],
+    staged: &[CurveKey],
+    group: &[usize],
+    policy: KeyCollisionPolicy,
+) -> (usize, CurveKey) {
+    let first = group[0];
+    let last = group[group.len() - 1];
+    let survivor = collision_winner(group, policy, |i| staged[i].tick == keys[i].begin.tick);
     let mut key = staged[survivor];
     if policy == KeyCollisionPolicy::DualValuedKnot && first != last {
         key = merge_curve_knot(staged[first], key);
@@ -741,8 +747,9 @@ pub(crate) fn merge_curve_knot(earliest: CurveKey, mut latest: CurveKey) -> Curv
     latest
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct ActivePreview {
+    multi: Option<Box<multi::MultiPreview>>,
     lease: LeaseId,
     tracks: usize,
     policy: KeyCollisionPolicy,
@@ -761,14 +768,18 @@ pub struct PreviewWorkspace {
 }
 
 impl PreviewWorkspace {
+    fn multi(&self) -> Option<&multi::MultiPreview> {
+        self.active.as_ref()?.multi.as_deref()
+    }
+
     pub fn active_lease(&self) -> Option<LeaseId> {
-        self.active.map(|active| active.lease)
+        self.active.as_ref().map(|active| active.lease)
     }
 
     pub(super) fn invalidate(&mut self) {
         if self.scope.take().is_some() {
             let published = self.publishing.take();
-            for preview in &mut self.tracks[..self.active.expect("local preview").tracks] {
+            for preview in &mut self.tracks[..self.active.as_ref().expect("local preview").tracks] {
                 preview.finish_local(published);
             }
         }
@@ -804,14 +815,15 @@ impl PreviewWorkspace {
 
     fn require_full(&mut self) {
         if self.scope.take().is_some() {
-            for preview in &mut self.tracks[..self.active.expect("validated lease").tracks] {
+            for preview in &mut self.tracks[..self.active.as_ref().expect("validated lease").tracks]
+            {
                 preview.synced = None;
             }
         }
     }
 
     fn active_tracks(&self) -> &[PreviewCurveTrack] {
-        &self.tracks[..self.active.map_or(0, |active| active.tracks)]
+        &self.tracks[..self.active.as_ref().map_or(0, |active| active.tracks)]
     }
 
     /// Iterates tracks currently backed by an active preview lease in `O(active_tracks)`.
@@ -819,6 +831,11 @@ impl PreviewWorkspace {
         self.active_tracks()
             .iter()
             .filter_map(|preview| preview.track)
+            .chain(
+                self.multi()
+                    .into_iter()
+                    .flat_map(multi::MultiPreview::track_ids),
+            )
     }
 
     fn track_index(&self, id: TrackId) -> Option<usize> {
@@ -904,11 +921,13 @@ pub struct ProposedCurveEdit {
     pub survivor_map: Vec<(KeyId, KeyId)>,
 }
 
-/// A branch-bound result for the host to validate and translate into its edit transaction.
+/// A branch-bound result. Use [`crate::transaction::delta_from_commit_proposal`] to include
+/// all non-scalar operations and track-qualified selection replacements.
 #[derive(Debug)]
 pub struct CommitProposal {
     pub stamp: DocumentStamp,
     pub curves: Vec<ProposedCurveEdit>,
+    pub(crate) additional: Option<Box<EditDelta>>,
 }
 
 impl TimelineDoc {
@@ -1038,6 +1057,7 @@ impl TimelineDoc {
             base_head: self.history_head,
         };
         workspace.active = Some(ActivePreview {
+            multi: None,
             lease,
             tracks: targets.len(),
             policy: intent.collision_policy,
@@ -1079,7 +1099,7 @@ impl TimelineDoc {
     ) -> Result<()> {
         self.validate_lease(lease)?;
         let seq = self.next_preview_seq()?;
-        let active = self.preview.active.expect("validated lease");
+        let active = self.preview.active.as_ref().expect("validated lease");
         let scope = self
             .preview
             .scope
@@ -1105,6 +1125,21 @@ impl TimelineDoc {
     }
 
     pub(crate) fn preview_delta(&self, lease: LeaseId) -> Result<EditDelta> {
+        let mut delta = self.curve_delta(lease)?;
+        if let Some(multi) = self.preview.multi() {
+            multi.append_delta(self, &mut delta)?;
+        }
+        Ok(delta)
+    }
+
+    /// End the lease and return one branch-bound delta without publishing it.
+    pub fn commit_lease_delta(&mut self, lease: LeaseId) -> Result<EditDelta> {
+        let delta = self.preview_delta(lease)?;
+        self.invalidate_preview()?;
+        Ok(delta)
+    }
+
+    fn curve_delta(&self, lease: LeaseId) -> Result<EditDelta> {
         self.validate_lease(lease)?;
         if self.preview.scope.is_none()
             || self
@@ -1128,6 +1163,7 @@ impl TimelineDoc {
                 .map(|k| (k.id, k.current))
                 .collect();
             if !changes.is_empty() {
+                delta.dirty_tracks.push(track);
                 delta
                     .forward_ops
                     .push(EditOp::UpdateCurveKeys { track, changes });
@@ -1169,6 +1205,7 @@ impl TimelineDoc {
             base_head: self.history_head,
         };
         self.preview.active = Some(ActivePreview {
+            multi: None,
             lease,
             tracks: tracks.len(),
             policy,
@@ -1212,7 +1249,11 @@ impl TimelineDoc {
         self.validate_lease(lease)?;
         validate_breakdown_factor(factor)?;
         let seq = self.next_preview_seq()?;
-        let active = self.preview.active.expect("validated active preview");
+        let active = self
+            .preview
+            .active
+            .as_ref()
+            .expect("validated active preview");
         let tracks = &mut self.preview.tracks[..active.tracks];
         if tracks.is_empty() {
             return Err(CoreError::EditRejected("lease is not a breakdown scrub"));
@@ -1273,7 +1314,12 @@ impl TimelineDoc {
     /// Ends a lease and returns a proposal tied to its Begin history head.
     pub fn commit_lease(&mut self, lease: LeaseId) -> Result<CommitProposal> {
         self.validate_lease(lease)?;
-        let proposal = self.proposal();
+        let mut proposal = self.proposal();
+        if let Some(multi) = self.preview.multi() {
+            let mut delta = EditDelta::new(self, Vec::new());
+            multi.append_delta(self, &mut delta)?;
+            proposal.additional = Some(Box::new(delta));
+        }
         self.invalidate_preview()?;
         Ok(proposal)
     }
@@ -1311,6 +1357,7 @@ impl TimelineDoc {
         CommitProposal {
             stamp: self.stamp(),
             curves,
+            additional: None,
         }
     }
 
@@ -1419,6 +1466,9 @@ impl TimelineDoc {
         transform: impl FnMut(PreviewKey, Option<CurveKey>) -> Result<CurveKey>,
     ) -> Result<()> {
         self.validate_lease(lease)?;
+        if self.preview.multi().is_some() {
+            return Err(CoreError::EditRejected("expected scalar lease"));
+        }
         let index = self
             .preview
             .track_index(track)
@@ -1427,6 +1477,7 @@ impl TimelineDoc {
         let policy = self
             .preview
             .active
+            .as_ref()
             .expect("validated active preview")
             .policy;
         let preview = &mut self.preview.tracks[index];
@@ -1446,7 +1497,11 @@ impl TimelineDoc {
     ) -> Result<()> {
         self.validate_lease(lease)?;
         let seq = self.next_preview_seq()?;
-        let active = self.preview.active.expect("validated active preview");
+        let active = self
+            .preview
+            .active
+            .as_ref()
+            .expect("validated active preview");
         let tracks = &mut self.preview.tracks[..active.tracks];
         for preview in &mut *tracks {
             let id = preview.track.expect("active preview track");

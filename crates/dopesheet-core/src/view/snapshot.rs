@@ -1441,7 +1441,13 @@ fn project_overlays(
             let mut first_top: Option<f64> = None;
             let mut last_bottom: Option<f64> = None;
             for (i, &track) in input.rows.expanded.rows().iter().enumerate() {
-                if !input.selected_keys(track).is_empty() {
+                if !input.selected_keys(track).is_empty()
+                    && input
+                        .rows
+                        .topology
+                        .get(track)
+                        .is_some_and(|node| !node.effective_locked)
+                {
                     let (top, bottom) = row_axis.screen_bounds(i);
                     first_top.get_or_insert(top);
                     last_bottom = Some(bottom);

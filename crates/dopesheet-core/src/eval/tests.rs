@@ -246,3 +246,50 @@ fn animated_layers_validate_handles_slots_and_finite_weights() {
         )),
     );
 }
+
+#[test]
+fn runtime_views_fall_back_to_committed_tracks_and_reject_expired_leases() {
+    use super::{
+        EvalInterval, ReadView, evaluate_quat_at_view, sample_clips_view,
+        sample_events_interval_view,
+    };
+    use crate::model::{ClipTrack, DiscreteTrack, QuatTrack};
+    use crate::{LeaseId, PayloadId, SessionId};
+    use alloc::vec::Vec;
+    let mut doc = TimelineDoc::new(DocId(740));
+    let q = doc
+        .add_track(None, TrackKind::Quat(QuatTrack::default()))
+        .unwrap();
+    let mut discrete = DiscreteTrack::default();
+    discrete.insert_key(Tick(2), PayloadId(1)).unwrap();
+    let d = doc.add_track(None, TrackKind::Discrete(discrete)).unwrap();
+    let c = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clips = Vec::new();
+    let mut hits = Vec::new();
+    let interval = EvalInterval {
+        delta: t(5),
+        ..EvalInterval::default()
+    };
+    for view in [ReadView::Committed, ReadView::ActivePreview] {
+        assert_eq!(
+            evaluate_quat_at_view(&doc, q, t(2), view, None).unwrap(),
+            [0., 0., 0., 1.]
+        );
+        sample_clips_view(&doc, c, t(2), view, &mut clips).unwrap();
+        assert_eq!(clips.len(), 0);
+        sample_events_interval_view(&doc, d, interval, view, None, &mut hits).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+    let stale = ReadView::Preview(LeaseId {
+        instance_id: doc.instance_id(),
+        doc_id: doc.doc_id(),
+        owner: SessionId(1),
+        lease_seq: 1,
+        base_head: doc.history_head(),
+    });
+    assert!(evaluate_quat_at_view(&doc, q, t(2), stale, None).is_err());
+    assert!(sample_clips_view(&doc, c, t(2), stale, &mut clips).is_err());
+    assert!(sample_events_interval_view(&doc, d, interval, stale, None, &mut hits).is_err());
+}

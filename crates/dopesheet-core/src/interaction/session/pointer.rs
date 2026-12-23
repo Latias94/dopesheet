@@ -23,8 +23,8 @@ impl TimelineSession {
                 || pending.selection != self.selection.version
                 || pending.capabilities != self.capabilities
                 || !pending.keys.iter().all(|&(track, key)| {
-                    doc.curve_track(track)
-                        .is_ok_and(|curve| curve.dense_index(key).is_some())
+                    crate::interaction::geometry::key_tick(doc, track, key, ReadView::Committed)
+                        .is_some()
                 })
             {
                 self.cancel_if_active(doc)?;
@@ -104,6 +104,47 @@ impl TimelineSession {
                     .lease_event
                     .get_or_insert(LeaseEvent::Updated(drag.lease));
             }
+            Some(Gesture::Marker(drag)) => {
+                let pointer = profile.drag_point(drag.origin, pointer, modifiers);
+                let dx = f64::from(pointer.0) - f64::from(drag.origin.0);
+                let anchor = TickReal::from_tick(drag.anchor);
+                let candidate = shifted_time(&self.viewport, anchor, dx);
+                let delta = if dx == 0.0 {
+                    self.snap.release_time();
+                    self.guide = None;
+                    0
+                } else {
+                    let result = self.snap.snap_time_with_policy_and_filter(
+                        &config,
+                        candidate,
+                        SnapContext {
+                            doc,
+                            viewport: &self.viewport,
+                            read_view: ReadView::Committed,
+                            playhead: self.playback.playhead,
+                            exclusions: SnapExclusions {
+                                markers: &drag.markers,
+                                ..Default::default()
+                            },
+                        },
+                        &profile.policy(&config),
+                        SnapScope {
+                            tracks: profile.snap_scope.into(),
+                            ..Default::default()
+                        },
+                        Some(&self.rows.borrow().query(&self.viewport, false)),
+                        |target| drag.feasible(target.tick.diff_i128(drag.anchor)),
+                    );
+                    self.guide = result.guide;
+                    if result.guide.is_some() {
+                        result.tick.diff_i128(drag.anchor)
+                    } else {
+                        rounded_delta(candidate, anchor)
+                    }
+                };
+                drag.update(doc, delta)?;
+                outcome.lease_event = Some(LeaseEvent::Updated(drag.lease));
+            }
             Some(Gesture::Clip { drag, origin, .. }) => {
                 let pointer = profile.drag_point(*origin, pointer, modifiers);
                 let dx = f64::from(pointer.0) - f64::from(origin.0);
@@ -147,10 +188,20 @@ impl TimelineSession {
                     });
                 let anchor = TickReal::from_tick(drag.anchor);
                 let guide = best.map(|(guide, _)| guide);
+                let previous_delta = drag.delta;
                 let used = drag.update(
                     rounded_delta(shifted_time(&self.viewport, anchor, dx), anchor),
                     best.map(|(_, delta)| delta),
                 )?;
+                if let Some(lease) = drag.lease
+                    && drag.delta != previous_delta
+                {
+                    if let Err(error) = drag.publish_reflow(doc, lease) {
+                        drag.update(i128::from(previous_delta), None)?;
+                        return Err(error);
+                    }
+                    outcome.lease_event = Some(LeaseEvent::Updated(lease));
+                }
                 self.guide = if used {
                     guide
                 } else {
@@ -201,6 +252,20 @@ impl TimelineSession {
         };
         self.clear_drag_overlays();
         match gesture {
+            Gesture::Marker(drag) => {
+                if drag.delta == 0 {
+                    doc.cancel_lease(drag.lease)?;
+                    outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
+                } else {
+                    let (kind, label) = drag.intent();
+                    outcome.pending_action = Some(PendingAction::Curve {
+                        proposal: doc.commit_lease(drag.lease)?,
+                        kind,
+                        label,
+                    });
+                    outcome.lease_event = Some(LeaseEvent::ProposedCommit(drag.lease));
+                }
+            }
             Gesture::Curve(drag) if drag.changed() => {
                 let (kind, label) = drag.action.commit_intent();
                 outcome.pending_action = Some(PendingAction::Curve {
@@ -228,6 +293,14 @@ impl TimelineSession {
                 });
             }
             Gesture::Clip { drag, .. } => {
+                if let Some(lease) = drag.lease {
+                    doc.cancel_lease(lease)?;
+                    outcome.lease_event = Some(if drag.delta != 0 {
+                        LeaseEvent::ProposedCommit(lease)
+                    } else {
+                        LeaseEvent::Cancelled(lease)
+                    });
+                }
                 let (kind, label) = match drag.action {
                     ClipAction::Move(_) => (CommitKind::Moved, "Move clips"),
                     ClipAction::Trim(..) => (CommitKind::Trimmed, "Trim clip"),

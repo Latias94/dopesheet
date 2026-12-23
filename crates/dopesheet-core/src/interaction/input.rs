@@ -289,6 +289,8 @@ pub enum GestureKind {
     Tangent,
     RetimeCage,
     Breakdown,
+    MoveMarkers,
+    TrimMarker,
     MoveClips,
     Trim,
     Roll,

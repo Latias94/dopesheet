@@ -21,6 +21,12 @@ pub mod dto;
 pub mod envelope;
 #[cfg(feature = "edit")]
 pub mod preview;
+#[cfg(not(feature = "edit"))]
+pub mod preview {
+    pub use super::ReadView;
+}
+mod read_view;
+pub use read_view::ReadView;
 
 pub use clip_track::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge,

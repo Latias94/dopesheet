@@ -405,6 +405,27 @@ pub struct SlotArena<K: SlotKey, T> {
     _marker: PhantomData<fn() -> K>,
 }
 
+#[cfg(feature = "edit")]
+impl SlotArena<KeyId, usize> {
+    pub(crate) fn reserve_preview_removals(&mut self) {
+        self.free.reserve(self.len);
+    }
+
+    /// Undo a temporary collision in reverse removal order, without scanning the free list.
+    /// Dense indices are remapped once after projecting all survivors.
+    pub(crate) fn restore_preview_key(&mut self, id: KeyId) {
+        let slot = &mut self.slots[id.index() as usize];
+        debug_assert!(slot.value.is_none());
+        if slot.max_generation < u32::MAX {
+            let removed = self.free.pop();
+            debug_assert_eq!(removed, Some(id.index()));
+        }
+        slot.generation = id.generation();
+        slot.value = Some(0);
+        self.len += 1;
+    }
+}
+
 impl<K: SlotKey, T> Default for SlotArena<K, T> {
     fn default() -> Self {
         Self::new()

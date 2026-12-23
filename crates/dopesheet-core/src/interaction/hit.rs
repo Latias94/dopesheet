@@ -77,6 +77,12 @@ pub enum ClipEdge {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkerEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CageHandle {
     Left,
     Right,
@@ -119,6 +125,11 @@ pub enum HitTarget {
     ClipBody {
         track: TrackId,
         clip: ClipId,
+    },
+    MarkerEdge {
+        track: TrackId,
+        marker: MarkerId,
+        edge: MarkerEdge,
     },
     Marker {
         track: TrackId,
@@ -317,8 +328,16 @@ impl<'a> HitTest<'a> {
         };
         let target = match entry.kind() {
             TrackKind::Group => self.summary_key(track, min, max, distance),
-            TrackKind::Clip(clips) => self.clip_hit(track, clips, x),
-            TrackKind::Marker(markers) => self.marker_hit(track, markers, x, center_dy),
+            TrackKind::Clip(_) => self
+                .doc
+                .resolve_clip_track(track, self.view)
+                .ok()
+                .and_then(|clips| self.clip_hit(track, clips, x)),
+            TrackKind::Marker(_) => self
+                .doc
+                .resolve_marker_track(track, self.view)
+                .ok()
+                .and_then(|markers| self.marker_hit(track, markers, x, center_dy)),
             _ => key_hit(),
         };
         target.unwrap_or(HitTarget::TrackRow { track })
@@ -378,9 +397,11 @@ impl<'a> HitTest<'a> {
             let placement = reflow
                 .iter()
                 .find(|placement| placement.track_id == track && placement.clip_id == clip);
-            let range = placement
-                .map(|placement| placement.range)
-                .or_else(|| self.doc.clip(clip).and_then(|data| data.range().ok()));
+            let range = placement.map(|placement| placement.range).or_else(|| {
+                self.doc
+                    .resolve_clip(clip, self.view)
+                    .and_then(|data| data.range().ok())
+            });
             let Some(range) = range else { continue };
             if !moved && range.start() > max {
                 break;
@@ -389,7 +410,11 @@ impl<'a> HitTest<'a> {
         }
         if moved {
             for placement in reflow.iter().filter(|placement| {
-                placement.track_id == track && self.doc.clip(placement.clip_id).is_none()
+                placement.track_id == track
+                    && self
+                        .doc
+                        .resolve_clip(placement.clip_id, self.view)
+                        .is_none()
             }) {
                 if self
                     .overlay
@@ -414,7 +439,8 @@ impl<'a> HitTest<'a> {
         let mut nearest = None;
         let geometry = self.geometry();
         let reflow = self.overlay.live_reflow_markers;
-        let radius = f64::from(self.radii.marker_px.max(0.0));
+        let mut edge_hit = None;
+        let radius = f64::from(self.radii.marker_px.max(self.radii.clip_edge_px).max(0.0));
         let (min, _) = tick_bounds(self.viewport, x - radius, x + radius);
         let first = if reflow.is_empty() {
             markers.max_end().partition_point(|&end| end < min)
@@ -422,7 +448,7 @@ impl<'a> HitTest<'a> {
             0
         };
         for &id in &markers.markers()[first..] {
-            let Some(marker) = self.doc.marker(id) else {
+            let Some(marker) = self.doc.resolve_marker(id, self.view) else {
                 continue;
             };
             let range = reflow
@@ -431,11 +457,25 @@ impl<'a> HitTest<'a> {
                 .unwrap_or(marker.range);
             let left = geometry.x(range.start());
             let right = geometry.x(range.end());
-            if left > x + f64::from(self.radii.marker_px) {
+            if left > x + radius {
                 if reflow.is_empty() {
                     break;
                 }
                 continue;
+            }
+            if !range.is_empty() && dy.abs() <= f64::from(self.radii.marker_px) {
+                for (edge, at) in [(MarkerEdge::Start, left), (MarkerEdge::End, right)] {
+                    keep_nearest(
+                        &mut edge_hit,
+                        (at - x).abs(),
+                        self.radii.clip_edge_px,
+                        HitTarget::MarkerEdge {
+                            track,
+                            marker: id,
+                            edge,
+                        },
+                    );
+                }
             }
             let distance = libm::hypot(x - x.clamp(left, right), dy);
             keep_nearest(
@@ -445,7 +485,7 @@ impl<'a> HitTest<'a> {
                 HitTarget::Marker { track, marker: id },
             );
         }
-        nearest.map(|(_, target)| target)
+        edge_hit.or(nearest).map(|(_, target)| target)
     }
 
     fn graph_key(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
@@ -608,10 +648,12 @@ impl<'a> HitTest<'a> {
             } else {
                 let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
                 let mut rows = geometry.sheet_rows(pane).filter(|(track, _, _)| {
-                    self.overlay
-                        .selected_keys
-                        .iter()
-                        .any(|&(id, _)| id == *track)
+                    super::geometry::editable(self.doc, *track)
+                        && self
+                            .overlay
+                            .selected_keys
+                            .iter()
+                            .any(|&(id, _)| id == *track)
                 });
                 let (_, _, (top, first_bottom)) = rows.next()?;
                 let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);

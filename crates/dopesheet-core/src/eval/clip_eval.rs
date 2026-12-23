@@ -29,8 +29,23 @@ pub fn sample_clips(
     time: TickReal,
     out: &mut Vec<ActiveClipSample>,
 ) -> Result<()> {
+    sample_clips_view(doc, track_id, time, crate::ReadView::Committed, out)
+}
+
+/// Resolve both placement and source phase from the same preview frame.
+pub fn sample_clips_view(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    time: TickReal,
+    view: crate::ReadView,
+    out: &mut Vec<ActiveClipSample>,
+) -> Result<()> {
     out.clear();
-    out.extend(active_clips(doc, track_id, time)?.into_iter().flatten());
+    out.extend(
+        active_clips_view(doc, track_id, time, view)?
+            .into_iter()
+            .flatten(),
+    );
     Ok(())
 }
 
@@ -39,9 +54,17 @@ pub(super) fn active_clips(
     track_id: TrackId,
     time: TickReal,
 ) -> Result<[Option<ActiveClipSample>; 2]> {
-    let track = doc.clip_track(track_id)?;
+    active_clips_view(doc, track_id, time, crate::ReadView::Committed)
+}
+fn active_clips_view(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    time: TickReal,
+    view: crate::ReadView,
+) -> Result<[Option<ActiveClipSample>; 2]> {
+    let track = doc.resolve_clip_track(track_id, view)?;
     let mut active = track.query_active_indices(time).map(|index| {
-        doc.clip(track.clips()[index])
+        doc.resolve_clip(track.clips()[index], view)
             .ok_or(CoreError::InvalidHandle("clip"))
     });
     let Some(left) = active.next().transpose()? else {
@@ -56,7 +79,7 @@ pub(super) fn active_clips(
             .checked_sub(overlap.start().into())
             .ok_or(CoreError::ArithmeticOverflow)?;
         let edge = doc
-            .crossfade(track_id, left.id, right.id)
+            .resolve_crossfade(track_id, left.id, right.id, view)
             .ok_or(CoreError::InvariantViolation("missing transition"))?;
         let rising = edge.envelope.evaluate_rising_weight(local);
         let (left_weight, right_weight) = if edge.rising_clip() == left.id {
@@ -85,7 +108,7 @@ fn sample(
     let local_time = time
         .checked_sub(clip.start.into())
         .ok_or(CoreError::ArithmeticOverflow)?;
-    let unfolded = doc.clip_source_tick_at(clip.id, local_time)?;
+    let unfolded = clip.source_tick_at(local_time, doc.resolve_warp(clip.time_warp)?)?;
     let (source_time, cycle_index, reversed_cycle) = if let Some(media) = clip.loop_range()? {
         let sample = fold_media_tick(unfolded, media.start(), media.end(), clip.loop_mode)?;
         (sample.folded, saturating_lap(sample.lap), sample.reversed)

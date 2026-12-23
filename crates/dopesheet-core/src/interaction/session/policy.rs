@@ -86,6 +86,13 @@ impl TimelineSession {
 
     pub fn active_gesture(&self) -> Option<GestureKind> {
         Some(match self.gesture.as_ref()? {
+            Gesture::Marker(drag) => {
+                if drag.edge.is_some() {
+                    GestureKind::TrimMarker
+                } else {
+                    GestureKind::MoveMarkers
+                }
+            }
             Gesture::Scrub => GestureKind::Scrub,
             Gesture::Pan => GestureKind::Pan,
             Gesture::Marquee(_) => GestureKind::Marquee,
@@ -114,6 +121,7 @@ impl TimelineSession {
             self.gesture,
             Some(
                 Gesture::Pending(_)
+                    | Gesture::Marker(_)
                     | Gesture::Curve(_)
                     | Gesture::Clip { .. }
                     | Gesture::Breakdown { .. }
