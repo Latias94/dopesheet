@@ -1,6 +1,18 @@
 use super::*;
+use super::{
+    demo::{add_track, seconds},
+    input::pointer_button,
+    pack::{id_words, tick_words, u64_words},
+};
 use dopesheet::ClipId;
+use dopesheet::binary::{DecodeLimits, decode_doc_with_limits, encode_doc};
+use dopesheet::curve::{Interpolation, KeyTangent};
+use dopesheet::model::{ClipLoopMode, CurveKey, CurveTrack, TrackKind, UnitTag};
+use dopesheet::view::TimelineViewSnapshot;
 use dopesheet::view::{VisibleClip, VisibleClipMediaSegment, VisibleKeyMarker};
+use dopesheet::{DocId, EditCapabilities, KeyId, PayloadId, Tick, TickReal};
+#[cfg(target_arch = "wasm32")]
+use js_sys::Float32Array;
 
 fn small_studio() -> (WasmStudio, TrackId) {
     let mut doc = TimelineDoc::new(DocId(2));
@@ -106,6 +118,7 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
     let sample = TickReal((i128::from(tick.0) << 64) + i128::from(0xfedc_ba98_7654_3210_u64));
     let mut snapshot = TimelineViewSnapshot::default();
     snapshot.dopesheet_keys.push(VisibleKeyMarker {
+        row_index: 0,
         track_id,
         key_id,
         tick,
@@ -117,6 +130,8 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
         has_dual_value: false,
     });
     snapshot.clips.push(VisibleClip {
+        row_index: 0,
+        range: TickRange::try_new(Tick(0), Tick(10)).unwrap(),
         track_id,
         clip_id,
         payload: PayloadId(u64::MAX),
@@ -131,6 +146,7 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
         source_uv: (0.0, 1.0),
         media_segment_start: 0,
         media_segment_len: 1,
+        media_segments_truncated: false,
     });
     snapshot.clip_media_segments.push(VisibleClipMediaSegment {
         x0: 10.0,
@@ -183,17 +199,22 @@ fn bounded_import_preserves_the_active_document_on_failure() {
     let archive = encode_doc(studio.workspace.doc()).unwrap();
     let limit = archive.len() - 1;
     assert!(
-        matches!(decode_limited(&archive, limit), Err(CoreError::CapacityExceeded { required, available }) if required == archive.len() && available == limit)
+        matches!(decode_doc_with_limits(&archive, DecodeLimits {max_input_bytes:limit,..Default::default()}), Err(CoreError::CapacityExceeded { required, available }) if required == archive.len() && available == limit)
     );
     studio
-        .select_track(track.index(), track.generation(), false, false)
+        .select_track(
+            track.index().into(),
+            track.generation().into(),
+            false,
+            false,
+        )
         .unwrap();
     assert!(studio.bake_selected_track().unwrap());
     let edited = studio.rebuild_snapshot().unwrap();
     let head = studio.workspace.doc().history_head();
 
-    assert!(studio.load_dsbin(&archive, limit).is_err());
-    assert!(studio.load_dsbin(b"invalid", 100).is_err());
+    assert!(studio.load_dsbin(&archive, limit as f64).is_err());
+    assert!(studio.load_dsbin(b"invalid", 100.).is_err());
     assert_eq!(studio.workspace.doc().history_head(), head);
     assert_eq!(
         studio.rebuild_snapshot().unwrap().total_doc_keys,
@@ -201,7 +222,7 @@ fn bounded_import_preserves_the_active_document_on_failure() {
     );
     assert!(studio.workspace.can_undo());
 
-    studio.load_dsbin(&archive, archive.len()).unwrap();
+    studio.load_dsbin(&archive, archive.len() as f64).unwrap();
     let restored = studio.rebuild_snapshot().unwrap();
     assert_eq!(restored.total_doc_keys, 4);
     assert!(!restored.can_undo && !restored.can_redo && !restored.is_playing);
@@ -217,7 +238,7 @@ fn track_filters_apply_to_both_panes_and_the_graph_outliner() {
     assert_eq!(stats.m4_strips, 0);
     assert_eq!(studio.buffers.track_names, b"Hero RigPos.X");
 
-    studio.set_view_mode(1).unwrap();
+    studio.set_view_mode(1.).unwrap();
     let stats = studio.rebuild_snapshot().unwrap();
     assert_eq!(stats.rows, 2);
     assert_eq!(stats.keys, 0);
@@ -233,7 +254,12 @@ fn track_filters_apply_to_both_panes_and_the_graph_outliner() {
 fn bake_simplify_and_keyboard_history_share_one_workspace() {
     let (mut studio, track) = small_studio();
     studio
-        .select_track(track.index(), track.generation(), false, false)
+        .select_track(
+            track.index().into(),
+            track.generation().into(),
+            false,
+            false,
+        )
         .unwrap();
     assert!(studio.simplify_selected_track(0.001).unwrap());
     assert_eq!(studio.rebuild_snapshot().unwrap().total_doc_keys, 2);
@@ -253,16 +279,16 @@ fn bake_simplify_and_keyboard_history_share_one_workspace() {
 fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
     let mut studio = WasmStudio::new_studio_demo(960.0, 540.0);
     assert_eq!(studio.modifier_mode(), Some(0));
-    assert!(studio.set_modifier_mode(3).unwrap());
+    assert!(studio.set_modifier_mode(3.).unwrap());
     assert_eq!(studio.modifier_mode(), Some(3));
-    assert!(!studio.set_modifier_mode(3).unwrap());
+    assert!(!studio.set_modifier_mode(3.).unwrap());
     assert!(studio.undo().unwrap());
     assert_eq!(studio.modifier_mode(), Some(0));
 
     let before = studio.workspace.session().viewport;
     assert!(
         studio
-            .pointer_down(250.0, 420.0, 1, false, false, false)
+            .pointer_down(250.0, 420.0, 1., false, false, false)
             .unwrap()
     );
     assert!(
@@ -272,7 +298,7 @@ fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
     );
     assert!(
         studio
-            .pointer_up(360.0, 420.0, 1, false, false, false)
+            .pointer_up(360.0, 420.0, 1., false, false, false)
             .unwrap()
     );
     assert!(studio.workspace.session().viewport.time_min < before.time_min);
@@ -289,7 +315,7 @@ fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
             .wheel(500.0, 400.0, 0.0, f32::NAN, false, false, false)
             .is_err()
     );
-    assert!(studio.set_ruler_mode(99).is_err());
+    assert!(studio.set_ruler_mode(99.).is_err());
     assert_eq!(studio.workspace.session().viewport, after);
     assert!(studio.key_down("KeyF", false, false, false).unwrap());
     assert_eq!(studio.workspace.session().viewport, before);
@@ -298,7 +324,7 @@ fn modifier_toggles_are_undoable_and_viewport_input_recovers() {
 #[test]
 fn playback_loops_and_stop_pauses_at_the_start() {
     let (mut studio, _) = small_studio();
-    studio.set_ruler_mode(0).unwrap();
+    studio.set_ruler_mode(0.).unwrap();
     studio.set_loop_enabled(true).unwrap();
     assert!(studio.key_down("Space", false, false, false).unwrap());
     studio.step_playback(3.25).unwrap();
@@ -321,7 +347,7 @@ fn clip_drag_projects_live_reflow_and_publishes_once() {
     let origin = studio.workspace.doc().clip(clip.clip_id).unwrap().start;
     let x = clip.x0.midpoint(clip.x1);
     let y = clip.row_y + clip.height / 2.0;
-    assert!(studio.pointer_down(x, y, 0, false, false, false).unwrap());
+    assert!(studio.pointer_down(x, y, 0., false, false, false).unwrap());
     assert!(
         studio
             .pointer_move(x + 32.0, y, false, false, false)
@@ -336,7 +362,7 @@ fn clip_drag_projects_live_reflow_and_publishes_once() {
     );
     assert!(
         studio
-            .pointer_up(x + 32.0, y, 0, false, false, false)
+            .pointer_up(x + 32.0, y, 0., false, false, false)
             .unwrap()
     );
     assert!(studio.rebuild_snapshot().unwrap().can_undo);
@@ -358,7 +384,7 @@ fn lost_pointer_capture_rolls_back_the_live_key() {
     studio.rebuild_snapshot().unwrap();
     let key = studio.workspace.snapshot().dopesheet_keys[1];
     let (x, y) = (key.x_px, key.row_y_px);
-    assert!(studio.pointer_down(x, y, 0, false, false, false).unwrap());
+    assert!(studio.pointer_down(x, y, 0., false, false, false).unwrap());
     assert!(
         studio
             .pointer_move(x + 70.0, y, false, false, false)
@@ -389,7 +415,7 @@ fn lost_pointer_capture_rolls_back_the_live_key() {
     assert!(studio.workspace.doc().active_preview_stamp().is_none());
     assert!(
         !studio
-            .pointer_up(x + 70.0, y, 0, false, false, false)
+            .pointer_up(x + 70.0, y, 0., false, false, false)
             .unwrap()
     );
     let stats = studio.rebuild_snapshot().unwrap();
@@ -411,22 +437,22 @@ fn locked_parent_blocks_curve_processing_modifiers_and_row_edits() {
         .unwrap();
     assert!(
         studio
-            .toggle_track_flag(parent.index(), parent.generation(), 2)
+            .toggle_track_flag(parent.index().into(), parent.generation().into(), 2.)
             .unwrap()
     );
     let stamp = studio.workspace.stamp();
     assert!(!studio.can_process_selection());
     assert!(studio.simplify_selected_track(0.1).is_err());
     assert!(studio.bake_selected_track().is_err());
-    assert!(studio.set_modifier_mode(1).is_err());
+    assert!(studio.set_modifier_mode(1.).is_err());
     assert!(
         studio
-            .toggle_track_flag(track.index(), track.generation(), 0)
+            .toggle_track_flag(track.index().into(), track.generation().into(), 0.)
             .is_err()
     );
     assert!(
         studio
-            .move_sibling(track.index(), track.generation(), true)
+            .move_sibling(track.index().into(), track.generation().into(), true)
             .is_err()
     );
     assert_eq!(stamp, studio.workspace.stamp());
@@ -439,7 +465,12 @@ fn locked_parent_blocks_curve_processing_modifiers_and_row_edits() {
 fn unprojectable_import_keeps_current_studio_and_history() {
     let (mut studio, track) = small_studio();
     studio
-        .select_track(track.index(), track.generation(), false, false)
+        .select_track(
+            track.index().into(),
+            track.generation().into(),
+            false,
+            false,
+        )
         .unwrap();
     assert!(studio.bake_selected_track().unwrap());
     let old = studio.workspace.stamp();
@@ -453,7 +484,7 @@ fn unprojectable_import_keeps_current_studio_and_history() {
     }
     doc.add_track(None, TrackKind::Curve(curve)).unwrap();
     let bytes = encode_doc(&doc).unwrap();
-    assert!(studio.load_dsbin(&bytes, bytes.len()).is_err());
+    assert!(studio.load_dsbin(&bytes, bytes.len() as f64).is_err());
     assert_eq!(studio.workspace.stamp(), old);
     assert_eq!(studio.workspace.session().viewport, viewport);
     assert!(studio.workspace.can_undo());
@@ -506,7 +537,7 @@ fn imports_shift_padding_at_tick_limits() {
         }
         doc.add_track(None, TrackKind::Curve(curve)).unwrap();
         let bytes = encode_doc(&doc).unwrap();
-        studio.load_dsbin(&bytes, bytes.len()).unwrap();
+        studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
         let viewport = studio.workspace.session().viewport;
         assert!(
             viewport.time_min <= Tick(lo).into() && viewport.time_max().unwrap() >= Tick(hi).into()
@@ -517,12 +548,12 @@ fn imports_shift_padding_at_tick_limits() {
 #[test]
 fn leaving_graph_removes_all_retained_curve_buffers() {
     let mut studio = WasmStudio::new_studio_demo(1080., 640.);
-    for mode in [1, 2] {
+    for mode in [1., 2.] {
         studio.set_view_mode(mode).unwrap();
         studio.update_snapshot().unwrap();
         assert!(studio.curve_lines_len() > 0 && studio.polyline_points_len() > 0);
         assert!(studio.m4_strips_len() > 0 && studio.m4_points_len() > 0);
-        studio.set_view_mode(0).unwrap();
+        studio.set_view_mode(0.).unwrap();
         studio.update_snapshot().unwrap();
         let ranges = studio.dirty_ranges();
         for id in [9, 11, 12, 13] {
@@ -545,7 +576,7 @@ fn leaving_graph_removes_all_retained_curve_buffers() {
 #[test]
 fn rebuild_reprojects_rows_after_pan_and_selection_in_one_frame() {
     let (mut studio, track) = small_studio();
-    for mode in [0, 1, 2] {
+    for mode in [0., 1., 2.] {
         studio.set_view_mode(mode).unwrap();
         studio.workspace.session_mut().selection.clear();
         studio.update_snapshot().unwrap();
@@ -554,7 +585,12 @@ fn rebuild_reprojects_rows_after_pan_and_selection_in_one_frame() {
             .wheel(100., 50., 12., 0., false, false, false)
             .unwrap();
         studio
-            .select_track(track.index(), track.generation(), false, false)
+            .select_track(
+                track.index().into(),
+                track.generation().into(),
+                false,
+                false,
+            )
             .unwrap();
         studio.rebuild_snapshot().unwrap();
         assert_eq!(studio.buffers.row_data[4] & 1, 1);
@@ -584,6 +620,8 @@ fn exact_directed_phase_supplements_legacy_crossfade_buffers() {
     fade.x0 = 10.;
     fade.x1 = 30.;
     fade.visible_offset = Tick(15);
+    fade.visible_start_local = Tick(15).into();
+    fade.visible_end_local = Tick(35).into();
     fade.envelope = TransitionEnvelope {
         rising_clip: edge.left_clip,
         phase: FadeEnvelope {
@@ -633,14 +671,14 @@ fn invalid_js_numbers_return_before_accessing_the_destination() {
     #[cfg(target_arch = "wasm32")]
     let dst = Float32Array::from(&[42_f32, 17.][..]);
     for invalid in [4_294_967_296.0, -1.0, 1.5, f64::NAN, f64::INFINITY] {
-        assert_eq!(buffer_index(invalid), None);
+        assert!(abi::checked_u32(invalid).is_err());
         assert_eq!(studio.copy_range_into(invalid, 0., 1., &dst), 0);
         assert_eq!(studio.copy_range_into(0., invalid, 1., &dst), 0);
         assert_eq!(studio.copy_range_into(0., 0., invalid, &dst), 0);
         #[cfg(target_arch = "wasm32")]
         assert_eq!(dst.to_vec(), [42., 17.]);
     }
-    assert_eq!(buffer_index(f64::from(u32::MAX)), Some(u32::MAX));
+    assert_eq!(abi::checked_u32(f64::from(u32::MAX)).unwrap(), u32::MAX);
 }
 
 #[test]
@@ -682,13 +720,13 @@ fn compiled_player_preserves_large_ticks_subticks_and_unbound_slots() {
             .unwrap();
     }
     let id = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
-    let [index, generation] = id_words(id.raw());
+    let [index, generation] = id_words(id.raw()).map(f64::from);
     let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
     let mut plan = studio
         .compile_curve_plan(
-            &[index, generation, 0, 0, index, generation, 0, 1],
+            &[index, generation, 0., 0., index, generation, 0., 1.],
             &[1., 0.5],
-            2,
+            2.,
         )
         .unwrap();
     for (tick, fraction, expected) in [(start, 0, 0.), (start, 1 << 63, 0.75), (start + 1, 0, 1.5)]
@@ -716,16 +754,20 @@ fn browser_profile_and_modifiers_reach_the_session() {
         .set_interaction_profile(5., 0.02, 2., true, true)
         .unwrap();
     studio
-        .set_snap_policy(false, true, true, 1, 3., 4.)
+        .set_snap_policy(false, true, true, 1., 3., 4.)
         .unwrap();
     assert!(!studio.workspace.session().snap_config.enabled_time);
     assert!(studio.workspace.session().snap_config.enabled_value);
     studio
-        .set_edit_capabilities(EditCapabilities::playback_only().bits())
+        .set_edit_capabilities(EditCapabilities::playback_only().bits().into())
         .unwrap();
     let [i, g] = id_words(track.raw());
-    assert!(studio.select_track(i, g, false, false).is_err());
-    studio.set_arrow_step(1, 5).unwrap();
+    assert!(
+        studio
+            .select_track(i.into(), g.into(), false, false)
+            .is_err()
+    );
+    studio.set_arrow_step(1., 5).unwrap();
     studio.key_down("ArrowRight", false, false, false).unwrap();
     assert_eq!(studio.playhead_tick(), 5);
 }
@@ -733,7 +775,7 @@ fn browser_profile_and_modifiers_reach_the_session() {
 #[test]
 fn graph_only_outliner_refreshes_scroll_and_selection_without_repacking_curves() {
     let mut studio = DopesheetStudio::new_studio_demo(900., 180.);
-    studio.set_view_mode(1).unwrap();
+    studio.set_view_mode(1.).unwrap();
     studio.update_snapshot().unwrap();
     let first = studio.buffers.row_data[0];
     assert!(studio.scroll_tracks(64.).unwrap());
@@ -743,11 +785,321 @@ fn graph_only_outliner_refreshes_scroll_and_selection_without_repacking_curves()
     assert_eq!(studio.dirty_layers_mask() & 0b1010, 0b0010);
     let (index, generation) = (row[0], row[1]);
     studio
-        .select_track(index, generation, false, false)
+        .select_track(index.into(), generation.into(), false, false)
         .unwrap();
     studio.update_snapshot().unwrap();
     assert_eq!(studio.buffers.row_data[4] & 1, 1);
     let selected = studio.buffers.row_data.clone();
     studio.rebuild_snapshot().unwrap();
     assert_eq!(selected, studio.buffers.row_data);
+}
+
+#[test]
+fn checked_numbers_reject_lossy_inputs_before_mutation() {
+    let (mut studio, track) = small_studio();
+    let [i, g] = id_words(track.raw()).map(f64::from);
+    let bytes = encode_doc(studio.workspace.doc()).unwrap();
+    let stamp = studio.workspace.stamp();
+    let caps = studio.edit_capabilities();
+    assert_eq!(abi::checked_u8(255.).unwrap(), u8::MAX);
+    assert!(abi::checked_u8(256.).is_err());
+    assert_eq!(abi::checked_u16(65535.).unwrap(), u16::MAX);
+    assert!(studio.set_edit_capabilities(65536.).is_err());
+    for n in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.,
+        1.9,
+        4_294_967_296.,
+    ] {
+        assert!(studio.set_view_mode(n).is_err());
+        assert!(studio.set_ruler_mode(n).is_err());
+        assert!(studio.set_arrow_step(n, 1).is_err());
+        assert!(
+            studio
+                .set_snap_policy(true, false, false, n, 1., 2.)
+                .is_err()
+        );
+        assert!(studio.set_edit_capabilities(n).is_err());
+        assert!(
+            studio
+                .pointer_down(10., 10., n, false, false, false)
+                .is_err()
+        );
+        assert!(studio.pointer_up(10., 10., n, false, false, false).is_err());
+        assert!(studio.select_track(n, g, false, false).is_err());
+        assert!(studio.toggle_collapsed(i, n).is_err());
+        assert!(studio.move_sibling(n, g, true).is_err());
+        assert!(studio.toggle_track_flag(i, g, n).is_err());
+        assert!(studio.scroll_to_track(i, g, n).is_err());
+        assert!(studio.load_dsbin(&bytes, n).is_err());
+        assert!(studio.buffer_name(n).is_none());
+        assert!(studio.compile_curve_plan(&[], &[], n).is_err());
+        for field in 0..4 {
+            let mut request = [i, g, 0., 0.];
+            request[field] = n;
+            assert!(studio.compile_curve_plan(&request, &[1.], 1.).is_err());
+        }
+    }
+    assert_eq!(studio.workspace.stamp(), stamp);
+    assert_eq!(studio.edit_capabilities(), caps);
+    assert_eq!(studio.captured_button_code(), -1);
+}
+
+#[test]
+fn capture_reports_the_net_transition_of_each_call() {
+    let (mut studio, track) = small_studio();
+    let [i, g] = id_words(track.raw()).map(f64::from);
+    let bytes = encode_doc(studio.workspace.doc()).unwrap();
+    let capture = |s: &WasmStudio| (s.capture_effect_code(), s.captured_button_code());
+    assert_eq!(capture(&studio), (0, -1));
+    for action in ["escape", "select", "flag", "undo", "redo", "load", "up"] {
+        assert!(
+            studio
+                .pointer_down(90., 70., 1., false, false, false)
+                .unwrap()
+        );
+        assert_eq!(capture(&studio), (1, 1));
+        assert!(studio.set_view_mode(1.5).is_err());
+        assert_eq!(capture(&studio), (0, 1));
+        assert!(
+            !studio
+                .pointer_up(90., 70., 0., false, false, false)
+                .unwrap()
+        );
+        assert_eq!(capture(&studio), (0, 1));
+        match action {
+            "escape" => {
+                studio.key_down("Escape", false, false, false).unwrap();
+            }
+            "select" => studio.select_track(i, g, false, false).unwrap(),
+            "flag" => {
+                assert!(studio.toggle_track_flag(i, g, 0.).unwrap());
+            }
+            "undo" => {
+                assert!(studio.undo().unwrap());
+            }
+            "redo" => {
+                assert!(studio.redo().unwrap());
+            }
+            "load" => {
+                assert!(studio.load_dsbin(&bytes, 0.).is_err());
+                assert_eq!(capture(&studio), (0, 1));
+                studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
+            }
+            _ => {
+                studio
+                    .pointer_up(90., 70., 1., false, false, false)
+                    .unwrap();
+            }
+        }
+        assert_eq!(capture(&studio), (2, -1), "{action}");
+        studio.update_snapshot().unwrap();
+        assert_eq!(capture(&studio), (0, -1));
+    }
+    let key = studio.workspace.snapshot().dopesheet_keys[1];
+    studio
+        .pointer_down(key.x_px, key.row_y_px, 0., false, false, false)
+        .unwrap();
+    assert_eq!(capture(&studio), (1, 0));
+    studio
+        .pointer_move(key.x_px + 60., key.row_y_px, false, false, false)
+        .unwrap();
+    studio.set_edit_capabilities(0.).unwrap();
+    assert_eq!(capture(&studio), (2, -1));
+    assert!(studio.workspace.doc().active_preview_stamp().is_none());
+}
+
+#[test]
+fn failed_projections_discard_every_packed_layer_and_recover() {
+    let (mut studio, _) = small_studio();
+    studio.update_snapshot().unwrap();
+    let viewport = studio.workspace.session().viewport;
+    let keys = studio.buffers.key_ids.clone();
+    assert_eq!(keys.len(), 4 * studio.key_ids_stride());
+    for force in [false, true] {
+        studio.workspace.session_mut().viewport.time_spanned = f64::NAN;
+        let result = if force {
+            studio.rebuild_snapshot()
+        } else {
+            studio.update_snapshot()
+        };
+        assert!(result.is_err());
+        assert_eq!(studio.dirty_layers_mask(), 0);
+        assert_eq!(studio.dirty_ranges(), [] as [u32; 0]);
+        assert!(studio.buffers.is_empty());
+        studio.workspace.session_mut().viewport = viewport;
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.dirty_layers_mask(), 63);
+        assert_eq!(studio.buffers.key_ids, keys);
+    }
+}
+
+#[test]
+fn primary_curve_and_commit_summary_follow_the_workspace() {
+    let (mut studio, first) = small_studio();
+    let curve = studio.workspace.doc().curve_track(first).unwrap().clone();
+    let key = curve.dense_to_key()[0];
+    let second = studio
+        .workspace
+        .doc_mut()
+        .add_track(None, TrackKind::Curve(curve))
+        .unwrap();
+    studio.rebuild_snapshot().unwrap();
+    let selection = &mut studio.workspace.session_mut().selection;
+    selection.tracks.push(first);
+    selection.keys.push((second, key));
+    assert_eq!(studio.last_commit_kind_code(), 0);
+    assert_eq!(studio.last_commit_label(), None);
+    assert_eq!(studio.last_commit_total_count(), 0);
+    assert!(studio.simplify_selected_track(0.001).unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .curve_track(first)
+            .unwrap()
+            .times()
+            .len(),
+        4
+    );
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .curve_track(second)
+            .unwrap()
+            .times()
+            .len(),
+        2
+    );
+    assert_eq!(
+        studio.last_commit_label().as_deref(),
+        Some("Simplify curve")
+    );
+    assert!(studio.last_commit_total_count() > 0);
+    assert_eq!(
+        studio.last_commit_total_count(),
+        studio.workspace.last_commit().unwrap().counts.total()
+    );
+    assert!(studio.undo().unwrap());
+    assert_eq!(studio.last_commit_kind_code(), 1);
+    assert!(studio.redo().unwrap());
+    assert_eq!(studio.last_commit_kind_code(), 2);
+}
+
+#[test]
+fn schema_two_preserves_row_coordinates_across_scroll_scale_and_collapse() {
+    let mut studio = WasmStudio::new_studio_demo(900., 180.);
+    assert_eq!(studio.schema_version(), 2);
+    assert_eq!(studio.buffer_name(37.).as_deref(), Some("row_indices"));
+    assert_eq!(studio.buffer_name(38.).as_deref(), Some("row_content_y"));
+    studio.set_view_mode(1.).unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.total_rows(), 7);
+    assert_eq!(studio.content_height_px(), 224.);
+    assert!(studio.max_scroll_y_px() > 0.);
+    let headers = studio.header_rows_revision();
+    let group = studio.workspace.header_rows()[0].track_id;
+    let last = studio
+        .workspace
+        .pane_query()
+        .unwrap()
+        .track_at_row(6)
+        .unwrap();
+    assert!(
+        studio
+            .scroll_to_track(last.index().into(), last.generation().into(), 3.)
+            .unwrap()
+    );
+    assert!(studio.set_row_height_anchored(40., 80.).unwrap());
+    let stats = studio.update_snapshot().unwrap();
+    assert!(studio.header_rows_revision() > headers);
+    assert_eq!(studio.content_height_px(), 280.);
+    assert_eq!(
+        studio.row_indices_len(),
+        stats.rows * studio.row_indices_stride()
+    );
+    assert_eq!(
+        studio.row_content_y_len(),
+        stats.rows * studio.row_content_y_stride()
+    );
+    assert!(studio.buffers.row_indices[0] > 0);
+    for (n, row) in studio.workspace.header_rows().iter().enumerate() {
+        assert_eq!(studio.buffers.row_indices[n], row.row_index);
+        assert_eq!(studio.buffers.row_content_y[n], row.row_index as f32 * 40.);
+        assert_eq!(studio.buffers.rows[n * studio.rows_stride()], row.row_y_px);
+    }
+    assert!(
+        studio
+            .toggle_collapsed(group.index().into(), group.generation().into())
+            .unwrap()
+    );
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.total_rows(), 4);
+}
+
+#[test]
+fn cage_packs_independent_graph_and_sheet_hit_ranges() {
+    let (mut studio, _) = small_studio();
+    let mut snapshot = TimelineViewSnapshot::default();
+    snapshot.retime_cage_px = Some(dopesheet::view::VisibleRetimeCage {
+        x0: 1.,
+        x1: 5.,
+        pivot_x_px: 3.,
+        y_range_px: None,
+        sheet_y_range_px: Some((9., 19.)),
+    });
+    studio
+        .buffers
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
+    assert_eq!(studio.retime_cage_len(), studio.retime_cage_stride());
+    assert_eq!(
+        studio.buffers.retime_cage,
+        [1., 5., 3., 0., 0., 0., 1., 9., 19.]
+    );
+}
+
+#[test]
+fn every_archive_cap_is_checked_before_replacing_the_document() {
+    use dopesheet::model::{Clip, ClipTrack, Marker, MarkerTrack};
+    let (mut studio, track) = small_studio();
+    studio.modifier_track = Some(track);
+    studio.set_modifier_mode(1.).unwrap();
+    let doc = studio.workspace.doc_mut();
+    let range = TickRange::try_new(Tick::ZERO, seconds(1.)).unwrap();
+    let clips = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let clip = Clip::new(
+        range,
+        Tick::ZERO,
+        dopesheet::FrameRate::FPS_24,
+        PayloadId(1),
+    )
+    .unwrap();
+    doc.add_clip(clips, clip).unwrap();
+    let markers = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.add_marker(markers, Marker::new(range, PayloadId(2), "cue".into()))
+        .unwrap();
+    let bytes = encode_doc(studio.workspace.doc()).unwrap();
+    let stamp = studio.workspace.stamp();
+    let load = |s: &mut WasmStudio, [a, b, c, d, e, f, g, h, i]: [f64; 9]| {
+        s.load_dsbin_with_limits(&bytes, a, b, c, d, e, f, g, h, i)
+    };
+    let caps = [f64::from(u32::MAX); 9];
+    for field in 0..9 {
+        let mut limits = caps;
+        limits[field] = 1.9;
+        assert!(load(&mut studio, limits).is_err());
+
+        limits[field] = 0.;
+        assert!(load(&mut studio, limits).is_err(), "field {field}");
+        assert_eq!(studio.workspace.stamp(), stamp);
+    }
+    load(&mut studio, caps).unwrap();
+    assert_ne!(studio.workspace.stamp(), stamp);
 }

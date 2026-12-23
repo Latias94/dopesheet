@@ -1,0 +1,239 @@
+use super::{
+    WasmStudio,
+    abi::{checked_u8, js_error},
+};
+use dopesheet::interaction::{
+    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineInput, TimelineKey,
+};
+use dopesheet::{CaptureEffect, CoreError};
+use wasm_bindgen::prelude::*;
+#[wasm_bindgen]
+impl WasmStudio {
+    /// Button numbers follow `PointerEvent.button`. Middle pans and Alt-primary retains its edit modifiers.
+    pub fn pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: f64,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let pointer_px = point(x, y)?;
+            let mapped = pointer_button(checked_u8(button)?)?;
+            if studio.active_button.is_some() {
+                return Ok(false);
+            }
+            let outcome = studio.dispatch(TimelineInput::PointerDown {
+                button: mapped,
+                pointer_px,
+                modifiers: modifiers(shift, ctrl, alt),
+            })?;
+            Ok(outcome.consumed)
+        })
+    }
+
+    pub fn pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            Ok(studio
+                .dispatch(TimelineInput::PointerMove {
+                    pointer_px: point(x, y)?,
+                    modifiers: modifiers(shift, ctrl, alt),
+                })?
+                .needs_redraw)
+        })
+    }
+
+    pub fn pointer_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: f64,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let mapped = pointer_button(checked_u8(button)?)?;
+            if studio.active_button != Some(mapped) {
+                return Ok(false);
+            }
+            // The session ends capture at the last valid point if pointer-up has no position.
+            Ok(studio
+                .dispatch(TimelineInput::PointerUp {
+                    button: mapped,
+                    pointer_px: (x, y),
+                    modifiers: modifiers(shift, ctrl, alt),
+                })?
+                .needs_redraw)
+        })
+    }
+
+    /// Cancels capture and any document-owned preview, for example after `pointercancel`.
+    pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio.cursor = CursorHint::Default;
+            Ok(studio
+                .dispatch(TimelineInput::KeyDown {
+                    key: TimelineKey::Escape,
+                    modifiers: Modifiers::default(),
+                })?
+                .needs_redraw)
+        })
+    }
+
+    /// Applies CSS-pixel wheel deltas. Ctrl zooms time, Alt zooms graph values and Shift pans time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let input = studio.workspace.session().wheel_input(
+                point(x, y)?,
+                point(dx, dy)?,
+                modifiers(shift, ctrl, alt),
+            );
+            Ok(studio.dispatch(input)?.needs_redraw)
+        })
+    }
+
+    /// Handles a `KeyboardEvent.code`. Hosts may map Command to `ctrl`.
+    pub fn key_down(
+        &mut self,
+        code: &str,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let key = match code {
+                "Escape" => return studio.cancel_interaction(),
+                "KeyZ" => TimelineKey::KeyZ,
+                "KeyY" => TimelineKey::KeyY,
+                _ if ctrl || alt => return Ok(false),
+                "KeyF" if !shift => {
+                    studio.fit_all()?;
+                    return Ok(true);
+                }
+                "KeyF" => TimelineKey::KeyF,
+                "Delete" | "Backspace" => TimelineKey::Delete,
+                "Space" => TimelineKey::Space,
+                "ArrowLeft" => TimelineKey::Left,
+                "ArrowRight" => TimelineKey::Right,
+                "Home" => TimelineKey::Home,
+                "End" => TimelineKey::End,
+                _ => return Ok(false),
+            };
+            Ok(studio
+                .dispatch(TimelineInput::KeyDown {
+                    key,
+                    modifiers: modifiers(shift, ctrl, alt),
+                })?
+                .consumed)
+        })
+    }
+    pub fn cursor(&self) -> String {
+        match self.cursor {
+            CursorHint::Default => "default",
+            CursorHint::Grab => "grab",
+            CursorHint::Grabbing => "grabbing",
+            CursorHint::ResizeEw => "ew-resize",
+            CursorHint::ResizeNs => "ns-resize",
+            CursorHint::Crosshair => "crosshair",
+            CursorHint::Move => "move",
+        }
+        .into()
+    }
+}
+
+#[wasm_bindgen]
+impl WasmStudio {
+    /// Last mutation's net capture effect: unchanged (0), acquire (1), release (2).
+    pub fn capture_effect_code(&self) -> u8 {
+        match self.last_capture {
+            CaptureEffect::Acquire(_) => 1,
+            CaptureEffect::Release(_) => 2,
+            _ => 0,
+        }
+    }
+
+    /// DOM button number, or -1 when no button is captured.
+    pub fn captured_button_code(&self) -> i32 {
+        match self.active_button {
+            None => -1,
+            Some(PointerButton::Primary) => 0,
+            Some(PointerButton::Middle) => 1,
+            Some(PointerButton::Secondary) => 2,
+        }
+    }
+}
+impl WasmStudio {
+    fn dispatch(&mut self, input: TimelineInput) -> Result<InputOutcome, JsValue> {
+        let previous = self.workspace.session().viewport;
+        let result = self
+            .workspace
+            .dispatch_input(input)
+            .map_err(js_error)
+            .and_then(|outcome| {
+                let viewport = self.workspace.session().viewport;
+                if viewport != previous {
+                    viewport.time_max().map_err(js_error)?;
+                }
+                Ok(outcome)
+            });
+        match result {
+            Ok(outcome) => {
+                self.cursor = outcome.cursor;
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.workspace.session_mut().viewport = previous;
+                Err(error)
+            }
+        }
+    }
+}
+fn point(x: f32, y: f32) -> Result<(f32, f32), JsValue> {
+    if x.is_finite() && y.is_finite() {
+        Ok((x, y))
+    } else {
+        Err(js_error(CoreError::NonFiniteOrOutOfDomain(
+            "pointer coordinates or wheel delta",
+        )))
+    }
+}
+
+pub(super) fn pointer_button(button: u8) -> Result<PointerButton, JsValue> {
+    match button {
+        0 => Ok(PointerButton::Primary),
+        1 => Ok(PointerButton::Middle),
+        2 => Ok(PointerButton::Secondary),
+        _ => Err(js_error(CoreError::NonFiniteOrOutOfDomain(
+            "pointer button",
+        ))),
+    }
+}
+
+fn modifiers(shift: bool, ctrl: bool, alt: bool) -> Modifiers {
+    Modifiers {
+        shift,
+        ctrl,
+        alt,
+        command: false,
+    }
+}
