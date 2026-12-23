@@ -336,13 +336,45 @@ impl Marquee {
         }
 
         self.hits.clear();
+        self.collect_hits(geometry, rect);
+        let candidate = &mut self.candidate;
+        if self.intent == SelectionIntent::Replace {
+            candidate.clone_from(&self.hits);
+        } else {
+            candidate.clone_from(&self.baseline);
+            let toggle = self.intent == SelectionIntent::Toggle;
+            merge(&mut candidate.keys, &self.hits.keys, toggle);
+            merge(&mut candidate.clips, &self.hits.clips, toggle);
+            merge(&mut candidate.markers, &self.hits.markers, toggle);
+        }
+        let changed = selection != candidate;
+        if changed {
+            selection.clone_from(candidate);
+        }
+        (rect, changed)
+    }
+
+    fn collect_hits(&mut self, geometry: Geometry<'_>, rect: SelectionRectPx) {
+        let eff_min_x = rect.min_x.max(0.0);
+        let eff_max_x = rect.max_x.min(geometry.viewport.canvas_px.0);
+        if eff_min_x > eff_max_x {
+            return;
+        }
+        let Ok(time_axis) = geometry.viewport.time_axis() else {
+            return;
+        };
+        let intersects = |range| {
+            time_axis
+                .range_x(range)
+                .is_some_and(|(x0, x1)| x0 <= eff_max_x && x1 >= eff_min_x)
+        };
         let geometry = geometry.with_resolved_axis();
         let panes = geometry.viewport.pane_y_ranges();
         let row_axis = panes.dopesheet.map(|pane| geometry.row_axis(pane));
         let (min, max) = tick_bounds(
             geometry.viewport,
-            f64::from(rect.min_x),
-            f64::from(rect.max_x),
+            f64::from(eff_min_x),
+            f64::from(eff_max_x),
         );
         let y_inside = |y: f64| (f64::from(rect.min_y)..=f64::from(rect.max_y)).contains(&y);
         for (row, (track, entry)) in geometry.rows().enumerate() {
@@ -364,7 +396,7 @@ impl Marquee {
                 };
                 let axis = panes.graph.map(|_| geometry.axis(track, None));
                 for key in keys.within(min, max) {
-                    let x = geometry.x(key.tick);
+                    let x = time_axis.tick_to_x(key.tick.into());
                     let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
                         |((pane, axis), value)| {
                             let y = geometry.y(value, axis, pane);
@@ -372,8 +404,9 @@ impl Marquee {
                         },
                     );
                     if key.id != EPHEMERAL_KEY
+                        && time_axis.contains(key.tick.into())
                         && (row_key || graph_key)
-                        && (f64::from(rect.min_x)..=f64::from(rect.max_x)).contains(&x)
+                        && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
                     {
                         self.hits.keys.push((track, key.id));
                     }
@@ -388,10 +421,10 @@ impl Marquee {
                     let Some(marker) = geometry.doc.marker(id) else {
                         continue;
                     };
-                    if geometry.x(marker.range.start()) > f64::from(rect.max_x) {
+                    if marker.range.start() > max {
                         break;
                     }
-                    if geometry.x(marker.range.end()) >= f64::from(rect.min_x) {
+                    if intersects(marker.range) {
                         self.hits.markers.push(id);
                     }
                 }
@@ -401,7 +434,7 @@ impl Marquee {
                 && row_axis
                     .and_then(|axis| axis.clipped_screen_bounds(row))
                     .is_some_and(|(lo, hi)| {
-                        lo <= f64::from(rect.max_y) && hi >= f64::from(rect.min_y)
+                        lo <= f64::from(rect.max_y) && hi > f64::from(rect.min_y)
                     })
             {
                 let first = index.max_end().partition_point(|&end| end < min);
@@ -410,29 +443,14 @@ impl Marquee {
                     else {
                         continue;
                     };
-                    if geometry.x(range.start()) > f64::from(rect.max_x) {
+                    if range.start() > max {
                         break;
                     }
-                    if geometry.x(range.end()) >= f64::from(rect.min_x) {
+                    if intersects(range) {
                         self.hits.clips.push(id);
                     }
                 }
             }
         }
-        let candidate = &mut self.candidate;
-        if self.intent == SelectionIntent::Replace {
-            candidate.clone_from(&self.hits);
-        } else {
-            candidate.clone_from(&self.baseline);
-            let toggle = self.intent == SelectionIntent::Toggle;
-            merge(&mut candidate.keys, &self.hits.keys, toggle);
-            merge(&mut candidate.clips, &self.hits.clips, toggle);
-            merge(&mut candidate.markers, &self.hits.markers, toggle);
-        }
-        let changed = selection != candidate;
-        if changed {
-            selection.clone_from(candidate);
-        }
-        (rect, changed)
     }
 }

@@ -64,7 +64,7 @@ impl crate::interaction::TimelineSession {
         out.clear();
         self.check_document(doc)?;
         self.viewport.validate_for_projection()?;
-        let rows = self.indexed_rows(doc);
+        let rows = self.indexed_rows(doc)?;
         let count = project_rows(doc, &self.viewport, &self.overlay_input(), out, Some(&rows))?;
         Ok(metrics(&self.viewport, count))
     }

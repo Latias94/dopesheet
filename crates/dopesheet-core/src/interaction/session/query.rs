@@ -76,16 +76,8 @@ impl TimelineSession {
     pub fn pane_query<'a>(&'a self, doc: &'a TimelineDoc) -> Result<PaneQuery<'a>> {
         self.check_document(doc)?;
         let axis = self.viewport.row_axis()?;
-        // An unbound session can be queried before its first sync. A live query
-        // keeps the index borrowed, so a different document cannot replace it.
-        let replacing = self.binding.is_none() && !self.rows.borrow().topology.is_current(doc);
-        if replacing && self.rows.try_borrow_mut().is_err() {
-            return Err(crate::CoreError::EditRejected(
-                "pane rows in use by another document",
-            ));
-        }
         Ok(PaneQuery {
-            rows: self.indexed_rows(doc),
+            rows: self.indexed_rows(doc)?,
             doc,
             axis,
         })

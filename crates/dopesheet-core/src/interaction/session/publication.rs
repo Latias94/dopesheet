@@ -56,15 +56,26 @@ impl TimelineSession {
         Ok(())
     }
 
+    /// Drain a capture release queued by synchronization or publication before the next input.
+    pub fn take_pending_capture_release(&mut self) -> CaptureEffect {
+        self.pending_capture_release
+            .take()
+            .map_or(CaptureEffect::NoChange, CaptureEffect::Release)
+    }
+
     /// Cancels a local gesture. An invalidated lease cancellation is a document no-op.
     pub fn cancel_if_active(&mut self, doc: &mut TimelineDoc) -> Result<Option<LeaseEvent>> {
-        Ok(self.cancel_gesture(doc)?.lease_event)
+        Ok(self.cancel_local(doc, true)?.lease_event)
     }
 
     /// Returns the interrupted gesture even when it had no lease. Cancelling a
     /// marquee restores its still-live baseline, including primary selection.
     pub fn cancel_gesture(&mut self, doc: &mut TimelineDoc) -> Result<GestureCancellation> {
-        self.cancel_local(doc, true)
+        let cancelled = self.cancel_local(doc, true)?;
+        if matches!(cancelled.capture, CaptureEffect::Release(_)) {
+            self.pending_capture_release = None;
+        }
+        Ok(cancelled)
     }
 
     /// Restore gesture baselines before any remap. A removed key may still
@@ -123,8 +134,12 @@ impl TimelineSession {
         if prune {
             self.refresh_cage(doc);
         }
+        let capture = CaptureEffect::from_transition(button, self.captured_button());
+        if let CaptureEffect::Release(button) = capture {
+            self.pending_capture_release = Some(button);
+        }
         Ok(GestureCancellation {
-            capture: CaptureEffect::from_transition(button, self.captured_button()),
+            capture,
             gesture,
             lease_event: event,
             selection_changed,

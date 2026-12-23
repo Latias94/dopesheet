@@ -41,12 +41,14 @@ fn capture_reports_only_transitions_including_external_cancellation() {
         view.cancel_gesture(&mut doc).unwrap().capture,
         Release(Middle)
     );
+    assert_eq!(view.take_pending_capture_release(), NoChange);
     view.profile.drag_threshold_px = 0.;
     begin(&mut view, &mut doc, (80., 40.));
     let cancelled = view
         .set_edit_policy(&mut doc, EditPolicy::ReadOnly)
         .unwrap();
     assert_eq!(cancelled.capture, Release(Primary));
+    assert_eq!(view.take_pending_capture_release(), NoChange);
     assert!(matches!(
         cancelled.lease_event,
         Some(LeaseEvent::Cancelled(_))
@@ -392,4 +394,72 @@ fn deleting_mixed_targets_reports_marker_identity_and_restore_categories() {
         .handle_input_uncontrolled(&mut doc, &mut history, undo)
         .unwrap();
     assert!(!empty.has_pending_action() && empty.committed.is_none());
+}
+
+#[test]
+fn pixel_deltas_round_identically_for_picking_panning_and_dragging() {
+    use crate::interaction::geometry::{rounded_delta, shifted_time};
+    let mut doc = setup(718);
+    let (track, _) = add_curve(&mut doc, None, [key(930, 0.)]);
+    let lane = clip_track(&mut doc);
+    clip(&mut doc, lane, 1860, 2790);
+    let mut view = session(1);
+    view.viewport.time_spanned = 4650.;
+    let mut vp = view.viewport;
+    let expected = TickReal::try_from_f64(46.5).unwrap();
+    assert_eq!(vp.x_to_tick_real(4.).unwrap(), expected);
+    assert_eq!(shifted_time(&vp, TickReal::ZERO, 4.), expected);
+    vp.pan_x(4.).unwrap();
+    assert_eq!(vp.time_min, expected);
+    assert_eq!(rounded_delta(expected, TickReal::ZERO), 47);
+    view.profile.drag_threshold_px = 0.;
+    begin(&mut view, &mut doc, (80., 40.));
+    view.handle_input(&mut doc, motion((84., 40.))).unwrap();
+    assert_eq!(times(&doc, track, view.read_view()), [Tick(977)]);
+    view.handle_input(&mut doc, escape()).unwrap();
+    view.handle_input(&mut doc, down((200., 64.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((204., 64.))).unwrap();
+    assert_eq!(
+        view.overlay_input().ripple_ghosts[0].range,
+        range(1907, 2837)
+    );
+}
+
+#[test]
+fn time_axis_preserves_exact_endpoints_near_the_fixed_point_limit() {
+    let mut vp = viewport();
+    vp.time_spanned = 7.;
+    vp.time_min = TickReal(i128::MAX - (7_i128 << 64));
+    let axis = vp.time_axis().unwrap();
+    assert_eq!(axis.x_to_tick_real(0.), Ok(vp.time_min));
+    assert_eq!(axis.x_to_tick_real(400.), Ok(TickReal(i128::MAX)));
+    assert!(axis.contains(axis.x_to_tick_real(400_f64.next_down()).unwrap()));
+    assert!(axis.x_to_tick_real(-1.).unwrap() < axis.min);
+    assert!(axis.x_to_tick_real(401.).is_err());
+}
+
+#[test]
+fn large_offset_graph_pan_does_not_signal_zoom() {
+    let mut doc = setup(719);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.value_min = 1_073_741_823.5;
+    view.viewport.value_max = 1_073_741_824.5;
+    for alt in [false, true] {
+        let wheel = TimelineInput::Wheel {
+            delta_x: 0.,
+            delta_y: 10.,
+            pointer_px: (80., 90.),
+            modifiers: Modifiers {
+                alt,
+                ..Default::default()
+            },
+        };
+        let changes = view.handle_input(&mut doc, wheel).unwrap().changes;
+        assert!(changes.viewport_changed);
+        assert_eq!(changes.zoom_changed, alt);
+    }
 }

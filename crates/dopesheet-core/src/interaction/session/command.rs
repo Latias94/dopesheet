@@ -218,7 +218,7 @@ impl TimelineSession {
             bounds = Some(bounds.map_or((a, b), |(min, max)| (min.min(a), max.max(b))));
         };
         let geometry = self.geometry(doc);
-        let rows = self.indexed_rows(doc);
+        let rows = self.indexed_rows(doc).ok()?;
         let scope_tracks = if scope == FrameScope::Visible {
             crate::interaction::TrackVisibilityScope::FilteredTree
         } else {

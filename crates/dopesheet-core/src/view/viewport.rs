@@ -138,11 +138,31 @@ impl TimeAxis {
         self.tick_to_x(time).clamp(0.0, self.width_px) as f32
     }
 
+    /// Converts a horizontal displacement using the same scale as pixel picking.
+    #[inline]
+    pub fn delta_ticks_f64(self, dx_px: f64) -> f64 {
+        dx_px * self.ticks_per_px
+    }
+
     pub fn x_to_tick_real(self, x_px: f64) -> Result<TickReal> {
         if !x_px.is_finite() {
             return Err(CoreError::NonFiniteOrOutOfDomain("x_px"));
         }
-        let offset = x_px * self.ticks_per_px;
+        if x_px == 0.0 {
+            return Ok(self.min);
+        }
+        if x_px.to_bits() == self.width_px.to_bits() {
+            return Ok(self.max);
+        }
+        let offset = self.delta_ticks_f64(x_px);
+        if 0.0 < x_px && x_px < self.width_px {
+            // Rounding near the right edge may put the offset just beyond Q64.64.
+            let time = Viewport2D::span_delta(offset)
+                .ok()
+                .and_then(|delta| self.min.checked_add(delta))
+                .unwrap_or(self.max);
+            return Ok(time.clamp(self.min, self.max));
+        }
         let delta = Viewport2D::span_delta(offset)?;
         self.min
             .checked_add(delta)
@@ -486,11 +506,11 @@ impl Viewport2D {
 
     /// Pans horizontally by `delta_px` (positive pans viewport right / content left).
     pub fn pan_x(&mut self, delta_px: f32) -> Result<()> {
-        self.validate()?;
+        let axis = self.time_axis()?;
         if !delta_px.is_finite() {
             return Err(CoreError::NonFiniteOrOutOfDomain("pan_x"));
         }
-        let delta_ticks = (f64::from(delta_px) / f64::from(self.canvas_px.0)) * self.time_spanned;
+        let delta_ticks = axis.delta_ticks_f64(f64::from(delta_px));
         let shift = TickReal::try_from_f64(delta_ticks)?;
         let time_min = self
             .time_min
@@ -545,13 +565,29 @@ impl Viewport2D {
         if !delta_px.is_finite() || !graph_height_px.is_finite() || graph_height_px <= 0.0 {
             return Err(CoreError::NonFiniteOrOutOfDomain("pan_y"));
         }
-        let dv =
-            (f64::from(delta_px) / f64::from(graph_height_px)) * (self.value_max - self.value_min);
+        let span = self.value_max - self.value_min;
+        let dv = (f64::from(delta_px) / f64::from(graph_height_px)) * span;
+        let value_min = self.value_min - dv;
         self.set_validated(Self {
-            value_min: self.value_min - dv,
-            value_max: self.value_max - dv,
+            value_min,
+            value_max: value_min + span,
             ..*self
         })
+    }
+
+    /// Detect zoom while allowing for endpoint rounding during vertical pans.
+    pub fn zoom_changed_from(&self, previous: &Self) -> bool {
+        let prev_span = previous.value_max - previous.value_min;
+        let next_span = self.value_max - self.value_min;
+        let endpoint_scale = previous
+            .value_min
+            .abs()
+            .max(previous.value_max.abs())
+            .max(self.value_min.abs())
+            .max(self.value_max.abs())
+            .max(1.0);
+        self.time_spanned.to_bits() != previous.time_spanned.to_bits()
+            || (next_span - prev_span).abs() > 8.0 * f64::EPSILON * endpoint_scale
     }
 
     /// Computes vertical pixel extents inside the canvas below the ruler.

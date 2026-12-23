@@ -251,7 +251,7 @@ impl BeforeInput {
     }
     pub(super) fn finish(
         self,
-        session: &TimelineSession,
+        session: &mut TimelineSession,
         doc: &TimelineDoc,
         out: &mut InputOutcome,
     ) {
@@ -259,14 +259,19 @@ impl BeforeInput {
         session.revisions();
         out.captured_button = session.captured_button();
         // Applying a controlled outcome may finish the same input twice.
-        let effect = super::CaptureEffect::from_transition(self.button, out.captured_button);
+        let pending = session.take_pending_capture_release();
+        let effect = if pending == super::CaptureEffect::NoChange {
+            super::CaptureEffect::from_transition(self.button, out.captured_button)
+        } else {
+            out.captured_button
+                .map_or(pending, super::CaptureEffect::Acquire)
+        };
         if effect != super::CaptureEffect::NoChange {
             out.capture = effect;
+            out.needs_redraw = true;
         }
         let old = self.view.viewport;
         let new = after.viewport;
-        let b = old.value_max - old.value_min;
-        let a = new.value_max - new.value_min;
         out.changes.or_assign(crate::interaction::InputChanges {
             document_changed: self.head != doc.history_head(),
             selection_changed: self.view.selection != after.selection,
@@ -274,8 +279,7 @@ impl BeforeInput {
             playback_changed: self.state != session.playback.state
                 || self.loop_mode != session.playback.loop_mode,
             viewport_changed: old != new,
-            zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
-                || (a - b).abs() > 1e-12 * a.abs().max(b.abs()).max(1.0),
+            zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: self.view.visibility != after.visibility
                 || (session.track_filter.selected_only && self.view.selection != after.selection),

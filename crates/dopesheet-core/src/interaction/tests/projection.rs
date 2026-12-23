@@ -1338,6 +1338,26 @@ fn clipped_crossfade_carries_full_phase_direction_and_local_offset() {
         assert_eq!(edge.envelope, envelope);
         assert_eq!(edge.visible_offset, Tick((start - 50).max(0)));
     }
+    let mut edge = out.crossfades[0];
+    let start = 1_i64 << 53;
+    edge.visible_start_local = TickReal::ZERO;
+    edge.visible_end_local = real(start + 1);
+    edge.envelope.phase.start = Tick(start);
+    edge.envelope.phase.duration = Tick(1);
+    for (fraction, expected) in [
+        (0., 0.),
+        (1., 1.),
+        (1.5, 1.),
+        (f64::NAN, 0.),
+        (f64::INFINITY, 0.),
+    ] {
+        assert_eq!(
+            edge.weight_for_clip(a, fraction).to_bits(),
+            f64::to_bits(expected)
+        );
+    }
+    edge.envelope.phase.start = Tick(start / 2);
+    assert_eq!(edge.weight_for_clip(a, 0.5).to_bits(), 0.5_f64.to_bits());
 }
 
 #[test]
@@ -1596,4 +1616,119 @@ fn retained_layer_revisions_row_ranges_and_metadata_contracts() {
     let vis65 = out.clips.iter().find(|c| c.clip_id == c65).unwrap();
     assert_eq!(vis65.media_segment_len, 64);
     assert!(vis65.media_segments_truncated);
+}
+
+#[test]
+fn sheet_cage_tracks_layout_and_equal_bounds_selection_changes() {
+    let mut doc = setup(625);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    add_curve(&mut doc, Some(group), [key(60, 0.)]);
+    let [a, b] = [(); 2].map(|()| {
+        let (track, ids) = add_curve(&mut doc, None, [key(80, 0.), key(140, 1.)]);
+        doc.set_track_properties(
+            track,
+            TrackProperties {
+                name: "pose".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ids.map(|id| (track, id))
+    });
+    let mut view = session(1);
+    view.retime_cage_enabled = true;
+    view.selection.keys.extend(a);
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    for step in 0..4 {
+        let before = out.retime_cage_px.unwrap().sheet_y_range_px.unwrap();
+        let rev = out.layer_revisions.overlay;
+        let mut receipt = None;
+        match step {
+            0 => view.collapsed_tracks.push(group),
+            1 => {
+                let delta = EditDelta::new(
+                    &doc,
+                    vec![EditOp::MoveTrack {
+                        track: b[0].0,
+                        parent: None,
+                        insert_before: Some(a[0].0),
+                    }],
+                );
+                receipt = Some(
+                    doc.apply_owned(delta)
+                        .unwrap()
+                        .into_inner()
+                        .unwrap()
+                        .receipt,
+                );
+                view.sync_document(&mut doc).unwrap();
+            }
+            2 => view.track_filter.name_query = "pose".into(),
+            _ => view.selection.keys = b.to_vec(),
+        }
+        let update = update_view_snapshot_with_changes(
+            &mut doc,
+            &view,
+            &mut out,
+            receipt.iter().map(|r| r.change_scope()),
+        )
+        .unwrap();
+        assert!(!update.full_rebuild && update.layers.overlay);
+        assert!(update.damage.contains(&Damage::Overlay));
+        assert!(out.layer_revisions.overlay > rev);
+        assert_ne!(
+            out.retime_cage_px.unwrap().sheet_y_range_px.unwrap(),
+            before
+        );
+        assert_reference(&mut doc, &view, &out);
+    }
+}
+
+#[test]
+fn equal_control_totals_still_rebase_dense_track_ranges() {
+    let mut doc = setup(626);
+    let [a, b] = [(); 2].map(|()| {
+        let keys = core::array::from_fn::<_, 101, _>(|i| {
+            let mut point = key(i as i64, 0.);
+            point.tangent.interpolation = Interpolation::CubicBezier;
+            point
+        });
+        let (track, ids) = add_curve(&mut doc, None, keys);
+        (track, ids[50])
+    });
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.canvas_px.0 = 32.;
+    view.viewport.time_spanned = 100.;
+    view.selection.keys.push(a);
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let storage = out.layer_revisions.storage;
+    assert_eq!((out.graph_keys.len(), out.tangent_handles.len()), (1, 2));
+    view.selection.keys[0] = b;
+    let layers = check_projection(&mut doc, &view, &mut out);
+    assert!(!layers.curves);
+    assert_eq!((out.graph_keys.len(), out.tangent_handles.len()), (1, 2));
+    assert_eq!(out.graph_keys[0].track_id, b.0);
+    assert!(out.layer_revisions.storage > storage);
+    assert!(out.damage().contains(&Damage::StorageRebased));
+}
+
+#[test]
+fn zero_sheet_height_invalidates_retained_storage() {
+    let mut doc = setup(627);
+    add_curve(&mut doc, None, [key(80, 0.)]);
+    let mut view = session(1);
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.dopesheet_keys.len(), 1);
+    let storage = out.layer_revisions.storage;
+    view.viewport.canvas_px.1 = view.viewport.layout.ruler_height_px;
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.dopesheet_keys.len(), 0);
+    assert!(out.layer_revisions.storage > storage);
+    assert!(out.damage().contains(&Damage::StorageRebased));
 }

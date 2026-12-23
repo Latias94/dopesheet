@@ -48,7 +48,7 @@ impl TimelineSession {
                 }
             }
         }
-        self.refresh_rows(doc);
+        self.try_refresh_rows(doc)?;
         let mut profile = self.profile;
         if let Some(previous) = prior {
             profile.snap_policy.drag_direction = pointer.0.total_cmp(&previous.0);
@@ -267,7 +267,7 @@ impl TimelineSession {
         config: SnapConfig,
     ) -> Result<crate::eval::EvalInterval> {
         let candidate = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
-        self.refresh_rows(doc);
+        self.try_refresh_rows(doc)?;
         let rows = self.rows.borrow();
         let result = self.snap.snap_time_with_policy_and_filter(
             &config,

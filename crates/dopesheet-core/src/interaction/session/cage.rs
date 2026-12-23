@@ -9,7 +9,7 @@ impl TimelineSession {
             logical.times = None;
             logical.values.clear();
             if self.retime_cage_enabled && self.selection.keys.len() >= 2 {
-                let rows = self.indexed_rows(doc);
+                let rows = self.indexed_rows(doc).ok();
                 logical.keys.clear();
                 logical.keys.extend_from_slice(&self.selection.keys);
                 logical.keys.sort_unstable();
@@ -19,12 +19,17 @@ impl TimelineSession {
                 let mut max = Tick::MIN;
                 for i in 0..logical.keys.len() {
                     let (track, key) = logical.keys[i];
-                    if !rows.expanded.is_visible_curve(track)
-                        || rows
-                            .topology
-                            .get(track)
-                            .is_none_or(|node| node.effective_locked)
-                    {
+                    let eligible = if let Some(rows) = &rows {
+                        rows.expanded.is_visible_curve(track)
+                            && rows
+                                .topology
+                                .get(track)
+                                .is_some_and(|node| !node.effective_locked)
+                    } else {
+                        super::editable(doc, track)
+                            && self.geometry(doc).rows().any(|(id, _)| id == track)
+                    };
+                    if !eligible {
                         continue;
                     }
                     let Ok(curve) = doc.curve_track(track) else {

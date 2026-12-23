@@ -263,6 +263,11 @@ fn header_rows_revision_and_metrics_across_modes_and_reload() {
         })
         .unwrap();
         assert!(ws.update_snapshot().unwrap().0.rows);
+        assert!(
+            ws.snapshot()
+                .damage()
+                .contains(&crate::ProjectionDamage::Rows)
+        );
         assert_eq!(ws.header_rows()[0].selected, selected);
         assert!(ws.header_rows_revision() > rev && ws.layer_revisions().rows > layers.rows);
         rev = ws.header_rows_revision();
@@ -270,6 +275,11 @@ fn header_rows_revision_and_metrics_across_modes_and_reload() {
     let layers = ws.layer_revisions();
     assert!(ws.scroll_to_track(last, ScrollAlignment::Nearest).unwrap());
     assert!(ws.update_snapshot().unwrap().0.rows);
+    assert!(
+        ws.snapshot()
+            .damage()
+            .contains(&crate::ProjectionDamage::Rows)
+    );
     assert!(ws.layer_revisions().static_content > layers.static_content);
     assert!(ws.layer_revisions().non_playhead > layers.non_playhead);
     assert!(ws.header_rows_revision() > rev);
@@ -525,5 +535,126 @@ fn graph_pan_with_one_ulp_of_span_drift_is_not_zoom() {
     assert_eq!((vp.value_max - vp.value_min).to_bits(), 1_f64.to_bits() - 1);
     assert!(
         out.changes.viewport_changed && !out.changes.zoom_changed && !out.changes.scroll_changed
+    );
+}
+
+#[test]
+fn graph_pan_at_large_offsets_preserves_host_zoom_state() {
+    let mut ws = DopesheetWorkspace::new(
+        DocId(43),
+        Viewport2D {
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            value_min: 1_073_741_823.5,
+            value_max: 1_073_741_824.5,
+            ..viewport()
+        },
+    );
+    for alt in [false, true] {
+        let out = ws
+            .dispatch_input(TimelineInput::Wheel {
+                delta_x: 0.,
+                delta_y: 10.,
+                pointer_px: (90., 90.),
+                modifiers: Modifiers {
+                    alt,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert!(out.changes.viewport_changed);
+        assert_eq!(out.changes.zoom_changed, alt);
+    }
+}
+
+#[test]
+fn unoriginated_publications_restore_linked_marquee_baselines() {
+    let (mut host, [a, b, _], track, [key, ..]) = host_fixture();
+    link(&mut host, [a, b], PaneLinkPolicy::SELECTION);
+    for step in 0..4 {
+        host.dispatch_input(a, down(170.)).unwrap();
+        host.dispatch_input(a, motion(230.)).unwrap();
+        assert!(host.pane(b).unwrap().session().selection.is_empty());
+        let receipt = match step {
+            0 => {
+                let delta = EditDelta::new(
+                    host.doc(),
+                    vec![EditOp::SetTrackProperties {
+                        track,
+                        properties: crate::model::TrackProperties {
+                            name: "renamed".into(),
+                            ..Default::default()
+                        },
+                    }],
+                );
+                host.apply_edit(&delta, "Rename")
+            }
+            1 => host.undo(),
+            2 => host.redo(),
+            _ => host.jump_history(host.stamp(), 0),
+        };
+        assert!(receipt.unwrap().is_some());
+        assert_all_panes(&host, track, key);
+    }
+}
+
+#[test]
+fn peer_publication_delivers_one_release_on_tick_pointer_up_or_poll() {
+    use CaptureEffect::{Acquire, NoChange, Release};
+    let primary = PointerButton::Primary;
+    let tick = TimelineInput::TickDt(TickReal::ZERO);
+    for step in 0..4 {
+        let (mut host, [a, b, _], _, _) = host_fixture();
+        assert_eq!(
+            host.dispatch_input(a, down(170.)).unwrap().capture,
+            Acquire(primary)
+        );
+        host.dispatch_input(b, down(90.)).unwrap();
+        let published = host.dispatch_input(b, up(75.)).unwrap();
+        assert!(published.changes.document_changed);
+        host.update_snapshot(a).unwrap();
+        match step {
+            0 | 1 => {
+                let event = if step == 0 { tick } else { up(170.) };
+                let out = host.dispatch_input(a, event).unwrap();
+                assert_eq!(out.capture, Release(primary));
+                assert!(out.needs_redraw);
+            }
+            2 => assert_eq!(host.take_pending_capture_release(a), Release(primary)),
+            _ => assert_eq!(
+                host.dispatch_input(a, down(170.)).unwrap().capture,
+                Acquire(primary)
+            ),
+        }
+        assert_eq!(
+            host.editor(a).unwrap().take_pending_capture_release(),
+            NoChange
+        );
+        assert_eq!(host.dispatch_input(a, tick).unwrap().capture, NoChange);
+    }
+}
+
+#[test]
+fn workspace_can_drain_release_after_snapshot_sync() {
+    let (doc, track, _) = fixture();
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    assert_eq!(
+        ws.dispatch_input(down(90.)).unwrap().capture,
+        CaptureEffect::Acquire(PointerButton::Primary)
+    );
+    ws.doc_mut().remove_track(track).unwrap();
+    ws.update_snapshot().unwrap();
+    assert_eq!(
+        ws.take_pending_capture_release(),
+        CaptureEffect::Release(PointerButton::Primary)
+    );
+    assert_eq!(
+        ws.editor().take_pending_capture_release(),
+        CaptureEffect::NoChange
+    );
+    assert_eq!(
+        ws.dispatch_input(up(90.)).unwrap().capture,
+        CaptureEffect::NoChange
     );
 }

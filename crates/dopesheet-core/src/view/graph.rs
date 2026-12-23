@@ -251,7 +251,8 @@ pub(super) fn restyle(
     axis: YProjection,
     out: &mut TimelineViewSnapshot,
     selection: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut storage_rebased = false;
     out.graph_keys.clear();
     out.scratch_handles.clear();
     core::mem::swap(&mut out.tangent_handles, &mut out.scratch_handles);
@@ -303,6 +304,7 @@ pub(super) fn restyle(
         let counts = &mut out.scratch_curve_ranges[i].sizes;
         counts[4] = out.graph_keys.len() - keys;
         counts[5] = out.tangent_handles.len() - handles;
+        storage_rebased |= counts[4] != sizes[4] || counts[5] != sizes[5];
         if out.tangent_handles[handles..]
             != out.scratch_handles[handle_start..handle_start + sizes[5]]
             || (dense && counts[4] != sizes[4])
@@ -311,7 +313,7 @@ pub(super) fn restyle(
         }
         handle_start += sizes[5];
     }
-    Ok(())
+    Ok(storage_rebased)
 }
 
 fn normalization_range(

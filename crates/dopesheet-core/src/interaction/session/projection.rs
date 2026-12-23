@@ -112,6 +112,7 @@ impl TimelineSession {
         if let ReadView::Preview(lease) = self.read_view() {
             doc.validate_lease(lease)?;
         }
+        self.try_refresh_rows(doc)?;
         Ok(self.hit_test(doc, point_px))
     }
 
@@ -122,14 +123,13 @@ impl TimelineSession {
             overlay.retime_cage = None;
         }
         let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), overlay);
-        self.refresh_rows(doc);
-        oracle.rows = Some(&self.rows);
+        oracle.rows = self.try_refresh_rows(doc).ok().map(|()| &self.rows);
         oracle.playhead_hit_mode = self.profile.playhead_hit_mode;
         oracle.radii = self.hit_radii;
         oracle
     }
 
-    pub(super) fn refresh_rows(&self, doc: &TimelineDoc) {
+    pub(super) fn try_refresh_rows(&self, doc: &TimelineDoc) -> Result<()> {
         let data = if self.track_filter.animated_only || self.track_filter.selected_only {
             doc.revisions().data
         } else {
@@ -139,25 +139,28 @@ impl TimelineSession {
         let current = self.rows.borrow();
         if !current.topology.is_current(doc) || current.source != Some(source) {
             drop(current);
-            let mut rows = self.rows.borrow_mut();
+            let mut rows = self.rows.try_borrow_mut().map_err(|_| {
+                crate::CoreError::EditRejected("pane rows in use by another document")
+            })?;
             rows.rebuild(doc, &self.overlay_input());
             rows.source = Some(source);
         }
+        Ok(())
     }
-    pub(crate) fn indexed_rows(&self, doc: &TimelineDoc) -> core::cell::Ref<'_, PaneRows> {
-        self.refresh_rows(doc);
-        self.rows.borrow()
+
+    pub(crate) fn indexed_rows(&self, doc: &TimelineDoc) -> Result<core::cell::Ref<'_, PaneRows>> {
+        self.try_refresh_rows(doc)?;
+        Ok(self.rows.borrow())
     }
 
     pub(super) fn geometry<'a>(&'a self, doc: &'a TimelineDoc) -> Geometry<'a> {
-        self.refresh_rows(doc);
         Geometry::new(
             doc,
             &self.viewport,
             self.read_view(),
             TrackVisibility {
                 raw: self.overlay_input().track_visibility(),
-                cache: Some(&self.rows),
+                cache: self.try_refresh_rows(doc).ok().map(|()| &self.rows),
             },
         )
     }

@@ -649,13 +649,11 @@ impl RowAxis {
             ScrollAlignment::Bottom => row_bottom - pane_h,
             ScrollAlignment::Center => f64::midpoint(row_top, row_bottom) - pane_h * 0.5,
             ScrollAlignment::Nearest => {
-                if row_top < self.scroll_y {
-                    row_top
-                } else if row_bottom > self.scroll_y + pane_h {
-                    row_bottom - pane_h
-                } else {
-                    self.scroll_y
-                }
+                // Between the two edge alignments, either the whole row is
+                // visible or an oversized row already covers the entire pane.
+                let bottom_aligned = row_bottom - pane_h;
+                self.scroll_y
+                    .clamp(row_top.min(bottom_aligned), row_top.max(bottom_aligned))
             }
         };
         target.clamp(0.0, max_scroll) as f32

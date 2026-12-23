@@ -381,3 +381,70 @@ fn selection_bounds_retain_the_far_edge_across_more_than_i64_ticks() {
         Tick(i64::MIN + 35)
     );
 }
+
+#[test]
+fn marquee_keeps_the_raw_overlay_but_clips_hits_to_both_canvas_edges() {
+    let mut doc = setup(631);
+    let (curve, [_, left, right, _]) = add_curve(
+        &mut doc,
+        None,
+        [key(20, 0.), key(110, 0.), key(490, 0.), key(580, 0.)],
+    );
+    let lane = clip_track(&mut doc);
+    let markers = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let [_, first, last, _] = [(10, 30), (90, 120), (480, 510), (550, 590)].map(|(a, b)| {
+        let id = clip(&mut doc, lane, a, b);
+        let cue = doc
+            .add_marker(
+                markers,
+                Marker::new(range(a, b), PayloadId(0), "cue".into()),
+            )
+            .unwrap();
+        (id, cue)
+    });
+    let mut view = session(1);
+    view.viewport.time_min = real(100);
+    view.profile.marquee_targets |= crate::interaction::MarqueeTargetMask::MARKERS;
+    for (x, key, (clip, marker)) in [(-120., left, first), (520., right, last)] {
+        view.handle_input(&mut doc, down((200., 31.), Modifiers::default()))
+            .unwrap();
+        view.handle_input(&mut doc, motion((x, 102.))).unwrap();
+        let rect = view.overlay_input().selection_rect.unwrap();
+        assert_eq!((rect.min_x, rect.max_x), (x.min(200.), x.max(200.)));
+        assert_eq!(view.selection.keys, [(curve, key)]);
+        assert_eq!(view.selection.clips, [clip]);
+        assert_eq!(view.selection.markers, [marker]);
+        view.handle_input(&mut doc, up((x, 102.))).unwrap();
+    }
+}
+
+#[test]
+fn marquee_excludes_the_row_above_a_shared_or_split_boundary() {
+    use crate::view::{ViewMode, YAxisMode};
+    let mut doc = setup(632);
+    let [a, b] = [(); 2].map(|()| clip_track(&mut doc));
+    clip(&mut doc, a, 80, 130);
+    let lower = clip(&mut doc, b, 80, 130);
+    for end_y in [52., 70.] {
+        let mut view = session(1);
+        view.handle_input(&mut doc, down((50., 52.), Modifiers::default()))
+            .unwrap();
+        view.handle_input(&mut doc, motion((150., end_y))).unwrap();
+        assert_eq!(view.selection.clips, [lower]);
+    }
+    let mut view = session(2);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.canvas_px.1 = 100.;
+    let split = view.viewport.pane_y_ranges().graph.unwrap().0;
+    view.handle_input(&mut doc, down((50., split), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((150., split + 10.)))
+        .unwrap();
+    assert!(view.overlay_input().selection_rect.is_some());
+    assert_eq!(view.selection.clips, [] as [ClipId; 0]);
+}

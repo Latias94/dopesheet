@@ -309,7 +309,33 @@ impl TimelineSession {
                 })
                 .collect();
         }
-        let rows = self.indexed_rows(doc);
+        let Ok(rows) = self.indexed_rows(doc) else {
+            // A live query owns the index. Preserve document order even when a
+            // group summary includes descendants hidden by a collapsed row.
+            let visible = self.overlay_input().track_visibility();
+            let mut keys = Vec::new();
+            for row in super::TrackVisibility::default().rows(doc) {
+                let track = row.id;
+                let TrackKind::Curve(curve) = row.entry.kind() else {
+                    continue;
+                };
+                if self.selection.keys.iter().any(|&(id, _)| id == track)
+                    && editable(doc, track)
+                    && (visible.rows(doc).any(|r| r.id == track)
+                        || matches!(scope, SelectionScope::GroupSummary(group)
+                        if visible.summary_rows(doc, group).any(|r| r.id == track)))
+                {
+                    keys.extend(
+                        self.selection
+                            .keys
+                            .iter()
+                            .copied()
+                            .filter(|&(id, key)| id == track && curve.dense_index(key).is_some()),
+                    );
+                }
+            }
+            return keys;
+        };
         let summary = match scope {
             SelectionScope::GroupSummary(group) => rows
                 .topology

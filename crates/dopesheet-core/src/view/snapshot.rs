@@ -414,9 +414,21 @@ impl VisibleCrossfade {
     /// Sample the normalized weight `[0.0, 1.0]` of `clip` at a fraction along the visible
     /// crossfade span using exact fixed-point overlap-local coordinates.
     pub fn weight_for_clip(&self, clip: ClipId, fraction: f64) -> f64 {
-        let span = self.visible_end_local.diff_f64(self.visible_start_local);
-        let elapsed = TickReal::try_from_f64(span * fraction).unwrap_or(TickReal(i128::MAX));
-        let local = TickReal(self.visible_start_local.0.saturating_add(elapsed.0));
+        let local = if !fraction.is_finite() || fraction <= 0.0 {
+            self.visible_start_local
+        } else if fraction >= 1.0 {
+            self.visible_end_local
+        } else {
+            let delta = TickReal(
+                self.visible_end_local
+                    .0
+                    .saturating_sub(self.visible_start_local.0),
+            );
+            delta
+                .checked_mul_f64(fraction)
+                .and_then(|offset| self.visible_start_local.checked_add(offset))
+                .unwrap_or(self.visible_end_local)
+        };
         let rising = self.envelope.evaluate_rising_weight(local);
         if self.envelope.rising_clip == clip {
             rising
@@ -547,6 +559,24 @@ pub struct TimelineViewSnapshot {
 impl TimelineViewSnapshot {
     pub fn damage(&self) -> &[ProjectionDamage] {
         &self.damage
+    }
+
+    /// Record independent header damage after the host updates graph-only rows.
+    /// Pass the layers returned by the current projection to avoid double counting.
+    pub fn mark_rows_updated(&mut self, layers: &mut UpdatedLayers) {
+        if !self.damage.contains(&ProjectionDamage::Rows) {
+            self.damage.push(ProjectionDamage::Rows);
+        }
+        if !layers.rows {
+            LayerRevisions::inc(&mut self.layer_revisions.rows);
+            if !(layers.geometry || layers.curves || layers.ruler) {
+                LayerRevisions::inc(&mut self.layer_revisions.static_content);
+                if !layers.overlay {
+                    LayerRevisions::inc(&mut self.layer_revisions.non_playhead);
+                }
+            }
+            layers.rows = true;
+        }
     }
 
     /// O(1) index ranges into the flat dopesheet primitive buffers for `visible_rows[visible_row_index]`.
@@ -845,7 +875,7 @@ fn update<'c>(
         });
     let mut flags = Invalidation::default();
     let mut full = previous.is_none();
-    let rows = session.indexed_rows(doc);
+    let rows = session.indexed_rows(doc)?;
     if let Some(((id, stamp_before), (_, old))) = previous {
         let x = old.viewport.time_min != vp.time_min
             || old.viewport.time_spanned.to_bits() != vp.time_spanned.to_bits()
@@ -1016,6 +1046,10 @@ fn update<'c>(
             curves: flags.clear_graph || (graph && (flags.curves || flags.layout)) || dirty_graph,
             playhead: flags.playhead,
             overlay: flags.overlay
+                || (sheet
+                    && (flags.layout || flags.selection)
+                    && (out.retime_cage_px.is_some()
+                        || session.overlay_input().retime_cage.is_some()))
                 || (graph
                     && (flags.curves || flags.layout || dirty_graph)
                     && session.overlay_input().retime_cage.is_some())
@@ -1245,6 +1279,12 @@ fn render(
     }
     let redraw_sheet = full || flags.geometry || flags.layout;
     if redraw_sheet {
+        let had_sheet_storage = !snapshot.row_sizes.is_empty()
+            || !snapshot.dopesheet_keys.is_empty()
+            || !snapshot.summary_keys.is_empty()
+            || !snapshot.density_spans.is_empty()
+            || !snapshot.clips.is_empty()
+            || !snapshot.markers.is_empty();
         snapshot.row_sizes.clear();
         snapshot.row_offsets.clear();
         snapshot.dopesheet_keys.clear();
@@ -1254,7 +1294,7 @@ fn render(
         snapshot.clip_media_segments.clear();
         snapshot.crossfades.clear();
         snapshot.markers.clear();
-        if sheet {
+        if sheet || had_sheet_storage {
             storage_rebased = true;
         }
     }
@@ -1318,10 +1358,7 @@ fn render(
         && flags.graph_styles
         && let Some(axis) = axis
     {
-        let before_controls = (snapshot.graph_keys.len(), snapshot.tangent_handles.len());
-        super::graph::restyle(doc, input, axis, snapshot, flags.selection)?;
-        storage_rebased |=
-            before_controls != (snapshot.graph_keys.len(), snapshot.tangent_handles.len());
+        storage_rebased |= super::graph::restyle(doc, input, axis, snapshot, flags.selection)?;
     }
     if layers.overlay {
         snapshot.snap_guides_px.clear();

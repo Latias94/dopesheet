@@ -280,7 +280,7 @@ impl CurveDrag {
             }
             CurveAction::Tangent { side } => Transform::Tangent {
                 side,
-                dt: dx / self.viewport.px_per_tick(),
+                dt: self.viewport.time_axis()?.delta_ticks_f64(dx),
                 dv: dy,
             },
             CurveAction::Cage {

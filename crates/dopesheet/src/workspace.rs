@@ -296,6 +296,11 @@ impl DopesheetWorkspace {
         self.editor().set_edit_policy(policy)
     }
 
+    /// Drain a pending release before the next input event.
+    pub fn take_pending_capture_release(&mut self) -> crate::CaptureEffect {
+        self.session_mut().take_pending_capture_release()
+    }
+
     pub fn cancel_gesture(&mut self) -> Result<GestureCancellation> {
         self.editor().cancel_gesture()
     }
@@ -960,6 +965,11 @@ impl TimelineEditor<'_> {
     pub fn set_edit_policy(&mut self, policy: EditPolicy) -> Result<GestureCancellation> {
         let (host, id) = self.parts_mut();
         host.set_edit_policy(id, policy)
+    }
+
+    /// Drain a pending release before the next input event.
+    pub fn take_pending_capture_release(&mut self) -> crate::CaptureEffect {
+        self.session_mut().take_pending_capture_release()
     }
 
     pub fn cancel_gesture(&mut self) -> Result<GestureCancellation> {

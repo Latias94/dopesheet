@@ -346,7 +346,10 @@ pub(super) fn round_tick(position: TickReal) -> Tick {
 /// Moves a fixed-point anchor by a pixel delta. An offset wider than Q64.64 can
 /// still reach a representable timestamp when the starting point is on the other side of zero.
 pub(super) fn shifted_time(viewport: &Viewport2D, anchor: TickReal, dx: f64) -> TickReal {
-    let ticks = dx / viewport.px_per_tick();
+    let Ok(axis) = viewport.time_axis() else {
+        return anchor;
+    };
+    let ticks = axis.delta_ticks_f64(dx);
     if let Ok(offset) = TickReal::try_from_f64(ticks) {
         TickReal(anchor.0.saturating_add(offset.0))
     } else if let Ok(half) = TickReal::try_from_f64(ticks * 0.5) {

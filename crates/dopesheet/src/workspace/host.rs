@@ -94,6 +94,11 @@ impl TimelinePaneView {
         &mut self.session
     }
 
+    /// Drain a release queued by a publication or an early document sync.
+    pub fn take_pending_capture_release(&mut self) -> CaptureEffect {
+        self.session.take_pending_capture_release()
+    }
+
     pub const fn snapshot(&self) -> &TimelineViewSnapshot {
         &self.snapshot
     }
@@ -144,7 +149,7 @@ struct InputState {
 }
 
 impl InputState {
-    fn finish(self, host: &MultiViewHost, id: SessionId, out: &mut InputOutcome) {
+    fn finish(self, host: &mut MultiViewHost, id: SessionId, out: &mut InputOutcome) {
         let session = &host.panes[&id].session;
         let after = session.revisions();
         let before = self.revisions;
@@ -157,8 +162,6 @@ impl InputState {
         }
         let old = self.before_viewport;
         let new = session.viewport;
-        let old_span = old.value_max - old.value_min;
-        let new_span = new.value_max - new.value_min;
         out.changes.or_assign(InputChanges {
             document_changed: self.stamp != host.stamp(),
             selection_changed: before.selection != after.selection,
@@ -166,9 +169,7 @@ impl InputState {
             playback_changed: self.playback.state != playback.state
                 || self.playback.loop_mode != playback.loop_mode,
             viewport_changed: old != new,
-            zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
-                || (new_span - old_span).abs()
-                    > 1e-12 * new_span.abs().max(old_span.abs()).max(1.0),
+            zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: before.visibility != after.visibility
                 || (session.track_filter.selected_only && before.selection != after.selection),
@@ -177,7 +178,12 @@ impl InputState {
         });
         out.captured_button = session.captured_button();
         // A controlled release can be finalized again when its proposal is applied.
-        let effect = CaptureEffect::from_transition(self.before_button, out.captured_button);
+        let pending = host.take_pending_capture_release(id);
+        let effect = if pending == CaptureEffect::NoChange {
+            CaptureEffect::from_transition(self.before_button, out.captured_button)
+        } else {
+            out.captured_button.map_or(pending, CaptureEffect::Acquire)
+        };
         if effect != CaptureEffect::NoChange {
             out.capture = effect;
         }
@@ -626,8 +632,15 @@ impl MultiViewHost {
         if receipts.is_empty() {
             return Ok(());
         }
-        for pane in self.panes.values_mut() {
-            pane.session.cancel_for_publication(&mut self.doc)?;
+        let mut restored = Vec::new();
+        for (&id, pane) in &mut self.panes {
+            if pane
+                .session
+                .cancel_for_publication(&mut self.doc)?
+                .selection_changed
+            {
+                restored.push(id);
+            }
         }
         for (&id, pane) in &mut self.panes {
             // Core's reconcile_publication calls sync_document, which clamps scroll
@@ -644,6 +657,11 @@ impl MultiViewHost {
         }
         if let Some(origin) = origin {
             self.sync_links(origin)?;
+        }
+        for id in restored {
+            if origin != Some(id) {
+                self.sync_known_fields(id, PaneLinkPolicy::SELECTION);
+            }
         }
         Ok(())
     }
@@ -800,6 +818,14 @@ impl MultiViewHost {
         };
         let delta = delta_from_commit_proposal(doc, &proposal)?;
         self.publish_edit(Some(id), &delta, CommitKind::Breakdown, "Breakdown tween")
+    }
+
+    /// Drain a pending release once. A closed pane has no pending capture.
+    pub fn take_pending_capture_release(&mut self, id: SessionId) -> CaptureEffect {
+        self.panes.get_mut(&id).map_or(
+            CaptureEffect::NoChange,
+            TimelinePaneView::take_pending_capture_release,
+        )
     }
 
     pub fn cancel_gesture(&mut self, id: SessionId) -> Result<GestureCancellation> {
@@ -1130,23 +1156,8 @@ impl MultiViewHost {
                     row.selected = selected;
                 }
             }
-            if changed && !layers.rows {
-                // Core already advanced aggregate counters for any other dirty layers.
-                let rev = &mut pane.snapshot.layer_revisions;
-                rev.rows = rev.rows.checked_add(1).expect("row revision exhausted");
-                if !(layers.geometry || layers.curves || layers.ruler) {
-                    rev.static_content = rev
-                        .static_content
-                        .checked_add(1)
-                        .expect("static revision exhausted");
-                    if !layers.overlay {
-                        rev.non_playhead = rev
-                            .non_playhead
-                            .checked_add(1)
-                            .expect("content revision exhausted");
-                    }
-                }
-                layers.rows = true;
+            if changed {
+                pane.snapshot.mark_rows_updated(&mut layers);
             }
         }
         if layers.rows {
@@ -1251,16 +1262,25 @@ impl MultiViewHost {
     }
 
     fn sync_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) -> Result<()> {
+        if !self.panes.contains_key(&origin) {
+            return Err(MISSING_PANE);
+        }
+        self.sync_known_fields(origin, fields);
+        Ok(())
+    }
+
+    // Publication has already committed. Propagation among existing panes cannot fail.
+    fn sync_known_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) {
         use PaneLinkPolicy as Link;
-        let source = self.pane(origin).ok_or(MISSING_PANE)?;
+        let source = &self.panes[&origin];
         let Some((group, policy)) = source.links else {
-            return Ok(());
+            return;
         };
         let session = &source.session;
         let mut baseline = source.link_state;
         let changed = baseline.observe(session, policy & fields);
         if changed == Link::empty() {
-            return Ok(());
+            return;
         }
         let viewport = session.viewport;
         let playhead = session.playback.playhead;
@@ -1275,10 +1295,7 @@ impl MultiViewHost {
             .contains(Link::FILTER)
             .then(|| session.track_filter.clone());
 
-        self.link_rev = self
-            .link_rev
-            .checked_add(1)
-            .ok_or(CoreError::ArithmeticOverflow)?;
+        self.link_rev = self.link_rev.saturating_add(1);
         let stamp = (origin, self.link_rev);
         for (&id, pane) in &mut self.panes {
             let Some((target, accept)) = pane.links else {
@@ -1348,10 +1365,10 @@ impl MultiViewHost {
                 pane.link_state.observe(session, accepted);
             }
         }
-        let source = self.panes.get_mut(&origin).ok_or(MISSING_PANE)?;
-        source.last_link = Some(stamp);
-        source.link_state = baseline;
-        Ok(())
+        if let Some(source) = self.panes.get_mut(&origin) {
+            source.last_link = Some(stamp);
+            source.link_state = baseline;
+        }
     }
 
     pub fn copy_selection_from(&self, id: SessionId) -> Result<crate::interaction::KeyClipboard> {

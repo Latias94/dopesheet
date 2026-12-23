@@ -218,12 +218,49 @@ fn preferences_round_trip_without_document_handles_and_report_policy_cancellatio
 fn concurrent_pane_queries_cannot_replace_a_borrowed_index() {
     let mut doc = setup(727);
     let track = clip_track(&mut doc);
-    let other = setup(728);
-    let view = session(1);
+    let mut other = setup(728);
+    let (curve, [a, b, _]) = add_curve(&mut other, None, [key(80, 0.), key(130, 1.), key(200, 0.)]);
+    let mut view = session(1);
+    view.retime_cage_enabled = true;
+    view.selection.keys.extend([(curve, a), (curve, b)]);
     let first = view.pane_query(&doc).unwrap();
     assert_eq!(view.pane_query(&doc).unwrap().track_at_row(0), Some(track));
-    assert!(view.pane_query(&other).is_err());
+    let conflict = crate::CoreError::EditRejected("pane rows in use by another document");
+    assert_eq!(view.pane_query(&other).unwrap_err(), conflict);
+    assert_eq!(
+        view.hit_test_point(&other, (200., 40.)).unwrap_err(),
+        conflict
+    );
+    assert_eq!(
+        view.project_track_rows(&other, &mut Vec::new())
+            .unwrap_err(),
+        conflict
+    );
+    assert!(
+        matches!(view.hit_test(&other, (200., 40.)), crate::interaction::HitTarget::Key { track, .. } if track == curve)
+    );
+    assert_eq!(
+        view.curve_selection(&other, crate::interaction::SelectionScope::VisibleEditable),
+        [(curve, a), (curve, b)]
+    );
     assert_eq!(first.track_at_row(0), Some(track));
     drop(first);
-    assert_eq!(view.pane_query(&other).unwrap().row_count(), 0);
+    assert_eq!(view.pane_query(&other).unwrap().row_count(), 1);
+}
+
+#[test]
+fn nearest_is_stable_when_a_row_covers_the_pane() {
+    let mut doc = setup(729);
+    let tracks = [(); 3].map(|()| clip_track(&mut doc));
+    let mut view = session(1);
+    view.viewport.layout.row_height_px = 100.;
+    view.viewport.canvas_px.1 = view.viewport.layout.ruler_height_px + 60.;
+    for (start, expected) in [(100., 100.), (120., 120.), (90., 100.), (155., 140.)] {
+        view.viewport.scroll_y_px = start;
+        for _ in 0..2 {
+            view.scroll_to_track(&doc, tracks[1], ScrollAlignment::Nearest)
+                .unwrap();
+            assert_eq!(view.viewport.scroll_y_px.to_bits(), f32::to_bits(expected));
+        }
+    }
 }
