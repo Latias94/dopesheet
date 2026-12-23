@@ -1,42 +1,32 @@
 use super::{
     ArrowStepMode, BeforeInput, Caps, CommitKind, CoreError, EditDelta, EditOp, EditPlan,
-    FrameKeyBehavior, HistoryCommand, InputOutcome, Modifiers, PendingAction, PlanResult,
-    PlayState, Result, Tick, TickReal, TimelineCommand, TimelineDoc, TimelineInput, TimelineKey,
-    TimelineSession, TrackKind, Vec, editable,
+    FrameKeyBehavior, GestureKind, HistoryCommand, InputOutcome, Modifiers, PendingAction,
+    PlanResult, PlayState, Result, SelectionScope, SelectionSet, Tick, TickReal, TimelineCommand,
+    TimelineDoc, TimelineInput, TimelineKey, TimelineSession, TrackKind, Vec, editable,
 };
+use crate::interaction::{ClipboardCommand, MarqueeTargetMask, ops};
 
 impl TimelineSession {
-    pub(super) fn key_down(
-        &mut self,
-        doc: &TimelineDoc,
+    pub(super) fn resolve_key(
+        &self,
         key: TimelineKey,
         modifiers: Modifiers,
-        outcome: &mut InputOutcome,
-    ) -> Result<()> {
-        use TimelineCommand as Cmd;
-        let cmd = match key {
-            TimelineKey::KeyZ | TimelineKey::KeyY if modifiers.toggle() && !modifiers.alt => {
-                if key == TimelineKey::KeyY || modifiers.shift {
-                    Cmd::Redo
-                } else {
-                    Cmd::Undo
+    ) -> Option<TimelineCommand> {
+        let cmd = self.key_map.resolve(key, modifiers)?;
+        if key == TimelineKey::KeyF
+            && !modifiers.alt
+            && !modifiers.toggle()
+            && self.frame_key_behavior == FrameKeyBehavior::SelectionOrAllThenShiftAll
+        {
+            match (modifiers.shift, cmd) {
+                (false, TimelineCommand::FrameAll) => {
+                    return Some(TimelineCommand::FrameSelectionOrAll);
                 }
+                (true, TimelineCommand::FrameSelection) => return Some(TimelineCommand::FrameAll),
+                _ => {}
             }
-            TimelineKey::KeyZ | TimelineKey::KeyY => return Ok(()),
-            TimelineKey::Space => Cmd::TogglePlayback,
-            TimelineKey::Left => Cmd::StepBackward,
-            TimelineKey::Right => Cmd::StepForward,
-            TimelineKey::Home => Cmd::SeekStart,
-            TimelineKey::End => Cmd::SeekEnd,
-            TimelineKey::KeyF => match (self.frame_key_behavior, modifiers.shift) {
-                (FrameKeyBehavior::AllThenShiftSelection, true) => Cmd::FrameSelection,
-                (FrameKeyBehavior::SelectionOrAllThenShiftAll, false) => Cmd::FrameSelectionOrAll,
-                _ => Cmd::FrameAll,
-            },
-            TimelineKey::Delete => Cmd::DeleteSelection,
-            TimelineKey::Escape => Cmd::Cancel,
-        };
-        self.command(doc, cmd, outcome)
+        }
+        Some(cmd)
     }
 
     pub fn execute_command(
@@ -45,21 +35,28 @@ impl TimelineSession {
         cmd: TimelineCommand,
     ) -> PlanResult<InputOutcome> {
         if cmd == TimelineCommand::Cancel {
-            return self.handle_input(
-                doc,
-                TimelineInput::KeyDown {
-                    key: TimelineKey::Escape,
-                    modifiers: Modifiers::default(),
-                },
-            );
+            return self.handle_input(doc, TimelineInput::WindowBlur);
         }
         let before = BeforeInput::capture(self, doc);
         let mut out = InputOutcome {
             lease_event: self.sync_document(doc)?,
             ..Default::default()
         };
+        if cmd == TimelineCommand::ToggleRetimeCage
+            && self.retime_cage_enabled
+            && self.active_gesture() == Some(GestureKind::RetimeCage)
+        {
+            out.lease_event = self.cancel_if_active(doc)?;
+        }
         if self.gesture.is_none() {
+            let rows = self.row_versions();
             self.command(doc, cmd, &mut out)?;
+            if self.track_filter.selected_only
+                && rows != self.row_versions()
+                && self.viewport.validate().is_ok()
+            {
+                self.reconcile_viewport(doc)?;
+            }
         }
         self.refresh_cage(doc);
         before.finish(self, doc, &mut out);
@@ -72,13 +69,126 @@ impl TimelineSession {
         doc: &TimelineDoc,
         cmd: TimelineCommand,
         outcome: &mut InputOutcome,
-    ) -> Result<()> {
+    ) -> PlanResult<()> {
         use TimelineCommand::{
-            Cancel, DeleteSelection, FrameAll, FrameSelection, FrameSelectionOrAll, FrameVisible,
-            SeekEnd, SeekStart, StepBackward, StepForward, ToggleLoop, TogglePlayback,
+            Cancel, ClearSelection, CopySelection, DeleteSelection, DuplicateSelection, FrameAll,
+            FrameSelection, FrameSelectionOrAll, FrameVisible, JumpNextKey, JumpPrevKey, NudgeLeft,
+            NudgeRight, PasteAtPlayhead, SeekEnd, SeekStart, SelectAll, SplitAtPlayhead,
+            StepBackward, StepForward, ToggleLoop, TogglePlayback, ToggleRetimeCage, ZoomIn,
+            ZoomOut,
         };
         match cmd {
             Cancel => return Ok(()),
+            SelectAll | ClearSelection => {
+                if !self.capabilities.contains(Caps::SELECTION) {
+                    return Ok(());
+                }
+                if cmd == SelectAll {
+                    let selected = self.visible_selection(doc);
+                    if self.selection != selected {
+                        *self.selection = selected;
+                    }
+                } else {
+                    self.selection.update(SelectionSet::clear);
+                }
+            }
+            CopySelection | PasteAtPlayhead => {
+                if !self.capabilities.contains(Caps::CLIPBOARD) {
+                    return Ok(());
+                }
+                let request = if cmd == CopySelection {
+                    if self.selection.is_empty() {
+                        return Ok(());
+                    }
+                    ClipboardCommand::Copy
+                } else {
+                    if !self.capabilities.contains(Caps::KEY_EDIT) {
+                        return Ok(());
+                    }
+                    ClipboardCommand::PasteAtPlayhead
+                };
+                outcome.pending_action = Some(PendingAction::Clipboard(request));
+            }
+            DuplicateSelection => {
+                if !self.capabilities.contains(Caps::KEY_EDIT | Caps::CLIPBOARD) {
+                    return Ok(());
+                }
+                let selected = self.editable_keys(doc);
+                if selected.keys.is_empty() {
+                    return Ok(());
+                }
+                let offset = self.nudge_step(doc, true)?;
+                if offset <= Tick::ZERO {
+                    return Ok(());
+                }
+                outcome.pending_action =
+                    ops::plan_duplicate_keys(doc, &selected, offset, self.key_collision_policy)?
+                        .into_inner()
+                        .map(|delta| PendingAction::Timeline {
+                            plan: timeline_plan(delta),
+                            kind: CommitKind::Inserted,
+                            label: "Duplicate keys",
+                        });
+            }
+            ToggleRetimeCage => self.retime_cage_enabled = !self.retime_cage_enabled,
+            SplitAtPlayhead => {
+                if !self.capabilities.contains(Caps::CLIP_EDIT) {
+                    return Ok(());
+                }
+                let cut = self.playback.playhead.floor_tick();
+                let clips: Vec<_> = self
+                    .selection
+                    .clips
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        doc.clip_owner(id).is_some_and(|track| editable(doc, track))
+                            && doc.clip(id).is_some_and(|clip| {
+                                clip.start < cut && clip.range().is_ok_and(|r| cut < r.end())
+                            })
+                    })
+                    .collect();
+                if clips.is_empty() {
+                    return Ok(());
+                }
+                outcome.pending_action =
+                    crate::nle::plan_split_selection(doc, &clips, cut, self.profile.nle_options)?
+                        .into_inner()
+                        .map(|plan| PendingAction::Timeline {
+                            plan,
+                            kind: CommitKind::Edited,
+                            label: "Split clips",
+                        });
+            }
+            ZoomIn | ZoomOut => {
+                let axis = self.viewport.time_axis()?;
+                let anchor = if axis.contains(self.playback.playhead) {
+                    axis.visible_x(self.playback.playhead)
+                } else {
+                    self.viewport.canvas_px.0 * 0.5
+                };
+                self.viewport.zoom_x_at(
+                    anchor,
+                    if cmd == ZoomIn { 1.25 } else { 0.8 },
+                    1.0,
+                    i64::MAX as f64,
+                )?;
+            }
+            NudgeLeft | NudgeRight => {
+                if !self
+                    .capabilities
+                    .intersects(Caps::KEY_EDIT | Caps::MARKER_EDIT)
+                {
+                    return Ok(());
+                }
+                outcome.pending_action =
+                    self.nudge_plan(doc, cmd == NudgeRight)?
+                        .map(|plan| PendingAction::Timeline {
+                            plan,
+                            kind: CommitKind::Moved,
+                            label: "Nudge selection",
+                        });
+            }
             TimelineCommand::Undo | TimelineCommand::Redo => {
                 if !self.capabilities.contains(Caps::HISTORY) {
                     return Ok(());
@@ -123,6 +233,10 @@ impl TimelineSession {
                     });
             }
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
+            JumpPrevKey | JumpNextKey => {
+                let target = self.adjacent_key(doc, cmd == JumpNextKey);
+                outcome.playback_interval = Some(self.playback.seek(target));
+            }
             TogglePlayback => self.playback.toggle(),
             ToggleLoop => self.set_loop_enabled(!self.loop_enabled()),
             StepBackward | StepForward => {
@@ -166,20 +280,108 @@ impl TimelineSession {
                 let tempo = &doc.timebase().tempo_map;
                 tempo.beat_to_tick_real(tempo.tick_real_to_beat(now)? + direction as f64)?
             }
-            ArrowStepMode::NextKey => {
-                let geometry = self.geometry(doc);
-                geometry
-                    .rows()
-                    .flat_map(|(id, entry)| geometry.graph_keys(id, entry).iter())
-                    .map(|key| TickReal::from_tick(key.tick))
-                    .filter(|&time| if forward { time > now } else { time < now })
-                    .min_by_key(|&time| time.diff_signed_u128(now).1)
-                    .unwrap_or(now)
-            }
+            ArrowStepMode::NextKey => self.adjacent_key(doc, forward),
         };
         Ok(self.playback.seek(target))
     }
 
+    fn adjacent_key(&self, doc: &TimelineDoc, forward: bool) -> TickReal {
+        let now = self.playback.playhead;
+        let geometry = self.geometry(doc);
+        geometry
+            .rows()
+            .filter_map(|(id, entry)| geometry.graph_keys(id, entry).adjacent(now, forward))
+            .map(TickReal::from_tick)
+            .min_by_key(|&time| time.diff_signed_u128(now).1)
+            .unwrap_or(now)
+    }
+
+    fn visible_selection(&self, doc: &TimelineDoc) -> SelectionSet {
+        let mask = self.profile.marquee_targets;
+        let geometry = self.geometry(doc);
+        let mut selected = SelectionSet::default();
+        for (track, entry) in geometry.rows() {
+            match entry.kind() {
+                TrackKind::Clip(c) if mask.contains(MarqueeTargetMask::CLIPS) => {
+                    selected.clips.extend_from_slice(c.clips());
+                }
+                TrackKind::Marker(m) if mask.contains(MarqueeTargetMask::MARKERS) => {
+                    selected.markers.extend_from_slice(m.markers());
+                }
+                _ if mask.contains(MarqueeTargetMask::KEYS) => selected
+                    .keys
+                    .extend(geometry.keys(track, entry).iter().map(|k| (track, k.id))),
+                _ => {}
+            }
+        }
+        selected
+    }
+
+    fn editable_keys(&self, doc: &TimelineDoc) -> SelectionSet {
+        SelectionSet {
+            keys: self.selected_keys_in(doc, SelectionScope::VisibleEditable, true),
+            ..Default::default()
+        }
+    }
+
+    fn nudge_step(&self, doc: &TimelineDoc, forward: bool) -> Result<Tick> {
+        let base = doc.timebase();
+        let direction = if forward { 1 } else { -1 };
+        let now = self.playback.playhead;
+        match self.profile.arrow_step_mode {
+            ArrowStepMode::Frame => base
+                .frame_rate
+                .frame_to_tick(direction, base.ticks_per_second),
+            ArrowStepMode::Tick(t) if t <= Tick::ZERO => {
+                Err(CoreError::NonFiniteOrOutOfDomain("arrow step"))
+            }
+            ArrowStepMode::Tick(t) => Ok(Tick(t.0 * direction)),
+            ArrowStepMode::Beat | ArrowStepMode::NextKey => {
+                let target = if self.profile.arrow_step_mode == ArrowStepMode::Beat {
+                    let tempo = &base.tempo_map;
+                    tempo.beat_to_tick_real(tempo.tick_real_to_beat(now)? + direction as f64)?
+                } else {
+                    self.adjacent_key(doc, forward)
+                };
+                target
+                    .floor_tick()
+                    .checked_sub(now.floor_tick())
+                    .ok_or(CoreError::ArithmeticOverflow)
+            }
+        }
+    }
+
+    fn nudge_plan(&self, doc: &TimelineDoc, forward: bool) -> Result<Option<EditPlan>> {
+        let offset = self.nudge_step(doc, forward)?;
+        if offset == Tick::ZERO {
+            return Ok(None);
+        }
+        let mut delta = if self.capabilities.contains(Caps::KEY_EDIT) {
+            ops::nudge_keys(doc, &self.editable_keys(doc), offset)?
+        } else {
+            EditDelta::new(doc, Vec::new())
+        };
+        if self.capabilities.contains(Caps::MARKER_EDIT) {
+            for &id in &self.selection.markers {
+                let Some(track) = doc.marker_owner(id).filter(|&t| editable(doc, t)) else {
+                    continue;
+                };
+                let mut marker = doc
+                    .marker(id)
+                    .ok_or(CoreError::InvalidHandle("marker"))?
+                    .clone();
+                marker.range = marker
+                    .range
+                    .checked_add(offset)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                delta
+                    .forward_ops
+                    .push(EditOp::ReplaceMarker { track, id, marker });
+                delta.dirty_tracks.push(track);
+            }
+        }
+        Ok((!delta.forward_ops.is_empty()).then(|| timeline_plan(delta)))
+    }
     /// Frames non-hidden content, including collapsed and filtered-out rows.
     pub fn frame_all(&mut self, doc: &TimelineDoc) -> Result<bool> {
         self.frame_bounds(doc, self.content_bounds(doc, FrameScope::All))
@@ -330,14 +532,19 @@ impl TimelineSession {
             return None;
         }
         let mut delta = EditDelta::new(doc, ops);
-        affected.sort_unstable();
-        delta.dirty_tracks.clone_from(&affected);
-        Some(EditPlan {
-            stamp: delta.stamp,
-            delta,
-            splits: Vec::new(),
-            affected_tracks: affected,
-        })
+        delta.dirty_tracks = affected;
+        Some(timeline_plan(delta))
+    }
+}
+
+fn timeline_plan(mut delta: EditDelta) -> EditPlan {
+    delta.dirty_tracks.sort_unstable();
+    delta.dirty_tracks.dedup();
+    EditPlan {
+        stamp: delta.stamp,
+        affected_tracks: delta.dirty_tracks.clone(),
+        delta,
+        splits: Vec::new(),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]

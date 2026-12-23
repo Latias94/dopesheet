@@ -29,6 +29,8 @@ pub enum PointerButton {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimelineKey {
     Escape,
     Delete,
@@ -40,6 +42,21 @@ pub enum TimelineKey {
     KeyF,
     KeyZ,
     KeyY,
+    KeyA,
+    KeyC,
+    KeyV,
+    KeyD,
+    KeyR,
+    KeyK,
+    KeyS,
+    BracketLeft,
+    BracketRight,
+    Comma,
+    Period,
+    Plus,
+    Minus,
+    Zero,
+    Backspace,
 }
 
 /// Positions and wheel deltas use logical pixels in the viewport's canvas coordinates.
@@ -115,10 +132,18 @@ pub enum HistoryCommand {
     Redo,
 }
 
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardCommand {
+    Copy,
+    PasteAtPlayhead,
+}
+
 /// A controlled event requests at most one publication.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum PendingAction {
+    Clipboard(ClipboardCommand),
     Curve {
         proposal: CommitProposal,
         kind: CommitKind,
@@ -195,7 +220,7 @@ impl InputOutcome {
                 HistoryCommand::Undo => CommitKind::Undo,
                 HistoryCommand::Redo => CommitKind::Redo,
             }),
-            None => None,
+            Some(PendingAction::Clipboard(_)) | None => None,
         }
     }
 
@@ -257,6 +282,7 @@ pub struct GestureCancellation {
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EditPolicy {
     #[default]
     Editable,
@@ -265,6 +291,7 @@ pub enum EditPolicy {
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ShiftClickBehavior {
     #[default]
     Extend,
@@ -273,6 +300,7 @@ pub enum ShiftClickBehavior {
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FrameKeyBehavior {
     #[default]
     AllThenShiftSelection,
@@ -305,7 +333,18 @@ use crate::transaction::{EditDelta, EditOp};
 macro_rules! mask {
     ($name:ident, $($flag:ident = $bit:expr),+) => {
         #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize))]
         pub struct $name(u16);
+        #[cfg(feature = "serde")]
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self,D::Error> {
+                let bits = u16::deserialize(deserializer)?;
+                if bits & !(0 $(| Self::$flag.0)+) != 0 {
+                    return Err(serde::de::Error::custom("unknown mask bits"));
+                }
+                Ok(Self(bits))
+            }
+        }
         impl $name {
             $(pub const $flag: Self = Self(1 << $bit);)+
             pub const fn empty() -> Self { Self(0) }
@@ -467,6 +506,7 @@ impl From<EditPolicy> for EditCapabilities {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PlayheadHitMode {
     #[default]
     GlobalPriority,
@@ -474,6 +514,7 @@ pub enum PlayheadHitMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ArrowStepMode {
     #[default]
     Frame,
@@ -483,6 +524,7 @@ pub enum ArrowStepMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SnapTrackScope {
     #[default]
     FilteredTree,
@@ -491,6 +533,7 @@ pub enum SnapTrackScope {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DragModifier {
     #[default]
     None,
@@ -511,7 +554,8 @@ impl DragModifier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InteractionProfile {
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InteractionProfile<P = SnapPolicy<'static>> {
     pub drag_threshold_px: f32,
     pub playhead_hit_mode: PlayheadHitMode,
     pub arrow_step_mode: ArrowStepMode,
@@ -519,7 +563,7 @@ pub struct InteractionProfile {
     pub wheel_pan_px_per_line: f32,
     pub marquee_targets: MarqueeTargetMask,
     pub snap_scope: SnapTrackScope,
-    pub snap_policy: SnapPolicy<'static>,
+    pub snap_policy: P,
     pub nle_options: NleEditOptions,
     pub shift_axis_lock: bool,
     pub disable_snap: DragModifier,
@@ -561,8 +605,12 @@ impl InteractionProfile {
         config
     }
 
-    pub(super) fn policy(self, config: &SnapConfig) -> SnapPolicy<'static> {
-        let mut policy = self.snap_policy;
+    pub(super) fn policy<'a>(
+        self,
+        config: &SnapConfig,
+        overrides: &'a super::snap::SnapOverrides,
+    ) -> SnapPolicy<'a> {
+        let mut policy = overrides.resolve(self.snap_policy);
         if policy.hysteresis == SnapPolicy::default().hysteresis {
             policy.hysteresis = SnapPolicy::from_config(config).hysteresis;
         }
@@ -571,6 +619,8 @@ impl InteractionProfile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimelineCommand {
     Cancel,
     DeleteSelection,
@@ -586,6 +636,19 @@ pub enum TimelineCommand {
     ToggleLoop,
     Undo,
     Redo,
+    SelectAll,
+    ClearSelection,
+    CopySelection,
+    PasteAtPlayhead,
+    DuplicateSelection,
+    ToggleRetimeCage,
+    SplitAtPlayhead,
+    JumpPrevKey,
+    JumpNextKey,
+    ZoomIn,
+    ZoomOut,
+    NudgeLeft,
+    NudgeRight,
 }
 
 impl From<SnapTrackScope> for super::TrackVisibilityScope<'_> {
@@ -611,6 +674,27 @@ impl InteractionProfile {
             )
         } else {
             pointer
+        }
+    }
+}
+
+impl<P> InteractionProfile<P> {
+    pub(super) fn map_policy<Q>(self, map: impl FnOnce(P) -> Q) -> InteractionProfile<Q> {
+        InteractionProfile {
+            snap_policy: map(self.snap_policy),
+            drag_threshold_px: self.drag_threshold_px,
+            playhead_hit_mode: self.playhead_hit_mode,
+            arrow_step_mode: self.arrow_step_mode,
+            wheel_zoom_sensitivity: self.wheel_zoom_sensitivity,
+            wheel_pan_px_per_line: self.wheel_pan_px_per_line,
+            marquee_targets: self.marquee_targets,
+            snap_scope: self.snap_scope,
+            nle_options: self.nle_options,
+            shift_axis_lock: self.shift_axis_lock,
+            disable_snap: self.disable_snap,
+            invert_snap: self.invert_snap,
+            fine_drag: self.fine_drag,
+            fine_drag_scale: self.fine_drag_scale,
         }
     }
 }

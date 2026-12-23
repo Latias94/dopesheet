@@ -251,6 +251,36 @@ impl TrackKeys<'_> {
         self.points(0..len)
     }
 
+    /// Search sorted projections without scanning every key on each transport step.
+    pub fn adjacent(self, now: TickReal, forward: bool) -> Option<Tick> {
+        let times = match self {
+            Self::Curve(curve) => curve.times(),
+            Self::Timed(times, _) => times,
+            Self::Survivors(curve) => curve.samples().times(),
+            Self::Preview(_) => {
+                return self
+                    .iter()
+                    .map(|key| key.tick)
+                    .filter(|&t| {
+                        if forward {
+                            TickReal::from_tick(t) > now
+                        } else {
+                            TickReal::from_tick(t) < now
+                        }
+                    })
+                    .min_by_key(|&t| TickReal::from_tick(t).diff_signed_u128(now).1);
+            }
+        };
+        let index = if forward {
+            times.partition_point(|&t| TickReal::from_tick(t) <= now)
+        } else {
+            times
+                .partition_point(|&t| TickReal::from_tick(t) < now)
+                .checked_sub(1)?
+        };
+        times.get(index).copied()
+    }
+
     pub fn within(self, min: Tick, max: Tick) -> impl Iterator<Item = KeyPoint> {
         let times = match self {
             Self::Curve(curve) => curve.times(),

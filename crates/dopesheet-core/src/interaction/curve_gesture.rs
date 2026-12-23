@@ -183,10 +183,11 @@ impl CurveDrag {
         config: &SnapConfig,
         playhead: TickReal,
         profile: InteractionProfile,
+        overrides: &super::snap::SnapOverrides,
         modifiers: Modifiers,
         visibility: &VisibilityQuery<'_>,
     ) -> Result<Option<SnapGuide>> {
-        let policy = profile.policy(config);
+        let policy = profile.policy(config, overrides);
         let mut pointer = profile.drag_point(self.origin, pointer, modifiers);
         if self.graph.is_some()
             && profile.shift_axis_lock

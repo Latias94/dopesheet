@@ -242,14 +242,36 @@ fn split(
     cut: Tick,
     edit_options: NleEditOptions,
 ) -> PlanResult<Draft<'_>> {
-    let mut draft = Draft::new(doc, edit_options);
-    let clip = draft.clip(id)?;
+    let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
     if !spans(clip, cut)? {
         return Err(ConstraintBlocker::MinClipDuration.into());
     }
 
+    split_many(doc, &[id], cut, edit_options)
+}
+
+/// Reserve right-hand clip and link IDs once across all selected cuts.
+pub(crate) fn plan_split_selection(
+    doc: &TimelineDoc,
+    ids: &[ClipId],
+    cut: Tick,
+    options: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    if let [id] = ids {
+        return plan_split_with_options(doc, *id, cut, options);
+    }
+    split_many(doc, ids, cut, options)?.plan(0)
+}
+
+fn split_many<'a>(
+    doc: &'a TimelineDoc,
+    ids: &[ClipId],
+    cut: Tick,
+    options: NleEditOptions,
+) -> PlanResult<Draft<'a>> {
+    let mut draft = Draft::new(doc, options);
     let mut groups = RightGroups::new();
-    for member in with_linked(doc, [id])? {
+    for member in with_linked(doc, ids.iter().copied())? {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
             let owner = owner_of(doc, member)?;

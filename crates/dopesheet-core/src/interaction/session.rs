@@ -94,6 +94,8 @@ pub struct TimelineSession {
     pub frame_key_behavior: FrameKeyBehavior,
     /// Input bindings and gesture policy, including the distance before preview activation.
     pub profile: InteractionProfile,
+    pub key_map: super::KeyMap,
+    snap_overrides: super::snap::SnapOverrides,
     capabilities: Caps,
     remembered_loop: Option<TickRange>,
     rows: RefCell<PaneRows>,
@@ -177,6 +179,8 @@ impl TimelineSession {
             shift_click_behavior: ShiftClickBehavior::default(),
             frame_key_behavior: FrameKeyBehavior::default(),
             profile: InteractionProfile::default(),
+            key_map: super::KeyMap::default(),
+            snap_overrides: super::snap::SnapOverrides::default(),
             capabilities: Caps::full(),
             remembered_loop: None,
             rows: RefCell::default(),

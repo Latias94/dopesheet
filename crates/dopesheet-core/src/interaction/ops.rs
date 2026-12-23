@@ -290,6 +290,49 @@ pub fn plan_duplicate_keys(
     )
 }
 
+/// Move the leading edge first so adjacent selected keys can occupy vacated ticks.
+pub(super) fn nudge_keys(
+    doc: &TimelineDoc,
+    selection: &SelectionSet,
+    offset: Tick,
+) -> Result<EditDelta> {
+    let mut delta = EditDelta::new(doc, Vec::new());
+    for (track, indices) in selected_indices(doc, selection)? {
+        doc.ensure_track_editable(track)?;
+        let view = key_track(doc, track)?;
+        let (times, ids) = view.layout();
+        let mut changes = Vec::new();
+        let first = delta.forward_ops.len();
+        for &i in &indices {
+            let tick = times[i]
+                .checked_add(offset)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            if let Ok(j) = times.binary_search(&tick)
+                && indices.binary_search(&j).is_err()
+            {
+                return Err(coincident());
+            }
+            let sample = view.at(i).at_tick(tick);
+            if let KeySample::Curve(key) = sample {
+                changes.push((ids[i], key));
+            } else {
+                delta.forward_ops.push(sample.edit_op(track, Some(ids[i])));
+            }
+        }
+        if changes.is_empty() {
+            if offset > Tick::ZERO {
+                delta.forward_ops[first..].reverse();
+            }
+        } else {
+            delta
+                .forward_ops
+                .push(EditOp::UpdateCurveKeys { track, changes });
+        }
+        delta.dirty_tracks.push(track);
+    }
+    Ok(delta)
+}
+
 /// Mirrors selected keys. Time reflection moves interpolation from the preceding selected key
 /// onto the reflected key. Scalar knots are right-continuous after reflection, including at the
 /// pivot, where the original left limit becomes the exact value. A preceding constant span

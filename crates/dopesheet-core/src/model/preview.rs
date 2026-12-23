@@ -26,6 +26,7 @@ pub use super::ReadView;
 use alloc::boxed::Box;
 pub use multi::{PreviewDiscreteTrack, PreviewQuatTrack, TimedPreviewKey};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum KeyCollisionPolicy {
     /// Prefer a moved key over the key originally at the destination. Later keys break ties.
     #[default]

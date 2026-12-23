@@ -317,7 +317,7 @@ impl TimelineSession {
         self.selected_keys_in(doc, scope, sheet)
     }
 
-    fn selected_keys_in(
+    pub(super) fn selected_keys_in(
         &self,
         doc: &TimelineDoc,
         scope: SelectionScope,

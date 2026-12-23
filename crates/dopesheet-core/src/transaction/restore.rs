@@ -57,6 +57,22 @@ pub(super) struct StatePatch {
 }
 
 impl StatePatch {
+    // A placement edit can replace the clip index and transitions together.
+    // Adjacent full swaps of exactly the same storage cancel the intermediate
+    // state. Track arena swaps have partial ownership and must stay ordered.
+    fn same_storage(&self, next: &Self) -> bool {
+        matches!((&self.tracks, &next.tracks), (Tracks::Entries(a), Tracks::Entries(b))
+            if a.iter().map(|e| e.0).eq(b.iter().map(|e| e.0)))
+            && self.roots.is_some() == next.roots.is_some()
+            && self.layer_order.is_some() == next.layer_order.is_some()
+            && self.clips.is_some() == next.clips.is_some()
+            && self.markers.is_some() == next.markers.is_some()
+            && self.transitions.is_some() == next.transitions.is_some()
+            && self.links.is_some() == next.links.is_some()
+            && self.channels.is_some() == next.channels.is_some()
+            && self.timebase.is_some() == next.timebase.is_some()
+    }
+
     pub fn from_track_entries(entries: Vec<(TrackId, TrackEntry)>) -> Self {
         Self {
             tracks: Tracks::Entries(entries),
@@ -249,7 +265,7 @@ impl QuatPoint {
     fn exchange(&mut self, track: &mut crate::model::QuatTrack, id: KeyId) {
         let i = track.dense_index(id).expect("validated key");
         let old = Self::read(track, i);
-        let to = crate::model::update_index(&track.times, i, self.tick).expect("validated time");
+        let to = restore_index(&track.times, i, self.tick);
         if i == to {
             track.times[i] = self.tick;
             track.quats[i] = self.quat;
@@ -344,7 +360,85 @@ fn curve(doc: &mut TimelineDoc, id: TrackId) -> &mut crate::model::CurveTrack {
     c
 }
 
+// A coalesced permutation can temporarily place two handles at the same
+// tick. Only the final, already validated ordering is observable.
+fn restore_index(times: &[Tick], from: usize, tick: Tick) -> usize {
+    times.partition_point(|&t| t < tick) - usize::from(times[from] < tick)
+}
+
 impl RestoreBatch {
+    /// Prepend a later inverse. Dense curve indices identify the same keys
+    /// until a structural record changes the layout.
+    pub(super) fn prepend(patch: &mut Vec<Self>, mut newer: Self) {
+        use RestoreBatch as B;
+        if let (B::Snapshot(next), Some(B::Snapshot(old))) = (&newer, patch.first())
+            && old.same_storage(next)
+        {
+            return;
+        }
+        for old in patch.iter_mut() {
+            match (&mut newer, &mut *old) {
+                (B::Snapshot(_) | B::LinkMembership(..), _)
+                | (_, B::Snapshot(_) | B::LinkMembership(..)) => break,
+                (B::CurvePoints(a, points), B::CurvePoints(b, saved)) if a == b => {
+                    points.retain(|p| saved.binary_search_by_key(&p.0, |s| s.0).is_err());
+                    if !points.is_empty() {
+                        saved.append(points);
+                        saved.sort_unstable_by_key(|p| p.0);
+                    }
+                    return;
+                }
+                (B::QuatPoints(a, x, point), B::QuatPoints(b, y, _)) if a == b => {
+                    if x == y {
+                        return;
+                    }
+                    // The earliest point restores whether the whole track had
+                    // derivative arrays. Earlier exchanges must preserve the
+                    // other handles' derivatives until they have been captured.
+                    point.derivatives.get_or_insert([[0.; 4]; 2]);
+                }
+                (B::DiscretePoints(a, x, ..), B::DiscretePoints(b, y, ..)) if a == b && x == y => {
+                    return;
+                }
+                (B::ClipFields(a) | B::ClipSource(a), B::ClipFields(b) | B::ClipSource(b))
+                    if a.id == b.id =>
+                {
+                    return;
+                }
+                (B::MarkerValue(a) | B::MarkerPlacement(_, a), B::MarkerPlacement(_, b))
+                | (B::MarkerValue(a), B::MarkerValue(b))
+                    if a.id == b.id =>
+                {
+                    return;
+                }
+                (B::MarkerPlacement(track, a), slot @ B::MarkerValue(_)) => {
+                    if let B::MarkerValue(b) = slot
+                        && a.id == b.id
+                    {
+                        *slot = B::MarkerPlacement(*track, b.clone());
+                        return;
+                    }
+                }
+                (B::TrackFlags(a, _), B::TrackFlags(b, _) | B::TrackProperties(b, _))
+                | (B::TrackProperties(a, _), B::TrackProperties(b, _))
+                | (B::CurveDefault(a, _), B::CurveDefault(b, _))
+                | (B::CurveSettings(a, _), B::CurveSettings(b, _))
+                    if a == b =>
+                {
+                    return;
+                }
+                (B::TrackProperties(a, props), B::TrackFlags(b, flags)) if a == b => {
+                    props.flags = *flags;
+                    *old = newer;
+                    return;
+                }
+                (B::TimebaseSwap(_), B::TimebaseSwap(_)) => return,
+                _ => {}
+            }
+        }
+        patch.insert(0, newer);
+    }
+
     pub fn exchange(&mut self, doc: &mut TimelineDoc) {
         match self {
             Self::Snapshot(patch) => patch.exchange(doc),
@@ -394,8 +488,17 @@ impl RestoreBatch {
                 };
                 let i = d.dense_index(*id).expect("validated key");
                 let old = (d.times[i], d.payloads[i]);
-                d.update_key(*id, *tick, *payload)
-                    .expect("validated discrete key");
+                let to = restore_index(&d.times, i, *tick);
+                if to == i {
+                    d.times[i] = *tick;
+                    d.payloads[i] = *payload;
+                } else {
+                    d.times.remove(i);
+                    d.payloads.remove(i);
+                    d.times.insert(to, *tick);
+                    d.payloads.insert(to, *payload);
+                    d.keys.move_key(*id, i, to);
+                }
                 (*tick, *payload) = old;
             }
             Self::TrackFlags(track, _) | Self::TrackProperties(track, _) => {

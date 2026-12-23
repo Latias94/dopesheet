@@ -11,6 +11,7 @@ use super::geometry::{Geometry, round_tick};
 use super::visibility::{TrackVisibilityScope, VisibilityQuery};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SnapConfig {
     pub enabled_time: bool,
     pub enabled_value: bool,
@@ -66,6 +67,7 @@ pub struct SnapContext<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SnapRanking {
     #[default]
     DistanceThenPriority,
@@ -73,6 +75,7 @@ pub enum SnapRanking {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SnapTieBreak {
     #[default]
     Earlier,
@@ -82,6 +85,7 @@ pub enum SnapTieBreak {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HysteresisPolicy {
     pub acquire_px: f32,
     /// Equal radii disable retention of the previous target.
@@ -110,6 +114,7 @@ impl HysteresisPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ClipSnapAnchor {
     #[default]
     NearestEdge,
@@ -157,16 +162,69 @@ impl ClipSnapAnchor {
 }
 
 /// Borrowed overrides use the first matching entry. Lower ranks win.
+pub type SnapPolicy<'a> = SnapPolicyData<&'a [(SnapTargetKind, u8)], &'a [(UnitTag, f64)]>;
+/// A preference snapshot owns its lists independently of the host and JSON input.
+pub type OwnedSnapPolicy =
+    SnapPolicyData<alloc::vec::Vec<(SnapTargetKind, u8)>, alloc::vec::Vec<(UnitTag, f64)>>;
+
+#[derive(Debug, Default)]
+pub(super) struct SnapOverrides {
+    priorities: alloc::vec::Vec<(SnapTargetKind, u8)>,
+    steps: alloc::vec::Vec<(UnitTag, f64)>,
+}
+impl SnapOverrides {
+    pub fn resolve<'a>(&'a self, mut policy: SnapPolicy<'a>) -> SnapPolicy<'a> {
+        if policy.priorities.is_empty() {
+            policy.priorities = &self.priorities;
+        }
+        if policy.value_snap_per_unit.is_empty() {
+            policy.value_snap_per_unit = &self.steps;
+        }
+        policy
+    }
+    pub fn install(&mut self, policy: OwnedSnapPolicy) -> SnapPolicy<'static> {
+        self.priorities = policy.priorities;
+        self.steps = policy.value_snap_per_unit;
+        SnapPolicyData {
+            priorities: &[],
+            value_snap_per_unit: &[],
+            ranking: policy.ranking,
+            tie_break: policy.tie_break,
+            drag_direction: policy.drag_direction,
+            hysteresis: policy.hysteresis,
+            clip_anchor: policy.clip_anchor,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod direction {
+    use core::cmp::Ordering;
+    use serde::{Deserialize, Deserializer, Serializer};
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde(with) passes fields by reference.
+    pub fn serialize<S: Serializer>(dir: &Ordering, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_i8(*dir as i8)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Ordering, D::Error> {
+        match i8::deserialize(d)? {
+            n @ -1..=1 => Ok(n.cmp(&0)),
+            _ => Err(serde::de::Error::custom("invalid drag direction")),
+        }
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SnapPolicy<'a> {
-    pub priorities: &'a [(SnapTargetKind, u8)],
+pub struct SnapPolicyData<P, V> {
+    pub priorities: P,
     pub ranking: SnapRanking,
     pub tie_break: SnapTieBreak,
     /// Ordering of the current pointer time relative to the preceding sample.
+    #[cfg_attr(feature = "serde", serde(with = "direction"))]
     pub drag_direction: Ordering,
     pub hysteresis: HysteresisPolicy,
     pub clip_anchor: ClipSnapAnchor,
-    pub value_snap_per_unit: &'a [(UnitTag, f64)],
+    pub value_snap_per_unit: V,
 }
 
 impl Default for SnapPolicy<'_> {
@@ -188,8 +246,23 @@ impl SnapPolicy<'_> {
         }
     }
 
+    pub(super) fn into_owned(self) -> OwnedSnapPolicy {
+        SnapPolicyData {
+            priorities: self.priorities.to_vec(),
+            value_snap_per_unit: self.value_snap_per_unit.to_vec(),
+            ranking: self.ranking,
+            tie_break: self.tie_break,
+            drag_direction: self.drag_direction,
+            hysteresis: self.hysteresis,
+            clip_anchor: self.clip_anchor,
+        }
+    }
+}
+
+impl<P: AsRef<[(SnapTargetKind, u8)]>, V: AsRef<[(UnitTag, f64)]>> SnapPolicyData<P, V> {
     pub fn priority_rank(&self, kind: SnapTargetKind) -> u8 {
         self.priorities
+            .as_ref()
             .iter()
             .find_map(|&(source, rank)| (source == kind).then_some(rank))
             .unwrap_or_else(|| priority(kind))
@@ -197,6 +270,7 @@ impl SnapPolicy<'_> {
 
     pub fn value_snap_step(&self, unit: UnitTag) -> Option<f64> {
         self.value_snap_per_unit
+            .as_ref()
             .iter()
             .find_map(|&(tag, step)| (tag == unit).then_some(step))
     }

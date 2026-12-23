@@ -262,6 +262,20 @@ impl StagedEdit {
 }
 
 impl RestoreEdit {
+    /// The patch exchanges values with the live document. Keeping the earliest
+    /// inverse therefore captures the final authored bits on the first undo.
+    pub(crate) fn coalesce(&mut self, newer: Self) {
+        self.stamp = newer.stamp;
+        self.effects.structure |= newer.effects.structure;
+        self.effects.data |= newer.effects.data;
+        self.effects.timebase |= newer.effects.timebase;
+        self.changes.prepend(newer.changes);
+        let patch = Arc::make_mut(&mut self.patch);
+        for batch in Arc::unwrap_or_clone(newer.patch).into_iter().rev() {
+            RestoreBatch::prepend(patch, batch);
+        }
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         use restore::HeapFootprint;
         size_of::<Vec<RestoreBatch>>()

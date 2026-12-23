@@ -10,6 +10,7 @@ use crate::error::{CoreError, Result};
 
 /// Pane-local criteria. Active criteria are combined, and groups can expose matching children.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrackFilter {
     /// ASCII case-insensitive substring of the track name.
     pub name_query: String,

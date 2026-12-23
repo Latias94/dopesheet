@@ -7,6 +7,19 @@ use crate::model::TimelineDoc;
 use super::{AppliedDelta, ApplyReceipt, EditOp, RestoreEdit, SelectionRemap, receipt};
 use crate::{KeyId, TrackId};
 
+/// Host-defined identity of a continuous edit, such as one inspector drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoalesceKey(pub u64);
+
+impl CoalesceKey {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+    pub const fn from_parts(domain: u32, target: u32) -> Self {
+        Self(((domain as u64) << 32) | target as u64)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OversizedEntryPolicy {
     /// Retain a single oversized edit so the most recent action is reversible.
@@ -75,6 +88,8 @@ impl HistoryLimits {
 
 #[derive(Debug)]
 struct Entry {
+    coalesce: Option<CoalesceKey>,
+    after_stamp: crate::PublicationStamp,
     restore: RestoreEdit,
     replaced_keys: Vec<(TrackId, KeyId, KeyId)>,
     label: String,
@@ -173,6 +188,9 @@ impl HistoryStack {
     pub const fn estimated_bytes(&self) -> usize {
         self.undo_bytes.saturating_add(self.redo_bytes)
     }
+    pub const fn total_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
     pub const fn undo_bytes(&self) -> usize {
         self.undo_bytes
     }
@@ -224,6 +242,32 @@ impl HistoryStack {
 
     /// Records a publication extending this chain. Explicitly reset after external edits.
     pub fn record(&mut self, applied: AppliedDelta, label: impl Into<String>) -> Result<()> {
+        self.record_entry(applied, alloc::borrow::Cow::Owned(label.into()), None)
+    }
+
+    /// End a continuous edit even if the host reuses its key on the next event.
+    pub fn break_coalescing(&mut self) {
+        if let Some(last) = self.undo.back_mut() {
+            last.coalesce = None;
+        }
+    }
+
+    /// Combine only consecutive publications at the tip of the same undo branch.
+    pub fn record_coalesced(
+        &mut self,
+        applied: AppliedDelta,
+        label: &str,
+        coalesce: Option<CoalesceKey>,
+    ) -> Result<()> {
+        self.record_entry(applied, alloc::borrow::Cow::Borrowed(label), coalesce)
+    }
+
+    fn record_entry(
+        &mut self,
+        applied: AppliedDelta,
+        label: alloc::borrow::Cow<'_, str>,
+        coalesce: Option<CoalesceKey>,
+    ) -> Result<()> {
         let AppliedDelta { receipt, mut delta } = applied;
         if let Some(head) = self.head {
             head.validate(delta.stamp)?;
@@ -237,6 +281,33 @@ impl HistoryStack {
             return Err(CoreError::InvariantViolation("missing history restore"));
         };
         self.head = Some(published);
+        if coalesce.is_some()
+            && self.redo.is_empty()
+            && let Some(last) = self.undo.back_mut()
+            && last.coalesce == coalesce
+            && last.after_stamp == receipt.before_stamp
+        {
+            self.undo_bytes -= last.bytes();
+            last.restore.coalesce(restore);
+            last.after_stamp = receipt.after_stamp;
+            if !label.is_empty() && label != last.label {
+                last.label = label.into_owned();
+            }
+            let next = delta.selection.replaced_keys;
+            if !next.is_empty() {
+                for (track, _, dest) in &mut last.replaced_keys {
+                    if let Some((_, _, target)) =
+                        next.iter().find(|(t, id, _)| t == track && id == dest)
+                    {
+                        *dest = *target;
+                    }
+                }
+                last.replaced_keys.extend(next);
+            }
+            self.undo_bytes += last.bytes();
+            self.evict(false);
+            return Ok(());
+        }
         if !self.redo.is_empty() {
             self.epoch = self.epoch.saturating_add(1);
         }
@@ -244,8 +315,10 @@ impl HistoryStack {
         self.redo_bytes = 0;
         if self.limits.max_entries != 0 {
             let entry = Entry {
+                coalesce,
+                after_stamp: receipt.after_stamp,
                 restore,
-                label: label.into(),
+                label: label.into_owned(),
                 replaced_keys: delta.selection.replaced_keys,
             };
             self.undo_bytes += entry.bytes();

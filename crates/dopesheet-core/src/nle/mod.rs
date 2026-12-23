@@ -27,6 +27,7 @@ pub use operations::*;
 pub use structural::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FadeSplitPolicy {
     #[default]
     PreserveEnvelopePhase,
@@ -35,6 +36,7 @@ pub enum FadeSplitPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CrossfadeEditPolicy {
     #[default]
     PreserveEnvelopePhase,
@@ -43,6 +45,7 @@ pub enum CrossfadeEditPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NleEditOptions {
     pub fade_split: FadeSplitPolicy,
     pub crossfade_edit: CrossfadeEditPolicy,
@@ -78,6 +81,7 @@ pub enum FadeSide {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SpanningClipPolicy {
     #[default]
     Block,
@@ -86,6 +90,7 @@ pub enum SpanningClipPolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarkerRipplePolicy {
     #[default]
     Fixed,
@@ -95,6 +100,7 @@ pub enum MarkerRipplePolicy {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RipplePreviewMode {
     #[default]
     GhostOverlay,
@@ -103,6 +109,7 @@ pub enum RipplePreviewMode {
 
 /// Ripple policies. The preview mode selects presentation of the same plan in the host.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RippleOptions {
     pub spanning: SpanningClipPolicy,
     pub markers: MarkerRipplePolicy,

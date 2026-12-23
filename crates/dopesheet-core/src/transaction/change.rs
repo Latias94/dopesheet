@@ -181,6 +181,25 @@ fn transition_damage(doc: &TimelineDoc, edge: &CrossfadeEdge) -> TimeDamage {
 }
 
 impl ChangeSet {
+    /// Compose inverse damage from a newer publication back to the first edit.
+    pub(crate) fn prepend(&mut self, newer: Self) {
+        self.timebase_changed |= newer.timebase_changed;
+        for change in newer.tracks {
+            match self.tracks.binary_search_by_key(&change.track, |c| c.track) {
+                Ok(i) => self.tracks[i].merge(change.mask, change.before, change.after),
+                Err(i) => self.tracks.insert(i, change),
+            }
+        }
+        for row in newer.rows {
+            if let Some(old) = self.rows.iter_mut().find(|r| r.track == row.track) {
+                old.old_parent = row.old_parent;
+                old.old_index = row.old_index;
+            } else {
+                self.rows.push(row);
+            }
+        }
+    }
+
     pub(crate) fn before_edit(
         doc: &TimelineDoc,
         ops: &[EditOp],

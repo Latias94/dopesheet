@@ -11,6 +11,7 @@ use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
 use super::geometry::{Geometry, KeyPoint, Pane, Point, in_pane, project_y, tick_bounds};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HitRadii {
     pub key_px: f32,
     pub handle_px: f32,

@@ -12,6 +12,7 @@ const MAX_TICKS: usize = 16_384;
 
 /// Coordinate system for ruler marks and labels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RulerMode {
     Seconds,
     Frames,

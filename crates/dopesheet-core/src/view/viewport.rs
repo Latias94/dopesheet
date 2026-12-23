@@ -16,6 +16,7 @@ use core::cell::RefCell;
 /// Active visual editing layout for a timeline view.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ViewMode {
     /// Discrete keyframe diamonds, collapsed summaries, clips, and markers.
     #[default]
@@ -29,6 +30,7 @@ pub enum ViewMode {
 /// Vertical axis scaling mode in `GraphEditor` / `Split` views.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum YAxisMode {
     /// Raw channel values shared on one axis (`value_min..value_max`).
     #[default]
@@ -41,6 +43,7 @@ pub enum YAxisMode {
 
 /// Logical pixel heights for the six outliner row kinds.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrackKindHeights {
     pub group: f32,
     pub curve: f32,
@@ -90,6 +93,7 @@ impl TrackKindHeights {
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RowHeightPolicy {
     #[default]
     Uniform,
@@ -97,6 +101,7 @@ pub enum RowHeightPolicy {
 }
 /// Layout geometry parameters supplied by the UI adapter.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RowLayoutConfig {
     pub height_policy: RowHeightPolicy,
     pub row_height_px: f32,
@@ -269,6 +274,7 @@ impl TimeAxis {
 
 /// 2D horizontal time + vertical value/scroll viewport mapping (ADR-0001 / ADR-0004).
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Viewport2D {
     pub time_min: TickReal,
     /// Positive visible horizontal span in ticks across the timeline canvas width.
@@ -301,6 +307,17 @@ impl Default for Viewport2D {
 }
 
 impl Viewport2D {
+    /// Reject invalid persisted geometry before using it in projection or hit tests.
+    pub fn validate_deserialized(self) -> Result<Self> {
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn validated_for_doc(mut self, doc: &TimelineDoc) -> Result<Self> {
+        self.ruler_mode = self.ruler_mode.resolve_for_timebase(doc.timebase());
+        self.validate_deserialized()
+    }
+
     /// Minimum valid `ViewMode::Split::split_ratio` preventing degenerate zero-height panes.
     pub const MIN_SPLIT_RATIO: f32 = 0.1;
     /// Maximum valid `ViewMode::Split::split_ratio` preventing degenerate zero-height panes.
@@ -708,6 +725,7 @@ pub struct PaneYRanges {
 /// Source category for a magnetic snap guide line.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SnapTargetKind {
     Playhead,
     FrameGrid,

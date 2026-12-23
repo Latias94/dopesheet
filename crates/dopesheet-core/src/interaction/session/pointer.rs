@@ -91,6 +91,7 @@ impl TimelineSession {
                     &config,
                     self.playback.playhead,
                     profile,
+                    &self.snap_overrides,
                     modifiers,
                     &self.rows.borrow().query(
                         &self.viewport,
@@ -127,7 +128,7 @@ impl TimelineSession {
                                 ..Default::default()
                             },
                         },
-                        &profile.policy(&config),
+                        &profile.policy(&config, &self.snap_overrides),
                         SnapScope {
                             tracks: profile.snap_scope.into(),
                             ..Default::default()
@@ -150,7 +151,7 @@ impl TimelineSession {
                 let dx = f64::from(pointer.0) - f64::from(origin.0);
                 let rows = self.rows.borrow();
                 let visibility = rows.query(&self.viewport, false);
-                let policy = profile.policy(&config);
+                let policy = profile.policy(&config, &self.snap_overrides);
                 let anchors = core::iter::once(drag.anchor)
                     .chain(drag.second_anchor)
                     .filter(|_| dx != 0.0)
@@ -355,7 +356,7 @@ impl TimelineSession {
                     ..SnapExclusions::default()
                 },
             },
-            &profile.policy(&config),
+            &profile.policy(&config, &self.snap_overrides),
             SnapScope {
                 tracks: profile.snap_scope.into(),
                 ..Default::default()

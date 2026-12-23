@@ -1,8 +1,8 @@
 use super::{
     ApplyReceipt, BeforeInput, Caps, CommitKind, CommitProposal, CommitSummary, CoreError,
     DocumentStamp, Gesture, HistoryCommand, HistoryStack, InputOutcome, LeaseEvent, PendingAction,
-    PlanResult, PlayState, PointerButton, Result, TimelineDoc, TimelineInput, TimelineKey,
-    TimelineSession, delta_from_commit_proposal, finite_point,
+    PlanResult, PlayState, PointerButton, Result, TimelineDoc, TimelineInput, TimelineSession,
+    delta_from_commit_proposal, finite_point,
 };
 
 impl TimelineSession {
@@ -13,6 +13,11 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
+        if let TimelineInput::KeyDown { key, modifiers } = input
+            && let Some(cmd) = self.resolve_key(key, modifiers)
+        {
+            return self.execute_command(doc, cmd);
+        }
         let before = BeforeInput::capture(self, doc);
         let was_active = self.gesture.is_some();
         let lease_event = self.sync_document(doc)?;
@@ -24,11 +29,7 @@ impl TimelineSession {
             ..InputOutcome::default()
         };
         match input {
-            TimelineInput::WindowBlur
-            | TimelineInput::KeyDown {
-                key: TimelineKey::Escape,
-                ..
-            } => {
+            TimelineInput::WindowBlur => {
                 if outcome.lease_event.is_none() {
                     outcome.lease_event = self.cancel_if_active(doc)?;
                 }
@@ -81,9 +82,6 @@ impl TimelineSession {
                 self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers)?;
                 outcome.consumed = true;
                 outcome.needs_redraw = true;
-            }
-            TimelineInput::KeyDown { key, modifiers } if self.gesture.is_none() => {
-                self.key_down(doc, key, modifiers, &mut outcome)?;
             }
             _ => {}
         }
@@ -255,6 +253,8 @@ impl TimelineSession {
         };
         let before = BeforeInput::capture(self, doc);
         let receipt = match action {
+            // The workspace owns clipboard contents and consumes this request.
+            PendingAction::Clipboard(_) => return Ok(None),
             PendingAction::History { command, stamp } => {
                 doc.validate_stamp(*stamp)?;
                 if !self.capabilities.contains(Caps::HISTORY) {

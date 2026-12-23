@@ -4,6 +4,7 @@ use crate::time::Tick;
 
 /// How an unselected key's influence decays from the nearest selected key to the radius.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FalloffCurve {
     Linear,
     #[default]
@@ -15,6 +16,7 @@ pub enum FalloffCurve {
 
 /// Which hard-selected keys can influence a curve during a drag.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SoftSelectionScope {
     #[default]
     SameTrackOnly,
@@ -25,6 +27,7 @@ pub enum SoftSelectionScope {
 
 /// View-local proportional editing for curve-key translation. Settings are sampled at Begin.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SoftSelectionConfig {
     pub enabled: bool,
     /// Positive influence radius in canonical ticks. The radius boundary has zero weight.

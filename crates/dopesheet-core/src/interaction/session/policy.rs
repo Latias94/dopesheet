@@ -174,6 +174,7 @@ impl TimelineSession {
 
 /// Pane settings that survive a document reload. Row overrides are retained only for tracks present in the destination.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionPreferences {
     pub snap_config: SnapConfig,
     pub hit_radii: HitRadii,
@@ -186,11 +187,23 @@ pub struct SessionPreferences {
     pub follow_active_preview: bool,
     pub row_height_overrides: Vec<(TrackId, f32)>,
     pub track_filter: TrackFilter,
-    pub profile: InteractionProfile,
+    pub profile: InteractionProfile<crate::interaction::snap::OwnedSnapPolicy>,
+    pub key_map: crate::interaction::KeyMap,
     pub capabilities: Caps,
 }
 
 impl TimelineSession {
+    /// Effective snap overrides, including any lists loaded from saved preferences.
+    pub fn snap_policy(&self) -> crate::interaction::SnapPolicy<'_> {
+        self.snap_overrides.resolve(self.profile.snap_policy)
+    }
+
+    /// Replace both the host profile and any previously loaded snap overrides.
+    pub fn set_interaction_profile(&mut self, profile: InteractionProfile) {
+        self.snap_overrides = crate::interaction::snap::SnapOverrides::default();
+        self.profile = profile;
+    }
+
     pub fn preferences(&self) -> SessionPreferences {
         SessionPreferences {
             snap_config: self.snap_config,
@@ -204,7 +217,10 @@ impl TimelineSession {
             follow_active_preview: self.follow_active_preview,
             row_height_overrides: self.row_height_overrides.clone(),
             track_filter: self.track_filter.clone(),
-            profile: self.profile,
+            profile: self
+                .profile
+                .map_policy(|p| self.snap_overrides.resolve(p).into_owned()),
+            key_map: self.key_map.clone(),
             capabilities: self.capabilities,
         }
     }
@@ -225,21 +241,16 @@ impl TimelineSession {
             key_collision_policy,
             retime_cage_enabled,
             follow_active_preview,
-            mut row_height_overrides,
+            row_height_overrides,
             track_filter,
             profile,
+            key_map,
             capabilities,
-        } = prefs;
-        if row_height_overrides
-            .iter()
-            .any(|&(_, h)| !h.is_finite() || h <= 0.0)
-        {
-            return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
+        } = prefs.validated_for_doc(doc)?;
+        let mut cancellation = self.set_edit_capabilities(doc, capabilities)?;
+        if !retime_cage_enabled && self.active_gesture() == Some(GestureKind::RetimeCage) {
+            cancellation = self.cancel_gesture(doc)?;
         }
-        row_height_overrides.retain(|&(id, _)| doc.track(id).is_some());
-        row_height_overrides.sort_unstable_by_key(|e| e.0);
-        row_height_overrides.dedup_by_key(|e| e.0);
-        let cancellation = self.set_edit_capabilities(doc, capabilities)?;
         *self.row_height_overrides = row_height_overrides;
         self.snap_config = snap_config;
         self.hit_radii = hit_radii;
@@ -250,8 +261,25 @@ impl TimelineSession {
         self.key_collision_policy = key_collision_policy;
         self.retime_cage_enabled = retime_cage_enabled;
         self.follow_active_preview = follow_active_preview;
-        self.profile = profile;
+        self.profile = profile.map_policy(|p| self.snap_overrides.install(p));
+        self.key_map = key_map;
         self.set_track_filter(doc, track_filter)?;
         Ok(cancellation)
+    }
+}
+
+impl SessionPreferences {
+    pub fn validated_for_doc(mut self, doc: &TimelineDoc) -> Result<Self> {
+        let row_height_overrides = &mut self.row_height_overrides;
+        if row_height_overrides
+            .iter()
+            .any(|&(_, h)| !h.is_finite() || h <= 0.0)
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
+        }
+        row_height_overrides.retain(|&(id, _)| doc.track(id).is_some());
+        row_height_overrides.sort_unstable_by_key(|e| e.0);
+        row_height_overrides.dedup_by_key(|e| e.0);
+        Ok(self)
     }
 }

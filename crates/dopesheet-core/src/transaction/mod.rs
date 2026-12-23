@@ -27,7 +27,8 @@ pub use crate::DocumentStamp;
 pub type PlanOutcome = EditOutcome<crate::nle::EditPlan>;
 pub use edit::RestoreEdit;
 pub use history::{
-    HistoryEntrySummary, HistoryJumpStamp, HistoryLimits, HistoryStack, OversizedEntryPolicy,
+    CoalesceKey, HistoryEntrySummary, HistoryJumpStamp, HistoryLimits, HistoryStack,
+    OversizedEntryPolicy,
 };
 
 /// User-facing intent of a successful publication.
