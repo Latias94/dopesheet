@@ -1,11 +1,12 @@
 //! Document ownership, pane lifetime and publication ordering.
 
-use super::TimelineEditor;
+use super::{OutlinerCommand, TimelineEditor};
 use crate::error::{CoreError, Result};
 use crate::eval::EvalInterval;
 use crate::id::{DocId, DocumentStamp, SessionId, TrackId};
 use crate::interaction::{
-    EditCapabilities, InputChanges, InteractionProfile, LeaseEvent, PointerButton, TimelineCommand,
+    EditCapabilities, GestureKind, InputChanges, InteractionProfile, LeaseEvent, PointerButton,
+    TimelineCommand, plan_toggle_track_flag,
 };
 use crate::interaction::{
     EditPolicy, GestureCancellation, HitTarget, InputOutcome, PlayState, PlaybackController,
@@ -18,14 +19,15 @@ use crate::transaction::{
     ApplyReceipt, EditDelta, EditOutcome, HistoryStack, apply_delta, delta_from_commit_proposal,
 };
 use crate::view::{
-    RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, ViewRevisions, Viewport2D,
-    VisibleTrackRow, update_view_snapshot_with_changes,
+    RowLayoutConfig, RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, ViewRevisions,
+    Viewport2D, VisibleTrackRow, update_view_snapshot_with_changes,
 };
 use crate::{
-    HistoryJumpStamp, LeaseId, LinkGroupId, PaneLinkPolicy, PendingPaneChanges, PublicationLog,
-    TickReal,
+    CaptureEffect, CommitKind, CommitSummary, HistoryCommand, HistoryJumpStamp, LayerRevisions,
+    LeaseId, LinkGroupId, PaneLinkPolicy, PaneQuery, PendingAction, PendingPaneChanges,
+    PublicationLog, ScrollAlignment, TickReal,
 };
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
 
@@ -35,6 +37,8 @@ pub struct TimelinePaneView {
     session: TimelineSession,
     snapshot: TimelineViewSnapshot,
     graph_rows: Vec<VisibleTrackRow>,
+    graph_rows_metrics: RowMetrics,
+    header_rows_revision: u64,
     graph_scroll: f32,
     consumed_publish_rev: u64,
     links: Option<(LinkGroupId, PaneLinkPolicy)>,
@@ -51,6 +55,29 @@ impl TimelinePaneView {
         } else {
             &self.snapshot.visible_rows
         }
+    }
+
+    pub fn header_row_metrics(&self) -> RowMetrics {
+        if self.session.viewport.pane_y_ranges().dopesheet.is_none() {
+            self.graph_rows_metrics
+        } else {
+            self.snapshot.row_metrics
+        }
+    }
+
+    pub const fn header_rows_revision(&self) -> u64 {
+        self.header_rows_revision
+    }
+
+    pub const fn layer_revisions(&self) -> LayerRevisions {
+        self.snapshot.layer_revisions
+    }
+
+    fn bump_headers(&mut self) {
+        self.header_rows_revision = self
+            .header_rows_revision
+            .checked_add(1)
+            .expect("header revision exhausted");
     }
 
     pub fn consumed_publish_rev(&self) -> u64 {
@@ -79,36 +106,29 @@ impl TimelinePaneView {
     fn clear_projection(&mut self) {
         self.snapshot.clear();
         self.graph_rows.clear();
+        self.graph_rows_metrics = RowMetrics::default();
+        self.bump_headers();
         self.graph_scroll = 0.;
     }
 
     fn project_graph_rows(&mut self, doc: &TimelineDoc) -> Result<()> {
-        if let Err(err) = self.session.project_track_rows(doc, &mut self.graph_rows) {
-            self.clear_projection();
-            return Err(err);
-        }
+        self.graph_rows_metrics = self
+            .session
+            .project_track_rows(doc, &mut self.graph_rows)
+            .inspect_err(|_| self.clear_projection())?;
         self.graph_scroll = self.session.viewport.scroll_y_px;
         Ok(())
     }
 
     fn fresh_session(&self, doc: &mut TimelineDoc, id: SessionId) -> Result<TimelineSession> {
         let old = &self.session;
-        old.viewport.validate_for_projection()?;
-        let mut new = TimelineSession::new(id, old.viewport);
-        new.snap_config = old.snap_config;
-        new.hit_radii = old.hit_radii;
-        new.frame_key_behavior = old.frame_key_behavior;
-        new.shift_click_behavior = old.shift_click_behavior;
-        new.ripple_options = old.ripple_options;
-        new.soft_selection = old.soft_selection;
-        new.key_collision_policy = old.key_collision_policy;
-        new.retime_cage_enabled = old.retime_cage_enabled;
-        new.follow_active_preview = old.follow_active_preview;
-        *new.track_filter = old.track_filter.clone();
-        new.profile = old.profile;
-        new.set_edit_capabilities(doc, old.edit_capabilities())?;
+        let mut viewport = old.viewport;
+        viewport.ruler_mode = viewport.ruler_mode.resolve_for_timebase(doc.timebase());
+        viewport.validate_for_projection()?;
+        let mut new = TimelineSession::new(id, viewport);
+        new.apply_preferences(doc, old.preferences())?;
         new.sync_document(doc)?;
-        new.clamp_track_scroll(doc)?;
+        new.reconcile_viewport(doc)?;
         Ok(new)
     }
 }
@@ -119,7 +139,8 @@ struct InputState {
     playback: PlaybackController,
     preview: Option<(LeaseId, u64)>,
     read_view: ReadView,
-    button: Option<PointerButton>,
+    before_viewport: Viewport2D,
+    before_button: Option<PointerButton>,
 }
 
 impl InputState {
@@ -134,19 +155,33 @@ impl InputState {
         if lost_lease && let ReadView::Preview(lease) = self.read_view {
             out.lease_event.get_or_insert(LeaseEvent::Cancelled(lease));
         }
+        let old = self.before_viewport;
+        let new = session.viewport;
+        let old_span = old.value_max - old.value_min;
+        let new_span = new.value_max - new.value_min;
         out.changes.or_assign(InputChanges {
             document_changed: self.stamp != host.stamp(),
             selection_changed: before.selection != after.selection,
             playhead_changed: self.playback.playhead != playback.playhead,
             playback_changed: self.playback.state != playback.state
                 || self.playback.loop_mode != playback.loop_mode,
-            viewport_changed: before.viewport != after.viewport,
-            visibility_changed: before.visibility != after.visibility,
+            viewport_changed: old != new,
+            zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
+                || (new_span - old_span).abs()
+                    > 1e-12 * new_span.abs().max(old_span.abs()).max(1.0),
+            scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
+            visibility_changed: before.visibility != after.visibility
+                || (session.track_filter.selected_only && before.selection != after.selection),
             preview_changed: self.preview != preview || (lost_lease && self.preview.is_none()),
             overlay_changed: before.overlay != after.overlay,
         });
         out.captured_button = session.captured_button();
-        out.needs_redraw |= !out.changes.is_empty() || self.button != out.captured_button;
+        // A controlled release can be finalized again when its proposal is applied.
+        let effect = CaptureEffect::from_transition(self.before_button, out.captured_button);
+        if effect != CaptureEffect::NoChange {
+            out.capture = effect;
+        }
+        out.needs_redraw |= !out.changes.is_empty() || out.capture != CaptureEffect::NoChange;
         out.needs_tick = playback.state == PlayState::Playing;
     }
 }
@@ -156,6 +191,7 @@ impl InputState {
 pub struct MultiViewHost {
     doc: TimelineDoc,
     history: HistoryStack,
+    last_commit: Option<CommitSummary>,
     panes: BTreeMap<SessionId, TimelinePaneView>,
     pub playback: PlaybackController,
     publications: PublicationLog,
@@ -185,6 +221,7 @@ impl MultiViewHost {
         Self {
             doc,
             history,
+            last_commit: None,
             panes: BTreeMap::new(),
             publications: PublicationLog::default(),
             link_rev: 0,
@@ -199,6 +236,7 @@ impl MultiViewHost {
         Self::replace_sessions(&mut self.panes, &mut doc)?;
         self.playback = PlaybackController::default();
         self.doc = doc;
+        self.last_commit = None;
         self.publications.clear();
         self.history.reset_to_document(&self.doc);
         Ok(())
@@ -239,6 +277,10 @@ impl MultiViewHost {
 
     pub const fn history(&self) -> &HistoryStack {
         &self.history
+    }
+
+    pub fn last_commit(&self) -> Option<&CommitSummary> {
+        self.last_commit.as_ref()
     }
 
     pub fn set_history_limits(&mut self, limits: crate::HistoryLimits) {
@@ -303,6 +345,8 @@ impl MultiViewHost {
                 session,
                 snapshot: TimelineViewSnapshot::default(),
                 graph_rows: Vec::new(),
+                graph_rows_metrics: RowMetrics::default(),
+                header_rows_revision: 0,
                 graph_scroll: 0.,
                 consumed_publish_rev: self.doc.publish_rev(),
                 links: None,
@@ -343,6 +387,7 @@ impl MultiViewHost {
         if self.history.is_current(&self.doc) {
             return Ok(());
         }
+        self.last_commit = None;
         if self.instance_replaced() {
             prepare(&mut self.doc)?;
             Self::replace_sessions(&mut self.panes, &mut self.doc)?;
@@ -484,7 +529,8 @@ impl MultiViewHost {
             playback: session.playback,
             preview: self.doc.active_preview_stamp(),
             read_view: session.read_view(),
-            button: session.captured_button(),
+            before_viewport: session.viewport,
+            before_button: session.captured_button(),
         })
     }
 
@@ -545,23 +591,33 @@ impl MultiViewHost {
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
         if matches!(input, TimelineInput::PointerUp { .. }) {
-            let before = self.before_input(id)?;
-            self.reconcile_external_doc_edit()?;
-            let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-            let (mut outcome, receipt) =
-                pane.session
-                    .dispatch_with_receipt(&mut self.doc, &mut self.history, input)?;
-            if let Some(receipt) = receipt {
-                self.broadcast(None, core::slice::from_ref(&receipt))?;
-            }
-            self.mirror_shared_playback(id);
-            before.finish(self, id, &mut outcome);
-            self.sync_links(id)?;
-            return Ok(outcome);
+            return self.dispatch_release(id, input).map(|(out, _)| out);
         }
         let mut outcome = self.handle_input(id, input)?;
         self.apply_input_outcome(id, &mut outcome)?;
         Ok(outcome)
+    }
+
+    fn dispatch_release(
+        &mut self,
+        id: SessionId,
+        input: TimelineInput,
+    ) -> PlanResult<(InputOutcome, Option<ApplyReceipt>)> {
+        let before = self.before_input(id)?;
+        self.reconcile_external_doc_edit()?;
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        let (mut outcome, receipt) =
+            pane.session
+                .dispatch_with_receipt(&mut self.doc, &mut self.history, input)?;
+        if let Some(receipt) = &receipt {
+            // Core has already remapped the initiating pane and summarized the prepared delta.
+            self.last_commit = outcome.committed.clone();
+            self.broadcast(None, core::slice::from_ref(receipt))?;
+        }
+        self.mirror_shared_playback(id);
+        before.finish(self, id, &mut outcome);
+        self.sync_links(id)?;
+        Ok((outcome, receipt))
     }
 
     /// Finish all interrupted gestures first, then replay replacements in order.
@@ -574,6 +630,12 @@ impl MultiViewHost {
             pane.session.cancel_for_publication(&mut self.doc)?;
         }
         for (&id, pane) in &mut self.panes {
+            // Core's reconcile_publication calls sync_document, which clamps scroll
+            // only for valid viewports. Resolve the ruler even on a dirty peer.
+            let viewport = &mut pane.session.viewport;
+            viewport.ruler_mode = viewport
+                .ruler_mode
+                .resolve_for_timebase(self.doc.timebase());
             pane.session
                 .reconcile_publication(&mut self.doc, receipts, origin == Some(id))?;
         }
@@ -598,6 +660,24 @@ impl MultiViewHost {
         delta: &EditDelta,
         label: &str,
     ) -> Result<Option<ApplyReceipt>> {
+        let kind = if matches!(
+            delta.forward_ops.as_slice(),
+            [crate::transaction::EditOp::MoveTrack { .. }]
+        ) {
+            CommitKind::Reordered
+        } else {
+            CommitKind::Edited
+        };
+        self.publish_edit(origin, delta, kind, label)
+    }
+
+    fn publish_edit(
+        &mut self,
+        origin: Option<SessionId>,
+        delta: &EditDelta,
+        kind: CommitKind,
+        label: &str,
+    ) -> Result<Option<ApplyReceipt>> {
         if let Some(id) = origin {
             let capabilities = self
                 .pane(id)
@@ -616,7 +696,9 @@ impl MultiViewHost {
             return Ok(None);
         };
         let receipt = applied.receipt.clone();
+        let summary = CommitSummary::from_delta(kind, label, applied.delta(), &receipt);
         self.history.record(applied, label)?;
+        self.last_commit = Some(summary);
         self.broadcast(origin, core::slice::from_ref(&receipt))?;
         Ok(Some(receipt))
     }
@@ -648,71 +730,76 @@ impl MultiViewHost {
         id: SessionId,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
-        if let Some(cmd) = outcome.history_command {
-            self.doc.validate_stamp(
-                outcome
-                    .history_command_stamp
-                    .ok_or(CoreError::EditRejected("missing history command stamp"))?,
-            )?;
-            self.ensure_editable(id)?;
-            let before = self.before_input(id)?;
-            let receipt = match cmd {
-                TimelineCommand::Undo => self.undo()?,
-                TimelineCommand::Redo => self.redo()?,
-                _ => return Err(CoreError::EditRejected("invalid history command")),
-            };
-            outcome.history_command = None;
-            outcome.history_command_stamp = None;
-            before.finish(self, id, outcome);
-            return Ok(receipt);
-        }
-        let pane = self.pane(id).ok_or(MISSING_PANE)?;
-        if outcome.commit_proposal.is_none() && outcome.nle_plan.is_none() {
-            return Ok(None);
-        }
-        if pane.session.edit_policy() == EditPolicy::ReadOnly {
-            return Err(CoreError::EditRejected("read-only session"));
-        }
-
         let before = self.before_input(id)?;
-        let receipt = if let Some(proposal) = &outcome.commit_proposal {
-            let delta = delta_from_commit_proposal(&self.doc, proposal)?;
-            let receipt = self.apply_edit_from(Some(id), &delta, "Edit keys")?;
-            outcome.commit_proposal = None;
-            receipt
-        } else if let Some(plan) = &outcome.nle_plan {
-            self.doc.validate_stamp(plan.stamp)?;
-            let receipt = self.apply_edit_from(Some(id), &plan.delta, "Edit timeline")?;
-            outcome.nle_plan = None;
-            receipt
-        } else {
+        let Some(action) = &outcome.pending_action else {
+            before.finish(self, id, outcome);
             return Ok(None);
         };
+        let receipt = match action {
+            PendingAction::History { command, stamp } => {
+                self.doc.validate_stamp(*stamp)?;
+                self.ensure_editable(id)?;
+                match command {
+                    HistoryCommand::Undo => self.undo()?,
+                    HistoryCommand::Redo => self.redo()?,
+                }
+            }
+            PendingAction::Curve {
+                proposal,
+                kind,
+                label,
+            } => {
+                if !self.panes[&id]
+                    .session
+                    .edit_capabilities()
+                    .intersects(EditCapabilities::KEY_EDIT | EditCapabilities::TANGENT_EDIT)
+                {
+                    return Err(CoreError::EditRejected("read-only session"));
+                }
+                let delta = delta_from_commit_proposal(&self.doc, proposal)?;
+                self.publish_edit(Some(id), &delta, *kind, label)?
+            }
+            PendingAction::Timeline { plan, kind, label } => {
+                self.doc.validate_stamp(plan.stamp)?;
+                self.publish_edit(Some(id), &plan.delta, *kind, label)?
+            }
+            _ => return Err(CoreError::EditRejected("unsupported pending action")),
+        };
+        outcome.pending_action = None;
+        outcome.committed = receipt.as_ref().and(self.last_commit.as_ref()).cloned();
         before.finish(self, id, outcome);
         Ok(receipt)
     }
 
     pub fn commit_active_gesture(&mut self, id: SessionId) -> Result<Option<ApplyReceipt>> {
-        self.reconcile_external_doc_edit()?;
-        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        // Core owns the gesture's final pointer and performs the origin's remap.
-        let receipt = pane
-            .session
-            .commit_and_apply_uncontrolled(&mut self.doc, &mut self.history)
-            .map_err(|err| match err {
-                PlanError::Core(error) => error,
-                PlanError::Blocked(ConstraintBlocker::LockedTrack(track)) => {
-                    CoreError::LockedTrack(track)
-                }
-                PlanError::Blocked(_) => {
-                    CoreError::EditRejected("gesture blocked by clip constraints")
-                }
-            })?;
-        if let Some(receipt) = &receipt {
-            self.broadcast(None, core::slice::from_ref(receipt))?;
-            self.sync_links(id)?;
+        let (doc, pane) = self.sync_pane(id)?;
+        if let Some(button) = pane.session.captured_button() {
+            // A release without a finite sample commits the last Live position.
+            // Share Core's prepared publish path, including its exact semantic summary.
+            let release = TimelineInput::PointerUp {
+                button,
+                pointer_px: (f32::NAN, f32::NAN),
+                modifiers: crate::interaction::Modifiers::default(),
+            };
+            return self
+                .dispatch_release(id, release)
+                .map(|(_, receipt)| receipt)
+                .map_err(|err| match err {
+                    PlanError::Core(error) => error,
+                    PlanError::Blocked(ConstraintBlocker::LockedTrack(track)) => {
+                        CoreError::LockedTrack(track)
+                    }
+                    PlanError::Blocked(_) => {
+                        CoreError::EditRejected("gesture blocked by clip constraints")
+                    }
+                });
         }
-        Ok(receipt)
+        // Slider-driven breakdown scrubs do not capture a pointer.
+        let Some(proposal) = pane.session.commit_breakdown_scrub(doc)? else {
+            return Ok(None);
+        };
+        let delta = delta_from_commit_proposal(doc, &proposal)?;
+        self.publish_edit(Some(id), &delta, CommitKind::Breakdown, "Breakdown tween")
     }
 
     pub fn cancel_gesture(&mut self, id: SessionId) -> Result<GestureCancellation> {
@@ -733,11 +820,22 @@ impl MultiViewHost {
         id: SessionId,
         policy: EditPolicy,
     ) -> Result<GestureCancellation> {
-        self.panes
-            .get_mut(&id)
-            .ok_or(MISSING_PANE)?
-            .session
-            .set_edit_policy(&mut self.doc, policy)
+        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        // Read-only still allows future selections. End an in-flight marquee
+        // at this policy boundary so all linked views restore its baseline.
+        let cancelled = if policy == EditPolicy::ReadOnly
+            && session.active_gesture() == Some(GestureKind::Marquee)
+        {
+            let cancelled = session.cancel_gesture(&mut self.doc)?;
+            session.set_edit_policy(&mut self.doc, policy)?;
+            cancelled
+        } else {
+            session.set_edit_policy(&mut self.doc, policy)?
+        };
+        if cancelled.selection_changed {
+            self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
+        }
+        Ok(cancelled)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -762,16 +860,34 @@ impl MultiViewHost {
 
     pub fn undo(&mut self) -> Result<Option<ApplyReceipt>> {
         self.reconcile_external_doc_edit()?;
+        let label = self.history.undo_label().map(String::from);
         let receipt = self.history.undo(&mut self.doc)?;
-        self.broadcast(None, receipt.as_slice())?;
+        self.publish_history(CommitKind::Undo, label, receipt.as_slice())?;
         Ok(receipt)
     }
 
     pub fn redo(&mut self) -> Result<Option<ApplyReceipt>> {
         self.reconcile_external_doc_edit()?;
+        let label = self.history.redo_label().map(String::from);
         let receipt = self.history.redo(&mut self.doc)?;
-        self.broadcast(None, receipt.as_slice())?;
+        self.publish_history(CommitKind::Redo, label, receipt.as_slice())?;
         Ok(receipt)
+    }
+
+    fn publish_history(
+        &mut self,
+        kind: CommitKind,
+        label: Option<String>,
+        receipts: &[ApplyReceipt],
+    ) -> Result<()> {
+        if let Some(receipt) = receipts.last() {
+            self.last_commit = Some(CommitSummary::from_history(
+                kind,
+                label.unwrap_or_default(),
+                receipt,
+            ));
+        }
+        self.broadcast(None, receipts)
     }
 
     pub fn jump_history_stamped(
@@ -780,10 +896,25 @@ impl MultiViewHost {
         position: usize,
     ) -> Result<Option<ApplyReceipt>> {
         self.doc.validate_stamp(stamp.doc)?;
+        let undo = position < self.history.current_position();
+        // Entries are one-based. The summary describes the final replayed edit.
+        let index = if undo { position + 1 } else { position };
+        let label = self
+            .history
+            .entry_at(index)
+            .map(|entry| String::from(entry.label));
         let mut receipts = self
             .history
             .jump_to_stamped(&mut self.doc, stamp, position)?;
-        self.broadcast(None, &receipts)?;
+        self.publish_history(
+            if undo {
+                CommitKind::Undo
+            } else {
+                CommitKind::Redo
+            },
+            label,
+            &receipts,
+        )?;
         Ok(receipts.pop())
     }
 
@@ -795,11 +926,11 @@ impl MultiViewHost {
     ) -> Result<Option<ApplyReceipt>> {
         self.doc().validate_stamp(expected_stamp)?;
         self.reconcile_external_doc_edit()?;
-        let mut receipts = self
+        let stamp = self
             .history
-            .jump_to(&mut self.doc, expected_stamp, target_position)?;
-        self.broadcast(None, &receipts)?;
-        Ok(receipts.pop())
+            .jump_stamp()
+            .ok_or(CoreError::EditRejected("unbound history"))?;
+        self.jump_history_stamped(stamp, target_position)
     }
 
     pub fn move_track(
@@ -868,6 +999,56 @@ impl MultiViewHost {
         pane.session.scroll_tracks(doc, delta_px)
     }
 
+    pub fn pane_query(&self, id: SessionId) -> Result<PaneQuery<'_>> {
+        self.pane(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .pane_query(&self.doc)
+    }
+
+    pub fn primary_editable_curve(&self, id: SessionId) -> Option<TrackId> {
+        self.pane(id)?.session.primary_editable_curve(&self.doc)
+    }
+
+    pub fn scroll_to_track(
+        &mut self,
+        id: SessionId,
+        track: TrackId,
+        alignment: ScrollAlignment,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.scroll_to_track(doc, track, alignment)
+    }
+
+    pub fn set_row_height_anchored(
+        &mut self,
+        id: SessionId,
+        new_row_height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session
+            .set_row_height_anchored(doc, new_row_height_px, anchor_y_px)
+    }
+
+    pub fn set_layout_anchored(
+        &mut self,
+        id: SessionId,
+        new_layout: RowLayoutConfig,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session
+            .set_layout_anchored(doc, new_layout, anchor_y_px)
+    }
+
+    pub fn reconcile_viewport(&mut self, id: SessionId) -> Result<bool> {
+        let before = self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.reconcile_viewport(doc)?;
+        Ok(before != pane.session.viewport)
+    }
+
     pub fn clamp_track_scroll(&mut self, id: SessionId) -> Result<bool> {
         let (doc, pane) = self.sync_pane(id)?;
         pane.session.clamp_track_scroll(doc)
@@ -932,22 +1113,44 @@ impl MultiViewHost {
                 return Err(err);
             }
         };
-        // Graph scrolling affects only the outliner. Core also classifies row
-        // selection as a style change, so propagate it to packed header buffers.
+        // Only the graph-only outliner lives outside Core's row projection.
         let graph_only = pane.session.viewport.pane_y_ranges().dopesheet.is_none();
         let scroll = pane.session.viewport.scroll_y_px;
         let selection_changed = previous.map(|stamp| stamp.view.selection)
             != pane.snapshot.view_stamp.map(|stamp| stamp.view.selection);
-        if graph_only && (layers.rows || scroll.to_bits() != pane.graph_scroll.to_bits()) {
-            pane.project_graph_rows(&self.doc)?;
-            layers.rows = true;
-        } else if selection_changed && !layers.rows {
-            if graph_only {
+        if graph_only {
+            let mut changed = false;
+            if layers.rows || scroll.to_bits() != pane.graph_scroll.to_bits() {
+                pane.project_graph_rows(&self.doc)?;
+                changed = true;
+            } else if selection_changed {
                 for row in &mut pane.graph_rows {
-                    row.selected = pane.session.selection.tracks.contains(&row.track_id);
+                    let selected = pane.session.selection.tracks.contains(&row.track_id);
+                    changed |= row.selected != selected;
+                    row.selected = selected;
                 }
             }
-            layers.rows = true;
+            if changed && !layers.rows {
+                // Core already advanced aggregate counters for any other dirty layers.
+                let rev = &mut pane.snapshot.layer_revisions;
+                rev.rows = rev.rows.checked_add(1).expect("row revision exhausted");
+                if !(layers.geometry || layers.curves || layers.ruler) {
+                    rev.static_content = rev
+                        .static_content
+                        .checked_add(1)
+                        .expect("static revision exhausted");
+                    if !layers.overlay {
+                        rev.non_playhead = rev
+                            .non_playhead
+                            .checked_add(1)
+                            .expect("content revision exhausted");
+                    }
+                }
+                layers.rows = true;
+            }
+        }
+        if layers.rows {
+            pane.bump_headers();
         }
         pane.consumed_publish_rev = self.doc.publish_rev();
         Ok((layers, &pane.snapshot))
@@ -985,7 +1188,7 @@ impl LinkState {
             ($policy:ident, $field:ident, $value:expr) => {
                 let next = $value;
                 if fields.contains(Link::$policy) && self.$field.replace(next) != Some(next) {
-                    changed = changed | Link::$policy;
+                    changed |= Link::$policy;
                 }
             };
         }
@@ -1010,11 +1213,16 @@ impl MultiViewHost {
         id: SessionId,
         capabilities: EditCapabilities,
     ) -> Result<GestureCancellation> {
-        self.panes
+        let cancelled = self
+            .panes
             .get_mut(&id)
             .ok_or(MISSING_PANE)?
             .session
-            .set_edit_capabilities(&mut self.doc, capabilities)
+            .set_edit_capabilities(&mut self.doc, capabilities)?;
+        if cancelled.selection_changed {
+            self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
+        }
+        Ok(cancelled)
     }
 
     pub fn set_pane_link(
@@ -1081,18 +1289,23 @@ impl MultiViewHost {
                 continue;
             }
             let session = &mut pane.session;
+            let mut accepted = Link::empty();
             if link.contains(Link::TIME_WINDOW) {
+                accepted |= Link::TIME_WINDOW;
                 session.viewport.time_min = viewport.time_min;
                 session.viewport.time_spanned = viewport.time_spanned;
             }
             if link.contains(Link::GRAPH_Y) {
+                accepted |= Link::GRAPH_Y;
                 session.viewport.value_min = viewport.value_min;
                 session.viewport.value_max = viewport.value_max;
             }
             if link.contains(Link::PLAYHEAD) {
+                accepted |= Link::PLAYHEAD;
                 session.playback.playhead = playhead;
             }
             if link.contains(Link::FOLLOW_PREVIEW) {
+                accepted |= Link::FOLLOW_PREVIEW;
                 session.follow_active_preview = follow;
             }
             let mut rows_changed = false;
@@ -1101,30 +1314,39 @@ impl MultiViewHost {
                 && session
                     .edit_capabilities()
                     .contains(EditCapabilities::SELECTION)
-                && *session.selection != *selection
             {
-                session.selection.clone_from(selection);
-                rows_changed = session.track_filter.selected_only;
+                accepted |= Link::SELECTION;
+                if *session.selection != *selection {
+                    session.selection.clone_from(selection);
+                    rows_changed = session.track_filter.selected_only;
+                }
             }
             if let Some(collapse) = &collapsed
                 && link.contains(Link::COLLAPSE)
-                && *session.collapsed_tracks != *collapse
             {
-                session.collapsed_tracks.clone_from(collapse);
-                rows_changed = true;
+                accepted |= Link::COLLAPSE;
+                if *session.collapsed_tracks != *collapse {
+                    session.collapsed_tracks.clone_from(collapse);
+                    rows_changed = true;
+                }
             }
             if let Some(filter) = &filter
                 && link.contains(Link::FILTER)
-                && *session.track_filter != *filter
             {
-                session.track_filter.clone_from(filter);
-                rows_changed = true;
+                accepted |= Link::FILTER;
+                if *session.track_filter != *filter {
+                    session.track_filter.clone_from(filter);
+                    rows_changed = true;
+                }
             }
-            if rows_changed {
-                session.clamp_track_scroll(&self.doc)?;
+            if rows_changed && session.viewport.validate_for_projection().is_ok() {
+                // A peer's externally dirty viewport must never reject a published edit.
+                let _ = session.reconcile_viewport(&self.doc);
             }
-            pane.last_link = Some(stamp);
-            pane.link_state.observe(session, link);
+            if accepted != Link::empty() {
+                pane.last_link = Some(stamp);
+                pane.link_state.observe(session, accepted);
+            }
         }
         let source = self.panes.get_mut(&origin).ok_or(MISSING_PANE)?;
         source.last_link = Some(stamp);
@@ -1160,6 +1382,89 @@ impl MultiViewHost {
         }
         let outcome = crate::interaction::plan_paste_keys(self.doc(), clipboard, options)?;
         self.apply_outcome_from(Some(id), outcome, "Paste keys")
+    }
+
+    /// Like timeline shortcuts, disabled commands remain unconsumed and preserve capture.
+    pub fn execute_outliner_command(
+        &mut self,
+        id: SessionId,
+        cmd: OutlinerCommand,
+    ) -> Result<InputOutcome> {
+        use EditCapabilities as Caps;
+        use OutlinerCommand as Cmd;
+        let before = self.before_input(id)?;
+        let (doc, pane) = self.sync_pane(id)?;
+        let mut out = InputOutcome::default();
+        let required = match cmd {
+            Cmd::SelectTrack { .. } => Caps::SELECTION,
+            Cmd::ToggleFlag { .. } => Caps::TRACK_PROPERTIES,
+            Cmd::MoveTrack { .. } | Cmd::MoveSibling { .. } => Caps::HIERARCHY,
+            Cmd::ToggleCollapsed(_) | Cmd::RevealTrack { .. } => Caps::empty(),
+        };
+        let session = &mut pane.session;
+        if !session.edit_capabilities().contains(required) {
+            before.finish(self, id, &mut out);
+            return Ok(out);
+        }
+        session.viewport.validate_for_projection()?;
+        // Plan first so a rejected move cannot tear down a valid gesture.
+        let edit = match cmd {
+            Cmd::ToggleFlag { track, flag } => Some((
+                plan_toggle_track_flag(doc, track, flag)?,
+                "Toggle track flag",
+            )),
+            Cmd::MoveTrack {
+                track,
+                parent,
+                index,
+            } => Some((plan_move_track(doc, track, parent, index)?, "Move track")),
+            Cmd::MoveSibling { track, forward } => {
+                Some((plan_move_sibling(doc, track, forward)?, "Move track"))
+            }
+            Cmd::SelectTrack { track, .. }
+            | Cmd::ToggleCollapsed(track)
+            | Cmd::RevealTrack { track, .. } => {
+                doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+                None
+            }
+        };
+        let cancelled = session.cancel_gesture(doc)?;
+        out.lease_event = cancelled.lease_event;
+        out.consumed = true;
+        out.needs_redraw = cancelled.gesture.is_some();
+        match cmd {
+            Cmd::SelectTrack { track, intent } => {
+                use crate::interaction::SelectionIntent;
+                let selection = &session.selection;
+                let unchanged = match intent {
+                    SelectionIntent::Replace => {
+                        selection.len() == 1 && selection.primary_track() == Some(track)
+                    }
+                    SelectionIntent::Extend => selection.tracks.contains(&track),
+                    SelectionIntent::Toggle => false,
+                };
+                if !unchanged {
+                    session.selection.select_track(track, intent);
+                }
+            }
+            Cmd::ToggleCollapsed(track) => {
+                session.toggle_collapsed(doc, track)?;
+            }
+            Cmd::RevealTrack { track, alignment } => {
+                session.scroll_to_track(doc, track, alignment)?;
+            }
+            _ => {}
+        }
+        session.sync_document(doc)?;
+        if let Some((edit, label)) = edit
+            && self.apply_outcome_from(Some(id), edit, label)?.is_some()
+        {
+            out.committed.clone_from(&self.last_commit);
+        } else {
+            self.sync_links(id)?;
+        }
+        before.finish(self, id, &mut out);
+        Ok(out)
     }
 
     pub fn execute_command(
@@ -1236,7 +1541,7 @@ mod tests {
         assert_eq!(host.pane(pane).unwrap().snapshot.identity, Some(initial));
         assert!(matches!(
             host.pending_changes(pane),
-            PendingPaneChanges::Incremental([_])
+            PendingPaneChanges::Incremental(changes) if changes.len() == 1
         ));
         let (layers, out) = host.update_snapshot(pane).unwrap();
         assert_eq!(
@@ -1262,7 +1567,7 @@ mod tests {
         host.apply_edit(&delta, "Edit").unwrap();
         assert!(matches!(
             host.pending_changes(slow),
-            PendingPaneChanges::Incremental([_, _])
+            PendingPaneChanges::Incremental(changes) if changes.len() == 2
         ));
         let (layers, out) = host.update_snapshot(pane).unwrap();
         assert!(layers.geometry && !layers.ruler && !layers.curves);
@@ -1280,7 +1585,7 @@ mod tests {
         host.redo().unwrap();
         assert!(matches!(
             host.pending_changes(pane),
-            PendingPaneChanges::Incremental([_, _])
+            PendingPaneChanges::Incremental(changes) if changes.len() == 2
         ));
         let alloc = allocation_counter::measure(|| {
             let (layers, out) = host.update_snapshot(pane).unwrap();

@@ -19,18 +19,48 @@ use crate::interaction::{
     plan_mirror_keys, plan_move_sibling, plan_move_track, plan_paste_keys, plan_quantize_keys,
     plan_set_key_tangents,
 };
-use crate::model::TimelineDoc;
 use crate::model::preview::{KeyCollisionPolicy, ReadView};
+use crate::model::{TimelineDoc, TrackFlags};
 use crate::nle::PlanResult;
 use crate::time::{Tick, TickRange, TickReal};
 use crate::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack};
 use crate::view::{
-    RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, Viewport2D, VisibleTrackRow,
+    RowLayoutConfig, RowMetrics, TimelineViewSnapshot, TrackFilter, UpdatedLayers, Viewport2D,
+    VisibleTrackRow,
 };
 use crate::{
-    EditCapabilities, HistoryJumpStamp, HistoryLimits, InteractionProfile, TimelineCommand,
+    CommitSummary, EditCapabilities, HistoryJumpStamp, HistoryLimits, InteractionProfile,
+    LayerRevisions, PaneQuery, ScrollAlignment, TimelineCommand,
 };
 use alloc::vec::Vec;
+
+/// Commands shared by outliner menus, headers and keyboard navigation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutlinerCommand {
+    SelectTrack {
+        track: TrackId,
+        intent: crate::interaction::SelectionIntent,
+    },
+    ToggleCollapsed(TrackId),
+    ToggleFlag {
+        track: TrackId,
+        flag: TrackFlags,
+    },
+    MoveTrack {
+        track: TrackId,
+        parent: Option<TrackId>,
+        index: usize,
+    },
+    MoveSibling {
+        track: TrackId,
+        forward: bool,
+    },
+    RevealTrack {
+        track: TrackId,
+        alignment: ScrollAlignment,
+    },
+}
 
 /// Single-view workspace. The one pane lives for the entire workspace lifetime.
 #[derive(Debug)]
@@ -76,6 +106,10 @@ impl DopesheetWorkspace {
 
     pub const fn stamp(&self) -> DocumentStamp {
         self.host.stamp()
+    }
+
+    pub fn last_commit(&self) -> Option<&CommitSummary> {
+        self.host.last_commit()
     }
 
     pub const fn history(&self) -> &HistoryStack {
@@ -130,6 +164,59 @@ impl DopesheetWorkspace {
 
     pub fn header_rows(&self) -> &[VisibleTrackRow] {
         self.pane().header_rows()
+    }
+
+    pub fn header_row_metrics(&self) -> RowMetrics {
+        self.pane().header_row_metrics()
+    }
+
+    pub fn header_rows_revision(&self) -> u64 {
+        self.pane().header_rows_revision()
+    }
+
+    pub fn layer_revisions(&self) -> LayerRevisions {
+        self.pane().layer_revisions()
+    }
+
+    pub fn pane_query(&self) -> Result<PaneQuery<'_>> {
+        self.session().pane_query(self.doc())
+    }
+
+    pub fn primary_editable_curve(&self) -> Option<TrackId> {
+        self.session().primary_editable_curve(self.doc())
+    }
+
+    pub fn execute_outliner_command(&mut self, cmd: OutlinerCommand) -> Result<InputOutcome> {
+        let (host, id) = self.parts_mut();
+        host.execute_outliner_command(id, cmd)
+    }
+
+    pub fn scroll_to_track(&mut self, track: TrackId, alignment: ScrollAlignment) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.scroll_to_track(id, track, alignment)
+    }
+
+    pub fn set_row_height_anchored(
+        &mut self,
+        new_row_height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.set_row_height_anchored(id, new_row_height_px, anchor_y_px)
+    }
+
+    pub fn set_layout_anchored(
+        &mut self,
+        new_layout: RowLayoutConfig,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.set_layout_anchored(id, new_layout, anchor_y_px)
+    }
+
+    pub fn reconcile_viewport(&mut self) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.reconcile_viewport(id)
     }
 
     pub fn snapshot(&self) -> &TimelineViewSnapshot {
@@ -641,6 +728,10 @@ impl TimelineEditor<'_> {
         self.doc().stamp()
     }
 
+    pub fn last_commit(&self) -> Option<&CommitSummary> {
+        self.parts().0.last_commit()
+    }
+
     pub fn history(&self) -> &HistoryStack {
         self.parts().0.history()
     }
@@ -668,6 +759,59 @@ impl TimelineEditor<'_> {
 
     pub fn header_rows(&self) -> &[VisibleTrackRow] {
         self.pane().header_rows()
+    }
+
+    pub fn header_row_metrics(&self) -> RowMetrics {
+        self.pane().header_row_metrics()
+    }
+
+    pub fn header_rows_revision(&self) -> u64 {
+        self.pane().header_rows_revision()
+    }
+
+    pub fn layer_revisions(&self) -> LayerRevisions {
+        self.pane().layer_revisions()
+    }
+
+    pub fn pane_query(&self) -> Result<PaneQuery<'_>> {
+        self.session().pane_query(self.doc())
+    }
+
+    pub fn primary_editable_curve(&self) -> Option<TrackId> {
+        self.session().primary_editable_curve(self.doc())
+    }
+
+    pub fn execute_outliner_command(&mut self, cmd: OutlinerCommand) -> Result<InputOutcome> {
+        let (host, id) = self.parts_mut();
+        host.execute_outliner_command(id, cmd)
+    }
+
+    pub fn scroll_to_track(&mut self, track: TrackId, alignment: ScrollAlignment) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.scroll_to_track(id, track, alignment)
+    }
+
+    pub fn set_row_height_anchored(
+        &mut self,
+        new_row_height_px: f32,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.set_row_height_anchored(id, new_row_height_px, anchor_y_px)
+    }
+
+    pub fn set_layout_anchored(
+        &mut self,
+        new_layout: RowLayoutConfig,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.set_layout_anchored(id, new_layout, anchor_y_px)
+    }
+
+    pub fn reconcile_viewport(&mut self) -> Result<bool> {
+        let (host, id) = self.parts_mut();
+        host.reconcile_viewport(id)
     }
 
     pub fn snapshot(&self) -> &TimelineViewSnapshot {
@@ -982,6 +1126,8 @@ impl TimelineEditor<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod wave4;
+
     use super::*;
     use crate::curve::{Interpolation, KeyTangent};
     use crate::interaction::{Modifiers, PointerButton};
@@ -1109,7 +1255,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(outcome.commit_proposal.is_some());
+        assert!(outcome.commit_proposal().is_some());
         assert_eq!(host.history().current_position(), 0);
         let receipt = host
             .apply_input_outcome(first, &mut outcome)
@@ -1771,7 +1917,7 @@ mod tests {
         let [a, b, c] = ids;
         host.handle_input(a, down(90.)).unwrap();
         let mut proposal = host.handle_input(a, up(94.)).unwrap();
-        assert!(proposal.commit_proposal.is_some());
+        assert!(proposal.commit_proposal().is_some());
         let mut incoming = host.doc().clone();
         let external = lease(&mut incoming, track);
         let old = host.stamp();
@@ -1813,7 +1959,7 @@ mod tests {
             host.apply_input_outcome(a, &mut proposal),
             Err(CoreError::InstanceMismatch { .. })
         ));
-        assert!(proposal.commit_proposal.is_some());
+        assert!(proposal.commit_proposal().is_some());
         assert!(matches!(
             host.apply_edit(&stale, "stale"),
             Err(CoreError::InstanceMismatch { .. })
@@ -1951,7 +2097,7 @@ mod tests {
                 0 => {
                     let mut out = host.handle_input(a, up(100.)).unwrap();
                     assert!(!out.changes.document_changed);
-                    assert!(out.commit_proposal.is_some());
+                    assert!(out.commit_proposal().is_some());
                     host.apply_input_outcome(a, &mut out).unwrap().unwrap();
                     assert!(out.changes.document_changed && out.changes.selection_changed);
                     assert!(host.apply_input_outcome(a, &mut out).unwrap().is_none());
@@ -1959,7 +2105,7 @@ mod tests {
                 1 => {
                     let out = host.dispatch_input(a, up(100.)).unwrap();
                     assert!(out.changes.document_changed && out.changes.selection_changed);
-                    assert!(out.commit_proposal.is_none());
+                    assert!(out.commit_proposal().is_none());
                 }
                 _ => {
                     host.commit_active_gesture(a).unwrap().unwrap();
@@ -2055,7 +2201,7 @@ mod tests {
         editor.set_edit_policy(EditPolicy::Editable).unwrap();
         editor.handle_input(down(90.)).unwrap();
         let mut controlled = editor.handle_input(up(84.)).unwrap();
-        assert!(controlled.commit_proposal.is_some());
+        assert!(controlled.commit_proposal().is_some());
         assert!(!controlled.changes.document_changed);
         editor
             .apply_input_outcome(&mut controlled)
@@ -2063,10 +2209,10 @@ mod tests {
             .unwrap();
         assert!(controlled.changes.document_changed);
         assert!(editor.can_undo());
-        assert_eq!(editor.undo_label(), Some("Edit keys"));
+        assert_eq!(editor.undo_label(), Some("Move keys"));
         editor.undo().unwrap();
         assert!(editor.can_redo());
-        assert_eq!(editor.redo_label(), Some("Edit keys"));
+        assert_eq!(editor.redo_label(), Some("Move keys"));
         editor.redo().unwrap();
         editor.jump_history(editor.stamp(), 0).unwrap();
         editor.dispatch_input(down(90.)).unwrap();
@@ -2194,11 +2340,17 @@ mod tests {
         quantize(&mut host.editor(b).unwrap(), 60);
         let head = host.stamp();
         assert!(host.apply_input_outcome(a, &mut undo).is_err());
-        assert_eq!(undo.history_command, Some(TimelineCommand::Undo));
+        assert!(matches!(
+            undo.history_command(),
+            Some((crate::HistoryCommand::Undo, _))
+        ));
         assert_eq!(host.stamp(), head);
         assert_eq!(host.history().undo_len(), 2);
-        undo.history_command_stamp = None;
+        let mut undo = host.handle_input(a, history_input(false)).unwrap();
+        host.set_edit_capabilities(a, EditCapabilities::read_only())
+            .unwrap();
         assert!(host.apply_input_outcome(a, &mut undo).is_err());
+        assert!(undo.has_pending_action());
 
         let (doc, track, [key, ..]) = fixture();
         let mut ws = DopesheetWorkspace::from_doc(doc.clone(), viewport()).unwrap();
@@ -2234,7 +2386,7 @@ mod tests {
             redo.lease_event,
             Some(crate::interaction::LeaseEvent::Cancelled(lease))
         );
-        assert!(redo.history_command_stamp.is_none());
+        assert!(redo.pending_action.is_none());
 
         for command in [false, true] {
             let (mut host, [a, _, _], track, _) = host_fixture();
@@ -2306,9 +2458,9 @@ mod tests {
             workspace.dispatch_input(motion(180.)).unwrap();
             if controlled {
                 let mut out = workspace.dispatch_input_controlled(up(180.)).unwrap();
-                assert!(out.commit_proposal.is_some());
+                assert!(out.commit_proposal().is_some());
                 assert!(workspace.apply_input_outcome(&mut out).is_err());
-                assert!(out.commit_proposal.is_some());
+                assert!(out.commit_proposal().is_some());
             } else {
                 assert!(workspace.dispatch_input(up(180.)).is_err());
             }
@@ -2427,15 +2579,19 @@ mod tests {
         });
         host.handle_input(a, down(80.)).unwrap();
         let mut out = host.handle_input(a, up(100.)).unwrap();
-        assert!(out.nle_plan.is_some() && !out.changes.document_changed);
-        let old = out.nle_plan.as_ref().unwrap().stamp;
-        out.nle_plan.as_mut().unwrap().stamp.instance_id = host.doc().clone().instance_id();
+        assert!(out.nle_plan().is_some() && !out.changes.document_changed);
+        let old = out.nle_plan().unwrap().stamp;
+        if let Some(crate::PendingAction::Timeline { plan, .. }) = &mut out.pending_action {
+            plan.stamp.instance_id = host.doc().clone().instance_id();
+        }
         assert!(matches!(
             host.apply_input_outcome(a, &mut out),
             Err(CoreError::InstanceMismatch { .. })
         ));
         assert_eq!(host.stamp(), old);
-        out.nle_plan.as_mut().unwrap().stamp = old;
+        if let Some(crate::PendingAction::Timeline { plan, .. }) = &mut out.pending_action {
+            plan.stamp = old;
+        }
         host.apply_input_outcome(a, &mut out).unwrap().unwrap();
         assert!(out.changes.document_changed && !out.changes.selection_changed);
         assert!(!out.changes.preview_changed);

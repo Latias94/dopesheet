@@ -1,21 +1,75 @@
 //! Retained publication history and optional links between timeline panes.
 use crate::PublicationStamp;
 use crate::transaction::{ApplyReceipt, ChangeScope, ChangeSet};
-use alloc::vec::Vec;
+use alloc::collections::{VecDeque, vec_deque};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PendingPaneChanges<'a> {
     UpToDate,
-    Incremental(&'a [ChangeSet]),
+    Incremental(PublicationChanges<'a>),
     FullRebuild,
 }
 
-/// Parallel contiguous storage keeps borrowed ranges valid across wraparound.
+/// Chronological borrowed changes, including ranges that straddle the ring boundary.
+#[derive(Clone, Copy, Debug, Eq)]
+pub struct PublicationChanges<'a> {
+    ring: &'a VecDeque<ChangeSet>,
+    start: usize,
+}
+
+impl<'a> PublicationChanges<'a> {
+    pub fn len(&self) -> usize {
+        self.ring.len() - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> vec_deque::Iter<'a, ChangeSet> {
+        self.ring.range(self.start..)
+    }
+
+    pub fn get(&self, index: usize) -> Option<&'a ChangeSet> {
+        self.ring.get(self.start.checked_add(index)?)
+    }
+}
+
+impl PartialEq for PublicationChanges<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl core::ops::Index<usize> for PublicationChanges<'_> {
+    type Output = ChangeSet;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("publication index out of bounds")
+    }
+}
+
+impl<'a> IntoIterator for PublicationChanges<'a> {
+    type Item = &'a ChangeSet;
+    type IntoIter = vec_deque::Iter<'a, ChangeSet>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &PublicationChanges<'a> {
+    type Item = &'a ChangeSet;
+    type IntoIter = vec_deque::Iter<'a, ChangeSet>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+/// Parallel rings retain the before/after identities and their change sets.
 #[derive(Debug)]
 pub struct PublicationLog {
     capacity: usize,
-    stamps: Vec<(PublicationStamp, PublicationStamp)>,
-    changes: Vec<ChangeSet>,
+    stamps: VecDeque<(PublicationStamp, PublicationStamp)>,
+    changes: VecDeque<ChangeSet>,
 }
 
 impl Default for PublicationLog {
@@ -28,8 +82,8 @@ impl PublicationLog {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            stamps: Vec::new(),
-            changes: Vec::new(),
+            stamps: VecDeque::new(),
+            changes: VecDeque::new(),
         }
     }
     pub fn capacity(&self) -> usize {
@@ -57,38 +111,44 @@ impl PublicationLog {
         }
         if self
             .stamps
-            .last()
+            .back()
             .is_some_and(|&(_, after)| after != receipt.before_stamp)
         {
             self.clear();
         }
         if self.len() == self.capacity {
-            self.stamps.remove(0);
-            self.changes.remove(0);
+            self.stamps.pop_front();
+            self.changes.pop_front();
         }
         self.stamps
-            .push((receipt.before_stamp, receipt.after_stamp));
-        self.changes.push(receipt.changes.clone());
+            .push_back((receipt.before_stamp, receipt.after_stamp));
+        self.changes.push_back(receipt.changes.clone());
     }
     pub(crate) fn pending(&self, rev: u64, head: PublicationStamp) -> PendingPaneChanges<'_> {
         if rev == head.publish_rev {
             return PendingPaneChanges::UpToDate;
         }
-        if self.stamps.last().is_some_and(|&(_, after)| after == head)
-            && let Some(index) = self
+        if self.stamps.back().is_some_and(|&(_, after)| after == head)
+            && let Some((base, _)) = self.stamps.front()
+            && let Some(offset) = rev.checked_sub(base.publish_rev)
+            && let Ok(index) = usize::try_from(offset)
+            && self
                 .stamps
-                .iter()
-                .position(|(before, _)| before.publish_rev == rev)
+                .get(index)
+                .is_some_and(|(before, _)| before.publish_rev == rev)
         {
-            return PendingPaneChanges::Incremental(&self.changes[index..]);
+            return PendingPaneChanges::Incremental(PublicationChanges {
+                ring: &self.changes,
+                start: index,
+            });
         }
         PendingPaneChanges::FullRebuild
     }
     pub(crate) fn scopes(&self, count: usize) -> impl Iterator<Item = ChangeScope<'_>> {
+        let start = self.len() - count;
         self.stamps
-            .iter()
-            .zip(&self.changes)
-            .skip(self.len() - count)
+            .range(start..)
+            .zip(self.changes.range(start..))
             .map(|(&(before, after), changes)| ChangeScope {
                 before,
                 after,
@@ -127,5 +187,10 @@ impl core::ops::BitAnd for PaneLinkPolicy {
     type Output = Self;
     fn bitand(self, rhs: Self) -> Self {
         Self(self.0 & rhs.0)
+    }
+}
+impl core::ops::BitOrAssign for PaneLinkPolicy {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
     }
 }

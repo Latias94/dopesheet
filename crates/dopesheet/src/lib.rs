@@ -102,11 +102,12 @@ pub mod workspace;
 #[path = "workspace/publication.rs"]
 mod publication;
 #[cfg(feature = "edit")]
-pub use publication::{PaneLinkPolicy, PendingPaneChanges, PublicationLog};
+pub use publication::{PaneLinkPolicy, PendingPaneChanges, PublicationChanges, PublicationLog};
 
 #[cfg(feature = "edit")]
 pub use workspace::{
-    DopesheetWorkspace, MultiViewHost, PlaybackIntervals, TimelineEditor, TimelinePaneView,
+    DopesheetWorkspace, MultiViewHost, OutlinerCommand, PlaybackIntervals, TimelineEditor,
+    TimelinePaneView,
 };
 
 #[cfg(test)]
