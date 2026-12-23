@@ -39,9 +39,66 @@ pub enum YAxisMode {
     GroupedByUnit,
 }
 
+/// Logical pixel heights for the six outliner row kinds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackKindHeights {
+    pub group: f32,
+    pub curve: f32,
+    pub quat: f32,
+    pub discrete: f32,
+    pub clip: f32,
+    pub marker: f32,
+}
+impl TrackKindHeights {
+    pub const fn uniform(height: f32) -> Self {
+        Self {
+            group: height,
+            curve: height,
+            quat: height,
+            discrete: height,
+            clip: height,
+            marker: height,
+        }
+    }
+    fn valid(self) -> bool {
+        [
+            self.group,
+            self.curve,
+            self.quat,
+            self.discrete,
+            self.clip,
+            self.marker,
+        ]
+        .into_iter()
+        .all(|h| h.is_finite() && h > 0.0)
+    }
+    pub fn scaled(self, factor: f32) -> Result<Self> {
+        let next = Self {
+            group: self.group * factor,
+            curve: self.curve * factor,
+            quat: self.quat * factor,
+            discrete: self.discrete * factor,
+            clip: self.clip * factor,
+            marker: self.marker * factor,
+        };
+        if factor <= 0.0 || !next.valid() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("TrackKindHeights"));
+        }
+        Ok(next)
+    }
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RowHeightPolicy {
+    #[default]
+    Uniform,
+    ByKind(TrackKindHeights),
+}
 /// Layout geometry parameters supplied by the UI adapter.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RowLayoutConfig {
+    pub height_policy: RowHeightPolicy,
     pub row_height_px: f32,
     pub ruler_height_px: f32,
     pub header_width_px: f32,
@@ -50,6 +107,7 @@ pub struct RowLayoutConfig {
 impl Default for RowLayoutConfig {
     fn default() -> Self {
         Self {
+            height_policy: RowHeightPolicy::Uniform,
             row_height_px: 24.0,
             ruler_height_px: 28.0,
             header_width_px: 220.0,
@@ -58,12 +116,30 @@ impl Default for RowLayoutConfig {
 }
 
 impl RowLayoutConfig {
+    pub fn height_for_kind(&self, kind: super::VisibleTrackKind) -> f32 {
+        use super::VisibleTrackKind as Kind;
+        let RowHeightPolicy::ByKind(h) = self.height_policy else {
+            return self.row_height_px;
+        };
+        match kind {
+            Kind::Group => h.group,
+            Kind::Curve => h.curve,
+            Kind::Quat => h.quat,
+            Kind::Discrete => h.discrete,
+            Kind::Clip => h.clip,
+            Kind::Marker => h.marker,
+        }
+    }
     /// Scales layout dimensions uniformly by a positive finite factor (e.g. `2.0` for 2x text).
     pub fn scaled(self, factor: f32) -> Result<Self> {
         if !factor.is_finite() || factor <= 0.0 {
             return Err(CoreError::NonFiniteOrOutOfDomain("RowLayoutConfig::scaled"));
         }
         let next = Self {
+            height_policy: match self.height_policy {
+                RowHeightPolicy::Uniform => RowHeightPolicy::Uniform,
+                RowHeightPolicy::ByKind(h) => RowHeightPolicy::ByKind(h.scaled(factor)?),
+            },
             row_height_px: self.row_height_px * factor,
             ruler_height_px: self.ruler_height_px * factor,
             header_width_px: self.header_width_px * factor,
@@ -255,8 +331,13 @@ impl Viewport2D {
         TimeAxis::new(self)
     }
 
-    /// Returns the validated vertical row axis for this viewport's dopesheet/outliner pane.
-    pub fn row_axis(&self) -> Result<super::RowAxis> {
+    /// Raw graph axis before applying normalization or gesture locks.
+    pub fn value_axis(&self) -> Result<super::ValueAxis> {
+        super::ValueAxis::from_viewport(self)
+    }
+
+    /// Uniform fallback for callers without a document. Pane queries resolve variable heights.
+    pub fn row_axis(&self) -> Result<super::RowAxis<'static>> {
         super::RowAxis::from_viewport(self)
     }
 
@@ -276,6 +357,7 @@ impl Viewport2D {
             || !(self.value_max - self.value_min).is_finite()
             || !self.layout.header_width_px.is_finite()
             || self.layout.header_width_px < 0.0
+            || matches!(self.layout.height_policy,RowHeightPolicy::ByKind(h) if !h.valid())
             || !self.layout.row_height_px.is_finite()
             || self.layout.row_height_px <= 0.0
             || !self.layout.ruler_height_px.is_finite()
@@ -672,6 +754,7 @@ pub struct RippleGhostClip {
 /// Read-only borrowed overlay state supplied by a view session when building a snapshot (`0 B` borrow).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewOverlayInput<'a> {
+    pub row_height_overrides: &'a [(TrackId, f32)],
     pub collapsed_tracks: &'a [TrackId],
     pub track_filter: Option<&'a TrackFilter>,
     /// Optionally freezes the selection used by `selected_only` during a marquee gesture.
@@ -704,6 +787,7 @@ pub struct ViewOverlayInput<'a> {
 impl<'a> ViewOverlayInput<'a> {
     pub(crate) fn track_visibility(self) -> rows::TrackVisibility<'a> {
         let visibility = rows::TrackVisibility {
+            overrides: self.row_height_overrides,
             collapsed: self.collapsed_tracks,
             filter: self.track_filter.filter(|filter| filter.is_active()),
             selected_tracks: self.selected_tracks,
@@ -740,15 +824,27 @@ pub(crate) struct PaneRows {
     pub filter: FilterWorkspace,
     pub expanded: ExpandedRowIndex,
     pub source: Option<(u64, RowVersions)>,
+    pub heights: Option<(RowLayoutConfig, u64)>,
 }
 
 impl PaneRows {
-    pub fn rebuild(&mut self, doc: &TimelineDoc, overlay: &ViewOverlayInput<'_>) {
+    pub fn rebuild(
+        &mut self,
+        doc: &TimelineDoc,
+        overlay: &ViewOverlayInput<'_>,
+        layout: &RowLayoutConfig,
+    ) {
         if !self.topology.is_current(doc) {
             self.topology.rebuild(doc);
         }
-        self.filter
-            .rebuild(doc, &self.topology, overlay, &[], &mut self.expanded);
+        self.filter.rebuild_with_layout(
+            doc,
+            &self.topology,
+            overlay,
+            &[],
+            layout,
+            &mut self.expanded,
+        );
     }
 
     pub fn query(&self, viewport: &Viewport2D, graph: bool) -> VisibilityQuery<'_> {
@@ -756,7 +852,9 @@ impl PaneRows {
             return VisibilityQuery::for_graph(&self.topology, &self.expanded, &self.filter);
         }
         let window = viewport.pane_y_ranges().dopesheet.map_or(0..0, |pane| {
-            super::RowAxis::for_pane(viewport, pane).visible_range(self.expanded.rows().len())
+            self.expanded
+                .for_pane(viewport, pane)
+                .visible_range(self.expanded.rows().len())
         });
         VisibilityQuery::new(&self.topology, &self.expanded, Some(window))
     }

@@ -41,6 +41,7 @@ impl TimelineSession {
             _ => (&[][..], &[][..], &[][..], &[][..], None, &[][..]),
         };
         ViewOverlayInput {
+            row_height_overrides: &self.row_height_overrides,
             collapsed_tracks: &self.collapsed_tracks,
             track_filter: Some(&self.track_filter),
             track_filter_selection: match &self.gesture {
@@ -137,12 +138,23 @@ impl TimelineSession {
         };
         let source = (data, self.row_versions());
         let current = self.rows.borrow();
-        if !current.topology.is_current(doc) || current.source != Some(source) {
+        let heights = (self.viewport.layout, self.row_height_overrides.version);
+        let filter_changed = !current.topology.is_current(doc) || current.source != Some(source);
+        if filter_changed || current.heights != Some(heights) {
             drop(current);
             let mut rows = self.rows.try_borrow_mut().map_err(|_| {
                 crate::CoreError::EditRejected("pane rows in use by another document")
             })?;
-            rows.rebuild(doc, &self.overlay_input());
+            if filter_changed {
+                rows.rebuild(doc, &self.overlay_input(), &self.viewport.layout);
+            } else {
+                rows.expanded.rebuild_heights(
+                    doc,
+                    &self.viewport.layout,
+                    &self.row_height_overrides,
+                );
+            }
+            rows.heights = Some(heights);
             rows.source = Some(source);
         }
         Ok(())

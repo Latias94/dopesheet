@@ -3,7 +3,7 @@ use super::{
     GestureCancellation, GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers,
     PointerButton, ReadView, Result, RippleOptions, SelectionIntent, SelectionSet,
     ShiftClickBehavior, SnapConfig, SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession,
-    TrackFilter,
+    TrackFilter, TrackId, Vec,
 };
 
 impl TimelineSession {
@@ -164,7 +164,7 @@ impl TimelineSession {
     }
 }
 
-/// Pane settings that survive a document reload. Document handles and live state stay local.
+/// Pane settings that survive a document reload. Row overrides are retained only for tracks present in the destination.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionPreferences {
     pub snap_config: SnapConfig,
@@ -176,6 +176,7 @@ pub struct SessionPreferences {
     pub key_collision_policy: KeyCollisionPolicy,
     pub retime_cage_enabled: bool,
     pub follow_active_preview: bool,
+    pub row_height_overrides: Vec<(TrackId, f32)>,
     pub track_filter: TrackFilter,
     pub profile: InteractionProfile,
     pub capabilities: Caps,
@@ -193,6 +194,7 @@ impl TimelineSession {
             key_collision_policy: self.key_collision_policy,
             retime_cage_enabled: self.retime_cage_enabled,
             follow_active_preview: self.follow_active_preview,
+            row_height_overrides: self.row_height_overrides.clone(),
             track_filter: self.track_filter.clone(),
             profile: self.profile,
             capabilities: self.capabilities,
@@ -215,11 +217,22 @@ impl TimelineSession {
             key_collision_policy,
             retime_cage_enabled,
             follow_active_preview,
+            mut row_height_overrides,
             track_filter,
             profile,
             capabilities,
         } = prefs;
+        if row_height_overrides
+            .iter()
+            .any(|&(_, h)| !h.is_finite() || h <= 0.0)
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
+        }
+        row_height_overrides.retain(|&(id, _)| doc.track(id).is_some());
+        row_height_overrides.sort_unstable_by_key(|e| e.0);
+        row_height_overrides.dedup_by_key(|e| e.0);
         let cancellation = self.set_edit_capabilities(doc, capabilities)?;
+        *self.row_height_overrides = row_height_overrides;
         self.snap_config = snap_config;
         self.hit_radii = hit_radii;
         self.frame_key_behavior = frame_key_behavior;

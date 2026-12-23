@@ -6,7 +6,7 @@ use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
 use crate::model::{TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange};
-use crate::view::{RetimeCageBounds, RowAxis, ViewOverlayInput, Viewport2D};
+use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
 
 use super::geometry::{Geometry, KeyPoint, Pane, Point, in_pane, project_y, tick_bounds};
 
@@ -282,25 +282,22 @@ impl<'a> HitTest<'a> {
     fn row_hit(self, pointer: Point, pane: Pane) -> HitTarget {
         let y = f64::from(pointer.1);
         let geometry = self.geometry();
-        let row_axis = RowAxis::for_pane(self.viewport, pane);
         let hit = if let Some(cache) = self.rows {
             let rows = cache.borrow();
-            row_axis
-                .row_at_canvas_y(pointer.1, rows.expanded.rows().len())
+            let axis = rows.expanded.for_pane(self.viewport, pane);
+            axis.row_at_canvas_y(pointer.1, rows.expanded.rows().len())
                 .and_then(|i| {
-                    let track = rows.expanded.rows()[i];
-                    Some((i, (track, self.doc.track(track)?)))
+                    let id = rows.expanded.rows()[i];
+                    Some((id, self.doc.track(id)?, axis.screen_bounds(i)))
                 })
         } else {
-            geometry.rows().enumerate().find(|&(index, _)| {
-                let (top, bottom) = row_axis.screen_bounds(index);
-                (top..bottom).contains(&y)
-            })
+            geometry
+                .sheet_rows(pane)
+                .find(|&(_, _, (top, bottom))| (top..bottom).contains(&y))
         };
-        let Some((index, (track, entry))) = hit else {
+        let Some((track, entry, (top, bottom))) = hit else {
             return HitTarget::Empty;
         };
-        let (top, bottom) = geometry.row(pane, index);
         let x = f64::from(pointer.0);
         let center_dy = y - f64::midpoint(top, bottom);
         let radius = f64::from(self.radii.key_px);
@@ -610,19 +607,14 @@ impl<'a> HitTest<'a> {
                 )
             } else {
                 let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
-                let mut rows = geometry.rows().enumerate().filter(|(_, (track, _))| {
+                let mut rows = geometry.sheet_rows(pane).filter(|(track, _, _)| {
                     self.overlay
                         .selected_keys
                         .iter()
-                        .any(|&(selected, _)| selected == *track)
+                        .any(|&(id, _)| id == *track)
                 });
-                let top = rows
-                    .next()
-                    .map_or(f64::from(pane.0), |(i, _)| geometry.row(pane, i).0);
-                let bottom = rows.last().map_or(
-                    top + f64::from(self.viewport.layout.row_height_px),
-                    |(i, _)| geometry.row(pane, i).1,
-                );
+                let (_, _, (top, first_bottom)) = rows.next()?;
+                let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);
                 (top, bottom, false)
             };
         let (x, y) = (f64::from(x), f64::from(y));

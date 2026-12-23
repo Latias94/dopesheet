@@ -83,7 +83,7 @@ pub(super) fn project(
     let mut edge = (i128::from(start.floor_tick().0).div_euclid(size) + 1) * size;
     let mut lo = start;
     let mut prev_x = window.x(lo);
-    let mut writer = PolylineWriter::new(&mut out.m4_points, graph.axis.rect);
+    let mut writer = PolylineWriter::new(&mut out.m4_points, graph.rect());
     let mut emit = |range: Range<usize>| {
         out.m4_strips.push(VisibleM4Strip {
             track_id: id,
@@ -153,7 +153,8 @@ pub(super) fn project(
                         cursor..span_end,
                     );
                     for pair in points.windows(2) {
-                        let [a, b] = [pair[0], pair[1]].map(|p| [p.x, graph.axis.y(p.value)]);
+                        let [a, b] =
+                            [pair[0], pair[1]].map(|p| [p.x, graph.axis.value_to_y(p.value)]);
                         if let Some(range) = writer.line(a, b) {
                             emit(range);
                         }
@@ -193,7 +194,7 @@ pub(super) fn project(
         if let Some((hi, hi_x, first, last, spans, next_cursor)) = pyramid_bin {
             let points = pyramid_bin_points(doc, id, view, window, lo, hi, first, last, spans)?;
             for pair in points.windows(2) {
-                let [a, b] = [pair[0], pair[1]].map(|p| [p.x, graph.axis.y(p.value)]);
+                let [a, b] = [pair[0], pair[1]].map(|p| [p.x, graph.axis.value_to_y(p.value)]);
                 if let Some(range) = writer.line(a, b) {
                     emit(range);
                 }

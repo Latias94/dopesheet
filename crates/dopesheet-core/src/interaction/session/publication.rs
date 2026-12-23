@@ -24,6 +24,11 @@ impl TimelineSession {
             self.hovered_clip = None;
             self.binding = Some(stamp);
             self.selection.update(|set| set.prune_stale(doc));
+            self.row_height_overrides.update(|entries| {
+                let before = entries.len();
+                entries.retain(|&(id, _)| doc.track(id).is_some());
+                entries.len() != before
+            });
             self.collapsed_tracks.update(|tracks| {
                 let before = tracks.len();
                 tracks.retain(|&track| doc.track(track).is_some());

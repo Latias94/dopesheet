@@ -17,11 +17,10 @@ use crate::time::{
 use crate::transaction::{ChangeScope, TrackChangeMask as Mask};
 use crate::{DocumentRevisions, PublicationStamp, SessionId};
 
-use super::graph::{CurveRange, YProjection};
+use super::ValueAxis;
+use super::graph::CurveRange;
 use super::summary::{DensityBucket, RowMetrics, SummaryTick};
-use super::{
-    RowAxis, SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
-};
+use super::{SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode};
 
 fn next_snapshot_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -504,6 +503,18 @@ pub struct VisibleRippleGhost {
     pub height: f32,
 }
 
+/// Contiguous slices belonging to one expanded graph curve, in projection order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CurvePrimitiveRanges {
+    pub track_id: TrackId,
+    pub unit: UnitTag,
+    pub curve_segments: Range<usize>,
+    pub polyline_points: Range<usize>,
+    pub m4_strips: Range<usize>,
+    pub m4_points: Range<usize>,
+    pub graph_keys: Range<usize>,
+    pub tangent_handles: Range<usize>,
+}
 /// Reusable, owned projection of a document and view overlay. All primitives are stored flat.
 /// Rebuilding reuses storage once it has been sized for the working set.
 #[derive(Debug, Default)]
@@ -532,6 +543,8 @@ pub struct TimelineViewSnapshot {
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
     pub summary_keys: Vec<SummaryKeyMarker>,
     pub density_spans: Vec<DensitySpan>,
+    pub(super) curve_offsets: Vec<CurvePrimitiveRanges>,
+    pub(super) curve_by_slot: Vec<usize>,
     pub curve_segments: Vec<VisibleCurveSegment>,
     pub polyline_points: Vec<[f32; 2]>,
     pub m4_strips: Vec<VisibleM4Strip>,
@@ -557,11 +570,42 @@ pub struct TimelineViewSnapshot {
 }
 
 impl TimelineViewSnapshot {
+    pub fn curve_count(&self) -> usize {
+        self.curve_offsets.len()
+    }
+    pub fn curve_ranges(&self, curve_index: usize) -> Option<&CurvePrimitiveRanges> {
+        self.curve_offsets.get(curve_index)
+    }
+    pub fn curve_ranges_for_track(&self, track_id: TrackId) -> Option<&CurvePrimitiveRanges> {
+        let index = *self.curve_by_slot.get(track_id.index() as usize)?;
+        self.curve_ranges(index).filter(|r| r.track_id == track_id)
+    }
+    pub fn curve_segments_for(&self, curve_index: usize) -> &[VisibleCurveSegment] {
+        self.curve_ranges(curve_index)
+            .and_then(|r| self.curve_segments.get(r.curve_segments.clone()))
+            .unwrap_or_default()
+    }
+    pub fn m4_strips_for(&self, curve_index: usize) -> &[VisibleM4Strip] {
+        self.curve_ranges(curve_index)
+            .and_then(|r| self.m4_strips.get(r.m4_strips.clone()))
+            .unwrap_or_default()
+    }
+    pub fn graph_keys_for(&self, curve_index: usize) -> &[VisibleGraphKey] {
+        self.curve_ranges(curve_index)
+            .and_then(|r| self.graph_keys.get(r.graph_keys.clone()))
+            .unwrap_or_default()
+    }
+    pub fn tangent_handles_for(&self, curve_index: usize) -> &[VisibleTangentHandle] {
+        self.curve_ranges(curve_index)
+            .and_then(|r| self.tangent_handles.get(r.tangent_handles.clone()))
+            .unwrap_or_default()
+    }
     pub fn damage(&self) -> &[ProjectionDamage] {
         &self.damage
     }
 
-    /// Record independent header damage after the host updates graph-only rows.
+    /// Compatibility hook for hosts maintaining additional header state.
+    /// The snapshot already projects and tracks its own rows in every view mode.
     /// Pass the layers returned by the current projection to avoid double counting.
     pub fn mark_rows_updated(&mut self, layers: &mut UpdatedLayers) {
         if !self.damage.contains(&ProjectionDamage::Rows) {
@@ -663,6 +707,8 @@ impl TimelineViewSnapshot {
         self.dopesheet_keys.clear();
         self.summary_keys.clear();
         self.density_spans.clear();
+        self.curve_offsets.clear();
+        self.curve_by_slot.clear();
         self.curve_segments.clear();
         self.polyline_points.clear();
         self.m4_strips.clear();
@@ -883,8 +929,9 @@ fn update<'c>(
         let y = old.viewport.layout != vp.layout
             || old.viewport.canvas_px.1.to_bits() != vp.canvas_px.1.to_bits()
             || old.viewport.mode != vp.mode;
-        let scroll = old.viewport.scroll_y_px.to_bits() != vp.scroll_y_px.to_bits()
-            && vp.pane_y_ranges().dopesheet.is_some();
+        let scroll = old.viewport.scroll_y_px.to_bits() != vp.scroll_y_px.to_bits();
+        let row_transform = scroll || old.heights != state.heights;
+        let sheet_scroll = row_transform && vp.pane_y_ranges().dopesheet.is_some();
         let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
             || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
         flags.layout = y
@@ -900,7 +947,7 @@ fn update<'c>(
         flags.selection = old.selection != state.selection;
         flags.graph_styles = flags.selection || old.overlay.hover_key != state.overlay.hover_key;
         flags.styles = flags.graph_styles || old.overlay.hover_clip != state.overlay.hover_clip;
-        flags.overlay = flags.transform || scroll || old.overlay != state.overlay;
+        flags.overlay = flags.transform || sheet_scroll || old.overlay != state.overlay;
         if flags.layout
             && (!out.ripple_ghosts_px.is_empty()
                 || !session.overlay_input().ripple_ghosts.is_empty())
@@ -908,7 +955,7 @@ fn update<'c>(
             flags.overlay = true;
         }
         flags.curves = x || axis || old.overlay.locks != state.overlay.locks;
-        flags.geometry = x || scroll;
+        flags.geometry = x || sheet_scroll;
         if (old.overlay.reflow || state.overlay.reflow)
             && old.overlay.placements != state.overlay.placements
         {
@@ -916,7 +963,7 @@ fn update<'c>(
             out.capture_reflow(doc, session);
             out.dirty_tracks.extend_from_slice(&out.reflow_tracks);
         }
-        flags.rows = scroll;
+        flags.rows = row_transform;
         let mut cursor = id.publication();
         let mut supplied = false;
         for change in changes {
@@ -1208,7 +1255,7 @@ fn build(
 
     let mut owned_rows = if borrowed_rows.is_none() {
         let mut rows = core::mem::take(&mut snapshot.standalone_rows);
-        rows.rebuild(doc, overlay);
+        rows.rebuild(doc, overlay, &viewport.layout);
         Some(rows)
     } else {
         None
@@ -1264,18 +1311,13 @@ fn render(
     let mut row_selection_changed = false;
     if layers.rows {
         snapshot.visible_rows.clear();
-        if sheet {
-            let total_rows = super::summary::project_rows(
-                doc,
-                viewport,
-                input.overlay,
-                &mut snapshot.visible_rows,
-                Some(input.rows),
-            )?;
-            snapshot.row_metrics = super::row_metrics(viewport, total_rows);
-        } else {
-            snapshot.row_metrics = super::row_metrics(viewport, input.rows.expanded.rows().len());
-        }
+        snapshot.row_metrics = super::summary::project_rows(
+            doc,
+            viewport,
+            input.overlay,
+            &mut snapshot.visible_rows,
+            Some(input.rows),
+        )?;
     }
     let redraw_sheet = full || flags.geometry || flags.layout;
     if redraw_sheet {
@@ -1304,7 +1346,7 @@ fn render(
     if sheet && flags.styles && !redraw_sheet {
         super::summary::restyle(doc, input, snapshot, flags.selection)?;
     }
-    if sheet && flags.selection && !layers.rows {
+    if flags.selection && !layers.rows {
         for row in &mut snapshot.visible_rows {
             let selected = input.overlay.selected_tracks.contains(&row.track_id);
             if row.selected != selected {
@@ -1319,6 +1361,8 @@ fn render(
     let redraw_graph = full || flags.layout || flags.curves;
     if redraw_graph {
         snapshot.scratch_curve_ranges.clear();
+        snapshot.curve_offsets.clear();
+        snapshot.curve_by_slot.clear();
         snapshot.curve_segments.clear();
         snapshot.segment_spans.clear();
         snapshot.m4_points.clear();
@@ -1353,7 +1397,7 @@ fn render(
         )?
         .1;
     }
-    let axis = super::graph::cached_axis(viewport, snapshot);
+    let axis = snapshot.value_axis(viewport).ok();
     if !redraw_graph
         && flags.graph_styles
         && let Some(axis) = axis
@@ -1374,7 +1418,7 @@ fn render(
 fn project_overlays(
     viewport: &Viewport2D,
     input: ProjectionInput<'_>,
-    axis: Option<YProjection>,
+    axis: Option<ValueAxis>,
     snapshot: &mut TimelineViewSnapshot,
 ) {
     let window = input.window;
@@ -1393,7 +1437,7 @@ fn project_overlays(
     snapshot.selection_rect = overlay.selection_rect;
     snapshot.retime_cage_px = overlay.retime_cage.map(|cage| {
         let sheet_y_range_px = viewport.pane_y_ranges().dopesheet.and_then(|pane| {
-            let row_axis = RowAxis::for_pane(viewport, pane);
+            let row_axis = input.rows.expanded.for_pane(viewport, pane);
             let mut first_top: Option<f64> = None;
             let mut last_bottom: Option<f64> = None;
             for (i, &track) in input.rows.expanded.rows().iter().enumerate() {
@@ -1415,12 +1459,19 @@ fn project_overlays(
             y_range_px: axis
                 .zip(cage.min_val.zip(cage.max_val))
                 .and_then(|(axis, (min, max))| {
-                    (min.is_finite() && max.is_finite())
-                        .then(|| (finite_pixel(axis.y(max)), finite_pixel(axis.y(min))))
+                    (min.is_finite() && max.is_finite()).then(|| {
+                        (
+                            finite_pixel(axis.value_to_y(max)),
+                            finite_pixel(axis.value_to_y(min)),
+                        )
+                    })
                 }),
             sheet_y_range_px,
         }
     });
+    if viewport.pane_y_ranges().dopesheet.is_none() {
+        return;
+    }
     snapshot
         .ripple_ghosts_px
         .extend(overlay.ripple_ghosts.iter().filter_map(|ghost| {

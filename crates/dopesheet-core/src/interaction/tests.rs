@@ -20,6 +20,7 @@ mod pane;
 mod playback_snap;
 mod projection;
 mod sessions;
+mod wave6;
 
 fn viewport() -> Viewport2D {
     Viewport2D {

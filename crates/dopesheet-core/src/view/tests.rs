@@ -1082,6 +1082,7 @@ fn row_axis_boundary_parity_and_anchored_layout_scaling() {
             row_height_px: 24.0,
             ruler_height_px: 28.0_f32.next_up(),
             header_width_px: 220.0,
+            ..RowLayoutConfig::default()
         },
         ..Viewport2D::default()
     };

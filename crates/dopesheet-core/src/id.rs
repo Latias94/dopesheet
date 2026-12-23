@@ -202,6 +202,12 @@ define_slot_id!(
     /// Generational handle to a track or group in [`crate::model::TimelineDoc`].
     TrackId
 );
+
+impl Default for TrackId {
+    fn default() -> Self {
+        Self::from_raw(0, 0)
+    }
+}
 define_slot_id!(
     /// Generational handle to a keyframe within a track (stable across time re-sorts).
     KeyId

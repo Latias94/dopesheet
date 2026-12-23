@@ -54,7 +54,7 @@ impl TimelineSession {
                 return Ok(false);
             };
             query
-                .axis
+                .row_axis()
                 .scroll_y_for_row(row, query.row_count(), alignment)
         };
         let changed = self.viewport.scroll_y_px.to_bits() != next.to_bits();
@@ -68,11 +68,14 @@ impl TimelineSession {
         new_row_height_px: f32,
         anchor_y_px: f32,
     ) -> Result<bool> {
-        self.check_document(doc)?;
-        let before = self.viewport;
-        self.viewport
-            .set_row_height_anchored(new_row_height_px, anchor_y_px)?;
-        self.finish_layout(doc, before)
+        self.set_layout_anchored(
+            doc,
+            RowLayoutConfig {
+                row_height_px: new_row_height_px,
+                ..self.viewport.layout
+            },
+            anchor_y_px,
+        )
     }
 
     pub fn set_layout_anchored(
@@ -81,18 +84,97 @@ impl TimelineSession {
         new_layout: RowLayoutConfig,
         anchor_y_px: f32,
     ) -> Result<bool> {
-        self.check_document(doc)?;
         let before = self.viewport;
-        self.viewport.set_layout_anchored(new_layout, anchor_y_px)?;
-        self.finish_layout(doc, before)
-    }
-
-    fn finish_layout(&mut self, doc: &TimelineDoc, before: Viewport2D) -> Result<bool> {
+        Viewport2D {
+            layout: new_layout,
+            ..before
+        }
+        .validate()?;
+        let anchor = self.row_anchor(doc, anchor_y_px)?;
+        self.viewport.layout = new_layout;
+        self.restore_row_anchor(doc, anchor, anchor_y_px)?;
         self.reconcile_viewport(doc)?;
         self.refresh_cage(doc);
         Ok(self.viewport != before)
     }
 
+    fn row_anchor(&self, doc: &TimelineDoc, y: f32) -> Result<(usize, f64)> {
+        if !y.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("row anchor"));
+        }
+        Ok(self.pane_query(doc)?.row_axis().anchor(y))
+    }
+    fn restore_row_anchor(
+        &mut self,
+        doc: &TimelineDoc,
+        anchor: (usize, f64),
+        y: f32,
+    ) -> Result<()> {
+        let next = self
+            .pane_query(doc)?
+            .row_axis()
+            .scroll_for_anchor(anchor, y);
+        self.viewport.scroll_y_px = next;
+        Ok(())
+    }
+    pub fn row_height_override(&self, track: TrackId) -> Option<f32> {
+        let i = self
+            .row_height_overrides
+            .binary_search_by_key(&track, |e| e.0)
+            .ok()?;
+        Some(self.row_height_overrides[i].1)
+    }
+    pub fn clear_row_height_overrides(&mut self) {
+        if !self.row_height_overrides.is_empty() {
+            self.row_height_overrides.clear();
+        }
+    }
+    pub fn set_track_row_height_anchored(
+        &mut self,
+        doc: &TimelineDoc,
+        track: TrackId,
+        height: Option<f32>,
+        anchor_y_px: f32,
+    ) -> Result<bool> {
+        self.set_track_row_height(doc, track, height, Some(anchor_y_px))
+    }
+    /// Set an absolute pixel height, or remove the override to inherit the layout.
+    pub fn set_track_row_height(
+        &mut self,
+        doc: &TimelineDoc,
+        track: TrackId,
+        height: Option<f32>,
+        anchor_y_px: Option<f32>,
+    ) -> Result<bool> {
+        self.check_document(doc)?;
+        self.viewport.validate()?;
+        doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+        if height.is_some_and(|h| !h.is_finite() || h <= 0.0) {
+            return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
+        }
+        let anchor = anchor_y_px.map(|y| self.row_anchor(doc, y)).transpose()?;
+        if self.row_height_override(track) == height {
+            return Ok(false);
+        }
+        match (
+            self.row_height_overrides
+                .binary_search_by_key(&track, |e| e.0),
+            height,
+        ) {
+            (Ok(i), Some(h)) => self.row_height_overrides[i].1 = h,
+            (Err(i), Some(h)) => self.row_height_overrides.insert(i, (track, h)),
+            (Ok(i), None) => {
+                self.row_height_overrides.remove(i);
+            }
+            (Err(_), None) => return Ok(false),
+        }
+        if let Some((a, y)) = anchor.zip(anchor_y_px) {
+            self.restore_row_anchor(doc, a, y)?;
+        }
+        self.reconcile_viewport(doc)?;
+        self.refresh_cage(doc);
+        Ok(true)
+    }
     pub fn clamp_track_scroll(&mut self, doc: &TimelineDoc) -> Result<bool> {
         self.scroll_tracks(doc, 0.0)
     }

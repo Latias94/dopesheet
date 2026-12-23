@@ -8,16 +8,19 @@ use core::cell::Ref;
 pub struct PaneQuery<'a> {
     rows: Ref<'a, PaneRows>,
     doc: &'a TimelineDoc,
-    pub(super) axis: RowAxis,
+    axis: RowAxis<'static>,
 }
 
 impl PaneQuery<'_> {
+    pub fn row_axis(&self) -> RowAxis<'_> {
+        self.rows.expanded.bind(self.axis)
+    }
     pub fn row_count(&self) -> usize {
         self.rows.expanded.rows().len()
     }
 
     pub fn row_metrics(&self) -> RowMetrics {
-        self.axis.metrics(self.row_count())
+        self.row_axis().metrics(self.row_count())
     }
 
     pub fn track_at_row(&self, row_index: usize) -> Option<TrackId> {
@@ -29,19 +32,20 @@ impl PaneQuery<'_> {
     }
 
     pub fn row_at_canvas_y(&self, canvas_y_px: f32) -> Option<usize> {
-        self.axis.row_at_canvas_y(canvas_y_px, self.row_count())
+        self.row_axis()
+            .row_at_canvas_y(canvas_y_px, self.row_count())
     }
 
     pub fn visible_row_range(&self) -> core::ops::Range<usize> {
-        self.axis.visible_range(self.row_count())
+        self.row_axis().visible_range(self.row_count())
     }
 
     pub fn row_content_bounds(&self, row_index: usize) -> Option<(f64, f64)> {
-        (row_index < self.row_count()).then(|| self.axis.content_bounds(row_index))
+        (row_index < self.row_count()).then(|| self.row_axis().content_bounds(row_index))
     }
 
     pub fn row_screen_bounds(&self, row_index: usize) -> Option<(f64, f64)> {
-        (row_index < self.row_count()).then(|| self.axis.screen_bounds(row_index))
+        (row_index < self.row_count()).then(|| self.row_axis().screen_bounds(row_index))
     }
 
     pub fn row_depth(&self, track: TrackId) -> Option<usize> {

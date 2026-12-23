@@ -47,6 +47,16 @@ fn assert_reference(
     assert_eq!(snapshot.identity, reference.identity);
     assert_eq!(snapshot.ruler_ticks, reference.ruler_ticks);
     assert_eq!(snapshot.visible_rows, reference.visible_rows);
+    assert_eq!(snapshot.row_metrics, reference.row_metrics);
+    assert_eq!(snapshot.curve_count(), reference.curve_count());
+    for i in 0..reference.curve_count() {
+        let expected = reference.curve_ranges(i).unwrap();
+        assert_eq!(snapshot.curve_ranges(i), Some(expected));
+        assert_eq!(
+            snapshot.curve_ranges_for_track(expected.track_id),
+            Some(expected)
+        );
+    }
     assert_eq!(snapshot.dopesheet_keys, reference.dopesheet_keys);
     assert_eq!(snapshot.summary_keys, reference.summary_keys);
     assert_eq!(snapshot.density_spans, reference.density_spans);

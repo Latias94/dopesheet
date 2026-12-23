@@ -91,6 +91,7 @@ pub(crate) struct OverlayState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ViewState {
     pub(crate) viewport: Viewport2D,
+    pub(crate) heights: u64,
     pub(crate) visibility: (u64, u64, Option<u64>),
     pub(crate) selection: u64,
     playhead: TickReal,
@@ -167,6 +168,7 @@ impl TimelineSession {
         };
         ViewState {
             viewport: self.viewport,
+            heights: self.row_height_overrides.version,
             visibility: self.visibility_versions(),
             selection: self.selection.version,
             playhead: self.playback.playhead,
@@ -200,7 +202,10 @@ impl TimelineSession {
                 *v = v.checked_add(1).expect("view revision exhausted");
             }
         };
-        bump(&mut rev.viewport, old.viewport != next.viewport);
+        bump(
+            &mut rev.viewport,
+            old.viewport != next.viewport || old.heights != next.heights,
+        );
         bump(
             &mut rev.visibility,
             old.visibility != next.visibility
@@ -278,7 +283,7 @@ impl BeforeInput {
             playhead_changed: self.view.playhead != after.playhead,
             playback_changed: self.state != session.playback.state
                 || self.loop_mode != session.playback.loop_mode,
-            viewport_changed: old != new,
+            viewport_changed: old != new || self.view.heights != after.heights,
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: self.view.visibility != after.visibility

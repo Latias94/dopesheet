@@ -113,6 +113,8 @@ pub use transaction::{
 };
 #[cfg(feature = "edit")]
 pub use view::{
-    ExpandedRowIndex, FilterWorkspace, LayerRevisions, ProjectionDamage, RowAxis,
-    RowPrimitiveRanges, ScrollAlignment, TimeAxis, UpdatedLayers, ViewUpdate,
+    CurvePrimitiveRanges, ExpandedRowIndex, FilterWorkspace, LayerRevisions, ProjectionDamage,
+    RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment, SnapshotTextPool, TimeAxis,
+    TrackKindHeights, TrackValueAxis, UpdatedLayers, ValueAxis, ValueTick, ValueTickIter,
+    ValueTickSolver, ViewUpdate,
 };

@@ -38,10 +38,6 @@ fn pane(viewport: &Viewport2D) -> (f32, f32) {
         .unwrap_or((top, viewport.canvas_px.1.max(top)))
 }
 
-pub(crate) fn metrics(viewport: &Viewport2D, total_rows: usize) -> RowMetrics {
-    RowAxis::for_pane(viewport, pane(viewport)).metrics(total_rows)
-}
-
 /// Projects just the on-screen rows and measures the entire filtered tree.
 pub fn project_track_rows(
     doc: &TimelineDoc,
@@ -51,8 +47,7 @@ pub fn project_track_rows(
 ) -> Result<RowMetrics> {
     out.clear();
     viewport.validate_for_projection()?;
-    let total_rows = project_rows(doc, viewport, overlay, out, None)?;
-    Ok(metrics(viewport, total_rows))
+    project_rows(doc, viewport, overlay, out, None)
 }
 
 impl crate::interaction::TimelineSession {
@@ -65,8 +60,7 @@ impl crate::interaction::TimelineSession {
         self.check_document(doc)?;
         self.viewport.validate_for_projection()?;
         let rows = self.indexed_rows(doc)?;
-        let count = project_rows(doc, &self.viewport, &self.overlay_input(), out, Some(&rows))?;
-        Ok(metrics(&self.viewport, count))
+        project_rows(doc, &self.viewport, &self.overlay_input(), out, Some(&rows))
     }
 }
 
@@ -76,69 +70,68 @@ pub(super) fn project_rows(
     overlay: &super::ViewOverlayInput<'_>,
     out: &mut Vec<VisibleTrackRow>,
     cached: Option<&super::PaneRows>,
-) -> Result<usize> {
-    let row_axis = RowAxis::for_pane(viewport, pane(viewport));
+) -> Result<RowMetrics> {
+    let axis = RowAxis::for_pane(viewport, pane(viewport));
+    let row_axis = cached.map_or(axis, |rows| rows.expanded.bind(axis));
     let top = row_axis.pane_top_px();
     let bottom = row_axis.pane_bottom_px();
-    let height = viewport.layout.row_height_px;
+    if let Some(rows) = cached {
+        out.reserve(rows.expanded.window_capacity(row_axis.pane_height_px()));
+    }
+    let mut extent = 0.0;
     let mut total_rows = 0;
-    let mut push = |index: usize, track: super::rows::TrackRow<'_>| -> Result<()> {
-        let (y, end_y) = row_axis.screen_bounds(index);
-        if top >= bottom || y >= bottom {
-            return Ok(());
-        }
-        let track_id = track.id;
-        let entry = track.entry;
-        let properties = entry.properties();
-        let flags = properties.flags;
-        let kind = match entry.kind() {
-            TrackKind::Group => VisibleTrackKind::Group,
-            TrackKind::Curve(_) => VisibleTrackKind::Curve,
-            TrackKind::Quat(_) => VisibleTrackKind::Quat,
-            TrackKind::Clip(_) => VisibleTrackKind::Clip,
-            TrackKind::Discrete(_) => VisibleTrackKind::Discrete,
-            TrackKind::Marker(_) => VisibleTrackKind::Marker,
+    let mut push =
+        |index: usize, track: super::rows::TrackRow<'_>, bounds: (f64, f64)| -> Result<()> {
+            let (y, end_y) = row_axis.screen_interval(bounds);
+            if top >= bottom || y >= bottom {
+                return Ok(());
+            }
+            let track_id = track.id;
+            let entry = track.entry;
+            let properties = entry.properties();
+            let flags = properties.flags;
+            let kind = VisibleTrackKind::from(entry.kind());
+            let collapsed = kind == VisibleTrackKind::Group
+                && cached.map_or_else(
+                    || overlay.collapsed_tracks.contains(&track_id),
+                    |rows| {
+                        rows.filter
+                            .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
+                    },
+                );
+            if end_y > top {
+                let row_index = u32::try_from(index).unwrap_or(u32::MAX);
+                out.push(VisibleTrackRow {
+                    track_id,
+                    track_rev: entry.revision(),
+                    row_index,
+                    depth: track.depth,
+                    content_y_px: finite_pixel(bounds.0),
+                    row_y_px: y as f32,
+                    height_px: finite_pixel(bounds.1 - bounds.0),
+                    kind,
+                    collapsed,
+                    muted: flags.contains(TrackFlags::MUTE),
+                    solo: flags.contains(TrackFlags::SOLO),
+                    effective_locked: if let Some(rows) = cached {
+                        rows.topology
+                            .get(track_id)
+                            .expect("indexed row")
+                            .effective_locked
+                    } else {
+                        doc.locking_track(track_id)?.is_some()
+                    },
+                    locked: flags.contains(TrackFlags::LOCKED),
+                    selected: overlay.selected_tracks.contains(&track_id),
+                    unit: properties.unit,
+                    color_token: track_id.index(),
+                });
+            }
+            Ok(())
         };
-        let collapsed = kind == VisibleTrackKind::Group
-            && cached.map_or_else(
-                || overlay.collapsed_tracks.contains(&track_id),
-                |rows| {
-                    rows.filter
-                        .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
-                },
-            );
-        if end_y > top {
-            let row_index = u32::try_from(index).unwrap_or(u32::MAX);
-            out.push(VisibleTrackRow {
-                track_id,
-                track_rev: entry.revision(),
-                row_index,
-                depth: track.depth,
-                content_y_px: finite_pixel(row_axis.content_y(index)),
-                row_y_px: y as f32,
-                height_px: height,
-                kind,
-                collapsed,
-                muted: flags.contains(TrackFlags::MUTE),
-                solo: flags.contains(TrackFlags::SOLO),
-                effective_locked: if let Some(rows) = cached {
-                    rows.topology
-                        .get(track_id)
-                        .expect("indexed row")
-                        .effective_locked
-                } else {
-                    doc.locking_track(track_id)?.is_some()
-                },
-                locked: flags.contains(TrackFlags::LOCKED),
-                selected: overlay.selected_tracks.contains(&track_id),
-                unit: properties.unit,
-                color_token: track_id.index(),
-            });
-        }
-        Ok(())
-    };
     if let Some(rows) = cached {
         total_rows = rows.expanded.rows().len();
+        extent = row_axis.content_y(total_rows);
         for index in row_axis.visible_range(total_rows) {
             let id = rows.expanded.rows()[index];
             push(
@@ -148,15 +141,18 @@ pub(super) fn project_rows(
                     entry: doc.track(id).ok_or(CoreError::InvalidHandle("track"))?,
                     depth: rows.topology.get(id).expect("indexed row").depth,
                 },
+                row_axis.content_bounds(index),
             )?;
         }
     } else {
         for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
             total_rows += 1;
-            push(index, track)?;
+            let start = extent;
+            extent += track.height(&viewport.layout, overlay.row_height_overrides);
+            push(index, track, (start, extent))?;
         }
     }
-    Ok(total_rows)
+    Ok(row_axis.metrics_for_height(total_rows, extent))
 }
 
 pub(super) fn project(

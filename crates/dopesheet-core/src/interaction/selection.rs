@@ -370,7 +370,12 @@ impl Marquee {
         };
         let geometry = geometry.with_resolved_axis();
         let panes = geometry.viewport.pane_y_ranges();
-        let row_axis = panes.dopesheet.map(|pane| geometry.row_axis(pane));
+        let cached = geometry.visibility.cache.map(core::cell::RefCell::borrow);
+        let row_axis = panes.dopesheet.and_then(|pane| {
+            cached
+                .as_ref()
+                .map(|r| r.expanded.for_pane(geometry.viewport, pane))
+        });
         let (min, max) = tick_bounds(
             geometry.viewport,
             f64::from(eff_min_x),

@@ -17,7 +17,7 @@ use crate::time::{Tick, TickReal};
 use super::bezier_clip::{self, Cubic, CurveStyle, PixelRect, Point, PolylineWriter};
 use super::snapshot::{ProjectionInput, finite_pixel};
 use super::{
-    TangentSide, TimelineViewSnapshot, TrackNormalizationRange, VisibleCurveSegment,
+    TangentSide, TimelineViewSnapshot, TrackNormalizationRange, ValueAxis, VisibleCurveSegment,
     VisibleGraphKey, VisibleTangentHandle, YAxisMode,
 };
 
@@ -29,48 +29,6 @@ pub(super) struct CurveRange {
     sizes: [usize; 6],
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct YProjection {
-    pub rect: PixelRect,
-    bounds: [f64; 2],
-}
-
-impl YProjection {
-    pub fn y(self, value: f64) -> f64 {
-        self.y_offset(value, 0.0)
-    }
-
-    fn y_offset(self, value: f64, offset: f64) -> f64 {
-        let [min, max] = self.bounds;
-        if min >= max {
-            return self.rect.top.midpoint(self.rect.bottom);
-        }
-        let delta = (max - value) - offset;
-        let span = max - min;
-        let ratio = if delta.is_finite() && span.is_finite() {
-            delta / span
-        } else {
-            ((max * 0.5 - value * 0.5) - offset * 0.5) / (max * 0.5 - min * 0.5)
-        };
-        (self.rect.top + ratio * (self.rect.bottom - self.rect.top)).clamp(-f64::MAX, f64::MAX)
-    }
-}
-
-pub(super) fn cached_axis(
-    viewport: &super::Viewport2D,
-    out: &TimelineViewSnapshot,
-) -> Option<YProjection> {
-    let (top, bottom) = viewport.pane_y_ranges().graph.filter(|(a, b)| a < b)?;
-    Some(YProjection {
-        bounds: [out.y_axis_info.min_label, out.y_axis_info.max_label],
-        rect: PixelRect {
-            width: viewport.canvas_px.0.into(),
-            top: top.into(),
-            bottom: bottom.into(),
-        },
-    })
-}
-
 pub(super) fn project(
     doc: &mut TimelineDoc,
     input: ProjectionInput<'_>,
@@ -79,7 +37,7 @@ pub(super) fn project(
     (top, bottom): (f32, f32),
     out: &mut TimelineViewSnapshot,
     partial: bool,
-) -> Result<(YProjection, bool)> {
+) -> Result<(ValueAxis, bool)> {
     if !partial {
         out.scratch_curve_ranges
             .extend(
@@ -125,14 +83,7 @@ pub(super) fn project(
     } else {
         lock.unwrap_or(viewport_bounds)
     };
-    let axis = YProjection {
-        rect: PixelRect {
-            width: input.window.width_px,
-            top: f64::from(top),
-            bottom: f64::from(bottom),
-        },
-        bounds,
-    };
+    let axis = ValueAxis::new(top, bottom, bounds[0], bounds[1])?;
     out.y_axis_info.effective_mode = mode;
     out.y_axis_info.unit = if mixed || normalized { None } else { unit };
     [out.y_axis_info.min_label, out.y_axis_info.max_label] = bounds;
@@ -168,10 +119,7 @@ pub(super) fn project(
             } else {
                 out.y_axis_info.normalization_ranges.push(record);
             }
-            YProjection {
-                bounds: range,
-                ..axis
-            }
+            axis.with_range(range)
         } else {
             axis
         };
@@ -241,6 +189,7 @@ pub(super) fn project(
             *offset += size;
         }
     }
+    out.refresh_curve_offsets(doc.track_slot_count());
     Ok((axis, storage_rebased))
 }
 
@@ -248,7 +197,7 @@ pub(super) fn project(
 pub(super) fn restyle(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
-    axis: YProjection,
+    axis: ValueAxis,
     out: &mut TimelineViewSnapshot,
     selection: bool,
 ) -> Result<bool> {
@@ -291,10 +240,7 @@ pub(super) fn restyle(
             .y_axis_info
             .normalization_ranges
             .get(i)
-            .map_or(axis, |r| YProjection {
-                bounds: [r.min, r.max],
-                ..axis
-            });
+            .map_or(axis, |r| axis.with_range([r.min, r.max]));
         let window = input.window;
         let dense = span_indices(curve.samples().times(), window.min, window.max).len() as f64
             > window.width_px * super::m4::DENSE_SPANS_PER_PX;
@@ -313,6 +259,7 @@ pub(super) fn restyle(
         }
         handle_start += sizes[5];
     }
+    out.refresh_curve_offsets(doc.track_slot_count());
     Ok(storage_rebased)
 }
 
@@ -417,13 +364,20 @@ pub(crate) fn curve_normalization_bounds(
 #[derive(Clone, Copy)]
 pub(super) struct GraphCurve<'a> {
     pub input: ProjectionInput<'a>,
-    pub axis: YProjection,
+    pub axis: ValueAxis,
     pub style: CurveStyle,
 }
 
 impl GraphCurve<'_> {
+    pub(super) fn rect(self) -> PixelRect {
+        PixelRect {
+            width: self.input.window.width_px,
+            top: self.axis.top_px(),
+            bottom: self.axis.bottom_px(),
+        }
+    }
     fn point(self, time: TickReal, value: f64) -> Point {
-        [self.input.window.x(time), self.axis.y(value)]
+        [self.input.window.x(time), self.axis.value_to_y(value)]
     }
 }
 
@@ -449,10 +403,10 @@ fn project_curve(
         return project_modified_curve(doc, graph, committed.modifiers(), out);
     }
     if times.len() < 2 {
-        let y = axis.y(samples.held_value_at(window.min, curve.default_value()));
+        let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
         bezier_clip::emit_line(
             [[0.0, y], [window.width_px, y]],
-            axis.rect,
+            graph.rect(),
             style,
             &mut out.curve_segments,
         );
@@ -493,7 +447,7 @@ fn project_modified_curve(
     let extent = window.max.0.abs_diff(window.min.0);
     let whole = extent / steps;
     let remainder = extent % steps;
-    let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.axis.rect);
+    let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.rect());
     let mut cursor = crate::eval::EvalCursor::new();
     let mut previous = None;
     let mut append = |time| -> Result<()> {
@@ -574,7 +528,7 @@ fn project_exterior(
                         graph.point(window.min, sample(window.min)?),
                         graph.point(end, value),
                     ],
-                    graph.axis.rect,
+                    graph.rect(),
                     graph.style,
                     &mut out.curve_segments,
                 );
@@ -584,7 +538,7 @@ fn project_exterior(
                             graph.point(first, incoming),
                             graph.point(first, samples.values()[0]),
                         ],
-                        graph.axis.rect,
+                        graph.rect(),
                         graph.style,
                         &mut out.curve_segments,
                     );
@@ -602,7 +556,7 @@ fn project_exterior(
                         graph.point(start, sample(start)?),
                         graph.point(window.max, sample(window.max)?),
                     ],
-                    graph.axis.rect,
+                    graph.rect(),
                     graph.style,
                     &mut out.curve_segments,
                 );
@@ -646,7 +600,7 @@ fn project_exterior_cyclic(
     let cycle_count = (k_end - k_start + 1).max(0) as u128;
     let authored_spans = (times.len() - 1) as u128;
     let max_spans = (window.width_px * super::m4::DENSE_SPANS_PER_PX).max(256.0) as u128;
-    let rect = graph.axis.rect;
+    let rect = graph.rect();
     let style = graph.style;
 
     // Extreme zoom-out guard: sample densely across the exterior pixel span instead of
@@ -742,7 +696,7 @@ fn project_exterior_cyclic(
             let [left_v, right_v] = if reversed { [v1, v0] } else { [v0, v1] };
             match span.tangents[0].interpolation {
                 Interpolation::Constant => {
-                    let y = graph.axis.y(v0);
+                    let y = graph.axis.value_to_y(v0);
                     bezier_clip::emit_line(
                         [[c0 * window.px_per_tick, y], [c1 * window.px_per_tick, y]],
                         rect,
@@ -758,11 +712,13 @@ fn project_exterior_cyclic(
                         let y = if !diff.is_finite() {
                             graph
                                 .axis
-                                .y(left_v * (d1 / span_len) + right_v * (d0 / span_len))
+                                .value_to_y(left_v * (d1 / span_len) + right_v * (d0 / span_len))
                         } else if d0 <= d1 {
-                            graph.axis.y_offset(left_v, diff * (d0 / span_len))
+                            graph.axis.value_to_y_offset(left_v, diff * (d0 / span_len))
                         } else {
-                            graph.axis.y_offset(right_v, -diff * (d1 / span_len))
+                            graph
+                                .axis
+                                .value_to_y_offset(right_v, -diff * (d1 / span_len))
                         };
                         [off * window.px_per_tick, y]
                     };
@@ -772,29 +728,29 @@ fn project_exterior_cyclic(
                     let ((out_t, out_v), (in_t, in_v)) = span.corrected_handles();
                     let mut controls = if reversed {
                         [
-                            [s0_off * window.px_per_tick, graph.axis.y(v1)],
+                            [s0_off * window.px_per_tick, graph.axis.value_to_y(v1)],
                             [
                                 (s0_off - in_t) * window.px_per_tick,
-                                graph.axis.y_offset(v1, in_v),
+                                graph.axis.value_to_y_offset(v1, in_v),
                             ],
                             [
                                 (s1_off - out_t) * window.px_per_tick,
-                                graph.axis.y_offset(v0, out_v),
+                                graph.axis.value_to_y_offset(v0, out_v),
                             ],
-                            [s1_off * window.px_per_tick, graph.axis.y(v0)],
+                            [s1_off * window.px_per_tick, graph.axis.value_to_y(v0)],
                         ]
                     } else {
                         [
-                            [s0_off * window.px_per_tick, graph.axis.y(v0)],
+                            [s0_off * window.px_per_tick, graph.axis.value_to_y(v0)],
                             [
                                 (s0_off + out_t) * window.px_per_tick,
-                                graph.axis.y_offset(v0, out_v),
+                                graph.axis.value_to_y_offset(v0, out_v),
                             ],
                             [
                                 (s1_off + in_t) * window.px_per_tick,
-                                graph.axis.y_offset(v1, in_v),
+                                graph.axis.value_to_y_offset(v1, in_v),
                             ],
-                            [s1_off * window.px_per_tick, graph.axis.y(v1)],
+                            [s1_off * window.px_per_tick, graph.axis.value_to_y(v1)],
                         ]
                     };
                     let param_at = |target_real: TickReal| -> f64 {
@@ -855,9 +811,9 @@ fn project_exterior_cyclic(
                                     (u - e_lo) / (e_hi - e_lo)
                                 };
                                 let y = if dv.is_finite() {
-                                    graph.axis.y_offset(v0, dv * factor)
+                                    graph.axis.value_to_y_offset(v0, dv * factor)
                                 } else {
-                                    graph.axis.y((1.0 - factor) * v0 + factor * v1)
+                                    graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
                                 };
                                 [x0 + f * (x1 - x0), y]
                             },
@@ -870,9 +826,9 @@ fn project_exterior_cyclic(
                     } else {
                         let factor = eval_easing(spec, e_lo);
                         let y = if dv.is_finite() {
-                            graph.axis.y_offset(v0, dv * factor)
+                            graph.axis.value_to_y_offset(v0, dv * factor)
                         } else {
-                            graph.axis.y((1.0 - factor) * v0 + factor * v1)
+                            graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
                         };
                         if let Some(range) = writer.line([x0, y], [x1, y]) {
                             emit(range);
@@ -887,8 +843,11 @@ fn project_exterior_cyclic(
             if !reversed && s1_off >= lo_off && s1_off <= hi_off && v1 != exact_right {
                 bezier_clip::emit_line(
                     [
-                        [s1_off * window.px_per_tick, graph.axis.y(v1)],
-                        [s1_off * window.px_per_tick, graph.axis.y(exact_right)],
+                        [s1_off * window.px_per_tick, graph.axis.value_to_y(v1)],
+                        [
+                            s1_off * window.px_per_tick,
+                            graph.axis.value_to_y(exact_right),
+                        ],
                     ],
                     rect,
                     style,
@@ -904,8 +863,8 @@ fn project_exterior_cyclic(
                 let x = seam_off * window.px_per_tick;
                 bezier_clip::emit_line(
                     [
-                        [x, graph.axis.y(samples.values()[times.len() - 1])],
-                        [x, graph.axis.y(samples.values()[0])],
+                        [x, graph.axis.value_to_y(samples.values()[times.len() - 1])],
+                        [x, graph.axis.value_to_y(samples.values()[0])],
                     ],
                     rect,
                     style,
@@ -969,11 +928,11 @@ impl CurveSpan {
             graph.point(left, v0),
             [
                 (left.diff_f64(window.min) + out_t) * window.px_per_tick,
-                graph.axis.y_offset(v0, out_v),
+                graph.axis.value_to_y_offset(v0, out_v),
             ],
             [
                 (right.diff_f64(window.min) + in_t) * window.px_per_tick,
-                graph.axis.y_offset(v1, in_v),
+                graph.axis.value_to_y_offset(v1, in_v),
             ],
             graph.point(right, v1),
         ]
@@ -988,7 +947,7 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
     let p0 = graph.point(left, v0);
     let p1 = graph.point(right, v1);
     let exact = graph.point(right, span.exact_right);
-    let rect = axis.rect;
+    let rect = graph.rect();
     match span.tangents[0].interpolation {
         Interpolation::Constant => {
             bezier_clip::emit_step(p0, exact, rect, style, &mut out.curve_segments);
@@ -1000,11 +959,11 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
                 let d1 = right.diff_f64(time);
                 let diff = v1 - v0;
                 let y = if !diff.is_finite() {
-                    axis.y(v0 * (d1 / span.len()) + v1 * (d0 / span.len()))
+                    axis.value_to_y(v0 * (d1 / span.len()) + v1 * (d0 / span.len()))
                 } else if d0 <= d1 {
-                    axis.y_offset(v0, diff * (d0 / span.len()))
+                    axis.value_to_y_offset(v0, diff * (d0 / span.len()))
                 } else {
-                    axis.y_offset(v1, -diff * (d1 / span.len()))
+                    axis.value_to_y_offset(v1, -diff * (d1 / span.len()))
                 };
                 [input.window.x(time), y]
             };
@@ -1046,9 +1005,9 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
                     |u, factor| {
                         let f = (u - lo) / (hi - lo);
                         let y = if dv.is_finite() {
-                            axis.y_offset(v0, dv * factor)
+                            axis.value_to_y_offset(v0, dv * factor)
                         } else {
-                            axis.y((1.0 - factor) * v0 + factor * v1)
+                            axis.value_to_y((1.0 - factor) * v0 + factor * v1)
                         };
                         [x0 + f * (x1 - x0), y]
                     },
@@ -1061,9 +1020,9 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
             } else if start < end {
                 let factor = crate::curve::eval_easing(spec, lo);
                 let y = if dv.is_finite() {
-                    axis.y_offset(v0, dv * factor)
+                    axis.value_to_y_offset(v0, dv * factor)
                 } else {
-                    axis.y((1.0 - factor) * v0 + factor * v1)
+                    axis.value_to_y((1.0 - factor) * v0 + factor * v1)
                 };
                 if let Some(range) = writer.line([x0, y], [x1, y]) {
                     emit(range);
@@ -1121,7 +1080,7 @@ fn project_controls(
     dense: bool,
     out: &mut TimelineViewSnapshot,
 ) {
-    let GraphCurve { input, style, axis } = graph;
+    let GraphCurve { input, style, .. } = graph;
     let selected_keys = input.selected_keys(style.track_id);
     let hovered = input
         .overlay
@@ -1143,7 +1102,7 @@ fn project_controls(
             let tick = samples.times()[i];
             let value = samples.values()[i];
             let position = graph.point(tick.into(), value);
-            if axis.rect.contains(position) {
+            if graph.rect().contains(position) {
                 out.graph_keys.push(VisibleGraphKey {
                     track_id: style.track_id,
                     key_id,
@@ -1169,7 +1128,7 @@ fn project_controls(
                 TangentSide::Incoming => (p3, p2),
                 TangentSide::Outgoing => (p0, p1),
             };
-            if !axis.rect.contains(knot)
+            if !graph.rect().contains(knot)
                 || handle
                     .iter()
                     .any(|&p| !p.is_finite() || p.abs() > f64::from(f32::MAX))
@@ -1215,6 +1174,40 @@ fn project_controls(
     } else {
         for i in visible {
             emit(i);
+        }
+    }
+}
+
+impl TimelineViewSnapshot {
+    fn refresh_curve_offsets(&mut self, slots: usize) {
+        self.curve_offsets.clear();
+        self.curve_by_slot.resize(slots, usize::MAX);
+        let mut offsets = [0; 6];
+        for curve in &self.scratch_curve_ranges {
+            let ranges: [Range<usize>; 6] = core::array::from_fn(|i| {
+                let start = offsets[i];
+                offsets[i] += curve.sizes[i];
+                start..offsets[i]
+            });
+            let [
+                curve_segments,
+                polyline_points,
+                m4_strips,
+                m4_points,
+                graph_keys,
+                tangent_handles,
+            ] = ranges;
+            self.curve_by_slot[curve.track.index() as usize] = self.curve_offsets.len();
+            self.curve_offsets.push(super::CurvePrimitiveRanges {
+                track_id: curve.track,
+                unit: curve.unit,
+                curve_segments,
+                polyline_points,
+                m4_strips,
+                m4_points,
+                graph_keys,
+                tangent_handles,
+            });
         }
     }
 }
