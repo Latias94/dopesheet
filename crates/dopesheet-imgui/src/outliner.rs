@@ -1,10 +1,10 @@
 use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Ui};
 use dopesheet::DocumentStamp;
-use dopesheet::TrackId;
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditCapabilities as Caps, SelectionIntent, plan_toggle_track_flag};
+use dopesheet::interaction::{EditCapabilities as Caps, SelectionIntent};
 use dopesheet::model::{TimelineDoc, TrackFlags, UnitTag};
 use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
+use dopesheet::{OutlinerCommand, TrackId};
 
 use crate::StackLabel;
 use crate::draw::Canvas;
@@ -27,22 +27,13 @@ pub(crate) enum SiblingPlacement {
     After,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum RowAction {
-    Sibling(TrackId, bool),
-    Select(TrackId),
-    Collapse(TrackId),
-    Flag(TrackId, TrackFlags, &'static str),
-    Move(TrackId, TrackId, SiblingPlacement),
-}
-
 pub(crate) fn track_headers(
     ui: &Ui,
     panel: Canvas<'_, '_>,
     width: f32,
     ws: &TimelineEditor<'_>,
     rows: &[VisibleTrackRow],
-) -> Option<RowAction> {
+) -> Option<OutlinerCommand> {
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
     let height = viewport.canvas_px.1;
@@ -92,7 +83,7 @@ fn track_row(
     width: f32,
     row: VisibleTrackRow,
     ws: &TimelineEditor<'_>,
-) -> Option<RowAction> {
+) -> Option<OutlinerCommand> {
     let doc = ws.doc();
     let track = row.track_id;
     let caps = ws.edit_capabilities();
@@ -150,7 +141,7 @@ fn track_row(
         panel.stroke(points, theme.muted_text, 1.5);
         ui.set_cursor_screen_pos(panel.point([content_x, top]));
         if ui.invisible_button("##collapse", [14.0, row.height_px]) {
-            action = Some(RowAction::Collapse(track));
+            action = Some(OutlinerCommand::ToggleCollapsed(track));
         }
     }
     if flags_start > start + 1.0 {
@@ -158,7 +149,15 @@ fn track_row(
         if ui.invisible_button("##select", [flags_start - start, row.height_px])
             && caps.contains(Caps::SELECTION)
         {
-            action = Some(RowAction::Select(track));
+            let io = ui.io();
+            let intent = if io.key_ctrl() || io.key_super() {
+                SelectionIntent::Toggle
+            } else if io.key_shift() {
+                SelectionIntent::Extend
+            } else {
+                SelectionIntent::Replace
+            };
+            action = Some(OutlinerCommand::SelectTrack { track, intent });
         }
         if !props.name.is_empty() {
             tooltip(ui, &props.name);
@@ -191,7 +190,7 @@ fn track_row(
             };
             if editable
                 && doc.validate_stamp(drop.data.stamp).is_ok()
-                && matches!(sibling_anchor(doc, source, track, placement), Ok(Some(_)))
+                && let Ok(Some((parent, index))) = sibling_anchor(doc, source, track, placement)
             {
                 let y = match placement {
                     SiblingPlacement::Before => top,
@@ -199,7 +198,11 @@ fn track_row(
                 };
                 panel.line([start, y], [width - 3.0, y], theme.snap, 2.0);
                 if drop.delivery {
-                    action = Some(RowAction::Move(source, track, placement));
+                    action = Some(OutlinerCommand::MoveTrack {
+                        track: source,
+                        parent,
+                        index,
+                    });
                 }
             }
         }
@@ -267,7 +270,7 @@ fn track_row(
             let button_height = row.height_px.min(20.0);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
             if ui.invisible_button(label, [17.0, button_height]) {
-                action = Some(RowAction::Flag(track, flag, hint));
+                action = Some(OutlinerCommand::ToggleFlag { track, flag });
             }
             if enabled || ui.is_item_hovered() {
                 panel.fill(
@@ -312,10 +315,10 @@ fn track_row(
             let _disabled = ui.begin_disabled_with_cond(!enabled);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
             if ui.invisible_button(label, [17.0, button_height]) && enabled {
-                action = Some(RowAction::Sibling(
+                action = Some(OutlinerCommand::MoveSibling {
                     track,
-                    matches!(placement, SiblingPlacement::After),
-                ));
+                    forward: matches!(placement, SiblingPlacement::After),
+                });
             }
             if enabled && ui.is_item_hovered() {
                 panel.fill(
@@ -336,29 +339,6 @@ fn track_row(
     action
 }
 
-pub(crate) fn apply_row_action(ws: &mut TimelineEditor<'_>, action: RowAction) -> Result<bool> {
-    match action {
-        RowAction::Select(id) => {
-            let changed = ws
-                .session_mut()
-                .selection
-                .select_track(id, SelectionIntent::Replace);
-            ws.sync_links()?;
-            Ok(changed)
-        }
-        RowAction::Collapse(id) => ws.toggle_collapsed(id),
-        RowAction::Flag(track, flag, label) => Ok(ws
-            .apply_outcome(plan_toggle_track_flag(ws.doc(), track, flag)?, label)?
-            .is_some()),
-        RowAction::Sibling(track, forward) => Ok(ws.move_sibling(track, forward)?.is_some()),
-        RowAction::Move(track, sibling, placement) => {
-            let Some((parent, index)) = sibling_anchor(ws.doc(), track, sibling, placement)? else {
-                return Ok(false);
-            };
-            Ok(ws.move_track(track, parent, index)?.is_some())
-        }
-    }
-}
 fn siblings(doc: &TimelineDoc, parent: Option<TrackId>) -> &[TrackId] {
     parent.map_or_else(
         || doc.root_tracks(),

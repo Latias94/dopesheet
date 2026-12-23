@@ -452,9 +452,6 @@ impl Canvas<'_, '_> {
             }
         }
         for fade in &snapshot.crossfades {
-            let Some(edge) = doc.transition(fade.transition_id) else {
-                continue;
-            };
             let top = fade.row_y + 3.0;
             let bottom = fade.row_y + fade.height - 3.0;
             if bottom <= top {
@@ -470,7 +467,7 @@ impl Canvas<'_, '_> {
                 self.stroke(
                     (0..=16).map(|step| {
                         let u = f64::from(step) / 16.0;
-                        let weight = fade.right_weight(viewport, edge.right_clip, u) as f32;
+                        let weight = fade.weight_for_clip(fade.right_clip, u) as f32;
                         let weight = if inverse { 1.0 - weight } else { weight };
                         [
                             (fade.x1 - fade.x0).mul_add(u as f32, fade.x0),
@@ -738,28 +735,32 @@ impl Canvas<'_, '_> {
             }
         }
         if let Some(cage) = snapshot.retime_cage_px {
-            let (top, bottom) = cage
-                .y_range_px
-                .unwrap_or((viewport.layout.ruler_height_px, h));
-            let x0 = cage.x0.max(-8.0);
-            let x1 = cage.x1.min(w + 8.0);
-            let y0 = top.max(-8.0);
-            let y1 = bottom.min(h + 8.0);
-            if x0 <= x1 && y0 <= y1 {
-                self.fill([x0, y0], [x1, y1], alpha(theme.retime, 0.09), 0.0);
-                self.outline([x0, y0], [x1, y1], theme.retime, 0.0);
-                if (0.0..=w).contains(&cage.pivot_x_px) {
-                    self.line(
-                        [cage.pivot_x_px, y0],
-                        [cage.pivot_x_px, y1],
-                        alpha(theme.retime, 0.74),
-                        1.0,
-                    );
-                }
-                for x in [cage.x0, cage.x1] {
-                    for y in [top, bottom] {
-                        if (-4.0..=w + 4.0).contains(&x) && (-4.0..=h + 4.0).contains(&y) {
-                            self.fill([x - 3.0, y - 3.0], [x + 3.0, y + 3.0], theme.retime, 1.0);
+            for (top, bottom) in cage.sheet_y_range_px.into_iter().chain(cage.y_range_px) {
+                let x0 = cage.x0.max(-8.0);
+                let x1 = cage.x1.min(w + 8.0);
+                let y0 = top.max(-8.0);
+                let y1 = bottom.min(h + 8.0);
+                if x0 <= x1 && y0 <= y1 {
+                    self.fill([x0, y0], [x1, y1], alpha(theme.retime, 0.09), 0.0);
+                    self.outline([x0, y0], [x1, y1], theme.retime, 0.0);
+                    if (0.0..=w).contains(&cage.pivot_x_px) {
+                        self.line(
+                            [cage.pivot_x_px, y0],
+                            [cage.pivot_x_px, y1],
+                            alpha(theme.retime, 0.74),
+                            1.0,
+                        );
+                    }
+                    for x in [cage.x0, cage.x1] {
+                        for y in [top, bottom] {
+                            if (-4.0..=w + 4.0).contains(&x) && (-4.0..=h + 4.0).contains(&y) {
+                                self.fill(
+                                    [x - 3.0, y - 3.0],
+                                    [x + 3.0, y + 3.0],
+                                    theme.retime,
+                                    1.0,
+                                );
+                            }
                         }
                     }
                 }

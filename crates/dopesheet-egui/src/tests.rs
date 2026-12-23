@@ -812,13 +812,15 @@ fn outliner_sibling_drag_reorders_snapshot_and_round_trips_history() {
         vec![Event::PointerMoved(to)],
         Modifiers::NONE,
     );
-    widget_frame(
+    let (frame, moved) = widget_frame(
         &mut harness,
         &mut widget,
         &mut ws,
         press(to, PointerButton::Primary, false, Modifiers::NONE),
         Modifiers::NONE,
     );
+    assert_eq!(moved.committed.as_ref(), ws.last_commit());
+    assert_eq!(moved.committed.unwrap().label, "Move track");
     assert_eq!(ws.doc().track(parent).unwrap().children(), &[b, a]);
     assert_eq!(
         ws.snapshot()
@@ -829,8 +831,21 @@ fn outliner_sibling_drag_reorders_snapshot_and_round_trips_history() {
         [parent, b, a]
     );
     assert_eq!(ws.history().undo_len(), 1);
-    ws.undo().unwrap();
-    widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let undo = text_rect(&frame, "Undo").center();
+    let (_, idle) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert!(idle.committed.is_none());
+    for down in [true, false] {
+        let (_, out) = widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(undo, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+        if !down {
+            assert_eq!(out.committed.unwrap().kind, dopesheet::CommitKind::Undo);
+        }
+    }
     assert_eq!(
         ws.snapshot()
             .visible_rows
@@ -1682,6 +1697,113 @@ fn playback_then_ruler_seek_preserves_both_intervals_in_read_only_mode() {
         out.captured_button,
         Some(dopesheet::interaction::PointerButton::Primary)
     );
+    let button = dopesheet::interaction::PointerButton::Primary;
+    assert_eq!(out.capture, dopesheet::CaptureEffect::Acquire(button));
+    let (_, released) = widget_frame(
+        &mut ui,
+        &mut widget,
+        &mut ws,
+        press(point, PointerButton::Primary, false, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert_eq!(released.capture, dopesheet::CaptureEffect::Release(button));
+    assert_eq!(released.captured_button, None);
+}
+
+#[test]
+fn outliner_modifiers_and_playhead_only_revisions() {
+    let mut doc = TimelineDoc::new(DocId(151));
+    let (a, _) = test_curve(&mut doc, None, "First", &[]);
+    let (b, _) = test_curve(&mut doc, None, "Second", &[]);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    let mut widget = TimelineWidget::new();
+    let mut ui = Headless::new(vec2(1000., 480.));
+    let (frame, first) = widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert_eq!(first.row_metrics.total_rows, 2);
+    ws.editor().seek(Tick(300).into());
+    let (_, seek) = widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert_eq!(seek.layer_revisions, ws.snapshot().layer_revisions);
+    assert!(seek.layer_revisions.playhead > first.layer_revisions.playhead);
+    assert_eq!(
+        seek.layer_revisions.static_content,
+        first.layer_revisions.static_content
+    );
+    assert_eq!(seek.header_rows_revision, first.header_rows_revision);
+    assert_eq!(seek.row_metrics, ws.header_row_metrics());
+    let mut previous = seek;
+    for (name, mods, expected) in [
+        ("First", Modifiers::NONE, &[a][..]),
+        ("Second", Modifiers::SHIFT, &[a, b][..]),
+        ("First", Modifiers::CTRL, &[b][..]),
+        ("First", Modifiers::NONE, &[a][..]),
+    ] {
+        let point = text_rect(&frame, name).center();
+        for down in [true, false] {
+            let (_, out) = widget_frame(
+                &mut ui,
+                &mut widget,
+                &mut ws,
+                press(point, PointerButton::Primary, down, mods),
+                mods,
+            );
+            assert_eq!(out.header_rows_revision, ws.header_rows_revision());
+            assert!(out.header_rows_revision >= previous.header_rows_revision);
+            assert!(out.layer_revisions.static_content >= previous.layer_revisions.static_content);
+            assert!(out.committed.is_none());
+            previous = out;
+        }
+        assert_eq!(ws.session().selection.tracks, expected);
+        assert!(previous.changes.selection_changed);
+    }
+    assert!(previous.header_rows_revision > first.header_rows_revision);
+}
+
+#[test]
+fn sheet_cage_handles_follow_selected_row_and_split_is_clamped() {
+    let mut doc = TimelineDoc::new(DocId(152));
+    let parent = doc.add_track(None, TrackKind::Group).unwrap();
+    let (track, keys) = test_curve(&mut doc, Some(parent), "Keys", &[(100, 0.), (500, 1.)]);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().retime_cage_enabled = true;
+    ws.session_mut()
+        .selection
+        .keys
+        .extend(keys.into_iter().map(|id| (track, id)));
+    let mut widget = TimelineWidget::new();
+    let mut ui = Headless::new(vec2(1000., 480.));
+    let (frame, out) = widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let (top, bottom) = ws
+        .snapshot()
+        .retime_cage_px
+        .unwrap()
+        .sheet_y_range_px
+        .unwrap();
+    let origin = out.canvas_rect.unwrap().top();
+    let handles: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == widget.config.theme.retime => {
+                Some(r.rect.center().y - origin)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(handles, [top, bottom, top, bottom]);
+    for (split_ratio, expected) in [(0., 0.1), (1., 0.9), (f32::NAN, 0.5)] {
+        ws.session_mut().viewport.mode = ViewMode::Split {
+            split_ratio,
+            y_mode: YAxisMode::Raw,
+        };
+        widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+        assert_eq!(
+            ws.session().viewport.mode,
+            ViewMode::Split {
+                split_ratio: expected,
+                y_mode: YAxisMode::Raw
+            }
+        );
+    }
 }
 
 #[test]
@@ -1713,4 +1835,26 @@ fn collapse_at_zero_scroll_reports_visibility_change() {
     assert!(changed);
     assert!(ws.session().collapsed_tracks.contains(&group));
     assert_eq!(ws.session().viewport.scroll_y_px, 0.);
+}
+
+#[test]
+fn history_panel_iterates_undo_and_redo_without_allocating() {
+    use dopesheet::OutlinerCommand;
+    let mut doc = TimelineDoc::new(DocId(156));
+    let track = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    for flag in [TrackFlags::MUTE, TrackFlags::SOLO] {
+        ws.execute_outliner_command(OutlinerCommand::ToggleFlag { track, flag })
+            .unwrap();
+    }
+    ws.undo().unwrap();
+    let history = ws.history();
+    let allocations = allocation_counter::measure(|| {
+        let mut items = crate::history_panel::history_items(history);
+        assert_eq!(items.next(), Some((0, "Start of history", true)));
+        assert_eq!(items.next(), Some((1, "Toggle track flag", true)));
+        assert_eq!(items.next(), Some((2, "Toggle track flag", false)));
+        assert_eq!(items.next(), None);
+    });
+    assert_eq!(allocations.bytes_total, 0);
 }
