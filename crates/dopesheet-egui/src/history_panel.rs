@@ -4,6 +4,7 @@ use egui::{PointerButton, Response, RichText, ScrollArea, Ui};
 
 use dopesheet::HistoryJumpStamp;
 use dopesheet::TimelineEditor;
+use dopesheet::transaction::HistoryStack;
 
 #[derive(Clone, Copy, Debug)]
 struct Jump {
@@ -73,7 +74,7 @@ impl TimelineHistoryPanel {
         // Pointer and keyboard input refer to the list displayed in the previous pass.
         let rendered_stamp = self.rendered.unwrap_or(stamp);
         let current = target.history().current_position();
-        let entries = target.history().entries();
+
         let mut jump = None;
         let pressed = ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
         if pressed {
@@ -93,13 +94,7 @@ impl TimelineHistoryPanel {
                     .max_height(176.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (position, label, applied) in
-                            std::iter::once((0, "Start of history", true)).chain(
-                                entries
-                                    .iter()
-                                    .map(|entry| (entry.position, entry.label, entry.applied)),
-                            )
-                        {
+                        for (position, label, applied) in history_items(target.history()) {
                             let text = RichText::new(label);
                             let text = if applied { text } else { text.weak() };
                             let response = ui
@@ -142,4 +137,12 @@ impl TimelineHistoryPanel {
         }
         Jump { stamp, position }
     }
+}
+
+pub(crate) fn history_items(history: &HistoryStack) -> impl Iterator<Item = (usize, &str, bool)> {
+    core::iter::once((0, "Start of history", true)).chain(
+        history
+            .entries_iter()
+            .map(|entry| (entry.position, entry.label, entry.applied)),
+    )
 }

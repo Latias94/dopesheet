@@ -1,7 +1,9 @@
 use dopesheet::DocumentStamp;
+use dopesheet::OutlinerCommand;
 use dopesheet::TimelineEditor;
-use dopesheet::error::{CoreError, Result};
+use dopesheet::error::Result;
 use dopesheet::eval::EvalInterval;
+use dopesheet::interaction::SelectionIntent;
 use dopesheet::interaction::{
     CursorHint, InputOutcome, Modifiers, PlayState, PointerButton, TimelineInput, TimelineKey,
 };
@@ -9,6 +11,7 @@ use dopesheet::interaction::{EditCapabilities as Caps, InputChanges, TimelineCom
 use dopesheet::model::{TimelineDoc, TrackFlags};
 use dopesheet::nle::PlanResult;
 use dopesheet::time::ruler::RulerMode;
+use dopesheet::view::Viewport2D;
 
 use dopesheet::view::{ViewMode, VisibleTrackRow, YAxisMode};
 use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, TickRange, TickReal, TrackId};
@@ -58,6 +61,14 @@ pub struct TimelineWidgetOutput {
     pub changes: InputChanges,
     /// Union of all layers projected during this frame.
     pub updated_layers: dopesheet::UpdatedLayers,
+    /// Revisions and row layout consumed by the last successful projection.
+    pub layer_revisions: dopesheet::LayerRevisions,
+    pub header_rows_revision: u64,
+    pub row_metrics: dopesheet::view::RowMetrics,
+    /// Net pointer capture transition across the entire frame.
+    pub capture: dopesheet::CaptureEffect,
+    /// Last successful publication in this frame, retained across subsequent input.
+    pub committed: Option<dopesheet::CommitSummary>,
     pub view_stamp: Option<dopesheet::view::ViewStamp>,
     pub snapshot_identity: Option<dopesheet::view::SnapshotIdentity>,
     /// Publication consumed by the last successful projection.
@@ -69,9 +80,12 @@ impl TimelineWidgetOutput {
     fn project(&mut self, editor: &mut TimelineEditor<'_>) -> Result<()> {
         let (layers, snapshot) = editor.update_snapshot()?;
         self.updated_layers.or_assign(layers);
+        self.layer_revisions = snapshot.layer_revisions;
         self.view_stamp = snapshot.view_stamp;
         self.snapshot_identity = snapshot.identity;
         self.change_cursor = snapshot.identity.map_or(0, |id| id.publish_rev);
+        self.header_rows_revision = editor.header_rows_revision();
+        self.row_metrics = editor.header_row_metrics();
         Ok(())
     }
 
@@ -80,6 +94,9 @@ impl TimelineWidgetOutput {
         self.needs_tick = outcome.needs_tick;
         self.changes.or_assign(outcome.changes);
         self.captured_button = outcome.captured_button;
+        if outcome.committed.is_some() {
+            self.committed.clone_from(&outcome.committed);
+        }
         if let Some(interval) = outcome.playback_interval {
             self.playback_intervals.push(interval);
             self.playback_interval = outcome.playback_interval;
@@ -97,10 +114,30 @@ pub struct TimelineWidget {
     last_frame: Option<u64>,
     last_input_frame: Option<u64>,
     frame_output: TimelineWidgetOutput,
+    frame_start_button: Option<PointerButton>,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
     filter_scratch: dopesheet::view::TrackFilter,
     row_drag: Option<RowDrag>,
+}
+
+// Reconcile externally supplied modes before playback, readout or input validates the viewport.
+fn reconcile_modes(editor: &mut TimelineEditor<'_>) -> bool {
+    let viewport = editor.session().viewport;
+    let ruler = viewport
+        .ruler_mode
+        .resolve_for_timebase(editor.doc().timebase());
+    let mut mode = viewport.mode;
+    if let ViewMode::Split { split_ratio, .. } = &mut mode {
+        *split_ratio = Viewport2D::clamp_split_ratio(*split_ratio);
+    }
+    if mode == viewport.mode && ruler == viewport.ruler_mode {
+        return false;
+    }
+    let viewport = &mut editor.session_mut().viewport;
+    viewport.mode = mode;
+    viewport.ruler_mode = ruler;
+    true
 }
 
 impl TimelineWidget {
@@ -195,16 +232,19 @@ impl TimelineWidget {
             // Toolbar and outliner commands can publish outside the input event loop.
             let stamp = target.stamp();
             let before = target.session().revisions();
+            let old = target.session().viewport;
             let playback = target.playback();
             let preview = target.doc().active_preview_stamp();
             let frame = frame_id(ui);
             let new_frame = self.last_frame != Some(frame);
             let mut out = if new_frame {
                 self.last_frame = Some(frame);
+                self.frame_start_button = target.captured_button();
                 TimelineWidgetOutput::default()
             } else {
                 self.frame_output.clone()
             };
+            out.needs_redraw |= reconcile_modes(target);
             if new_frame
                 && matches!(target, TimelineEditor::Workspace(_))
                 && target.session().playback.state == PlayState::Playing
@@ -225,10 +265,17 @@ impl TimelineWidget {
                 ui.ctx().request_repaint();
             }
             let after = target.session().revisions();
+            let new = target.session().viewport;
+            let old_span = old.value_max - old.value_min;
+            let new_span = new.value_max - new.value_min;
             out.changes.or_assign(InputChanges {
                 document_changed: stamp != target.stamp(),
                 selection_changed: before.selection != after.selection,
-                viewport_changed: before.viewport != after.viewport,
+                viewport_changed: old != new,
+                zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
+                    || (new_span - old_span).abs()
+                        > 1e-12 * new_span.abs().max(old_span.abs()).max(1.0),
+                scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
                 visibility_changed: before.visibility != after.visibility,
                 playhead_changed: before.playhead != after.playhead,
                 playback_changed: playback.state != target.playback().state
@@ -237,6 +284,10 @@ impl TimelineWidget {
                 overlay_changed: before.overlay != after.overlay,
             });
             out.captured_button = target.captured_button();
+            out.capture = dopesheet::CaptureEffect::from_transition(
+                self.frame_start_button,
+                out.captured_button,
+            );
             self.frame_output = out.clone();
             Ok(out)
         })
@@ -249,16 +300,6 @@ impl TimelineWidget {
         target: &mut TimelineEditor<'_>,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
-        let drop_frame_supported = target.doc().timebase().frame_rate.to_smpte(0, true).is_ok();
-        if !drop_frame_supported
-            && matches!(
-                target.session().viewport.ruler_mode,
-                RulerMode::Smpte { drop_frame: true }
-            )
-        {
-            target.session_mut().viewport.ruler_mode = RulerMode::Smpte { drop_frame: false };
-            out.needs_redraw = true;
-        }
         ui.horizontal_wrapped(|ui| -> PlanResult<()> {
             let transport = target.edit_capabilities().contains(Caps::TRANSPORT);
             let playing = target.session().playback.state == PlayState::Playing;
@@ -331,7 +372,7 @@ impl TimelineWidget {
                 }
             }
             ui.separator();
-            self.view_controls(ui, target, out, drop_frame_supported)?;
+            self.view_controls(ui, target, out)?;
             let config = &mut target.session_mut().snap_config;
             out.needs_redraw |= ui
                 .toggle_value(&mut config.enabled_time, "Time Snap")
@@ -369,7 +410,6 @@ impl TimelineWidget {
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         out: &mut TimelineWidgetOutput,
-        drop_frame_supported: bool,
     ) -> PlanResult<()> {
         let mut view = match target.session().viewport.mode {
             ViewMode::GraphEditor { y_mode } => {
@@ -445,8 +485,7 @@ impl TimelineWidget {
                     RulerMode::Smpte { drop_frame: true },
                     RulerMode::Musical,
                 ] {
-                    let supported = drop_frame_supported
-                        || !matches!(mode, RulerMode::Smpte { drop_frame: true });
+                    let supported = mode.resolve_for_timebase(target.doc().timebase()) == mode;
                     ui.add_enabled_ui(supported, |ui| {
                         ui.selectable_value(&mut ruler, mode, ruler_label(mode))
                             .on_disabled_hover_text(
@@ -572,16 +611,18 @@ impl TimelineWidget {
         response.context_menu(|ui| {
             menu_action = self.context_menu.menu(ui, target.doc(), target.session());
         });
-        if let Some(action) = menu_action {
-            out.needs_redraw |= self.context_menu.apply(target, action)?;
+        if let Some(action) = menu_action
+            && self.context_menu.apply(target, action)?
+        {
+            out.needs_redraw = true;
+            out.committed = target.last_commit().cloned();
         }
         self.scroll_headers(ui, canvas, target, out)?;
         out.project(target)?;
         if header_width > 0.0
             && let Some(action) = self.header_input(ui, canvas, target)
         {
-            Self::apply_row_action(target, action)?;
-            out.needs_redraw = true;
+            out.accept(&target.execute_outliner_command(action)?);
             out.project(target)?;
         }
         let viewport = &target.session().viewport;
@@ -848,7 +889,7 @@ impl TimelineWidget {
         ui: &Ui,
         canvas: Rect,
         target: &TimelineEditor<'_>,
-    ) -> Option<RowAction> {
+    ) -> Option<OutlinerCommand> {
         let viewport = &target.session().viewport;
         let header = header_rect(canvas, viewport);
         let clip = header_rows_clip(header, viewport).intersect(ui.clip_rect());
@@ -868,7 +909,7 @@ impl TimelineWidget {
                 && interact_rect(ui, rect, clip, id.with("collapse"), Sense::click())
                     .is_some_and(|response| response.clicked())
             {
-                action = Some(RowAction::Collapse(row.track_id));
+                action = Some(OutlinerCommand::ToggleCollapsed(row.track_id));
             }
             if let Some(response) = interact_rect(
                 ui,
@@ -879,7 +920,17 @@ impl TimelineWidget {
             ) {
                 if response.clicked() && caps.contains(Caps::SELECTION) {
                     let mods = ui.input(|input| input.modifiers);
-                    action = Some(RowAction::Select(row.track_id, mods.ctrl || mods.command));
+                    let intent = if mods.ctrl || mods.command {
+                        SelectionIntent::Toggle
+                    } else if mods.shift {
+                        SelectionIntent::Extend
+                    } else {
+                        SelectionIntent::Replace
+                    };
+                    action = Some(OutlinerCommand::SelectTrack {
+                        track: row.track_id,
+                        intent,
+                    });
                 }
                 if response.drag_started_by(egui::PointerButton::Primary)
                     && editable
@@ -930,7 +981,10 @@ impl TimelineWidget {
                         && interact_rect(ui, rect, clip, id.with(label), Sense::click())
                             .is_some_and(|response| response.on_hover_text(label).clicked())
                     {
-                        action = Some(RowAction::Flag(row.track_id, flag, label));
+                        action = Some(OutlinerCommand::ToggleFlag {
+                            track: row.track_id,
+                            flag,
+                        });
                     }
                 }
             }
@@ -939,18 +993,19 @@ impl TimelineWidget {
             ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary));
         let pointer = ui.input(|input| input.pointer.interact_pos());
         if let Some(drag) = self.row_drag.filter(|_| released)
+            && target.doc().validate_stamp(drag.stamp).is_ok()
             && let Some((row, after)) = pointer
                 .and_then(|point| drop_row(rows, target.doc(), drag.track, header, clip, point))
         {
-            let before = if after {
-                next_sibling(target.doc(), row.track_id, drag.track)
-            } else {
-                Some(row.track_id)
-            };
-            action = Some(RowAction::Move {
+            let index = siblings(target.doc(), drag.track)?
+                .iter()
+                .filter(|&&id| id != drag.track)
+                .position(|&id| id == row.track_id)?
+                + usize::from(after);
+            action = Some(OutlinerCommand::MoveTrack {
                 track: drag.track,
-                before,
-                stamp: drag.stamp,
+                parent: target.doc().track(drag.track)?.parent(),
+                index,
             });
         }
         if released || !ui.input(|input| input.pointer.primary_down()) {
@@ -959,55 +1014,6 @@ impl TimelineWidget {
             self.row_drag = started;
         }
         action
-    }
-
-    fn apply_row_action(target: &mut TimelineEditor<'_>, action: RowAction) -> Result<()> {
-        match action {
-            RowAction::Select(track, toggle) => {
-                use dopesheet::interaction::SelectionIntent;
-                target.session_mut().selection.select_track(
-                    track,
-                    if toggle {
-                        SelectionIntent::Toggle
-                    } else {
-                        SelectionIntent::Replace
-                    },
-                );
-                target.sync_links()?;
-            }
-            RowAction::Collapse(track) => {
-                target.toggle_collapsed(track)?;
-            }
-            RowAction::Flag(track, flag, label) => {
-                target.apply_outcome(
-                    dopesheet::interaction::plan_toggle_track_flag(target.doc(), track, flag)?,
-                    label,
-                )?;
-            }
-            RowAction::Sibling(track, forward) => {
-                target.move_sibling(track, forward)?;
-            }
-            RowAction::Move {
-                track,
-                before,
-                stamp,
-            } => {
-                target.doc().validate_stamp(stamp)?;
-                let parent = target
-                    .doc()
-                    .track(track)
-                    .ok_or(CoreError::InvalidHandle("track"))?
-                    .parent();
-                let index = siblings(target.doc(), track)
-                    .ok_or(CoreError::InvalidHandle("siblings"))?
-                    .iter()
-                    .filter(|&&id| id != track)
-                    .take_while(|&&id| Some(id) != before)
-                    .count();
-                target.move_track(track, parent, index)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1022,19 +1028,6 @@ struct RowDrag {
     stamp: DocumentStamp,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum RowAction {
-    Sibling(TrackId, bool),
-    Select(TrackId, bool),
-    Collapse(TrackId),
-    Flag(TrackId, TrackFlags, &'static str),
-    Move {
-        track: TrackId,
-        before: Option<TrackId>,
-        stamp: DocumentStamp,
-    },
-}
-
 fn siblings(doc: &TimelineDoc, track: TrackId) -> Option<&[TrackId]> {
     let tree = doc.track_tree();
     Some(match tree.get(track)?.parent() {
@@ -1043,19 +1036,13 @@ fn siblings(doc: &TimelineDoc, track: TrackId) -> Option<&[TrackId]> {
     })
 }
 
-fn next_sibling(doc: &TimelineDoc, track: TrackId, exclude: TrackId) -> Option<TrackId> {
-    let siblings = siblings(doc, track)?;
-    let index = siblings.iter().position(|&id| id == track)?;
-    siblings[index + 1..]
-        .iter()
-        .copied()
-        .find(|&id| id != exclude)
-}
-
-fn adjacent_move(doc: &TimelineDoc, track: TrackId, down: bool) -> Option<RowAction> {
+fn adjacent_move(doc: &TimelineDoc, track: TrackId, down: bool) -> Option<OutlinerCommand> {
     let list = siblings(doc, track)?;
     let i = list.iter().position(|&id| id == track)?;
-    (if down { i + 1 < list.len() } else { i > 0 }).then_some(RowAction::Sibling(track, down))
+    (if down { i + 1 < list.len() } else { i > 0 }).then_some(OutlinerCommand::MoveSibling {
+        track,
+        forward: down,
+    })
 }
 fn drop_row(
     rows: &[VisibleTrackRow],

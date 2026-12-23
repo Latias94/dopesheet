@@ -14,9 +14,10 @@ use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
 use crate::context_menu::ContextMenuState;
 use crate::draw::{Canvas, PayloadLabel};
 use crate::input::{CanvasInput, advance_playback};
-use crate::outliner::{apply_row_action, track_headers};
+use crate::outliner::track_headers;
 use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_readout};
 use dopesheet::TimelineEditor;
+use dopesheet::view::Viewport2D;
 
 /// Presentation options. The workspace owns view mode, zoom, and transport.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,14 @@ pub struct TimelineWidgetOutput {
     pub changes: InputChanges,
     /// Union of all layers projected during this frame.
     pub updated_layers: dopesheet::UpdatedLayers,
+    /// Revisions and row layout consumed by the last successful projection.
+    pub layer_revisions: dopesheet::LayerRevisions,
+    pub header_rows_revision: u64,
+    pub row_metrics: dopesheet::view::RowMetrics,
+    /// Net pointer capture transition across the entire frame.
+    pub capture: dopesheet::CaptureEffect,
+    /// Last successful publication in this frame, retained across subsequent input.
+    pub committed: Option<dopesheet::CommitSummary>,
     pub view_stamp: Option<dopesheet::view::ViewStamp>,
     pub snapshot_identity: Option<dopesheet::view::SnapshotIdentity>,
     /// Publication consumed by the last successful projection.
@@ -64,9 +73,12 @@ impl TimelineWidgetOutput {
     fn project(&mut self, editor: &mut TimelineEditor<'_>) -> dopesheet::Result<()> {
         let (layers, snapshot) = editor.update_snapshot()?;
         self.updated_layers.or_assign(layers);
+        self.layer_revisions = snapshot.layer_revisions;
         self.view_stamp = snapshot.view_stamp;
         self.snapshot_identity = snapshot.identity;
         self.change_cursor = snapshot.identity.map_or(0, |id| id.publish_rev);
+        self.header_rows_revision = editor.header_rows_revision();
+        self.row_metrics = editor.header_row_metrics();
         Ok(())
     }
 
@@ -75,6 +87,9 @@ impl TimelineWidgetOutput {
         self.needs_tick = outcome.needs_tick;
         self.changes.or_assign(outcome.changes);
         self.captured_button = outcome.captured_button;
+        if outcome.committed.is_some() {
+            self.committed.clone_from(&outcome.committed);
+        }
         if let Some(interval) = outcome.playback_interval {
             self.playback_intervals.push(interval);
             self.playback_interval = outcome.playback_interval;
@@ -90,6 +105,25 @@ pub struct TimelineWidget {
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
     filter_scratch: dopesheet::view::TrackFilter,
+}
+
+// Reconcile externally supplied modes before playback, readout or input validates the viewport.
+fn reconcile_modes(editor: &mut TimelineEditor<'_>) -> bool {
+    let viewport = editor.session().viewport;
+    let ruler = viewport
+        .ruler_mode
+        .resolve_for_timebase(editor.doc().timebase());
+    let mut mode = viewport.mode;
+    if let ViewMode::Split { split_ratio, .. } = &mut mode {
+        *split_ratio = Viewport2D::clamp_split_ratio(*split_ratio);
+    }
+    if mode == viewport.mode && ruler == viewport.ruler_mode {
+        return false;
+    }
+    let viewport = &mut editor.session_mut().viewport;
+    viewport.mode = mode;
+    viewport.ruler_mode = ruler;
+    true
 }
 
 impl TimelineWidget {
@@ -117,9 +151,7 @@ impl TimelineWidget {
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
     ) -> PlanResult<TimelineWidgetOutput> {
-        let mut out = TimelineWidgetOutput::default();
-        advance_playback(ui, ws, &mut out)?;
-        self.show_view(ui, id, TimelineEditor::Workspace(ws), config, painter, out)
+        self.show_view(ui, id, TimelineEditor::Workspace(ws), config, painter)
     }
 
     /// Shows a controlled pane whose transport is advanced once per frame by the host.
@@ -145,14 +177,7 @@ impl TimelineWidget {
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_view(
-            ui,
-            id,
-            host.editor(pane)?,
-            config,
-            painter,
-            TimelineWidgetOutput::default(),
-        )
+        self.show_view(ui, id, host.editor(pane)?, config, painter)
     }
 
     fn show_view(
@@ -162,14 +187,22 @@ impl TimelineWidget {
         mut ws: TimelineEditor<'_>,
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
-        mut out: TimelineWidgetOutput,
     ) -> PlanResult<TimelineWidgetOutput> {
         let _scope = ui.push_id(id);
         // Toolbar and outliner commands can publish outside the input event loop.
         let stamp = ws.stamp();
         let before = ws.session().revisions();
+        let old = ws.session().viewport;
         let playback = ws.playback();
         let preview = ws.doc().active_preview_stamp();
+        let start_button = ws.captured_button();
+        let mut out = TimelineWidgetOutput {
+            needs_redraw: reconcile_modes(&mut ws),
+            ..Default::default()
+        };
+        if let TimelineEditor::Workspace(workspace) = &mut ws {
+            advance_playback(ui, workspace, &mut out)?;
+        }
         self.toolbar(ui, &mut ws, config, &mut out)?;
         if config.track_header_width > 0.0 {
             let current = &ws.session().track_filter;
@@ -192,10 +225,17 @@ impl TimelineWidget {
             &mut out,
         )?;
         let after = ws.session().revisions();
+        let new = ws.session().viewport;
+        let old_span = old.value_max - old.value_min;
+        let new_span = new.value_max - new.value_min;
         out.changes.or_assign(InputChanges {
             document_changed: stamp != ws.stamp(),
             selection_changed: before.selection != after.selection,
-            viewport_changed: before.viewport != after.viewport,
+            viewport_changed: old != new,
+            zoom_changed: old.time_spanned.to_bits() != new.time_spanned.to_bits()
+                || (new_span - old_span).abs()
+                    > 1e-12 * new_span.abs().max(old_span.abs()).max(1.0),
+            scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: before.visibility != after.visibility,
             playhead_changed: before.playhead != after.playhead,
             playback_changed: playback.state != ws.playback().state
@@ -204,6 +244,7 @@ impl TimelineWidget {
             overlay_changed: before.overlay != after.overlay,
         });
         out.captured_button = ws.captured_button();
+        out.capture = dopesheet::CaptureEffect::from_transition(start_button, out.captured_button);
         out.needs_tick = ws.session().playback.state == PlayState::Playing;
         Ok(out)
     }
@@ -382,26 +423,32 @@ impl TimelineWidget {
             };
             out.needs_redraw = true;
         }
-        let smpte = RulerMode::Smpte { drop_frame: false };
-        let mut ruler = match ws.session().viewport.ruler_mode {
-            RulerMode::Seconds => 0,
-            RulerMode::Frames => 1,
-            RulerMode::Smpte { .. } => 2,
-            RulerMode::Musical => 3,
+        let modes = [
+            RulerMode::Seconds,
+            RulerMode::Frames,
+            RulerMode::Smpte { drop_frame: false },
+            RulerMode::Musical,
+            RulerMode::Smpte { drop_frame: true },
+        ];
+        let labels = ["Sec", "Frames", "SMPTE", "Musical", "SMPTE DF"];
+        let df = RulerMode::Smpte { drop_frame: true };
+        let count = if df.resolve_for_timebase(ws.doc().timebase()) == df {
+            5
+        } else {
+            4
         };
+        let mut ruler = modes
+            .iter()
+            .position(|&mode| mode == ws.session().viewport.ruler_mode)
+            .unwrap_or_default();
         if toolbar.combo(
             89.0,
             "##ruler",
             &mut ruler,
-            &["Sec", "Frames", "SMPTE", "Musical"],
+            &labels[..count],
             "Ruler time units",
         ) {
-            ws.session_mut().viewport.ruler_mode = [
-                RulerMode::Seconds,
-                RulerMode::Frames,
-                smpte,
-                RulerMode::Musical,
-            ][ruler];
+            ws.session_mut().viewport.ruler_mode = modes[ruler];
             out.needs_redraw = true;
         }
         Ok(())
@@ -493,9 +540,15 @@ impl TimelineWidget {
         });
         let mut changed = false;
         if let Some(action) = row_action {
-            changed |= apply_row_action(ws, action)?;
+            let outcome = ws.execute_outliner_command(action)?;
+            changed |= outcome.needs_redraw;
+            out.accept(&outcome);
         }
+        let stamp = ws.stamp();
         changed |= self.context_menu.show_popup(ui, ws)?;
+        if stamp != ws.stamp() {
+            out.committed = ws.last_commit().cloned();
+        }
         if changed {
             out.project(ws)?;
             out.needs_redraw = true;

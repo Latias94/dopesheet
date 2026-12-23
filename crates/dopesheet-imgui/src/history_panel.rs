@@ -69,23 +69,28 @@ fn history_rows(
     ui.text("History");
     ui.separator();
     let head_position = history.current_position();
-    let entries = history.entries();
     let mut clicked = None;
-    for (position, label) in core::iter::once((0, "Start of History")).chain(
-        entries
-            .into_iter()
-            .map(|entry| (entry.position, entry.label)),
-    ) {
+    for (position, label, _) in history_items(history) {
         let _row = ui.push_id(position as i32);
         let active = position == head_position;
         let marker = if active { ">" } else { " " };
-        if ui
-            .selectable_config(format!("{marker}  {label}"))
-            .selected(active)
-            .build()
-        {
+        let mut row = StackLabel::<256>::new();
+        let text = if write!(row, "{marker}  {label}").is_ok() {
+            row.as_str()
+        } else {
+            label
+        };
+        if ui.selectable_config(text).selected(active).build() {
             clicked = Some(position);
         }
     }
     clicked
+}
+
+pub(crate) fn history_items(history: &HistoryStack) -> impl Iterator<Item = (usize, &str, bool)> {
+    core::iter::once((0, "Start of history", true)).chain(
+        history
+            .entries_iter()
+            .map(|entry| (entry.position, entry.label, entry.applied)),
+    )
 }
