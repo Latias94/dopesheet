@@ -417,6 +417,111 @@ fn discover_recycled_and_sparse_tracks_after_archive_reload() {
             ds_doc_track_at(ptr::null(), 0, &mut track, &mut kind),
             DS_STATUS_NULL_POINTER
         );
+
+        // Batch enumeration matches ds_doc_track_at across full and paginated reads.
+        let mut all_tracks = [DsTrackId::from(old); 8];
+        let mut all_kinds = [DS_TRACK_KIND_GROUP; 8];
+        let mut written = 99;
+        assert_eq!(
+            ds_doc_tracks(
+                doc,
+                0,
+                all_tracks.as_mut_ptr(),
+                all_kinds.as_mut_ptr(),
+                all_tracks.len(),
+                &mut written
+            ),
+            DS_STATUS_OK
+        );
+        assert_eq!(written, expected.len());
+        for (i, (id, tag)) in expected.into_iter().enumerate() {
+            assert_eq!((all_tracks[i], all_kinds[i]), (id.into(), tag));
+        }
+
+        // Paginated two-by-two traversal with optional kinds omitted.
+        let mut page = [DsTrackId::from(old); 2];
+        let mut offset = 0;
+        let mut collected = Vec::new();
+        loop {
+            assert_eq!(
+                ds_doc_tracks(
+                    doc,
+                    offset,
+                    page.as_mut_ptr(),
+                    ptr::null_mut(),
+                    2,
+                    &mut written
+                ),
+                DS_STATUS_OK
+            );
+            collected.extend_from_slice(&page[..written]);
+            offset += written;
+            if written == 0 {
+                break;
+            }
+        }
+        assert_eq!(offset, expected.len());
+        assert_eq!(
+            collected,
+            expected
+                .into_iter()
+                .map(|(id, _)| DsTrackId::from(id))
+                .collect::<Vec<_>>()
+        );
+
+        // Zero max_count allows NULL output buffers; start_ordinal > count fails cleanly.
+        written = 77;
+        assert_eq!(
+            ds_doc_tracks(
+                doc,
+                count,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut written
+            ),
+            DS_STATUS_OK
+        );
+        assert_eq!(written, 0);
+        written = 77;
+        assert_eq!(
+            ds_doc_tracks(
+                doc,
+                count + 1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut written
+            ),
+            DS_STATUS_OUT_OF_RANGE
+        );
+        assert_eq!(written, 77);
+        assert_eq!(
+            ds_doc_tracks(doc, 0, ptr::null_mut(), ptr::null_mut(), 1, &mut written),
+            DS_STATUS_NULL_POINTER
+        );
+        assert_eq!(
+            ds_doc_tracks(
+                doc,
+                0,
+                all_tracks.as_mut_ptr(),
+                ptr::null_mut(),
+                1,
+                ptr::null_mut()
+            ),
+            DS_STATUS_NULL_POINTER
+        );
+        assert_eq!(
+            ds_doc_tracks(
+                ptr::null(),
+                0,
+                all_tracks.as_mut_ptr(),
+                ptr::null_mut(),
+                1,
+                &mut written
+            ),
+            DS_STATUS_NULL_POINTER
+        );
         ds_doc_free(doc);
     }
 }

@@ -506,6 +506,77 @@ pub unsafe extern "C" fn ds_doc_track_at(
     })
 }
 
+/// Enumerates live tracks in arena order starting at `start_ordinal` in a single pass.
+///
+/// # Safety
+/// Borrow a live document. When `max_count > 0`, `out_tracks` must be writable for
+/// `max_count` entries and optional `out_kinds_or_null` must be writable for `max_count`
+/// entries when non-null. `out_written` must be writable. All output ranges must be disjoint
+/// from each other and the document.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ds_doc_tracks(
+    doc: *const DsDoc,
+    start_ordinal: usize,
+    out_tracks: *mut DsTrackId,
+    out_kinds_or_null: *mut DsTrackKind,
+    max_count: usize,
+    out_written: *mut usize,
+) -> DsStatus {
+    error::status(|| {
+        check_pointer(doc, "doc")?;
+        let written_range = array_range(out_written, 1, "out_written")?;
+        let tracks_range = array_range(out_tracks, max_count, "out_tracks")?;
+        if tracks_range.start < written_range.end && written_range.start < tracks_range.end {
+            return Err(Error::new(
+                DS_STATUS_INVALID_ARGUMENT,
+                "out_tracks and out_written overlap",
+            ));
+        }
+        let kinds_range = if out_kinds_or_null.is_null() {
+            0..0
+        } else {
+            array_range(out_kinds_or_null, max_count, "out_kinds_or_null")?
+        };
+        if kinds_range.start < written_range.end && written_range.start < kinds_range.end {
+            return Err(Error::new(
+                DS_STATUS_INVALID_ARGUMENT,
+                "out_kinds_or_null and out_written overlap",
+            ));
+        }
+        if tracks_range.start < kinds_range.end && kinds_range.start < tracks_range.end {
+            return Err(Error::new(
+                DS_STATUS_INVALID_ARGUMENT,
+                "out_tracks and out_kinds_or_null overlap",
+            ));
+        }
+        // SAFETY: The caller keeps the checked document live and shared.
+        let doc = unsafe { &(*doc).0 };
+        let mut iter = doc.tracks();
+        for _ in 0..start_ordinal {
+            if iter.next().is_none() {
+                return Err(Error::new(
+                    DS_STATUS_OUT_OF_RANGE,
+                    "start_ordinal exceeds track count",
+                ));
+            }
+        }
+        let mut written = 0usize;
+        for (id, entry) in iter.take(max_count) {
+            // SAFETY: Output slices are non-overlapping, checked, and writable for `max_count`.
+            unsafe {
+                out_tracks.add(written).write(id.into());
+                if !out_kinds_or_null.is_null() {
+                    out_kinds_or_null.add(written).write(entry.kind().into());
+                }
+            }
+            written += 1;
+        }
+        // SAFETY: `out_written` is checked, writable, and disjoint from the output buffers.
+        unsafe { out_written.write(written) };
+        Ok(())
+    })
+}
+
 /// Reads the canonical tick rate and reduced display frame rate.
 ///
 /// # Safety

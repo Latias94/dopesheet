@@ -345,6 +345,21 @@ int main(void)
     CHECK(ds_doc_track_at(decoded, 0, &curve, NULL) == DS_STATUS_OK);
     CHECK(ds_doc_track_at(decoded, count, &found, &kind) == DS_STATUS_OUT_OF_RANGE);
     CHECK(kind == DS_TRACK_KIND_QUAT && found.index == curve.index);
+    DsTrackId batch_tracks[4];
+    DsTrackKind batch_kinds[4];
+    size_t written = 99;
+    CHECK(ds_doc_tracks(decoded, 0, batch_tracks, batch_kinds, 4, &written) == DS_STATUS_OK);
+    CHECK(written == 2);
+    CHECK(batch_kinds[0] == DS_TRACK_KIND_CURVE && batch_tracks[0].index == curve.index
+          && batch_tracks[0].generation == curve.generation);
+    CHECK(batch_kinds[1] == DS_TRACK_KIND_QUAT && batch_tracks[1].index == quat.index
+          && batch_tracks[1].generation == quat.generation);
+    CHECK(ds_doc_tracks(decoded, 1, batch_tracks, NULL, 1, &written) == DS_STATUS_OK);
+    CHECK(written == 1 && batch_tracks[0].index == quat.index);
+    CHECK(ds_doc_tracks(decoded, count, NULL, NULL, 0, &written) == DS_STATUS_OK && written == 0);
+    written = 77;
+    CHECK(ds_doc_tracks(decoded, count + 1, NULL, NULL, 0, &written) == DS_STATUS_OUT_OF_RANGE);
+    CHECK(written == 77);
     check_real_plans(decoded, curve, quat, start);
     CHECK(ds_eval_curve_at(decoded, curve, start + 10, &value) == DS_STATUS_OK);
     check_near(value, 4.0);

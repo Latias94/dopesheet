@@ -87,6 +87,11 @@ impl WasmStudio {
             .range()
             .is_some()
     }
+    /// Projected canvas X coordinate of the playhead from the latest snapshot.
+    pub fn playhead_x_px(&self) -> f32 {
+        self.workspace.snapshot().playhead_x_px
+    }
+
     /// Whole-tick floor of the playhead (a `bigint` in JavaScript).
     pub fn playhead_tick(&self) -> i64 {
         self.workspace

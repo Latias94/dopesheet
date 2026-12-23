@@ -735,32 +735,55 @@ impl Canvas<'_, '_> {
             }
         }
         if let Some(cage) = snapshot.retime_cage_px {
-            for (top, bottom) in cage.sheet_y_range_px.into_iter().chain(cage.y_range_px) {
+            let panes = viewport.pane_y_ranges();
+            for (pane_range, cage_range) in [
+                (panes.dopesheet, cage.sheet_y_range_px),
+                (panes.graph, cage.y_range_px),
+            ] {
+                let (Some((pane_top, pane_bottom)), Some((top, bottom))) = (pane_range, cage_range)
+                else {
+                    continue;
+                };
+                if pane_top >= pane_bottom {
+                    continue;
+                }
                 let x0 = cage.x0.max(-8.0);
                 let x1 = cage.x1.min(w + 8.0);
-                let y0 = top.max(-8.0);
-                let y1 = bottom.min(h + 8.0);
-                if x0 <= x1 && y0 <= y1 {
+                let y0 = top.max(pane_top - 8.0);
+                let y1 = bottom.min(pane_bottom + 8.0);
+                if x0 > x1 || y0 > y1 {
+                    continue;
+                }
+                let _pane = self.draw.push_clip_rect(
+                    self.point([0.0, pane_top]),
+                    self.point([w, pane_bottom]),
+                    true,
+                );
+                if x0 < x1 && y0 < y1 {
                     self.fill([x0, y0], [x1, y1], alpha(theme.retime, 0.09), 0.0);
                     self.outline([x0, y0], [x1, y1], theme.retime, 0.0);
-                    if (0.0..=w).contains(&cage.pivot_x_px) {
-                        self.line(
-                            [cage.pivot_x_px, y0],
-                            [cage.pivot_x_px, y1],
-                            alpha(theme.retime, 0.74),
-                            1.0,
-                        );
-                    }
-                    for x in [cage.x0, cage.x1] {
-                        for y in [top, bottom] {
-                            if (-4.0..=w + 4.0).contains(&x) && (-4.0..=h + 4.0).contains(&y) {
-                                self.fill(
-                                    [x - 3.0, y - 3.0],
-                                    [x + 3.0, y + 3.0],
-                                    theme.retime,
-                                    1.0,
-                                );
-                            }
+                } else if x0 < x1 || y0 < y1 {
+                    self.line([x0, y0], [x1, y1], theme.retime, 1.0);
+                }
+                if (0.0..=w).contains(&cage.pivot_x_px) {
+                    let (py0, py1) = if y0 < y1 {
+                        (y0, y1)
+                    } else {
+                        (y0 - 4.0, y1 + 4.0)
+                    };
+                    self.line(
+                        [cage.pivot_x_px, py0],
+                        [cage.pivot_x_px, py1],
+                        alpha(theme.retime, 0.74),
+                        1.0,
+                    );
+                }
+                for x in [cage.x0, cage.x1] {
+                    for y in [top, bottom] {
+                        if (-4.0..=w + 4.0).contains(&x)
+                            && (pane_top - 4.0..=pane_bottom + 4.0).contains(&y)
+                        {
+                            self.fill([x - 3.0, y - 3.0], [x + 3.0, y + 3.0], theme.retime, 1.0);
                         }
                     }
                 }

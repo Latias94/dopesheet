@@ -13,7 +13,7 @@ The host owns each destination array. Its contents remain valid across Rust real
 
 `load_dsbin(bytes, max_bytes)` checks the byte length and uses the core's bounded decoder. The original workspace survives rejection. A successful import starts fresh history and selection and fits the loaded document. `export_dsbin()` returns a JS-owned `Uint8Array` of the committed archive.
 
-`fit_all()` frames time and scalar values. Shift+F calls `frame_selection()`. `scroll_tracks(delta)` accepts logical pixels in every view mode. `move_sibling(index, generation, forward)` and `toggle_track_flag(index, generation, flag)` use the same lock checks as the desktop editors. Flag codes 0, 1 and 2 toggle mute, solo and lock. Bake has an independent one-million-key output budget.
+`fit_all()` frames time and scalar values. Shift+F calls `frame_selection()`. `retime_cage_enabled()` / `set_retime_cage_enabled(enabled)` control the multi-key retime cage overlay (disabling cancels any active retime drag). `scroll_tracks(delta)` accepts logical pixels in every view mode. `move_sibling(index, generation, forward)` and `toggle_track_flag(index, generation, flag)` use the same lock checks as the desktop editors. Flag codes 0, 1 and 2 toggle mute, solo and lock. Bake has an independent one-million-key output budget.
 
 ## Schema 2 host contract
 

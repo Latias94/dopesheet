@@ -717,31 +717,64 @@ impl Canvas<'_> {
             }
         }
         if let Some(cage) = snapshot.retime_cage_px {
-            for (top, bottom) in cage.sheet_y_range_px.into_iter().chain(cage.y_range_px) {
-                let rect = self.rect(
-                    [cage.x0.max(-8.0), top.max(-8.0)],
-                    [cage.x1.min(w + 8.0), bottom.min(h + 8.0)],
-                );
-                if rect.is_positive() {
-                    self.painter.rect_filled(rect, 0, alpha(theme.retime, 0.09));
-                    self.outline(rect, theme.retime, 0);
-                    if (0.0..=w).contains(&cage.pivot_x_px) {
-                        self.line(
-                            [cage.pivot_x_px, top.max(-8.0)],
-                            [cage.pivot_x_px, bottom.min(h + 8.0)],
-                            alpha(theme.retime, 0.74),
-                            1.0,
-                        );
-                    }
-                    for x in [cage.x0, cage.x1] {
-                        for y in [top, bottom] {
-                            if (-4.0..=w + 4.0).contains(&x) && (-4.0..=h + 4.0).contains(&y) {
-                                self.painter.rect_filled(
-                                    Rect::from_center_size(self.point([x, y]), Vec2::splat(6.0)),
-                                    1,
-                                    theme.retime,
-                                );
-                            }
+            let panes = viewport.pane_y_ranges();
+            for (pane_range, cage_range) in [
+                (panes.dopesheet, cage.sheet_y_range_px),
+                (panes.graph, cage.y_range_px),
+            ] {
+                let (Some((pane_top, pane_bottom)), Some((top, bottom))) = (pane_range, cage_range)
+                else {
+                    continue;
+                };
+                if pane_top >= pane_bottom {
+                    continue;
+                }
+                let x0 = cage.x0.max(-8.0);
+                let x1 = cage.x1.min(w + 8.0);
+                let y0 = top.max(pane_top - 8.0);
+                let y1 = bottom.min(pane_bottom + 8.0);
+                if x0 > x1 || y0 > y1 {
+                    continue;
+                }
+                let pane = self
+                    .painter
+                    .with_clip_rect(self.rect([0.0, pane_top], [w, pane_bottom]));
+                let panel = Canvas {
+                    painter: &pane,
+                    ..self
+                };
+                if x0 < x1 && y0 < y1 {
+                    let rect = panel.rect([x0, y0], [x1, y1]);
+                    panel
+                        .painter
+                        .rect_filled(rect, 0, alpha(theme.retime, 0.09));
+                    panel.outline(rect, theme.retime, 0);
+                } else if x0 < x1 || y0 < y1 {
+                    panel.line([x0, y0], [x1, y1], theme.retime, 1.0);
+                }
+                if (0.0..=w).contains(&cage.pivot_x_px) {
+                    let (py0, py1) = if y0 < y1 {
+                        (y0, y1)
+                    } else {
+                        (y0 - 4.0, y1 + 4.0)
+                    };
+                    panel.line(
+                        [cage.pivot_x_px, py0],
+                        [cage.pivot_x_px, py1],
+                        alpha(theme.retime, 0.74),
+                        1.0,
+                    );
+                }
+                for x in [cage.x0, cage.x1] {
+                    for y in [top, bottom] {
+                        if (-4.0..=w + 4.0).contains(&x)
+                            && (pane_top - 4.0..=pane_bottom + 4.0).contains(&y)
+                        {
+                            panel.painter.rect_filled(
+                                Rect::from_center_size(panel.point([x, y]), Vec2::splat(6.0)),
+                                1,
+                                theme.retime,
+                            );
                         }
                     }
                 }

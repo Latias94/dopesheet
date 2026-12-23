@@ -501,50 +501,110 @@ mod tests {
 
     #[test]
     fn retained_row_ranges_pane_query_and_history_iter_zero_alloc() {
-        use dopesheet::{DopesheetWorkspace, OutlinerCommand, model::TrackFlags};
+        use dopesheet::{
+            DopesheetWorkspace, OutlinerCommand,
+            model::TrackFlags,
+            transaction::{EditDelta, EditOp},
+        };
         let mut doc = TimelineDoc::new(DocId(54));
         let group = doc.add_track(None, TrackKind::Group).unwrap();
-        let curve = build_dense_curve_track(8, 8, Extrapolation::Hold);
-        let track = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
-        let mut workspace = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+        let curve_a = build_dense_curve_track(5, 8, Extrapolation::Hold);
+        let expected_a = curve_a.dense_to_key().to_vec();
+        let track_a = doc
+            .add_track(Some(group), TrackKind::Curve(curve_a))
+            .unwrap();
+        let curve_b = build_dense_curve_track(9, 8, Extrapolation::Hold);
+        let expected_b = curve_b.dense_to_key().to_vec();
+        let track_b = doc
+            .add_track(Some(group), TrackKind::Curve(curve_b))
+            .unwrap();
+        let mut viewport = Viewport2D::default();
+        viewport.time_spanned = (10 * SEC) as f64;
+        viewport.canvas_px = (
+            800.,
+            viewport.layout.ruler_height_px + viewport.layout.row_height_px * 1.5,
+        );
+        // Scroll past row 0 (group) so visible_rows starts at row_index == 1.
+        viewport.scroll_y_px = viewport.layout.row_height_px;
+        let mut workspace = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
         for flag in [TrackFlags::MUTE, TrackFlags::SOLO] {
             workspace
-                .execute_outliner_command(OutlinerCommand::ToggleFlag { track, flag })
+                .execute_outliner_command(OutlinerCommand::ToggleFlag {
+                    track: track_a,
+                    flag,
+                })
                 .unwrap();
         }
         workspace.undo().unwrap().unwrap();
         workspace.rebuild_snapshot().unwrap();
-        let mut query = || {
-            assert!(!workspace.reconcile_viewport().unwrap());
-            let pane = workspace.pane_query().unwrap();
-            assert_eq!(pane.row_count(), 2);
-            assert_eq!(pane.parent_of(track), Some(group));
-            let snapshot = workspace.snapshot();
-            assert_eq!(snapshot.visible_rows.len(), 2);
-            for (index, row) in snapshot.visible_rows.iter().enumerate() {
-                assert_eq!(
-                    pane.track_at_row(row.row_index as usize),
-                    Some(row.track_id)
-                );
-                let ranges = snapshot.row_ranges(index).unwrap();
-                let keys = snapshot.row_dopesheet_keys(index);
-                assert_eq!(keys, &snapshot.dopesheet_keys[ranges.dopesheet_keys]);
-                assert_eq!(keys.is_empty(), row.track_id == group);
-            }
-            let entries = workspace.history().entries_iter();
-            assert_eq!(entries.len(), 2);
-            for (index, entry) in entries.enumerate() {
-                assert_eq!(entry.position, index + 1);
-                assert_eq!(entry.applied, index == 0);
-                assert_eq!(entry.label, "Toggle track flag");
-            }
-        };
-        query();
+        let check_rows =
+            |workspace: &mut DopesheetWorkspace, keys_a: &[KeyId], keys_b: &[KeyId]| {
+                assert!(!workspace.reconcile_viewport().unwrap());
+                let pane = workspace.pane_query().unwrap();
+                assert_eq!(pane.row_count(), 3);
+                assert_eq!(pane.parent_of(track_a), Some(group));
+                assert_eq!(pane.parent_of(track_b), Some(group));
+                let snapshot = workspace.snapshot();
+                assert_eq!(snapshot.visible_rows.len(), 2);
+                assert_eq!(snapshot.visible_rows[0].row_index, 1);
+                assert_eq!(snapshot.visible_rows[1].row_index, 2);
+                for (index, row) in snapshot.visible_rows.iter().enumerate() {
+                    assert_eq!(
+                        pane.track_at_row(row.row_index as usize),
+                        Some(row.track_id)
+                    );
+                    let ranges = snapshot.row_ranges(index).unwrap();
+                    let keys = snapshot.row_dopesheet_keys(index);
+                    assert_eq!(keys, &snapshot.dopesheet_keys[ranges.dopesheet_keys]);
+                    let expected = if row.track_id == track_a {
+                        keys_a
+                    } else {
+                        keys_b
+                    };
+                    assert_eq!(keys.len(), expected.len());
+                    for (rendered, &id) in keys.iter().zip(expected) {
+                        assert_eq!(rendered.key_id, id);
+                        assert_eq!(rendered.row_index, row.row_index);
+                    }
+                }
+                let entries = workspace.history().entries_iter();
+                assert_eq!(entries.len(), 2);
+                for (index, entry) in entries.enumerate() {
+                    assert_eq!(entry.position, index + 1);
+                    assert_eq!(entry.applied, index == 0);
+                    assert_eq!(entry.label, "Toggle track flag");
+                }
+            };
+        check_rows(&mut workspace, &expected_a, &expected_b);
         assert_zero("retained rows and history", || {
             for _ in 0..60 {
-                query();
+                check_rows(&mut workspace, &expected_a, &expected_b);
             }
         });
+
+        // Verify post-edit storage rebase refreshes row_ranges accurately.
+        let storage_before = workspace.snapshot().layer_revisions.storage;
+        let delta = EditDelta::new(
+            workspace.doc(),
+            vec![EditOp::RemoveCurveKey {
+                track: track_a,
+                id: expected_a[2],
+            }],
+        );
+        workspace.apply_edit(&delta, "Remove key").unwrap();
+        workspace.update_snapshot().unwrap();
+        assert!(workspace.snapshot().layer_revisions.storage > storage_before);
+        let updated_a: Vec<_> = expected_a
+            .iter()
+            .copied()
+            .filter(|&id| id != expected_a[2])
+            .collect();
+        let snapshot = workspace.snapshot();
+        assert_eq!(snapshot.row_dopesheet_keys(0).len(), updated_a.len());
+        assert_eq!(snapshot.row_dopesheet_keys(1).len(), expected_b.len());
+        for (rendered, &id) in snapshot.row_dopesheet_keys(0).iter().zip(&updated_a) {
+            assert_eq!(rendered.key_id, id);
+        }
     }
 
     #[test]

@@ -10,6 +10,28 @@ impl WasmStudio {
         self.workspace.edit_capabilities().bits()
     }
 
+    pub fn retime_cage_enabled(&self) -> bool {
+        self.workspace.session().retime_cage_enabled
+    }
+
+    /// Enables or disables the interactive multi-key retime cage overlay.
+    /// Returns whether the flag changed; disabling cancels any active retime drag.
+    pub fn set_retime_cage_enabled(&mut self, enabled: bool) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let changed = studio.workspace.session().retime_cage_enabled != enabled;
+            if !enabled
+                && matches!(
+                    studio.workspace.session().active_gesture(),
+                    Some(dopesheet::interaction::GestureKind::RetimeCage)
+                )
+            {
+                studio.workspace.cancel_gesture().map_err(js_error)?;
+            }
+            studio.workspace.session_mut().retime_cage_enabled = enabled;
+            Ok(changed)
+        })
+    }
+
     /// Bits 0..9 enable selection, transport, keys, tangents, clips, markers,
     /// hierarchy, track properties, history and clipboard respectively.
     pub fn set_edit_capabilities(&mut self, bits: f64) -> Result<(), JsValue> {

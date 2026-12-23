@@ -1062,6 +1062,69 @@ fn cage_packs_independent_graph_and_sheet_hit_ranges() {
 }
 
 #[test]
+fn playhead_x_px_and_retime_cage_toggle_work_through_public_api() {
+    let (mut studio, _) = small_studio();
+    studio.set_view_mode(2.).unwrap();
+    studio.rebuild_snapshot().unwrap();
+    assert_eq!(studio.playhead_x_px(), studio.buffers.playhead_x[0]);
+    let initial_x = studio.playhead_x_px();
+    studio.step_playback(0.5).unwrap();
+    studio.workspace.editor().seek(seconds(1.5).into());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.playhead_x_px(), studio.buffers.playhead_x[0]);
+    assert!(studio.playhead_x_px() > initial_x);
+
+    // Select multiple keys via public marquee drag and enable the retime cage through public API.
+    assert!(!studio.retime_cage_enabled());
+    assert_eq!(studio.retime_cage_len(), 0);
+    let sheet_bottom = studio.dopesheet_bottom_px().unwrap();
+    let ruler_h = studio.ruler_height_px();
+    assert!(
+        studio
+            .pointer_down(2.0, ruler_h + 2.0, 0., false, false, false)
+            .unwrap()
+    );
+    assert!(
+        studio
+            .pointer_move(780.0, sheet_bottom - 2.0, false, false, false)
+            .unwrap()
+    );
+    assert!(
+        studio
+            .pointer_up(780.0, sheet_bottom - 2.0, 0., false, false, false)
+            .unwrap()
+    );
+    assert!(studio.set_retime_cage_enabled(true).unwrap());
+    assert!(!studio.set_retime_cage_enabled(true).unwrap());
+    assert!(studio.retime_cage_enabled());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffer_name(39.).as_deref(), Some("retime_cage"));
+    assert_eq!(studio.retime_cage_len(), studio.retime_cage_stride());
+    assert_eq!(studio.buffers.retime_cage[3], 1.0); // graph_present
+    assert_eq!(studio.buffers.retime_cage[6], 1.0); // sheet_present
+    assert!(studio.buffers.retime_cage[1] > studio.buffers.retime_cage[0]);
+    assert!(
+        studio
+            .dirty_ranges()
+            .as_chunks::<3>()
+            .0
+            .contains(&[39, 0, 9])
+    );
+
+    assert!(studio.set_retime_cage_enabled(false).unwrap());
+    assert!(!studio.retime_cage_enabled());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.retime_cage_len(), 0);
+    assert!(
+        studio
+            .dirty_ranges()
+            .as_chunks::<3>()
+            .0
+            .contains(&[39, 0, 0])
+    );
+}
+
+#[test]
 fn every_archive_cap_is_checked_before_replacing_the_document() {
     use dopesheet::model::{Clip, ClipTrack, Marker, MarkerTrack};
     let (mut studio, track) = small_studio();

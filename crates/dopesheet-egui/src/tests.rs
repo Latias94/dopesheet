@@ -1807,6 +1807,60 @@ fn sheet_cage_handles_follow_selected_row_and_split_is_clamped() {
 }
 
 #[test]
+fn retime_cage_clips_to_owning_pane_and_draws_degenerate_cages() {
+    let mut doc = TimelineDoc::new(DocId(157));
+    // Equal-value keys produce a zero-height Graph cage (top == bottom) while
+    // scrolling the sheet pushes the sheet cage near the pane boundaries.
+    let (track, keys) = test_curve(&mut doc, None, "Flat", &[(100, 0.5), (500, 0.5)]);
+    let mut vp = viewport();
+    vp.mode = ViewMode::Split {
+        split_ratio: 0.45,
+        y_mode: YAxisMode::Raw,
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, vp).unwrap();
+    ws.session_mut().retime_cage_enabled = true;
+    ws.session_mut()
+        .selection
+        .keys
+        .extend(keys.into_iter().map(|id| (track, id)));
+    let mut widget = TimelineWidget::new();
+    let mut ui = Headless::new(vec2(1000., 480.));
+    let (frame, out) = widget_frame(&mut ui, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let cage = ws.snapshot().retime_cage_px.unwrap();
+    let (gy0, gy1) = cage.y_range_px.unwrap();
+    assert_eq!(gy0, gy1);
+    let origin = out.canvas_rect.unwrap().min;
+    let panes = ws.session().viewport.pane_y_ranges();
+    let (sheet_top, sheet_bottom) = panes.dopesheet.unwrap();
+    let (graph_top, graph_bottom) = panes.graph.unwrap();
+
+    let mut sheet_handles = 0usize;
+    let mut graph_handles = 0usize;
+    for clipped in &frame.shapes {
+        let Shape::Rect(r) = &clipped.shape else {
+            continue;
+        };
+        if r.fill != widget.config.theme.retime {
+            continue;
+        }
+        let clip_top = clipped.clip_rect.top() - origin.y;
+        let clip_bottom = clipped.clip_rect.bottom() - origin.y;
+        if (clip_top - sheet_top).abs() <= 0.5 && (clip_bottom - sheet_bottom).abs() <= 0.5 {
+            sheet_handles += 1;
+        } else if (clip_top - graph_top).abs() <= 0.5 && (clip_bottom - graph_bottom).abs() <= 0.5 {
+            graph_handles += 1;
+        } else {
+            panic!(
+                "retime handle clip [{clip_top}, {clip_bottom}] escaped pane bounds \
+                 sheet=[{sheet_top}, {sheet_bottom}] graph=[{graph_top}, {graph_bottom}]"
+            );
+        }
+    }
+    assert_eq!(sheet_handles, 4);
+    assert_eq!(graph_handles, 4);
+}
+
+#[test]
 fn collapse_at_zero_scroll_reports_visibility_change() {
     let mut doc = TimelineDoc::new(DocId(77));
     let group = doc.add_track(None, TrackKind::Group).unwrap();

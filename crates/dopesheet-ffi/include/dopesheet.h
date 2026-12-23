@@ -182,6 +182,14 @@ DsStatus ds_doc_track_count(const DsDoc *doc, size_t *out_count);
  * be NULL. Ordinals >= ds_doc_track_count's result return DS_STATUS_OUT_OF_RANGE. */
 DsStatus ds_doc_track_at(const DsDoc *doc, size_t ordinal, DsTrackId *out_track,
                          DsTrackKind *out_kind);
+/* Batch-enumerates up to max_count live tracks in arena order starting at
+ * start_ordinal in a single pass. doc and out_written are required. out_tracks
+ * is required when max_count > 0; out_kinds_or_null may be NULL. When
+ * start_ordinal equals ds_doc_track_count's result, writes *out_written = 0 and
+ * returns DS_STATUS_OK; larger ordinals return DS_STATUS_OUT_OF_RANGE. */
+DsStatus ds_doc_tracks(const DsDoc *doc, size_t start_ordinal,
+                       DsTrackId *out_tracks, DsTrackKind *out_kinds_or_null,
+                       size_t max_count, size_t *out_written);
 /* Reads canonical ticks per second and display frames per second (num / den).
  * doc is required. Any or all outputs may be NULL. */
 DsStatus ds_doc_timebase(const DsDoc *doc, int64_t *out_ticks_per_second,

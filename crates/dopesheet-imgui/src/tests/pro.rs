@@ -1134,6 +1134,88 @@ fn sheet_cage_vertices_follow_selected_row() {
 }
 
 #[test]
+fn retime_cage_draw_commands_clip_to_owning_pane_and_render_flat_graph_cage() {
+    use dopesheet::transaction::{EditDelta, EditOp};
+    use dopesheet::view::{ViewMode, YAxisMode};
+    let (mut ws, _, track, a, b) = authored_keys();
+    // Equal values give a zero-height graph cage (top == bottom).
+    let mut kb = ws.doc().curve_track(track).unwrap().key(b).unwrap();
+    kb.value = ws.doc().curve_track(track).unwrap().key(a).unwrap().value;
+    let delta = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track,
+            id: b,
+            key: kb,
+        }],
+    );
+    ws.apply_edit(&delta, "Flatten key").unwrap();
+    ws.session_mut().viewport.mode = ViewMode::Split {
+        split_ratio: 0.45,
+        y_mode: YAxisMode::Raw,
+    };
+    ws.session_mut().selection.keys.clear();
+    ws.session_mut()
+        .selection
+        .keys
+        .extend([(track, a), (track, b)]);
+    ws.session_mut().retime_cage_enabled = true;
+
+    let mut imgui = Headless::new();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let ui = imgui.context.frame();
+    let mut origin = 0.;
+    ui.window("CageClip")
+        .size(Headless::SIZE, Condition::Always)
+        .build(|| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+            origin = outliner_origin(ui, &ws.session().viewport)[1];
+        });
+    let cage = ws.snapshot().retime_cage_px.unwrap();
+    let (gy0, gy1) = cage.y_range_px.unwrap();
+    assert_eq!(gy0, gy1);
+    let panes = ws.session().viewport.pane_y_ranges();
+    let (sheet_top, sheet_bottom) = panes.dopesheet.unwrap();
+    let (graph_top, graph_bottom) = panes.graph.unwrap();
+    let color = dear_imgui_rs::ImColor32::from(config.theme.retime).to_bits();
+    let frame = imgui.context.render_legacy();
+
+    let mut saw_sheet = false;
+    let mut saw_graph = false;
+    for list in frame.draw_data().draw_lists() {
+        let vtx = list.vtx_buffer();
+        let idx = list.idx_buffer();
+        for cmd in list.commands() {
+            let dear_imgui_rs::DrawCmd::Elements { count, cmd_params } = cmd else {
+                continue;
+            };
+            let start = cmd_params.idx_offset;
+            let has_retime = idx[start..start + count]
+                .iter()
+                .any(|&i| vtx[cmd_params.vtx_offset + usize::from(i)].col == color);
+            if !has_retime {
+                continue;
+            }
+            let clip_top = cmd_params.clip_rect[1] - origin;
+            let clip_bottom = cmd_params.clip_rect[3] - origin;
+            if clip_top >= sheet_top - 0.5 && clip_bottom <= sheet_bottom + 0.5 {
+                saw_sheet = true;
+            } else if clip_top >= graph_top - 0.5 && clip_bottom <= graph_bottom + 0.5 {
+                saw_graph = true;
+            } else {
+                panic!(
+                    "retime draw cmd clip [{clip_top}, {clip_bottom}] escaped panes \
+                     sheet=[{sheet_top}, {sheet_bottom}] graph=[{graph_top}, {graph_bottom}]"
+                );
+            }
+        }
+    }
+    assert!(saw_sheet, "expected pane-clipped sheet retime cage");
+    assert!(saw_graph, "expected pane-clipped flat graph retime cage");
+}
+
+#[test]
 fn split_is_clamped_and_drop_frame_requires_a_compatible_timebase() {
     use dopesheet::time::ruler::RulerMode;
     use dopesheet::view::{ViewMode, YAxisMode};
