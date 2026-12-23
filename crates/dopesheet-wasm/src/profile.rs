@@ -2,7 +2,7 @@ use super::{
     WasmStudio,
     abi::{checked_u8, checked_u16, js_error},
 };
-use dopesheet::{EditCapabilities, Tick};
+use dopesheet::{EditCapabilities, KeyMap, Tick};
 use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 impl WasmStudio {
@@ -18,17 +18,24 @@ impl WasmStudio {
     /// Returns whether the flag changed; disabling cancels any active retime drag.
     pub fn set_retime_cage_enabled(&mut self, enabled: bool) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            let changed = studio.workspace.session().retime_cage_enabled != enabled;
-            if !enabled
-                && matches!(
-                    studio.workspace.session().active_gesture(),
-                    Some(dopesheet::interaction::GestureKind::RetimeCage)
-                )
-            {
-                studio.workspace.cancel_gesture().map_err(js_error)?;
-            }
-            studio.workspace.session_mut().retime_cage_enabled = enabled;
-            Ok(changed)
+            studio
+                .workspace
+                .set_retime_cage_enabled(enabled)
+                .map_err(js_error)
+        })
+    }
+
+    /// Switch keyboard bindings to Default (0), Blender (1), Maya (2), or DAW (3).
+    pub fn set_key_map_preset(&mut self, preset: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let map = match checked_u8(preset)? {
+                0 => KeyMap::default(),
+                1 => KeyMap::blender(),
+                2 => KeyMap::maya(),
+                3 => KeyMap::daw(),
+                _ => return Err(js_error("invalid key map preset")),
+            };
+            studio.workspace.set_key_map(map).map_err(js_error)
         })
     }
 

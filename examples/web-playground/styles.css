@@ -156,7 +156,7 @@ button:disabled, select:disabled { opacity: .43; cursor: default; }
 
 .stop-icon { width: 7px; height: 7px; border-radius: 1px; background: currentColor; }
 
-#loop[aria-pressed="true"] {
+:is(#loop, #retime)[aria-pressed="true"] {
   border-color: #64557a;
   background: #3b304b;
   color: #e2c9ff;
@@ -181,7 +181,12 @@ button:disabled, select:disabled { opacity: .43; cursor: default; }
   text-transform: uppercase;
 }
 
-.clock > output { color: var(--accent); font: 13px/15px var(--monospace); }
+.clock > output {
+  color: var(--accent);
+  font: 13px/15px var(--monospace);
+  font-variant-numeric: tabular-nums;
+  min-width: 16ch;
+}
 
 .segmented {
   display: flex;
@@ -264,7 +269,7 @@ button:disabled, select:disabled { opacity: .43; cursor: default; }
   text-align: left;
 }
 
-.track-row:nth-child(even) { background: #1e212b; }
+.track-row[data-odd="true"] { background: #1e212b; }
 .track-row[aria-pressed="true"] { background: #38303b; box-shadow: inset 2px 0 var(--track-color); }
 .track-row[data-kind="0"] { font-weight: 650; }
 

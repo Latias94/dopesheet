@@ -444,6 +444,294 @@ mod tests {
     }
 
     #[test]
+    fn variable_row_height_rebuild_and_scroll_zero_alloc() {
+        use dopesheet::view::{RowHeightPolicy, RowLayoutConfig, TrackKindHeights};
+
+        let mut doc = TimelineDoc::new(DocId(55));
+        for _ in 0..2048 {
+            let group = doc.add_track(None, TrackKind::Group).unwrap();
+            doc.add_track(Some(group), TrackKind::Curve(CurveTrack::default()))
+                .unwrap();
+        }
+        let topology = TopologyIndex::build(&doc);
+        let mut filter = FilterWorkspace::default();
+        let mut rows = ExpandedRowIndex::default();
+        let layout = RowLayoutConfig {
+            height_policy: RowHeightPolicy::ByKind(TrackKindHeights {
+                group: 20.,
+                curve: 30.,
+                ..TrackKindHeights::uniform(24.)
+            }),
+            ..Default::default()
+        };
+        let overlay = ViewOverlayInput {
+            row_height_overrides: &[(doc.root_tracks()[0], 40.)],
+            ..Default::default()
+        };
+        let mut rebuild_and_scroll = || {
+            filter.rebuild_with_layout(&doc, &topology, &overlay, &[], &layout, &mut rows);
+            let count = rows.rows().len();
+            assert_eq!(count, 4096);
+            // The first group adds 20 pixels to all later prefix offsets.
+            for (scroll, first, end) in [
+                (0., 0, 20),
+                (40., 1, 21),
+                (50_020., 2000, 2020),
+                (101_920., 4076, 4096),
+            ] {
+                let axis = rows
+                    .row_axis(28., 528., scroll, layout.row_height_px)
+                    .unwrap();
+                assert_eq!(rows.visible_window_for_axis(axis), first..end);
+                assert_eq!(axis.row_at_canvas_y(28., count), Some(first));
+                assert_eq!(axis.row_at_canvas_y(527., count), Some(end - 1));
+                assert_eq!(axis.row_at_canvas_y(528., count), None);
+            }
+        };
+        rebuild_and_scroll();
+        assert_zero(
+            "variable row rebuild + scroll + hit test",
+            rebuild_and_scroll,
+        );
+    }
+
+    #[test]
+    fn value_axis_ticks_and_text_pool_zero_alloc() {
+        use dopesheet::model::{Marker, MarkerTrack};
+        use dopesheet::view::SnapshotTextPool;
+
+        let mut scene = Projection::warm(Trigger::Scroll);
+        let markers = scene
+            .doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        scene
+            .doc
+            .add_marker(
+                markers,
+                Marker::new(
+                    TickRange::try_new(Tick(120), Tick::ZERO).unwrap(),
+                    PayloadId(1),
+                    "Cue α".into(),
+                ),
+            )
+            .unwrap();
+        scene.update();
+        let axis = scene.snapshot.value_axis(&scene.view.viewport).unwrap();
+        let mut ticks = Vec::new();
+        let mut pool = SnapshotTextPool::default();
+        let mut pack = || {
+            axis.solve_ticks(36., &mut ticks);
+            assert!(ticks.iter().any(|tick| tick.is_zero));
+            assert!(axis.ticks_iter(36.).eq(ticks.iter().copied()));
+            pool.pack_layers(&scene.doc, &scene.snapshot, UpdatedLayers::ALL);
+            assert_eq!(pool.marker_label(0), Some("Cue α"));
+            assert!(pool.row_name(0).is_some());
+        };
+        pack();
+        assert_zero("value ticks + packed labels", pack);
+    }
+
+    #[test]
+    fn curve_primitive_ranges_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(56));
+        for count in [5, 11, 23] {
+            doc.add_track(
+                None,
+                TrackKind::Curve(build_dense_curve_track(count, 4, Extrapolation::Hold)),
+            )
+            .unwrap();
+        }
+        let mut snapshot = TimelineViewSnapshot::default();
+        for mode in [
+            ViewMode::Split {
+                split_ratio: 0.5,
+                y_mode: YAxisMode::Raw,
+            },
+            ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+        ] {
+            let view = TimelineSession::new(
+                SessionId(1),
+                Viewport2D {
+                    mode,
+                    time_spanned: (5 * SEC) as f64,
+                    canvas_px: (1200., 600.),
+                    value_min: -3.,
+                    value_max: 3.,
+                    ..Default::default()
+                },
+            );
+            update_view_snapshot(&mut doc, &view, &mut snapshot).unwrap();
+            assert_eq!(snapshot.curve_count(), 3);
+            assert_zero("indexed curve slices", || {
+                for i in 0..snapshot.curve_count() {
+                    let ranges = snapshot.curve_ranges(i).unwrap();
+                    assert_eq!(ranges.track_id, doc.root_tracks()[i]);
+                    assert!(!ranges.curve_segments.is_empty() && !ranges.graph_keys.is_empty());
+                    assert_eq!(
+                        snapshot.curve_segments_for(i).as_ptr_range(),
+                        snapshot.curve_segments[ranges.curve_segments.clone()].as_ptr_range()
+                    );
+                    assert_eq!(
+                        snapshot.graph_keys_for(i).as_ptr_range(),
+                        snapshot.graph_keys[ranges.graph_keys.clone()].as_ptr_range()
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn multi_track_live_drag_zero_alloc() {
+        use dopesheet::curve::QuatInterp;
+        use dopesheet::eval::{evaluate_quat_at_view, sample_events_interval_view};
+        use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
+        use dopesheet::model::{Marker, MarkerTrack};
+
+        let mut doc = TimelineDoc::new(DocId(57));
+        let curve = build_dense_curve_track(3, 2, Extrapolation::Hold);
+        let curve_key = curve.dense_to_key()[1];
+        let scalar = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let quat = crate::build_quat_track(3, 2, QuatInterp::Slerp);
+        let quat_key = quat.dense_to_key()[1];
+        let expected = quat.quats()[1];
+        let rotation = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+        let mut events = DiscreteTrack::default();
+        let event = events.insert_key(Tick(SEC), PayloadId(7)).unwrap();
+        let discrete = doc.add_track(None, TrackKind::Discrete(events)).unwrap();
+        let markers = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        let marker = doc
+            .add_marker(
+                markers,
+                Marker::new(
+                    TickRange::try_new(Tick(SEC), Tick(10)).unwrap(),
+                    PayloadId(8),
+                    "Cue".into(),
+                ),
+            )
+            .unwrap();
+        let lease = doc
+            .begin_multi_key_lease(
+                SessionId(1),
+                &[(scalar, vec![curve_key])],
+                &[(rotation, vec![quat_key])],
+                &[(discrete, vec![event])],
+                KeyCollisionPolicy::Reject,
+                LocalEditIntent::default(),
+            )
+            .unwrap();
+        let live = ReadView::Preview(lease);
+        let mut hits = Vec::new();
+        let mut drag = |offset| {
+            let tick = Tick(SEC + offset);
+            doc.update_multi_key_lease(
+                lease,
+                |_, key| Ok(CurveKey { tick, ..key.begin }),
+                |_, _, _| Ok(tick),
+            )
+            .unwrap();
+            assert_eq!(
+                doc.resolve_quat_track(rotation, live).unwrap().times()[1],
+                tick
+            );
+            assert_eq!(
+                doc.resolve_curve_track(scalar, live)
+                    .unwrap()
+                    .samples()
+                    .times()[1],
+                tick
+            );
+            let q = evaluate_quat_at_view(&doc, rotation, tick.into(), live, None).unwrap();
+            assert!(
+                q.into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-12)
+            );
+            sample_events_interval_view(
+                &doc,
+                discrete,
+                NestedScene::interval(),
+                live,
+                None,
+                &mut hits,
+            )
+            .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].timeline_time, tick.into());
+        };
+        drag(1);
+        assert_zero("mixed key drag + live quaternion and event reads", || {
+            for offset in 2..=60 {
+                drag(offset);
+            }
+        });
+        doc.cancel_lease(lease).unwrap();
+
+        // Each document owns one active lease. Measure the marker phase separately.
+        let lease = doc
+            .begin_marker_lease(SessionId(1), &[(markers, vec![marker])])
+            .unwrap();
+        let mut move_marker = |offset| {
+            let range = TickRange::try_new(Tick(SEC + offset), Tick(10)).unwrap();
+            doc.update_marker_lease(lease, |_, _, _| Ok(range)).unwrap();
+            assert_eq!(
+                doc.resolve_marker(marker, ReadView::Preview(lease))
+                    .unwrap()
+                    .range,
+                range
+            );
+        };
+        move_marker(1);
+        assert_zero("marker drag + live read", || {
+            for offset in 2..=60 {
+                move_marker(offset);
+            }
+        });
+        doc.cancel_lease(lease).unwrap();
+    }
+
+    #[test]
+    fn coalesced_history_bounded_memory() {
+        use dopesheet::{CoalesceKey, DopesheetWorkspace, KeyFieldEdit};
+        let mut doc = TimelineDoc::new(DocId(58));
+        let mut curve = CurveTrack::default();
+        let original = CurveKey::new(Tick(80), 0., KeyTangent::default());
+        let key = curve.insert_key(original).unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let mut workspace = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+        let mut first_bytes = None;
+        for i in 1..=200 {
+            workspace
+                .apply_key_field_edit(
+                    track,
+                    key,
+                    KeyFieldEdit::Value(f64::from(i)),
+                    Some(CoalesceKey::new(1)),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(workspace.history().undo_len(), 1);
+            let bytes = workspace.history().total_bytes();
+            assert_eq!(bytes, *first_bytes.get_or_insert(bytes));
+            assert_eq!(
+                workspace.doc().curve_track(track).unwrap().values(),
+                &[f64::from(i)]
+            );
+        }
+        println!("coalesced history: {} B", first_bytes.unwrap());
+        workspace.undo().unwrap().unwrap();
+        assert_eq!(workspace.history().undo_len(), 0);
+        assert_eq!(
+            workspace.doc().curve_track(track).unwrap().key(key),
+            Some(original)
+        );
+    }
+
+    #[test]
     fn incremental_projection_budget() {
         for (trigger, name) in TRIGGERS {
             let mut scene = Projection::warm(trigger);

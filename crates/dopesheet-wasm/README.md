@@ -15,6 +15,12 @@ The host owns each destination array. Its contents remain valid across Rust real
 
 `fit_all()` frames time and scalar values. Shift+F calls `frame_selection()`. `retime_cage_enabled()` / `set_retime_cage_enabled(enabled)` control the multi-key retime cage overlay (disabling cancels any active retime drag). `scroll_tracks(delta)` accepts logical pixels in every view mode. `move_sibling(index, generation, forward)` and `toggle_track_flag(index, generation, flag)` use the same lock checks as the desktop editors. Flag codes 0, 1 and 2 toggle mute, solo and lock. Bake has an independent one-million-key output budget.
 
+## Keyboard and commands
+
+`set_key_map_preset(preset)` installs Default (0), Blender (1), Maya (2), or DAW (3) bindings. Forward the physical `KeyboardEvent.code` and modifiers to `key_down`. The studio accepts KeyA/C/V/D/R/K/S, both brackets, Comma, Period, Equal or NumpadAdd, Minus or NumpadSubtract, Digit0 and Backspace in addition to the navigation, transport and history keys. The active preset determines which combinations are bound.
+
+`execute_command(command_code)` bypasses keyboard bindings and returns whether the workspace consumed the command. Codes 0 through 5 select all, clear selection, copy selection, paste at the playhead, duplicate selection and split at the playhead, respectively. Clipboard commands use the workspace clipboard. Unknown command and preset codes throw.
+
 ## Schema 2 host contract
 
 Check `SCHEMA_VERSION` in Rust or `studio.schema_version() === 2` in JavaScript. Buffer IDs 0 through 36 retain their layouts. IDs 37 and 38 add row coordinates, and ID 39 contains the retime cage.
@@ -44,6 +50,18 @@ Compare revision getters as JavaScript `bigint` values within one `snapshot_inst
 After projection, `total_rows()`, `content_height_px()` and `max_scroll_y_px()` describe the expanded, filtered tree. `set_row_height_anchored(height, y)` scales around a canvas Y coordinate. `scroll_to_track(index, generation, alignment)` accepts nearest (0), top (1), center (2) or bottom (3).
 
 Read `dirty_ranges()` before the next update. Each triple gives the buffer ID, first element and replacement length. A zero length clears the previous buffer. On projection failure the studio clears its packed arrays and dirty mask. Discard retained copies and retry after correcting the input. The next successful projection repopulates all arrays.
+
+### Row heights and graph queries
+
+The following setters return whether the layout changed. Heights must be finite and positive. The finite anchor is a logical canvas Y coordinate. Per-track overrides survive changes to the base policy.
+
+- `set_row_height_policy_uniform(height_px, anchor_y_px)` sets the default height for all kinds.
+- `set_row_height_policy_by_kind(group, curve, quat, discrete, clip, marker, anchor_y_px)` sets the six kind defaults.
+- `set_track_row_height(index, generation, height_px, anchor_y_px)` sets an absolute override. Pass `undefined` or `null` for the height to inherit the default again.
+
+After projection, `value_axis_ticks(target_spacing_px)` returns a `Float64Array` of [value, canvas Y, fraction from the minimum, zero bit] records. Invalid spacing or an absent graph pane produces an empty array.
+
+`curve_ranges()` returns a `Uint32Array` with 14 words per visible curve. Each record starts with the track index and generation, followed by six (start, length) pairs for `curve_lines`, `polyline_points`, `m4_strips`, `m4_points`, `graph_keys` and `tangent_handles` in that order. Multiply by each buffer's stride to convert record ranges to element ranges.
 
 ## Snapshot layouts
 
