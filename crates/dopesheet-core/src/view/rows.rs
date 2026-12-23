@@ -412,21 +412,22 @@ impl ExpandedRowIndex {
         }));
         for &(track, h) in overrides {
             if h.is_finite()
-                && h > 0.0
+                && h >= 1.0
                 && let Some(i) = self.row_of_track(track)
             {
                 self.row_tops[i + 1] = f64::from(h);
             }
         }
         let mut uniform = self.row_tops.get(1).copied();
-        let mut sum = 0.0;
+        let mut sum = 0.0_f64;
         self.min_height = f64::INFINITY;
         for h in &mut self.row_tops[1..] {
             self.min_height = self.min_height.min(*h);
             if uniform != Some(*h) {
                 uniform = None;
             }
-            sum += *h;
+            // Preserve a strict prefix even after an exceptionally tall row.
+            sum = (sum + *h).max(sum.next_up());
             *h = sum;
         }
         self.uniform_height = uniform;
@@ -486,7 +487,7 @@ impl ExpandedRowIndex {
             || !pane_height_px.is_finite()
             || pane_height_px <= 0.0
             || !row_height_px.is_finite()
-            || row_height_px <= 0.0
+            || row_height_px < 1.0
         {
             return 0..0;
         }
@@ -507,7 +508,7 @@ impl ExpandedRowIndex {
             || !scroll_y_px.is_finite()
             || scroll_y_px < 0.0
             || !row_height_px.is_finite()
-            || row_height_px <= 0.0
+            || row_height_px < 1.0
         {
             return None;
         }
@@ -560,7 +561,7 @@ impl RowAxis<'static> {
             || !scroll_y_px.is_finite()
             || scroll_y_px < 0.0
             || !row_height_px.is_finite()
-            || row_height_px <= 0.0
+            || row_height_px < 1.0
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("RowAxis"));
         }
@@ -659,6 +660,16 @@ impl RowAxis<'_> {
     #[inline]
     pub fn screen_bounds(self, row_index: usize) -> (f64, f64) {
         self.screen_interval(self.content_bounds(row_index))
+    }
+    /// Round top and height independently, exactly as in `VisibleTrackRow`.
+    pub(crate) fn center_px(top: f32, height: f32) -> f32 {
+        super::snapshot::finite_pixel(f64::from(top) + f64::from(height) * 0.5)
+    }
+    pub(crate) fn screen_center((top, bottom): (f64, f64)) -> f64 {
+        f64::from(Self::center_px(
+            top as f32,
+            super::snapshot::finite_pixel(bottom - top),
+        ))
     }
     pub(crate) fn screen_interval(self, (top, bottom): (f64, f64)) -> (f64, f64) {
         (
@@ -821,7 +832,15 @@ impl RowAxis<'_> {
                     .clamp(row_top.min(bottom_aligned), row_top.max(bottom_aligned))
             }
         };
-        target.clamp(0.0, max_scroll) as f32
+        let target = target.clamp(0.0, max_scroll);
+        let rounded = target as f32;
+        match alignment {
+            ScrollAlignment::Top if f64::from(rounded) < target => {
+                rounded.next_up().min(metrics.max_scroll_y_px)
+            }
+            ScrollAlignment::Bottom if f64::from(rounded) > target => rounded.next_down().max(0.0),
+            _ => rounded,
+        }
     }
 }
 
@@ -892,7 +911,7 @@ impl TrackRow<'_> {
             overrides
                 .iter()
                 .rev()
-                .find_map(|&(id, h)| (id == self.id && h.is_finite() && h > 0.0).then_some(h))
+                .find_map(|&(id, h)| (id == self.id && h.is_finite() && h >= 1.0).then_some(h))
                 .unwrap_or_else(|| layout.height_for_kind(self.entry.kind().into())),
         )
     }

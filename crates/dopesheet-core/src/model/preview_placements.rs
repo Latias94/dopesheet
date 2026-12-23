@@ -152,6 +152,7 @@ impl ClipFrame {
                 if p.policy == ClipPlacementPolicy::StrictNonOverlapping {
                     return Err(CoreError::EditRejected("clip overlap"));
                 }
+                doc.validate_crossfade_pair(left, clip, None)?;
                 let overlap = range
                     .intersection(left.range()?)
                     .expect("overlapping range");
@@ -199,12 +200,27 @@ fn project_edge(
         let first = doc.clip(a).expect("transition clip").range()?;
         let second = doc.clip(b).expect("transition clip").range()?;
         let old = first.intersection(second).expect("transition overlap");
-        let shift = overlap.start().diff_i128(old.start());
-        let translation = if old.duration() == overlap.duration()
-            && left.range()? != first
-            && right.range()? != second
-        {
-            Tick(i64::try_from(shift).map_err(|_| CoreError::ArithmeticOverflow)?)
+        // A split child retains the original end before translating. Its new
+        // start includes the consumed phase and cannot measure the shift.
+        let motion = |clip: &Clip, source: ClipId, original: TickRange| -> Result<_> {
+            let end = clip.range()?.end().diff_i128(original.end());
+            let start = if clip.id == source {
+                clip.start.diff_i128(original.start())
+            } else {
+                end
+            };
+            Ok(((start != 0, end != 0), if start != 0 { start } else { end }))
+        };
+        let (l, dl) = motion(left, a, first)?;
+        let (r, dr) = motion(right, b, second)?;
+        let translation = if dl == dr {
+            crate::nle::transition_translation(
+                l,
+                r,
+                old,
+                overlap,
+                Tick(i64::try_from(dl).map_err(|_| CoreError::ArithmeticOverflow)?),
+            )
         } else {
             Tick::ZERO
         };

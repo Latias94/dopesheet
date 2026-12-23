@@ -362,6 +362,7 @@ fn zero_and_vector_clamped_tangent_drags_skip_publication() {
 
 #[test]
 fn stale_or_cloned_clipboard_sources_do_not_redirect_live_selections() {
+    use crate::interaction::TrackMapping;
     let mut doc = setup(912);
     let (track, [source, _]) = add_curve(&mut doc, None, [key(1, 1.0), key(10, 4.0)]);
     let selected = SelectionSet {
@@ -372,12 +373,22 @@ fn stale_or_cloned_clipboard_sources_do_not_redirect_live_selections() {
     let mut cloned = doc.clone();
     doc.edit_curve_track(track, |curve| curve.remove_key(source))
         .unwrap();
+
+    assert!(matches!(
+        plan_paste_keys(&cloned, &copied, PasteOptions::default()),
+        Err(crate::CoreError::EditRejected(_))
+    ));
     for target in [&mut doc, &mut cloned] {
         for offset in [9, 15] {
             let plan = plan_paste_keys(
                 target,
                 &copied,
                 PasteOptions {
+                    track_mapping: if target.instance_id() == copied.source_instance {
+                        TrackMapping::SameTracks
+                    } else {
+                        TrackMapping::SingleTargetTrack(track)
+                    },
                     time_mode: PasteTimeMode::Offset(Tick(offset)),
                     ..Default::default()
                 },

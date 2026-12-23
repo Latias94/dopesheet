@@ -2,8 +2,7 @@ use super::*;
 use crate::curve::QuatInterp;
 use crate::interaction::{
     ArrowStepMode, ClipboardCommand, EditCapabilities as Caps, FrameKeyBehavior, GestureKind,
-    KeyMap, MarqueeTargetMask, ModifierMask as Mask, PendingAction, TimelineCommand as Cmd,
-    TrackFilter,
+    KeyMap, MarqueeTargetMask, ModifierMask as Mask, TimelineCommand as Cmd, TrackFilter,
 };
 use crate::model::{
     ClipTimeWarp, DiscreteTrack, Marker, MarkerTrack, QuatTrack, TrackFlags, TrackProperties,
@@ -295,6 +294,7 @@ fn keymap_exact_chords_presets_and_frame_behavior() {
     let alt = Modifiers { alt: true, ..plain };
     let mut map = KeyMap::default();
     for (key, mods, command) in [
+        (K::Plus, shift, Cmd::ZoomIn),
         (K::Space, plain, Cmd::TogglePlayback),
         (K::Left, plain, Cmd::StepBackward),
         (K::Right, plain, Cmd::StepForward),
@@ -436,9 +436,7 @@ fn selection_clipboard_filter_and_capabilities() {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            matches!(out.pending_action,Some(PendingAction::Clipboard(action)) if action==request)
-        );
+        assert_eq!(out.clipboard_command(), Some(request));
     }
     v.profile.arrow_step_mode = ArrowStepMode::Tick(Tick(3));
     commit(&mut v, &mut doc, &mut h, Cmd::DuplicateSelection);
@@ -784,4 +782,183 @@ fn properties_flags_and_timebase_share_bounded_damage() {
     history.redo(&mut doc).unwrap().unwrap();
     assert_eq!(doc.track(track).unwrap().properties().name, "curve 200");
     assert_eq!(doc.timebase().frame_rate.num(), 25);
+}
+
+#[test]
+fn duplicate_rechecks_clipboard_and_nudges_ignore_filtered_markers() {
+    let mut doc = setup(1001);
+    let (track, [id]) = add_curve(&mut doc, None, [key(20, 1.)]);
+    let (_, marker) = cue(&mut doc);
+    let mut v = session(1);
+    v.profile.arrow_step_mode = ArrowStepMode::Tick(Tick(1));
+    v.selection.keys.push((track, id));
+    let mut out = v
+        .execute_command(&mut doc, Cmd::DuplicateSelection)
+        .unwrap();
+    let mut history = HistoryStack::default();
+    v.set_edit_capabilities(&mut doc, Caps::KEY_EDIT).unwrap();
+    assert!(
+        v.apply_input_outcome(&mut doc, &mut history, &mut out)
+            .is_err()
+    );
+    assert!(out.has_pending_action());
+    assert_eq!(doc.curve_track(track).unwrap().times(), [Tick(20)]);
+    v.set_edit_capabilities(&mut doc, Caps::full()).unwrap();
+    v.selection.markers.push(marker);
+    v.set_track_filter(
+        &doc,
+        TrackFilter {
+            name_query: "absent".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !v.execute_command(&mut doc, Cmd::NudgeRight)
+            .unwrap()
+            .has_pending_action()
+    );
+    assert_eq!(doc.marker(marker).unwrap().range, range(60, 90));
+}
+
+#[test]
+fn peer_select_all_skips_breakdown_identity() {
+    let mut doc = setup(1002);
+    let (t, ids) = add_curve(&mut doc, None, [key(30, 1.), key(80, 2.)]);
+    let mut owner = session(1);
+    owner
+        .begin_breakdown_scrub(&mut doc, &[t], Tick(50), None)
+        .unwrap();
+    owner.update_breakdown_scrub(&mut doc, 0.5).unwrap();
+    let mut peer = session(2);
+    peer.follow_active_preview = true;
+    peer.execute_command(&mut doc, Cmd::SelectAll).unwrap();
+    assert_eq!(peer.selection.keys, ids.map(|id| (t, id)));
+}
+
+#[test]
+fn invalid_owned_snap_and_arrow_preferences_are_atomic() {
+    let mut doc = setup(1003);
+    let mut v = session(1);
+    let initial = v.preferences();
+    for case in 0..6 {
+        let mut p = initial.clone();
+        let snap = &mut p.profile.snap_policy;
+        match case {
+            0 => snap.hysteresis.release_px = snap.hysteresis.acquire_px - 1.,
+            1 => snap.hysteresis.acquire_px = f32::NAN,
+            2 | 3 => snap.value_snap_per_unit.push((
+                crate::model::UnitTag::Custom(1),
+                if case == 2 { 0. } else { f64::INFINITY },
+            )),
+            _ => p.profile.arrow_step_mode = ArrowStepMode::Tick(Tick(4 - case)),
+        }
+        assert!(v.apply_preferences(&mut doc, p).is_err());
+        assert_eq!(v.preferences(), initial);
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn duplicate_wire_chords_keep_the_last_command() {
+    let mut map = KeyMap::empty();
+    map.bind(TimelineKey::Plus, Mask::SHIFT, Cmd::ZoomOut);
+    let mut wire = serde_json::to_value(&map).unwrap();
+    map.bind(TimelineKey::Plus, Mask::SHIFT, Cmd::ZoomIn);
+    wire["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::to_value(map.bindings()[0]).unwrap());
+    assert_eq!(serde_json::from_value::<KeyMap>(wire).unwrap(), map);
+}
+
+#[test]
+fn distinct_coalesced_sibling_moves_replay_exact_row_indices() {
+    let mut doc = setup(1030);
+    let [a, b, c] = core::array::from_fn(|_| doc.add_track(None, TrackKind::Group).unwrap());
+    let mut history = HistoryStack::default();
+    for track in [a, b] {
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::MoveTrack {
+                track,
+                parent: None,
+                insert_before: None,
+            }],
+        );
+        record(&mut doc, &mut history, EditOutcome::Changed(delta));
+    }
+    assert_eq!(history.undo_len(), 2);
+    for (track, from, to) in [(b, 2, 0), (a, 2, 0), (a, 0, 2), (b, 0, 2)] {
+        let receipt = if from == 2 {
+            history.undo(&mut doc)
+        } else {
+            history.redo(&mut doc)
+        }
+        .unwrap()
+        .unwrap();
+        let rows = &receipt.changes.rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].track, rows[0].old_index, rows[0].new_index),
+            (track, Some(from), Some(to))
+        );
+    }
+    assert_eq!(doc.root_tracks(), [c, a, b]);
+}
+
+#[test]
+fn coalesced_transition_and_modifier_replacements_retain_one_inverse() {
+    use crate::curve::CurveModifier;
+    use crate::model::ClipPlacementPolicy;
+    let mut doc = setup(1031);
+    let t = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let a = clip(&mut doc, t, 20, 80);
+    let b = clip(&mut doc, t, 60, 120);
+    let edge = *doc.crossfade(t, a, b).unwrap();
+    let (track, _) = add_curve(&mut doc, None, [key(0, 1.)]);
+    let modifier = |step| CurveModifier::Stepped {
+        step_ticks: Tick(step),
+        offset_ticks: Tick::ZERO,
+        range: None,
+    };
+    doc.edit_curve_track(track, |c| c.add_modifier(modifier(1)))
+        .unwrap();
+    let mut h = HistoryStack::default();
+    let mut bytes = 0;
+    for i in 1..=101 {
+        let mut envelope = edge.envelope;
+        envelope.rising_clip = if i % 2 == 1 { a } else { b };
+        let delta = EditDelta::new(
+            &doc,
+            vec![
+                EditOp::SetTransitionEnvelope {
+                    transition: edge.id,
+                    envelope,
+                },
+                EditOp::UpdateCurveModifier {
+                    track,
+                    index: 0,
+                    modifier: modifier(i + 1),
+                },
+            ],
+        );
+        record(&mut doc, &mut h, EditOutcome::Changed(delta));
+        if i == 1 {
+            bytes = h.undo_bytes();
+        }
+        assert_eq!(h.undo_bytes(), bytes);
+    }
+    assert_eq!(h.undo_len(), 1);
+    h.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.transition(edge.id).unwrap().envelope, edge.envelope);
+    assert_eq!(doc.curve_track(track).unwrap().modifiers(), [modifier(1)]);
+    h.redo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.transition(edge.id).unwrap().rising_clip(), a);
+    assert_eq!(doc.curve_track(track).unwrap().modifiers(), [modifier(102)]);
 }

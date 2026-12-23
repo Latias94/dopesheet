@@ -611,3 +611,180 @@ fn graph_scroll_warms_capacity_for_denser_windows() {
     });
     assert_eq!(alloc.bytes_total, 0);
 }
+
+#[test]
+fn axis_compensates_cancellation_and_advances_above_the_integer_limit() {
+    let axis = ValueAxis::new(0., 100., 0., 1.).unwrap();
+    assert_eq!(axis.value_to_y_offset(1e20, -1e20), 100.);
+    let axis = ValueAxis::new(0., 100., 1e16, 1e16 + 100.).unwrap();
+    assert_eq!(axis.value_to_y_offset(1e16, 0.25), 99.75);
+    for lo in [1e16, -1e16 - 100.] {
+        let axis = ValueAxis::new(0., 100., lo, lo + 100.).unwrap();
+        let ticks: Vec<_> = axis.ticks_iter(0.1).map(|tick| tick.value).collect();
+        assert_eq!(ticks.len(), 51);
+        assert_eq!((ticks[0], ticks[50]), (lo, lo + 100.));
+        assert!(ticks.windows(2).all(|w| w[1] > w[0]));
+    }
+}
+
+#[test]
+fn fractional_scroll_rounds_into_the_requested_row_on_both_edges() {
+    let axis = RowAxis::new(28., 108., 0., 17.3).unwrap();
+    for row in 8..90 {
+        for alignment in [ScrollAlignment::Top, ScrollAlignment::Bottom] {
+            let scroll = axis.scroll_y_for_row(row, 100, alignment);
+            let aligned = RowAxis::new(28., 108., scroll, 17.3).unwrap();
+            let (top, bottom) = aligned.screen_bounds(row);
+            if alignment == ScrollAlignment::Top {
+                assert!(top <= 28. && top > 27.999);
+                assert_eq!(aligned.row_at_canvas_y(28., 100), Some(row));
+            } else {
+                assert!((108.0..108.001).contains(&bottom));
+                assert_eq!(aligned.row_at_canvas_y(108_f32.next_down(), 100), Some(row));
+            }
+        }
+    }
+}
+
+#[test]
+fn row_validation_and_document_aware_layout_anchoring() {
+    let mut doc = setup(1021);
+    let (t, _) = add_curve(&mut doc, None, [key(40, 1.)]);
+    let mut view = session(1);
+    assert!(
+        view.set_track_row_height(&doc, t, Some(1e-16), None)
+            .is_err()
+    );
+    let mut prefs = view.preferences();
+    prefs.row_height_overrides.push((t, 1e-16));
+    assert!(prefs.validated_for_doc(&doc).is_err());
+    let mut vp = viewport();
+    vp.layout.height_policy = RowHeightPolicy::ByKind(TrackKindHeights::uniform(1e-16));
+    assert!(vp.validate().is_err());
+    let uniform = view.viewport.layout;
+    assert!(
+        view.viewport
+            .set_layout_anchored(kind_layout(), 40.)
+            .is_err()
+    );
+    view.set_layout_anchored(&doc, kind_layout(), 40.).unwrap();
+    assert!(view.viewport.set_layout_anchored(uniform, 40.).is_err());
+    assert_eq!(view.viewport.layout, kind_layout());
+}
+
+#[test]
+fn rendered_fractional_center_is_inside_a_zero_height_marquee() {
+    let mut doc = setup(1022);
+    let (t, [id]) = add_curve(&mut doc, None, [key(80, 1.)]);
+    let mut view = session(1);
+    view.viewport.layout.row_height_px = 17.3;
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    let y = out.dopesheet_keys[0].row_y_px;
+    view.hit_radii.key_px = 0.;
+    assert!(matches!(
+        view.hit_test(&doc, (80., y)),
+        HitTarget::Key { .. }
+    ));
+    view.handle_input(&mut doc, down((50., y), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((90., y))).unwrap();
+    assert_eq!(view.selection.keys, [(t, id)]);
+}
+
+#[test]
+fn scrolled_away_sheet_cage_does_not_hit_the_next_row() {
+    let mut doc = setup(1023);
+    let (t, ids) = add_curve(&mut doc, None, [key(80, 1.), key(100, 1.)]);
+    for _ in 0..4 {
+        clip_track(&mut doc);
+    }
+    let mut view = session(1);
+    view.retime_cage_enabled = true;
+    view.selection.keys.extend(ids.map(|id| (t, id)));
+    view.viewport.canvas_px.1 = 100.;
+    view.viewport.scroll_y_px = 24.;
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    assert!(out.retime_cage_px.unwrap().sheet_y_range_px.is_none());
+    assert!(!matches!(
+        view.hit_test(&doc, (80., 29.)),
+        HitTarget::RetimeCageHandle(_)
+    ));
+}
+
+#[test]
+fn graph_only_heights_and_live_header_tracks_do_not_damage_content() {
+    let mut doc = setup(1024);
+    let (t, _) = add_curve(&mut doc, None, [key(80, 1.)]);
+    let lane = clip_track(&mut doc);
+    let id = clip(&mut doc, lane, 100, 150);
+    let cues = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let cue = doc
+        .add_marker(cues, Marker::new(range(20, 25), PayloadId(1), "cue".into()))
+        .unwrap();
+    let mut view = session(1);
+    view.follow_active_preview = true;
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    for by_kind in [true, false] {
+        if by_kind {
+            view.viewport.layout = kind_layout();
+        } else {
+            view.set_track_row_height(&doc, t, Some(50.), None).unwrap();
+        }
+        let update = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
+        assert_eq!(
+            update.layers,
+            UpdatedLayers {
+                rows: true,
+                ..Default::default()
+            }
+        );
+    }
+    let lease = doc
+        .begin_clip_preview_lease(SessionId(2), &[lane, cues])
+        .unwrap();
+    let mut moved = doc.clip(id).unwrap().clone();
+    moved.start = Tick(200);
+    doc.update_clip_preview_lease(lease, &[(lane, moved)], &[(cue, range(200, 205))])
+        .unwrap();
+    let update = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
+    assert!(!update.layers.geometry && !update.layers.curves);
+    for track in [lane, cues] {
+        assert!(!out.damage().contains(&ProjectionDamage::Track(track)));
+    }
+}
+
+#[test]
+fn following_marquee_selects_live_clip_and_marker_positions() {
+    let mut doc = setup(1025);
+    let lane = clip_track(&mut doc);
+    let id = clip(&mut doc, lane, 30, 60);
+    let cues = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let cue = doc
+        .add_marker(cues, Marker::new(range(20, 25), PayloadId(1), "cue".into()))
+        .unwrap();
+    let lease = doc
+        .begin_clip_preview_lease(SessionId(1), &[lane, cues])
+        .unwrap();
+    let mut moved = doc.clip(id).unwrap().clone();
+    moved.start = Tick(200);
+    doc.update_clip_preview_lease(lease, &[(lane, moved)], &[(cue, range(200, 205))])
+        .unwrap();
+    let mut peer = session(2);
+    peer.follow_active_preview = true;
+    peer.profile.marquee_targets |= crate::interaction::MarqueeTargetMask::MARKERS;
+    peer.handle_input(&mut doc, down((180., 32.), Modifiers::default()))
+        .unwrap();
+    peer.handle_input(&mut doc, motion((240., 75.))).unwrap();
+    assert_eq!(peer.selection.clips, [id]);
+    assert_eq!(peer.selection.markers, [cue]);
+}

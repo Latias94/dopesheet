@@ -149,7 +149,7 @@ impl TimelineSession {
         self.check_document(doc)?;
         self.viewport.validate()?;
         doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
-        if height.is_some_and(|h| !h.is_finite() || h <= 0.0) {
+        if height.is_some_and(|h| !h.is_finite() || h < 1.0) {
             return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
         }
         let anchor = anchor_y_px.map(|y| self.row_anchor(doc, y)).transpose()?;

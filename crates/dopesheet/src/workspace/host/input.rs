@@ -108,10 +108,11 @@ impl MultiViewHost {
         advance_clock: bool,
     ) -> PlanResult<InputOutcome> {
         let before = self.before_input(id)?;
-        // Core must see a disconnected document before consuming a new press.
-        if self.history.is_current(&self.doc)
-            && self.expected_preview != self.doc.active_preview_stamp()
-        {
+        // Reconcile external leases even when history has also disconnected.
+        // Otherwise let core see the old pane state before a new press.
+        let disconnected = !self.history.is_current(&self.doc);
+        let active = self.doc.active_preview_stamp();
+        if self.expected_preview != active && (!disconnected || active.is_some()) {
             self.reconcile_external_doc_edit()?;
         }
         let (doc, pane) = self.prepare_input(id)?;
@@ -120,11 +121,14 @@ impl MultiViewHost {
         if sync_only {
             pane.session.playback.pause();
         }
+        let preview = doc.active_preview_stamp();
         let result = pane.session.handle_input(doc, input);
         if sync_only {
             pane.session.playback = transport;
         }
-        self.observe_preview();
+        if preview != doc.active_preview_stamp() {
+            self.observe_preview();
+        }
         self.mirror_shared_playback(id);
         self.reconcile_external_doc_edit()?;
         let mut outcome = result?;
@@ -193,28 +197,37 @@ impl MultiViewHost {
             return Ok(None);
         };
         let receipt = match action {
-            PendingAction::Clipboard(crate::ClipboardCommand::Copy) => {
-                self.clipboard = Some(self.copy_selection_from(id)?);
-                outcome.consumed = true;
-                None
-            }
-            PendingAction::Clipboard(crate::ClipboardCommand::PasteAtPlayhead) => {
-                let session = &self.panes[&id].session;
-                let options = crate::interaction::PasteOptions {
-                    time_mode: crate::interaction::PasteTimeMode::AtPlayhead(
-                        session.playback.playhead.floor_tick(),
-                    ),
-                    collision_policy: session.key_collision_policy,
-                    ..Default::default()
-                };
-                let receipt = self.paste_keys_into(id, None, options)?;
-                outcome.consumed = true;
-                if receipt.is_some() {
-                    outcome.changes.document_changed = true;
-                    outcome.changes.selection_changed = true;
-                    outcome.needs_redraw = true;
+            PendingAction::Clipboard {
+                command,
+                stamp,
+                session,
+                at_tick,
+                collision_policy,
+            } => {
+                if *session != id {
+                    return Err(CoreError::EditRejected("clipboard session mismatch"));
                 }
-                receipt
+                self.doc.validate_stamp(*stamp)?;
+                outcome.consumed = true;
+                match command {
+                    crate::ClipboardCommand::Copy => {
+                        let keys = self.copy_selection_from(id)?;
+                        if !keys.tracks.is_empty() {
+                            self.clipboard = Some(keys);
+                        }
+                        None
+                    }
+                    crate::ClipboardCommand::PasteAtPlayhead => self.paste_keys_into(
+                        id,
+                        None,
+                        crate::interaction::PasteOptions {
+                            time_mode: crate::interaction::PasteTimeMode::AtPlayhead(*at_tick),
+                            collision_policy: *collision_policy,
+                            ..Default::default()
+                        },
+                    )?,
+                    _ => return Err(CoreError::EditRejected("unsupported clipboard command")),
+                }
             }
             PendingAction::History { command, stamp } => {
                 self.doc.validate_stamp(*stamp)?;
@@ -229,17 +242,16 @@ impl MultiViewHost {
                 kind,
                 label,
             } => {
-                if !self.panes[&id]
-                    .session
-                    .edit_capabilities()
-                    .intersects(EditCapabilities::KEY_EDIT | EditCapabilities::TANGENT_EDIT)
-                {
-                    return Err(CoreError::EditRejected("read-only session"));
-                }
                 let delta = delta_from_commit_proposal(&self.doc, proposal)?;
                 self.publish_edit(Some(id), &delta, *kind, label, None)?
             }
-            PendingAction::Timeline { plan, kind, label } => {
+            PendingAction::Timeline {
+                plan,
+                kind,
+                label,
+                required_capabilities,
+            } => {
+                self.require_capabilities(id, *required_capabilities)?;
                 self.doc.validate_stamp(plan.stamp)?;
                 self.publish_edit(Some(id), &plan.delta, *kind, label, None)?
             }

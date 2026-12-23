@@ -47,7 +47,7 @@ pub struct KeyBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KeyMap {
     bindings: Vec<KeyBinding>,
 }
@@ -55,6 +55,18 @@ pub struct KeyMap {
 use ModifierMask as M;
 use TimelineCommand as C;
 use TimelineKey as K;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KeyMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "KeyMap")]
+        struct Wire {
+            bindings: Vec<KeyBinding>,
+        }
+        Ok(Self::new(Wire::deserialize(deserializer)?.bindings))
+    }
+}
 
 impl Default for KeyMap {
     fn default() -> Self {
@@ -80,6 +92,7 @@ impl Default for KeyMap {
             (K::BracketLeft, M::NONE, C::JumpPrevKey),
             (K::BracketRight, M::NONE, C::JumpNextKey),
             (K::Plus, M::NONE, C::ZoomIn),
+            (K::Plus, M::SHIFT, C::ZoomIn),
             (K::Minus, M::NONE, C::ZoomOut),
             (K::Left, M::ALT, C::NudgeLeft),
             (K::Right, M::ALT, C::NudgeRight),

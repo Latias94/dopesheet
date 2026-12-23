@@ -311,7 +311,7 @@ impl<'a> HitTest<'a> {
             return HitTarget::Empty;
         };
         let x = f64::from(pointer.0);
-        let center_dy = y - f64::midpoint(top, bottom);
+        let center_dy = y - crate::view::RowAxis::screen_center((top, bottom));
         let radius = f64::from(self.radii.key_px);
         let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
         let distance = |tick| square_distance(geometry.x(tick) - x, center_dy);
@@ -658,6 +658,11 @@ impl<'a> HitTest<'a> {
                 });
                 let (_, _, (top, first_bottom)) = rows.next()?;
                 let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);
+                let top = top.max(f64::from(pane.0));
+                let bottom = bottom.min(f64::from(pane.1));
+                if top >= bottom {
+                    return None;
+                }
                 (top, bottom, false)
             };
         let (x, y) = (f64::from(x), f64::from(y));

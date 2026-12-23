@@ -30,6 +30,8 @@ pub struct TimedPreviewTrack<K, T> {
     selected: Vec<usize>,
     staged: Vec<K>,
     order: Vec<usize>,
+    gesture_times: Vec<Tick>,
+    gesture_ids: Vec<KeyId>,
     replaced: Vec<(KeyId, KeyId)>,
     projected: T,
 }
@@ -90,6 +92,9 @@ impl<K: Copy, T> TimedPreviewTrack<K, T> {
     pub fn gesture_keys(&self) -> &[TimedPreviewKey<K>] {
         &self.keys
     }
+    pub(crate) fn gesture_layout(&self) -> (&[Tick], &[KeyId]) {
+        (&self.gesture_times, &self.gesture_ids)
+    }
     pub fn projected(&self) -> &T {
         &self.projected
     }
@@ -114,7 +119,7 @@ impl<K: Copy, T> TimedPreviewTrack<K, T> {
             return Err(CoreError::EditRejected("empty or duplicate selected keys"));
         }
         let n = index.dense_to_key.len();
-        let keys = index
+        let keys: Vec<_> = index
             .dense_to_key
             .iter()
             .enumerate()
@@ -130,11 +135,13 @@ impl<K: Copy, T> TimedPreviewTrack<K, T> {
             .collect();
         Ok(Self {
             track,
-            keys,
             selected,
             projected,
             staged: Vec::with_capacity(n),
             order: Vec::with_capacity(n),
+            gesture_times: (0..n).map(|i| T::tick(keys[i].begin)).collect(),
+            gesture_ids: index.dense_to_key.clone(),
+            keys,
             replaced: Vec::with_capacity(n),
         })
     }
@@ -182,6 +189,10 @@ impl<K: Copy, T> TimedPreviewTrack<K, T> {
         self.replaced.clear();
         for (key, &current) in self.keys.iter_mut().zip(&self.staged) {
             key.current = current;
+        }
+        for (slot, &i) in self.order.iter().enumerate() {
+            self.gesture_times[slot] = T::tick(self.staged[i]);
+            self.gesture_ids[slot] = self.keys[i].id;
         }
         for group in self
             .order
@@ -459,6 +470,18 @@ impl TimelineDoc {
                     next.tick = time(track, k.id, next.tick)?;
                     if reverse {
                         next.reflect(previous);
+                    }
+                    if let Some(factor) = scale.filter(|f| f.abs() > 0.0) {
+                        // Incoming derivatives belong to the preceding segment,
+                        // even when this key's outgoing mode is not Hermite.
+                        for derivative in next.in_tangent.iter_mut().chain(&mut next.out_tangent) {
+                            *derivative /= factor.abs();
+                            if !derivative.is_finite() {
+                                return Err(CoreError::NonFiniteOrOutOfDomain(
+                                    "quaternion derivative",
+                                ));
+                            }
+                        }
                     }
                     Ok(next)
                 })?;

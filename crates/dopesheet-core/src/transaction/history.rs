@@ -286,6 +286,7 @@ impl HistoryStack {
             && let Some(last) = self.undo.back_mut()
             && last.coalesce == coalesce
             && last.after_stamp == receipt.before_stamp
+            && last.restore.compatible_rows(&restore)
         {
             self.undo_bytes -= last.bytes();
             last.restore.coalesce(restore);

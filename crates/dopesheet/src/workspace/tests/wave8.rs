@@ -582,3 +582,147 @@ fn external_preview_changes_cancel_stale_gestures_without_resetting_history() {
         0.
     );
 }
+
+#[test]
+fn controlled_marker_only_drag_and_trim_publish() {
+    for (x, start, duration) in [(90., 70, 60), (60., 70, 50), (120., 60, 70)] {
+        let mut doc = TimelineDoc::new(DocId(1001));
+        let t = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        let marker = doc
+            .add_marker(
+                t,
+                Marker::new(
+                    TickRange::try_new(Tick(60), Tick(60)).unwrap(),
+                    PayloadId(1),
+                    "cue".into(),
+                ),
+            )
+            .unwrap();
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
+        let id = host.create_pane(viewport()).unwrap();
+        host.pane_mut(id)
+            .unwrap()
+            .session_mut()
+            .snap_config
+            .enabled_time = false;
+        host.set_edit_capabilities(id, Caps::review_markers_only())
+            .unwrap();
+        host.handle_input(id, down(x)).unwrap();
+        host.handle_input(id, motion(x + 10.)).unwrap();
+        let mut out = host.handle_input(id, up(x + 10.)).unwrap();
+        assert!(matches!(
+            out.pending_action,
+            Some(crate::PendingAction::Curve { .. })
+        ));
+        host.apply_input_outcome(id, &mut out).unwrap().unwrap();
+        assert_eq!(
+            host.doc().marker(marker).unwrap().range,
+            TickRange::try_new(Tick(start), Tick(duration)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn delayed_clipboard_is_bound_to_pane_publication_and_paste_options() {
+    use TimelineKey as K;
+    let (mut host, [a, b, _], t, _) = host_fixture();
+    let mut duplicate = host.handle_input(a, shortcut(K::KeyD)).unwrap();
+    host.set_edit_capabilities(a, Caps::KEY_EDIT).unwrap();
+    assert!(host.apply_input_outcome(a, &mut duplicate).is_err());
+    host.set_edit_capabilities(a, Caps::full()).unwrap();
+    host.dispatch_input(a, shortcut(K::KeyC)).unwrap();
+    host.editor(a).unwrap().seek(Tick(250).into());
+    let mut paste = host.handle_input(a, shortcut(K::KeyV)).unwrap();
+    assert!(host.apply_input_outcome(b, &mut paste).is_err());
+    host.editor(a).unwrap().seek(Tick(300).into());
+    host.pane_mut(a).unwrap().session_mut().selection.clear();
+    host.apply_input_outcome(a, &mut paste).unwrap().unwrap();
+    assert!(!paste.changes.selection_changed);
+    assert_eq!(
+        host.doc().curve_track(t).unwrap().times().last(),
+        Some(&Tick(250))
+    );
+    host.editor(b).unwrap().seek(Tick(100).into());
+    let mut collision = host.handle_input(b, shortcut(K::KeyV)).unwrap();
+    host.pane_mut(b).unwrap().session_mut().key_collision_policy = KeyCollisionPolicy::Reject;
+    assert!(
+        host.apply_input_outcome(b, &mut collision)
+            .unwrap()
+            .is_none()
+    );
+    let mut copy = host.handle_input(b, shortcut(K::KeyC)).unwrap();
+    let mut paste = host.handle_input(b, shortcut(K::KeyV)).unwrap();
+    assert!(host.apply_input_outcome(a, &mut copy).is_err());
+    host.reload_doc(host.doc().clone()).unwrap();
+    for out in [&mut copy, &mut paste] {
+        assert!(host.apply_input_outcome(b, out).is_err());
+        assert!(out.has_pending_action());
+    }
+}
+
+#[test]
+fn empty_copy_preserves_clipboard_and_profile_clears_owned_overrides() {
+    let (mut ws, t, key, clip, marker) = mixed();
+    ws.session_mut().selection.keys.push((t, key));
+    ws.execute_command(TimelineCommand::CopySelection).unwrap();
+    let mut delayed = ws
+        .handle_input_controlled(shortcut(TimelineKey::KeyC))
+        .unwrap();
+    ws.session_mut().selection.clear();
+    ws.session_mut().selection.clips.push(clip);
+    ws.session_mut().selection.markers.push(marker);
+    assert!(
+        !ws.execute_command(TimelineCommand::CopySelection)
+            .unwrap()
+            .consumed
+    );
+    ws.apply_input_outcome(&mut delayed).unwrap();
+    assert_eq!(ws.clipboard().unwrap().anchor_tick, Tick(90));
+    let mut prefs = ws.session().preferences();
+    prefs
+        .profile
+        .snap_policy
+        .value_snap_per_unit
+        .push((crate::model::UnitTag::Custom(1), 0.25));
+    let (host, id) = ws.parts_mut();
+    let (doc, pane) = host.sync_pane(id).unwrap();
+    pane.session_mut().apply_preferences(doc, prefs).unwrap();
+    assert_eq!(ws.session().snap_policy().value_snap_per_unit.len(), 1);
+    ws.set_interaction_profile(InteractionProfile::default());
+    assert_eq!(ws.session().snap_policy().value_snap_per_unit, []);
+}
+
+#[test]
+fn empty_history_jump_and_disconnected_tick_reconcile_foreign_live_state() {
+    let (mut host, [a, ..], track, _) = host_fixture();
+    let jump = host.history().jump_stamp().unwrap();
+    host.handle_input(a, down(90.)).unwrap();
+    host.handle_input(a, motion(95.)).unwrap();
+    let live = host.doc().preview().active_lease().unwrap();
+    host.doc_mut()
+        .update_local_lease(live, |_, k| {
+            Ok(CurveKey {
+                tick: Tick(170),
+                ..k.begin
+            })
+        })
+        .unwrap();
+    assert!(host.jump_history_stamped(jump, 0).unwrap().is_none());
+    assert!(host.doc().validate_lease(live).is_err());
+    assert!(
+        host.dispatch_input(a, up(170.))
+            .unwrap()
+            .committed
+            .is_none()
+    );
+    assert!(!host.can_undo());
+    host.doc_mut().add_track(None, TrackKind::Group).unwrap();
+    let foreign = lease(host.doc_mut(), track);
+    let out = host
+        .handle_input(a, TimelineInput::TickDt(TickReal::ZERO))
+        .unwrap();
+    assert!(out.changes.document_changed && out.changes.preview_changed);
+    assert!(host.doc().validate_lease(foreign).is_err());
+}

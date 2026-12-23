@@ -41,7 +41,7 @@ pub enum YAxisMode {
     GroupedByUnit,
 }
 
-/// Logical pixel heights for the six outliner row kinds.
+/// Logical pixel heights for the six outliner row kinds, each at least one pixel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrackKindHeights {
@@ -73,7 +73,7 @@ impl TrackKindHeights {
             self.marker,
         ]
         .into_iter()
-        .all(|h| h.is_finite() && h > 0.0)
+        .all(|h| h.is_finite() && h >= 1.0)
     }
     pub fn scaled(self, factor: f32) -> Result<Self> {
         let next = Self {
@@ -150,7 +150,7 @@ impl RowLayoutConfig {
             header_width_px: self.header_width_px * factor,
         };
         if !next.row_height_px.is_finite()
-            || next.row_height_px <= 0.0
+            || next.row_height_px < 1.0
             || !next.ruler_height_px.is_finite()
             || next.ruler_height_px < 0.0
             || !next.header_width_px.is_finite()
@@ -376,7 +376,7 @@ impl Viewport2D {
             || self.layout.header_width_px < 0.0
             || matches!(self.layout.height_policy,RowHeightPolicy::ByKind(h) if !h.valid())
             || !self.layout.row_height_px.is_finite()
-            || self.layout.row_height_px <= 0.0
+            || self.layout.row_height_px < 1.0
             || !self.layout.ruler_height_px.is_finite()
             || self.layout.ruler_height_px < 0.0
             || matches!(
@@ -530,13 +530,20 @@ impl Viewport2D {
         self.validate()?;
         if !anchor_y_px.is_finite()
             || !new_layout.row_height_px.is_finite()
-            || new_layout.row_height_px <= 0.0
+            || new_layout.row_height_px < 1.0
             || !new_layout.ruler_height_px.is_finite()
             || new_layout.ruler_height_px < 0.0
             || !new_layout.header_width_px.is_finite()
             || new_layout.header_width_px < 0.0
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("set_layout_anchored"));
+        }
+        if self.layout.height_policy != RowHeightPolicy::Uniform
+            || new_layout.height_policy != RowHeightPolicy::Uniform
+        {
+            return Err(CoreError::EditRejected(
+                "by-kind heights require TimelineSession::set_layout_anchored",
+            ));
         }
         let old_top = f64::from(self.layout.ruler_height_px);
         let new_top = f64::from(new_layout.ruler_height_px);

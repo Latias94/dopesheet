@@ -49,6 +49,11 @@ impl<'a> Geometry<'a> {
     }
 
     pub fn keys(self, id: TrackId, entry: &'a TrackEntry) -> TrackKeys<'a> {
+        if matches!(entry.kind(), TrackKind::Quat(_) | TrackKind::Discrete(_))
+            && let Some((times, ids)) = self.doc.timed_gesture(id, self.view)
+        {
+            return TrackKeys::Timed(times, ids);
+        }
         match entry.kind() {
             TrackKind::Curve(_) => match self.doc.resolve_curve_track(id, self.view) {
                 Ok(ResolvedCurveTrack::Committed(curve)) => TrackKeys::Curve(curve),

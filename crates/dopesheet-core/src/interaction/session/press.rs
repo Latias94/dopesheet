@@ -227,7 +227,15 @@ impl TimelineSession {
                 let Some(bounds) = self.cage.get() else {
                     return Ok(());
                 };
-                let keys = self.drag_selection(doc, SelectionScope::VisibleEditable, pointer);
+                // Split shares one time range across panes. Horizontal handles
+                // and moves must also retime the non-scalar keys that define it.
+                let timed = self.viewport.pane_y_ranges().dopesheet.is_some()
+                    && !matches!(
+                        handle,
+                        crate::interaction::CageHandle::Top
+                            | crate::interaction::CageHandle::Bottom
+                    );
+                let keys = self.selected_keys_in(doc, SelectionScope::VisibleEditable, timed);
                 let Some(&(focus, _)) = keys.first() else {
                     return Ok(());
                 };

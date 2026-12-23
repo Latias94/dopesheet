@@ -308,9 +308,12 @@ impl TimelineSession {
                     ClipAction::Roll { .. } => (CommitKind::Rolled, "Roll edit"),
                     ClipAction::Ripple { .. } => (CommitKind::Rippled, "Ripple edit"),
                 };
-                outcome.pending_action =
-                    drag.finish(doc)?
-                        .map(|plan| PendingAction::Timeline { plan, kind, label });
+                outcome.pending_action = drag.finish(doc)?.map(|plan| PendingAction::Timeline {
+                    plan,
+                    kind,
+                    label,
+                    required_capabilities: super::Caps::CLIP_EDIT,
+                });
             }
             Gesture::Marquee(marquee) if !marquee.moved => {
                 if let Some(track) = marquee.row {

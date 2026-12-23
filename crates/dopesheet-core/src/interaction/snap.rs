@@ -105,7 +105,7 @@ impl HysteresisPolicy {
         }
     }
 
-    fn valid(self) -> bool {
+    pub(super) fn valid(self) -> bool {
         self.acquire_px.is_finite()
             && self.acquire_px >= 0.0
             && self.release_px.is_finite()

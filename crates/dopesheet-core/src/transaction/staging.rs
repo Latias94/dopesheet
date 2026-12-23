@@ -262,6 +262,16 @@ impl StagedEdit {
 }
 
 impl RestoreEdit {
+    // Moving another sibling can change the recorded index of the first.
+    pub(crate) fn compatible_rows(&self, newer: &Self) -> bool {
+        match (self.changes.rows.as_slice(), newer.changes.rows.as_slice()) {
+            ([], _) | (_, []) => true,
+            ([a], [b]) => {
+                a.track == b.track && a.old_parent == b.new_parent && a.old_index == b.new_index
+            }
+            _ => false,
+        }
+    }
     /// The patch exchanges values with the live document. Keeping the earliest
     /// inverse therefore captures the final authored bits on the first undo.
     pub(crate) fn coalesce(&mut self, newer: Self) {

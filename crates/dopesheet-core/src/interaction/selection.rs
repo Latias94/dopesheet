@@ -393,7 +393,7 @@ impl Marquee {
             }
             let row_key = row_axis.is_some_and(|axis| {
                 let (top, bottom) = axis.screen_bounds(row);
-                let center = f64::midpoint(top, bottom);
+                let center = crate::view::RowAxis::screen_center((top, bottom));
                 (axis.pane_top_px()..axis.pane_bottom_px()).contains(&center) && y_inside(center)
             });
             if self.targets.contains(Targets::KEYS) {
@@ -424,11 +424,12 @@ impl Marquee {
             }
             if self.targets.contains(Targets::MARKERS)
                 && row_key
-                && let TrackKind::Marker(index) = entry.kind()
+                && matches!(entry.kind(), TrackKind::Marker(_))
+                && let Ok(index) = geometry.doc.resolve_marker_track(track, geometry.view)
             {
                 let first = index.max_end().partition_point(|&end| end < min);
                 for &id in &index.markers()[first..] {
-                    let Some(marker) = geometry.doc.marker(id) else {
+                    let Some(marker) = geometry.doc.resolve_marker(id, geometry.view) else {
                         continue;
                     };
                     if marker.range.start() > max {
@@ -440,7 +441,8 @@ impl Marquee {
                 }
             }
             if self.targets.contains(Targets::CLIPS)
-                && let TrackKind::Clip(index) = entry.kind()
+                && matches!(entry.kind(), TrackKind::Clip(_))
+                && let Ok(index) = geometry.doc.resolve_clip_track(track, geometry.view)
                 && row_axis
                     .and_then(|axis| axis.clipped_screen_bounds(row))
                     .is_some_and(|(lo, hi)| {
@@ -449,14 +451,17 @@ impl Marquee {
             {
                 let first = index.max_end().partition_point(|&end| end < min);
                 for &id in &index.clips()[first..] {
-                    let Some(range) = geometry.doc.clip(id).and_then(|clip| clip.range().ok())
+                    let Some(range) = geometry
+                        .doc
+                        .resolve_clip(id, geometry.view)
+                        .and_then(|clip| clip.range().ok())
                     else {
                         continue;
                     };
                     if range.start() > max {
                         break;
                     }
-                    if intersects(range) {
+                    if intersects(range) && geometry.doc.clip(id).is_some() {
                         self.hits.clips.push(id);
                     }
                 }

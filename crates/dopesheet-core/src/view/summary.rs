@@ -374,6 +374,11 @@ pub(super) fn restyle(
 enum KeySeries<'a> {
     Curve(&'a CurveTrack),
     Gesture(&'a [PreviewKey], &'a [usize]),
+    Timed(
+        &'a [Tick],
+        &'a [KeyId],
+        Option<(&'a QuatTrack, &'a crate::model::preview::PreviewQuatTrack)>,
+    ),
     Quat(&'a QuatTrack),
     Discrete(&'a DiscreteTrack),
 }
@@ -394,6 +399,7 @@ impl KeySeries<'_> {
         match self {
             Self::Curve(track) => track.times()[index],
             Self::Gesture(keys, order) => Self::gesture_at(keys, order, index).current.tick,
+            Self::Timed(times, ..) => times[index],
             Self::Quat(track) => track.times()[index],
             Self::Discrete(track) => track.times()[index],
         }
@@ -403,6 +409,7 @@ impl KeySeries<'_> {
         match self {
             Self::Curve(track) => track.dense_to_key()[index],
             Self::Gesture(keys, order) => Self::gesture_at(keys, order, index).id,
+            Self::Timed(_, ids, _) => ids[index],
             Self::Quat(track) => track.dense_to_key()[index],
             Self::Discrete(track) => track.dense_to_key()[index],
         }
@@ -419,15 +426,16 @@ impl KeySeries<'_> {
                 let key = Self::gesture_at(keys, order, index).current;
                 (key.tangent.interpolation, key.pre_value.is_some())
             }
-            Self::Quat(track) => (
-                match track.interps()[index] {
-                    QuatInterp::Constant => Interpolation::Constant,
-                    QuatInterp::Slerp => Interpolation::Linear,
-                    QuatInterp::Squad | QuatInterp::CubicHermite => Interpolation::CubicBezier,
-                },
+            Self::Timed(_, _, Some((track, preview))) => (
+                quat_interpolation(
+                    preview.gesture_keys()[track.dense_index(id).expect("captured key")]
+                        .current
+                        .interp,
+                ),
                 false,
             ),
-            Self::Discrete(_) => (Interpolation::Constant, false),
+            Self::Quat(track) => (quat_interpolation(track.interps()[index]), false),
+            Self::Timed(_, _, None) | Self::Discrete(_) => (Interpolation::Constant, false),
         };
         KeyDetails {
             id,
@@ -439,6 +447,7 @@ impl KeySeries<'_> {
     fn in_window(self, window: TimeWindow) -> Range<usize> {
         match self {
             Self::Curve(track) => window.key_indices(track.times()),
+            Self::Timed(times, ..) => window.key_indices(times),
             Self::Quat(track) => window.key_indices(track.times()),
             Self::Discrete(track) => window.key_indices(track.times()),
             Self::Gesture(keys, _) => {
@@ -453,6 +462,13 @@ impl KeySeries<'_> {
     }
 }
 
+fn quat_interpolation(interp: QuatInterp) -> Interpolation {
+    match interp {
+        QuatInterp::Constant => Interpolation::Constant,
+        QuatInterp::Slerp => Interpolation::Linear,
+        QuatInterp::Squad | QuatInterp::CubicHermite => Interpolation::CubicBezier,
+    }
+}
 fn key_series<'a>(
     doc: &'a TimelineDoc,
     input: ProjectionInput<'_>,
@@ -460,6 +476,13 @@ fn key_series<'a>(
     kind: &'a TrackKind,
     order: &'a mut Vec<usize>,
 ) -> Result<Option<KeySeries<'a>>> {
+    if let Some((times, ids)) = doc.timed_gesture(id, input.read_view) {
+        let rotation = match kind {
+            TrackKind::Quat(q) => doc.preview().quat(id).map(|p| (q, p)),
+            _ => None,
+        };
+        return Ok(Some(KeySeries::Timed(times, ids, rotation)));
+    }
     Ok(Some(match kind {
         TrackKind::Curve(_) => match doc.resolve_curve_track(id, input.read_view)? {
             ResolvedCurveTrack::Committed(track) => KeySeries::Curve(track),
@@ -501,7 +524,7 @@ fn project_leaf(
     scratch: &mut Vec<DensityBucket>,
 ) {
     let indices = keys.in_window(input.window);
-    let count = if matches!(keys, KeySeries::Gesture(..)) {
+    let count = if matches!(keys, KeySeries::Gesture(..) | KeySeries::Timed(..)) {
         indices
             .clone()
             .map(|i| keys.tick(i))
@@ -632,7 +655,7 @@ fn project_group(
 }
 
 fn center(row: VisibleTrackRow) -> f32 {
-    finite_pixel(f64::from(row.row_y_px) + f64::from(row.height_px) / 2.0)
+    RowAxis::center_px(row.row_y_px, row.height_px)
 }
 
 fn crowded(window: TimeWindow, first: Tick, last: Tick, count: usize) -> bool {

@@ -17,6 +17,7 @@ use crate::transaction::{AppliedDelta, EditDelta, EditOutcome, apply_delta};
 pub use crate::transaction::PlanOutcome;
 mod draft;
 mod geometry;
+pub(crate) use geometry::transition_translation;
 mod operations;
 mod structural;
 

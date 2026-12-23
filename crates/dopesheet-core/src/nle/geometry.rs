@@ -158,6 +158,26 @@ pub(super) struct Motion {
     pub options: NleEditOptions,
 }
 
+/// A split can shorten the overlap before both pieces translate. Rolls and
+/// slides instead move opposite boundaries of an unchanged overlap.
+pub(crate) fn transition_translation(
+    a: (bool, bool),
+    b: (bool, bool),
+    original: TickRange,
+    overlap: TickRange,
+    delta: Tick,
+) -> Tick {
+    let both_shift = a == (true, true) && b == (true, true);
+    let moves_together = (a.1 && b.0 || b.1 && a.0)
+        && overlap.duration() == original.duration()
+        && overlap.start().diff_i128(original.start()) == i128::from(delta.0);
+    if both_shift || moves_together {
+        delta
+    } else {
+        Tick::ZERO
+    }
+}
+
 impl Motion {
     pub fn new(clip: Clip, kind: MotionKind, options: NleEditOptions) -> Self {
         Self {
@@ -271,17 +291,13 @@ impl Motion {
         } else {
             other.clip.id
         };
-        // Rolls and slides translate both boundaries of the same transition.
-        let both_shift = self.kind == MotionKind::Shift && other.kind == MotionKind::Shift;
-        let moves_together = (self.moves_end() && other.moves_start()
-            || other.moves_end() && self.moves_start())
-            && overlap.duration() == original.duration()
-            && overlap.start().diff_i128(original.start()) == i128::from(delta);
-        let translation = if both_shift || moves_together {
-            Tick(delta)
-        } else {
-            Tick::ZERO
-        };
+        let translation = transition_translation(
+            (self.moves_start(), self.moves_end()),
+            (other.moves_start(), other.moves_end()),
+            original,
+            overlap,
+            Tick(delta),
+        );
         if self.origin == self.clip.id
             && other.origin == other.clip.id
             && original.duration() == overlap.duration()

@@ -772,3 +772,293 @@ fn timed_only_summary_and_cage_respect_key_capability_and_locks() {
     assert_eq!((bounds.min_tick, bounds.max_tick), (Tick(100), Tick(200)));
     assert_eq!(bounds.min_val, None);
 }
+
+#[test]
+fn ripple_split_inside_overlap_preserves_the_shifted_phase() {
+    let mut doc = setup(1010);
+    let driver = clip_track(&mut doc);
+    clip(&mut doc, driver, 100, 150);
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(
+                crate::model::ClipPlacementPolicy::AllowCrossfadeOverlap,
+            )),
+        )
+        .unwrap();
+    clip(&mut doc, track, 30, 140);
+    clip(&mut doc, track, 80, 180);
+    let mut view = session(1);
+    view.ripple_tracks.push(track);
+    view.ripple_options.preview = RipplePreviewMode::LiveReflow;
+    view.ripple_options.spanning = crate::nle::SpanningClipPolicy::AutoSplit;
+    view.handle_input(
+        &mut doc,
+        down(
+            (125., 40.),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    view.handle_input(&mut doc, motion((145., 40.))).unwrap();
+    let mut live = Vec::new();
+    sample_clips_view(&doc, track, real(130), LIVE, &mut live).unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().all(|sample| doc.clip(sample.clip_id).is_none()));
+    // A peer can see the two split children but cannot select them before publication.
+    let mut peer = session(2);
+    peer.follow_active_preview = true;
+    peer.handle_input(&mut doc, down((110., 56.), Modifiers::default()))
+        .unwrap();
+    peer.handle_input(&mut doc, motion((135., 70.))).unwrap();
+    assert_eq!(peer.active_gesture(), Some(GestureKind::Marquee));
+    assert_eq!(peer.selection.clips, [] as [ClipId; 0]);
+    peer.cancel_gesture(&mut doc).unwrap();
+    let mut history = HistoryStack::default();
+    view.handle_input_uncontrolled(&mut doc, &mut history, up((145., 40.)))
+        .unwrap();
+    let mut published = Vec::new();
+    sample_clips_view(&doc, track, real(130), BASE, &mut published).unwrap();
+    assert_eq!(live, published);
+    assert_eq!(history.undo_len(), 1);
+}
+
+#[test]
+fn clip_samples_use_the_same_warp_view_as_projection() {
+    let mut doc = setup(1011);
+    let (warp, [_, mid, _]) = add_curve(&mut doc, None, [key(0, 0.), key(40, 40.), key(80, 80.)]);
+    let track = clip_track(&mut doc);
+    let mut media = Clip::new(range(0, 80), Tick(1000), FrameRate::FPS_24, PayloadId(1)).unwrap();
+    media.time_warp = crate::model::ClipTimeWarp::Curve(crate::ScalarCurveRef(warp));
+    doc.add_clip(track, media).unwrap();
+    let lease = doc
+        .begin_local_lease(
+            SessionId(1),
+            &[(warp, vec![mid])],
+            LocalEditIntent::default(),
+        )
+        .unwrap();
+    doc.update_local_lease(lease, |_, k| {
+        Ok(CurveKey {
+            value: 60.,
+            ..k.begin
+        })
+    })
+    .unwrap();
+    let mut out = Vec::with_capacity(2);
+    for (view, expected) in [(LIVE, 1060), (ReadView::Preview(lease), 1060), (BASE, 1040)] {
+        sample_clips_view(&doc, track, real(40), view, &mut out).unwrap();
+        assert_eq!(out[0].source_time, real(expected));
+    }
+}
+
+#[test]
+fn insufficient_crossfade_handles_keep_previous_frame() {
+    let mut doc = setup(1012);
+    let t = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(
+                crate::model::ClipPlacementPolicy::AllowCrossfadeOverlap,
+            )),
+        )
+        .unwrap();
+    let mut left = Clip::new(range(20, 80), Tick(1000), FrameRate::FPS_24, PayloadId(1)).unwrap();
+    left.available_range = Some(range(1000, 1065));
+    doc.add_clip(t, left).unwrap();
+    let id = clip(&mut doc, t, 90, 150);
+    let mut right = doc.clip(id).unwrap().clone();
+    let lease = doc.begin_clip_preview_lease(SessionId(1), &[t]).unwrap();
+    right.start = Tick(78);
+    doc.update_clip_preview_lease(lease, &[(t, right.clone())], &[])
+        .unwrap();
+    let stamp = doc.active_preview_stamp();
+    right.start = Tick(70);
+    assert!(
+        doc.update_clip_preview_lease(lease, &[(t, right)], &[])
+            .is_err()
+    );
+    assert_eq!(doc.active_preview_stamp(), stamp);
+    assert_eq!(doc.resolve_clip(id, LIVE).unwrap().start, Tick(78));
+}
+
+#[test]
+fn timed_collision_keeps_both_gesture_handles_and_one_runtime_sample() {
+    let mut doc = setup(1013);
+    let Mixed {
+        tracks: [_, q, d],
+        ids,
+        ..
+    } = mixed(&mut doc);
+    let lease = doc
+        .begin_multi_key_lease(
+            SessionId(1),
+            &[],
+            &[(q, vec![ids[1][0]])],
+            &[(d, vec![ids[2][0]])],
+            Policy::KeepExisting,
+            LocalEditIntent::default(),
+        )
+        .unwrap();
+    doc.update_multi_key_lease(
+        lease,
+        |_, k| Ok(k.begin),
+        |t, _, _| Ok(Tick(if t == q { 180 } else { 200 })),
+    )
+    .unwrap();
+    let mut peer = session(2);
+    peer.follow_active_preview = true;
+    let mut snap = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &peer, &mut snap).unwrap();
+    for (track, pair, tick) in [(q, ids[1], Tick(180)), (d, ids[2], Tick(200))] {
+        let keys: Vec<_> = snap
+            .dopesheet_keys
+            .iter()
+            .filter(|k| k.track_id == track)
+            .collect();
+        assert_eq!(keys.iter().map(|k| k.key_id).collect::<Vec<_>>(), pair);
+        assert!(keys.iter().all(|k| k.tick == tick));
+        assert!(
+            matches!(peer.hit_test(&doc,(keys[0].x_px,keys[0].row_y_px)), HitTarget::Key{keys,..} if keys.companion_count==1)
+        );
+        assert!(
+            snap.summary_keys
+                .iter()
+                .any(|k| k.tick == tick && k.key_count >= 2)
+        );
+    }
+    assert_eq!(
+        doc.resolve_quat_track(q, LIVE).unwrap().dense_to_key(),
+        [ids[1][1]]
+    );
+    assert_eq!(
+        doc.resolve_discrete_track(d, LIVE).unwrap().dense_to_key(),
+        [ids[2][1]]
+    );
+}
+
+#[test]
+fn sparse_timed_prepare_at_100k_keys_stays_below_budget() {
+    let mut doc = setup(1014);
+    let mut q = QuatTrack::default();
+    let mut d = DiscreteTrack::default();
+    for i in 0..100_000 {
+        q.insert_key(Tick(i * 2), Q0, QuatInterp::Slerp).unwrap();
+        d.insert_key(Tick(i * 2), PayloadId(1)).unwrap();
+    }
+    let qid = q.dense_to_key()[50_000];
+    let did = d.dense_to_key()[50_000];
+    let qt = doc.add_track(None, TrackKind::Quat(q)).unwrap();
+    let dt = doc.add_track(None, TrackKind::Discrete(d)).unwrap();
+    for rotation in [true, false] {
+        let quats = [(qt, vec![qid])];
+        let discrete = [(dt, vec![did])];
+        let lease = doc
+            .begin_multi_key_lease(
+                SessionId(1),
+                &[],
+                &quats[..usize::from(rotation)],
+                &discrete[..usize::from(!rotation)],
+                Policy::Reject,
+                LocalEditIntent::default(),
+            )
+            .unwrap();
+        doc.update_multi_key_lease(lease, |_, k| Ok(k.begin), |_, _, _| Ok(Tick(100_001)))
+            .unwrap();
+        let measured = allocation_counter::measure(|| {
+            let prepared = doc.prepare_lease(lease).unwrap().into_inner().unwrap();
+            assert!(matches!(
+                prepared.delta().forward_ops.as_slice(),
+                [crate::transaction::EditOp::UpdateQuatHermiteKey { .. }
+                    | crate::transaction::EditOp::UpdateDiscreteKey { .. }]
+            ));
+        });
+        assert!(measured.bytes_total < 64 * 1024, "{measured:?}");
+        doc.cancel_lease(lease).unwrap();
+    }
+}
+
+#[test]
+fn hermite_retime_preserves_normalized_rotation_in_live_and_publish() {
+    for factor in [2., -2.] {
+        let mut doc = setup(1015);
+        let Mixed {
+            tracks: [_, q, _],
+            ids,
+            ..
+        } = mixed(&mut doc);
+        let original = evaluate_quat_at_view(&doc, q, real(120), BASE, None).unwrap();
+        let lease = doc
+            .begin_multi_key_lease(
+                SessionId(1),
+                &[],
+                &[(q, ids[1].to_vec())],
+                &[],
+                Policy::Reject,
+                LocalEditIntent::default(),
+            )
+            .unwrap();
+        doc.scale_multi_key_lease(lease, Tick(100), factor).unwrap();
+        let at = real(if factor > 0. { 140 } else { 60 });
+        let live = evaluate_quat_at_view(&doc, q, at, LIVE, None).unwrap();
+        for (a, b) in original.into_iter().zip(live) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let stamp = doc.active_preview_stamp();
+        assert!(matches!(
+            doc.scale_multi_key_lease(lease, Tick(100), f64::from_bits(1)),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
+        assert_eq!(
+            doc.scale_multi_key_lease(lease, Tick(100), 0.),
+            Err(CoreError::CoincidentPreviewKeys)
+        );
+        assert_eq!(doc.active_preview_stamp(), stamp);
+        assert_eq!(
+            evaluate_quat_at_view(&doc, q, at, LIVE, None).unwrap(),
+            live
+        );
+        let prepared = doc.prepare_lease(lease).unwrap().into_inner().unwrap();
+        doc.publish_prepared(prepared).unwrap();
+        assert_eq!(
+            evaluate_quat_at_view(&doc, q, at, BASE, None).unwrap(),
+            live
+        );
+    }
+}
+
+#[test]
+fn split_graph_cage_retimes_the_discrete_endpoint_it_displays() {
+    let mut doc = setup(1016);
+    let Mixed {
+        tracks: [c, _, d],
+        ids,
+        ..
+    } = mixed(&mut doc);
+    let mut view = session(1);
+    view.viewport.mode = crate::view::ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: crate::view::YAxisMode::Raw,
+    };
+    view.retime_cage_enabled = true;
+    view.selection
+        .keys
+        .extend([(c, ids[0][0]), (c, ids[0][1]), (d, ids[2][1])]);
+    let mut snap = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut snap).unwrap();
+    let cage = snap.retime_cage_px.unwrap();
+    let (top, bottom) = cage.y_range_px.unwrap();
+    let y = top.midpoint(bottom);
+    view.handle_input(&mut doc, down((cage.x1, y), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((250., y))).unwrap();
+    assert_eq!(view.active_gesture(), Some(GestureKind::RetimeCage));
+    assert_eq!(
+        doc.resolve_discrete_track(d, LIVE).unwrap().times()[1],
+        Tick(250)
+    );
+    assert_eq!(times(&doc, c, LIVE)[1], Tick(175));
+}

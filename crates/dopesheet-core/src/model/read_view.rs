@@ -30,6 +30,24 @@ impl TimelineDoc {
         }
         Ok(())
     }
+    #[cfg(feature = "edit")]
+    pub(crate) fn timed_gesture(
+        &self,
+        track: TrackId,
+        view: ReadView,
+    ) -> Option<(&[crate::time::Tick], &[crate::KeyId])> {
+        if view == ReadView::Committed || self.validate_view(view).is_err() {
+            return None;
+        }
+        self.preview()
+            .quat(track)
+            .map(super::preview::PreviewQuatTrack::gesture_layout)
+            .or_else(|| {
+                self.preview()
+                    .discrete(track)
+                    .map(super::preview::PreviewDiscreteTrack::gesture_layout)
+            })
+    }
     pub fn resolve_quat_track(&self, track: TrackId, view: ReadView) -> Result<&QuatTrack> {
         self.validate_view(view)?;
         #[cfg(feature = "edit")]

@@ -87,15 +87,15 @@ fn active_clips_view(
         } else {
             (1.0 - rising, rising)
         };
-        let left = sample(doc, left, time, left_weight)?;
-        let right = sample(doc, right, time, right_weight)?;
+        let left = sample(doc, left, time, view, left_weight)?;
+        let right = sample(doc, right, time, view, right_weight)?;
         Ok([Some(left), Some(right)])
     } else {
         let local = time
             .checked_sub(left.start.into())
             .ok_or(CoreError::ArithmeticOverflow)?;
         let weight = left.fades.evaluate_weight(local);
-        Ok([Some(sample(doc, left, time, weight)?), None])
+        Ok([Some(sample(doc, left, time, view, weight)?), None])
     }
 }
 
@@ -103,12 +103,26 @@ fn sample(
     doc: &TimelineDoc,
     clip: &Clip,
     time: TickReal,
+    view: crate::ReadView,
     blend_weight: f64,
 ) -> Result<ActiveClipSample> {
     let local_time = time
         .checked_sub(clip.start.into())
         .ok_or(CoreError::ArithmeticOverflow)?;
-    let unfolded = clip.source_tick_at(local_time, doc.resolve_warp(clip.time_warp)?)?;
+    let warp = match clip.time_warp {
+        crate::model::ClipTimeWarp::Linear(_) => None,
+        crate::model::ClipTimeWarp::Curve(reference) => {
+            #[cfg(feature = "edit")]
+            let track = doc.resolve_curve_track(reference.track_id(), view)?;
+            #[cfg(not(feature = "edit"))]
+            let track = {
+                doc.validate_view(view)?;
+                doc.curve_track(reference.track_id())?
+            };
+            Some((track.samples(), track.default_value()))
+        }
+    };
+    let unfolded = clip.source_tick_at_samples(local_time, warp)?;
     let (source_time, cycle_index, reversed_cycle) = if let Some(media) = clip.loop_range()? {
         let sample = fold_media_tick(unfolded, media.start(), media.end(), clip.loop_mode)?;
         (sample.folded, saturating_lap(sample.lap), sample.reversed)

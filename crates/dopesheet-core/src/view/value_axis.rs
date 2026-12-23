@@ -76,16 +76,28 @@ impl ValueAxis {
     }
 
     fn fraction_from_top(self, value: f64, offset: f64) -> f64 {
+        // TwoSum keeps the residuals of both subtractions when a large
+        // base value cancels either the axis maximum or the handle offset.
+        fn two_sum(a: f64, b: f64) -> (f64, f64) {
+            let sum = a + b;
+            let z = sum - a;
+            (sum, (a - (sum - z)) + (b - z))
+        }
+        fn difference(a: f64, b: f64, c: f64) -> f64 {
+            let (ab, low) = two_sum(a, -b);
+            let (result, tail) = two_sum(ab, -c);
+            result + (low + tail)
+        }
         let (min, max) = (self.min_value, self.max_value);
         if min >= max {
             return 0.5;
         }
-        let delta = (max - value) - offset;
+        let delta = difference(max, value, offset);
         let span = max - min;
         if delta.is_finite() && span.is_finite() {
             delta / span
         } else {
-            ((max * 0.5 - value * 0.5) - offset * 0.5) / (max * 0.5 - min * 0.5)
+            difference(max * 0.25, value * 0.25, offset * 0.25) / (max * 0.25 - min * 0.25)
         }
     }
 
@@ -236,9 +248,15 @@ impl ValueTickSolver {
             return iter;
         }
         let count = (axis.height_px() / f64::from(target_spacing_px)).clamp(1.0, 4096.0);
+        let magnitude = min.abs().max(max.abs());
+        let ulp = if magnitude.next_up().is_infinite() {
+            magnitude - magnitude.next_down()
+        } else {
+            magnitude.next_up() - magnitude
+        };
         let raw = axis
             .delta_value(-axis.height_px() / count)
-            .clamp(f64::from_bits(1), f64::MAX);
+            .clamp(ulp, f64::MAX);
         let base = libm::pow(10.0, libm::floor(libm::log10(raw))).max(f64::from_bits(1));
         let step = [1.0, 2.0, 5.0, 10.0]
             .into_iter()

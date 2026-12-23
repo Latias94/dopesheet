@@ -254,7 +254,7 @@ impl TimelineSession {
         let before = BeforeInput::capture(self, doc);
         let receipt = match action {
             // The workspace owns clipboard contents and consumes this request.
-            PendingAction::Clipboard(_) => return Ok(None),
+            PendingAction::Clipboard { .. } => return Ok(None),
             PendingAction::History { command, stamp } => {
                 doc.validate_stamp(*stamp)?;
                 if !self.capabilities.contains(Caps::HISTORY) {
@@ -304,8 +304,15 @@ impl TimelineSession {
                     .map(|edit| self.record_commit(doc, history, outcome, edit, kind, label))
                     .transpose()?
             }
-            PendingAction::Timeline { plan, kind, label } => {
-                if !self.capabilities.allows_delta(doc, &plan.delta) {
+            PendingAction::Timeline {
+                plan,
+                kind,
+                label,
+                required_capabilities,
+            } => {
+                if !self.capabilities.contains(*required_capabilities)
+                    || !self.capabilities.allows_delta(doc, &plan.delta)
+                {
                     return Err(CoreError::EditRejected("read-only session"));
                 }
                 history.validate(doc)?;

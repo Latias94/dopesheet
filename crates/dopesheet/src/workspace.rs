@@ -141,7 +141,7 @@ impl DopesheetWorkspace {
     }
 
     pub fn set_interaction_profile(&mut self, profile: InteractionProfile) {
-        self.session_mut().profile = profile;
+        self.session_mut().set_interaction_profile(profile);
     }
 
     pub fn execute_command(&mut self, command: TimelineCommand) -> PlanResult<InputOutcome> {

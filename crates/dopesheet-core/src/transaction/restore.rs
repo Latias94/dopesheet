@@ -432,6 +432,23 @@ impl RestoreBatch {
                     *old = newer;
                     return;
                 }
+                (B::TransitionValue(a, _), B::TransitionValue(b, _)) if a == b => return,
+                (
+                    B::ModifierSplice(track, index, len, next),
+                    B::ModifierSplice(other, start, count, saved),
+                ) if track == other => {
+                    // Inserts, removals and overlapping replacements change the
+                    // correspondence between slots on either side of this edit.
+                    if *len != next.len() || *count != saved.len() {
+                        break;
+                    }
+                    if index == start && len == count {
+                        return;
+                    }
+                    if *index < *start + *count && *start < *index + *len {
+                        break;
+                    }
+                }
                 (B::TimebaseSwap(_), B::TimebaseSwap(_)) => return,
                 _ => {}
             }

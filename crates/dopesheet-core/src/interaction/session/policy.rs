@@ -270,10 +270,23 @@ impl TimelineSession {
 
 impl SessionPreferences {
     pub fn validated_for_doc(mut self, doc: &TimelineDoc) -> Result<Self> {
+        let snap = &self.profile.snap_policy;
+        if !snap.hysteresis.valid()
+            || snap
+                .value_snap_per_unit
+                .iter()
+                .any(|&(_, step)| !step.is_finite() || step <= 0.0)
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("snap policy"));
+        }
+        if matches!(self.profile.arrow_step_mode, super::ArrowStepMode::Tick(t) if t <= crate::time::Tick::ZERO)
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("arrow step"));
+        }
         let row_height_overrides = &mut self.row_height_overrides;
         if row_height_overrides
             .iter()
-            .any(|&(_, h)| !h.is_finite() || h <= 0.0)
+            .any(|&(_, h)| !h.is_finite() || h < 1.0)
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("row height"));
         }

@@ -926,11 +926,13 @@ fn update<'c>(
         let x = old.viewport.time_min != vp.time_min
             || old.viewport.time_spanned.to_bits() != vp.time_spanned.to_bits()
             || old.viewport.canvas_px.0.to_bits() != vp.canvas_px.0.to_bits();
-        let y = old.viewport.layout != vp.layout
+        let layout_changed = old.viewport.layout != vp.layout;
+        let y = (layout_changed && vp.pane_y_ranges().dopesheet.is_some())
+            || old.viewport.pane_y_ranges().graph != vp.pane_y_ranges().graph
             || old.viewport.canvas_px.1.to_bits() != vp.canvas_px.1.to_bits()
             || old.viewport.mode != vp.mode;
         let scroll = old.viewport.scroll_y_px.to_bits() != vp.scroll_y_px.to_bits();
-        let row_transform = scroll || old.heights != state.heights;
+        let row_transform = scroll || layout_changed || old.heights != state.heights;
         let sheet_scroll = row_transform && vp.pane_y_ranges().dopesheet.is_some();
         let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
             || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
@@ -1136,7 +1138,8 @@ fn update<'c>(
     }
     for &track in &out.dirty_tracks {
         if rows.expanded.is_visible_curve(track) && vp.pane_y_ranges().graph.is_some()
-            || out.visible_rows.iter().any(|row| row.track_id == track)
+            || (vp.pane_y_ranges().dopesheet.is_some()
+                && out.visible_rows.iter().any(|row| row.track_id == track))
         {
             out.damage.push(ProjectionDamage::Track(track));
         }

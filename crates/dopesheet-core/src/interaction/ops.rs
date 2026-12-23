@@ -95,7 +95,7 @@ pub enum PasteValueMode {
 /// How clipboard source tracks resolve to destination tracks of the same kind.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TrackMapping<'a> {
-    /// Uses source handles within the same logical document.
+    /// Uses source handles within the same runtime document instance.
     #[default]
     SameTracks,
     /// Source and destination pairs. Every copied track must appear exactly once as a source.
@@ -185,6 +185,13 @@ pub fn plan_paste_keys(
             expected: doc.doc_id(),
             actual: clipboard.source_doc_id,
         });
+    }
+    if options.track_mapping == TrackMapping::SameTracks
+        && clipboard.source_instance != doc.instance_id()
+    {
+        return Err(CoreError::EditRejected(
+            "same-track paste requires the source document instance",
+        ));
     }
     if let PasteValueMode::Additive(value) = options.value_mode {
         finite(value, "paste value offset")?;
@@ -646,6 +653,31 @@ pub(crate) fn append_timed_projection(
     track: TrackId,
     projected: KeyTrack<'_>,
 ) -> Result<()> {
+    let original = key_track(doc, track)?;
+    let (times, ids) = original.layout();
+    let (next, survivors) = projected.layout();
+    if ids == survivors {
+        // Free occupied ticks in dependency order. Left moves are safe in
+        // ascending order and right moves in descending order.
+        let before = delta.forward_ops.len();
+        let mut emit = |i: usize| {
+            let key = projected.at(i);
+            if key != original.at(i) {
+                delta.forward_ops.push(key.edit_op(track, Some(ids[i])));
+            }
+        };
+        for i in 0..ids.len() {
+            if next[i] <= times[i] {
+                emit(i);
+            }
+        }
+        for i in (0..ids.len()).rev() {
+            if next[i] > times[i] {
+                emit(i);
+            }
+        }
+        return note_dirty(doc, delta, track, before);
+    }
     let replacement = projected
         .layout()
         .1
@@ -654,7 +686,7 @@ pub(crate) fn append_timed_projection(
         .map(|(i, &id)| (id, projected.at(i)))
         .collect::<Vec<_>>();
     let before = delta.forward_ops.len();
-    plan_timed_moves(delta, track, key_track(doc, track)?, &replacement)?;
+    plan_timed_moves(delta, track, original, &replacement)?;
     note_dirty(doc, delta, track, before)
 }
 

@@ -143,7 +143,13 @@ pub enum ClipboardCommand {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum PendingAction {
-    Clipboard(ClipboardCommand),
+    Clipboard {
+        command: ClipboardCommand,
+        stamp: DocumentStamp,
+        session: crate::id::SessionId,
+        at_tick: crate::time::Tick,
+        collision_policy: crate::model::preview::KeyCollisionPolicy,
+    },
     Curve {
         proposal: CommitProposal,
         kind: CommitKind,
@@ -151,6 +157,7 @@ pub enum PendingAction {
     },
     Timeline {
         plan: EditPlan,
+        required_capabilities: EditCapabilities,
         kind: CommitKind,
         label: &'static str,
     },
@@ -186,6 +193,13 @@ pub enum LeaseEvent {
 }
 
 impl InputOutcome {
+    pub fn clipboard_command(&self) -> Option<ClipboardCommand> {
+        match self.pending_action {
+            Some(PendingAction::Clipboard { command, .. }) => Some(command),
+            _ => None,
+        }
+    }
+
     pub fn commit_proposal(&self) -> Option<&CommitProposal> {
         match &self.pending_action {
             Some(PendingAction::Curve { proposal, .. }) => Some(proposal),
@@ -220,7 +234,7 @@ impl InputOutcome {
                 HistoryCommand::Undo => CommitKind::Undo,
                 HistoryCommand::Redo => CommitKind::Redo,
             }),
-            Some(PendingAction::Clipboard(_)) | None => None,
+            Some(PendingAction::Clipboard { .. }) | None => None,
         }
     }
 
@@ -407,6 +421,13 @@ impl EditCapabilities {
     }
 
     pub fn allows_delta(self, doc: &crate::model::TimelineDoc, delta: &EditDelta) -> bool {
+        Self::required_for_delta(doc, delta).is_some_and(|caps| self.contains(caps))
+    }
+
+    pub(super) fn required_for_delta(
+        doc: &crate::model::TimelineDoc,
+        delta: &EditDelta,
+    ) -> Option<Self> {
         use EditOp::{
             AddChannelGroup, AddClip, AddLinkGroup, AddMarker, AddTrack, MoveTrack,
             RemoveChannelGroup, RemoveClip, RemoveLinkGroup, RemoveMarker, RemoveTrack,
@@ -430,8 +451,9 @@ impl EditCapabilities {
             }
             caps
         };
-        delta.forward_ops.iter().all(|op| {
-            self.contains(match op {
+        let mut required = Self::empty();
+        for op in &delta.forward_ops {
+            required |= match op {
                 AddMarker { .. } | ReplaceMarker { .. } | RemoveMarker { .. } => Self::MARKER_EDIT,
                 AddClip { .. }
                 | ReplaceClip { .. }
@@ -470,9 +492,7 @@ impl EditCapabilities {
                     max_tick,
                     keys,
                 } => {
-                    let Ok(curve) = doc.curve_track(*track) else {
-                        return false;
-                    };
+                    let curve = doc.curve_track(*track).ok()?;
                     let times = curve.times();
                     let start = times.partition_point(|t| t < min_tick);
                     let end = times.partition_point(|t| t <= max_tick);
@@ -491,8 +511,9 @@ impl EditCapabilities {
                     })
                 }
                 _ => Self::KEY_EDIT,
-            })
-        })
+            };
+        }
+        Some(required)
     }
 }
 

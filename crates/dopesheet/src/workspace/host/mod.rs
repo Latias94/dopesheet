@@ -197,7 +197,7 @@ impl MultiViewHost {
         self.reconcile_external_doc_edit()?;
         let id = SessionId::next();
         let mut session = TimelineSession::new(id, viewport);
-        session.profile = profile;
+        session.set_interaction_profile(profile);
         session.follow_active_preview = true;
         session.playback = self.playback;
         session.sync_document(&mut self.doc)?;

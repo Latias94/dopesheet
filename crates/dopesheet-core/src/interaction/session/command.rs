@@ -97,7 +97,15 @@ impl TimelineSession {
                     return Ok(());
                 }
                 let request = if cmd == CopySelection {
-                    if self.selection.is_empty() {
+                    if !self.selection.keys.iter().any(|&(track, id)| {
+                        crate::interaction::geometry::key_tick(
+                            doc,
+                            track,
+                            id,
+                            super::ReadView::Committed,
+                        )
+                        .is_some()
+                    }) {
                         return Ok(());
                     }
                     ClipboardCommand::Copy
@@ -107,7 +115,13 @@ impl TimelineSession {
                     }
                     ClipboardCommand::PasteAtPlayhead
                 };
-                outcome.pending_action = Some(PendingAction::Clipboard(request));
+                outcome.pending_action = Some(PendingAction::Clipboard {
+                    command: request,
+                    stamp: doc.stamp(),
+                    session: self.id(),
+                    at_tick: self.playback.playhead.floor_tick(),
+                    collision_policy: self.key_collision_policy,
+                });
             }
             DuplicateSelection => {
                 if !self.capabilities.contains(Caps::KEY_EDIT | Caps::CLIPBOARD) {
@@ -125,6 +139,7 @@ impl TimelineSession {
                     ops::plan_duplicate_keys(doc, &selected, offset, self.key_collision_policy)?
                         .into_inner()
                         .map(|delta| PendingAction::Timeline {
+                            required_capabilities: Caps::KEY_EDIT | Caps::CLIPBOARD,
                             plan: timeline_plan(delta),
                             kind: CommitKind::Inserted,
                             label: "Duplicate keys",
@@ -158,6 +173,7 @@ impl TimelineSession {
                             plan,
                             kind: CommitKind::Edited,
                             label: "Split clips",
+                            required_capabilities: Caps::CLIP_EDIT,
                         });
             }
             ZoomIn | ZoomOut => {
@@ -184,6 +200,8 @@ impl TimelineSession {
                 outcome.pending_action =
                     self.nudge_plan(doc, cmd == NudgeRight)?
                         .map(|plan| PendingAction::Timeline {
+                            required_capabilities: Caps::required_for_delta(doc, &plan.delta)
+                                .unwrap_or(Caps::full()),
                             plan,
                             kind: CommitKind::Moved,
                             label: "Nudge selection",
@@ -227,6 +245,8 @@ impl TimelineSession {
                 }
                 outcome.pending_action =
                     self.delete_plan(doc).map(|plan| PendingAction::Timeline {
+                        required_capabilities: Caps::required_for_delta(doc, &plan.delta)
+                            .unwrap_or(Caps::full()),
                         plan,
                         kind: CommitKind::Deleted,
                         label: "Delete selection",
@@ -308,9 +328,13 @@ impl TimelineSession {
                 TrackKind::Marker(m) if mask.contains(MarqueeTargetMask::MARKERS) => {
                     selected.markers.extend_from_slice(m.markers());
                 }
-                _ if mask.contains(MarqueeTargetMask::KEYS) => selected
-                    .keys
-                    .extend(geometry.keys(track, entry).iter().map(|k| (track, k.id))),
+                _ if mask.contains(MarqueeTargetMask::KEYS) => selected.keys.extend(
+                    geometry
+                        .keys(track, entry)
+                        .iter()
+                        .filter(|k| k.id != super::EPHEMERAL_KEY)
+                        .map(|k| (track, k.id)),
+                ),
                 _ => {}
             }
         }
@@ -362,8 +386,15 @@ impl TimelineSession {
             EditDelta::new(doc, Vec::new())
         };
         if self.capabilities.contains(Caps::MARKER_EDIT) {
+            let rows = self.indexed_rows(doc).ok();
             for &id in &self.selection.markers {
-                let Some(track) = doc.marker_owner(id).filter(|&t| editable(doc, t)) else {
+                let Some(track) = doc.marker_owner(id).filter(|&t| {
+                    editable(doc, t)
+                        && rows.as_ref().map_or_else(
+                            || self.geometry(doc).rows().any(|(visible, _)| visible == t),
+                            |rows| rows.expanded.row_of_track(t).is_some(),
+                        )
+                }) else {
                     continue;
                 };
                 let mut marker = doc

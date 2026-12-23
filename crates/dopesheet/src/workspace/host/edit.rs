@@ -13,10 +13,10 @@ impl MultiViewHost {
         origin: Option<SessionId>,
         receipts: &[ApplyReceipt],
     ) -> Result<()> {
-        self.observe_preview();
         if receipts.is_empty() {
             return Ok(());
         }
+        self.observe_preview();
         let mut restored = Vec::new();
         for (&id, pane) in &mut self.panes {
             if pane
@@ -190,7 +190,11 @@ impl MultiViewHost {
         self.history.break_coalescing();
     }
 
-    fn require_capabilities(&self, id: SessionId, required: EditCapabilities) -> Result<()> {
+    pub(super) fn require_capabilities(
+        &self,
+        id: SessionId,
+        required: EditCapabilities,
+    ) -> Result<()> {
         let session = self.pane(id).ok_or(MISSING_PANE)?.session();
         if !session.edit_capabilities().contains(required) {
             return Err(CoreError::EditRejected("missing edit capability"));
@@ -294,6 +298,7 @@ impl MultiViewHost {
         position: usize,
     ) -> Result<Option<ApplyReceipt>> {
         self.doc.validate_stamp(stamp.doc)?;
+        self.reconcile_external_doc_edit()?;
         let undo = position < self.history.current_position();
         // Entries are one-based. The summary describes the final replayed edit.
         let index = if undo { position + 1 } else { position };
