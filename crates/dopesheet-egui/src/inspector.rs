@@ -1,6 +1,7 @@
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditCapabilities as Caps, plan_update_clip, plan_update_curve_key};
-use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use dopesheet::interaction::EditCapabilities as Caps;
+use dopesheet::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use dopesheet::{ClipFieldEdit, CoalesceKey, KeyFieldEdit, MarkerFieldEdit, MarkerId};
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
 
@@ -12,6 +13,7 @@ use dopesheet::TimelineEditor;
 enum SelectedItem {
     Key(TrackId, KeyId),
     Clip(TrackId, ClipId),
+    Marker(TrackId, MarkerId),
 }
 
 impl SelectedItem {
@@ -19,17 +21,22 @@ impl SelectedItem {
         match self {
             Self::Key(..) => Caps::KEY_EDIT,
             Self::Clip(..) => Caps::CLIP_EDIT,
+            Self::Marker(..) => Caps::MARKER_EDIT,
         }
     }
 
     fn track(self) -> TrackId {
         match self {
-            Self::Key(track, _) | Self::Clip(track, _) => track,
+            Self::Key(track, _) | Self::Clip(track, _) | Self::Marker(track, _) => track,
         }
     }
 
     fn from_selection(target: &TimelineEditor<'_>) -> Option<Self> {
         let selection = &target.session().selection;
+        if let Some(id) = selection.primary_marker() {
+            return (selection.len() == 1)
+                .then_some(Self::Marker(target.doc().marker_owner(id)?, id));
+        }
         match (selection.keys.as_slice(), selection.clips.as_slice()) {
             ([(track, key)], []) => target
                 .doc()
@@ -48,6 +55,7 @@ impl SelectedItem {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Field {
+    Label,
     KeyTime,
     Value,
     Start,
@@ -61,6 +69,7 @@ enum Field {
 impl Field {
     const fn label(self) -> &'static str {
         match self {
+            Self::Label => "Label",
             Self::KeyTime => "Time",
             Self::Value => "Value",
             Self::Start => "Start",
@@ -72,33 +81,42 @@ impl Field {
         }
     }
 
-    fn value(self, doc: &TimelineDoc, item: SelectedItem) -> Result<Number> {
+    fn value(self, doc: &TimelineDoc, item: SelectedItem) -> Result<FieldValue> {
         match item {
+            SelectedItem::Marker(_, id) => {
+                let marker = doc.marker(id).ok_or(CoreError::InvalidHandle("marker"))?;
+                match self {
+                    Self::Start => Ok(FieldValue::Ticks(marker.range.start())),
+                    Self::Duration => Ok(FieldValue::Ticks(marker.range.duration())),
+                    Self::Label => Ok(FieldValue::Label(marker.label.clone())),
+                    _ => Err(CoreError::EditRejected("invalid marker field")),
+                }
+            }
             SelectedItem::Key(track, id) => {
                 let key = doc
                     .curve_track(track)?
                     .key(id)
                     .ok_or(CoreError::InvalidHandle("key"))?;
                 match self {
-                    Self::KeyTime => Ok(Number::Ticks(key.tick)),
-                    Self::Value => Ok(Number::Scalar(key.value)),
+                    Self::KeyTime => Ok(FieldValue::Ticks(key.tick)),
+                    Self::Value => Ok(FieldValue::Scalar(key.value)),
                     _ => Err(CoreError::EditRejected("invalid key field")),
                 }
             }
             SelectedItem::Clip(_, id) => {
                 let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
                 match self {
-                    Self::Start => Ok(Number::Ticks(clip.start)),
-                    Self::Duration => Ok(Number::Ticks(clip.duration)),
-                    Self::SourceIn => Ok(Number::Ticks(clip.source_in)),
-                    Self::FadeIn => Ok(Number::Ticks(
+                    Self::Start => Ok(FieldValue::Ticks(clip.start)),
+                    Self::Duration => Ok(FieldValue::Ticks(clip.duration)),
+                    Self::SourceIn => Ok(FieldValue::Ticks(clip.source_in)),
+                    Self::FadeIn => Ok(FieldValue::Ticks(
                         clip.fades.incoming.map_or(Tick::ZERO, |fade| fade.duration),
                     )),
-                    Self::FadeOut => Ok(Number::Ticks(
+                    Self::FadeOut => Ok(FieldValue::Ticks(
                         clip.fades.outgoing.map_or(Tick::ZERO, |fade| fade.duration),
                     )),
                     Self::Speed => match clip.time_warp {
-                        ClipTimeWarp::Linear(speed) => Ok(Number::Scalar(speed)),
+                        ClipTimeWarp::Linear(speed) => Ok(FieldValue::Scalar(speed)),
                         ClipTimeWarp::Curve(_) => Err(CoreError::EditRejected(
                             "convert curve warp explicitly before editing speed",
                         )),
@@ -108,75 +126,34 @@ impl Field {
             }
         }
     }
-
-    fn operation(
-        self,
-        doc: &TimelineDoc,
-        item: SelectedItem,
-        value: Number,
-    ) -> Result<dopesheet::transaction::EditOutcome> {
-        match item {
-            SelectedItem::Key(track, id) => {
-                let mut key = doc
-                    .curve_track(track)?
-                    .key(id)
-                    .ok_or(CoreError::InvalidHandle("key"))?;
-                match (self, value) {
-                    (Self::KeyTime, Number::Ticks(tick)) => key.tick = tick,
-                    (Self::Value, Number::Scalar(value)) => key.value = value,
-                    _ => return Err(CoreError::EditRejected("invalid key field")),
-                }
-                plan_update_curve_key(doc, track, id, key)
-            }
-            SelectedItem::Clip(_, id) => {
-                let mut clip = doc
-                    .clip(id)
-                    .ok_or(CoreError::InvalidHandle("clip"))?
-                    .clone();
-                match (self, value) {
-                    (Self::Start, Number::Ticks(value)) => clip.start = value,
-                    (Self::Duration, Number::Ticks(value)) => clip.duration = value,
-                    (Self::SourceIn, Number::Ticks(value)) => clip.source_in = value,
-                    (Self::FadeIn, Number::Ticks(value)) => clip.set_fade_duration(true, value)?,
-                    (Self::FadeOut, Number::Ticks(value)) => {
-                        clip.set_fade_duration(false, value)?;
-                    }
-                    (Self::Speed, Number::Scalar(value))
-                        if matches!(clip.time_warp, ClipTimeWarp::Linear(_)) =>
-                    {
-                        clip.time_warp = ClipTimeWarp::Linear(value);
-                    }
-                    _ => return Err(CoreError::EditRejected("invalid clip field")),
-                }
-                plan_update_clip(doc, id, clip)
-            }
-        }
-    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Number {
+#[derive(Debug, PartialEq)]
+enum FieldValue {
+    Label(String),
     Ticks(Tick),
     Scalar(f64),
 }
 
-impl Number {
+impl FieldValue {
     fn text(self) -> String {
         match self {
+            Self::Label(label) => label,
             Self::Ticks(tick) => tick.0.to_string(),
             Self::Scalar(value) => value.to_string(),
         }
     }
 
-    fn parse(self, text: &str) -> Result<Self> {
-        let text = text.trim();
+    fn parse(&self, text: &str) -> Result<Self> {
+        let trimmed = text.trim();
         let error = CoreError::NonFiniteOrOutOfDomain("inspector numeric field");
         match self {
-            Self::Ticks(_) => text
+            Self::Label(_) => Ok(Self::Label(text.to_owned())),
+            Self::Ticks(_) => trimmed
                 .parse::<i64>()
                 .map(|value| Self::Ticks(Tick(value)))
                 .map_err(|_| error),
-            Self::Scalar(_) => text
+            Self::Scalar(_) => trimmed
                 .parse::<f64>()
                 .ok()
                 .filter(|value| value.is_finite())
@@ -195,12 +172,13 @@ struct FieldDraft {
     text: String,
 }
 
-/// A field-diff inspector for one selected scalar knot or clip.
+/// A field-diff inspector for one selected scalar knot, clip or marker.
 /// Integer time fields edit canonical ticks. Numeric input is committed once when the
 /// field loses focus or Enter is pressed, and Escape discards the current draft.
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     draft: Option<FieldDraft>,
+    dragging: bool,
 }
 
 impl TimelineInspector {
@@ -232,6 +210,14 @@ impl TimelineInspector {
 
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
         let item = SelectedItem::from_selection(target);
+        if self.dragging
+            && (!ui.input(|i| i.focused && i.pointer.primary_down())
+                || !matches!(item, Some(SelectedItem::Clip(..))))
+        {
+            target.break_history_coalescing();
+            self.dragging = false;
+        }
+        let mut dragging = false;
         let mut changed = false;
         if let Some(draft) = &self.draft {
             if !target.edit_capabilities().contains(draft.item.capability())
@@ -247,7 +233,7 @@ impl TimelineInspector {
         }
         ui.heading("Inspector");
         let Some(item) = item else {
-            ui.label("Select a scalar key or clip.");
+            ui.label("Select a scalar key, clip or marker.");
             return Ok(changed);
         };
         if let Some(entry) = target.doc().track(item.track()) {
@@ -263,6 +249,7 @@ impl TimelineInspector {
         ui.weak(match item {
             SelectedItem::Key(_, _) => "Keyframe · Time in ticks",
             SelectedItem::Clip(_, _) => "Clip · Times in ticks",
+            SelectedItem::Marker(..) => "Marker · Times in ticks",
         });
         let locked = !target.edit_capabilities().contains(item.capability())
             || target.doc().locking_track(item.track())?.is_some();
@@ -274,6 +261,7 @@ impl TimelineInspector {
         let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
         let fields: &[Field] = match item {
             SelectedItem::Key(_, _) => &[Field::KeyTime, Field::Value],
+            SelectedItem::Marker(..) => &[Field::Label, Field::Start, Field::Duration],
             SelectedItem::Clip(_, _) => &[
                 Field::Start,
                 Field::Duration,
@@ -299,7 +287,7 @@ impl TimelineInspector {
                             for &field in fields {
                                 edited |= self.field(ui, target, item, field, width)?;
                             }
-                            if let SelectedItem::Clip(track, id) = item {
+                            if let SelectedItem::Clip(_, id) = item {
                                 let clip = target
                                     .doc()
                                     .clip(id)
@@ -307,21 +295,29 @@ impl TimelineInspector {
                                 let mut fades = clip.fades;
                                 let mut mode = clip.loop_mode;
                                 let warp = clip.time_warp;
-                                let before = fades;
-                                for (label, slot) in [
-                                    ("In curve", &mut fades.incoming),
-                                    ("Out curve", &mut fades.outgoing),
+                                for (incoming, label, slot) in [
+                                    (true, "In curve", &mut fades.incoming),
+                                    (false, "Out curve", &mut fades.outgoing),
                                 ] {
                                     if let Some(fade) = slot {
-                                        fade_fields(ui, label, fade, width);
+                                        let before = *fade;
+                                        let mut active = None;
+                                        fade_fields(ui, label, fade, width, &mut active);
+                                        if before != *fade {
+                                            self.commit(target)?;
+                                            edited |= target
+                                                .apply_clip_field_edit(
+                                                    id,
+                                                    ClipFieldEdit::FadeEnvelope {
+                                                        incoming,
+                                                        envelope: Some(*fade),
+                                                    },
+                                                    active,
+                                                )?
+                                                .is_some();
+                                        }
+                                        dragging |= active.is_some();
                                     }
-                                }
-                                if before != fades {
-                                    self.commit(target)?;
-                                    replace_clip(target, track, id, "Edit fade", |clip| {
-                                        clip.fades = fades;
-                                    })?;
-                                    edited = true;
                                 }
                                 ui.label("Loop mode");
                                 ComboBox::from_id_salt("loop-mode")
@@ -349,10 +345,13 @@ impl TimelineInspector {
                                         .loop_mode
                                 {
                                     self.commit(target)?;
-                                    replace_clip(target, track, id, "Set clip loop", |clip| {
-                                        clip.loop_mode = mode;
-                                    })?;
-                                    edited = true;
+                                    edited |= target
+                                        .apply_clip_field_edit(
+                                            id,
+                                            ClipFieldEdit::LoopMode(mode),
+                                            None,
+                                        )?
+                                        .is_some();
                                 }
                                 match warp {
                                     ClipTimeWarp::Linear(_) => {
@@ -375,7 +374,7 @@ impl TimelineInspector {
                             Ok(())
                         })
                         .inner?;
-                    if let SelectedItem::Clip(track, id) = item {
+                    if let SelectedItem::Clip(_, id) = item {
                         let clip = target
                             .doc()
                             .clip(id)
@@ -389,10 +388,9 @@ impl TimelineInspector {
                                 .clicked()
                         {
                             self.commit(target)?;
-                            replace_clip(target, track, id, "Convert clip warp", |clip| {
-                                clip.time_warp = ClipTimeWarp::Linear(1.0);
-                            })?;
-                            edited = true;
+                            edited |= target
+                                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
+                                .is_some();
                         }
                     }
                     Ok(edited)
@@ -400,6 +398,10 @@ impl TimelineInspector {
                 .inner
             })
             .inner?;
+        if self.dragging && !dragging {
+            target.break_history_coalescing();
+        }
+        self.dragging = dragging;
         Ok(changed || edited)
     }
 
@@ -463,8 +465,39 @@ impl TimelineInspector {
         if before == value {
             return Ok(false);
         }
-        let op = draft.field.operation(doc, draft.item, value)?;
-        Ok(target.apply_outcome(op, draft.field.label())?.is_some())
+        let coalesce = Some(CoalesceKey(draft.id.value()));
+        let receipt = match (draft.item, draft.field, value) {
+            (SelectedItem::Key(track, id), Field::KeyTime, FieldValue::Ticks(v)) => {
+                target.apply_key_field_edit(track, id, KeyFieldEdit::Tick(v), coalesce)
+            }
+            (SelectedItem::Key(track, id), Field::Value, FieldValue::Scalar(v)) => {
+                target.apply_key_field_edit(track, id, KeyFieldEdit::Value(v), coalesce)
+            }
+            (SelectedItem::Marker(_, id), field, value) => {
+                let edit = match (field, value) {
+                    (Field::Label, FieldValue::Label(v)) => MarkerFieldEdit::Label(v),
+                    (Field::Start, FieldValue::Ticks(v)) => MarkerFieldEdit::Start(v),
+                    (Field::Duration, FieldValue::Ticks(v)) => MarkerFieldEdit::Duration(v),
+                    _ => return Err(CoreError::EditRejected("invalid marker field")),
+                };
+                target.apply_marker_field_edit(id, edit, coalesce)
+            }
+            (SelectedItem::Clip(_, id), field, value) => {
+                let edit = match (field, value) {
+                    (Field::Start, FieldValue::Ticks(v)) => ClipFieldEdit::Start(v),
+                    (Field::Duration, FieldValue::Ticks(v)) => ClipFieldEdit::Duration(v),
+                    (Field::SourceIn, FieldValue::Ticks(v)) => ClipFieldEdit::SourceIn(v),
+                    (Field::FadeIn, FieldValue::Ticks(v)) => ClipFieldEdit::FadeIn(v),
+                    (Field::FadeOut, FieldValue::Ticks(v)) => ClipFieldEdit::FadeOut(v),
+                    (Field::Speed, FieldValue::Scalar(v)) => ClipFieldEdit::LinearSpeed(v),
+                    _ => return Err(CoreError::EditRejected("invalid clip field")),
+                };
+                target.apply_clip_field_edit(id, edit, coalesce)
+            }
+            _ => return Err(CoreError::EditRejected("invalid key field")),
+        };
+        target.break_history_coalescing();
+        Ok(receipt?.is_some())
     }
 }
 
@@ -476,26 +509,20 @@ fn loop_label(mode: ClipLoopMode) -> &'static str {
     }
 }
 
-fn replace_clip(
-    target: &mut TimelineEditor<'_>,
-    track: TrackId,
-    id: ClipId,
+fn fade_fields(
+    ui: &mut Ui,
     label: &str,
-    update: impl FnOnce(&mut Clip),
-) -> Result<()> {
-    target.doc().ensure_track_editable(track)?;
-    let mut clip = target
-        .doc()
-        .clip(id)
-        .ok_or(CoreError::InvalidHandle("clip"))?
-        .clone();
-    update(&mut clip);
-    target.apply_outcome(plan_update_clip(target.doc(), id, clip)?, label)?;
-    Ok(())
-}
-
-fn fade_fields(ui: &mut Ui, label: &str, fade: &mut dopesheet::FadeEnvelope, width: f32) {
+    fade: &mut dopesheet::FadeEnvelope,
+    width: f32,
+    active: &mut Option<CoalesceKey>,
+) {
     use dopesheet::FadeCurve::{CubicBezier, Exponential, Linear, SmoothStep};
+    let mut track_drag = |response: egui::Response| {
+        if response.dragged() {
+            *active = Some(CoalesceKey(response.id.value()));
+        }
+    };
+
     let name = match fade.curve {
         Linear => "Linear",
         SmoothStep => "SmoothStep",
@@ -528,23 +555,25 @@ fn fade_fields(ui: &mut Ui, label: &str, fade: &mut dopesheet::FadeEnvelope, wid
         });
     ui.end_row();
     ui.label("Start tick");
-    ui.add(egui::DragValue::new(&mut fade.start.0).speed(1.));
+    track_drag(ui.add(egui::DragValue::new(&mut fade.start.0).speed(1.)));
     ui.end_row();
     match &mut fade.curve {
         CubicBezier { x1, y1, x2, y2 } => {
             for (axis, value) in [("X1", x1), ("Y1", y1), ("X2", x2), ("Y2", y2)] {
                 ui.label(axis);
-                ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0));
+                track_drag(ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=1.0)));
                 ui.end_row();
             }
         }
         Exponential { exponent } => {
             ui.label("Exponent");
-            ui.add(
-                egui::DragValue::new(exponent)
-                    .speed(0.01)
-                    .range(f64::MIN_POSITIVE..=f64::MAX)
-                    .clamp_existing_to_range(false),
+            track_drag(
+                ui.add(
+                    egui::DragValue::new(exponent)
+                        .speed(0.01)
+                        .range(f64::MIN_POSITIVE..=f64::MAX)
+                        .clamp_existing_to_range(false),
+                ),
             );
             ui.end_row();
         }

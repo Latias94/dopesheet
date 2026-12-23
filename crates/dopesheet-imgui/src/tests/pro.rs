@@ -21,6 +21,7 @@ use crate::{
 
 struct Headless {
     context: Context,
+    size: [f32; 2],
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -44,6 +45,7 @@ impl Headless {
         Self {
             context,
             _guard: guard,
+            size: Self::SIZE,
         }
     }
 
@@ -51,7 +53,7 @@ impl Headless {
         let ui = self.context.frame();
         ui.window("Headless Studio")
             .position([0.0, 0.0], Condition::Always)
-            .size(Self::SIZE, Condition::Always)
+            .size(self.size, Condition::Always)
             .flags(WindowFlags::NO_DECORATION | WindowFlags::NO_SCROLLBAR)
             .build(|| draw(ui));
         assert!(self.context.render_legacy().draw_data().total_vtx_count() > 0);
@@ -308,7 +310,7 @@ fn inspector_field_edits_preserve_raw_ticks_tangents_and_curve_warp() {
             id,
             ClipFieldEdit::FadeEnvelope {
                 incoming: true,
-                envelope: phase
+                envelope: Some(phase)
             }
         )
         .unwrap()
@@ -466,7 +468,7 @@ fn linked_outliner_click_and_profile_scaled_wheel() {
 }
 
 #[test]
-fn outliner_move_buttons_and_drag_reorder_siblings_with_undo_redo() {
+fn outliner_context_menu_and_drag_reorder_siblings_with_undo_redo() {
     let (mut ws, group, a, _, _) = authored_keys();
     let b = ws
         .doc_mut()
@@ -502,8 +504,22 @@ fn outliner_move_buttons_and_drag_reorder_siblings_with_undo_redo() {
             .collect::<Vec<_>>()
     };
     assert_eq!(proj_order(&mut ws), [group, a, b, c]);
-    let move_down = config.track_header_width - 101.0 + 4.0 * 19.0 + 8.5;
-    imgui.mouse([origin[0] + move_down, y(&ws, a)]);
+    let name = [origin[0] + 61.0, y(&ws, a)];
+    imgui.mouse(name);
+    for down in [true, false] {
+        imgui.button(MouseButton::Right, down);
+        imgui.frame(|ui| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        });
+    }
+    // Allow the context menu to size itself before selecting its second entry.
+    let mut second = name;
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        second[0] += 30.0;
+        second[1] += 8.0 + ui.text_line_height_with_spacing() * 1.5;
+    });
+    imgui.mouse(second);
     for down in [true, false] {
         imgui.button(MouseButton::Left, down);
         imgui.frame(|ui| {
@@ -1276,4 +1292,355 @@ fn history_panel_iterates_undo_and_redo_without_allocating() {
         assert_eq!(items.next(), None);
     });
     assert_eq!(allocations.bytes_total, 0);
+}
+
+#[test]
+fn split_and_header_resize_are_anchored_and_exclusive() {
+    use dopesheet::view::{ViewMode, YAxisMode};
+    let (mut ws, ..) = authored_keys();
+    ws.set_view_mode(ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    })
+    .unwrap();
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut imgui = Headless::new();
+    let mut origin = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        origin = outliner_origin(ui, &ws.session().viewport);
+    });
+    let split = origin[1] + ws.session().viewport.pane_y_ranges().graph.unwrap().0;
+    let header = origin[0] + config.track_header_width;
+    for (start, end) in [
+        ([header + 90.0, split + 3.0], [header + 90.0, split + 43.0]),
+        ([header - 3.0, split], [header + 42.0, split]),
+    ] {
+        for (point, button) in [(start, Some(true)), (end, None), (end, Some(false))] {
+            imgui.mouse(point);
+            if let Some(down) = button {
+                imgui.button(MouseButton::Left, down);
+            }
+            imgui.frame(|ui| {
+                let out = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+                assert!(out.captured_button.is_none());
+                assert!(!out.changes.document_changed && !out.changes.selection_changed);
+            });
+        }
+    }
+    let view = ws.session().viewport;
+    assert!((view.pane_y_ranges().graph.unwrap().0 + origin[1] - split - 40.0).abs() < 0.01);
+    assert!((view.layout.header_width_px - config.track_header_width - 45.0).abs() < 0.01);
+}
+
+fn mixed_rows() -> (
+    DopesheetWorkspace,
+    TrackId,
+    KeyId,
+    ClipId,
+    dopesheet::MarkerId,
+) {
+    use dopesheet::model::{Marker, MarkerTrack};
+    use dopesheet::view::{RowHeightPolicy, TrackKindHeights};
+    let mut doc = TimelineDoc::new(DocId(902));
+    let mut curve = CurveTrack::default();
+    let key = curve
+        .insert_key(CurveKey::new(Tick(300), 1.0, KeyTangent::default()))
+        .unwrap();
+    let clips = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let markers = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    for (id, name) in [
+        (clips, "X".repeat(120)),
+        (track, "角色主骨骼_右手腕_旋转X".to_owned()),
+    ] {
+        doc.set_track_properties(
+            id,
+            TrackProperties {
+                name,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let range = TickRange::try_new(Tick(100), Tick(100)).unwrap();
+    let clip = doc
+        .add_clip(
+            clips,
+            Clip::new(range, Tick::ZERO, FrameRate::FPS_24, PayloadId(1)).unwrap(),
+        )
+        .unwrap();
+    let marker = doc
+        .add_marker(markers, Marker::new(range, PayloadId(2), "Cue".to_owned()))
+        .unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            time_spanned: 1000.0,
+            canvas_px: (800.0, 500.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ws.set_row_height_policy(
+        RowHeightPolicy::ByKind(TrackKindHeights {
+            clip: 48.0,
+            marker: 36.0,
+            ..TrackKindHeights::uniform(24.0)
+        }),
+        None,
+    )
+    .unwrap();
+    (ws, track, key, clip, marker)
+}
+
+#[test]
+fn by_kind_stripes_and_key_hits_follow_projected_rows() {
+    let (mut ws, track, key, ..) = mixed_rows();
+    let snapshot = ws.rebuild_snapshot().unwrap();
+    let theme = crate::TimelineTheme::default();
+    let rows = &snapshot.visible_rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(theme.row_color(rows[0]), theme.row);
+    assert_eq!(theme.row_color(rows[1]), theme.alternate_row);
+    assert_eq!(theme.row_color(rows[2]), theme.row);
+    let x = snapshot
+        .dopesheet_keys
+        .iter()
+        .find(|k| k.track_id == track)
+        .unwrap()
+        .x_px;
+    let y = rows[1].row_y_px + rows[1].height_px * 0.5;
+    assert!(
+        matches!(ws.hit_test_point((x,y)).unwrap(), Some(HitTarget::Key {track:id,keys}) if id == track && keys.primary == key)
+    );
+}
+
+#[test]
+fn inspector_scrubs_restore_all_three_original_fields_in_three_undos() {
+    use crate::{ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit};
+    use dopesheet::CoalesceKey;
+    let (mut ws, track, key, clip, marker) = mixed_rows();
+    let mut target = ws.editor();
+    let coalesce = Some(CoalesceKey(902));
+    for step in 2..=5 {
+        target
+            .apply_key_field_edit(track, key, KeyFieldEdit::Value(f64::from(step)), coalesce)
+            .unwrap();
+    }
+    target.break_history_coalescing();
+    for step in 101..=105 {
+        target
+            .apply_clip_field_edit(clip, ClipFieldEdit::Start(Tick(step)), coalesce)
+            .unwrap();
+    }
+    target.break_history_coalescing();
+    for step in 101..=105 {
+        target
+            .apply_marker_field_edit(marker, MarkerFieldEdit::Start(Tick(step)), coalesce)
+            .unwrap();
+    }
+    target.break_history_coalescing();
+    assert_eq!(ws.history().undo_len(), 3);
+    assert_eq!(ws.doc().marker(marker).unwrap().range.start(), Tick(105));
+    ws.undo().unwrap().unwrap();
+    assert_eq!(ws.doc().marker(marker).unwrap().range.start(), Tick(100));
+    assert_eq!(ws.doc().clip(clip).unwrap().start, Tick(105));
+    ws.undo().unwrap().unwrap();
+    assert_eq!(ws.doc().clip(clip).unwrap().start, Tick(100));
+    assert_eq!(
+        ws.doc()
+            .curve_track(track)
+            .unwrap()
+            .key(key)
+            .unwrap()
+            .value
+            .to_bits(),
+        5.0_f64.to_bits()
+    );
+    ws.undo().unwrap().unwrap();
+    assert_eq!(
+        ws.doc()
+            .curve_track(track)
+            .unwrap()
+            .key(key)
+            .unwrap()
+            .value
+            .to_bits(),
+        1.0_f64.to_bits()
+    );
+}
+
+#[test]
+fn narrow_presets_render_empty_long_and_cjk_rows() {
+    let mut imgui = Headless::new();
+    imgui.size = [420.0, 220.0];
+    for theme in [
+        crate::TimelineTheme::light_studio(),
+        crate::TimelineTheme::high_contrast(),
+    ] {
+        let config = TimelineWidgetConfig {
+            theme,
+            ..Default::default()
+        };
+        let mut widget = TimelineWidget::new();
+        let mut empty = DopesheetWorkspace::new(DocId(903), Viewport2D::default());
+        imgui.frame(|ui| {
+            widget.show(ui, "empty", &mut empty, &config).unwrap();
+        });
+        assert_eq!(empty.snapshot().visible_rows.as_slice(), []);
+        let (mut ws, ..) = mixed_rows();
+        imgui.frame(|ui| {
+            widget.show(ui, "narrow", &mut ws, &config).unwrap();
+        });
+        assert!(ws.session().viewport.canvas_px.0 > 200.0);
+        assert!(ws.snapshot().visible_rows.len() >= 2);
+    }
+}
+
+#[test]
+fn nice_axis_grid_vertices_land_at_the_projected_values() {
+    use dopesheet::view::{ViewMode, YAxisMode};
+    let (mut ws, ..) = mixed_rows();
+    ws.mutate_viewport(|v| {
+        v.mode = ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        };
+        v.value_min = -0.817;
+        v.value_max = 0.917;
+    })
+    .unwrap();
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig::default();
+    let ui = imgui.context.frame();
+    let mut origin = 0.0;
+    ui.window("Axis")
+        .size(Headless::SIZE, Condition::Always)
+        .build(|| {
+            TimelineWidget::new()
+                .show(ui, "timeline", &mut ws, &config)
+                .unwrap();
+            origin = outliner_origin(ui, &ws.session().viewport)[1];
+        });
+    let frame = imgui.context.render_legacy();
+    let axis = ws.snapshot().value_axis(&ws.session().viewport).unwrap();
+    let mut lines = 0;
+    for tick in axis.ticks_iter(56.0) {
+        let color = dear_imgui_rs::ImColor32::from(crate::theme::alpha(
+            config.theme.grid,
+            if tick.is_zero { 0.70 } else { 0.26 },
+        ))
+        .to_bits();
+        assert!(
+            frame.draw_data().draw_lists().any(|list| list
+                .vtx_buffer()
+                .iter()
+                .any(|v| v.col == color && (v.pos[1] - origin - tick.y_px).abs() < 1.5)),
+            "missing grid line at {tick:?}"
+        );
+        lines += 1;
+    }
+    assert!(lines >= 3);
+}
+
+#[test]
+fn marker_label_typing_coalesces_until_deactivation() {
+    let (mut ws, _, _, _, marker) = mixed_rows();
+    ws.session_mut().selection.markers.push(marker);
+    let mut imgui = Headless::new();
+    let mut inspector = TimelineInspector::new();
+    let mut point = [0.0; 2];
+    imgui.frame(|ui| {
+        let [x, y] = ui.cursor_screen_pos();
+        point = [
+            x + 80.0,
+            y + ui.text_line_height_with_spacing() + ui.frame_height() * 0.5,
+        ];
+        inspector.show(ui, "marker", &mut ws).unwrap();
+    });
+    imgui.mouse(point);
+    for down in [true, false] {
+        imgui.button(MouseButton::Left, down);
+        imgui.frame(|ui| {
+            inspector.show(ui, "marker", &mut ws).unwrap();
+        });
+    }
+    for ch in ['A', 'B', 'C'] {
+        imgui.context.io_mut().add_input_character(ch);
+        imgui.frame(|ui| {
+            inspector.show(ui, "marker", &mut ws).unwrap();
+        });
+    }
+    imgui.mouse([700.0, 300.0]);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        inspector.show(ui, "marker", &mut ws).unwrap();
+    });
+    assert_eq!(ws.doc().marker(marker).unwrap().label, "CueABC");
+    assert_eq!(ws.history().undo_len(), 1);
+    ws.undo().unwrap().unwrap();
+    assert_eq!(ws.doc().marker(marker).unwrap().label, "Cue");
+}
+
+#[test]
+fn peer_publication_releases_capture_exactly_once_without_input() {
+    use dopesheet::CaptureEffect;
+    use dopesheet::interaction::{PointerButton as Button, TimelineInput};
+    let mut doc = TimelineDoc::new(DocId(904));
+    let mut curve = CurveTrack::default();
+    let key = curve
+        .insert_key(CurveKey::new(Tick(300), 1.0, KeyTangent::default()))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let view = Viewport2D {
+        time_spanned: 1000.0,
+        canvas_px: (800.0, 500.0),
+        ..Default::default()
+    };
+    let pane = host.create_pane(view).unwrap();
+    let peer = host.create_pane(view).unwrap();
+    host.update_snapshot(pane).unwrap();
+    let point = host.pane(pane).unwrap().snapshot().dopesheet_keys[0];
+    let press = host
+        .dispatch_input(
+            pane,
+            TimelineInput::PointerDown {
+                button: Button::Primary,
+                pointer_px: (point.x_px, point.row_y_px),
+                modifiers: dopesheet::interaction::Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(press.capture, CaptureEffect::Acquire(Button::Primary));
+    host.apply_key_field_edit(peer, track, key, crate::KeyFieldEdit::Value(2.0), None)
+        .unwrap();
+    assert!(host.editor(pane).unwrap().captured_button().is_none());
+    let mut widget = TimelineWidget::new();
+    let mut imgui = Headless::new();
+    for expected in [
+        CaptureEffect::Release(Button::Primary),
+        CaptureEffect::NoChange,
+    ] {
+        imgui.frame(|ui| {
+            assert_eq!(
+                widget
+                    .show_pane(
+                        ui,
+                        "timeline",
+                        &mut host,
+                        pane,
+                        &TimelineWidgetConfig::default()
+                    )
+                    .unwrap()
+                    .capture,
+                expected
+            );
+        });
+    }
 }

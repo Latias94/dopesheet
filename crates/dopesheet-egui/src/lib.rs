@@ -26,6 +26,7 @@ mod inspector;
 mod theme;
 mod widget;
 pub use dopesheet::PlaybackIntervals;
+pub use dopesheet::{ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit};
 
 pub use context_menu::{ContextAction, ContextMenuState};
 pub use curve_field::{CurveField, CurveFieldConfig, CurvePreset};

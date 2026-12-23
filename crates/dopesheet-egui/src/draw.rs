@@ -120,12 +120,7 @@ pub(crate) fn render_timeline(
         };
         for &row in &snapshot.visible_rows {
             let y = row.row_y_px + row.height_px;
-            panel.fill(
-                [0.0, row.row_y_px],
-                [w, y],
-                theme.row_color(row, ruler, viewport.scroll_y_px),
-                0,
-            );
+            panel.fill([0.0, row.row_y_px], [w, y], theme.row_color(row), 0);
             panel.line([0.0, y], [w, y], alpha(theme.border, 0.55), 1.0);
         }
     }
@@ -147,16 +142,30 @@ pub(crate) fn render_timeline(
             painter: &pane,
             ..canvas
         };
-        graph.axis_grid(w, top, bottom, snapshot);
+        let axis = snapshot.value_axis(viewport).ok();
+        if let Some(axis) = axis {
+            graph.axis_grid(w, axis);
+        }
         graph.curves(snapshot);
         graph.graph_controls(snapshot);
-        graph.axis_labels(w, top, bottom, snapshot);
+        if let Some(axis) = axis {
+            graph.axis_labels(w, axis, snapshot);
+        }
         if panes.dopesheet.is_some() {
             graph.line([0.0, top], [w, top], theme.border, 1.0);
             graph.badge([9.0, top + 8.0], "GRAPH EDITOR");
         }
     }
     canvas.overlays(viewport, doc, snapshot);
+    if snapshot.visible_rows.is_empty() && doc.tracks().next().is_none() {
+        painter.text(
+            canvas.point([w * 0.5, ruler.midpoint(h)]),
+            Align2::CENTER_CENTER,
+            "No tracks in timeline",
+            FontId::proportional(13.0),
+            theme.muted_text,
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -492,16 +501,21 @@ impl Canvas<'_> {
             + 6.0;
         if left < right - 4.0 {
             let label_painter = painter.with_clip_rect(Rect::from_min_max(
-                pos2(left, rect.top()),
+                pos2(left - 4.0, rect.top()),
                 pos2(right, rect.bottom()),
             ));
-            label_painter.text(
-                pos2(left, rect.top() + 2.0),
-                Align2::LEFT_TOP,
-                label.as_str(),
+            let galley = label_painter.layout_no_wrap(
+                label.as_str().to_owned(),
                 FontId::proportional(11.0),
                 theme.text,
             );
+            let pos = pos2(left, rect.center().y - galley.size().y * 0.5);
+            label_painter.rect_filled(
+                Rect::from_min_size(pos, galley.size()).expand2(vec2(4.0, 1.0)),
+                5,
+                alpha(theme.canvas, 0.68),
+            );
+            label_painter.galley(pos, galley, theme.text);
         }
     }
 
@@ -623,20 +637,34 @@ impl Canvas<'_> {
         }
     }
 
-    fn axis_grid(self, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
-        for (_, fraction) in axis_ticks(snapshot, bottom - top) {
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
-            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.26), 1.0);
+    fn axis_grid(self, w: f32, axis: dopesheet::view::ValueAxis) {
+        let zero = axis.zero_y_px();
+        for tick in axis.ticks_iter(56.0) {
+            if !tick.is_zero || zero.is_none() {
+                self.line(
+                    [0.0, tick.y_px],
+                    [w, tick.y_px],
+                    alpha(self.theme.grid, 0.26),
+                    1.0,
+                );
+            }
         }
-        let axis = &snapshot.y_axis_info;
-        if axis.min_label < 0.0 && axis.max_label > 0.0 {
-            let fraction = -axis.min_label * 0.5 / (axis.max_label * 0.5 - axis.min_label * 0.5);
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
-            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.70), 1.1);
+        if let Some(y) = zero {
+            self.line(
+                [0.0, y as f32],
+                [w, y as f32],
+                alpha(self.theme.grid, 0.70),
+                1.1,
+            );
         }
     }
-
-    fn axis_labels(self, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
+    fn axis_labels(
+        self,
+        w: f32,
+        values: dopesheet::view::ValueAxis,
+        snapshot: &TimelineViewSnapshot,
+    ) {
+        let (top, bottom) = (values.top_px() as f32, values.bottom_px() as f32);
         let mut label = StackLabel::<64>::new();
         let axis = &snapshot.y_axis_info;
         if axis.effective_mode == YAxisMode::Normalized {
@@ -659,12 +687,12 @@ impl Canvas<'_> {
                 label.as_str(),
             );
         }
-        for (value, fraction) in axis_ticks(snapshot, bottom - top) {
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
+        for tick in values.ticks_iter(56.0) {
+            let y = tick.y_px;
             if y < top + 31.0 || y > bottom - 8.0 {
                 continue;
             }
-            format_axis_value(value, None, &mut label);
+            format_axis_value(tick.value, None, &mut label);
             let galley = self.painter.layout_no_wrap(
                 label.as_str().to_owned(),
                 FontId::monospace(11.0),
@@ -688,11 +716,9 @@ impl Canvas<'_> {
             self.theme.muted_text,
         );
         let p = self.point(p);
-        self.painter.rect_filled(
-            Rect::from_min_size(p, galley.size() + vec2(12.0, 6.0)),
-            4,
-            self.theme.header,
-        );
+        let rect = Rect::from_min_size(p, galley.size() + vec2(12.0, 6.0));
+        self.painter.rect_filled(rect, 4, self.theme.header);
+        self.outline(rect, self.theme.border, 4);
         self.painter
             .galley(p + vec2(6.0, 3.0), galley, self.theme.muted_text);
     }
@@ -828,16 +854,6 @@ fn diamond(center: Pos2, radius: f32) -> [Pos2; 4] {
     ]
 }
 
-fn axis_ticks(snapshot: &TimelineViewSnapshot, height: f32) -> impl Iterator<Item = (f64, f64)> {
-    let axis = &snapshot.y_axis_info;
-    let (min, max) = (axis.min_label, axis.max_label);
-    let count = (height / 96.0).round().clamp(1.0, 5.0) as u32 * 2;
-    (0..=count).map(move |i| {
-        let fraction = f64::from(i) / f64::from(count);
-        (min * (1.0 - fraction) + max * fraction, fraction)
-    })
-}
-
 pub(crate) fn header_rect(canvas: Rect, viewport: &Viewport2D) -> Rect {
     Rect::from_min_max(
         pos2(
@@ -875,8 +891,8 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
     let flags = (header.width() >= 144.0).then(|| {
         std::array::from_fn(|index| {
             Rect::from_center_size(
-                pos2(header.right() - 49.0 + index as f32 * 18.0, rect.center().y),
-                vec2(16.0, row.height_px.min(20.0)),
+                pos2(header.right() - 65.0 + index as f32 * 24.0, rect.center().y),
+                vec2(22.0, row.height_px.clamp(20.0, 24.0)),
             )
         })
     });
@@ -884,7 +900,7 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
     let left =
         (header.left() + 8.0 + row.depth as f32 * 12.0).min((right - 28.0).max(header.left()));
     let collapse = (row.kind == VisibleTrackKind::Group)
-        .then(|| Rect::from_min_size(pos2(left, rect.top()), vec2(14.0, rect.height())));
+        .then(|| Rect::from_min_size(pos2(left - 4.0, rect.top()), vec2(22.0, rect.height())));
     let name_left = collapse.map_or(left, |rect| rect.right());
     HeaderRowLayout {
         row: rect,
@@ -930,7 +946,7 @@ pub(crate) fn render_headers(
             for (index, label) in ["M", "S", "L"].into_iter().enumerate() {
                 painter.text(
                     pos2(
-                        header.right() - 49.0 + index as f32 * 18.0,
+                        header.right() - 65.0 + index as f32 * 24.0,
                         title_bar.center().y,
                     ),
                     Align2::CENTER_CENTER,
@@ -942,22 +958,34 @@ pub(crate) fn render_headers(
         }
     }
     let rows_painter = painter.with_clip_rect(header_rows_clip(header, viewport));
+    let (pointer, pressed) = painter
+        .ctx()
+        .input(|i| (i.pointer.hover_pos(), i.pointer.primary_down()));
+    let feedback = |rect: Rect, enabled: bool| {
+        let hovered =
+            pointer.is_some_and(|p| rect.contains(p) && rows_painter.clip_rect().contains(p));
+        if enabled || hovered {
+            let fill = if hovered {
+                alpha(theme.snap, if pressed { 0.35 } else { 0.16 })
+            } else {
+                theme.selected_row
+            };
+            rows_painter.rect_filled(rect.shrink(1.0), 6, fill);
+        }
+    };
     for &row in rows {
         let Some(entry) = doc.track(row.track_id) else {
             continue;
         };
         let layout = header_row_layout(header, row);
-        rows_painter.rect_filled(
-            layout.row,
-            0,
-            theme.row_color(row, ruler, viewport.scroll_y_px),
-        );
+        rows_painter.rect_filled(layout.row, 0, theme.row_color(row));
         rows_painter.line_segment(
             [layout.row.left_bottom(), layout.row.right_bottom()],
             Stroke::new(1.0_f32, alpha(theme.border, 0.55)),
         );
         let center = layout.row.center().y;
         if let Some(rect) = layout.collapse {
+            feedback(rect, false);
             let p = rect.center();
             let points = if row.collapsed {
                 [
@@ -1042,9 +1070,7 @@ pub(crate) fn render_headers(
                 .zip(["M", "S", "L"])
                 .zip([row.muted, row.solo, row.locked])
             {
-                if enabled {
-                    rows_painter.rect_filled(rect, 3, theme.selected_row);
-                }
+                feedback(rect, enabled);
                 rows_painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,

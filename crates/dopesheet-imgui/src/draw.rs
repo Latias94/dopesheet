@@ -99,7 +99,7 @@ impl Canvas<'_, '_> {
             .build();
     }
 
-    fn outline(self, min: [f32; 2], max: [f32; 2], color: Color, radius: f32) {
+    pub(crate) fn outline(self, min: [f32; 2], max: [f32; 2], color: Color, radius: f32) {
         self.draw
             .add_rect(self.point(min), self.point(max), color)
             .rounding(radius)
@@ -144,12 +144,7 @@ impl Canvas<'_, '_> {
                 self.draw
                     .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
             for row in &snapshot.visible_rows {
-                let color = self.theme.row_color(
-                    *row,
-                    viewport.layout.row_height_px,
-                    ruler,
-                    viewport.scroll_y_px,
-                );
+                let color = self.theme.row_color(*row);
                 self.fill(
                     [0.0, row.row_y_px],
                     [w, row.row_y_px + row.height_px],
@@ -178,16 +173,30 @@ impl Canvas<'_, '_> {
             let _pane =
                 self.draw
                     .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-            self.axis_grid(w, top, bottom, snapshot);
+            let axis = snapshot.value_axis(viewport).ok();
+            if let Some(axis) = axis {
+                self.axis_grid(w, axis);
+            }
             self.curves(snapshot);
             self.graph_controls(snapshot);
-            self.axis_labels(ui, w, top, bottom, snapshot);
+            if let Some(axis) = axis {
+                self.axis_labels(ui, w, axis, snapshot);
+            }
             if panes.dopesheet.is_some() {
                 self.line([0.0, top], [w, top], self.theme.border, 1.0);
                 self.badge(ui, [10.0, top + 8.0], "GRAPH EDITOR");
             }
         }
         self.overlays(viewport, snapshot);
+        if snapshot.visible_rows.is_empty() && doc.tracks().next().is_none() {
+            let text = "No tracks in timeline";
+            let [tw, th] = ui.calc_text_size(text);
+            self.text(
+                [(w - tw) * 0.5, ruler.midpoint(h) - th * 0.5],
+                self.theme.muted_text,
+                text,
+            );
+        }
     }
 
     fn ruler(
@@ -440,14 +449,15 @@ impl Canvas<'_, '_> {
                         self.point([max[0] - pad, max[1]]),
                         true,
                     );
-                    self.text(
-                        [
-                            text_left,
-                            min[1].midpoint(max[1]) - ui.text_line_height() * 0.53,
-                        ],
-                        theme.text,
-                        label,
+                    let [tw, th] = ui.calc_text_size(label);
+                    let y = min[1].midpoint(max[1]) - th * 0.5;
+                    self.fill(
+                        [text_left - 4.0, y - 1.0],
+                        [(text_left + tw + 4.0).min(max[0] - pad), y + th + 1.0],
+                        alpha(theme.canvas, 0.68),
+                        5.0,
                     );
+                    self.text([text_left, y], theme.text, label);
                 }
             }
         }
@@ -654,20 +664,35 @@ impl Canvas<'_, '_> {
         self.draw.path_stroke(color, width, DrawFlags::NONE);
     }
 
-    fn axis_grid(self, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
-        for (_, fraction) in axis_ticks(snapshot, bottom - top) {
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
-            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.26), 1.0);
+    fn axis_grid(self, w: f32, axis: dopesheet::view::ValueAxis) {
+        let zero = axis.zero_y_px();
+        for tick in axis.ticks_iter(56.0) {
+            if !tick.is_zero || zero.is_none() {
+                self.line(
+                    [0.0, tick.y_px],
+                    [w, tick.y_px],
+                    alpha(self.theme.grid, 0.26),
+                    1.0,
+                );
+            }
         }
-        let axis = &snapshot.y_axis_info;
-        if axis.min_label < 0.0 && axis.max_label > 0.0 {
-            let fraction = -axis.min_label * 0.5 / (axis.max_label * 0.5 - axis.min_label * 0.5);
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
-            self.line([0.0, y], [w, y], alpha(self.theme.grid, 0.70), 1.1);
+        if let Some(y) = zero {
+            self.line(
+                [0.0, y as f32],
+                [w, y as f32],
+                alpha(self.theme.grid, 0.70),
+                1.1,
+            );
         }
     }
-
-    fn axis_labels(self, ui: &Ui, w: f32, top: f32, bottom: f32, snapshot: &TimelineViewSnapshot) {
+    fn axis_labels(
+        self,
+        ui: &Ui,
+        w: f32,
+        values: dopesheet::view::ValueAxis,
+        snapshot: &TimelineViewSnapshot,
+    ) {
+        let (top, bottom) = (values.top_px() as f32, values.bottom_px() as f32);
         let mut label = StackLabel::<64>::new();
         let axis = &snapshot.y_axis_info;
         if axis.effective_mode == YAxisMode::Normalized {
@@ -683,12 +708,12 @@ impl Canvas<'_, '_> {
                 label.as_str(),
             );
         }
-        for (value, fraction) in axis_ticks(snapshot, bottom - top) {
-            let y = (top - bottom).mul_add(fraction as f32, bottom);
+        for tick in values.ticks_iter(56.0) {
+            let y = tick.y_px;
             if y < top + text_height + 14.0 || y > bottom - text_height * 0.5 {
                 continue;
             }
-            format_axis_value(value, None, &mut label);
+            format_axis_value(tick.value, None, &mut label);
             let text_w = ui.calc_text_size(label.as_str())[0];
             self.fill(
                 [w - text_w - 17.0, y - text_height * 0.5 - 1.0],
@@ -706,7 +731,9 @@ impl Canvas<'_, '_> {
 
     fn badge(self, ui: &Ui, p: [f32; 2], text: &str) {
         let [w, h] = ui.calc_text_size(text);
-        self.fill(p, [p[0] + w + 12.0, p[1] + h + 6.0], self.theme.header, 4.0);
+        let end = [p[0] + w + 12.0, p[1] + h + 6.0];
+        self.fill(p, end, self.theme.header, 4.0);
+        self.outline(p, end, self.theme.border, 4.0);
         self.text([p[0] + 6.0, p[1] + 3.0], self.theme.muted_text, text);
     }
 
@@ -824,16 +851,4 @@ fn diamond([x, y]: [f32; 2], radius: f32) -> [[f32; 2]; 4] {
         [x, y + radius],
         [x - radius, y],
     ]
-}
-
-fn axis_ticks(snapshot: &TimelineViewSnapshot, height: f32) -> impl Iterator<Item = (f64, f64)> {
-    let axis = &snapshot.y_axis_info;
-    let min = axis.min_label;
-    let max = axis.max_label;
-    let half = (height / 96.0).round().clamp(1.0, 5.0) as u32;
-    let count = half * 2;
-    (0..=count).map(move |i| {
-        let fraction = f64::from(i) / f64::from(count);
-        (min * (1.0 - fraction) + max * fraction, fraction)
-    })
 }

@@ -1,45 +1,15 @@
 use dear_imgui_rs::{DragFlags, Id, NumericFormat, Ui};
 use dopesheet::DocumentStamp;
-use dopesheet::curve::{Interpolation, TangentMode};
-use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditCapabilities as Caps, plan_update_clip, plan_update_curve_key};
+use dopesheet::curve::Interpolation;
+use dopesheet::error::Result;
+use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
 use dopesheet::time::Tick;
+use dopesheet::{ClipFieldEdit, CoalesceKey, KeyFieldEdit, MarkerFieldEdit};
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, TrackId};
 
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
 use dopesheet::TimelineEditor;
-
-/// One authored field of a scalar key. Horizontal handles are expressed in ticks.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum KeyFieldEdit {
-    Tick(Tick),
-    Value(f64),
-    InDt(f64),
-    InDv(f64),
-    OutDt(f64),
-    OutDv(f64),
-    PreValue(Option<f64>),
-    Interpolation(Interpolation),
-    TangentMode(TangentMode),
-}
-
-/// One authored field of a clip. Use `ConvertToLinear` to replace a curve warp explicitly.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ClipFieldEdit {
-    Start(Tick),
-    Duration(Tick),
-    SourceIn(Tick),
-    LoopMode(ClipLoopMode),
-    FadeIn(Tick),
-    FadeOut(Tick),
-    FadeEnvelope {
-        incoming: bool,
-        envelope: dopesheet::FadeEnvelope,
-    },
-    LinearSpeed(f64),
-    ConvertToLinear,
-}
 
 /// Reads the canonical key, replaces one field and records one undo entry if it changed.
 pub fn apply_key_field_edit(
@@ -48,7 +18,7 @@ pub fn apply_key_field_edit(
     id: KeyId,
     edit: KeyFieldEdit,
 ) -> Result<bool> {
-    apply_key(&mut TimelineEditor::Workspace(ws), track, id, edit)
+    Ok(ws.apply_key_field_edit(track, id, edit, None)?.is_some())
 }
 
 /// Reads the canonical clip, replaces one field and records one undo entry if it changed.
@@ -57,105 +27,15 @@ pub fn apply_clip_field_edit(
     id: ClipId,
     edit: ClipFieldEdit,
 ) -> Result<bool> {
-    apply_clip(&mut TimelineEditor::Workspace(ws), id, edit)
+    Ok(ws.apply_clip_field_edit(id, edit, None)?.is_some())
 }
 
-fn apply_key(
-    view: &mut TimelineEditor<'_>,
-    track: TrackId,
-    id: KeyId,
-    edit: KeyFieldEdit,
-) -> Result<bool> {
-    let doc = view.doc();
-    doc.ensure_track_editable(track)?;
-    let original = doc
-        .curve_track(track)?
-        .key(id)
-        .ok_or(CoreError::InvalidHandle("inspector key"))?;
-    let mut key = original;
-    match edit {
-        KeyFieldEdit::Tick(value) => key.tick = value,
-        KeyFieldEdit::Value(value) => key.value = value,
-        KeyFieldEdit::InDt(value) => key.tangent.in_dt = value,
-        KeyFieldEdit::InDv(value) => key.tangent.in_dv = value,
-        KeyFieldEdit::OutDt(value) => key.tangent.out_dt = value,
-        KeyFieldEdit::OutDv(value) => key.tangent.out_dv = value,
-        KeyFieldEdit::PreValue(value) => key.pre_value = value,
-        KeyFieldEdit::Interpolation(value) => key.tangent.interpolation = value,
-        KeyFieldEdit::TangentMode(value) => key.tangent.tangent_mode = value,
-    }
-    if key == original {
-        return Ok(false);
-    }
-    let outcome = if matches!(
-        edit,
-        KeyFieldEdit::TangentMode(_) | KeyFieldEdit::Interpolation(_)
-    ) {
-        use dopesheet::interaction::{SelectionIntent, SelectionSet, plan_set_key_tangents};
-        let mut selected = SelectionSet::default();
-        selected.select_key(track, id, SelectionIntent::Replace);
-        plan_set_key_tangents(
-            doc,
-            &selected,
-            Some(key.tangent.interpolation),
-            Some(key.tangent.tangent_mode),
-            true,
-        )?
-    } else {
-        plan_update_curve_key(doc, track, id, key)?
-    };
-    Ok(view.apply_outcome(outcome, "Edit key field")?.is_some())
-}
-
-fn apply_clip(view: &mut TimelineEditor<'_>, id: ClipId, edit: ClipFieldEdit) -> Result<bool> {
-    let doc = view.doc();
-    let track = doc
-        .clip_owner(id)
-        .ok_or(CoreError::InvalidHandle("inspector clip track"))?;
-    doc.ensure_track_editable(track)?;
-    let mut clip = doc
-        .clip(id)
-        .ok_or(CoreError::InvalidHandle("inspector clip"))?
-        .clone();
-    match edit {
-        ClipFieldEdit::Start(value) => clip.start = value,
-        ClipFieldEdit::Duration(value) => clip.duration = value,
-        ClipFieldEdit::SourceIn(value) => clip.source_in = value,
-        ClipFieldEdit::LoopMode(value) => clip.loop_mode = value,
-        ClipFieldEdit::FadeIn(value) => clip.set_fade_duration(true, value)?,
-        ClipFieldEdit::FadeOut(value) => clip.set_fade_duration(false, value)?,
-        ClipFieldEdit::FadeEnvelope { incoming, envelope } => {
-            envelope.validate()?;
-            if incoming {
-                clip.fades.incoming = Some(envelope);
-            } else {
-                clip.fades.outgoing = Some(envelope);
-            }
-        }
-        ClipFieldEdit::LinearSpeed(speed) => {
-            let ClipTimeWarp::Linear(value) = &mut clip.time_warp else {
-                return Err(CoreError::EditRejected(
-                    "convert the curve warp before editing speed",
-                ));
-            };
-            *value = speed;
-        }
-        ClipFieldEdit::ConvertToLinear => {
-            if matches!(clip.time_warp, ClipTimeWarp::Curve(_)) {
-                clip.time_warp = ClipTimeWarp::Linear(1.);
-            }
-        }
-    }
-    Ok(view
-        .apply_outcome(plan_update_clip(doc, id, clip)?, "Edit clip field")?
-        .is_some())
-}
-
-/// Shows authored fields for the first selected scalar key and first selected clip.
+/// Shows authored fields for the selected scalar key, clip or marker.
 /// Keep an instance per view so an active numeric input can retain its draft across frames.
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     pending: Option<NumericDraft>,
+    label_edit: Option<Id>,
 }
 
 impl TimelineInspector {
@@ -185,7 +65,9 @@ impl TimelineInspector {
         let doc = view.doc();
         let stamp = doc.stamp();
         let caps = view.edit_capabilities();
-        if !caps.intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::CLIP_EDIT) {
+        if !caps
+            .intersects(Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::CLIP_EDIT | Caps::MARKER_EDIT)
+        {
             self.pending = None;
         }
         let selection = &view.session().selection;
@@ -200,6 +82,7 @@ impl TimelineInspector {
         let mut fields = NumericFields {
             ui,
             stamp,
+            committed: None,
             previous: self.pending.take().filter(|draft| draft.stamp == stamp),
             next: None,
         };
@@ -222,16 +105,61 @@ impl TimelineInspector {
             );
             draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
         });
-        if key.is_none() && clip.is_none() {
-            ui.text_disabled("Select a curve key or clip.");
+        let marker = selection.primary_marker().filter(|_| selection.len() == 1);
+        let mut active_label = None;
+        let mut marker_edit = None;
+        if let Some(id) = marker
+            && let Some(m) = doc.marker(id)
+            && let Some(track) = doc.marker_owner(id)
+        {
+            let _scope = ui.push_id("marker");
+            let _slot = ui.push_id(id.index() as i32);
+            let _generation = ui.push_id(id.generation() as i32);
+            let _disabled = ui.begin_disabled_with_cond(
+                !caps.contains(Caps::MARKER_EDIT) || doc.ensure_track_editable(track).is_err(),
+            );
+            ui.text("Marker");
+            let mut label = m.label.clone();
+            let label_id = ui.get_id("Label");
+            if ui.input_text("Label", &mut label).build() {
+                marker_edit = Some((
+                    id,
+                    MarkerFieldEdit::Label(label),
+                    Some(CoalesceKey(u64::from(label_id.raw()))),
+                ));
+            }
+            if ui.is_item_active() {
+                active_label = Some(label_id);
+            }
+            if let Some(start) = fields.tick("Start (ticks)", m.range.start()) {
+                marker_edit = Some((id, MarkerFieldEdit::Start(start), fields.committed));
+            }
+            if let Some(duration) = fields.tick("Duration", m.range.duration()) {
+                marker_edit = Some((id, MarkerFieldEdit::Duration(duration), fields.committed));
+            }
+        } else if key.is_none() && clip.is_none() {
+            ui.text_disabled("Select a curve key, clip or marker.");
         }
-
+        if self.label_edit.is_some() && self.label_edit != active_label {
+            view.break_history_coalescing();
+        }
+        self.label_edit = active_label;
         let mut changed = false;
         if let Some((track, id, edit)) = key_edit {
-            changed |= apply_key(view, track, id, edit)?;
+            changed |= view
+                .apply_key_field_edit(track, id, edit, fields.committed)?
+                .is_some();
         }
         if let Some((id, edit)) = clip_edit {
-            changed |= apply_clip(view, id, edit)?;
+            changed |= view
+                .apply_clip_field_edit(id, edit, fields.committed)?
+                .is_some();
+        }
+        if let Some((id, edit, coalesce)) = marker_edit {
+            changed |= view.apply_marker_field_edit(id, edit, coalesce)?.is_some();
+        }
+        if fields.committed.is_some() || (changed && active_label.is_none()) {
+            view.break_history_coalescing();
         }
         // A new field can gain focus in the same frame an earlier field commits.
         self.pending = fields.next.map(|draft| NumericDraft {
@@ -259,6 +187,7 @@ struct NumericFields<'a> {
     ui: &'a Ui,
     stamp: DocumentStamp,
     previous: Option<NumericDraft>,
+    committed: Option<CoalesceKey>,
     next: Option<NumericDraft>,
 }
 
@@ -298,6 +227,7 @@ impl NumericFields<'_> {
         let began = ui.is_item_activated();
         if began || previous.is_some() {
             if ui.is_item_deactivated_after_edit() {
+                self.committed = Some(CoalesceKey(u64::from(id.raw())));
                 return Some(value);
             }
             if ui.is_item_active() {
@@ -407,7 +337,10 @@ fn draw_clip_fields(
         if let Some(fade) = fade {
             let _scope = ui.push_id(label);
             if let Some(envelope) = fade_fields(fields, label, fade) {
-                edit = Some(Edit::FadeEnvelope { incoming, envelope });
+                edit = Some(Edit::FadeEnvelope {
+                    incoming,
+                    envelope: Some(envelope),
+                });
             }
         }
     }

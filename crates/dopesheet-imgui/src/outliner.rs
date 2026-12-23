@@ -91,31 +91,12 @@ fn track_row(
     let entry = doc.track(track)?;
     let props = entry.properties();
     let theme = panel.theme;
-    let viewport = &ws.session().viewport;
     let top = row.row_y_px;
     let bottom = top + row.height_px;
     let center = top.midpoint(bottom);
-    let move_buttons = width >= 208.0;
-    let flags_start = width
-        - if move_buttons {
-            101.0
-        } else if width >= 144.0 {
-            63.0
-        } else {
-            3.0
-        };
+    let flags_start = width - if width >= 144.0 { 76.0 } else { 4.0 };
     let content_x = (10.0 + row.depth as f32 * 12.0).min((flags_start - 28.0).max(0.0));
-    panel.fill(
-        [0.0, top],
-        [width, bottom],
-        theme.row_color(
-            row,
-            viewport.layout.row_height_px,
-            viewport.layout.ruler_height_px,
-            viewport.scroll_y_px,
-        ),
-        0.0,
-    );
+    panel.fill([0.0, top], [width, bottom], theme.row_color(row), 0.0);
     panel.line(
         [0.0, bottom],
         [width, bottom],
@@ -126,9 +107,9 @@ fn track_row(
     let _generation = ui.push_id(track.generation() as i32);
     let group = row.kind == VisibleTrackKind::Group;
     let mut action = None;
-    let start = if group { content_x + 14.0 } else { content_x };
+    let start = if group { content_x + 22.0 } else { content_x };
     if group {
-        let x = content_x + 3.0;
+        let x = content_x + 8.0;
         let points = if row.collapsed {
             [[x, center - 4.0], [x + 4.0, center], [x, center + 4.0]]
         } else {
@@ -138,11 +119,20 @@ fn track_row(
                 [x + 7.0, center - 2.0],
             ]
         };
-        panel.stroke(points, theme.muted_text, 1.5);
+
         ui.set_cursor_screen_pos(panel.point([content_x, top]));
-        if ui.invisible_button("##collapse", [14.0, row.height_px]) {
+        if ui.invisible_button("##collapse", [22.0, row.height_px]) {
             action = Some(OutlinerCommand::ToggleCollapsed(track));
         }
+        if ui.is_item_hovered() || ui.is_item_active() {
+            panel.fill(
+                [content_x + 1.0, top + 1.0],
+                [content_x + 21.0, bottom - 1.0],
+                alpha(theme.snap, if ui.is_item_active() { 0.35 } else { 0.16 }),
+                6.0,
+            );
+        }
+        panel.stroke(points, theme.muted_text, 1.5);
     }
     if flags_start > start + 1.0 {
         ui.set_cursor_screen_pos(panel.point([start, top]));
@@ -158,6 +148,20 @@ fn track_row(
                 SelectionIntent::Replace
             };
             action = Some(OutlinerCommand::SelectTrack { track, intent });
+        }
+        if let Some(_menu) = ui.begin_popup_context_item() {
+            let list = siblings(doc, entry.parent());
+            let index = list.iter().position(|&id| id == track)?;
+            for (label, forward, available) in [
+                ("Move up", false, index > 0),
+                ("Move down", true, index + 1 < list.len()),
+            ] {
+                let _disabled =
+                    ui.begin_disabled_with_cond(!editable || row.effective_locked || !available);
+                if ui.menu_item(label) {
+                    action = Some(OutlinerCommand::MoveSibling { track, forward });
+                }
+            }
         }
         if !props.name.is_empty() {
             tooltip(ui, &props.name);
@@ -232,8 +236,21 @@ fn track_row(
             theme.header,
             4.0,
         );
+        panel.outline(
+            [name_right - unit_width, y - 1.0],
+            [name_right, y + text_height + 1.0],
+            theme.border,
+            4.0,
+        );
         panel.text([name_right - unit_width + 5.0, y], theme.muted_text, &unit);
         name_right -= unit_width + 5.0;
+    }
+    if matches!(entry.kind(), dopesheet::model::TrackKind::Curve(curve) if !curve.modifiers().is_empty())
+        && name_right - name_left > 26.0
+    {
+        name_right -= ui.calc_text_size("fx")[0];
+        panel.text([name_right, y], theme.curve(2), "fx");
+        name_right -= 4.0;
     }
     if name_right > name_left {
         let _name_clip = panel.draw.push_clip_rect(
@@ -266,71 +283,33 @@ fn track_row(
             let _disabled = ui.begin_disabled_with_cond(
                 !caps.contains(Caps::TRACK_PROPERTIES) || (row.effective_locked && !unlock),
             );
-            let x = flags_start + index as f32 * 19.0;
-            let button_height = row.height_px.min(20.0);
+            let x = flags_start + index as f32 * 24.0;
+            let button_height = row.height_px.clamp(20.0, 24.0);
             ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
-            if ui.invisible_button(label, [17.0, button_height]) {
+            if ui.invisible_button(label, [22.0, button_height]) {
                 action = Some(OutlinerCommand::ToggleFlag { track, flag });
             }
-            if enabled || ui.is_item_hovered() {
+            if enabled || ui.is_item_hovered() || ui.is_item_active() {
                 panel.fill(
-                    [x, center - button_height * 0.5],
-                    [x + 17.0, center + button_height * 0.5],
-                    if enabled {
-                        theme.selected_row
+                    [x + 1.0, center - button_height * 0.5 + 1.0],
+                    [x + 21.0, center + button_height * 0.5 - 1.0],
+                    if ui.is_item_active() {
+                        alpha(theme.snap, 0.35)
+                    } else if ui.is_item_hovered() {
+                        alpha(theme.snap, 0.16)
                     } else {
-                        theme.header
+                        theme.selected_row
                     },
-                    3.0,
+                    6.0,
                 );
             }
             panel.text(
-                [x + (17.0 - ui.calc_text_size(label)[0]) * 0.5, y],
+                [x + (22.0 - ui.calc_text_size(label)[0]) * 0.5, y],
                 if enabled {
                     theme.snap
                 } else {
                     theme.muted_text
                 },
-                label,
-            );
-            tooltip(ui, hint);
-        }
-    }
-    if move_buttons {
-        let siblings = siblings(doc, entry.parent());
-        let index = siblings.iter().position(|&sibling| sibling == track)?;
-        let previous = index.checked_sub(1).and_then(|i| siblings.get(i));
-        let next = siblings.get(index + 1);
-        let locked = !editable || row.effective_locked;
-        for (index, (label, hint, neighbor, placement)) in [
-            ("^", "Move track up", previous, SiblingPlacement::Before),
-            ("v", "Move track down", next, SiblingPlacement::After),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let enabled = !locked && neighbor.is_some();
-            let x = flags_start + (index + 3) as f32 * 19.0;
-            let button_height = row.height_px.min(20.0);
-            let _disabled = ui.begin_disabled_with_cond(!enabled);
-            ui.set_cursor_screen_pos(panel.point([x, center - button_height * 0.5]));
-            if ui.invisible_button(label, [17.0, button_height]) && enabled {
-                action = Some(OutlinerCommand::MoveSibling {
-                    track,
-                    forward: matches!(placement, SiblingPlacement::After),
-                });
-            }
-            if enabled && ui.is_item_hovered() {
-                panel.fill(
-                    [x, center - button_height * 0.5],
-                    [x + 17.0, center + button_height * 0.5],
-                    theme.header,
-                    3.0,
-                );
-            }
-            panel.text(
-                [x + (17.0 - ui.calc_text_size(label)[0]) * 0.5, y],
-                alpha(theme.muted_text, if enabled { 1.0 } else { 0.35 }),
                 label,
             );
             tooltip(ui, hint);

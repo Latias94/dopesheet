@@ -18,6 +18,9 @@ const BUTTONS: [(MouseButton, PointerButton); 2] = [
 pub(crate) struct CanvasInput {
     grabbed: Option<(MouseButton, PointerButton)>,
     hovered: bool,
+    last_pointer_px: Option<(f32, f32)>,
+    last_modifiers: Modifiers,
+    last_cursor: Option<CursorHint>,
     keyboard: bool,
 }
 
@@ -33,6 +36,8 @@ impl CanvasInput {
     ) -> PlanResult<()> {
         self.grabbed = None;
         self.hovered = false;
+        self.last_pointer_px = None;
+        self.last_cursor = None;
         self.keyboard = false;
         let cancelled = ws.cancel_gesture()?;
         out.needs_redraw |= cancelled.gesture.is_some();
@@ -61,7 +66,7 @@ impl CanvasInput {
             }
             return Ok(());
         }
-        let hovered = mouse_valid && ui.is_item_hovered();
+        let hovered = mouse_valid && out.canvas_hovered;
         let io = ui.io();
         let modifiers = Modifiers {
             shift: io.key_shift(),
@@ -85,6 +90,7 @@ impl CanvasInput {
                 })?;
                 // The down event already delivered this frame's sampled position.
                 pressed_here = true;
+                self.last_pointer_px = None;
                 set_cursor(ui, outcome.cursor);
                 self.grabbed = outcome.captured_button.map(|captured| (mouse, captured));
                 out.accept(&outcome);
@@ -96,14 +102,24 @@ impl CanvasInput {
             } else {
                 (-1.0, -1.0)
             };
-            let outcome = ws.dispatch_input(TimelineInput::PointerMove {
-                pointer_px,
-                modifiers,
-            })?;
-            if hovered || self.grabbed.is_some() {
-                set_cursor(ui, outcome.cursor);
+            if self.last_pointer_px != Some(pointer_px)
+                || self.last_modifiers != modifiers
+                || self.grabbed.is_some()
+            {
+                let outcome = ws.dispatch_input(TimelineInput::PointerMove {
+                    pointer_px,
+                    modifiers,
+                })?;
+                self.last_pointer_px = Some(pointer_px);
+                self.last_modifiers = modifiers;
+                self.last_cursor = Some(outcome.cursor);
+                out.accept(&outcome);
             }
-            out.accept(&outcome);
+            if (hovered || self.grabbed.is_some())
+                && let Some(cursor) = self.last_cursor
+            {
+                set_cursor(ui, cursor);
+            }
         }
         self.hovered = hovered;
         if let Some((_, button)) = self
@@ -111,6 +127,9 @@ impl CanvasInput {
             .filter(|(mouse, _)| ui.is_mouse_released(*mouse))
         {
             self.grabbed = None;
+            // Re-evaluate hover after releasing a drag, even at the same position.
+            self.last_pointer_px = None;
+            self.hovered = true;
             out.accept(&ws.dispatch_input(TimelineInput::PointerUp {
                 button,
                 pointer_px,
@@ -145,12 +164,28 @@ impl CanvasInput {
         modifiers: Modifiers,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
-        let pressed = |key| ui.is_key_pressed_with_repeat(key, false);
         for (key, mapped) in [
             (Key::Space, TimelineKey::Space),
             (Key::Escape, TimelineKey::Escape),
             (Key::Delete, TimelineKey::Delete),
-            (Key::Backspace, TimelineKey::Delete),
+            (Key::Backspace, TimelineKey::Backspace),
+            (Key::A, TimelineKey::KeyA),
+            (Key::C, TimelineKey::KeyC),
+            (Key::V, TimelineKey::KeyV),
+            (Key::D, TimelineKey::KeyD),
+            (Key::R, TimelineKey::KeyR),
+            (Key::K, TimelineKey::KeyK),
+            (Key::S, TimelineKey::KeyS),
+            (Key::LeftBracket, TimelineKey::BracketLeft),
+            (Key::RightBracket, TimelineKey::BracketRight),
+            (Key::Comma, TimelineKey::Comma),
+            (Key::Period, TimelineKey::Period),
+            (Key::Equal, TimelineKey::Plus),
+            (Key::KeypadAdd, TimelineKey::Plus),
+            (Key::Minus, TimelineKey::Minus),
+            (Key::KeypadSubtract, TimelineKey::Minus),
+            (Key::Key0, TimelineKey::Zero),
+            (Key::Keypad0, TimelineKey::Zero),
             (Key::Home, TimelineKey::Home),
             (Key::End, TimelineKey::End),
             (Key::F, TimelineKey::KeyF),
@@ -159,7 +194,11 @@ impl CanvasInput {
             (Key::LeftArrow, TimelineKey::Left),
             (Key::RightArrow, TimelineKey::Right),
         ] {
-            if pressed(key) {
+            let repeat = matches!(
+                mapped,
+                TimelineKey::Left | TimelineKey::Right | TimelineKey::Plus | TimelineKey::Minus
+            );
+            if ui.is_key_pressed_with_repeat(key, repeat) {
                 out.accept(&ws.dispatch_input(TimelineInput::KeyDown {
                     key: mapped,
                     modifiers,

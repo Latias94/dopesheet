@@ -31,6 +31,7 @@ mod theme;
 
 mod widget;
 pub use dopesheet::PlaybackIntervals;
+pub use dopesheet::{ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit};
 
 pub use context_menu::{ContextMenuAction, ContextMenuState};
 pub use curve_field::{CurveField, CurveFieldConfig, CurvePreset};
@@ -41,9 +42,7 @@ pub use draw::{
     ClipContentPainter, render_snapshot_to_draw_list, render_snapshot_to_draw_list_with_painter,
 };
 pub use history_panel::TimelineHistoryPanel;
-pub use inspector::{
-    ClipFieldEdit, KeyFieldEdit, TimelineInspector, apply_clip_field_edit, apply_key_field_edit,
-};
+pub use inspector::{TimelineInspector, apply_clip_field_edit, apply_key_field_edit};
 pub use theme::TimelineTheme;
 pub use widget::{TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
 
