@@ -504,6 +504,16 @@ fn split_view_projects_rows_summary_clips_crossfades_markers_and_overlays() {
         .find(|m| m.group_track_id == group && m.tick == sec(0))
         .expect("summary marker at t=0");
     assert_eq!(summary_t0.key_count, 2);
+    let summary_t0 = snapshot
+        .interaction
+        .summary_selection(
+            snapshot
+                .summary_keys
+                .iter()
+                .position(|s| s == summary_t0)
+                .unwrap(),
+        )
+        .unwrap();
     assert!(summary_t0.all_selected);
     assert!(summary_t0.any_selected);
 
@@ -538,7 +548,7 @@ fn split_view_projects_rows_summary_clips_crossfades_markers_and_overlays() {
             .any(|seg| matches!(seg, VisibleCurveSegment::Step { .. }))
     );
     assert_ne!(snapshot.polyline_points.len(), 0);
-    assert_ne!(snapshot.tangent_handles.len(), 0);
+    assert_ne!(snapshot.interaction.tangent_handles.len(), 0);
 }
 
 #[test]
@@ -1322,3 +1332,5 @@ fn all_core_budget_types_form_monotonic_meet_semilattices() {
         assert_eq!(d_a.tighten(d_b).max_string_bytes, 64);
     }
 }
+
+mod wave2a;

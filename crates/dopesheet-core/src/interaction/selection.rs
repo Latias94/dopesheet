@@ -260,6 +260,87 @@ fn merge<T: Copy + Eq>(selected: &mut Vec<T>, hits: &[T], toggle: bool) -> bool 
     changed
 }
 
+/// Open-addressed baseline indices. Each visible item is collected once, so hits
+/// can be appended in traversal order and toggled baseline items compacted once.
+#[derive(Debug)]
+struct MarqueeMerge {
+    slots: Vec<usize>,
+    removed: Vec<bool>,
+}
+impl MarqueeMerge {
+    fn new(selection: &SelectionSet) -> Self {
+        let n = selection
+            .keys
+            .len()
+            .max(selection.clips.len())
+            .max(selection.markers.len());
+        Self {
+            slots: alloc::vec![usize::MAX;(n*2).next_power_of_two()],
+            removed: alloc::vec![false;n],
+        }
+    }
+    fn apply<T: Copy + Eq + MarqueeId>(&mut self, selected: &mut Vec<T>, hits: &[T], toggle: bool) {
+        if hits.is_empty() {
+            return;
+        }
+        let n = selected.len();
+        let mask = self.slots.len() - 1;
+        self.slots.fill(usize::MAX);
+        self.removed[..n].fill(false);
+        for (i, &id) in selected.iter().enumerate() {
+            let mut slot = id.bucket() & mask;
+            while self.slots[slot] != usize::MAX {
+                slot = (slot + 1) & mask;
+            }
+            self.slots[slot] = i;
+        }
+        for &hit in hits {
+            let mut slot = hit.bucket() & mask;
+            loop {
+                let i = self.slots[slot];
+                if i == usize::MAX {
+                    selected.push(hit);
+                    break;
+                }
+                if selected[i] == hit {
+                    self.removed[i] = toggle;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        if toggle {
+            let mut i = 0;
+            selected.retain(|_| {
+                let keep = i >= n || !self.removed[i];
+                i += 1;
+                keep
+            });
+        }
+    }
+}
+trait MarqueeId {
+    fn bucket(self) -> usize;
+}
+impl MarqueeId for ClipId {
+    fn bucket(self) -> usize {
+        self.index() as usize
+    }
+}
+impl MarqueeId for MarkerId {
+    fn bucket(self) -> usize {
+        self.index() as usize
+    }
+}
+impl MarqueeId for (TrackId, KeyId) {
+    fn bucket(self) -> usize {
+        let mut x = (u64::from(self.0.index()) << 32) | u64::from(self.1.index());
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as usize
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Marquee {
     pub baseline: SelectionSet,
@@ -268,6 +349,7 @@ pub(super) struct Marquee {
     pub moved: bool,
     pub intent: SelectionIntent,
     candidate: SelectionSet,
+    merge: MarqueeMerge,
     include_locked: bool,
     hits: SelectionSet,
     targets: super::MarqueeTargetMask,
@@ -303,6 +385,7 @@ impl Marquee {
             moved: false,
             intent,
             include_locked,
+            merge: MarqueeMerge::new(selection),
             candidate: {
                 let mut candidate = selection.clone();
                 candidate.keys.reserve(keys);
@@ -348,9 +431,12 @@ impl Marquee {
         } else {
             candidate.clone_from(&self.baseline);
             let toggle = self.intent == SelectionIntent::Toggle;
-            merge(&mut candidate.keys, &self.hits.keys, toggle);
-            merge(&mut candidate.clips, &self.hits.clips, toggle);
-            merge(&mut candidate.markers, &self.hits.markers, toggle);
+            self.merge
+                .apply(&mut candidate.keys, &self.hits.keys, toggle);
+            self.merge
+                .apply(&mut candidate.clips, &self.hits.clips, toggle);
+            self.merge
+                .apply(&mut candidate.markers, &self.hits.markers, toggle);
         }
         let changed = selection != candidate;
         if changed {
@@ -467,5 +553,29 @@ impl Marquee {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn marquee_merge_preserves_primary_order_and_reuses_storage() {
+    let key = |i: u32| (TrackId::from_raw(i % 4, 1), KeyId::from_raw(i / 4, 1));
+    let baseline = SelectionSet {
+        keys: (0..4096).map(key).collect(),
+        ..Default::default()
+    };
+    let hits: Vec<_> = (2048..6144).rev().map(key).collect();
+    let mut scratch = MarqueeMerge::new(&baseline);
+    let mut selected = Vec::with_capacity(8192);
+    for toggle in [false, true] {
+        selected.clone_from(&baseline.keys);
+        let alloc = allocation_counter::measure(|| scratch.apply(&mut selected, &hits, toggle));
+        assert_eq!(alloc.bytes_total, 0);
+        let retained = if toggle { 2048 } else { 4096 };
+        assert!(
+            selected
+                .iter()
+                .copied()
+                .eq((0..retained).chain((4096..6144).rev()).map(key))
+        );
     }
 }

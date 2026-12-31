@@ -41,10 +41,17 @@ pub struct LayerRevisions {
     pub rows: u64,
     pub geometry: u64,
     pub curves: u64,
+    pub selection: u64,
+    pub hover: u64,
+    pub controls: u64,
     pub overlay: u64,
     pub playhead: u64,
     /// Monotonic counter bumped whenever `ruler`, `rows`, `geometry`, or `curves` changes.
     pub static_content: u64,
+    /// Aggregate revision of selection, hover, and controls.
+    pub interaction: u64,
+    /// Changes when the ordered identities of dense keys or handles change.
+    pub control_storage: u64,
     /// Monotonic counter bumped whenever any layer other than `playhead` changes.
     pub non_playhead: u64,
     /// Monotonic counter bumped whenever flat primitive array offsets/indices are rebased.
@@ -59,9 +66,14 @@ impl Default for LayerRevisions {
             rows: 0,
             geometry: 0,
             curves: 0,
+            selection: 0,
+            hover: 0,
+            controls: 0,
             overlay: 0,
             playhead: 0,
             static_content: 0,
+            interaction: 0,
+            control_storage: 0,
             non_playhead: 0,
             storage: 0,
         }
@@ -73,7 +85,12 @@ impl LayerRevisions {
         *counter = counter.checked_add(1).expect("layer revision exhausted");
     }
 
-    pub(crate) fn bump(&mut self, layers: UpdatedLayers, storage_rebased: bool) {
+    pub(crate) fn bump(
+        &mut self,
+        layers: UpdatedLayers,
+        storage_rebased: bool,
+        control_rebased: bool,
+    ) {
         if layers.ruler {
             Self::inc(&mut self.ruler);
         }
@@ -86,6 +103,15 @@ impl LayerRevisions {
         if layers.curves {
             Self::inc(&mut self.curves);
         }
+        if layers.selection {
+            Self::inc(&mut self.selection);
+        }
+        if layers.hover {
+            Self::inc(&mut self.hover);
+        }
+        if layers.controls {
+            Self::inc(&mut self.controls);
+        }
         if layers.overlay {
             Self::inc(&mut self.overlay);
         }
@@ -96,7 +122,14 @@ impl LayerRevisions {
         if static_changed {
             Self::inc(&mut self.static_content);
         }
-        if static_changed || layers.overlay {
+        let interaction = layers.selection || layers.hover || layers.controls;
+        if interaction {
+            Self::inc(&mut self.interaction);
+        }
+        if control_rebased {
+            Self::inc(&mut self.control_storage);
+        }
+        if static_changed || interaction || layers.overlay {
             Self::inc(&mut self.non_playhead);
         }
         if storage_rebased {
@@ -105,7 +138,7 @@ impl LayerRevisions {
     }
 
     pub(crate) fn bump_all(&mut self) {
-        self.bump(UpdatedLayers::ALL, true);
+        self.bump(UpdatedLayers::ALL, true, true);
     }
 }
 
@@ -144,6 +177,9 @@ pub struct UpdatedLayers {
     pub rows: bool,
     pub geometry: bool,
     pub curves: bool,
+    pub selection: bool,
+    pub hover: bool,
+    pub controls: bool,
     pub playhead: bool,
     pub overlay: bool,
 }
@@ -177,6 +213,9 @@ impl UpdatedLayers {
         self.geometry |= other.geometry;
         self.curves |= other.curves;
         self.playhead |= other.playhead;
+        self.selection |= other.selection;
+        self.hover |= other.hover;
+        self.controls |= other.controls;
         self.overlay |= other.overlay;
     }
 
@@ -185,6 +224,9 @@ impl UpdatedLayers {
         rows: true,
         geometry: true,
         curves: true,
+        selection: true,
+        hover: true,
+        controls: true,
         playhead: true,
         overlay: true,
     };
@@ -230,7 +272,6 @@ pub struct VisibleTrackRow {
     pub solo: bool,
     pub locked: bool,
     pub effective_locked: bool,
-    pub selected: bool,
     pub unit: UnitTag,
     pub color_token: u32,
 }
@@ -244,8 +285,6 @@ pub struct VisibleKeyMarker {
     pub x_px: f32,
     /// Center of the row in canvas pixels.
     pub row_y_px: f32,
-    pub selected: bool,
-    pub hovered: bool,
     /// Glyph style. Quaternion slerp/squad use the linear/Bezier styles.
     pub interpolation: Interpolation,
     pub has_dual_value: bool,
@@ -259,8 +298,6 @@ pub struct SummaryKeyMarker {
     pub x_px: f32,
     pub row_y_px: f32,
     pub key_count: usize,
-    pub all_selected: bool,
-    pub any_selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -275,6 +312,187 @@ pub struct DensitySpan {
     pub normalized_density: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverTarget {
+    Key {
+        track_id: TrackId,
+        key_id: KeyId,
+    },
+    TangentHandle {
+        track_id: TrackId,
+        key_id: KeyId,
+        side: TangentSide,
+    },
+    ClipBody {
+        track_id: TrackId,
+        clip_id: ClipId,
+    },
+    ClipEdge {
+        track_id: TrackId,
+        clip_id: ClipId,
+        is_end: bool,
+    },
+    Marker {
+        track_id: TrackId,
+        marker_id: MarkerId,
+    },
+    Row {
+        track_id: TrackId,
+    },
+}
+impl HoverTarget {
+    pub const fn key(self) -> Option<(TrackId, KeyId)> {
+        match self {
+            Self::Key { track_id, key_id }
+            | Self::TangentHandle {
+                track_id, key_id, ..
+            } => Some((track_id, key_id)),
+            _ => None,
+        }
+    }
+    pub const fn clip(self) -> Option<ClipId> {
+        match self {
+            Self::ClipBody { clip_id, .. } | Self::ClipEdge { clip_id, .. } => Some(clip_id),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SummarySelection {
+    pub summary_index: u32,
+    pub all_selected: bool,
+    pub any_selected: bool,
+}
+
+/// Dynamic state for the current projection. Selection indices are sorted and
+/// refer to the corresponding flat static buffer. Only selected summaries are stored.
+#[derive(Debug, Default, PartialEq)]
+pub struct InteractionSnapshot {
+    pub hovered: Option<HoverTarget>,
+    pub selected_rows: Vec<u32>,
+    pub selected_dopesheet_keys: Vec<u32>,
+    pub selected_clips: Vec<u32>,
+    pub selected_markers: Vec<u32>,
+    pub selected_curve_segments: Vec<u32>,
+    pub selected_graph_keys: Vec<u32>,
+    pub summary_selections: Vec<SummarySelection>,
+    /// Visible selected or hovered keys on curves rendered at M4 density.
+    pub dense_graph_keys: Vec<VisibleGraphKey>,
+    pub tangent_handles: Vec<VisibleTangentHandle>,
+}
+impl InteractionSnapshot {
+    /// Drop interaction state while retaining all allocated capacity.
+    pub fn clear(&mut self) {
+        self.hovered = None;
+        self.dense_graph_keys.clear();
+        self.tangent_handles.clear();
+        self.clear_selection();
+    }
+    fn clear_selection(&mut self) {
+        self.summary_selections.clear();
+        self.selected_rows.clear();
+        self.selected_dopesheet_keys.clear();
+        self.selected_clips.clear();
+        self.selected_markers.clear();
+        self.selected_curve_segments.clear();
+        self.selected_graph_keys.clear();
+    }
+    pub fn summary_selection(&self, index: usize) -> Option<SummarySelection> {
+        let index = u32::try_from(index).ok()?;
+        self.summary_selections
+            .binary_search_by_key(&index, |s| s.summary_index)
+            .ok()
+            .map(|i| self.summary_selections[i])
+    }
+    pub fn is_row_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_rows.binary_search(&i).is_ok())
+    }
+    pub fn is_dopesheet_key_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_dopesheet_keys.binary_search(&i).is_ok())
+    }
+    pub fn is_clip_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_clips.binary_search(&i).is_ok())
+    }
+    pub fn is_marker_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_markers.binary_search(&i).is_ok())
+    }
+    pub fn is_curve_segment_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_curve_segments.binary_search(&i).is_ok())
+    }
+    pub fn is_graph_key_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_graph_keys.binary_search(&i).is_ok())
+    }
+}
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentEndpointFlags(pub u8);
+impl core::ops::BitOr for SegmentEndpointFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+impl core::ops::BitOrAssign for SegmentEndpointFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+impl SegmentEndpointFlags {
+    pub const AUTHORED_KNOT: Self = Self(1 << 0);
+    pub const INFLECTION_SPLIT: Self = Self(1 << 1);
+    pub const MONOTONIC_SPLIT: Self = Self(1 << 2);
+    pub const CLIPPED_X: Self = Self(1 << 3);
+    pub const CLIPPED_Y: Self = Self(1 << 4);
+    pub const CYCLE_SEAM: Self = Self(1 << 5);
+    pub const DISCONTINUITY: Self = Self(1 << 6);
+    pub const CONTINUES: Self = Self(1 << 7);
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentOriginFlags(pub u8);
+impl core::ops::BitOr for SegmentOriginFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+impl core::ops::BitOrAssign for SegmentOriginFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+impl SegmentOriginFlags {
+    pub const EXTRAPOLATED: Self = Self(1 << 0);
+    pub const REVERSED: Self = Self(1 << 1);
+    pub const SAMPLED: Self = Self(1 << 2);
+    pub const JUMP_CONNECTOR: Self = Self(1 << 3);
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+impl SegmentEndpointFlags {
+    pub fn is_internal_split(self) -> bool {
+        self.intersects(Self::INFLECTION_SPLIT | Self::MONOTONIC_SPLIT)
+    }
+    pub fn is_clipped(self) -> bool {
+        self.intersects(Self::CLIPPED_X | Self::CLIPPED_Y)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentEndpoints {
+    pub start: SegmentEndpointFlags,
+    pub end: SegmentEndpointFlags,
+}
+
 /// A clipped curve primitive in canvas pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VisibleCurveSegment {
@@ -285,14 +503,16 @@ pub enum VisibleCurveSegment {
         p1: [f32; 2],
         p2: [f32; 2],
         p3: [f32; 2],
-        selected: bool,
+        endpoints: SegmentEndpoints,
+        origin: SegmentOriginFlags,
     },
     Line {
         track_id: TrackId,
         color_token: u32,
         p0: [f32; 2],
         p1: [f32; 2],
-        selected: bool,
+        endpoints: SegmentEndpoints,
+        origin: SegmentOriginFlags,
     },
     /// A horizontal hold and a vertical jump. Clipping may collapse one leg.
     Step {
@@ -301,7 +521,8 @@ pub enum VisibleCurveSegment {
         p0: [f32; 2],
         p1: [f32; 2],
         p2: [f32; 2],
-        selected: bool,
+        endpoints: SegmentEndpoints,
+        origin: SegmentOriginFlags,
     },
     /// A range into [`TimelineViewSnapshot::polyline_points`].
     Polyline {
@@ -309,9 +530,23 @@ pub enum VisibleCurveSegment {
         color_token: u32,
         point_start: usize,
         point_len: usize,
-        selected: bool,
+        endpoints: SegmentEndpoints,
+        origin: SegmentOriginFlags,
     },
 }
+
+const _: () = assert!(core::mem::size_of::<VisibleCurveSegment>() == 48);
+
+/// Clipped extrema for adjacent screen columns belonging to a single curve.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleM4Span {
+    pub x0: f32,
+    pub x1: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+const _: () = assert!(core::mem::size_of::<VisibleM4Span>() == 16);
 
 /// A chronological M4 strip indexing [`TimelineViewSnapshot::m4_points`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,8 +583,6 @@ pub struct VisibleGraphKey {
     pub value: f64,
     pub position_px: [f32; 2],
     pub interpolation: Interpolation,
-    pub selected: bool,
-    pub hovered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -364,8 +597,6 @@ pub struct VisibleClip {
     pub x1: f32,
     pub row_y: f32,
     pub height: f32,
-    pub selected: bool,
-    pub hovered: bool,
     pub has_warp: bool,
     /// Normalized unfolded source positions at the visible left and right edges.
     pub source_uv: (f32, f32),
@@ -454,7 +685,6 @@ pub struct VisibleMarker {
     pub row_y: f32,
     pub payload: PayloadId,
     pub color_token: u32,
-    pub selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -513,12 +743,14 @@ pub struct CurvePrimitiveRanges {
     pub m4_strips: Range<usize>,
     pub m4_points: Range<usize>,
     pub graph_keys: Range<usize>,
-    pub tangent_handles: Range<usize>,
+    pub m4_spans: Range<usize>,
 }
 /// Reusable, owned projection of a document and view overlay. All primitives are stored flat.
 /// Rebuilding reuses storage once it has been sized for the working set.
 #[derive(Debug, Default)]
 pub struct TimelineViewSnapshot {
+    #[cfg(test)]
+    pub(super) disable_culling: bool,
     pub identity: Option<SnapshotIdentity>,
     pub view_stamp: Option<ViewStamp>,
     /// Anti-ABA monotonic per-layer revisions for O(1) retained draw-list cache checks.
@@ -531,8 +763,12 @@ pub struct TimelineViewSnapshot {
     // Each visible row owns consecutive keys, summaries, densities, clips, media, fades and markers.
     pub(super) row_sizes: Vec<[usize; 7]>,
     pub(super) row_offsets: Vec<[usize; 7]>,
-    pub(super) segment_spans: Vec<Option<usize>>,
-    pub(super) scratch_handles: Vec<VisibleTangentHandle>,
+    pub(super) segment_spans: Vec<Option<core::num::NonZeroUsize>>,
+    pub(super) scratch_graph: super::graph::GraphBuffers,
+    pub(super) selected_owners: crate::interaction::SelectionSet,
+    pub(super) summary_counts: Vec<usize>,
+    pub(super) active_keys: Vec<(usize, usize)>,
+    filter_matches: Vec<TrackId>,
     pub(super) damage: Vec<ProjectionDamage>,
     pub(super) dirty_tracks: Vec<TrackId>,
     preview_tracks: Vec<TrackId>,
@@ -550,7 +786,8 @@ pub struct TimelineViewSnapshot {
     pub m4_strips: Vec<VisibleM4Strip>,
     pub m4_points: Vec<[f32; 2]>,
     pub graph_keys: Vec<VisibleGraphKey>,
-    pub tangent_handles: Vec<VisibleTangentHandle>,
+    pub m4_spans: Vec<VisibleM4Span>,
+    pub interaction: InteractionSnapshot,
     pub clips: Vec<VisibleClip>,
     pub clip_media_segments: Vec<VisibleClipMediaSegment>,
     pub crossfades: Vec<VisibleCrossfade>,
@@ -595,9 +832,9 @@ impl TimelineViewSnapshot {
             .and_then(|r| self.graph_keys.get(r.graph_keys.clone()))
             .unwrap_or_default()
     }
-    pub fn tangent_handles_for(&self, curve_index: usize) -> &[VisibleTangentHandle] {
+    pub fn m4_spans_for(&self, curve_index: usize) -> &[VisibleM4Span] {
         self.curve_ranges(curve_index)
-            .and_then(|r| self.tangent_handles.get(r.tangent_handles.clone()))
+            .and_then(|r| self.m4_spans.get(r.m4_spans.clone()))
             .unwrap_or_default()
     }
     pub fn damage(&self) -> &[ProjectionDamage] {
@@ -615,7 +852,7 @@ impl TimelineViewSnapshot {
             LayerRevisions::inc(&mut self.layer_revisions.rows);
             if !(layers.geometry || layers.curves || layers.ruler) {
                 LayerRevisions::inc(&mut self.layer_revisions.static_content);
-                if !layers.overlay {
+                if !(layers.overlay || layers.selection || layers.hover || layers.controls) {
                     LayerRevisions::inc(&mut self.layer_revisions.non_playhead);
                 }
             }
@@ -696,7 +933,8 @@ impl TimelineViewSnapshot {
         self.row_sizes.clear();
         self.row_offsets.clear();
         self.segment_spans.clear();
-        self.scratch_handles.clear();
+        self.active_keys.clear();
+        self.filter_matches.clear();
         self.damage.clear();
         self.dirty_tracks.clear();
         self.preview_tracks.clear();
@@ -714,7 +952,8 @@ impl TimelineViewSnapshot {
         self.m4_strips.clear();
         self.m4_points.clear();
         self.graph_keys.clear();
-        self.tangent_handles.clear();
+        self.interaction.clear();
+        self.m4_spans.clear();
         self.clips.clear();
         self.clip_media_segments.clear();
         self.crossfades.clear();
@@ -836,7 +1075,7 @@ struct Invalidation {
     curves: bool,
     geometry: bool,
     styles: bool,
-    graph_styles: bool,
+    hover: bool,
     selection: bool,
     ruler: bool,
     transform: bool,
@@ -890,6 +1129,14 @@ impl TimelineViewSnapshot {
     }
 }
 
+fn matching_tracks(rows: &PaneRows) -> impl Iterator<Item = TrackId> + '_ {
+    rows.topology
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| rows.filter.self_match(i).then_some(node.track))
+}
+
 fn update<'c>(
     doc: &mut TimelineDoc,
     session: &TimelineSession,
@@ -936,9 +1183,17 @@ fn update<'c>(
         let sheet_scroll = row_transform && vp.pane_y_ranges().dopesheet.is_some();
         let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
             || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
-        flags.layout = y
-            || stamp_before.view.visibility != stamp.view.visibility
-            || old.visibility != state.visibility;
+        flags.layout =
+            y || old.visibility.0 != state.visibility.0 || old.visibility.1 != state.visibility.1;
+        if session.track_filter.selected_only
+            && stamp_before.view.visibility != stamp.view.visibility
+        {
+            flags.layout |= !out
+                .filter_matches
+                .iter()
+                .copied()
+                .eq(matching_tracks(&rows));
+        }
         flags.transform = x || y || axis;
         flags.clear_graph =
             old.viewport.pane_y_ranges().graph.is_some() && vp.pane_y_ranges().graph.is_none();
@@ -947,8 +1202,8 @@ fn update<'c>(
             || stamp_before.document.timebase != stamp.document.timebase;
         flags.playhead = x || out.projected_playhead != session.playback().playhead();
         flags.selection = old.selection != state.selection;
-        flags.graph_styles = flags.selection || old.overlay.hover_key != state.overlay.hover_key;
-        flags.styles = flags.graph_styles || old.overlay.hover_clip != state.overlay.hover_clip;
+        flags.hover = old.hovered != state.hovered;
+        flags.styles = flags.selection || flags.hover;
         flags.overlay = flags.transform || sheet_scroll || old.overlay != state.overlay;
         if flags.layout
             && (!out.ripple_ghosts_px.is_empty()
@@ -956,7 +1211,10 @@ fn update<'c>(
         {
             flags.overlay = true;
         }
-        flags.curves = x || axis || old.overlay.locks != state.overlay.locks;
+        flags.curves = old.viewport.dense_curve_output != vp.dense_curve_output
+            || x
+            || axis
+            || old.overlay.locks != state.overlay.locks;
         flags.geometry = x || sheet_scroll;
         if (old.overlay.reflow || state.overlay.reflow)
             && old.overlay.placements != state.overlay.placements
@@ -1062,10 +1320,19 @@ fn update<'c>(
         out.capture_preview(doc, identity);
         out.damage.push(ProjectionDamage::FullRebuild);
         out.capture_structure(doc, &rows);
+        if session.track_filter.selected_only {
+            out.filter_matches.extend(matching_tracks(&rows));
+        }
         out.view_stamp = Some(stamp);
         out.dependencies = Some((token, state));
         out.projected_playhead = session.playback().playhead();
         return Ok((identity, UpdatedLayers::ALL));
+    }
+    if flags.layout {
+        out.filter_matches.clear();
+        if session.track_filter.selected_only {
+            out.filter_matches.extend(matching_tracks(&rows));
+        }
     }
     let mut layers = {
         out.dirty_tracks.sort_unstable();
@@ -1087,12 +1354,29 @@ fn update<'c>(
         UpdatedLayers {
             ruler: flags.ruler,
             rows: flags.layout || flags.rows,
-            geometry: flags.styles
-                || (sheet && (flags.layout || flags.geometry))
+            geometry: (sheet && (flags.layout || flags.geometry))
                 || dirty_sheet
                 || (graph && (flags.curves || flags.layout))
                 || dirty_graph,
             curves: flags.clear_graph || (graph && (flags.curves || flags.layout)) || dirty_graph,
+            selection: flags.selection
+                || (!session.selection.is_empty()
+                    && (flags.layout
+                        || flags.rows
+                        || flags.geometry
+                        || flags.curves
+                        || dirty_graph
+                        || dirty_sheet)),
+            hover: flags.hover,
+            controls: flags.clear_graph
+                || graph
+                    && (flags.selection
+                        || ((flags.layout || flags.curves || dirty_graph)
+                            && (!session.selection.keys.is_empty()
+                                || state.hovered.and_then(HoverTarget::key).is_some()))
+                        || flags.hover
+                            && (out.interaction.hovered.and_then(HoverTarget::key).is_some()
+                                || state.hovered.and_then(HoverTarget::key).is_some())),
             playhead: flags.playhead,
             overlay: flags.overlay
                 || (sheet
@@ -1148,10 +1432,19 @@ fn update<'c>(
         out.damage.push(ProjectionDamage::Styles);
     }
     let mut storage_rebased = false;
-    if layers.rows || layers.geometry || layers.curves || layers.overlay {
+    let mut control_rebased = false;
+    if layers.selection
+        || layers.hover
+        || layers.controls
+        || layers.rows
+        || layers.geometry
+        || layers.curves
+        || layers.overlay
+    {
         let overlay = session.overlay_input();
         let mut selected = core::mem::take(&mut out.scratch_selected_keys);
-        let keys = if layers.geometry
+        let keys = if layers.selection
+            || layers.geometry
             || layers.curves
             || (layers.overlay && overlay.retime_cage.is_some())
         {
@@ -1163,6 +1456,7 @@ fn update<'c>(
             window,
             overlay: &overlay,
             keys,
+            dense_output: vp.dense_curve_output,
             read_view: identity.read_view,
             rows: &rows,
         };
@@ -1171,9 +1465,7 @@ fn update<'c>(
         out.scratch_selected_keys = selected;
         let outcome = result?;
         storage_rebased = outcome.storage_rebased;
-        if outcome.row_selection_changed {
-            out.damage.push(ProjectionDamage::Rows);
-        }
+        control_rebased = outcome.control_rebased;
     }
     if storage_rebased {
         out.damage.push(ProjectionDamage::StorageRebased);
@@ -1188,7 +1480,8 @@ fn update<'c>(
     out.view_stamp = Some(stamp);
     out.dependencies = Some((token, state));
     out.projected_playhead = session.playback().playhead();
-    out.layer_revisions.bump(layers, storage_rebased);
+    out.layer_revisions
+        .bump(layers, storage_rebased, control_rebased);
     Ok((identity, layers))
 }
 
@@ -1270,6 +1563,7 @@ fn build(
         window,
         overlay,
         keys,
+        dense_output: viewport.dense_curve_output,
         read_view,
         rows: rows_ref,
     };
@@ -1296,7 +1590,7 @@ fn build(
 
 struct RenderOutcome {
     storage_rebased: bool,
-    row_selection_changed: bool,
+    control_rebased: bool,
 }
 
 fn render(
@@ -1311,7 +1605,7 @@ fn render(
     let panes = viewport.pane_y_ranges();
     let sheet = panes.dopesheet.is_some_and(|(a, b)| a < b);
     let mut storage_rebased = full;
-    let mut row_selection_changed = false;
+    let mut control_rebased = false;
     if layers.rows {
         snapshot.visible_rows.clear();
         snapshot.row_metrics = super::summary::project_rows(
@@ -1346,21 +1640,6 @@ fn render(
     if sheet && (redraw_sheet || !snapshot.dirty_tracks.is_empty()) {
         storage_rebased |= super::summary::project(doc, input, snapshot, !redraw_sheet)?;
     }
-    if sheet && flags.styles && !redraw_sheet {
-        super::summary::restyle(doc, input, snapshot, flags.selection)?;
-    }
-    if flags.selection && !layers.rows {
-        for row in &mut snapshot.visible_rows {
-            let selected = input.overlay.selected_tracks.contains(&row.track_id);
-            if row.selected != selected {
-                row.selected = selected;
-                row_selection_changed = true;
-            }
-        }
-        if row_selection_changed {
-            layers.rows = true;
-        }
-    }
     let redraw_graph = full || flags.layout || flags.curves;
     if redraw_graph {
         snapshot.scratch_curve_ranges.clear();
@@ -1372,7 +1651,7 @@ fn render(
         snapshot.m4_strips.clear();
         snapshot.polyline_points.clear();
         snapshot.graph_keys.clear();
-        snapshot.tangent_handles.clear();
+        snapshot.m4_spans.clear();
         snapshot.y_axis_info.normalization_ranges.clear();
         snapshot.y_axis_info.effective_mode = YAxisMode::Raw;
         snapshot.y_axis_info.unit = None;
@@ -1401,11 +1680,16 @@ fn render(
         .1;
     }
     let axis = snapshot.value_axis(viewport).ok();
-    if !redraw_graph
-        && flags.graph_styles
-        && let Some(axis) = axis
-    {
-        storage_rebased |= super::graph::restyle(doc, input, axis, snapshot, flags.selection)?;
+    if layers.selection {
+        snapshot.interaction.clear_selection();
+        super::summary::select(doc, input, snapshot)?;
+        super::graph::select(doc, input, snapshot)?;
+    }
+    if layers.hover {
+        snapshot.interaction.hovered = input.overlay.hovered;
+    }
+    if layers.controls {
+        control_rebased = super::graph::controls(doc, input, axis, snapshot)?;
     }
     if layers.overlay {
         snapshot.snap_guides_px.clear();
@@ -1414,7 +1698,7 @@ fn render(
     }
     Ok(RenderOutcome {
         storage_rebased,
-        row_selection_changed,
+        control_rebased,
     })
 }
 
@@ -1506,7 +1790,8 @@ pub(super) struct ProjectionInput<'a> {
     pub rows: &'a PaneRows,
     pub window: TimeWindow,
     pub overlay: &'a ViewOverlayInput<'a>,
-    keys: &'a [(TrackId, KeyId)],
+    pub keys: &'a [(TrackId, KeyId)],
+    pub dense_output: super::DenseCurveOutput,
     pub read_view: ReadView,
 }
 

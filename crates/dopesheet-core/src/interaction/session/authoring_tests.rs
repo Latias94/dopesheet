@@ -310,7 +310,7 @@ fn preview_only_knots_remain_unselected_in_following_views() {
         peer.hit_test(&doc, (50.0, 40.0)),
         HitTarget::Key { .. }
     ));
-    assert_eq!(peer.overlay_input().hovered_key, None);
+    assert_eq!(peer.overlay_input().hovered_key(), None);
     let click = |x, y| TimelineInput::PointerDown {
         pointer_px: (x, y),
         button: PointerButton::Primary,

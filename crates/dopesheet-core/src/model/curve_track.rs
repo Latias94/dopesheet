@@ -93,6 +93,11 @@ impl CurveTrack {
         self.default_value
     }
 
+    #[cfg(feature = "edit")]
+    pub const fn envelope(&self) -> &CurveEnvelopeTree {
+        &self.envelope
+    }
+
     pub fn modifiers(&self) -> &[CurveModifier] {
         &self.modifiers
     }
@@ -102,8 +107,6 @@ impl CurveTrack {
         modifier.validate()?;
         let index = self.modifiers.len();
         self.modifiers.push(modifier);
-        #[cfg(feature = "edit")]
-        self.envelope.invalidate_from(0);
         Ok(index)
     }
 
@@ -113,8 +116,6 @@ impl CurveTrack {
             .modifiers
             .get_mut(index)
             .ok_or(CoreError::InvalidHandle("modifier index"))? = modifier;
-        #[cfg(feature = "edit")]
-        self.envelope.invalidate_from(0);
         Ok(())
     }
 
@@ -123,8 +124,6 @@ impl CurveTrack {
             return Err(CoreError::InvalidHandle("modifier index"));
         }
         let removed = self.modifiers.remove(index);
-        #[cfg(feature = "edit")]
-        self.envelope.invalidate_from(0);
         Ok(removed)
     }
 
@@ -156,8 +155,6 @@ impl CurveTrack {
             modifier.validate()?;
         }
         self.modifiers = modifiers;
-        #[cfg(feature = "edit")]
-        self.envelope.invalidate_from(0);
         Ok(())
     }
 

@@ -122,7 +122,6 @@ pub(super) fn project_rows(
                         doc.locking_track(track_id)?.is_some()
                     },
                     locked: flags.contains(TrackFlags::LOCKED),
-                    selected: overlay.selected_tracks.contains(&track_id),
                     unit: properties.unit,
                     color_token: track_id.index(),
                 });
@@ -233,7 +232,6 @@ pub(super) fn project(
                                     row_y: row.row_y_px,
                                     payload: marker.payload,
                                     color_token: marker.color_token,
-                                    selected: input.overlay.selected_markers.contains(&marker.id),
                                 })
                             }),
                     );
@@ -257,7 +255,6 @@ pub(super) fn project(
                                 row_y: row.row_y_px,
                                 payload: marker.payload,
                                 color_token: marker.color_token,
-                                selected: input.overlay.selected_markers.contains(&marker.id),
                             })
                         }));
                 }
@@ -319,32 +316,70 @@ pub(super) fn project(
     Ok(storage_rebased)
 }
 
-pub(super) fn restyle(
+pub(super) fn select(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
     out: &mut TimelineViewSnapshot,
-    selection: bool,
 ) -> Result<()> {
-    for key in &mut out.dopesheet_keys {
-        key.hovered = input.overlay.hovered_key == Some((key.track_id, key.key_id));
-        if selection {
-            key.selected = input.key_selected(key.track_id, key.key_id);
+    fn select_indices<T: Copy + Ord>(
+        scratch: &mut Vec<T>,
+        selection: &[T],
+        items: impl Iterator<Item = T>,
+        out: &mut Vec<u32>,
+    ) {
+        if selection.is_empty() {
+            return;
         }
+        let sorted = if selection.is_sorted() {
+            selection
+        } else {
+            scratch.clear();
+            scratch.extend_from_slice(selection);
+            scratch.sort_unstable();
+            scratch.as_slice()
+        };
+        out.extend(
+            items
+                .enumerate()
+                .filter_map(|(i, id)| sorted.binary_search(&id).is_ok().then_some(i as u32)),
+        );
     }
-    for clip in &mut out.clips {
-        clip.hovered = input.overlay.hovered_clip == Some(clip.clip_id);
-        if selection {
-            clip.selected = input.overlay.selected_clips.contains(&clip.clip_id);
+    let state = &mut out.interaction;
+    let scratch = &mut out.selected_owners;
+    select_indices(
+        &mut scratch.tracks,
+        input.overlay.selected_tracks,
+        out.visible_rows.iter().map(|r| r.track_id),
+        &mut state.selected_rows,
+    );
+    select_indices(
+        &mut scratch.clips,
+        input.overlay.selected_clips,
+        out.clips.iter().map(|c| c.clip_id),
+        &mut state.selected_clips,
+    );
+    select_indices(
+        &mut scratch.markers,
+        input.overlay.selected_markers,
+        out.markers.iter().map(|m| m.marker_id),
+        &mut state.selected_markers,
+    );
+    if !input.keys.is_empty() {
+        for (i, key) in out.dopesheet_keys.iter().enumerate() {
+            if input.key_selected(key.track_id, key.key_id) {
+                state.selected_dopesheet_keys.push(i as u32);
+            }
         }
-    }
-    if selection {
-        for marker in &mut out.markers {
-            marker.selected = input.overlay.selected_markers.contains(&marker.marker_id);
-        }
-        // Only selected owners can contribute to the flags of an existing summary tick.
-        for summary in &mut out.summary_keys {
-            let mut count = 0;
-            for track in input.rows.summary(summary.group_track_id) {
+        // Resolve each contributing owner only once per group, including gesture duplicates.
+        let mut offset = 0;
+        for group in out
+            .summary_keys
+            .chunk_by(|a, b| a.group_track_id == b.group_track_id)
+        {
+            let counts = &mut out.summary_counts;
+            counts.clear();
+            counts.resize(group.len(), 0);
+            for track in input.rows.summary(group[0].group_track_id) {
                 if input.selected_keys(track).is_empty() {
                     continue;
                 }
@@ -352,19 +387,25 @@ pub(super) fn restyle(
                 if let Some(keys) =
                     key_series(doc, input, track, entry.kind(), &mut out.scratch_key_order)?
                 {
-                    let start = partition(keys.in_window(input.window), |i| {
-                        keys.tick(i) < summary.tick
-                    });
-                    for i in start..keys.in_window(input.window).end {
-                        if keys.tick(i) != summary.tick {
-                            break;
+                    for i in keys.in_window(input.window) {
+                        if input.key_selected(track, keys.id(i))
+                            && let Ok(j) = group.binary_search_by_key(&keys.tick(i), |m| m.tick)
+                        {
+                            counts[j] += 1;
                         }
-                        count += usize::from(input.key_selected(track, keys.id(i)));
                     }
                 }
             }
-            summary.all_selected = count == summary.key_count;
-            summary.any_selected = count != 0;
+            for (i, (&count, summary)) in counts.iter().zip(group).enumerate() {
+                if count != 0 {
+                    state.summary_selections.push(super::SummarySelection {
+                        summary_index: (offset + i) as u32,
+                        all_selected: count == summary.key_count,
+                        any_selected: true,
+                    });
+                }
+            }
+            offset += group.len();
         }
     }
     Ok(())
@@ -510,7 +551,6 @@ pub(super) struct DensityBucket {
     first: Tick,
     last: Tick,
     count: usize,
-    selected: usize,
 }
 
 pub(super) type SummaryTick = DensityBucket;
@@ -546,7 +586,7 @@ fn project_leaf(
             .any(|i| separated_by_less_than_key_gap(input.window, keys.tick(i - 1), keys.tick(i))))
     {
         scratch.clear();
-        collect_buckets(input, row.track_id, keys, indices, scratch, false);
+        collect_buckets(input, keys, indices, scratch);
         emit_density(
             input.window,
             row.track_id,
@@ -567,8 +607,6 @@ fn project_leaf(
             tick,
             x_px: input.window.visible_x(tick.into()),
             row_y_px,
-            selected: input.key_selected(row.track_id, key.id),
-            hovered: input.overlay.hovered_key == Some((row.track_id, key.id)),
             interpolation: key.interpolation,
             has_dual_value: key.has_dual_value,
         }
@@ -593,11 +631,9 @@ fn project_group(
         )? {
             collect_buckets(
                 input,
-                track,
                 keys,
                 keys.in_window(input.window),
                 &mut snapshot.scratch_ticks,
-                true,
             );
         }
     }
@@ -613,7 +649,6 @@ fn project_group(
         {
             previous.last = previous.last.max(bucket.last);
             previous.count += bucket.count;
-            previous.selected += bucket.selected;
         } else {
             snapshot.scratch_buckets.push(bucket);
         }
@@ -647,8 +682,6 @@ fn project_group(
                 x_px: input.window.visible_x(b.first.into()),
                 row_y_px: y,
                 key_count: b.count,
-                all_selected: b.selected == b.count,
-                any_selected: b.selected > 0,
             }));
     }
     Ok(())
@@ -670,16 +703,13 @@ fn separated_by_less_than_key_gap(window: TimeWindow, first: Tick, last: Tick) -
 /// Groups visible keys by pixel, skipping dense runs by exponential galloping search.
 fn collect_buckets(
     input: ProjectionInput<'_>,
-    track: TrackId,
     keys: KeySeries<'_>,
     indices: Range<usize>,
     out: &mut Vec<DensityBucket>,
-    count_selected: bool,
 ) {
     let window = input.window;
     let max_px = libm::floor(window.width_px);
     let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width_px));
-    let count_selected = count_selected && !input.selected_keys(track).is_empty();
     let mut index = indices.start;
     while index < indices.end {
         let first = keys.tick(index);
@@ -697,19 +727,11 @@ fn collect_buckets(
                 })
             }
         };
-        let selected = if count_selected {
-            (index..end)
-                .filter(|&i| input.key_selected(track, keys.id(i)))
-                .count()
-        } else {
-            0
-        };
         out.push(DensityBucket {
             pixel: px,
             first,
             last: keys.tick(end - 1),
             count: end - index,
-            selected,
         });
         index = end;
     }
@@ -933,8 +955,6 @@ fn project_clip(
         x1: window.visible_x(max),
         row_y: row.row_y_px,
         height: row.height_px,
-        selected: input.overlay.selected_clips.contains(&clip.id),
-        hovered: input.overlay.hovered_clip == Some(clip.id),
         has_warp: !matches!(clip.time_warp, ClipTimeWarp::Linear(rate) if rate == 1.0),
         source_uv,
         media_segment_start,

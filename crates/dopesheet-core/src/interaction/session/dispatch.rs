@@ -34,10 +34,8 @@ impl TimelineSession {
                     outcome.lease_event = self.cancel_if_active(doc)?;
                 }
                 outcome.consumed = was_active;
-                outcome.needs_redraw |=
-                    was_active || self.hovered_key.is_some() || self.hovered_clip.is_some();
-                self.hovered_key = None;
-                self.hovered_clip = None;
+                outcome.needs_redraw |= was_active || self.hovered.is_some();
+                self.hovered = None;
             }
             TimelineInput::TickDt(dt)
                 if self.capabilities.contains(Caps::TRANSPORT)

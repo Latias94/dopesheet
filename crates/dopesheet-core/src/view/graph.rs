@@ -1,3 +1,9 @@
+use super::{
+    CurvePrimitiveRanges, SegmentEndpointFlags as End, SegmentEndpoints,
+    SegmentOriginFlags as Origin, VisibleM4Span, VisibleM4Strip,
+};
+use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use crate::curve::{
@@ -25,8 +31,10 @@ use super::{
 pub(super) struct CurveRange {
     track: TrackId,
     unit: UnitTag,
-    // Segment, polyline point, strip, M4 point, control and handle lengths in flat output order.
+    // Segment, polyline point, strip, M4 point, key and envelope lengths in flat output order.
     sizes: [usize; 6],
+    tail: Option<[usize; 6]>,
+    dense: bool,
 }
 
 pub(super) fn project(
@@ -50,15 +58,20 @@ pub(super) fn project(
                         track,
                         unit: doc.track(track).expect("indexed curve").properties().unit,
                         sizes: [0; 6],
+                        tail: None,
+                        dense: false,
                     }),
             );
     }
     let unit = out.scratch_curve_ranges.first().map(|curve| curve.unit);
-    let mixed = out
-        .scratch_curve_ranges
-        .iter()
-        .any(|curve| Some(curve.unit) != unit);
-    let mode = if mixed && requested_mode == YAxisMode::GroupedByUnit {
+    let mixed = !partial
+        && out
+            .scratch_curve_ranges
+            .iter()
+            .any(|curve| Some(curve.unit) != unit);
+    let mode = if partial {
+        out.y_axis_info.effective_mode
+    } else if mixed && requested_mode == YAxisMode::GroupedByUnit {
         YAxisMode::Normalized
     } else {
         requested_mode
@@ -67,11 +80,12 @@ pub(super) fn project(
     if lock.is_some_and(|[a, b]| !a.is_finite() || !b.is_finite() || a > b) {
         return Err(CoreError::NonFiniteOrOutOfDomain("view extremum lock"));
     }
-    if input
-        .overlay
-        .track_extremum_locks
-        .iter()
-        .any(|&(_, a, b)| !a.is_finite() || !b.is_finite() || a > b)
+    if !partial
+        && input
+            .overlay
+            .track_extremum_locks
+            .iter()
+            .any(|&(_, a, b)| !a.is_finite() || !b.is_finite() || a > b)
     {
         return Err(CoreError::NonFiniteOrOutOfDomain(
             "view track extremum lock",
@@ -85,22 +99,32 @@ pub(super) fn project(
     };
     let axis = ValueAxis::new(top, bottom, bounds[0], bounds[1])?;
     out.y_axis_info.effective_mode = mode;
-    out.y_axis_info.unit = if mixed || normalized { None } else { unit };
+    if !partial {
+        out.y_axis_info.unit = if mixed || normalized { None } else { unit };
+    }
     [out.y_axis_info.min_label, out.y_axis_info.max_label] = bounds;
-    let mut offsets = [0; 6];
     let mut storage_rebased = !partial;
-    for index in 0..out.scratch_curve_ranges.len() {
+    let mut resized = 0;
+    let mut last = 0;
+    let count = if partial {
+        out.dirty_tracks.len()
+    } else {
+        out.scratch_curve_ranges.len()
+    };
+    for n in 0..count {
+        let index = if partial {
+            let Some(i) = out.curve_index(out.dirty_tracks[n]) else {
+                continue;
+            };
+            i
+        } else {
+            n
+        };
         let CurveRange {
             track: track_id,
             sizes: old,
             ..
         } = out.scratch_curve_ranges[index];
-        if partial && out.dirty_tracks.binary_search(&track_id).is_err() {
-            for (offset, size) in offsets.iter_mut().zip(old) {
-                *offset += size;
-            }
-            continue;
-        }
         let scale = if normalized {
             let range = if let Some((a, b)) = input.overlay.track_extremum_lock(track_id) {
                 [a, b]
@@ -123,23 +147,15 @@ pub(super) fn project(
         } else {
             axis
         };
-        let style = CurveStyle {
-            track_id,
-            color_token: track_id.index(),
-            selected: input.overlay.selected_tracks.contains(&track_id),
-        };
-        let sizes = |out: &TimelineViewSnapshot| {
-            [
-                out.curve_segments.len(),
-                out.polyline_points.len(),
-                out.m4_strips.len(),
-                out.m4_points.len(),
-                out.graph_keys.len(),
-                out.tangent_handles.len(),
-            ]
-        };
-        let before = sizes(out);
-        project_curve(
+        let style = CurveStyle::authored(track_id);
+        let before = out.graph_sizes();
+        let cull = scale.min_value() < scale.max_value()
+            && (!normalized
+                || lock.is_some()
+                || input.overlay.track_extremum_lock(track_id).is_some());
+        #[cfg(test)]
+        let cull = cull && !out.disable_culling;
+        let dense = project_curve(
             doc,
             GraphCurve {
                 input,
@@ -147,120 +163,209 @@ pub(super) fn project(
                 style,
             },
             out,
+            cull,
         )?;
         out.segment_spans.resize(out.curve_segments.len(), None);
-        let after = sizes(out);
+        let after = out.graph_sizes();
         let added = core::array::from_fn(|i| after[i] - before[i]);
+        let curve = &mut out.scratch_curve_ranges[index];
+        curve.dense = dense;
+        curve.sizes = added;
         if partial {
-            use super::snapshot::replace_tail;
-            if added != old {
+            if added == old {
+                out.overwrite_curve(index, before);
+            } else {
+                resized += 1;
+                last = index;
+                curve.tail = Some(before);
                 storage_rebased = true;
             }
-            for segment in &mut out.curve_segments[before[0]..] {
-                if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
-                    *point_start = *point_start - before[1] + offsets[1];
-                }
-            }
-            for strip in &mut out.m4_strips[before[2]..] {
-                strip.point_start = strip.point_start - before[3] + offsets[3];
-            }
-            if added[1] != old[1] {
-                for segment in &mut out.curve_segments[offsets[0] + old[0]..before[0]] {
-                    if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
-                        *point_start = *point_start - old[1] + added[1];
-                    }
-                }
-            }
-            if added[3] != old[3] {
-                for strip in &mut out.m4_strips[offsets[2] + old[2]..before[2]] {
-                    strip.point_start = strip.point_start - old[3] + added[3];
-                }
-            }
-            replace_tail(&mut out.curve_segments, offsets[0], old[0], before[0]);
-            replace_tail(&mut out.segment_spans, offsets[0], old[0], before[0]);
-            replace_tail(&mut out.polyline_points, offsets[1], old[1], before[1]);
-            replace_tail(&mut out.m4_strips, offsets[2], old[2], before[2]);
-            replace_tail(&mut out.m4_points, offsets[3], old[3], before[3]);
-            replace_tail(&mut out.graph_keys, offsets[4], old[4], before[4]);
-            replace_tail(&mut out.tangent_handles, offsets[5], old[5], before[5]);
-        }
-        out.scratch_curve_ranges[index].sizes = added;
-        for (offset, size) in offsets.iter_mut().zip(added) {
-            *offset += size;
         }
     }
-    out.refresh_curve_offsets(doc.track_slot_count());
+    if storage_rebased {
+        if resized == 1 {
+            out.replace_curve(last);
+        } else if partial {
+            out.merge_graph();
+        }
+        out.refresh_curve_offsets(doc.track_slot_count());
+    }
     Ok((axis, storage_rebased))
 }
 
-/// Refresh control glyphs and endpoint selection using the retained span mapping.
-pub(super) fn restyle(
-    doc: &TimelineDoc,
-    input: ProjectionInput<'_>,
-    axis: ValueAxis,
-    out: &mut TimelineViewSnapshot,
-    selection: bool,
-) -> Result<bool> {
-    let mut storage_rebased = false;
-    out.graph_keys.clear();
-    out.scratch_handles.clear();
-    core::mem::swap(&mut out.tangent_handles, &mut out.scratch_handles);
-    let mut segment_start = 0;
-    let mut handle_start = 0;
-    for i in 0..out.scratch_curve_ranges.len() {
-        let CurveRange {
-            track: track_id,
-            sizes,
-            ..
-        } = out.scratch_curve_ranges[i];
-        let curve = doc.resolve_curve_track(track_id, input.read_view)?;
-        let style = CurveStyle {
-            track_id,
-            color_token: track_id.index(),
-            selected: input.overlay.selected_tracks.contains(&track_id),
-        };
-        if selection {
-            let keys = GraphKeys::new(curve);
-            for j in segment_start..segment_start + sizes[0] {
-                let selected = match &mut out.curve_segments[j] {
-                    VisibleCurveSegment::Line { selected, .. }
-                    | VisibleCurveSegment::CubicBezier { selected, .. }
-                    | VisibleCurveSegment::Step { selected, .. }
-                    | VisibleCurveSegment::Polyline { selected, .. } => selected,
-                };
-                *selected = style.selected
-                    || out.segment_spans[j].is_some_and(|span| {
-                        keys.selected(input, track_id, span)
-                            || keys.selected(input, track_id, span + 1)
-                    });
+/// Reused only for batches that change the length of at least one curve.
+#[derive(Debug, Default)]
+pub(super) struct GraphBuffers {
+    handles: Vec<VisibleTangentHandle>,
+    dense: Vec<VisibleGraphKey>,
+    curve_segments: Vec<VisibleCurveSegment>,
+    segment_spans: Vec<Option<NonZeroUsize>>,
+    polyline_points: Vec<[f32; 2]>,
+    m4_strips: Vec<VisibleM4Strip>,
+    m4_points: Vec<[f32; 2]>,
+    graph_keys: Vec<VisibleGraphKey>,
+    m4_spans: Vec<VisibleM4Span>,
+}
+impl CurvePrimitiveRanges {
+    fn starts(&self) -> [usize; 6] {
+        [
+            self.curve_segments.start,
+            self.polyline_points.start,
+            self.m4_strips.start,
+            self.m4_points.start,
+            self.graph_keys.start,
+            self.m4_spans.start,
+        ]
+    }
+}
+fn rebase(
+    segments: &mut [VisibleCurveSegment],
+    strips: &mut [VisibleM4Strip],
+    src: [usize; 6],
+    dst: [usize; 6],
+) {
+    for segment in segments {
+        if let VisibleCurveSegment::Polyline { point_start, .. } = segment {
+            *point_start = *point_start - src[1] + dst[1];
+        }
+    }
+    for strip in strips {
+        strip.point_start = strip.point_start - src[3] + dst[3];
+    }
+}
+impl TimelineViewSnapshot {
+    fn curve_index(&self, id: TrackId) -> Option<usize> {
+        let i = *self.curve_by_slot.get(id.index() as usize)?;
+        (self.curve_offsets.get(i)?.track_id == id).then_some(i)
+    }
+    fn graph_sizes(&self) -> [usize; 6] {
+        [
+            self.curve_segments.len(),
+            self.polyline_points.len(),
+            self.m4_strips.len(),
+            self.m4_points.len(),
+            self.graph_keys.len(),
+            self.m4_spans.len(),
+        ]
+    }
+    fn overwrite_curve(&mut self, index: usize, src: [usize; 6]) {
+        fn overwrite<T: Copy>(v: &mut Vec<T>, from: usize, to: usize) {
+            v.copy_within(from.., to);
+            v.truncate(from);
+        }
+        let dst = self.curve_offsets[index].starts();
+        rebase(
+            &mut self.curve_segments[src[0]..],
+            &mut self.m4_strips[src[2]..],
+            src,
+            dst,
+        );
+        overwrite(&mut self.curve_segments, src[0], dst[0]);
+        overwrite(&mut self.polyline_points, src[1], dst[1]);
+        overwrite(&mut self.m4_strips, src[2], dst[2]);
+        overwrite(&mut self.m4_points, src[3], dst[3]);
+        overwrite(&mut self.graph_keys, src[4], dst[4]);
+        overwrite(&mut self.m4_spans, src[5], dst[5]);
+        overwrite(&mut self.segment_spans, src[0], dst[0]);
+    }
+    // A single resize can reuse the existing flat allocation even on the first collision.
+    fn replace_curve(&mut self, index: usize) {
+        use super::snapshot::replace_tail;
+        let old = &self.curve_offsets[index];
+        let dst = old.starts();
+        let curve = &mut self.scratch_curve_ranges[index];
+        let src = curve.tail.take().expect("resized curve");
+        rebase(
+            &mut self.curve_segments[src[0]..],
+            &mut self.m4_strips[src[2]..],
+            src,
+            dst,
+        );
+        if old.polyline_points.len() != curve.sizes[1] || old.m4_points.len() != curve.sizes[3] {
+            let mut prev = dst;
+            prev[1] = old.polyline_points.end;
+            prev[3] = old.m4_points.end;
+            let mut next = dst;
+            next[1] += curve.sizes[1];
+            next[3] += curve.sizes[3];
+            rebase(
+                &mut self.curve_segments[old.curve_segments.end..src[0]],
+                &mut self.m4_strips[old.m4_strips.end..src[2]],
+                prev,
+                next,
+            );
+        }
+        replace_tail(
+            &mut self.curve_segments,
+            dst[0],
+            old.curve_segments.len(),
+            src[0],
+        );
+        replace_tail(
+            &mut self.polyline_points,
+            dst[1],
+            old.polyline_points.len(),
+            src[1],
+        );
+        replace_tail(&mut self.m4_strips, dst[2], old.m4_strips.len(), src[2]);
+        replace_tail(&mut self.m4_points, dst[3], old.m4_points.len(), src[3]);
+        replace_tail(&mut self.graph_keys, dst[4], old.graph_keys.len(), src[4]);
+        replace_tail(&mut self.m4_spans, dst[5], old.m4_spans.len(), src[5]);
+        replace_tail(
+            &mut self.segment_spans,
+            dst[0],
+            old.curve_segments.len(),
+            src[0],
+        );
+    }
+    fn merge_graph(&mut self) {
+        fn publish<T>(v: &mut Vec<T>, scratch: &mut Vec<T>) {
+            core::mem::swap(v, scratch);
+            scratch.clear();
+        }
+        let buf = &mut self.scratch_graph;
+        let mut dst = [0; 6];
+        for (curve, old) in self
+            .scratch_curve_ranges
+            .iter_mut()
+            .zip(&self.curve_offsets)
+        {
+            let src = curve.tail.take().unwrap_or_else(|| old.starts());
+            let sizes = curve.sizes;
+            let ranges: [Range<usize>; 6] = core::array::from_fn(|i| src[i]..src[i] + sizes[i]);
+            buf.curve_segments
+                .extend_from_slice(&self.curve_segments[ranges[0].clone()]);
+            buf.polyline_points
+                .extend_from_slice(&self.polyline_points[ranges[1].clone()]);
+            buf.m4_strips
+                .extend_from_slice(&self.m4_strips[ranges[2].clone()]);
+            buf.m4_points
+                .extend_from_slice(&self.m4_points[ranges[3].clone()]);
+            buf.graph_keys
+                .extend_from_slice(&self.graph_keys[ranges[4].clone()]);
+            buf.m4_spans
+                .extend_from_slice(&self.m4_spans[ranges[5].clone()]);
+            buf.segment_spans
+                .extend_from_slice(&self.segment_spans[ranges[0].clone()]);
+
+            rebase(
+                &mut buf.curve_segments[dst[0]..],
+                &mut buf.m4_strips[dst[2]..],
+                src,
+                dst,
+            );
+            for (d, n) in dst.iter_mut().zip(sizes) {
+                *d += n;
             }
         }
-        segment_start += sizes[0];
-        let axis = out
-            .y_axis_info
-            .normalization_ranges
-            .get(i)
-            .map_or(axis, |r| axis.with_range([r.min, r.max]));
-        let window = input.window;
-        let dense = span_indices(curve.samples().times(), window.min, window.max).len() as f64
-            > window.width_px * super::m4::DENSE_SPANS_PER_PX;
-        let keys = out.graph_keys.len();
-        let handles = out.tangent_handles.len();
-        project_controls(GraphCurve { input, axis, style }, curve, dense, out);
-        let counts = &mut out.scratch_curve_ranges[i].sizes;
-        counts[4] = out.graph_keys.len() - keys;
-        counts[5] = out.tangent_handles.len() - handles;
-        storage_rebased |= counts[4] != sizes[4] || counts[5] != sizes[5];
-        if out.tangent_handles[handles..]
-            != out.scratch_handles[handle_start..handle_start + sizes[5]]
-            || (dense && counts[4] != sizes[4])
-        {
-            out.damage.push(super::ProjectionDamage::Handles(track_id));
-        }
-        handle_start += sizes[5];
+        publish(&mut self.curve_segments, &mut buf.curve_segments);
+        publish(&mut self.polyline_points, &mut buf.polyline_points);
+        publish(&mut self.m4_strips, &mut buf.m4_strips);
+        publish(&mut self.m4_points, &mut buf.m4_points);
+        publish(&mut self.graph_keys, &mut buf.graph_keys);
+        publish(&mut self.m4_spans, &mut buf.m4_spans);
+        publish(&mut self.segment_spans, &mut buf.segment_spans);
     }
-    out.refresh_curve_offsets(doc.track_slot_count());
-    Ok(storage_rebased)
 }
 
 fn normalization_range(
@@ -381,11 +486,25 @@ impl GraphCurve<'_> {
     }
 }
 
+// Keep a rounding margin at the scale of both the axis and the source values.
+fn outside(axis: ValueAxis, b: SpanValueBounds) -> bool {
+    let scale = axis
+        .min_value()
+        .abs()
+        .max(axis.max_value().abs())
+        .max(b.min_v.abs())
+        .max(b.max_v.abs())
+        .max(f64::MIN_POSITIVE);
+    let margin = scale * (64.0 * f64::EPSILON);
+    b.max_v + margin < axis.min_value() || b.min_v - margin > axis.max_value()
+}
+
 fn project_curve(
     doc: &mut TimelineDoc,
     graph: GraphCurve<'_>,
     out: &mut TimelineViewSnapshot,
-) -> Result<()> {
+    cull: bool,
+) -> Result<bool> {
     let GraphCurve { input, axis, style } = graph;
     let track_id = style.track_id;
     let curve = doc.resolve_curve_track(track_id, input.read_view)?;
@@ -394,43 +513,103 @@ fn project_curve(
     let window = input.window;
     let spans = span_indices(times, window.min, window.max);
     let dense = spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX;
-    project_controls(graph, curve, dense, out);
-    let committed = match curve {
-        ResolvedCurveTrack::Committed(curve) => curve,
-        ResolvedCurveTrack::Preview(_) => doc.curve_track(track_id)?,
+    let committed = doc.curve_track(track_id)?;
+    let tree = match curve {
+        ResolvedCurveTrack::Committed(c) => c.envelope(),
+        ResolvedCurveTrack::Preview(c) => c.projected().envelope(),
     };
+    let count = times.len().saturating_sub(1);
+    let root = tree.cached_full_bounds(count).filter(|_| cull);
+    let authored_controls_visible = root.is_none_or(|b| !outside(axis, b));
+    // Each node includes the outgoing key at both ends. A skipped run can also
+    // bypass static key projection, while its last key still starts the next span.
+    let skip_block = |index: usize, start: usize| {
+        if cull && count >= 64 && index < count {
+            for (level, width) in [(1, 256), (0, 64)] {
+                if (index == start || index.is_multiple_of(width))
+                    && tree
+                        .cached_block(count, index / width, level)
+                        .is_some_and(|b| outside(axis, b))
+                {
+                    return width - index % width;
+                }
+            }
+        }
+        0
+    };
+    if !dense && authored_controls_visible {
+        let visible = window.key_indices(times);
+        let mut index = visible.start;
+        while index < visible.end {
+            let skip = skip_block(index, visible.start);
+            if skip == 0
+                && let Some(key) = graph.key(curve, index)
+            {
+                out.graph_keys.push(key);
+            }
+            index += skip.max(1);
+        }
+    }
+    if let Some(raw) = root {
+        let base = |lo, hi| {
+            if lo >= times[0].into() && hi <= times[count].into() {
+                return Some(raw);
+            }
+            crate::model::envelope::base_bounds_with_extrapolation(
+                samples,
+                curve.default_value(),
+                [committed.pre_extrapolation, committed.post_extrapolation],
+                lo,
+                hi,
+                |_, _| Some(raw),
+            )
+        };
+        let evaluated_curve_visible = crate::curve::range_bounds_with_modifiers(
+            samples,
+            curve.default_value(),
+            committed.modifiers(),
+            window.min,
+            window.max,
+            base,
+        )
+        .is_none_or(|b| !outside(axis, b));
+        if !evaluated_curve_visible {
+            return Ok(dense);
+        }
+    }
     if !committed.modifiers().is_empty() {
-        return project_modified_curve(doc, graph, committed.modifiers(), out);
+        project_modified_curve(doc, graph, committed.modifiers(), out)?;
+        return Ok(dense);
     }
     if times.len() < 2 {
         let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
         bezier_clip::emit_line(
-            [[0.0, y], [window.width_px, y]],
+            [[0., y], [window.width_px, y]],
             graph.rect(),
-            style,
+            style.exterior(false, false),
             &mut out.curve_segments,
         );
-        return Ok(());
+        return Ok(dense);
     }
     project_exterior(doc, graph, samples, out)?;
     if dense {
-        return super::m4::project(doc, graph, out);
+        super::m4::project(doc, graph, out)?;
+        return Ok(true);
     }
     out.segment_spans.resize(out.curve_segments.len(), None);
-    let keys = GraphKeys::new(curve);
-    for index in spans {
-        let span = CurveSpan::new(samples, index);
-        let style = CurveStyle {
-            selected: style.selected
-                || keys.selected(input, track_id, index)
-                || keys.selected(input, track_id, index + 1),
-            ..style
-        };
-        project_span(GraphCurve { style, ..graph }, span, out);
+    let mut index = spans.start;
+    while index < spans.end {
+        let skip = skip_block(index, spans.start);
+        if skip > 0 {
+            index += skip;
+            continue;
+        }
+        project_span(graph, &CurveSpan::new(samples, index), out, cull);
         out.segment_spans
-            .resize(out.curve_segments.len(), Some(index));
+            .resize(out.curve_segments.len(), NonZeroUsize::new(index + 1));
+        index += 1;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Projects the modified scalar result at pixel-scale intervals. Authored keys and
@@ -442,39 +621,49 @@ fn project_modified_curve(
     out: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let window = graph.input.window;
-    let style = graph.style;
+    let times = doc
+        .resolve_curve_track(graph.style.track_id, graph.input.read_view)?
+        .samples()
+        .times();
+    let knot = |t: TickReal| {
+        times
+            .binary_search_by_key(&t, |time| TickReal::from_tick(*time))
+            .is_ok()
+    };
+    let mut style = graph.style.trimmed(!knot(window.min), !knot(window.max));
+    if times.first().is_none_or(|t| window.min < (*t).into())
+        || times.last().is_none_or(|t| window.max > (*t).into())
+    {
+        style.origin |= Origin::EXTRAPOLATED;
+    }
     let steps = libm::ceil(window.width_px * 2.0).clamp(2.0, 4096.0) as u128;
     let extent = window.max.0.abs_diff(window.min.0);
     let whole = extent / steps;
     let remainder = extent % steps;
-    let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.rect());
+    let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.rect(), style.endpoints);
+    let sampler =
+        crate::eval::curve_eval::resolved_sampler(doc, style.track_id, graph.input.read_view)?;
     let mut cursor = crate::eval::EvalCursor::new();
     let mut previous = None;
-    let mut append = |time| -> Result<()> {
+    let mut append = |time| {
         if previous.is_some_and(|(prior, _)| prior >= time) {
-            return Ok(());
+            return;
         }
-        let value = evaluate_curve_at_view(
-            doc,
-            style.track_id,
-            graph.input.read_view,
-            time,
-            Some(&mut cursor),
-        )?;
+        let value = sampler.sample(time, Some(&mut cursor));
         let point = graph.point(time, value);
         if let Some((_, a)) = previous
-            && let Some(range) = writer.line(a, point)
+            && let Some((range, endpoints)) = writer.line(a, point)
         {
             out.curve_segments.push(VisibleCurveSegment::Polyline {
                 track_id: style.track_id,
                 color_token: style.color_token,
                 point_start: range.start,
                 point_len: range.len(),
-                selected: style.selected,
+                endpoints,
+                origin: style.origin | Origin::SAMPLED,
             });
         }
         previous = Some((time, point));
-        Ok(())
     };
     let mut boundary = next_range_boundary(modifiers, window.min, window.max);
     for step in 0..=steps {
@@ -485,19 +674,20 @@ fn project_modified_curve(
         while let Some(edge) = boundary.filter(|&edge| edge <= time) {
             // Sample both sides even when a whole modifier range fits between
             // adjacent pixel samples. The boundary owns the outgoing value.
-            append(TickReal(edge.0 - 1))?;
-            append(edge)?;
+            append(TickReal(edge.0 - 1));
+            append(edge);
             boundary = next_range_boundary(modifiers, edge, window.max);
         }
-        append(time)?;
+        append(time);
     }
-    if let Some(range) = writer.finish() {
+    if let Some((range, endpoints)) = writer.finish() {
         out.curve_segments.push(VisibleCurveSegment::Polyline {
             track_id: style.track_id,
             color_token: style.color_token,
             point_start: range.start,
             point_len: range.len(),
-            selected: style.selected,
+            endpoints,
+            origin: style.origin | Origin::SAMPLED,
         });
     }
     Ok(())
@@ -529,7 +719,7 @@ fn project_exterior(
                         graph.point(end, value),
                     ],
                     graph.rect(),
-                    graph.style,
+                    graph.style.exterior(false, end == first),
                     &mut out.curve_segments,
                 );
                 if window.contains(first) {
@@ -539,7 +729,7 @@ fn project_exterior(
                             graph.point(first, samples.values()[0]),
                         ],
                         graph.rect(),
-                        graph.style,
+                        graph.style.exterior(true, true).jump(End::AUTHORED_KNOT),
                         &mut out.curve_segments,
                     );
                 }
@@ -557,7 +747,7 @@ fn project_exterior(
                         graph.point(window.max, sample(window.max)?),
                     ],
                     graph.rect(),
-                    graph.style,
+                    graph.style.exterior(start == last, false),
                     &mut out.curve_segments,
                 );
             }
@@ -601,17 +791,35 @@ fn project_exterior_cyclic(
     let authored_spans = (times.len() - 1) as u128;
     let max_spans = (window.width_px * super::m4::DENSE_SPANS_PER_PX).max(256.0) as u128;
     let rect = graph.rect();
-    let style = graph.style;
+    let style = graph.style.exterior(true, true);
 
     // Extreme zoom-out guard: sample densely across the exterior pixel span instead of
     // iterating thousands of sub-pixel cycles.
     if cycle_count.saturating_mul(authored_spans) > max_spans {
+        let seam = End::AUTHORED_KNOT | End::CYCLE_SEAM;
+        let mut style = style.trimmed(true, true);
+        let is_seam = |t: TickReal| {
+            t.raw_q64_64() as u64 == 0 && t.floor_tick().diff_i128(first).rem_euclid(period) == 0
+        };
+        if is_seam(side_min) {
+            style.endpoints.start = seam;
+        }
+        if is_seam(side_max) {
+            style.endpoints.end = seam;
+        }
+        if mode == Extrapolation::PingPong
+            && k_start & 1 != 0
+            && (k_start == k_end || (k_end == k_start + 1 && is_seam(side_max)))
+        {
+            style.origin |= Origin::REVERSED;
+        }
         let x0 = window.x(side_min);
         let x1 = window.x(side_max);
         let steps = libm::ceil(x1 - x0).clamp(2.0, 2048.0) as usize;
         let span = side_max.diff_f64(side_min);
-        let id = style.track_id;
-        let mut writer = PolylineWriter::new(&mut out.polyline_points, rect);
+        let sampler =
+            crate::eval::curve_eval::resolved_sampler(doc, style.track_id, graph.input.read_view)?;
+        let mut writer = PolylineWriter::new(&mut out.polyline_points, rect, style.endpoints);
         let mut prev: Option<Point> = None;
         for step in 0..=steps {
             let frac = step as f64 / steps as f64;
@@ -626,28 +834,30 @@ fn project_exterior_cyclic(
                     .unwrap_or(side_max)
                     .clamp(side_min, side_max)
             };
-            let value = evaluate_curve_at_view(doc, id, graph.input.read_view, time, None)?;
+            let value = sampler.sample(time, None);
             let point = graph.point(time, value);
             if let Some(a) = prev
-                && let Some(range) = writer.line(a, point)
+                && let Some((range, endpoints)) = writer.line(a, point)
             {
                 out.curve_segments.push(VisibleCurveSegment::Polyline {
                     track_id: style.track_id,
                     color_token: style.color_token,
                     point_start: range.start,
                     point_len: range.len(),
-                    selected: style.selected,
+                    endpoints,
+                    origin: style.origin | Origin::SAMPLED,
                 });
             }
             prev = Some(point);
         }
-        if let Some(range) = writer.finish() {
+        if let Some((range, endpoints)) = writer.finish() {
             out.curve_segments.push(VisibleCurveSegment::Polyline {
                 track_id: style.track_id,
                 color_token: style.color_token,
                 point_start: range.start,
                 point_len: range.len(),
-                selected: style.selected,
+                endpoints,
+                origin: style.origin | Origin::SAMPLED,
             });
         }
         return Ok(());
@@ -683,176 +893,210 @@ fn project_exterior_cyclic(
             };
             let s0_off = tick_i128_diff_f64(s0, window.min);
             let s1_off = tick_i128_diff_f64(s1, window.min);
-            if s1_off <= lo_off || s0_off >= hi_off {
+            if s1_off < lo_off || s0_off > hi_off {
                 continue;
             }
             let c0 = s0_off.max(lo_off);
             let c1 = s1_off.min(hi_off);
-            if c0 >= c1 {
-                continue;
+            let mut style = style;
+            if index == 0 {
+                style.endpoints.start |= End::CYCLE_SEAM;
             }
+            if index + 2 == times.len() {
+                style.endpoints.end |= End::CYCLE_SEAM;
+            }
+            if span.discontinuous() {
+                style.endpoints.end |= End::DISCONTINUITY;
+            }
+            if reversed {
+                style.origin |= Origin::REVERSED;
+                core::mem::swap(&mut style.endpoints.start, &mut style.endpoints.end);
+            }
+            let style = style.trimmed(c0 > s0_off, c1 < s1_off);
             let v0 = span.values[0] + y_offset;
             let v1 = span.values[1] + y_offset;
             let [left_v, right_v] = if reversed { [v1, v0] } else { [v0, v1] };
-            match span.tangents[0].interpolation {
-                Interpolation::Constant => {
-                    let y = graph.axis.value_to_y(v0);
-                    bezier_clip::emit_line(
-                        [[c0 * window.px_per_tick, y], [c1 * window.px_per_tick, y]],
-                        rect,
-                        style,
-                        &mut out.curve_segments,
-                    );
-                }
-                Interpolation::Linear => {
-                    let at = |off: f64| {
-                        let d0 = off - s0_off;
-                        let d1 = s1_off - off;
-                        let diff = right_v - left_v;
-                        let y = if !diff.is_finite() {
-                            graph
-                                .axis
-                                .value_to_y(left_v * (d1 / span_len) + right_v * (d0 / span_len))
-                        } else if d0 <= d1 {
-                            graph.axis.value_to_y_offset(left_v, diff * (d0 / span_len))
-                        } else {
-                            graph
-                                .axis
-                                .value_to_y_offset(right_v, -diff * (d1 / span_len))
-                        };
-                        [off * window.px_per_tick, y]
-                    };
-                    bezier_clip::emit_line([at(c0), at(c1)], rect, style, &mut out.curve_segments);
-                }
-                Interpolation::CubicBezier => {
-                    let ((out_t, out_v), (in_t, in_v)) = span.corrected_handles();
-                    let mut controls = if reversed {
-                        [
-                            [s0_off * window.px_per_tick, graph.axis.value_to_y(v1)],
-                            [
-                                (s0_off - in_t) * window.px_per_tick,
-                                graph.axis.value_to_y_offset(v1, in_v),
-                            ],
-                            [
-                                (s1_off - out_t) * window.px_per_tick,
-                                graph.axis.value_to_y_offset(v0, out_v),
-                            ],
-                            [s1_off * window.px_per_tick, graph.axis.value_to_y(v0)],
-                        ]
-                    } else {
-                        [
-                            [s0_off * window.px_per_tick, graph.axis.value_to_y(v0)],
-                            [
-                                (s0_off + out_t) * window.px_per_tick,
-                                graph.axis.value_to_y_offset(v0, out_v),
-                            ],
-                            [
-                                (s1_off + in_t) * window.px_per_tick,
-                                graph.axis.value_to_y_offset(v1, in_v),
-                            ],
-                            [s1_off * window.px_per_tick, graph.axis.value_to_y(v1)],
-                        ]
-                    };
-                    let param_at = |target_real: TickReal| -> f64 {
-                        let mapped =
-                            map_extrapolation(target_real, first, last, mode, mode, 0.0, [0.0; 2])
-                                .mapped_time;
-                        let u = bezier_parameter_at_real(
-                            span.times[0],
-                            &span.tangents[0],
-                            span.times[1],
-                            &span.tangents[1],
-                            mapped,
+            if c0 < c1 {
+                match span.tangents[0].interpolation {
+                    Interpolation::Constant => {
+                        let y = graph.axis.value_to_y(v0);
+                        bezier_clip::emit_line(
+                            [[c0 * window.px_per_tick, y], [c1 * window.px_per_tick, y]],
+                            rect,
+                            style,
+                            &mut out.curve_segments,
                         );
-                        if reversed { 1.0 - u } else { u }
-                    };
-                    let u0 = if c0 > s0_off { param_at(side_min) } else { 0.0 };
-                    let mut u1 = if c1 < s1_off { param_at(side_max) } else { 1.0 };
-                    if u0 > 0.0 && u0 < 1.0 {
-                        let (_, right_half) = de_casteljau_split_at_u(controls, u0);
-                        controls = right_half;
-                        u1 = ((u1 - u0) / (1.0 - u0)).clamp(0.0, 1.0);
                     }
-                    if u1 > 0.0 && u1 < 1.0 {
-                        let (left_half, _) = de_casteljau_split_at_u(controls, u1);
-                        controls = left_half;
-                    }
-                    bezier_clip::emit_cubic(controls, rect, style, &mut out.curve_segments);
-                }
-                Interpolation::Easing(spec) => {
-                    let s_lo = ((c0 - s0_off) / span_len).clamp(0.0, 1.0);
-                    let s_hi = ((c1 - s0_off) / span_len).clamp(0.0, 1.0);
-                    let (e_lo, e_hi) = if reversed {
-                        (1.0 - s_hi, 1.0 - s_lo)
-                    } else {
-                        (s_lo, s_hi)
-                    };
-                    let x0 = c0 * window.px_per_tick;
-                    let x1 = c1 * window.px_per_tick;
-                    let dv = v1 - v0;
-                    let mut writer = PolylineWriter::new(&mut out.polyline_points, rect);
-                    let mut emit = |range: Range<usize>| {
-                        out.curve_segments.push(VisibleCurveSegment::Polyline {
-                            track_id: style.track_id,
-                            color_token: style.color_token,
-                            point_start: range.start,
-                            point_len: range.len(),
-                            selected: style.selected,
-                        });
-                    };
-                    if e_lo < e_hi {
-                        bezier_clip::easing_polyline(
-                            spec,
-                            [e_lo, e_hi],
-                            |u, factor| {
-                                let f = if reversed {
-                                    (e_hi - u) / (e_hi - e_lo)
-                                } else {
-                                    (u - e_lo) / (e_hi - e_lo)
-                                };
-                                let y = if dv.is_finite() {
-                                    graph.axis.value_to_y_offset(v0, dv * factor)
-                                } else {
-                                    graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
-                                };
-                                [x0 + f * (x1 - x0), y]
-                            },
-                            |a, b| {
-                                if let Some(range) = writer.line(a, b) {
-                                    emit(range);
-                                }
-                            },
-                        );
-                    } else {
-                        let factor = eval_easing(spec, e_lo);
-                        let y = if dv.is_finite() {
-                            graph.axis.value_to_y_offset(v0, dv * factor)
-                        } else {
-                            graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
+                    Interpolation::Linear => {
+                        let at = |off: f64| {
+                            let d0 = off - s0_off;
+                            let d1 = s1_off - off;
+                            let diff = right_v - left_v;
+                            let y = if !diff.is_finite() {
+                                graph.axis.value_to_y(
+                                    left_v * (d1 / span_len) + right_v * (d0 / span_len),
+                                )
+                            } else if d0 <= d1 {
+                                graph.axis.value_to_y_offset(left_v, diff * (d0 / span_len))
+                            } else {
+                                graph
+                                    .axis
+                                    .value_to_y_offset(right_v, -diff * (d1 / span_len))
+                            };
+                            [off * window.px_per_tick, y]
                         };
-                        if let Some(range) = writer.line([x0, y], [x1, y]) {
-                            emit(range);
+                        bezier_clip::emit_line(
+                            [at(c0), at(c1)],
+                            rect,
+                            style,
+                            &mut out.curve_segments,
+                        );
+                    }
+                    Interpolation::CubicBezier => {
+                        let ((out_t, out_v), (in_t, in_v)) = span.corrected_handles();
+                        let mut controls = if reversed {
+                            [
+                                [s0_off * window.px_per_tick, graph.axis.value_to_y(v1)],
+                                [
+                                    (s0_off - in_t) * window.px_per_tick,
+                                    graph.axis.value_to_y_offset(v1, in_v),
+                                ],
+                                [
+                                    (s1_off - out_t) * window.px_per_tick,
+                                    graph.axis.value_to_y_offset(v0, out_v),
+                                ],
+                                [s1_off * window.px_per_tick, graph.axis.value_to_y(v0)],
+                            ]
+                        } else {
+                            [
+                                [s0_off * window.px_per_tick, graph.axis.value_to_y(v0)],
+                                [
+                                    (s0_off + out_t) * window.px_per_tick,
+                                    graph.axis.value_to_y_offset(v0, out_v),
+                                ],
+                                [
+                                    (s1_off + in_t) * window.px_per_tick,
+                                    graph.axis.value_to_y_offset(v1, in_v),
+                                ],
+                                [s1_off * window.px_per_tick, graph.axis.value_to_y(v1)],
+                            ]
+                        };
+                        let param_at = |target_real: TickReal| -> f64 {
+                            let mapped = map_extrapolation(
+                                target_real,
+                                first,
+                                last,
+                                mode,
+                                mode,
+                                0.0,
+                                [0.0; 2],
+                            )
+                            .mapped_time;
+                            let u = bezier_parameter_at_real(
+                                span.times[0],
+                                &span.tangents[0],
+                                span.times[1],
+                                &span.tangents[1],
+                                mapped,
+                            );
+                            if reversed { 1.0 - u } else { u }
+                        };
+                        let u0 = if c0 > s0_off { param_at(side_min) } else { 0.0 };
+                        let mut u1 = if c1 < s1_off { param_at(side_max) } else { 1.0 };
+                        if u0 > 0.0 && u0 < 1.0 {
+                            let (_, right_half) = de_casteljau_split_at_u(controls, u0);
+                            controls = right_half;
+                            u1 = ((u1 - u0) / (1.0 - u0)).clamp(0.0, 1.0);
                         }
+                        if u1 > 0.0 && u1 < 1.0 {
+                            let (left_half, _) = de_casteljau_split_at_u(controls, u1);
+                            controls = left_half;
+                        }
+                        bezier_clip::emit_cubic(controls, rect, style, &mut out.curve_segments);
                     }
-                    if let Some(range) = writer.finish() {
-                        emit(range);
+                    Interpolation::Easing(spec) => {
+                        let s_lo = ((c0 - s0_off) / span_len).clamp(0.0, 1.0);
+                        let s_hi = ((c1 - s0_off) / span_len).clamp(0.0, 1.0);
+                        let (e_lo, e_hi) = if reversed {
+                            (1.0 - s_hi, 1.0 - s_lo)
+                        } else {
+                            (s_lo, s_hi)
+                        };
+                        let x0 = c0 * window.px_per_tick;
+                        let x1 = c1 * window.px_per_tick;
+                        let dv = v1 - v0;
+                        let mut writer =
+                            PolylineWriter::new(&mut out.polyline_points, rect, style.endpoints);
+                        let mut emit = |range: Range<usize>, endpoints: SegmentEndpoints| {
+                            out.curve_segments.push(VisibleCurveSegment::Polyline {
+                                track_id: style.track_id,
+                                color_token: style.color_token,
+                                point_start: range.start,
+                                point_len: range.len(),
+                                endpoints,
+                                origin: style.origin | Origin::SAMPLED,
+                            });
+                        };
+                        if e_lo < e_hi {
+                            bezier_clip::easing_polyline(
+                                spec,
+                                [0., 1.],
+                                |f, _| {
+                                    let u = if reversed {
+                                        e_hi - f * (e_hi - e_lo)
+                                    } else {
+                                        e_lo + f * (e_hi - e_lo)
+                                    };
+                                    let factor = eval_easing(spec, u);
+                                    let y = if dv.is_finite() {
+                                        graph.axis.value_to_y_offset(v0, dv * factor)
+                                    } else {
+                                        graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
+                                    };
+                                    [x0 + f * (x1 - x0), y]
+                                },
+                                |a, b| {
+                                    if let Some((range, endpoints)) = writer.line(a, b) {
+                                        emit(range, endpoints);
+                                    }
+                                },
+                            );
+                        } else {
+                            let factor = eval_easing(spec, e_lo);
+                            let y = if dv.is_finite() {
+                                graph.axis.value_to_y_offset(v0, dv * factor)
+                            } else {
+                                graph.axis.value_to_y((1.0 - factor) * v0 + factor * v1)
+                            };
+                            if let Some((range, endpoints)) = writer.line([x0, y], [x1, y]) {
+                                emit(range, endpoints);
+                            }
+                        }
+                        if let Some((range, endpoints)) = writer.finish() {
+                            emit(range, endpoints);
+                        }
                     }
                 }
             }
             let exact_right = span.exact_right + y_offset;
-            if !reversed && s1_off >= lo_off && s1_off <= hi_off && v1 != exact_right {
-                bezier_clip::emit_line(
-                    [
-                        [s1_off * window.px_per_tick, graph.axis.value_to_y(v1)],
-                        [
-                            s1_off * window.px_per_tick,
-                            graph.axis.value_to_y(exact_right),
-                        ],
-                    ],
-                    rect,
-                    style,
-                    &mut out.curve_segments,
-                );
+            let jump = if reversed { s0_off } else { s1_off };
+            let incoming = if span.tangents[0].interpolation == Interpolation::Constant {
+                v0
+            } else {
+                v1
+            };
+            if jump >= lo_off && jump <= hi_off && incoming != exact_right && k != 0 {
+                let mut points = [incoming, exact_right]
+                    .map(|v| [jump * window.px_per_tick, graph.axis.value_to_y(v)]);
+                if reversed {
+                    points.reverse();
+                }
+                let edge = if reversed {
+                    style.endpoints.start
+                } else {
+                    style.endpoints.end
+                };
+                bezier_clip::emit_line(points, rect, style.jump(edge), &mut out.curve_segments);
             }
         }
         // Connect vertical cycle seams when Cycle wraps between unequal endpoints.
@@ -867,7 +1111,7 @@ fn project_exterior_cyclic(
                         [x, graph.axis.value_to_y(samples.values()[0])],
                     ],
                     rect,
-                    style,
+                    style.jump(End::CYCLE_SEAM | End::AUTHORED_KNOT),
                     &mut out.curve_segments,
                 );
             }
@@ -909,16 +1153,50 @@ impl CurveSpan {
         }
     }
 
-    pub fn len(self) -> f64 {
+    #[allow(clippy::float_cmp)]
+    fn discontinuous(&self) -> bool {
+        let incoming = if self.tangents[0].interpolation == Interpolation::Constant {
+            self.values[0]
+        } else {
+            self.values[1]
+        };
+        incoming != self.exact_right
+    }
+    fn outside(&self, axis: ValueAxis) -> bool {
+        let [a, b] = self.values;
+        let mut lo = a.min(self.exact_right);
+        let mut hi = a.max(self.exact_right);
+        match self.tangents[0].interpolation {
+            Interpolation::Easing(_) => return false,
+            Interpolation::Constant => {}
+            Interpolation::Linear => {
+                lo = lo.min(b);
+                hi = hi.max(b);
+            }
+            Interpolation::CubicBezier => {
+                for v in [a + self.tangents[0].out_dv, b + self.tangents[1].in_dv, b] {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        outside(
+            axis,
+            SpanValueBounds {
+                min_v: lo,
+                max_v: hi,
+            },
+        )
+    }
+    pub fn len(&self) -> f64 {
         self.times[1].diff_i128(self.times[0]) as f64
     }
 
-    pub fn corrected_handles(self) -> ((f64, f64), (f64, f64)) {
-        let [a, b] = self.tangents;
-        monotone_span_handles(self.len(), &a, &b)
+    pub fn corrected_handles(&self) -> ((f64, f64), (f64, f64)) {
+        monotone_span_handles(self.len(), &self.tangents[0], &self.tangents[1])
     }
 
-    fn controls(self, graph: GraphCurve<'_>) -> Cubic {
+    fn controls(&self, graph: GraphCurve<'_>) -> Cubic {
         let ((out_t, out_v), (in_t, in_v)) = self.corrected_handles();
         let window = graph.input.window;
         let left = TickReal::from_tick(self.times[0]);
@@ -940,10 +1218,23 @@ impl CurveSpan {
 }
 
 #[allow(clippy::float_cmp)]
-fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSnapshot) {
+fn project_span(
+    graph: GraphCurve<'_>,
+    span: &CurveSpan,
+    out: &mut TimelineViewSnapshot,
+    cull: bool,
+) {
+    if cull && span.outside(graph.axis) {
+        return;
+    }
     let GraphCurve { input, axis, style } = graph;
     let [left, right] = span.times.map(TickReal::from_tick);
     let [v0, v1] = span.values;
+    let mut style = style;
+    if span.discontinuous() {
+        style.endpoints.end |= End::DISCONTINUITY;
+    }
+    let style = style.trimmed(left < input.window.min, right > input.window.max);
     let p0 = graph.point(left, v0);
     let p1 = graph.point(right, v1);
     let exact = graph.point(right, span.exact_right);
@@ -987,14 +1278,15 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
             let hi = end.ratio_in_span(span.times[0], span.times[1]);
             let x0 = input.window.x(start);
             let x1 = input.window.x(end);
-            let mut writer = PolylineWriter::new(&mut out.polyline_points, rect);
-            let mut emit = |range: Range<usize>| {
+            let mut writer = PolylineWriter::new(&mut out.polyline_points, rect, style.endpoints);
+            let mut emit = |range: Range<usize>, endpoints: SegmentEndpoints| {
                 out.curve_segments.push(VisibleCurveSegment::Polyline {
                     track_id: style.track_id,
                     color_token: style.color_token,
                     point_start: range.start,
                     point_len: range.len(),
-                    selected: style.selected,
+                    endpoints,
+                    origin: style.origin | Origin::SAMPLED,
                 });
             };
             let dv = v1 - v0;
@@ -1012,8 +1304,8 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
                         [x0 + f * (x1 - x0), y]
                     },
                     |a, b| {
-                        if let Some(range) = writer.line(a, b) {
-                            emit(range);
+                        if let Some((range, endpoints)) = writer.line(a, b) {
+                            emit(range, endpoints);
                         }
                     },
                 );
@@ -1024,106 +1316,173 @@ fn project_span(graph: GraphCurve<'_>, span: CurveSpan, out: &mut TimelineViewSn
                 } else {
                     axis.value_to_y((1.0 - factor) * v0 + factor * v1)
                 };
-                if let Some(range) = writer.line([x0, y], [x1, y]) {
-                    emit(range);
+                if let Some((range, endpoints)) = writer.line([x0, y], [x1, y]) {
+                    emit(range, endpoints);
                 }
             }
-            if let Some(range) = writer.finish() {
-                emit(range);
+            if let Some((range, endpoints)) = writer.finish() {
+                emit(range, endpoints);
             }
         }
     }
     if input.window.contains(right) && p1 != exact {
-        bezier_clip::emit_line([p1, exact], rect, style, &mut out.curve_segments);
+        bezier_clip::emit_line(
+            [p1, exact],
+            rect,
+            style.jump(End::AUTHORED_KNOT),
+            &mut out.curve_segments,
+        );
     }
 }
 
-struct GraphKeys<'a> {
-    ids: &'a [KeyId],
-    survivors: &'a [(KeyId, KeyId)],
+fn dense_index(curve: ResolvedCurveTrack<'_>, key: KeyId) -> Option<usize> {
+    match curve {
+        ResolvedCurveTrack::Committed(c) => c.dense_index(key),
+        ResolvedCurveTrack::Preview(c) => c.projected().dense_index(key),
+    }
 }
-
-impl<'a> GraphKeys<'a> {
-    fn new(curve: ResolvedCurveTrack<'a>) -> Self {
-        match curve {
-            ResolvedCurveTrack::Committed(track) => Self {
-                ids: track.dense_to_key(),
-                survivors: &[],
-            },
-            ResolvedCurveTrack::Preview(track) => Self {
-                ids: track.projected().dense_to_key(),
-                survivors: track.projected().survivor_map(),
-            },
-        }
+fn key_id(curve: ResolvedCurveTrack<'_>, i: usize) -> KeyId {
+    match curve {
+        ResolvedCurveTrack::Committed(c) => c.dense_to_key()[i],
+        ResolvedCurveTrack::Preview(c) => c.projected().dense_to_key()[i],
     }
-
-    fn survivor(&self, key: KeyId) -> KeyId {
-        self.survivors
-            .binary_search_by_key(&key, |&(id, _)| id)
-            .map_or(key, |i| self.survivors[i].1)
-    }
-
-    fn selected(&self, input: ProjectionInput<'_>, track_id: TrackId, i: usize) -> bool {
-        let id = self.ids[i];
-        input.key_selected(track_id, id)
-            || (!self.survivors.is_empty()
-                && input
-                    .selected_keys(track_id)
-                    .iter()
-                    .any(|&(_, k)| self.survivor(k) == id))
+}
+impl GraphCurve<'_> {
+    fn key(self, curve: ResolvedCurveTrack<'_>, i: usize) -> Option<VisibleGraphKey> {
+        let samples = curve.samples();
+        let tick = samples.times()[i];
+        let value = samples.values()[i];
+        let p = self.point(tick.into(), value);
+        self.rect().contains(p).then(|| VisibleGraphKey {
+            track_id: self.style.track_id,
+            key_id: key_id(curve, i),
+            tick,
+            value,
+            position_px: p.map(finite_pixel),
+            interpolation: samples.tangents()[i].interpolation,
+        })
     }
 }
 
-fn project_controls(
-    graph: GraphCurve<'_>,
-    curve: ResolvedCurveTrack<'_>,
-    dense: bool,
+/// Resolve collision survivors once per selection. Hover reuses this sparse index.
+pub(super) fn select(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
     out: &mut TimelineViewSnapshot,
-) {
-    let GraphCurve { input, style, .. } = graph;
-    let selected_keys = input.selected_keys(style.track_id);
-    let hovered = input
-        .overlay
-        .hovered_key
-        .filter(|&(id, _)| id == style.track_id)
-        .map(|(_, key)| key);
-    if dense && selected_keys.is_empty() && hovered.is_none() {
-        return;
+) -> Result<()> {
+    out.active_keys.clear();
+    for group in input.keys.chunk_by(|a, b| a.0 == b.0) {
+        let track = group[0].0;
+        let Some(i) = out.curve_index(track) else {
+            continue;
+        };
+        let curve = doc.resolve_curve_track(track, input.read_view)?;
+        out.active_keys.extend(
+            group
+                .iter()
+                .filter_map(|&(_, k)| Some((i, dense_index(curve, k)?))),
+        );
     }
-    let samples = curve.samples();
-    let visible = input.window.key_indices(samples.times());
-    let keys = GraphKeys::new(curve);
-    let hovered = hovered.map(|key| keys.survivor(key));
-    let mut emit = |i| {
-        let key_id = keys.ids[i];
-        let selected = keys.selected(input, style.track_id, i);
-        let hovered = hovered == Some(key_id);
-        if !dense || selected || hovered {
-            let tick = samples.times()[i];
-            let value = samples.values()[i];
-            let position = graph.point(tick.into(), value);
-            if graph.rect().contains(position) {
-                out.graph_keys.push(VisibleGraphKey {
-                    track_id: style.track_id,
-                    key_id,
-                    tick,
-                    value,
-                    position_px: position.map(finite_pixel),
-                    interpolation: samples.tangents()[i].interpolation,
-                    selected,
-                    hovered,
-                });
+    out.active_keys.sort_unstable();
+    out.active_keys.dedup();
+    for &track in input.overlay.selected_tracks {
+        if let Some(r) = out.curve_ranges_for_track(track) {
+            let range = r.curve_segments.clone();
+            out.interaction
+                .selected_curve_segments
+                .extend(range.map(|j| j as u32));
+        }
+    }
+    for keys in out.active_keys.chunk_by(|a, b| a.0 == b.0) {
+        let i = keys[0].0;
+        let r = &out.curve_offsets[i];
+        let curve = doc.resolve_curve_track(r.track_id, input.read_view)?;
+        let selected = |index| keys.binary_search(&(i, index)).is_ok();
+        for j in r.graph_keys.clone() {
+            if dense_index(curve, out.graph_keys[j].key_id).is_some_and(selected) {
+                out.interaction.selected_graph_keys.push(j as u32);
             }
         }
-        if !selected && !hovered {
-            return;
-        }
-        let mut add = |span_index: usize, side| {
-            let span = CurveSpan::new(samples, span_index);
-            if span.tangents[0].interpolation != Interpolation::CubicBezier {
-                return;
+        for j in r.curve_segments.clone() {
+            if out.segment_spans[j]
+                .is_some_and(|span| selected(span.get() - 1) || selected(span.get()))
+            {
+                out.interaction.selected_curve_segments.push(j as u32);
             }
-            let [p0, p1, p2, p3] = span.controls(graph);
+        }
+    }
+    out.interaction.selected_curve_segments.sort_unstable();
+    out.interaction.selected_curve_segments.dedup();
+    Ok(())
+}
+
+pub(super) fn controls(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    axis: Option<ValueAxis>,
+    out: &mut TimelineViewSnapshot,
+) -> Result<bool> {
+    let hovered = if let Some((track, key)) = input.overlay.hovered_key()
+        && let Some(i) = out.curve_index(track)
+    {
+        dense_index(doc.resolve_curve_track(track, input.read_view)?, key).map(|index| (i, index))
+    } else {
+        None
+    };
+    let state = &mut out.interaction;
+    let old = &mut out.scratch_graph;
+    old.handles.clone_from(&state.tangent_handles);
+    old.dense.clone_from(&state.dense_graph_keys);
+    state.tangent_handles.clear();
+    state.dense_graph_keys.clear();
+    let split = hovered.map_or(0, |h| out.active_keys.partition_point(|&key| key < h));
+    let extra = hovered.filter(|h| out.active_keys.get(split) != Some(h));
+    for (i, index) in out.active_keys[..split]
+        .iter()
+        .copied()
+        .chain(extra)
+        .chain(out.active_keys[split..].iter().copied())
+    {
+        let Some(axis) = axis else {
+            break;
+        };
+        let range = &out.scratch_curve_ranges[i];
+        let track_id = range.track;
+        let axis = out
+            .y_axis_info
+            .normalization_ranges
+            .get(i)
+            .map_or(axis, |r| axis.with_range([r.min, r.max]));
+        let graph = GraphCurve {
+            input,
+            axis,
+            style: CurveStyle::authored(track_id),
+        };
+        let curve = doc.resolve_curve_track(track_id, input.read_view)?;
+        let samples = curve.samples();
+        if !input.window.contains(samples.times()[index].into()) {
+            continue;
+        }
+        if range.dense
+            && let Some(key) = graph.key(curve, index)
+        {
+            state.dense_graph_keys.push(key);
+        }
+        let key_id = key_id(curve, index);
+        for (left, side) in [
+            (index.checked_sub(1), TangentSide::Incoming),
+            (
+                (index + 1 < samples.times().len()).then_some(index),
+                TangentSide::Outgoing,
+            ),
+        ] {
+            let Some(left) = left else {
+                continue;
+            };
+            if samples.tangents()[left].interpolation != Interpolation::CubicBezier {
+                continue;
+            }
+            let [p0, p1, p2, p3] = CurveSpan::new(samples, left).controls(graph);
             let (knot, handle) = match side {
                 TangentSide::Incoming => (p3, p2),
                 TangentSide::Outgoing => (p0, p1),
@@ -1131,51 +1490,57 @@ fn project_controls(
             if !graph.rect().contains(knot)
                 || handle
                     .iter()
-                    .any(|&p| !p.is_finite() || p.abs() > f64::from(f32::MAX))
+                    .any(|p| !p.is_finite() || p.abs() > f64::from(f32::MAX))
             {
-                return;
+                continue;
             }
-            out.tangent_handles.push(VisibleTangentHandle {
-                track_id: style.track_id,
+            let hovered = hovered == Some((i, index))
+                && matches!(input.overlay.hovered,Some(super::HoverTarget::TangentHandle{side:s,..}) if s==side);
+            state.tangent_handles.push(VisibleTangentHandle {
+                track_id,
                 key_id,
                 side,
                 knot_px: knot.map(finite_pixel),
                 handle_px: handle.map(finite_pixel),
-                selected,
+                selected: extra != Some((i, index)),
                 hovered,
             });
-        };
-        if let Some(left) = i.checked_sub(1) {
-            add(left, TangentSide::Incoming);
-        }
-        if i + 1 < samples.times().len() {
-            add(i, TangentSide::Outgoing);
-        }
-    };
-    if dense
-        && let ResolvedCurveTrack::Committed(track) = curve
-        && selected_keys.len() < visible.len()
-    {
-        let mut previous = None;
-        for key in selected_keys.iter().map(|&(_, key)| key) {
-            if previous != Some(key)
-                && let Some(i) = track.dense_index(key).filter(|i| visible.contains(i))
-            {
-                emit(i);
-            }
-            previous = Some(key);
-        }
-        if let Some(key) = hovered
-            && !input.key_selected(style.track_id, key)
-            && let Some(i) = track.dense_index(key).filter(|i| visible.contains(i))
-        {
-            emit(i);
-        }
-    } else {
-        for i in visible {
-            emit(i);
         }
     }
+    let handles = |h: &VisibleTangentHandle| (h.track_id, h.key_id, h.side);
+    let keys = |k: &VisibleGraphKey| (k.track_id, k.key_id);
+    let rebased = !old
+        .handles
+        .iter()
+        .map(handles)
+        .eq(state.tangent_handles.iter().map(handles))
+        || !old
+            .dense
+            .iter()
+            .map(keys)
+            .eq(state.dense_graph_keys.iter().map(keys));
+    if out.damage.contains(&super::ProjectionDamage::Styles)
+        && (old.handles != state.tangent_handles || old.dense != state.dense_graph_keys)
+    {
+        for track in old
+            .handles
+            .iter()
+            .chain(&state.tangent_handles)
+            .map(|h| h.track_id)
+            .chain(
+                old.dense
+                    .iter()
+                    .chain(&state.dense_graph_keys)
+                    .map(|k| k.track_id),
+            )
+        {
+            let damage = super::ProjectionDamage::Handles(track);
+            if out.damage.last() != Some(&damage) {
+                out.damage.push(damage);
+            }
+        }
+    }
+    Ok(rebased)
 }
 
 impl TimelineViewSnapshot {
@@ -1195,7 +1560,7 @@ impl TimelineViewSnapshot {
                 m4_strips,
                 m4_points,
                 graph_keys,
-                tangent_handles,
+                m4_spans,
             ] = ranges;
             self.curve_by_slot[curve.track.index() as usize] = self.curve_offsets.len();
             self.curve_offsets.push(super::CurvePrimitiveRanges {
@@ -1206,7 +1571,7 @@ impl TimelineViewSnapshot {
                 m4_strips,
                 m4_points,
                 graph_keys,
-                tangent_handles,
+                m4_spans,
             });
         }
     }

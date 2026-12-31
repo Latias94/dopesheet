@@ -272,6 +272,16 @@ impl TimeAxis {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum DenseCurveOutput {
+    #[default]
+    Polyline,
+    Envelope,
+    Both,
+}
+
 /// 2D horizontal time + vertical value/scroll viewport mapping (ADR-0001 / ADR-0004).
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -286,6 +296,8 @@ pub struct Viewport2D {
     /// Nonnegative vertical offset. Scrolling gestures clamp to the available row extent.
     pub scroll_y_px: f32,
     pub mode: ViewMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dense_curve_output: DenseCurveOutput,
     pub ruler_mode: RulerMode,
     pub layout: RowLayoutConfig,
 }
@@ -300,6 +312,7 @@ impl Default for Viewport2D {
             canvas_px: (960.0, 480.0),
             scroll_y_px: 0.0,
             mode: ViewMode::DopeSheet,
+            dense_curve_output: DenseCurveOutput::default(),
             ruler_mode: RulerMode::Seconds,
             layout: RowLayoutConfig::default(),
         }
@@ -788,8 +801,7 @@ pub struct ViewOverlayInput<'a> {
     pub selected_keys: &'a [(TrackId, KeyId)],
     pub selected_clips: &'a [ClipId],
     pub selected_markers: &'a [MarkerId],
-    pub hovered_key: Option<(TrackId, KeyId)>,
-    pub hovered_clip: Option<ClipId>,
+    pub hovered: Option<super::HoverTarget>,
     pub playhead: TickReal,
     pub loop_range: Option<TickRange>,
     pub snap_guides: &'a [SnapGuide],
@@ -834,9 +846,13 @@ impl<'a> ViewOverlayInput<'a> {
             let (_, min, max) = self.track_extremum_locks[index];
             return Some((min, max));
         }
-        self.track_extremum_locks
-            .iter()
-            .find_map(|&(id, min, max)| (id == track).then_some((min, max)))
+        None
+    }
+    pub fn hovered_key(&self) -> Option<(TrackId, KeyId)> {
+        self.hovered.and_then(super::HoverTarget::key)
+    }
+    pub fn hovered_clip(&self) -> Option<ClipId> {
+        self.hovered.and_then(super::HoverTarget::clip)
     }
 }
 

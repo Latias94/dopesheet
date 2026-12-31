@@ -117,9 +117,11 @@ pub use transaction::{
 };
 #[cfg(feature = "edit")]
 pub use view::{
-    CurvePrimitiveRanges, ExpandedRowIndex, FilterWorkspace, LayerRevisions, ProjectionDamage,
-    RangeBarConfig, RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges,
-    ScrollAlignment, SnapshotTextPool, TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindHeights,
-    TrackValueAxis, UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueTick,
-    ValueTickIter, ValueTickSolver, ViewUpdate,
+    CurvePrimitiveRanges, DenseCurveOutput, ExpandedRowIndex, FilterWorkspace, HoverTarget,
+    InteractionSnapshot, LayerRevisions, ProjectionDamage, RangeBarConfig, RangeBarGeometry,
+    RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment,
+    SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, SnapshotTextPool, SummarySelection,
+    TangentSide, TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindHeights, TrackValueAxis,
+    UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueTick, ValueTickIter,
+    ValueTickSolver, ViewUpdate, VisibleCurveSegment, VisibleM4Span,
 };

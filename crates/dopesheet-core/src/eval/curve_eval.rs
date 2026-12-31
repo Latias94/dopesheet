@@ -40,6 +40,14 @@ pub fn evaluate_curve_at_view(
     time: TickReal,
     cursor: Option<&mut EvalCursor>,
 ) -> Result<f64> {
+    Ok(resolved_sampler(doc, track_id, view)?.sample(time, cursor))
+}
+#[cfg(feature = "edit")]
+pub(crate) fn resolved_sampler(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    view: ReadView,
+) -> Result<ScalarRead<'_>> {
     let (entry, curve) = scalar_entry(doc, track_id)?;
     let mut read = ScalarRead::new(doc, track_id, entry, curve);
     if let ResolvedCurveTrack::Preview(preview) = doc.resolve_curve_track(track_id, view)? {
@@ -47,7 +55,7 @@ pub fn evaluate_curve_at_view(
         read.default_value = preview.default_value();
         read.binding.preview_seq = doc.preview_seq();
     }
-    Ok(read.sample(time, cursor))
+    Ok(read)
 }
 
 fn scalar_entry(doc: &TimelineDoc, track: TrackId) -> Result<(&TrackEntry, &CurveTrack)> {
@@ -58,7 +66,7 @@ fn scalar_entry(doc: &TimelineDoc, track: TrackId) -> Result<(&TrackEntry, &Curv
     Ok((entry, curve))
 }
 
-struct ScalarRead<'a> {
+pub(crate) struct ScalarRead<'a> {
     samples: CurveSamples<'a>,
     default_value: f64,
     extrapolation: [Extrapolation; 2],
@@ -82,7 +90,7 @@ impl<'a> ScalarRead<'a> {
     }
 
     #[inline]
-    fn sample(&self, time: TickReal, cursor: Option<&mut EvalCursor>) -> f64 {
+    pub(crate) fn sample(&self, time: TickReal, cursor: Option<&mut EvalCursor>) -> f64 {
         if self.modifiers.is_empty() {
             return self.sample_base(time, cursor);
         }
@@ -730,9 +738,21 @@ impl CurveSources {
         #[cfg(feature = "edit")]
         if matches!(params.view, EvalReadView::Preview(_)) {
             // Preview samples never enter the committed span cache.
-            for (&track, value) in self.tracks.iter().zip(values) {
-                *value = evaluate_curve_at_view(doc, track, ReadView::ActivePreview, time, None)
-                    .expect("validated publication and scalar source");
+            for ((&track, span), value) in self.tracks.iter().zip(spans).zip(values) {
+                if doc.preview().track_index(track).is_some() {
+                    *value =
+                        evaluate_curve_at_view(doc, track, ReadView::ActivePreview, time, None)
+                            .expect("validated publication and scalar source");
+                } else {
+                    let modifiers = compiled_curve(doc, track.index()).modifiers();
+                    let mapped = eval_modifier_time(modifiers, time);
+                    let base = span
+                        .try_sample(mapped, mapped.floor_tick().0, (mapped.0 as u64) == 0)
+                        .unwrap_or_else(|| {
+                            refill_and_sample_slot(doc, track.index(), mapped, span)
+                        });
+                    *value = eval_modifier_value(modifiers, time, base);
+                }
             }
             return;
         }
@@ -1365,6 +1385,7 @@ impl CompiledCurveBatch {
 
     /// Recompiles on every call so even same-length topology changes take effect.
     #[deprecated(
+        since = "0.4.0",
         note = "Use CompiledCurvePlan::evaluate and explicitly recompile when requests change"
     )]
     pub fn evaluate_sync(
@@ -1629,4 +1650,52 @@ fn evaluate_batch(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "edit"))]
+#[test]
+fn preview_populates_committed_cache_only_for_untouched_tracks() {
+    use crate::curve::KeyTangent;
+    use crate::model::{CurveKey, preview::KeyCollisionPolicy};
+    let mut doc = TimelineDoc::new(crate::DocId(84));
+    let tracks = [(); 2].map(|()| {
+        let mut curve = CurveTrack::default();
+        for t in [0, 10] {
+            curve
+                .insert_key(CurveKey::new(
+                    Tick(t),
+                    1.,
+                    KeyTangent {
+                        interpolation: Interpolation::Linear,
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+        doc.add_track(None, TrackKind::Curve(curve)).unwrap()
+    });
+    let mut sources = CurveSources::new();
+    sources.compile(&doc, &tracks);
+    let lease = doc
+        .begin_lease(
+            crate::SessionId(1),
+            &tracks[..1],
+            KeyCollisionPolicy::KeepExisting,
+        )
+        .unwrap();
+    doc.update_lease_curve(lease, tracks[0], |k| {
+        Ok(CurveKey {
+            value: 2.,
+            ..k.begin
+        })
+    })
+    .unwrap();
+    let mut cache = [CachedSpan::EMPTY; 2];
+    let mut values = [0.; 2];
+    let params = PlaybackParams::new(Tick(5).into())
+        .with_view(EvalReadView::from_view(&doc, ReadView::ActivePreview).unwrap());
+    sources.sample(&doc, params, &mut cache, &mut values);
+    assert_eq!(values, [2., 1.]);
+    assert_eq!(cache[0].kind, SPAN_EMPTY);
+    assert_ne!(cache[1].kind, SPAN_EMPTY);
 }

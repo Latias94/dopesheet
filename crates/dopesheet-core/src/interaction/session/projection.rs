@@ -54,8 +54,7 @@ impl TimelineSession {
             selected_keys: &self.selection.keys,
             selected_clips: &self.selection.clips,
             selected_markers: &self.selection.markers,
-            hovered_key: self.hovered_key,
-            hovered_clip: self.hovered_clip,
+            hovered: self.hovered,
             playhead: self.playback.playhead(),
             loop_range: self.playback.loop_mode().range(),
             snap_guides: self.guide.as_slice(),
@@ -123,7 +122,19 @@ impl TimelineSession {
         if !cage || !self.capabilities.contains(Caps::KEY_EDIT) {
             overlay.retime_cage = None;
         }
-        let mut oracle = HitTest::new(doc, &self.viewport, self.read_view(), overlay);
+        if self.grouped.borrow().version != self.selection.version {
+            let mut grouped = self.grouped.borrow_mut();
+            grouped.keys.clone_from(&self.selection.keys);
+            grouped.keys.sort_unstable();
+            grouped.version = self.selection.version;
+        }
+        let mut oracle = HitTest::with_index(
+            doc,
+            &self.viewport,
+            self.read_view(),
+            &overlay,
+            Some(&self.grouped),
+        );
         oracle.rows = self.try_refresh_rows(doc).ok().map(|()| &self.rows);
         oracle.playhead_hit_mode = self.profile.playhead_hit_mode;
         oracle.radii = self.hit_radii;

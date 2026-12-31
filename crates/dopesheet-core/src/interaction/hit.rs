@@ -143,8 +143,21 @@ pub enum HitTarget {
     Empty,
 }
 
+/// The session keeps insertion order for primary selection and a separate track index for hits.
+#[derive(Debug, Default)]
+pub(super) struct GroupedKeys {
+    pub version: u64,
+    pub keys: alloc::vec::Vec<(TrackId, KeyId)>,
+}
+fn for_track(keys: &[(TrackId, KeyId)], track: TrackId) -> &[(TrackId, KeyId)] {
+    let first = keys.partition_point(|p| p.0 < track);
+    &keys[first..keys.partition_point(|p| p.0 <= track)]
+}
+
 /// Borrows the same viewport, overlays, and read view supplied to rendering.
-#[derive(Clone, Copy, Debug)]
+/// Standalone unsorted selections are indexed once on construction. Session
+/// queries share a reusable index. Repeated hits never allocate.
+#[derive(Clone, Debug)]
 pub struct HitTest<'a> {
     doc: &'a TimelineDoc,
     viewport: &'a Viewport2D,
@@ -152,6 +165,8 @@ pub struct HitTest<'a> {
     overlay: ViewOverlayInput<'a>,
     pub radii: HitRadii,
     pub(super) rows: Option<&'a core::cell::RefCell<crate::view::PaneRows>>,
+    grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
+    sorted: Option<alloc::vec::Vec<(TrackId, KeyId)>>,
     pub playhead_hit_mode: super::PlayheadHitMode,
 }
 
@@ -162,18 +177,35 @@ impl<'a> HitTest<'a> {
         view: ReadView,
         overlay: ViewOverlayInput<'a>,
     ) -> Self {
+        Self::with_index(doc, viewport, view, &overlay, None)
+    }
+    pub(super) fn with_index(
+        doc: &'a TimelineDoc,
+        viewport: &'a Viewport2D,
+        view: ReadView,
+        overlay: &ViewOverlayInput<'a>,
+        grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
+    ) -> Self {
+        let sorted =
+            (grouped.is_none() && !overlay.selected_keys.is_sorted_by_key(|p| p.0)).then(|| {
+                let mut keys = overlay.selected_keys.to_vec();
+                keys.sort_unstable();
+                keys
+            });
         Self {
             doc,
             viewport,
             view,
-            overlay,
+            overlay: *overlay,
             radii: HitRadii::default(),
             rows: None,
+            grouped,
+            sorted,
             playhead_hit_mode: super::PlayheadHitMode::default(),
         }
     }
 
-    pub fn hit_test(self, pointer_px: Point) -> HitTarget {
+    pub fn hit_test(&self, pointer_px: Point) -> HitTarget {
         let (x, y) = pointer_px;
         if self.viewport.validate().is_err()
             || !(0.0..self.viewport.canvas_px.0).contains(&x)
@@ -189,14 +221,20 @@ impl<'a> HitTest<'a> {
             return HitTarget::Playhead;
         }
         let panes = self.viewport.pane_y_ranges();
+        let grouped = self.grouped.map(core::cell::RefCell::borrow);
+        let keys = grouped
+            .as_ref()
+            .map(|cache| cache.keys.as_slice())
+            .or(self.sorted.as_deref())
+            .unwrap_or(self.overlay.selected_keys);
         if let Some(bounds) = self.overlay.retime_cage
-            && let Some(handle) = self.cage_handle(pointer_px, bounds)
+            && let Some(handle) = self.cage_handle(pointer_px, bounds, keys)
         {
             return HitTarget::RetimeCageHandle(handle);
         }
         if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
             return self
-                .graph_tangent(pointer_px, pane)
+                .graph_tangent(pointer_px, pane, keys)
                 .or_else(|| self.graph_key(pointer_px, pane))
                 .unwrap_or(HitTarget::Empty);
         }
@@ -211,7 +249,7 @@ impl<'a> HitTest<'a> {
     }
 
     /// Visits the primary key first, followed by every companion in the stack.
-    pub fn visit_key_stack(self, track: TrackId, hit: KeyHit, mut visit: impl FnMut(KeyId)) {
+    pub fn visit_key_stack(&self, track: TrackId, hit: KeyHit, mut visit: impl FnMut(KeyId)) {
         visit(hit.primary);
         if hit.companion_count != 0 {
             self.companions(track, hit).for_each(&mut visit);
@@ -219,7 +257,7 @@ impl<'a> HitTest<'a> {
     }
 
     /// Writes as much of the stack as fits and returns the number written.
-    pub fn write_key_stack(self, track: TrackId, hit: KeyHit, out: &mut [KeyId]) -> usize {
+    pub fn write_key_stack(&self, track: TrackId, hit: KeyHit, out: &mut [KeyId]) -> usize {
         let Some((first, rest)) = out.split_first_mut() else {
             return 0;
         };
@@ -231,7 +269,7 @@ impl<'a> HitTest<'a> {
             .count()
     }
 
-    fn geometry(self) -> Geometry<'a> {
+    fn geometry(&self) -> Geometry<'a> {
         Geometry::new(
             self.doc,
             self.viewport,
@@ -243,7 +281,7 @@ impl<'a> HitTest<'a> {
         )
     }
 
-    fn companions(self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
+    fn companions(&self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
         let geometry = self.geometry();
         let graph = hit.pixel.1.and(self.viewport.pane_y_ranges().graph);
         let axis = graph.map(|_| {
@@ -280,7 +318,7 @@ impl<'a> HitTest<'a> {
             })
     }
 
-    fn key_target(self, track: TrackId, key: KeyPoint, x: f64, y: Option<f64>) -> HitTarget {
+    fn key_target(&self, track: TrackId, key: KeyPoint, x: f64, y: Option<f64>) -> HitTarget {
         let mut hit = KeyHit {
             primary: key.id,
             tick: key.tick,
@@ -291,7 +329,7 @@ impl<'a> HitTest<'a> {
         HitTarget::Key { track, keys: hit }
     }
 
-    fn row_hit(self, pointer: Point, pane: Pane) -> HitTarget {
+    fn row_hit(&self, pointer: Point, pane: Pane) -> HitTarget {
         let y = f64::from(pointer.1);
         let geometry = self.geometry();
         let hit = if let Some(cache) = self.rows {
@@ -345,7 +383,7 @@ impl<'a> HitTest<'a> {
     }
 
     fn summary_key(
-        self,
+        &self,
         group_track: TrackId,
         min: Tick,
         max: Tick,
@@ -363,7 +401,7 @@ impl<'a> HitTest<'a> {
     }
 
     fn clip_hit(
-        self,
+        &self,
         track: TrackId,
         clips: &crate::model::ClipTrack,
         x: f64,
@@ -431,7 +469,7 @@ impl<'a> HitTest<'a> {
     }
 
     fn marker_hit(
-        self,
+        &self,
         track: TrackId,
         markers: &crate::model::MarkerTrack,
         x: f64,
@@ -489,7 +527,7 @@ impl<'a> HitTest<'a> {
         edge_hit.or(nearest).map(|(_, target)| target)
     }
 
-    fn graph_key(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+    fn graph_key(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
         let geometry = self.geometry().with_resolved_axis();
         let (x, y) = (f64::from(x), f64::from(y));
         let radius = f64::from(self.radii.key_px);
@@ -523,7 +561,15 @@ impl<'a> HitTest<'a> {
         closest.map(|(_, (track, key, (x, y)))| self.key_target(track, key, x, Some(y)))
     }
 
-    fn graph_tangent(self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+    fn graph_tangent(
+        &self,
+        (x, y): Point,
+        pane: Pane,
+        keys: &[(TrackId, KeyId)],
+    ) -> Option<HitTarget> {
+        if keys.is_empty() && self.overlay.hovered_key().is_none() {
+            return None;
+        }
         let geometry = self.geometry().with_resolved_axis();
         let (x, y) = (f64::from(x), f64::from(y));
         let mut closest = None;
@@ -534,15 +580,11 @@ impl<'a> HitTest<'a> {
         {
             let hovered = self
                 .overlay
-                .hovered_key
+                .hovered_key()
                 .filter(|&(id, _)| id == track)
                 .map(|(_, key)| key);
-            let selected = self
-                .overlay
-                .selected_keys
-                .iter()
-                .filter_map(|&(id, key)| (id == track).then_some(key));
-            if hovered.is_none() && selected.clone().next().is_none() {
+            let selected = for_track(keys, track);
+            if hovered.is_none() && selected.is_empty() {
                 continue;
             }
             let Ok(curve) = self.doc.resolve_curve_track(track, self.view) else {
@@ -550,15 +592,7 @@ impl<'a> HitTest<'a> {
             };
             let index_of = |key| match curve {
                 ResolvedCurveTrack::Committed(curve) => curve.dense_index(key),
-                ResolvedCurveTrack::Preview(curve) => {
-                    let projected = curve.projected();
-                    let map = projected.survivor_map();
-                    let key = map
-                        .binary_search_by_key(&key, |&(id, _)| id)
-                        .ok()
-                        .map_or(key, |i| map[i].1);
-                    projected.dense_to_key().iter().position(|&id| id == key)
-                }
+                ResolvedCurveTrack::Preview(curve) => curve.projected().dense_index(key),
             };
             let samples = curve.samples();
             let times = samples.times();
@@ -573,7 +607,12 @@ impl<'a> HitTest<'a> {
                 ResolvedCurveTrack::Committed(curve) => curve.dense_to_key(),
                 ResolvedCurveTrack::Preview(curve) => curve.projected().dense_to_key(),
             };
-            for index in selected.chain(hovered).filter_map(index_of) {
+            for index in selected
+                .iter()
+                .map(|p| p.1)
+                .chain(hovered)
+                .filter_map(index_of)
+            {
                 if !(min..=max).contains(&times[index]) {
                     continue;
                 }
@@ -629,42 +668,43 @@ impl<'a> HitTest<'a> {
         closest.map(|(_, target)| target)
     }
 
-    fn cage_handle(self, (x, y): Point, cage: RetimeCageBounds) -> Option<CageHandle> {
+    fn cage_handle(
+        &self,
+        (x, y): Point,
+        cage: RetimeCageBounds,
+        keys: &[(TrackId, KeyId)],
+    ) -> Option<CageHandle> {
         let geometry = self.geometry();
         let panes = self.viewport.pane_y_ranges();
-        let (top, bottom, vertical) =
-            if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
-                let bounds = if geometry.normalized() {
-                    geometry.display_bounds()
-                } else {
-                    self.overlay
-                        .extremum_lock
-                        .unwrap_or_else(|| geometry.display_bounds())
-                };
-                (
-                    project_y(cage.max_val?, bounds, pane),
-                    project_y(cage.min_val?, bounds, pane),
-                    true,
-                )
+        let (top, bottom, vertical) = if let Some(pane) =
+            panes.graph.filter(|&pane| in_pane(y, pane))
+        {
+            let bounds = if geometry.normalized() {
+                geometry.display_bounds()
             } else {
-                let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
-                let mut rows = geometry.sheet_rows(pane).filter(|(track, _, _)| {
-                    super::geometry::editable(self.doc, *track)
-                        && self
-                            .overlay
-                            .selected_keys
-                            .iter()
-                            .any(|&(id, _)| id == *track)
-                });
-                let (_, _, (top, first_bottom)) = rows.next()?;
-                let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);
-                let top = top.max(f64::from(pane.0));
-                let bottom = bottom.min(f64::from(pane.1));
-                if top >= bottom {
-                    return None;
-                }
-                (top, bottom, false)
+                self.overlay
+                    .extremum_lock
+                    .unwrap_or_else(|| geometry.display_bounds())
             };
+            (
+                project_y(cage.max_val?, bounds, pane),
+                project_y(cage.min_val?, bounds, pane),
+                true,
+            )
+        } else {
+            let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
+            let mut rows = geometry.sheet_rows(pane).filter(|(track, _, _)| {
+                super::geometry::editable(self.doc, *track) && !for_track(keys, *track).is_empty()
+            });
+            let (_, _, (top, first_bottom)) = rows.next()?;
+            let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);
+            let top = top.max(f64::from(pane.0));
+            let bottom = bottom.min(f64::from(pane.1));
+            if top >= bottom {
+                return None;
+            }
+            (top, bottom, false)
+        };
         let (x, y) = (f64::from(x), f64::from(y));
         let (left, right) = (geometry.x(cage.min_tick), geometry.x(cage.max_tick));
         let radius = f64::from(self.radii.cage_handle_px);

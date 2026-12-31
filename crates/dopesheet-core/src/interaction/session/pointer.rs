@@ -211,26 +211,60 @@ impl TimelineSession {
                 };
             }
             None => {
+                use crate::interaction::{ClipEdge, HandleSide, HoverTarget as Hover};
+                use crate::view::TangentSide;
                 let hit = self.hit_test(doc, pointer);
-                let key = match hit {
-                    HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
-                        Some((track, keys.primary))
+                let hovered = match hit {
+                    HitTarget::Key {
+                        track: track_id,
+                        keys,
+                    } if keys.primary != EPHEMERAL_KEY => Some(Hover::Key {
+                        track_id,
+                        key_id: keys.primary,
+                    }),
+                    HitTarget::TangentHandle {
+                        track: track_id,
+                        key: key_id,
+                        side,
+                    } if key_id != EPHEMERAL_KEY => Some(Hover::TangentHandle {
+                        track_id,
+                        key_id,
+                        side: match side {
+                            HandleSide::In => TangentSide::Incoming,
+                            HandleSide::Out => TangentSide::Outgoing,
+                        },
+                    }),
+                    HitTarget::ClipEdge {
+                        track: track_id,
+                        clip: clip_id,
+                        edge,
+                    } => Some(Hover::ClipEdge {
+                        track_id,
+                        clip_id,
+                        is_end: edge == ClipEdge::End,
+                    }),
+                    HitTarget::ClipBody {
+                        track: track_id,
+                        clip: clip_id,
+                    } => Some(Hover::ClipBody { track_id, clip_id }),
+                    HitTarget::Marker {
+                        track: track_id,
+                        marker: marker_id,
                     }
-                    HitTarget::TangentHandle { track, key, .. } if key != EPHEMERAL_KEY => {
-                        Some((track, key))
-                    }
-                    _ => None,
-                };
-                let clip = match hit {
-                    HitTarget::ClipEdge { clip, .. } | HitTarget::ClipBody { clip, .. } => {
-                        Some(clip)
-                    }
+                    | HitTarget::MarkerEdge {
+                        track: track_id,
+                        marker: marker_id,
+                        ..
+                    } => Some(Hover::Marker {
+                        track_id,
+                        marker_id,
+                    }),
+                    HitTarget::TrackRow { track: track_id } => Some(Hover::Row { track_id }),
                     _ => None,
                 };
                 outcome.cursor = hint(hit);
-                outcome.needs_redraw |= self.hovered_key != key || self.hovered_clip != clip;
-                self.hovered_key = key;
-                self.hovered_clip = clip;
+                outcome.needs_redraw |= self.hovered != hovered;
+                self.hovered = hovered;
                 return Ok(());
             }
         }

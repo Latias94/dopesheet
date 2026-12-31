@@ -24,22 +24,24 @@ pub use m4::DENSE_SPANS_PER_PX;
 
 pub use rows::{ExpandedRowIndex, FilterWorkspace, RowAxis, ScrollAlignment, TrackFilter};
 pub use snapshot::{
-    CurvePrimitiveRanges, DensitySpan, LayerRevisions, ProjectionDamage, RowPrimitiveRanges,
-    SnapshotIdentity, SummaryKeyMarker, TangentSide, TimelineViewSnapshot, TrackNormalizationRange,
-    UpdatedLayers, ViewRevisions, ViewStamp, ViewUpdate, VisibleClip, VisibleClipMediaSegment,
-    VisibleCrossfade, VisibleCurveSegment, VisibleGraphKey, VisibleKeyMarker, VisibleM4Strip,
-    VisibleMarker, VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle,
+    CurvePrimitiveRanges, DensitySpan, HoverTarget, InteractionSnapshot, LayerRevisions,
+    ProjectionDamage, RowPrimitiveRanges, SegmentEndpointFlags, SegmentEndpoints,
+    SegmentOriginFlags, SnapshotIdentity, SummaryKeyMarker, SummarySelection, TangentSide,
+    TimelineViewSnapshot, TrackNormalizationRange, UpdatedLayers, ViewRevisions, ViewStamp,
+    ViewUpdate, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade, VisibleCurveSegment,
+    VisibleGraphKey, VisibleKeyMarker, VisibleM4Span, VisibleM4Strip, VisibleMarker,
+    VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle,
     VisibleTrackKind, VisibleTrackRow, YAxisInfo, build_view_snapshot, update_view_snapshot,
     update_view_snapshot_detailed, update_view_snapshot_with_changes,
 };
 
 pub use summary::{RowMetrics, project_track_rows};
-pub(crate) use viewport::{PaneRows, TrackVisibility};
 pub use viewport::{
-    PaneYRanges, RetimeCageBounds, RippleGhostClip, RowHeightPolicy, RowLayoutConfig,
-    SelectionRectPx, SnapGuide, SnapTargetKind, TimeAxis, TrackKindHeights, ViewMode,
-    ViewOverlayInput, Viewport2D, YAxisMode,
+    DenseCurveOutput, PaneYRanges, RetimeCageBounds, RippleGhostClip, RowHeightPolicy,
+    RowLayoutConfig, SelectionRectPx, SnapGuide, SnapTargetKind, TimeAxis, TrackKindHeights,
+    ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
 };
+pub(crate) use viewport::{PaneRows, TrackVisibility};
 
 #[cfg(test)]
 mod tests;

@@ -6,8 +6,11 @@ use core::ops::Range;
 use crate::curve::{EasingSpec, cubic_inflections, de_casteljau_split_at_u, eval_easing};
 use crate::id::TrackId;
 
-use super::VisibleCurveSegment;
 use super::snapshot::finite_pixel;
+use super::{
+    SegmentEndpointFlags as End, SegmentEndpoints, SegmentOriginFlags as Origin,
+    VisibleCurveSegment,
+};
 
 pub(super) type Point = [f64; 2];
 pub(super) type Cubic = [Point; 4];
@@ -16,7 +19,56 @@ pub(super) type Cubic = [Point; 4];
 pub(super) struct CurveStyle {
     pub track_id: TrackId,
     pub color_token: u32,
-    pub selected: bool,
+    pub endpoints: SegmentEndpoints,
+    pub origin: Origin,
+}
+impl CurveStyle {
+    pub fn authored(track_id: TrackId) -> Self {
+        Self {
+            track_id,
+            color_token: track_id.index(),
+            endpoints: SegmentEndpoints {
+                start: End::AUTHORED_KNOT,
+                end: End::AUTHORED_KNOT,
+            },
+            origin: Origin::default(),
+        }
+    }
+    pub fn trimmed(mut self, left: bool, right: bool) -> Self {
+        if left {
+            self.endpoints.start = clip(0);
+        }
+        if right {
+            self.endpoints.end = clip(0);
+        }
+        self
+    }
+    pub fn exterior(mut self, start_knot: bool, end_knot: bool) -> Self {
+        self.origin |= Origin::EXTRAPOLATED;
+        self.trimmed(!start_knot, !end_knot)
+    }
+    pub fn jump(mut self, at: End) -> Self {
+        self.origin |= Origin::JUMP_CONNECTOR;
+        let edge = at | End::DISCONTINUITY;
+        self.endpoints = SegmentEndpoints {
+            start: edge,
+            end: edge,
+        };
+        self
+    }
+}
+fn clip(axis: usize) -> End {
+    End::CONTINUES
+        | if axis == 0 {
+            End::CLIPPED_X
+        } else {
+            End::CLIPPED_Y
+        }
+}
+impl SegmentEndpoints {
+    fn reverse(&mut self) {
+        core::mem::swap(&mut self.start, &mut self.end);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +84,7 @@ impl PixelRect {
     }
 
     #[allow(clippy::float_cmp)]
-    pub fn clip_line(self, mut points: [Point; 2]) -> Option<[Point; 2]> {
+    fn clip_line(self, mut points: [Point; 2], ends: &mut SegmentEndpoints) -> Option<[Point; 2]> {
         if !finite(&points) {
             return None;
         }
@@ -43,18 +95,22 @@ impl PixelRect {
             let reversed = points[0][axis] > points[1][axis];
             if reversed {
                 points.reverse();
+                ends.reverse();
             }
             if points[1][axis] < low || points[0][axis] > high {
                 return None;
             }
             if points[0][axis] < low {
+                ends.start = clip(axis);
                 points[0] = line_at_axis(points, axis, low);
             }
             if points[1][axis] > high {
+                ends.end = clip(axis);
                 points[1] = line_at_axis(points, axis, high);
             }
             if reversed {
                 points.reverse();
+                ends.reverse();
             }
         }
         (points[0] != points[1]).then_some(points)
@@ -149,13 +205,13 @@ pub(super) fn cubic_at([p0, p1, p2, p3]: [f64; 4], u: f64) -> f64 {
 pub(super) fn emit_cubic(
     points: Cubic,
     rect: PixelRect,
-    style: CurveStyle,
+    mut style: CurveStyle,
     out: &mut Vec<VisibleCurveSegment>,
 ) {
     if !finite(&points) {
         return;
     }
-    let Some(points) = clip_coordinate(points, 0, 0.0, rect.width) else {
+    let Some(points) = clip_coordinate(points, 0, 0.0, rect.width, &mut style.endpoints) else {
         return;
     };
     let ys = points.map(|p| p[1]);
@@ -163,6 +219,10 @@ pub(super) fn emit_cubic(
         return;
     }
 
+    if ys.iter().all(|y| (rect.top..=rect.bottom).contains(y)) {
+        emit_inflection_free(points, style, out);
+        return;
+    }
     let turns = cubic_turns(ys);
     if [ys[0], ys[3]]
         .into_iter()
@@ -172,67 +232,101 @@ pub(super) fn emit_cubic(
         emit_inflection_free(points, style, out);
         return;
     }
-    for_pieces(points, turns, |arc| {
-        if let Some(clipped) = clip_coordinate(arc, 1, rect.top, rect.bottom) {
-            emit_inflection_free(clipped, style, out);
-        }
-    });
+    for_pieces(
+        points,
+        turns,
+        style,
+        End::MONOTONIC_SPLIT,
+        |arc, mut style| {
+            if let Some(clipped) =
+                clip_coordinate(arc, 1, rect.top, rect.bottom, &mut style.endpoints)
+            {
+                emit_inflection_free(clipped, style, out);
+            }
+        },
+    );
 }
 
-fn for_pieces(mut rest: Cubic, cuts: [Option<f64>; 2], mut visit: impl FnMut(Cubic)) {
+fn for_pieces(
+    mut rest: Cubic,
+    cuts: [Option<f64>; 2],
+    mut style: CurveStyle,
+    split: End,
+    mut visit: impl FnMut(Cubic, CurveStyle),
+) {
     let mut start = 0.0;
     for cut in cuts.into_iter().flatten() {
         if cut <= start || cut >= 1.0 {
             continue;
         }
         let (head, tail) = de_casteljau_split_at_u(rest, (cut - start) / (1.0 - start));
-        visit(head);
+        let mut head_style = style;
+        head_style.endpoints.end = split | End::CONTINUES;
+        style.endpoints.start = head_style.endpoints.end;
+        visit(head, head_style);
         rest = tail;
         start = cut;
     }
-    visit(rest);
+    visit(rest, style);
 }
 
 #[allow(clippy::float_cmp)]
 fn emit_inflection_free(points: Cubic, style: CurveStyle, out: &mut Vec<VisibleCurveSegment>) {
-    for_pieces(points, cubic_inflections(points), |piece| {
-        if !finite(&piece) {
-            return;
-        }
-        let [p0, p1, p2, p3] = piece.map(pixel);
-        if p0 == p1 && p0 == p2 && p0 == p3 {
-            return;
-        }
-        out.push(VisibleCurveSegment::CubicBezier {
-            track_id: style.track_id,
-            color_token: style.color_token,
-            p0,
-            p1,
-            p2,
-            p3,
-            selected: style.selected,
-        });
-    });
+    for_pieces(
+        points,
+        cubic_inflections(points),
+        style,
+        End::INFLECTION_SPLIT,
+        |piece, style| {
+            if !finite(&piece) {
+                return;
+            }
+            let [p0, p1, p2, p3] = piece.map(pixel);
+            if p0 == p1 && p0 == p2 && p0 == p3 {
+                return;
+            }
+            out.push(VisibleCurveSegment::CubicBezier {
+                track_id: style.track_id,
+                color_token: style.color_token,
+                p0,
+                p1,
+                p2,
+                p3,
+                endpoints: style.endpoints,
+                origin: style.origin,
+            });
+        },
+    );
 }
 
 /// Clips a cubic monotone in the chosen coordinate. Trim the second edge on
 /// the first subdivision so even a narrow window has local parameter precision.
-fn clip_coordinate(mut p: Cubic, axis: usize, min: f64, max: f64) -> Option<Cubic> {
+fn clip_coordinate(
+    mut p: Cubic,
+    axis: usize,
+    min: f64,
+    max: f64,
+    ends: &mut SegmentEndpoints,
+) -> Option<Cubic> {
     let reversed = p[0][axis] > p[3][axis];
     if reversed {
         p.reverse();
+        ends.reverse();
     }
     if p[3][axis] < min || p[0][axis] > max {
         return None;
     }
     if p[0][axis] < min {
+        ends.start = clip(axis);
         p = cut_at(p, axis, min, true);
     }
     if p[3][axis] > max {
+        ends.end = clip(axis);
         p = cut_at(p, axis, max, false);
     }
     if reversed {
         p.reverse();
+        ends.reverse();
     }
     Some(p)
 }
@@ -273,16 +367,17 @@ fn cut_at(mut p: Cubic, axis: usize, edge: f64, mut keep_tail: bool) -> Cubic {
 pub(super) fn emit_line(
     points: [Point; 2],
     rect: PixelRect,
-    style: CurveStyle,
+    mut style: CurveStyle,
     out: &mut Vec<VisibleCurveSegment>,
 ) {
-    if let Some([p0, p1]) = rect.clip_line(points) {
+    if let Some([p0, p1]) = rect.clip_line(points, &mut style.endpoints) {
         out.push(VisibleCurveSegment::Line {
             track_id: style.track_id,
             color_token: style.color_token,
             p0: pixel(p0),
             p1: pixel(p1),
-            selected: style.selected,
+            endpoints: style.endpoints,
+            origin: style.origin,
         });
     }
 }
@@ -291,11 +386,22 @@ pub(super) fn emit_step(
     p0: Point,
     p2: Point,
     rect: PixelRect,
-    style: CurveStyle,
+    mut style: CurveStyle,
     out: &mut Vec<VisibleCurveSegment>,
 ) {
     let corner = [p2[0], p0[1]];
-    let [p0, p1, p2] = match (rect.clip_line([p0, corner]), rect.clip_line([corner, p2])) {
+    let mut hold = style.endpoints;
+    let mut jump = style.endpoints;
+    if p0[1].to_bits() != p2[1].to_bits() {
+        hold.end |= End::DISCONTINUITY;
+        jump.start = hold.end;
+        jump.end = hold.end;
+    }
+    let a = rect.clip_line([p0, corner], &mut hold);
+    let b = rect.clip_line([corner, p2], &mut jump);
+    style.endpoints.start = if a.is_some() { hold.start } else { jump.start };
+    style.endpoints.end = if b.is_some() { jump.end } else { hold.end };
+    let [p0, p1, p2] = match (a, b) {
         (Some([a, b]), Some([_, c])) => [a, b, c],
         (Some([a, b]), None) => [a, b, b],
         (None, Some([b, c])) => [b, b, c],
@@ -308,7 +414,8 @@ pub(super) fn emit_step(
         p0,
         p1,
         p2,
-        selected: style.selected,
+        endpoints: style.endpoints,
+        origin: style.origin,
     });
 }
 
@@ -317,23 +424,29 @@ pub(super) struct PolylineWriter<'a> {
     points: &'a mut Vec<[f32; 2]>,
     start: usize,
     rect: PixelRect,
+    edges: SegmentEndpoints,
+    current: SegmentEndpoints,
 }
 
 impl<'a> PolylineWriter<'a> {
-    pub fn new(points: &'a mut Vec<[f32; 2]>, rect: PixelRect) -> Self {
+    pub fn new(points: &'a mut Vec<[f32; 2]>, rect: PixelRect, edges: SegmentEndpoints) -> Self {
         Self {
             start: points.len(),
+            edges,
+            current: edges,
             points,
             rect,
         }
     }
 
     #[allow(clippy::float_cmp)]
-    pub fn line(&mut self, a: Point, b: Point) -> Option<Range<usize>> {
+    pub fn line(&mut self, a: Point, b: Point) -> Option<(Range<usize>, SegmentEndpoints)> {
         if a == b && self.rect.contains(a) {
             return None;
         }
-        let Some(line) = self.rect.clip_line([a, b]) else {
+        let mut edges = self.edges;
+        self.edges.start = End::CONTINUES;
+        let Some(line) = self.rect.clip_line([a, b], &mut edges) else {
             return self.finish();
         };
         let [a, b] = line.map(pixel);
@@ -341,18 +454,20 @@ impl<'a> PolylineWriter<'a> {
             None
         } else {
             let completed = self.finish();
+            self.current.start = edges.start;
             self.points.push(a);
             completed
         };
+        self.current.end = edges.end;
         self.points.push(b);
         completed
     }
 
-    pub fn finish(&mut self) -> Option<Range<usize>> {
+    pub fn finish(&mut self) -> Option<(Range<usize>, SegmentEndpoints)> {
         let end = self.points.len();
         let range = self.start..end;
         self.start = end;
-        (!range.is_empty()).then_some(range)
+        (!range.is_empty()).then_some((range, self.current))
     }
 }
 

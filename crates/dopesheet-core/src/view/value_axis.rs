@@ -165,8 +165,14 @@ impl TrackValueAxis {
         let normalized_range = if info.effective_mode == YAxisMode::Normalized {
             let r = info
                 .normalization_ranges
-                .iter()
-                .find(|r| r.track_id == track)
+                .get(
+                    snapshot
+                        .curve_by_slot
+                        .get(track.index() as usize)
+                        .copied()
+                        .unwrap_or(usize::MAX),
+                )
+                .filter(|r| r.track_id == track)
                 .ok_or(CoreError::InvalidHandle("normalized track"))?;
             Some([r.min, r.max])
         } else {

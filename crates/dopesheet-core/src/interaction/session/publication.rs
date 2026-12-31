@@ -20,8 +20,7 @@ impl TimelineSession {
             None
         };
         if changed {
-            self.hovered_key = None;
-            self.hovered_clip = None;
+            self.hovered = None;
             self.binding = Some(stamp);
             self.selection.update(|set| set.prune_stale(doc));
             self.row_height_overrides.update(|entries| {

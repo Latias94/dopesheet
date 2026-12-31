@@ -25,9 +25,29 @@ struct Level {
 pub struct CurveEnvelopeTree {
     levels: Vec<Level>,
     span_count: usize,
+    root_level: usize,
 }
 
 impl CurveEnvelopeTree {
+    /// Reads a clean root without allocating or rebuilding any nodes.
+    pub fn cached_full_bounds(&self, expected_spans: usize) -> Option<SpanValueBounds> {
+        if self.span_count != expected_spans {
+            return None;
+        }
+        *self.levels.get(self.root_level)?.bounds.first()?
+    }
+    #[cfg(feature = "edit")]
+    pub(crate) fn cached_block(
+        &self,
+        expected_spans: usize,
+        index: usize,
+        level: usize,
+    ) -> Option<SpanValueBounds> {
+        if self.span_count != expected_spans {
+            return None;
+        }
+        *self.levels.get(level)?.bounds.get(index)?
+    }
     /// Heap storage retained by the level array and its node buffers.
     pub fn retained_bytes(&self) -> usize {
         self.levels.capacity() * size_of::<Level>()
@@ -205,6 +225,7 @@ impl CurveEnvelopeTree {
         for level in &mut self.levels[top + 1..] {
             level.bounds.clear();
         }
+        self.root_level = top;
         self.span_count = spans;
         top
     }
@@ -326,7 +347,7 @@ impl CurveTrack {
 
 /// Includes the curve's raw extrapolated values when a stepped modifier maps a
 /// visible interval beyond the authored spans. The callback queries authored bounds.
-pub(super) fn base_bounds_with_extrapolation(
+pub(crate) fn base_bounds_with_extrapolation(
     samples: CurveSamples<'_>,
     default_value: f64,
     extrapolation: [Extrapolation; 2],

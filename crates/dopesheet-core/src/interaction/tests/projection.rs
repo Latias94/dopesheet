@@ -65,7 +65,8 @@ fn assert_reference(
     assert_eq!(snapshot.m4_strips, reference.m4_strips);
     assert_eq!(snapshot.m4_points, reference.m4_points);
     assert_eq!(snapshot.graph_keys, reference.graph_keys);
-    assert_eq!(snapshot.tangent_handles, reference.tangent_handles);
+    assert_eq!(snapshot.interaction, reference.interaction);
+    assert_eq!(snapshot.m4_spans, reference.m4_spans);
     assert_eq!(snapshot.clips, reference.clips);
     assert_eq!(snapshot.clip_media_segments, reference.clip_media_segments);
     assert_eq!(snapshot.crossfades, reference.crossfades);
@@ -271,7 +272,7 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     );
     let first = view.revisions();
     view.selection.keys.push((track, a));
-    assert!(check_projection(&mut doc, &view, &mut snapshot).geometry);
+    assert!(check_projection(&mut doc, &view, &mut snapshot).selection);
     view.retime_cage_enabled = true;
     view.selection.keys.push((track, b));
     check_projection(&mut doc, &view, &mut snapshot);
@@ -280,7 +281,7 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     check_projection(&mut doc, &view, &mut snapshot);
     assert!(snapshot.retime_cage_px.is_none());
     view.selection.keys[0] = (track, b);
-    assert!(check_projection(&mut doc, &view, &mut snapshot).geometry);
+    assert!(check_projection(&mut doc, &view, &mut snapshot).selection);
     assert!(view.revisions().selection > first.selection);
     view.viewport.scroll_y_px = 9.;
     assert!(check_projection(&mut doc, &view, &mut snapshot).rows);
@@ -293,7 +294,7 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     view.playback_mut().set_loop_range(Some(range(20, 360)));
     assert!(check_projection(&mut doc, &view, &mut snapshot).overlay);
     view.handle_input(&mut doc, motion((80., 40.))).unwrap();
-    assert!(check_projection(&mut doc, &view, &mut snapshot).overlay);
+    assert!(check_projection(&mut doc, &view, &mut snapshot).hover);
     let lease = begin_immediate(&mut view, &mut doc, (80., 40.));
     check_projection(&mut doc, &view, &mut snapshot);
     view.handle_input(&mut doc, motion((100., 40.))).unwrap();
@@ -536,12 +537,13 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
         ..Default::default()
     };
     let style = UpdatedLayers {
-        geometry: true,
+        selection: true,
+        controls: true,
         ..Default::default()
     };
     let hover = UpdatedLayers {
-        geometry: true,
-        ..overlay
+        hover: true,
+        ..Default::default()
     };
     for pass in 0..3 {
         let warmed = pass != 0;
@@ -563,8 +565,11 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
                 &mut doc,
                 &view,
                 &mut out,
-                hover,
-                &[Damage::Styles, Damage::Overlay],
+                UpdatedLayers {
+                    controls: point.0 < 240.,
+                    ..hover
+                },
+                &[Damage::Styles],
                 warmed,
             );
         }
@@ -934,14 +939,11 @@ fn normalized_handles_and_value_drag_match_the_oracle_without_allocating() {
             &view,
             &mut out,
             UpdatedLayers {
-                geometry: true,
+                selection: true,
+                controls: true,
                 ..Default::default()
             },
-            &[
-                Damage::Styles,
-                Damage::Handles(track),
-                Damage::StorageRebased,
-            ],
+            &[Damage::Styles, Damage::Handles(track)],
             i > 1,
         );
         view.selection.keys.clear();
@@ -950,14 +952,11 @@ fn normalized_handles_and_value_drag_match_the_oracle_without_allocating() {
             &view,
             &mut out,
             UpdatedLayers {
-                geometry: true,
+                selection: true,
+                controls: true,
                 ..Default::default()
             },
-            &[
-                Damage::Styles,
-                Damage::Handles(track),
-                Damage::StorageRebased,
-            ],
+            &[Damage::Styles, Damage::Handles(track)],
             i > 1,
         );
     }
@@ -980,6 +979,8 @@ fn normalized_handles_and_value_drag_match_the_oracle_without_allocating() {
                     UpdatedLayers {
                         geometry: true,
                         curves: true,
+                        selection: true,
+                        controls: true,
                         ..Default::default()
                     },
                     &[Damage::Track(track)],
@@ -1086,6 +1087,7 @@ fn live_reflow_and_marker_commits_refresh_only_affected_rows() {
             &mut out,
             UpdatedLayers {
                 geometry: true,
+                selection: true,
                 overlay: true,
                 ..Default::default()
             },
@@ -1113,6 +1115,7 @@ fn live_reflow_and_marker_commits_refresh_only_affected_rows() {
             update.layers,
             UpdatedLayers {
                 geometry: true,
+                selection: true,
                 rows: true,
                 ..Default::default()
             }
@@ -1380,7 +1383,7 @@ fn row_selection_updates_during_a_horizontal_pan() {
     view.selection.tracks.push(track);
     view.viewport.time_min = real(10);
     check_projection(&mut doc, &view, &mut out);
-    assert!(out.visible_rows[0].selected);
+    assert!(out.interaction.is_row_selected(0));
 }
 
 #[test]
@@ -1539,17 +1542,17 @@ fn retained_layer_revisions_row_ranges_and_metadata_contracts() {
     );
     assert_eq!(out.layer_revisions.storage, before_playhead.storage);
 
-    // 2) Selecting a track mutates row.selected AND honestly marks layers.rows + Damage::Rows + bumps rows & static_content!
+    // Row selection changes only interaction data.
     let before_row_sel = out.layer_revisions;
     view.selection.tracks.push(curve_b);
     let update = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
-    assert!(update.layers.rows);
-    assert!(update.damage.contains(&Damage::Rows));
-    assert!(out.visible_rows[1].selected);
-    assert_eq!(out.layer_revisions.rows, before_row_sel.rows + 1);
+    assert!(update.layers.selection && !update.layers.rows);
+    assert!(!update.damage.contains(&Damage::Rows));
+    assert!(out.interaction.is_row_selected(1));
+    assert_eq!(out.layer_revisions.rows, before_row_sel.rows);
     assert_eq!(
         out.layer_revisions.static_content,
-        before_row_sel.static_content + 1
+        before_row_sel.static_content
     );
     assert_eq!(out.layer_revisions.storage, before_row_sel.storage);
 
@@ -1717,14 +1720,30 @@ fn equal_control_totals_still_rebase_dense_track_ranges() {
     let mut out = TimelineViewSnapshot::default();
     check_projection(&mut doc, &view, &mut out);
     let storage = out.layer_revisions.storage;
-    assert_eq!((out.graph_keys.len(), out.tangent_handles.len()), (1, 2));
+    assert_eq!(out.graph_keys.len(), 0);
+    assert_eq!(
+        (
+            out.interaction.dense_graph_keys.len(),
+            out.interaction.tangent_handles.len()
+        ),
+        (1, 2)
+    );
+    let control_storage = out.layer_revisions.control_storage;
     view.selection.keys[0] = b;
     let layers = check_projection(&mut doc, &view, &mut out);
     assert!(!layers.curves);
-    assert_eq!((out.graph_keys.len(), out.tangent_handles.len()), (1, 2));
-    assert_eq!(out.graph_keys[0].track_id, b.0);
-    assert!(out.layer_revisions.storage > storage);
-    assert!(out.damage().contains(&Damage::StorageRebased));
+    assert_eq!(out.graph_keys.len(), 0);
+    assert_eq!(
+        (
+            out.interaction.dense_graph_keys.len(),
+            out.interaction.tangent_handles.len()
+        ),
+        (1, 2)
+    );
+    assert_eq!(out.interaction.dense_graph_keys[0].track_id, b.0);
+    assert_eq!(out.layer_revisions.storage, storage);
+    assert!(out.layer_revisions.control_storage > control_storage);
+    assert!(!out.damage().contains(&Damage::StorageRebased));
 }
 
 #[test]
@@ -1741,4 +1760,335 @@ fn zero_sheet_height_invalidates_retained_storage() {
     assert_eq!(out.dopesheet_keys.len(), 0);
     assert!(out.layer_revisions.storage > storage);
     assert!(out.damage().contains(&Damage::StorageRebased));
+}
+
+#[test]
+fn thousand_pointer_changes_leave_static_projection_untouched() {
+    use crate::model::{Marker, MarkerTrack};
+    use crate::{HoverTarget as H, TangentSide};
+    let mut doc = setup(820);
+    let mut center = key(100, 0.);
+    center.tangent.interpolation = Interpolation::CubicBezier;
+    center.tangent.out_dt = 25.;
+    let (track, [id, _]) = add_curve(&mut doc, None, [center, key(200, 0.)]);
+    let lane = clip_track(&mut doc);
+    let clip_id = clip(&mut doc, lane, 80, 160);
+    let cues = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let marker_id = doc
+        .add_marker(
+            cues,
+            Marker::new(range(140, 160), PayloadId(1), "cue".into()),
+        )
+        .unwrap();
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    };
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let before = out.layer_revisions;
+    view.selection.keys.push((track, id));
+    view.selection.clips.push(clip_id);
+    view.selection.markers.push(marker_id);
+    let layers = check_projection(&mut doc, &view, &mut out);
+    assert!(layers.selection && !layers.geometry && !layers.curves && !layers.rows);
+    assert!(
+        out.interaction.is_clip_selected(0)
+            && out.interaction.is_marker_selected(0)
+            && out.interaction.is_dopesheet_key_selected(0)
+            && out.interaction.is_graph_key_selected(0)
+    );
+    let tangent = out.interaction.tangent_handles[0];
+    let points = [
+        (
+            (100., 40.),
+            H::Key {
+                track_id: track,
+                key_id: id,
+            },
+        ),
+        (
+            tangent.handle_px.into(),
+            H::TangentHandle {
+                track_id: track,
+                key_id: id,
+                side: TangentSide::Outgoing,
+            },
+        ),
+        (
+            (120., 64.),
+            H::ClipBody {
+                track_id: lane,
+                clip_id,
+            },
+        ),
+        (
+            (160., 64.),
+            H::ClipEdge {
+                track_id: lane,
+                clip_id,
+                is_end: true,
+            },
+        ),
+        (
+            (140., 88.),
+            H::Marker {
+                track_id: cues,
+                marker_id,
+            },
+        ),
+        ((260., 40.), H::Row { track_id: track }),
+    ];
+    let mut cycle = |i: usize| {
+        let (point, target) = points[i % points.len()];
+        view.handle_input(&mut doc, motion(point)).unwrap();
+        let layers = update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+        assert_eq!(out.interaction.hovered, Some(target));
+        assert!(
+            layers.hover
+                && !layers.selection
+                && !layers.ruler
+                && !layers.geometry
+                && !layers.curves
+                && !layers.rows
+        );
+        assert_eq!(
+            out.interaction.tangent_handles[0].hovered,
+            matches!(target, H::TangentHandle { .. })
+        );
+        assert_eq!(out.layer_revisions.static_content, before.static_content);
+        assert_eq!(out.layer_revisions.storage, before.storage);
+    };
+    for i in 0..12 {
+        cycle(i);
+    }
+    let alloc = allocation_counter::measure(|| {
+        for i in 0..1000 {
+            cycle(i);
+        }
+    });
+    assert_eq!(alloc.bytes_total, 0);
+}
+
+#[test]
+fn selected_only_layout_depends_on_matching_tracks() {
+    let mut doc = setup(821);
+    let (first, [left, right]) = add_curve(&mut doc, None, [key(20, 0.), key(30, 1.)]);
+    let (second, [other]) = add_curve(&mut doc, None, [key(50, 0.)]);
+    let mut view = session(1);
+    view.track_filter.selected_only = true;
+    view.selection.keys.push((first, left));
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let before = out.layer_revisions;
+    view.selection.keys[0] = (first, right);
+    let update = check_projection(&mut doc, &view, &mut out);
+    assert!(update.selection && !update.rows);
+    assert_eq!(before.static_content, out.layer_revisions.static_content);
+    assert_eq!(before.storage, out.layer_revisions.storage);
+    view.selection.keys[0] = (second, other);
+    assert!(check_projection(&mut doc, &view, &mut out).rows);
+    assert_eq!(out.visible_rows[0].track_id, second);
+    assert!(out.layer_revisions.static_content > before.static_content);
+}
+
+#[test]
+fn partial_equal_and_batched_variable_ranges_match_full_projection() {
+    let mut doc = setup(822);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Normalized,
+    };
+    let tracks =
+        [(); 5].map(|()| add_curve(&mut doc, None, [key(20, 0.), key(100, 1.), key(200, 0.)]));
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    for change_size in [false, true] {
+        let ops = [4, 0, 2].map(|i| {
+            let (track, ids) = tracks[i];
+            if change_size {
+                EditOp::InsertCurveKey {
+                    track,
+                    key: key(50, 1.),
+                }
+            } else {
+                EditOp::UpdateCurveKey {
+                    track,
+                    id: ids[1],
+                    key: key(100, 1.5),
+                }
+            }
+        });
+        let delta = EditDelta::new(&doc, ops.into());
+        let receipt = doc
+            .apply_owned(delta)
+            .unwrap()
+            .into_inner()
+            .unwrap()
+            .receipt;
+        view.sync_document(&mut doc).unwrap();
+        let storage = out.layer_revisions.storage;
+        let update = crate::view::update_view_snapshot_with_changes(
+            &mut doc,
+            &view,
+            &mut out,
+            [receipt.change_scope()],
+        )
+        .unwrap();
+        assert!(!update.full_rebuild && update.layers.curves);
+        assert_eq!(out.layer_revisions.storage > storage, change_size);
+        assert_reference(&mut doc, &view, &out);
+    }
+}
+
+#[test]
+fn dense_hover_and_output_switch_keep_control_indices_separate() {
+    use crate::DenseCurveOutput;
+    let mut doc = setup(823);
+    let points = core::array::from_fn::<_, 201, _>(|i| {
+        let mut k = key(i as i64, 0.);
+        k.tangent.interpolation = Interpolation::CubicBezier;
+        k
+    });
+    let (track, ids) = add_curve(&mut doc, None, points);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.canvas_px.0 = 64.;
+    view.viewport.time_spanned = 200.;
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let y = out.value_axis(&view.viewport).unwrap().value_to_y_f32(0.);
+    let initial = out.layer_revisions;
+    for i in 0..6 {
+        let active = i % 2 == 0;
+        let alloc = allocation_counter::measure(|| {
+            view.handle_input(&mut doc, motion((32., if active { y } else { y + 30. })))
+                .unwrap();
+            let layers = update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+            assert!(layers.hover && layers.controls && !layers.curves && !layers.geometry);
+            assert_eq!(out.graph_keys.len(), 0);
+            assert_eq!(
+                out.interaction.tangent_handles.len(),
+                usize::from(active) * 2
+            );
+            assert_eq!(out.interaction.dense_graph_keys.len(), usize::from(active));
+            if active {
+                assert_eq!(out.interaction.dense_graph_keys[0].key_id, ids[100]);
+            }
+        });
+        if i >= 2 {
+            assert_eq!(alloc.bytes_total, 0);
+        }
+        assert_eq!(initial.storage, out.layer_revisions.storage);
+        assert_eq!(initial.static_content, out.layer_revisions.static_content);
+    }
+    view.selection.keys.push((track, ids[100]));
+    for output in [
+        DenseCurveOutput::Both,
+        DenseCurveOutput::Envelope,
+        DenseCurveOutput::Polyline,
+    ] {
+        view.viewport.dense_curve_output = output;
+        assert!(check_projection(&mut doc, &view, &mut out).curves);
+        assert_eq!(
+            out.m4_spans.is_empty(),
+            output == DenseCurveOutput::Polyline
+        );
+        assert_eq!(
+            out.m4_strips.is_empty(),
+            output == DenseCurveOutput::Envelope
+        );
+        assert_eq!(out.interaction.tangent_handles.len(), 2);
+    }
+}
+
+#[test]
+fn batched_dense_edits_rebase_points_spans_and_strips_once() {
+    use crate::DenseCurveOutput;
+    let mut doc = setup(824);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.canvas_px.0 = 32.;
+    view.viewport.time_spanned = 100.;
+    view.viewport.dense_curve_output = DenseCurveOutput::Both;
+    let tracks = [(); 4].map(|()| {
+        add_curve(
+            &mut doc,
+            None,
+            core::array::from_fn::<_, 101, _>(|i| key(i as i64, 0.)),
+        )
+    });
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let storage = out.layer_revisions.storage;
+    let ops = [2, 0].map(|i| EditOp::UpdateCurveKey {
+        track: tracks[i].0,
+        id: tracks[i].1[51],
+        key: key(51, 2.),
+    });
+    let delta = EditDelta::new(&doc, ops.into());
+    let receipt = doc
+        .apply_owned(delta)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .receipt;
+    view.sync_document(&mut doc).unwrap();
+    let update = crate::view::update_view_snapshot_with_changes(
+        &mut doc,
+        &view,
+        &mut out,
+        [receipt.change_scope()],
+    )
+    .unwrap();
+    assert!(!update.full_rebuild && update.layers.curves);
+    assert_eq!(out.layer_revisions.storage, storage + 1);
+    assert_reference(&mut doc, &view, &out);
+}
+
+#[test]
+fn unsorted_selection_hit_index_is_reusable_and_track_qualified() {
+    use crate::interaction::{HandleSide, HitTarget, HitTest};
+    let mut doc = setup(825);
+    let mut start = key(80, 0.);
+    start.tangent.interpolation = Interpolation::CubicBezier;
+    start.tangent.out_dt = 20.;
+    let (a, [first, _]) = add_curve(&mut doc, None, [start, key(140, 0.)]);
+    start.value = 1.;
+    let (b, [second, _]) = add_curve(&mut doc, None, [start, key(140, 1.)]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.selection.keys = vec![(b, second), (a, first)];
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let oracle = HitTest::new(&doc, &view.viewport, view.read_view(), view.overlay_input());
+    assert_eq!(out.interaction.tangent_handles.len(), 2);
+    for h in &out.interaction.tangent_handles {
+        let pos = h.handle_px.into();
+        let target = HitTarget::TangentHandle {
+            track: h.track_id,
+            key: h.key_id,
+            side: HandleSide::Out,
+        };
+        assert_eq!(view.hit_test(&doc, pos), target);
+        assert_eq!(
+            allocation_counter::measure(|| {
+                for _ in 0..32 {
+                    assert_eq!(oracle.hit_test(pos), target);
+                    assert_eq!(view.hit_test(&doc, pos), target);
+                }
+            })
+            .bytes_total,
+            0
+        );
+    }
 }

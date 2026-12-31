@@ -1,8 +1,8 @@
 //! Constant-size observations of public pane state, including in-place collection edits.
 use super::{
-    ClipId, DocumentStamp, Gesture, InputOutcome, KeyId, LeaseId, PlayState, ReadView,
-    RetimeCageBounds, RipplePreviewMode, SelectionRectPx, SnapGuide, TickRange, TickReal,
-    TimelineDoc, TimelineSession, TrackId, Viewport2D,
+    DocumentStamp, Gesture, InputOutcome, LeaseId, PlayState, ReadView, RetimeCageBounds,
+    RipplePreviewMode, SelectionRectPx, SnapGuide, TickRange, TickReal, TimelineDoc,
+    TimelineSession, Viewport2D,
 };
 use crate::view::ViewRevisions;
 use core::{
@@ -76,8 +76,6 @@ impl<T> Tracked<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OverlayState {
-    pub(crate) hover_key: Option<(TrackId, KeyId)>,
-    pub(crate) hover_clip: Option<ClipId>,
     pub(crate) guide: Option<SnapGuide>,
     pub(crate) rect: Option<SelectionRectPx>,
     pub(crate) cage: Option<RetimeCageBounds>,
@@ -95,6 +93,7 @@ pub(crate) struct ViewState {
     pub(crate) visibility: (u64, u64, Option<u64>),
     pub(crate) selection: u64,
     playhead: TickReal,
+    pub(crate) hovered: Option<crate::HoverTarget>,
     pub(crate) overlay: OverlayState,
     read_view: ReadView,
 }
@@ -175,9 +174,8 @@ impl TimelineSession {
             selection: self.selection.version,
             playhead: self.playback.playhead(),
             read_view: self.read_view(),
+            hovered: self.hovered,
             overlay: OverlayState {
-                hover_key: self.hovered_key,
-                hover_clip: self.hovered_clip,
                 guide: self.guide,
                 rect: self.selection_rect,
                 cage: self.cage.get(),
@@ -219,7 +217,9 @@ impl TimelineSession {
         bump(&mut rev.playhead, old.playhead != next.playhead);
         bump(
             &mut rev.overlay,
-            old.overlay != next.overlay || old.read_view != next.read_view,
+            old.hovered != next.hovered
+                || old.overlay != next.overlay
+                || old.read_view != next.read_view,
         );
         self.observed.0.set(Some((next, rev)));
         rev
@@ -291,7 +291,8 @@ impl BeforeInput {
             visibility_changed: self.view.visibility != after.visibility
                 || (session.track_filter.selected_only && self.view.selection != after.selection),
             preview_changed: self.preview != doc.active_preview_stamp(),
-            overlay_changed: self.view.overlay != after.overlay,
+            overlay_changed: self.view.hovered != after.hovered
+                || self.view.overlay != after.overlay,
         });
         out.needs_redraw |= !out.changes.is_empty();
     }

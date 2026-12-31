@@ -330,16 +330,17 @@ fn graph_outliner_scroll_damages_only_rows_and_selection_is_retained() {
     let rev = out.layer_revisions;
     view.selection.tracks.push(first);
     let layers = update_view_snapshot(&mut doc, &view, &mut out).unwrap();
-    assert!(layers.rows && out.damage().contains(&ProjectionDamage::Rows));
-    assert!(out.visible_rows[0].selected);
-    assert_eq!(out.layer_revisions.rows, rev.rows + 1);
+    assert!(layers.selection && !layers.rows && !out.damage().contains(&ProjectionDamage::Rows));
+    assert!(out.interaction.is_row_selected(0));
+    assert_eq!(out.layer_revisions.rows, rev.rows);
     assert_eq!(out.layer_revisions.non_playhead, rev.non_playhead + 1);
-    assert_eq!(out.layer_revisions.static_content, rev.static_content + 1);
+    assert_eq!(out.layer_revisions.static_content, rev.static_content);
     view.set_track_row_height(&doc, first, None, None).unwrap();
     assert_eq!(
         update_view_snapshot(&mut doc, &view, &mut out).unwrap(),
         UpdatedLayers {
             rows: true,
+            selection: true,
             ..Default::default()
         }
     );
@@ -363,7 +364,7 @@ fn assert_curve_slices(out: &TimelineViewSnapshot, tracks: &[TrackId]) {
             &r.m4_strips,
             &r.m4_points,
             &r.graph_keys,
-            &r.tangent_handles,
+            &r.m4_spans,
         ]) {
             assert_eq!(*end, range.start);
             *end = range.end;
@@ -374,10 +375,7 @@ fn assert_curve_slices(out: &TimelineViewSnapshot, tracks: &[TrackId]) {
         );
         assert_eq!(out.m4_strips_for(i), &out.m4_strips[r.m4_strips.clone()]);
         assert_eq!(out.graph_keys_for(i), &out.graph_keys[r.graph_keys.clone()]);
-        assert_eq!(
-            out.tangent_handles_for(i),
-            &out.tangent_handles[r.tangent_handles.clone()]
-        );
+        assert_eq!(out.m4_spans_for(i), &out.m4_spans[r.m4_spans.clone()]);
         for segment in out.curve_segments_for(i) {
             let id = match *segment {
                 VisibleCurveSegment::Polyline {
@@ -406,11 +404,7 @@ fn assert_curve_slices(out: &TimelineViewSnapshot, tracks: &[TrackId]) {
             );
         }
         assert!(out.graph_keys_for(i).iter().all(|k| k.track_id == track));
-        assert!(
-            out.tangent_handles_for(i)
-                .iter()
-                .all(|h| h.track_id == track)
-        );
+        assert!(out.m4_spans_for(i).iter().all(|span| span.x0 <= span.x1));
     }
     assert_eq!(
         ends,
@@ -420,7 +414,7 @@ fn assert_curve_slices(out: &TimelineViewSnapshot, tracks: &[TrackId]) {
             out.m4_strips.len(),
             out.m4_points.len(),
             out.graph_keys.len(),
-            out.tangent_handles.len()
+            out.m4_spans.len()
         ]
     );
     assert!(out.curve_ranges(tracks.len()).is_none());
@@ -480,10 +474,14 @@ fn curve_ranges_follow_partial_rebase_dense_restyle_and_mode_switches() {
         }
         let alloc = allocation_counter::measure(|| {
             let layers = update_view_snapshot(&mut doc, &view, &mut out).unwrap();
-            assert!(!layers.curves && layers.geometry);
+            assert!(!layers.curves && !layers.geometry && layers.selection && layers.controls);
             assert_curve_slices(&out, &[a, b, c]);
             assert_eq!(
-                out.tangent_handles_for(1).len(),
+                out.interaction
+                    .tangent_handles
+                    .iter()
+                    .filter(|h| h.track_id == b)
+                    .count(),
                 if i % 2 == 0 { 2 } else { 0 }
             );
         });

@@ -210,10 +210,32 @@ pub struct ProjectedCurveTrack {
     dense_to_key: Vec<KeyId>,
     pre_values: Vec<(KeyId, f64)>,
     survivor_map: Vec<(KeyId, KeyId)>,
+    has_collisions: bool,
+    by_key: Vec<(KeyId, usize)>,
     envelope: CurveEnvelopeTree,
 }
 
 impl ProjectedCurveTrack {
+    pub const fn has_collisions(&self) -> bool {
+        self.has_collisions
+    }
+    pub const fn envelope(&self) -> &CurveEnvelopeTree {
+        &self.envelope
+    }
+    pub fn dense_index(&self, key: KeyId) -> Option<usize> {
+        let key = if self.has_collisions {
+            self.survivor_map
+                .binary_search_by_key(&key, |p| p.0)
+                .map_or(key, |i| self.survivor_map[i].1)
+        } else {
+            key
+        };
+        self.by_key
+            .binary_search_by_key(&key, |p| p.0)
+            .ok()
+            .map(|i| self.by_key[i].1)
+    }
+
     pub fn samples(&self) -> CurveSamples<'_> {
         CurveSamples::new(
             &self.times,
@@ -306,6 +328,7 @@ impl ProjectedCurveTrack {
         reserve(&mut self.dense_to_key, keys);
         reserve(&mut self.pre_values, keys);
         reserve(&mut self.survivor_map, keys);
+        reserve(&mut self.by_key, keys);
         self.envelope.prewarm(keys);
     }
 
@@ -316,6 +339,8 @@ impl ProjectedCurveTrack {
         self.dense_to_key.clear();
         self.pre_values.clear();
         self.survivor_map.clear();
+        self.by_key.clear();
+        self.has_collisions = false;
         self.envelope.invalidate_from(0);
     }
 
@@ -323,6 +348,7 @@ impl ProjectedCurveTrack {
         self.times.push(key.tick);
         self.values.push(key.value);
         self.tangents.push(key.tangent);
+        self.by_key.push((id, self.dense_to_key.len()));
         self.dense_to_key.push(id);
         if let Some(value) = key.pre_value {
             self.pre_values.push((id, value));
@@ -507,6 +533,7 @@ impl PreviewCurveTrack {
             .order
             .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
         {
+            self.projected.has_collisions |= group.len() > 1;
             let (survivor, key) = project_group(&self.keys, &self.staged, group, policy);
             // Compare Begin adjacency in survivor order. Delay each mark until
             // both neighbors are known so the scratch holds at most N indices.
@@ -676,6 +703,7 @@ impl PreviewCurveTrack {
             .order
             .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
         {
+            self.projected.has_collisions |= group.len() > 1;
             let (survivor, key) = project_group(&self.keys, &self.staged, group, policy);
             let id = self.keys[survivor].id;
             self.projected.push(id, key);
@@ -693,6 +721,7 @@ impl PreviewCurveTrack {
     }
 
     fn sort_projection_indices(&mut self) {
+        self.projected.by_key.sort_unstable_by_key(|p| p.0);
         self.projected
             .pre_values
             .sort_unstable_by_key(|&(id, _)| id);
@@ -839,8 +868,9 @@ impl PreviewWorkspace {
             )
     }
 
-    fn track_index(&self, id: TrackId) -> Option<usize> {
-        if let Some(&index) = self.mirror_slots.get(&id) {
+    pub(crate) fn track_index(&self, id: TrackId) -> Option<usize> {
+        if !self.mirror_slots.is_empty() {
+            let index = *self.mirror_slots.get(&id)?;
             return (index < self.active_tracks().len()).then_some(index);
         }
         self.active_tracks()
@@ -1872,6 +1902,7 @@ fn mirror_budget(keys: usize, auto: bool) -> usize {
     let bytes = size_of::<PreviewKey>()
         + size_of::<CurveKey>()
         + size_of::<KeyTangent>()
+        + size_of::<(KeyId, usize)>()
         + size_of::<(Tick, f64, KeyId, (KeyId, f64), (KeyId, KeyId), usize)>()
         + 64
         + if auto { size_of::<CurveKey>() + 256 } else { 0 };

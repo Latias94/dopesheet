@@ -44,3 +44,5 @@ pub use visibility::{TrackVisibilityScope, VisibilityQuery};
 
 #[cfg(test)]
 mod tests;
+
+pub use crate::view::HoverTarget;

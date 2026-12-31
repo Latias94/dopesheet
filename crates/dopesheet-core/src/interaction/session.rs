@@ -111,6 +111,7 @@ pub struct TimelineSession {
     remembered_loop: Option<TickRange>,
     rows: RefCell<PaneRows>,
     selection_order: RefCell<Vec<usize>>,
+    grouped: RefCell<super::hit::GroupedKeys>,
     runtime_token: u64,
     gesture_token: u64,
     observed: Observed,
@@ -124,8 +125,7 @@ pub struct TimelineSession {
     guide: Option<SnapGuide>,
     selection_rect: Option<SelectionRectPx>,
     cage: Cell<Option<RetimeCageBounds>>,
-    hovered_key: Option<(TrackId, KeyId)>,
-    hovered_clip: Option<ClipId>,
+    hovered: Option<crate::HoverTarget>,
     last_pointer: Option<Point>,
     last_modifiers: Modifiers,
 }
@@ -221,6 +221,7 @@ impl TimelineSession {
             remembered_loop: None,
             rows: RefCell::default(),
             selection_order: RefCell::default(),
+            grouped: RefCell::default(),
             runtime_token: state::token(),
             gesture_token: 0,
             observed: Observed::default(),
@@ -234,8 +235,7 @@ impl TimelineSession {
             guide: None,
             selection_rect: None,
             cage: Cell::new(None),
-            hovered_key: None,
-            hovered_clip: None,
+            hovered: None,
             last_pointer: None,
             last_modifiers: Modifiers::default(),
         };
@@ -311,4 +311,16 @@ fn peer_preview(doc: &TimelineDoc) -> Option<crate::PreviewStamp> {
 
 fn finite_point(pointer: Point) -> bool {
     pointer.0.is_finite() && pointer.1.is_finite()
+}
+
+impl TimelineSession {
+    pub const fn hovered(&self) -> Option<crate::HoverTarget> {
+        self.hovered
+    }
+    pub fn hovered_key(&self) -> Option<(TrackId, KeyId)> {
+        self.hovered.and_then(crate::HoverTarget::key)
+    }
+    pub fn hovered_clip(&self) -> Option<ClipId> {
+        self.hovered.and_then(crate::HoverTarget::clip)
+    }
 }

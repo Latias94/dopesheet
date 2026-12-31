@@ -635,10 +635,10 @@ impl RowAxis<'_> {
     /// Scroll-independent top offset of `row_index` from the start of row 0.
     #[inline]
     pub fn content_y(self, row_index: usize) -> f64 {
-        self.tops.map_or_else(
-            || row_index as f64 * self.row_height,
-            |tops| tops[row_index.min(tops.len() - 1)],
-        )
+        self.tops
+            .map_or(row_index as f64 * self.row_height, |tops| {
+                tops[row_index.min(tops.len() - 1)]
+            })
     }
 
     pub fn row_height(self, row_index: usize) -> f64 {

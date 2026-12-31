@@ -60,6 +60,12 @@ pub(super) fn project(
     let id = graph.style.track_id;
     let view = graph.input.read_view;
     let window = graph.input.window;
+    if graph.input.dense_output != super::DenseCurveOutput::Polyline {
+        envelope(doc, graph, out)?;
+        if graph.input.dense_output == super::DenseCurveOutput::Envelope {
+            return Ok(());
+        }
+    }
     let (start, end, mut cursor, mut prev_val) = {
         let curve = doc.resolve_curve_track(id, view)?;
         let samples = curve.samples();
@@ -83,7 +89,11 @@ pub(super) fn project(
     let mut edge = (i128::from(start.floor_tick().0).div_euclid(size) + 1) * size;
     let mut lo = start;
     let mut prev_x = window.x(lo);
-    let mut writer = PolylineWriter::new(&mut out.m4_points, graph.rect());
+    let mut writer = PolylineWriter::new(
+        &mut out.m4_points,
+        graph.rect(),
+        super::SegmentEndpoints::default(),
+    );
     let mut emit = |range: Range<usize>| {
         out.m4_strips.push(VisibleM4Strip {
             track_id: id,
@@ -155,7 +165,7 @@ pub(super) fn project(
                     for pair in points.windows(2) {
                         let [a, b] =
                             [pair[0], pair[1]].map(|p| [p.x, graph.axis.value_to_y(p.value)]);
-                        if let Some(range) = writer.line(a, b) {
+                        if let Some((range, _)) = writer.line(a, b) {
                             emit(range);
                         }
                     }
@@ -195,7 +205,7 @@ pub(super) fn project(
             let points = pyramid_bin_points(doc, id, view, window, lo, hi, first, last, spans)?;
             for pair in points.windows(2) {
                 let [a, b] = [pair[0], pair[1]].map(|p| [p.x, graph.axis.value_to_y(p.value)]);
-                if let Some(range) = writer.line(a, b) {
+                if let Some((range, _)) = writer.line(a, b) {
                     emit(range);
                 }
             }
@@ -206,7 +216,7 @@ pub(super) fn project(
             prev_x = hi_x;
         }
     }
-    if let Some(range) = writer.finish() {
+    if let Some((range, _)) = writer.finish() {
         emit(range);
     }
     Ok(())
@@ -277,7 +287,7 @@ fn direct_bin_points(
 
     if first_span == last_span {
         span_extrema(
-            CurveSpan::new(samples, first_span),
+            &CurveSpan::new(samples, first_span),
             window,
             lo,
             hi,
@@ -287,7 +297,7 @@ fn direct_bin_points(
         );
     } else {
         span_extrema(
-            CurveSpan::new(samples, first_span),
+            &CurveSpan::new(samples, first_span),
             window,
             lo,
             hi,
@@ -308,7 +318,7 @@ fn direct_bin_points(
             );
         }
         span_extrema(
-            CurveSpan::new(samples, last_span),
+            &CurveSpan::new(samples, last_span),
             window,
             lo,
             hi,
@@ -481,7 +491,7 @@ fn pyramid_bin_points(
                 max: last,
             };
             span_extrema(
-                CurveSpan::new(samples, i),
+                &CurveSpan::new(samples, i),
                 window,
                 lo,
                 hi,
@@ -538,7 +548,7 @@ fn includes_extremum(bounds: SpanValueBounds, target: f64, minimum: bool) -> boo
 
 #[allow(clippy::float_cmp)] // Exact endpoint & convex-hull bound comparisons.
 fn span_extrema(
-    span: CurveSpan,
+    span: &CurveSpan,
     window: TimeWindow,
     min: TickReal,
     max: TickReal,
@@ -706,4 +716,60 @@ fn easing_extremum(
         }
     }
     lo.midpoint(hi)
+}
+
+/// Closed pixel columns preserve both limits at a discontinuous boundary.
+fn envelope(
+    doc: &mut TimelineDoc,
+    graph: GraphCurve<'_>,
+    out: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let id = graph.style.track_id;
+    let view = graph.input.read_view;
+    let window = graph.input.window;
+    let rect = graph.rect();
+    let first = out.m4_spans.len();
+    let times = doc.resolve_curve_track(id, view)?.samples().times();
+    let left = window.x(times[0].into()).clamp(0., rect.width);
+    let right = window
+        .x(times[times.len() - 1].into())
+        .clamp(left, rect.width);
+    let mut lo = window.x_to_tick_real(libm::floor(left))?;
+    for c in libm::floor(left) as usize..libm::ceil(right) as usize {
+        let x0 = c as f64;
+        let x1 = (x0 + 1.).min(rect.width);
+        let hi = window.x_to_tick_real(x1)?;
+        let samples = doc.resolve_curve_track(id, view)?.samples();
+        let bounds =
+            if super::graph::span_indices(samples.times(), lo, hi).len() <= 2 * LEAF_SPAN_COUNT {
+                samples.span_range_bounds(lo, hi)
+            } else {
+                doc.query_curve_range_bounds(id, view, lo, hi)?
+            };
+        lo = hi;
+        let Some(bounds) = bounds else {
+            continue;
+        };
+        let top = graph.axis.value_to_y(bounds.max_v).max(rect.top);
+        let bottom = graph.axis.value_to_y(bounds.min_v).min(rect.bottom);
+        if top > bottom {
+            continue;
+        }
+        let span = super::VisibleM4Span {
+            x0: x0 as f32,
+            x1: x1 as f32,
+            min_y: top as f32,
+            max_y: bottom as f32,
+        };
+        if let Some(last) = out.m4_spans[first..].last_mut()
+            && last.x1.to_bits() == span.x0.to_bits()
+            && last.min_y.to_bits() == span.min_y.to_bits()
+            && last.max_y.to_bits() == span.max_y.to_bits()
+        {
+            last.x1 = span.x1;
+        } else {
+            out.m4_spans.push(span);
+        }
+    }
+    Ok(())
 }
