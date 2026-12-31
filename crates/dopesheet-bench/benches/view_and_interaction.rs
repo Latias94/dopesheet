@@ -2,6 +2,8 @@
 //! `build_view_snapshot` across 100k-key mocap & cyclic extrapolation, live `PreviewWorkspace`
 //! dragging, `DopesheetWorkspace` `LiveReflow`, and `HitTest`.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -12,9 +14,11 @@ use dopesheet::model::{TimelineDoc, TrackKind};
 use dopesheet::nle::{MarkerRipplePolicy, RipplePreviewMode, SpanningClipPolicy};
 use dopesheet::time::{Tick, TickReal};
 use dopesheet::view::{
-    TimelineViewSnapshot, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode, build_view_snapshot,
+    DenseCurveOutput, TimelineViewSnapshot, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
+    build_view_snapshot,
 };
 use dopesheet::{DocId, DopesheetWorkspace, SessionId};
+use dopesheet_bench::incremental::RawGraph;
 use dopesheet_bench::{SEC, build_dense_curve_track, build_nle_ripple_scene, build_studio_scene};
 
 fn bench_m4_envelope_pyramid(c: &mut Criterion) {
@@ -87,6 +91,30 @@ fn bench_m4_envelope_pyramid(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_raw_graph(c: &mut Criterion) {
+    let mut group = c.benchmark_group("view/graph_many_tracks_raw_y_cull");
+    for percent in [0, 95] {
+        let mut graph = RawGraph::many_tracks(percent);
+        group.bench_function(format!("2000_tracks_{percent}pct_offscreen"), |b| {
+            b.iter(|| {
+                black_box(graph.rebuild());
+            });
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("view/m4_envelope_100k");
+    for output in [DenseCurveOutput::Envelope, DenseCurveOutput::Polyline] {
+        let mut graph = RawGraph::mocap(output);
+        group.bench_function(format!("{output:?}"), |b| {
+            b.iter(|| {
+                black_box(graph.rebuild());
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_view_snapshot_projection(c: &mut Criterion) {
     let mut group = c.benchmark_group("view/build_view_snapshot");
 
@@ -151,7 +179,7 @@ fn bench_view_snapshot_projection(c: &mut Criterion) {
         let mut frame = 0;
         b.iter(|| {
             frame = (frame + 1) % 1200;
-            session.playback.playhead = Tick(frame * SEC / 120).into();
+            session.playback_mut().seek(Tick(frame * SEC / 120).into());
             black_box(
                 dopesheet::view::update_view_snapshot(&mut studio.doc, &session, &mut snapshot)
                     .unwrap(),
@@ -292,13 +320,13 @@ fn bench_live_preview_and_interaction(c: &mut Criterion) {
         alt: true,
         ..Modifiers::default()
     };
-    ws.handle_input(TimelineInput::PointerDown {
+    ws.dispatch_input(TimelineInput::PointerDown {
         button: PointerButton::Primary,
         pointer_px: start_px,
         modifiers: alt,
     })
     .unwrap();
-    ws.handle_input(TimelineInput::PointerMove {
+    ws.dispatch_input(TimelineInput::PointerMove {
         pointer_px: (start_px.0 + 20.0, start_px.1),
         modifiers: alt,
     })
@@ -309,7 +337,7 @@ fn bench_live_preview_and_interaction(c: &mut Criterion) {
         let mut dx = 20.0_f32;
         b.iter(|| {
             dx = 15.0 + ((dx - 15.0 + 3.0) % 40.0);
-            ws.handle_input(TimelineInput::PointerMove {
+            ws.dispatch_input(TimelineInput::PointerMove {
                 pointer_px: (start_px.0 + dx, start_px.1),
                 modifiers: alt,
             })
@@ -325,6 +353,7 @@ fn bench_live_preview_and_interaction(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_m4_envelope_pyramid,
+    bench_raw_graph,
     bench_view_snapshot_projection,
     bench_live_preview_and_interaction
 );

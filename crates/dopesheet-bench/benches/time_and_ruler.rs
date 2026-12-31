@@ -1,6 +1,8 @@
 //! Criterion benchmarks for canonical time math, SMPTE drop-frame, variable `TempoMap`,
 //! `TimeSigMap`, and 3-tier adaptive `RulerSolver`.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -17,7 +19,10 @@ fn bench_time_arithmetic(c: &mut Criterion) {
             dopesheet::TickRange::try_new(Tick::ZERO, Tick(5 * SEC)).unwrap(),
         ));
         playback.play();
-        b.iter(|| black_box(playback.step_seconds(black_box(1. / 60.), SEC).unwrap()));
+        b.iter(|| {
+            let interval = playback.step_seconds(black_box(1. / 60.), SEC).unwrap();
+            black_box((interval, playback.playhead()))
+        });
     });
     group.bench_function("tick_real_ratio_wide_span", |b| {
         let mut cursor = TickReal::from_tick(Tick(i64::MAX / 2));

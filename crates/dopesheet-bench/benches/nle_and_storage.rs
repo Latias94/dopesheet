@@ -1,6 +1,8 @@
 //! Criterion benchmarks for two-phase NLE solvers (`Trim`, `Roll`, `Split`, `Ripple` + `AutoSplit`),
 //! atomic transactions & Undo/Redo history, validated JSON persistence, and OTIO round-trips.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};

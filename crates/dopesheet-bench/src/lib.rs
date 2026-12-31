@@ -1024,7 +1024,7 @@ pub fn build_filtered_studio_views() -> (MultiViewHost, [SessionId; 2]) {
             .unwrap();
     }
     let mut host = MultiViewHost::from_doc(studio.doc).unwrap();
-    host.playback.playhead = Tick(3 * SEC).into();
+    host.playback.seek(Tick(3 * SEC).into());
     let panes = [
         ViewMode::DopeSheet,
         ViewMode::GraphEditor {
@@ -1055,6 +1055,7 @@ pub fn build_filtered_studio_views() -> (MultiViewHost, [SessionId; 2]) {
 /// Warms native snapshot projection and packing for the 100,000-key WASM demo.
 pub fn build_warm_wasm_studio() -> WasmStudio {
     let mut studio = WasmStudio::new_studio_demo(1440.0, 900.0);
+    assert_eq!(studio.schema_version(), 3);
     let stats = studio.rebuild_snapshot().expect("native studio snapshot");
     assert_eq!(stats.max_track_keys, 100_000);
     assert!(studio.m4_points_len() > 0);
@@ -1070,8 +1071,8 @@ mod tests {
 
     use dopesheet::eval::{
         CompiledCurveBatch, CompiledGroupBatch, CompiledQuatBatch, CurveBatchPlan, EvalCursor,
-        evaluate_curve_at, evaluate_curves_batch_with_plan, sample_clips, sample_events_interval,
-        sample_warped_clip_events,
+        EvalPolicy, evaluate_curve_at, evaluate_curves_batch_with_plan, sample_clips,
+        sample_events_interval, sample_warped_clip_events,
     };
     use dopesheet::parallel::{ShardedCurveBatch, ShardedQuatBatch};
     use dopesheet::time::ruler::{RulerMode, RulerSolver};
@@ -1155,7 +1156,9 @@ mod tests {
 
         // 2b. CompiledCurveBatch evaluate + warm recompile (4,096 unsorted multi-writer slots)
         let mut compiled = CompiledCurveBatch::new();
-        compiled.compile(&batch_doc, &requests, base.len()).unwrap();
+        compiled
+            .compile_with_policy(&batch_doc, &requests, base.len(), EvalPolicy::playback())
+            .unwrap();
         compiled
             .evaluate(&batch_doc, Tick(SEC).into(), &base, &mut out)
             .unwrap();
@@ -1163,7 +1166,9 @@ mod tests {
             compiled
                 .evaluate(&batch_doc, Tick(SEC + SEC / 60).into(), &base, &mut out)
                 .unwrap();
-            compiled.compile(&batch_doc, &requests, base.len()).unwrap();
+            compiled
+                .compile_with_policy(&batch_doc, &requests, base.len(), EvalPolicy::playback())
+                .unwrap();
             compiled
                 .evaluate(&batch_doc, Tick(SEC + SEC / 30).into(), &base, &mut out)
                 .unwrap();
@@ -1262,7 +1267,9 @@ mod tests {
         for interp in [QuatInterp::Squad, QuatInterp::CubicHermite] {
             let (doc, requests) = build_quat_batch_scene(1024, 32, 10, interp);
             let mut batch = CompiledQuatBatch::new();
-            batch.compile_into(&doc, &requests).unwrap();
+            batch
+                .compile_with_policy(&doc, &requests, EvalPolicy::playback())
+                .unwrap();
             let mut out = vec![[0.0, 0.0, 0.0, 1.0]; requests.len()];
             batch
                 .evaluate(&doc, Tick(SEC / 2).into(), &mut out)
@@ -1281,7 +1288,9 @@ mod tests {
         for shared_axes in [None, Some(64)] {
             let (doc, requests) = build_euler_batch_scene(1024, shared_axes);
             let mut batch = CompiledGroupBatch::new();
-            batch.compile_into(&doc, &requests).unwrap();
+            batch
+                .compile_with_policy(&doc, &requests, EvalPolicy::playback())
+                .unwrap();
             let mut out = vec![0.0; batch.output_len()];
             batch
                 .evaluate_flat(&doc, Tick(SEC / 2).into(), &mut out)
@@ -1303,14 +1312,19 @@ mod tests {
 
     fn check_animated_layers_and_compiled_preview() {
         let (doc, layers, base) = build_layer_eval_scene(4096);
-        let mut batch = CompiledCurveBatch::compile_layers(&doc, &layers).unwrap();
+        let mut batch = CompiledCurveBatch::new();
+        batch
+            .compile_layers_with_policy(&doc, &layers, EvalPolicy::playback())
+            .unwrap();
         let mut out = vec![0.0; base.len()];
         batch
             .evaluate(&doc, Tick(SEC).into(), &base, &mut out)
             .unwrap();
         let allocations = allocation_counter::measure(|| {
-            // The constructor builds storage once. Subsequent compiles refill it in place.
-            batch.compile_layers_into(&doc, &layers).unwrap();
+            // The initial compile builds storage once. Subsequent compiles refill it in place.
+            batch
+                .compile_layers_with_policy(&doc, &layers, EvalPolicy::playback())
+                .unwrap();
             for frame in 61..=72 {
                 batch
                     .evaluate(&doc, Tick(frame * (SEC / 60)).into(), &base, &mut out)
@@ -1324,7 +1338,9 @@ mod tests {
         );
 
         let (doc, requests, base, lease) = build_preview_batch_scene(4096);
-        batch.compile(&doc, &requests, base.len()).unwrap();
+        batch
+            .compile_with_policy(&doc, &requests, base.len(), EvalPolicy::playback())
+            .unwrap();
         let view = ReadView::Preview(lease);
         let time = Tick(SEC).into();
         batch.evaluate(&doc, time, &base, &mut out).unwrap();
@@ -1468,7 +1484,7 @@ mod tests {
         assert_ne!(snapshot.m4_strips.len(), 0);
         let allocs = allocation_counter::measure(|| {
             for frame in 1..=120 {
-                session.playback.playhead = Tick(frame * SEC / 120).into();
+                session.playback_mut().seek(Tick(frame * SEC / 120).into());
                 let layers =
                     update_view_snapshot(&mut studio.doc, &session, &mut snapshot).unwrap();
                 assert_eq!(
@@ -1568,7 +1584,9 @@ mod tests {
 
     fn check_sharded_batches() {
         let (doc, requests, base) = build_batch_eval_scene(1024, 1024, 16, true, false);
-        let mut curves = ShardedCurveBatch::compile(&doc, &requests, 8).unwrap();
+        let mut curves =
+            ShardedCurveBatch::compile_with_policy(&doc, &requests, 8, EvalPolicy::playback())
+                .unwrap();
         let mut out = vec![0.0; base.len()];
         assert_pool_allocates_zero_bytes("ShardedCurveBatch", || {
             for frame in 1..=24 {

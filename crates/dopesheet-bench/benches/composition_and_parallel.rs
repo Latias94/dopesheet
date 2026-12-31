@@ -1,6 +1,8 @@
 //! Criterion benchmarks for curve authoring, runtime evaluation,
 //! timeline composition, storage, and sharded playback.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::hint::black_box;
 
@@ -16,7 +18,7 @@ use dopesheet::curve::{
 };
 use dopesheet::eval::{
     BlendMode, CompiledCurveBatch, CompiledGroupBatch, CompiledQuatBatch, CurveEvalRequest,
-    EvalCursor, EvalInterval, SubSequenceBinding, SubSequenceConfig, SubSequenceRef,
+    EvalCursor, EvalInterval, EvalPolicy, SubSequenceBinding, SubSequenceConfig, SubSequenceRef,
     SubSequenceResolver, evaluate_curve_at, evaluate_quat_at, evaluate_subsequence_curves,
     sample_clips, sample_subsequence_clips, sample_subsequence_events, sample_warped_clip_events,
 };
@@ -200,7 +202,9 @@ fn bench_compiled_quat_batch(c: &mut Criterion) {
         let (doc, reqs) = build_quat_batch_scene(count, 32, 10, interp);
 
         let mut compiled = CompiledQuatBatch::new();
-        compiled.compile_into(&doc, &reqs).unwrap();
+        compiled
+            .compile_with_policy(&doc, &reqs, EvalPolicy::playback())
+            .unwrap();
         let mut out = vec![[0.0, 0.0, 0.0, 1.0]; count];
 
         group.bench_function(BenchmarkId::new("compiled_quat_batch", label), |b| {
@@ -246,7 +250,9 @@ fn bench_compiled_group_batch(c: &mut Criterion) {
     ] {
         let (doc, reqs) = build_euler_batch_scene(group_count, shared_axes);
         let mut batch = CompiledGroupBatch::new();
-        batch.compile_into(&doc, &reqs).unwrap();
+        batch
+            .compile_with_policy(&doc, &reqs, EvalPolicy::playback())
+            .unwrap();
         let mut out = vec![0.0; batch.output_len()];
         group.bench_function(label, |b| {
             let mut tick = 0_i64;
@@ -324,7 +330,10 @@ fn bench_layers_loops_subseq(c: &mut Criterion) {
     let mut group = c.benchmark_group("layers_loops_subseq");
     let slot_count = 4096;
     let (doc, layers, base) = build_layer_eval_scene(slot_count);
-    let mut compiled = CompiledCurveBatch::compile_layers(&doc, &layers).unwrap();
+    let mut compiled = CompiledCurveBatch::new();
+    compiled
+        .compile_layers_with_policy(&doc, &layers, EvalPolicy::playback())
+        .unwrap();
     let mut out = vec![0.0; slot_count];
     group.throughput(Throughput::Elements(slot_count as u64));
     group.bench_function("compiled_layer_curve_batch_4096_animated_weights", |b| {
@@ -339,7 +348,9 @@ fn bench_layers_loops_subseq(c: &mut Criterion) {
     });
 
     let (doc, requests, base, lease) = build_preview_batch_scene(slot_count);
-    compiled.compile(&doc, &requests, slot_count).unwrap();
+    compiled
+        .compile_with_policy(&doc, &requests, slot_count, EvalPolicy::playback())
+        .unwrap();
     group.bench_function(
         "compiled_curve_batch_evaluate_view_live_preview_4096",
         |b| {
@@ -637,7 +648,9 @@ fn bench_sharded_parallel(c: &mut Criterion) {
 
     // Single-threaded CompiledCurveBatch baseline on 65,536 distinct tracks.
     let mut serial = CompiledCurveBatch::new();
-    serial.compile(&doc, &requests, track_count).unwrap();
+    serial
+        .compile_with_policy(&doc, &requests, track_count, EvalPolicy::playback())
+        .unwrap();
     group.bench_function("serial_compiled_65536_distinct", |b| {
         let mut tick = 0_i64;
         let step = SEC / 60;
@@ -651,7 +664,9 @@ fn bench_sharded_parallel(c: &mut Criterion) {
     });
 
     for shards in [4_usize, 8, 16] {
-        let mut sharded = ShardedCurveBatch::compile(&doc, &requests, shards).unwrap();
+        let mut sharded =
+            ShardedCurveBatch::compile_with_policy(&doc, &requests, shards, EvalPolicy::playback())
+                .unwrap();
         // Warm Rayon global thread pool & span caches before timing.
         sharded
             .evaluate(&doc, TickReal::from_tick(Tick(SEC / 2)), &base, &mut out)
@@ -683,7 +698,9 @@ fn bench_sharded_quat(group: &mut BenchmarkGroup<'_, WallTime>) {
     let base = vec![[0.0, 0.0, 0.0, 1.0]; track_count];
     let mut out = base.clone();
     let mut serial = CompiledQuatBatch::new();
-    serial.compile_into(&doc, &requests).unwrap();
+    serial
+        .compile_with_policy(&doc, &requests, EvalPolicy::playback())
+        .unwrap();
 
     group.throughput(Throughput::Elements(track_count as u64));
     group.bench_function("serial_compiled_quat_16384_distinct", |b| {

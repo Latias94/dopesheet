@@ -2,12 +2,14 @@
 //! `evaluate_curves_batch` vs `CurveBatchPlan` across 1k..16k channels, `sample_clips`,
 //! indexed `sample_events_interval`, warped clip events, and Quat/Euler evaluation.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use dopesheet::curve::{Extrapolation, KeyTangent};
 use dopesheet::eval::{
-    CompiledCurveBatch, CurveBatchPlan, EvalCursor, EvalInterval, evaluate_curve_at,
+    CompiledCurveBatch, CurveBatchPlan, EvalCursor, EvalInterval, EvalPolicy, evaluate_curve_at,
     evaluate_curves_batch, evaluate_curves_batch_with_plan, evaluate_euler_group_to_quat,
     evaluate_quat_at, sample_clips, sample_events_interval, sample_warped_clip_events,
 };
@@ -132,7 +134,7 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
 
         let mut compiled_shared = CompiledCurveBatch::new();
         compiled_shared
-            .compile(&doc_sorted, &req_sorted, slots)
+            .compile_with_policy(&doc_sorted, &req_sorted, slots, EvalPolicy::playback())
             .unwrap();
         group.bench_with_input(
             BenchmarkId::new("compiled_shared_64_tracks", slots),
@@ -159,7 +161,7 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
             build_batch_eval_scene(slots, slots, 32, false, false);
         let mut compiled_unique = CompiledCurveBatch::new();
         compiled_unique
-            .compile(&doc_unique, &req_unique, slots)
+            .compile_with_policy(&doc_unique, &req_unique, slots, EvalPolicy::playback())
             .unwrap();
         group.bench_with_input(
             BenchmarkId::new("compiled_unique_1to1", slots),
@@ -248,7 +250,7 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
 
         let mut compiled_multi = CompiledCurveBatch::new();
         compiled_multi
-            .compile(&doc_unsorted, &req_unsorted, slots)
+            .compile_with_policy(&doc_unsorted, &req_unsorted, slots, EvalPolicy::playback())
             .unwrap();
         group.bench_with_input(
             BenchmarkId::new("compiled_unsorted_multi_writer", slots),
@@ -276,11 +278,21 @@ fn bench_batch_eval_scaling(c: &mut Criterion) {
             |b, _| {
                 let mut scratch_compiled = CompiledCurveBatch::new();
                 scratch_compiled
-                    .compile(&doc_unsorted, &req_unsorted, slots)
+                    .compile_with_policy(
+                        &doc_unsorted,
+                        &req_unsorted,
+                        slots,
+                        EvalPolicy::playback(),
+                    )
                     .unwrap();
                 b.iter(|| {
                     scratch_compiled
-                        .compile(&doc_unsorted, &req_unsorted, slots)
+                        .compile_with_policy(
+                            &doc_unsorted,
+                            &req_unsorted,
+                            slots,
+                            EvalPolicy::playback(),
+                        )
                         .unwrap();
                     black_box(&scratch_compiled);
                 });

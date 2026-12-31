@@ -1,5 +1,7 @@
 //! Criterion benchmarks for interchange (glTF/OTIO), linked multi-view panes, and native WASM snapshot packing.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -250,6 +252,8 @@ fn bench_multiview(c: &mut Criterion) {
 
 fn bench_wasm_bridge(c: &mut Criterion) {
     let mut studio = build_warm_wasm_studio();
+    assert_ne!(studio.curve_ranges().len(), 0);
+    assert_eq!(studio.dirty_ranges_stride(), 4);
 
     let mut group = c.benchmark_group("wasm_bridge");
     group.bench_function("wasm_studio_100k_rebuild_snapshot_native", |b| {

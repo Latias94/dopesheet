@@ -1,12 +1,15 @@
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use dopesheet::Tick;
-use dopesheet::eval::{CompiledCurveBatch, CompiledCurvePlan, PlaybackParams};
+use dopesheet::eval::{CompiledCurveBatch, CompiledCurvePlan, EvalPolicy, PlaybackParams};
 use dopesheet::transaction::HistoryStack;
 use dopesheet_bench::incremental::{
-    GroupedRows, KeyDrag, NestedScene, Projection, TRIGGERS, playing_studio, prepared_scratch,
+    GroupedRows, HoverScene, KeyDrag, NestedScene, Projection, TRIGGERS, playing_studio,
+    prepared_scratch,
 };
 use dopesheet_bench::{SEC, build_batch_eval_scene};
 
@@ -14,8 +17,12 @@ fn playback(c: &mut Criterion) {
     let mut group = c.benchmark_group("playback/4096");
     let (doc, requests, base) = build_batch_eval_scene(4096, 4096, 8, false, false);
     let mut batch = CompiledCurveBatch::new();
-    batch.compile(&doc, &requests, base.len()).unwrap();
-    let plan = CompiledCurvePlan::compile(&doc, &requests, base.len()).unwrap();
+    batch
+        .compile_with_policy(&doc, &requests, base.len(), EvalPolicy::playback())
+        .unwrap();
+    let plan =
+        CompiledCurvePlan::compile_with_policy(&doc, &requests, base.len(), EvalPolicy::playback())
+            .unwrap();
     let mut scratch = prepared_scratch(&plan);
     let mut out = base.clone();
     let mut frame = 0;
@@ -23,7 +30,7 @@ fn playback(c: &mut Criterion) {
         frame = (frame + 1) % 100;
         Tick(frame * SEC / 60).into()
     };
-    group.bench_function("legacy_batch", |b| {
+    group.bench_function("compiled_batch", |b| {
         b.iter(|| {
             batch.evaluate(&doc, next(), &base, &mut out).unwrap();
             black_box(&out);
@@ -149,6 +156,10 @@ fn projection(c: &mut Criterion) {
             });
         });
     }
+    let mut hover = HoverScene::warm();
+    group.bench_function("hover_10k_curves_incremental", |b| {
+        b.iter(|| black_box(hover.advance()));
+    });
     let mut studio = playing_studio();
     group.bench_function("wasm_update_snapshot", |b| {
         b.iter_custom(|count| {

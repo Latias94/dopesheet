@@ -6,19 +6,19 @@ use dopesheet::eval::{
     SubSequenceBudgets,
 };
 use dopesheet::interaction::{Modifiers, PointerButton, TimelineInput, TimelineSession};
-use dopesheet::model::preview::LocalEditIntent;
+use dopesheet::model::preview::{LocalEditIntent, ReadView};
 use dopesheet::model::{
     Clip, ClipTrack, CurveKey, CurveTrack, DiscreteTrack, TimelineDoc, TrackKind,
 };
 use dopesheet::transaction::HistoryStack;
 use dopesheet::view::{
-    TimelineViewSnapshot, UpdatedLayers, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
-    update_view_snapshot,
+    DenseCurveOutput, TimelineViewSnapshot, UpdatedLayers, ViewMode, ViewOverlayInput, Viewport2D,
+    YAxisMode, build_view_snapshot, update_view_snapshot,
 };
 use dopesheet::{
-    ChannelSelector, DocId, ExpandedRowIndex, FilterWorkspace, FrameRate, InstanceSelector, KeyId,
-    LeaseId, LogicalSubSequenceBinding, PayloadId, SessionId, SubSequenceRef, SubSequenceResolver,
-    Tick, TickRange, TopologyIndex, TrackId,
+    ChannelSelector, DocId, ExpandedRowIndex, FilterWorkspace, FrameRate, HoverTarget,
+    InstanceSelector, KeyId, LeaseId, LogicalSubSequenceBinding, PayloadId, SessionId,
+    SubSequenceRef, SubSequenceResolver, Tick, TickRange, TopologyIndex, TrackId,
 };
 
 use crate::{SEC, build_dense_curve_track};
@@ -176,7 +176,7 @@ impl Projection {
             ..Viewport2D::default()
         };
         let mut view = TimelineSession::new(SessionId(2), viewport);
-        view.playback.playhead = Tick(-100).into();
+        view.playback_mut().seek(Tick(-100).into());
         if matches!(trigger, Trigger::Marquee) {
             view.handle_input(
                 &mut doc,
@@ -243,6 +243,191 @@ impl Projection {
 
     pub fn update(&mut self) -> UpdatedLayers {
         update_view_snapshot(&mut self.doc, &self.view, &mut self.snapshot).unwrap()
+    }
+}
+
+/// Force a full projection while retaining the envelope tree and snapshot capacity.
+#[derive(Debug)]
+pub struct RawGraph {
+    doc: TimelineDoc,
+    viewport: Viewport2D,
+    snapshot: TimelineViewSnapshot,
+}
+
+impl RawGraph {
+    pub fn mocap(output: DenseCurveOutput) -> Self {
+        let mut doc = TimelineDoc::new(DocId(59));
+        doc.add_track(
+            None,
+            TrackKind::Curve(build_dense_curve_track(100_000, 10, Extrapolation::Hold)),
+        )
+        .unwrap();
+        Self::warm(doc, output)
+    }
+
+    pub fn many_tracks(offscreen_percent: usize) -> Self {
+        const TRACKS: usize = 2_000;
+        let mut doc = TimelineDoc::new(DocId(60));
+        assert!(offscreen_percent <= 100);
+        for i in 0..TRACKS {
+            let mut curve = CurveTrack::default();
+            let offset = if i % 100 < offscreen_percent { 10. } else { 0. };
+            for t in 0..=10 {
+                let value = offset + if t % 2 == 0 { -0.5 } else { 0.5 };
+                curve
+                    .insert_key(CurveKey::new(Tick(t * SEC), value, KeyTangent::default()))
+                    .unwrap();
+            }
+            let id = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+            // Populate the root bounds used by Raw mode's whole-curve rejection.
+            doc.query_curve_range_bounds(
+                id,
+                ReadView::Committed,
+                Tick::ZERO.into(),
+                Tick(10 * SEC).into(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let scene = Self::warm(doc, DenseCurveOutput::Polyline);
+        let visible = TRACKS * (100 - offscreen_percent) / 100;
+        assert_eq!(scene.snapshot.graph_keys.len(), 11 * visible);
+        assert_eq!(scene.snapshot.curve_segments.len(), 10 * visible);
+        scene
+    }
+
+    fn warm(doc: TimelineDoc, dense_curve_output: DenseCurveOutput) -> Self {
+        let mut scene = Self {
+            doc,
+            viewport: Viewport2D {
+                time_spanned: (10 * SEC) as f64,
+                canvas_px: (1200., 480.),
+                value_min: -1.,
+                value_max: 1.,
+                mode: ViewMode::GraphEditor {
+                    y_mode: YAxisMode::Raw,
+                },
+                dense_curve_output,
+                ..Default::default()
+            },
+            snapshot: TimelineViewSnapshot::default(),
+        };
+        scene.rebuild();
+        scene
+    }
+
+    pub fn rebuild(&mut self) -> &TimelineViewSnapshot {
+        build_view_snapshot(
+            &mut self.doc,
+            ReadView::Committed,
+            &self.viewport,
+            &ViewOverlayInput::default(),
+            &mut self.snapshot,
+        )
+        .unwrap();
+        &self.snapshot
+    }
+}
+
+/// Hit-test the sheet while retaining all 10,000 curves in the graph.
+#[derive(Debug)]
+pub struct HoverScene {
+    scene: Projection,
+    points: [((f32, f32), HoverTarget); 3],
+    next: usize,
+}
+
+impl HoverScene {
+    pub fn warm() -> Self {
+        use dopesheet::model::{Marker, MarkerTrack};
+        let mut scene = Projection::warm(Trigger::Hover);
+        let doc = &mut scene.doc;
+        let track = doc.root_tracks()[0];
+        let curve = doc.curve_track(track).unwrap().clone();
+        let key_id = curve.dense_to_key()[0];
+        let lane = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let clip_id = doc
+            .add_clip(
+                lane,
+                Clip::new(
+                    TickRange::try_new(Tick(80), Tick(80)).unwrap(),
+                    Tick::ZERO,
+                    FrameRate::FPS_24,
+                    PayloadId(1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let cues = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        let marker_id = doc
+            .add_marker(
+                cues,
+                Marker::new(
+                    TickRange::try_new(Tick(140), Tick(20)).unwrap(),
+                    PayloadId(2),
+                    "Cue".into(),
+                ),
+            )
+            .unwrap();
+        for _ in 1..10_000 {
+            doc.add_track(None, TrackKind::Curve(curve.clone()))
+                .unwrap();
+        }
+        scene.update();
+        assert_eq!(scene.snapshot.curve_count(), 10_000);
+        let points = [
+            (
+                (80., 40.),
+                HoverTarget::Key {
+                    track_id: track,
+                    key_id,
+                },
+            ),
+            (
+                (120., 64.),
+                HoverTarget::ClipBody {
+                    track_id: lane,
+                    clip_id,
+                },
+            ),
+            (
+                (140., 88.),
+                HoverTarget::Marker {
+                    track_id: cues,
+                    marker_id,
+                },
+            ),
+        ];
+        let mut hover = Self {
+            scene,
+            points,
+            next: 0,
+        };
+        for (_, target) in points {
+            assert!(hover.advance().hover);
+            assert_eq!(hover.scene.snapshot.interaction.hovered, Some(target));
+        }
+        hover
+    }
+
+    pub fn advance(&mut self) -> UpdatedLayers {
+        let pointer_px = self.points[self.next].0;
+        self.next = (self.next + 1) % self.points.len();
+        self.scene
+            .view
+            .handle_input(
+                &mut self.scene.doc,
+                TimelineInput::PointerMove {
+                    pointer_px,
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        self.scene.update()
     }
 }
 
@@ -542,12 +727,12 @@ mod tests {
         let mut doc = TimelineDoc::new(DocId(56));
         let mut selection = Vec::new();
         let tracks = [
-            // value, authored spans, modified, expected segments/polyline/M4/keys/handles
-            (-2.0, 4, false, [4, 0, 0, 0, 5, 2]),
-            (-1.0, 8, true, [1, 257, 0, 0, 9, 2]),
-            (0.0, 512, false, [0, 0, 1, 257, 1, 2]),
-            (1.0, 16, true, [1, 257, 0, 0, 17, 2]),
-            (2.0, 1024, false, [0, 0, 1, 257, 1, 2]),
+            // value, authored spans, modified, expected segments/polyline/M4 strips/points/keys/envelopes
+            (-2.0, 4, false, [4, 0, 0, 0, 5, 0]),
+            (-1.0, 8, true, [1, 257, 0, 0, 9, 0]),
+            (0.0, 512, false, [0, 0, 1, 257, 0, 0]),
+            (1.0, 16, true, [1, 257, 0, 0, 17, 0]),
+            (2.0, 1024, false, [0, 0, 1, 257, 0, 0]),
         ]
         .map(|(value, spans, modified, expected)| {
             let mut curve = CurveTrack::default();
@@ -602,6 +787,9 @@ mod tests {
             assert_eq!(snapshot.curve_count(), tracks.len());
             assert_zero("indexed curve slices", || {
                 let mut ends = [0; 6];
+                let interaction = &snapshot.interaction;
+                assert_eq!(interaction.dense_graph_keys.len(), 2);
+                assert_eq!(interaction.tangent_handles.len(), 2 * tracks.len());
                 for (i, (track, value, selected, counts)) in tracks.into_iter().enumerate() {
                     let entry = snapshot.curve_ranges(i).unwrap();
                     assert_eq!(entry.track_id, track);
@@ -612,7 +800,7 @@ mod tests {
                         &entry.m4_strips,
                         &entry.m4_points,
                         &entry.graph_keys,
-                        &entry.tangent_handles,
+                        &entry.m4_spans,
                     ];
                     for ((end, range), count) in ends.iter_mut().zip(bounds).zip(counts) {
                         assert_eq!(*range, *end..*end + count, "track {track:?}");
@@ -656,12 +844,26 @@ mod tests {
                         assert!(points.iter().all(|point| point[1].to_bits() == y.to_bits()));
                     }
                     let curve = doc.curve_track(track).unwrap();
-                    for key in snapshot.graph_keys_for(i) {
+                    let dense = interaction
+                        .dense_graph_keys
+                        .iter()
+                        .filter(|key| key.track_id == track);
+                    assert_eq!(dense.clone().count(), usize::from(counts[2] > 0));
+                    for key in snapshot.graph_keys_for(i).iter().chain(dense) {
                         assert_eq!(key.track_id, track);
                         assert_eq!(curve.key(key.key_id).unwrap().tick, key.tick);
                         assert_eq!(key.value.to_bits(), value.to_bits());
+                        if counts[2] > 0 {
+                            assert_eq!(key.key_id, selected);
+                        }
                     }
-                    for handle in snapshot.tangent_handles_for(i) {
+                    let handles = interaction
+                        .tangent_handles
+                        .iter()
+                        .filter(|h| h.track_id == track);
+                    assert_eq!(handles.clone().count(), 2);
+                    for handle in handles {
+                        assert!(handle.selected && !handle.hovered);
                         assert_eq!((handle.track_id, handle.key_id), (track, selected));
                         assert_eq!(handle.knot_px[1].to_bits(), y.to_bits());
                     }
@@ -674,7 +876,7 @@ mod tests {
                         snapshot.m4_strips.len(),
                         snapshot.m4_points.len(),
                         snapshot.graph_keys.len(),
-                        snapshot.tangent_handles.len()
+                        snapshot.m4_spans.len(),
                     ]
                 );
             });
@@ -685,7 +887,7 @@ mod tests {
     fn multi_track_live_drag_zero_alloc() {
         use dopesheet::curve::QuatInterp;
         use dopesheet::eval::{evaluate_quat_at_view, sample_events_interval_view};
-        use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
+        use dopesheet::model::preview::KeyCollisionPolicy;
         use dopesheet::model::{Marker, MarkerTrack};
 
         let mut doc = TimelineDoc::new(DocId(57));
@@ -850,18 +1052,245 @@ mod tests {
     }
 
     #[test]
+    fn hover_10k_curves_isolated() {
+        let mut hover = HoverScene::warm();
+        let before = hover.scene.snapshot.layer_revisions;
+        assert_zero("10k curves key/clip/marker hover", || {
+            for _ in 0..8 {
+                for (_, target) in hover.points {
+                    let layers = hover.advance();
+                    assert!(layers.hover && !layers.geometry && !layers.curves && !layers.rows);
+                    let snapshot = &hover.scene.snapshot;
+                    assert_eq!(snapshot.interaction.hovered, Some(target));
+                    assert_eq!(
+                        snapshot.layer_revisions.static_content,
+                        before.static_content
+                    );
+                    assert_eq!(snapshot.layer_revisions.storage, before.storage);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn m4_envelope_100k_zero_alloc() {
+        let mut scene = RawGraph::mocap(DenseCurveOutput::Envelope);
+        assert_zero("100k M4 envelope", || {
+            let snapshot = scene.rebuild();
+            assert!(snapshot.m4_points.is_empty() && snapshot.m4_strips.is_empty());
+            assert_ne!(snapshot.m4_spans.len(), 0);
+            assert_eq!(snapshot.m4_spans_for(0), snapshot.m4_spans);
+        });
+    }
+
+    #[test]
+    fn external_undo_incremental_budget() {
+        use dopesheet::interaction::{QuantizeGrid, SelectionIntent, plan_quantize_keys};
+        use dopesheet::model::preview::KeyCollisionPolicy;
+        use dopesheet::{
+            CommitKind, HistoryPolicy, LinkGroupId, MultiViewHost, PaneLinkPolicy,
+            PendingPaneChanges, TimelineUndoRecord,
+        };
+
+        let mut doc = TimelineDoc::new(DocId(61));
+        let mut curve = CurveTrack::default();
+        let [source, target, _] = [90, 100, 120].map(|t| {
+            curve
+                .insert_key(CurveKey::new(Tick(t), t as f64, KeyTangent::default()))
+                .unwrap()
+        });
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
+        host.set_history_policy(HistoryPolicy::External);
+        let panes: [SessionId; 2] = core::array::from_fn(|_| {
+            let id = host
+                .create_pane(Viewport2D {
+                    time_spanned: 400.,
+                    canvas_px: (400., 240.),
+                    ..Default::default()
+                })
+                .unwrap();
+            host.set_pane_link(
+                id,
+                Some(LinkGroupId::from_raw(1, 1)),
+                PaneLinkPolicy::SELECTION,
+            )
+            .unwrap();
+            host.pane_mut(id)
+                .unwrap()
+                .session_mut()
+                .selection
+                .keys
+                .push((track, source));
+            host.update_snapshot(id).unwrap();
+            id
+        });
+        let stats = allocation_counter::measure(|| {
+            let delta = plan_quantize_keys(
+                host.doc(),
+                &host.pane(panes[0]).unwrap().session().selection,
+                QuantizeGrid::TickStep(Tick(100)),
+                KeyCollisionPolicy::KeepExisting,
+            )
+            .unwrap()
+            .into_inner()
+            .unwrap();
+            let mut inverse: Option<TimelineUndoRecord> = None;
+            for kind in [CommitKind::Edited, CommitKind::Undo, CommitKind::Redo] {
+                let tx = if let Some(record) = inverse.take() {
+                    host.replay_undo(record).unwrap()
+                } else {
+                    host.apply_external_delta(Some(panes[0]), &delta, kind, "Quantize")
+                        .unwrap()
+                        .unwrap()
+                };
+                assert_eq!(tx.summary.kind, kind);
+                if kind != CommitKind::Undo {
+                    assert_eq!(
+                        tx.receipt.selection.replaced_keys,
+                        [(track, source, target)]
+                    );
+                }
+                inverse = tx.undo;
+                assert_eq!(inverse.as_ref().unwrap().expected_stamp(), host.stamp());
+                for pane in panes {
+                    let PendingPaneChanges::Incremental(changes) = host.pending_changes(pane)
+                    else {
+                        panic!("missing incremental publication for {kind:?}");
+                    };
+                    assert_eq!(changes.len(), 1);
+                    assert_eq!(changes[0].selection, tx.receipt.selection);
+                    let update = host.update_snapshot_detailed(pane).unwrap();
+                    assert!(!update.full_rebuild);
+                    assert_eq!(
+                        update.snapshot.dopesheet_keys.len(),
+                        if kind == CommitKind::Undo { 3 } else { 2 }
+                    );
+                    assert_eq!(host.pending_changes(pane), PendingPaneChanges::UpToDate);
+                    assert_eq!(
+                        host.pane(pane).unwrap().session().selection.keys,
+                        [(track, target)]
+                    );
+                    // Select the restored source so redo must remap it again.
+                    if kind == CommitKind::Undo {
+                        host.pane_mut(pane)
+                            .unwrap()
+                            .session_mut()
+                            .selection
+                            .select_key(track, source, SelectionIntent::Replace);
+                    }
+                }
+            }
+        });
+        println!(
+            "external apply + undo + redo, two linked panes: {} B",
+            stats.bytes_total
+        );
+        assert!(stats.bytes_total < 64 * 1024, "{stats:?}");
+    }
+
+    #[test]
+    fn wasm_schema_3_hover_and_partial_edit() {
+        let mut doc = TimelineDoc::new(DocId(62));
+        for _ in 0..3 {
+            let curve = build_dense_curve_track(3, 10, Extrapolation::Hold);
+            doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        }
+        let bytes = dopesheet::binary::encode_doc(&doc).unwrap();
+        let mut studio = dopesheet_wasm::WasmStudio::new_studio_demo(1200., 400.);
+        assert_eq!(studio.schema_version(), 3);
+        studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
+        studio.set_view_mode(2.).unwrap();
+        studio.update_snapshot().unwrap();
+        // Each track's middle key is centered after frame_all. Demo rows are 32 px high.
+        let y = studio.ruler_height_px() + 48.;
+        for x in [600., 640.] {
+            studio.pointer_move(x, y, false, false, false).unwrap();
+            studio.update_snapshot().unwrap();
+        }
+        let buffer_sizes = |s: &dopesheet_wasm::WasmStudio| {
+            [
+                (3, s.keys_xy_len()),
+                (4, s.key_ids_len()),
+                (9, s.curve_lines_len()),
+                (10, s.curve_data_len()),
+                (14, s.graph_keys_len()),
+                (15, s.graph_key_ids_len()),
+            ]
+        };
+        let before = buffer_sizes(&studio);
+        let storage = studio.storage_revision();
+        let content = studio.static_content_revision();
+        assert_zero("Schema 3 hover + packing", || {
+            for x in [600., 640., 600.] {
+                let hover = studio.hover_revision();
+                studio.pointer_move(x, y, false, false, false).unwrap();
+                studio.update_snapshot().unwrap();
+                assert!(studio.hover_revision() > hover);
+                assert_eq!(studio.static_content_revision(), content);
+                assert_eq!(studio.storage_revision(), storage);
+                assert_eq!(studio.dirty_layers_mask(), (1 << 7) | (1 << 8));
+                // Only tangent controls, dense controls and the hover target can change.
+                let (patches, tail) = studio.dirty_ranges().as_chunks::<4>();
+                assert_eq!(tail, [] as [u32; 0]);
+                assert!(patches.iter().any(|p| p[0] == 50));
+                assert!(patches.iter().all(|p| matches!(p[0], 16 | 17 | 48..=50)));
+            }
+        });
+        assert!(
+            studio
+                .pointer_down(600., y, 0., false, false, false)
+                .unwrap()
+        );
+        studio.pointer_move(640., y, false, false, false).unwrap();
+        assert!(studio.pointer_up(640., y, 0., false, false, false).unwrap());
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.storage_revision(), storage);
+        assert!(studio.static_content_revision() > content);
+        // Three equal-sized tracks. The middle third must be patched in element units.
+        let (patches, tail) = studio.dirty_ranges().as_chunks::<4>();
+        assert_eq!(tail, [] as [u32; 0]);
+        assert!(patches.iter().all(|p| p[0] != 51));
+        assert_eq!(buffer_sizes(&studio), before);
+        for (id, total) in before {
+            let total = u32::try_from(total).unwrap();
+            assert!(total > 0 && total.is_multiple_of(3));
+            let mut records = patches.iter().filter(|p| p[0] == id);
+            assert_eq!(
+                records.next(),
+                Some(&[id, total / 3, total / 3, total]),
+                "{patches:?}"
+            );
+            assert!(records.next().is_none());
+        }
+        assert!(studio.undo().unwrap());
+    }
+
+    #[test]
     fn incremental_projection_budget() {
         for (trigger, name) in TRIGGERS {
             let mut scene = Projection::warm(trigger);
             let expected = UpdatedLayers {
-                overlay: !matches!(trigger, Trigger::CommittedPeer),
-                geometry: matches!(trigger, Trigger::Scroll | Trigger::Hover),
+                overlay: matches!(trigger, Trigger::Scroll | Trigger::Marquee),
+                hover: matches!(trigger, Trigger::Hover),
+                controls: matches!(trigger, Trigger::Hover),
+                geometry: matches!(trigger, Trigger::Scroll),
                 rows: matches!(trigger, Trigger::Scroll),
                 ..Default::default()
             };
             for _ in 0..2 {
-                scene.advance(trigger);
-                assert_zero(name, || assert_eq!(scene.update(), expected, "{name}"));
+                let before = scene.snapshot.layer_revisions;
+                assert_zero(name, || {
+                    scene.advance(trigger);
+                    assert_eq!(scene.update(), expected, "{name}");
+                });
+                if matches!(trigger, Trigger::Hover) {
+                    assert_eq!(
+                        scene.snapshot.layer_revisions.static_content,
+                        before.static_content
+                    );
+                    assert_eq!(scene.snapshot.layer_revisions.storage, before.storage);
+                }
                 assert_eq!(
                     scene.snapshot.identity.unwrap().preview_seq,
                     scene.doc.preview_seq()
@@ -1016,9 +1445,17 @@ mod tests {
     #[test]
     fn prepared_readers_match_batch() {
         let (doc, requests, base) = build_batch_eval_scene(4096, 4096, 8, false, false);
-        let plan = CompiledCurvePlan::compile(&doc, &requests, base.len()).unwrap();
+        let plan = CompiledCurvePlan::compile_with_policy(
+            &doc,
+            &requests,
+            base.len(),
+            EvalPolicy::playback(),
+        )
+        .unwrap();
         let mut batch = CompiledCurveBatch::new();
-        batch.compile(&doc, &requests, base.len()).unwrap();
+        batch
+            .compile_with_policy(&doc, &requests, base.len(), EvalPolicy::playback())
+            .unwrap();
         let ready = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for frame in [1, 2] {

@@ -16,8 +16,8 @@ use dopesheet::curve::{
     plan_simplify_curve, plan_smooth_curve, recalc_tangents_with_scratch,
 };
 use dopesheet::eval::{
-    BlendMode, CompiledCurveBatch, CompiledQuatBatch, EvalCursor, EvalInterval, EventHit,
-    EventHitKind, LayerCurveRequest, QuatBlendMode, QuatEvalRequest, evaluate_curve_at,
+    BlendMode, CompiledCurveBatch, CompiledQuatBatch, EvalCursor, EvalInterval, EvalPolicy,
+    EventHit, EventHitKind, LayerCurveRequest, QuatBlendMode, QuatEvalRequest, evaluate_curve_at,
     evaluate_curve_at_view, evaluate_quat_at, evaluate_subsequence_curves, sample_clips,
     sample_subsequence_clips, sample_subsequence_events, sample_warped_clip_events,
     visit_warped_clip_events,
@@ -394,11 +394,15 @@ fn sharded_batches(
                 );
             }
             let start = Instant::now();
-            serial_curve.compile_layers_into(&doc, &curves).unwrap();
-            parallel_curve
-                .compile_layers_into(&doc, &curves, shards)
+            serial_curve
+                .compile_layers_with_policy(&doc, &curves, EvalPolicy::playback())
                 .unwrap();
-            serial_quat.compile_into(&doc, &quats).unwrap();
+            parallel_curve
+                .compile_layers_into_with_policy(&doc, &curves, shards, EvalPolicy::playback())
+                .unwrap();
+            serial_quat
+                .compile_with_policy(&doc, &quats, EvalPolicy::playback())
+                .unwrap();
             parallel_quat.compile_into(&doc, &quats, shards).unwrap();
             compile_ms += ms(start.elapsed());
 

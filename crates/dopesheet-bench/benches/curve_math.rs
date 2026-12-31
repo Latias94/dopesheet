@@ -1,6 +1,8 @@
 //! Criterion benchmarks for monotonic Bezier math, RTSAFE inversion, `AutoClamped` vs
 //! `AutoSmoothC2` (`ContinuousAccel`) tangent solvers, breakdown subdivision, and Quat/Euler manifolds.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
