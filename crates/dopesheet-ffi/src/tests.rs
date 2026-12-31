@@ -291,6 +291,21 @@ fn archived_muted_curve_has_shared_plan_and_independent_players() {
             weight: 1.,
             blend: 0,
         };
+        let mut batch = ptr::null_mut();
+        assert_eq!(
+            ds_curve_batch_compile(doc, &request, 1, &mut batch),
+            DS_STATUS_OK
+        );
+        let mut base = [3., -0.];
+        assert_eq!(
+            ds_curve_batch_eval(batch, doc, 0, base.as_ptr(), base.as_mut_ptr(), 2),
+            DS_STATUS_OK
+        );
+        assert_eq!(
+            base.map(f64::to_bits),
+            [3_f64.to_bits(), (-0_f64).to_bits()]
+        );
+        ds_curve_batch_free(batch);
         for (flags, expected) in [(DS_EVAL_PLAYBACK, 3.), (DS_EVAL_RAW, 5.)] {
             let mut handle = ptr::null_mut();
             assert_eq!(
@@ -810,5 +825,98 @@ fn half_tick_plan_outputs_match_core_bit_for_bit() {
         ds_curve_plan_destroy(curve_plan);
         ds_quat_plan_destroy(quat_plan);
         ds_group_plan_destroy(group_plan);
+    }
+}
+
+#[test]
+fn muted_solo_ancestor_does_not_silence_other_batch_sources() {
+    use dopesheet_core::model::{TrackFlags, TrackProperties};
+    let mut doc = DsDoc(TimelineDoc::new(DocId(82)));
+    let group = doc.0.add_track(None, TrackKind::Group).unwrap();
+    let curves = [Some(group), None].map(|parent| {
+        doc.0
+            .add_track(parent, TrackKind::Curve(CurveTrack::default()))
+            .unwrap()
+    });
+    let quats = [Some(group), None].map(|parent| {
+        doc.0
+            .add_track(parent, TrackKind::Quat(QuatTrack::default()))
+            .unwrap()
+    });
+    let scalar = [0, 1].map(|slot| DsCurveEvalRequest {
+        track: curves[slot].into(),
+        slot,
+        weight: 1.,
+        blend: 0,
+    });
+    let rotation = [0, 1].map(|slot| DsQuatEvalRequest {
+        track: quats[slot].into(),
+        slot,
+        weight: 1.,
+        blend: 0,
+    });
+    let base = [0., 0., 0., 1.];
+    let pose = [0., 1., 0., 0.];
+    // SAFETY: The document and request arrays outlive the owned batches. Each
+    // in-place buffer covers both slots and all batches are freed before edits.
+    unsafe {
+        for i in 0..2 {
+            assert_eq!(
+                ds_doc_insert_curve_key(&mut doc, curves[i].into(), 0, 5., 1),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_doc_insert_quat_key(&mut doc, quats[i].into(), 0, pose.as_ptr(), 1),
+                DS_STATUS_OK
+            );
+        }
+        for (flags, active) in [
+            (TrackFlags::SOLO, 0),
+            (TrackFlags::SOLO | TrackFlags::MUTE, 1),
+        ] {
+            doc.0
+                .set_track_properties(
+                    group,
+                    TrackProperties {
+                        flags,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut curve_batch = ptr::null_mut();
+            let mut quat_batch = ptr::null_mut();
+            assert_eq!(
+                ds_curve_batch_compile(&doc, scalar.as_ptr(), 2, &mut curve_batch),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_quat_batch_compile(&doc, rotation.as_ptr(), 2, &mut quat_batch),
+                DS_STATUS_OK
+            );
+            let mut values = [3.; 2];
+            let mut poses = [base; 2];
+            let p = poses.as_mut_ptr().cast::<f64>();
+            assert_eq!(
+                ds_curve_batch_eval(
+                    curve_batch,
+                    &doc,
+                    0,
+                    values.as_ptr(),
+                    values.as_mut_ptr(),
+                    2
+                ),
+                DS_STATUS_OK
+            );
+            assert_eq!(
+                ds_quat_batch_eval(quat_batch, &doc, 0, p, p, 2),
+                DS_STATUS_OK
+            );
+            ds_curve_batch_free(curve_batch);
+            ds_quat_batch_free(quat_batch);
+            assert_eq!(values[active], 5.);
+            assert_eq!(values[1 - active], 3.);
+            assert_eq!(poses[active], pose);
+            assert_eq!(poses[1 - active], base);
+        }
     }
 }

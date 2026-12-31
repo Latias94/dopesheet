@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod abi;
+#[cfg(feature = "binary")]
 mod archive;
 mod authoring;
 mod buffers;
+#[cfg(feature = "demo")]
 mod demo;
 mod input;
 mod metrics;
@@ -23,16 +25,18 @@ mod viewport;
 use buffers::SnapshotBuffers;
 use dopesheet::interaction::{CursorHint, PointerButton};
 use dopesheet::model::TimelineDoc;
-use dopesheet::nle::RipplePreviewMode;
+
 use dopesheet::view::Viewport2D;
 use dopesheet::{CaptureEffect, CoreError, DopesheetWorkspace, TickRange, TrackId, UpdatedLayers};
 use metrics::DocumentMetrics;
 pub use playback::WasmCurvePlan;
 pub use projection::SnapshotStats;
+pub use transport::{WasmTimeBounds, WasmTransportRevisions};
+pub use viewport::WasmTimeRangeDrag;
 use wasm_bindgen::prelude::*;
 
 /// Version of the typed-array record layouts exported by this crate.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Rust alias for the studio exported to JavaScript as `WasmStudio`.
 pub use WasmStudio as DopesheetStudio;
@@ -55,6 +59,15 @@ pub struct WasmStudio {
 
 #[wasm_bindgen]
 impl WasmStudio {
+    /// Create an empty studio, including in curve-only builds.
+    #[wasm_bindgen(constructor)]
+    pub fn new(width_px: f32, height_px: f32) -> Result<Self, JsValue> {
+        let mut studio =
+            Self::from_doc(TimelineDoc::new(dopesheet::DocId(1)), Viewport2D::default());
+        studio.resize(width_px, height_px)?;
+        Ok(studio)
+    }
+
     pub fn schema_version(&self) -> u32 {
         SCHEMA_VERSION
     }
@@ -93,9 +106,15 @@ impl WasmStudio {
 }
 
 fn studio_workspace(doc: TimelineDoc, viewport: Viewport2D) -> DopesheetWorkspace {
-    let mut workspace = DopesheetWorkspace::from_doc(doc, viewport)
+    let workspace = DopesheetWorkspace::from_doc(doc, viewport)
         .expect("validated studio viewport and fresh document");
-    workspace.session_mut().ripple_options.preview = RipplePreviewMode::LiveReflow;
+    #[cfg(feature = "nle")]
+    let workspace = {
+        let mut workspace = workspace;
+        workspace.session_mut().ripple_options.preview =
+            dopesheet::nle::RipplePreviewMode::LiveReflow;
+        workspace
+    };
     workspace
 }
 

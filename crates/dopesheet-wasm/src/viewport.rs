@@ -2,10 +2,12 @@ use super::{
     WasmStudio,
     abi::{checked_u8, js_error},
 };
-use dopesheet::CoreError;
 use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind};
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
+use dopesheet::{
+    CoreError, DenseCurveOutput, RangeBarConfig, Tick, TimeBounds, TimeRangeBar, TimeRangeDrag,
+};
 use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 impl WasmStudio {
@@ -156,5 +158,99 @@ pub(super) fn split_mode(viewport: Viewport2D) -> ViewMode {
     ViewMode::Split {
         split_ratio: (viewport.layout.row_height_px * 7.5 / body_height).clamp(0.25, 0.68),
         y_mode: YAxisMode::Raw,
+    }
+}
+
+/// A drag retains its original domain and viewport across projection updates.
+#[derive(Debug)]
+#[wasm_bindgen]
+pub struct WasmTimeRangeDrag(TimeRangeDrag);
+
+#[wasm_bindgen]
+impl WasmStudio {
+    /// Choose polyline (0), envelope (1), or both (2) for dense graph curves.
+    pub fn set_dense_curve_output(&mut self, mode: u32) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let output = match mode {
+                0 => DenseCurveOutput::Polyline,
+                1 => DenseCurveOutput::Envelope,
+                2 => DenseCurveOutput::Both,
+                _ => return Err(js_error("invalid dense curve output")),
+            };
+            studio
+                .workspace
+                .set_dense_curve_output(output)
+                .map_err(js_error)
+        })
+    }
+
+    /// Pixel pairs for thumb, left handle, right handle, and body hit regions.
+    pub fn time_range_bar(
+        &self,
+        min: i64,
+        max: i64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let bar = self
+            .workspace
+            .time_range_bar(
+                TimeBounds::new(Tick(min).into(), Tick(max).into()),
+                RangeBarConfig {
+                    track_px,
+                    min_thumb_px,
+                    handle_hit_px,
+                },
+            )
+            .map_err(js_error)?;
+        Ok(vec![
+            bar.thumb_start_px,
+            bar.thumb_end_px,
+            bar.left_hit.0,
+            bar.left_hit.1,
+            bar.right_hit.0,
+            bar.right_hit.1,
+            bar.body_hit.0,
+            bar.body_hit.1,
+        ])
+    }
+
+    pub fn begin_time_range_drag(
+        &self,
+        min: i64,
+        max: i64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        x_px: f32,
+    ) -> Result<WasmTimeRangeDrag, JsValue> {
+        let vp = &self.workspace.session().viewport;
+        TimeRangeBar::begin_drag(
+            TimeBounds::new(Tick(min).into(), Tick(max).into()),
+            TimeBounds::new(vp.time_min, vp.time_max().map_err(js_error)?),
+            RangeBarConfig {
+                track_px,
+                min_thumb_px,
+                handle_hit_px,
+            },
+            x_px,
+        )
+        .map(WasmTimeRangeDrag)
+        .map_err(js_error)
+    }
+
+    pub fn apply_time_range_drag(
+        &mut self,
+        drag: &WasmTimeRangeDrag,
+        x_px: f32,
+        min_span: i64,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio
+                .workspace
+                .apply_time_range_drag(&drag.0, x_px, Tick(min_span).into())
+                .map_err(js_error)
+        })
     }
 }

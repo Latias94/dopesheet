@@ -86,7 +86,7 @@ impl WasmStudio {
         self.demo_loop = None;
         self.metrics = DocumentMetrics::read(self.workspace.doc());
         self.clear_projection();
-        self.stop_playback();
+        self.stop_playback()?;
         Ok(())
     }
 }

@@ -23,47 +23,19 @@ impl DocumentMetrics {
             head: doc.history_head(),
             total_keys: 0,
             max_track_keys: 0,
-            bounds: None,
-        };
-        let mut include = |min: Tick, max: Tick| {
-            metrics.bounds = Some(
-                metrics
-                    .bounds
-                    .map_or((min, max), |(a, b)| (a.min(min), b.max(max))),
-            );
+            bounds: doc
+                .content_bounds()
+                .map(|b| (b.min.floor_tick(), b.max.floor_tick())),
         };
         for (_, track) in doc.tracks() {
             let times = match track.kind() {
                 TrackKind::Curve(curve) => curve.times(),
                 TrackKind::Quat(quat) => quat.times(),
                 TrackKind::Discrete(discrete) => discrete.times(),
-                TrackKind::Clip(clips) => {
-                    for range in clips
-                        .clips()
-                        .iter()
-                        .filter_map(|&id| doc.clip(id)?.range().ok())
-                    {
-                        include(range.start(), range.end());
-                    }
-                    continue;
-                }
-                TrackKind::Marker(markers) => {
-                    for range in markers
-                        .markers()
-                        .iter()
-                        .filter_map(|&id| doc.marker(id).map(|marker| marker.range))
-                    {
-                        include(range.start(), range.end());
-                    }
-                    continue;
-                }
-                TrackKind::Group => continue,
+                TrackKind::Clip(_) | TrackKind::Marker(_) | TrackKind::Group => continue,
             };
             metrics.total_keys += times.len();
             metrics.max_track_keys = metrics.max_track_keys.max(times.len());
-            if let Some((&first, &last)) = times.first().zip(times.last()) {
-                include(first, last);
-            }
         }
         metrics
     }

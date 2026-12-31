@@ -23,7 +23,13 @@ crate-type = ["cdylib", "rlib"]
 [lints]
 workspace = true
 
+[features]
+default = ["nle", "binary", "demo"]
+nle = ["dopesheet/nle"]
+binary = ["dopesheet/binary"]
+demo = []
+
 [dependencies]
-dopesheet = { version = "0.6.0", path = "../dopesheet", default-features = false, features = ["edit", "binary", "std"] }
+dopesheet = { version = "0.6.0", path = "../dopesheet", default-features = false, features = ["edit", "std"] }
 wasm-bindgen = "0.2.132"
 js-sys = "0.3.109"

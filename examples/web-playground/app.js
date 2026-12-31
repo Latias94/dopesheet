@@ -3,6 +3,8 @@ const canvas = element("timeline");
 const context = canvas.getContext("2d", { alpha: false });
 const staticCanvas = document.createElement("canvas");
 const staticContext = staticCanvas.getContext("2d", { alpha: false });
+const interactionCanvas = document.createElement("canvas");
+const interactionContext = interactionCanvas.getContext("2d", { alpha: false });
 const tracks = element("track-rows");
 const decoder = new TextDecoder();
 const integers = new Intl.NumberFormat("en-US");
@@ -32,6 +34,11 @@ const layouts = {
   markers: Float32Array, marker_data: Uint32Array, marker_labels: Uint8Array,
   ruler_ticks: Float32Array, ruler_data: Uint32Array, ruler_labels: Uint8Array,
   playhead_x: Float32Array, loop_range: Float32Array, snap_guides: Float32Array, marquee_rect: Float32Array,
+  m4_spans: Float32Array, curve_ranges: Uint32Array, dirty_ranges: Uint32Array,
+  selected_rows: Uint32Array, selected_dopesheet_keys: Uint32Array, selected_clips: Uint32Array,
+  selected_markers: Uint32Array, selected_curve_segments: Uint32Array, selected_graph_keys: Uint32Array,
+  summary_selections: Uint32Array, dense_graph_keys: Float32Array, dense_graph_key_ids: Uint32Array,
+  hover_target: Uint32Array,
   snap_guide_data: Uint32Array, retime_cage: Float32Array,
 };
 
@@ -52,6 +59,8 @@ let lastStaticRev;
 let lastRowsRev;
 let lastPlayheadRev;
 let lastOverlayRev;
+let lastInteractionRev;
+let lastSelectionRev;
 let lastFrame = 0;
 let fpsStart = 0;
 let fpsFrames = 0;
@@ -59,8 +68,8 @@ let sourcePeriod = 1n;
 let sourceUnitsPerSecond = 1;
 
 function prepareBuffers() {
-  if (studio.schema_version() !== 2) throw new Error("Dopesheet Studio requires snapshot schema 2.");
-  for (let id = 0; id < 40; id++) {
+  if (studio.schema_version() !== 3) throw new Error("Dopesheet Studio requires snapshot schema 3.");
+  for (let id = 0; id < Object.keys(layouts).length; id++) {
     const name = studio.buffer_name(id);
     const ArrayType = layouts[name];
     if (!ArrayType || buffers[name]) throw new Error(`Unknown or duplicate snapshot buffer ${id}`);
@@ -73,27 +82,34 @@ function prepareBuffers() {
   }
 }
 
+function reserve(buf, total) {
+  if (total <= buf.data.length) return;
+  const grown = new buf.data.constructor(Math.max(total, buf.data.length * 2, 32));
+  grown.set(buf.data.subarray(0, buf.length));
+  buf.data = grown;
+}
+
 function syncBuffers() {
-  const ranges = studio.dirty_ranges();
-  for (let i = 0; i < ranges.length; i += 3) {
+  const patches = buffers.dirty_ranges;
+  const count = studio.dirty_ranges_len();
+  reserve(patches, count);
+  if (count % 4 || (count && studio.copy_dirty_ranges_into(patches.data) !== count)) {
+    throw new Error("Invalid snapshot patch list");
+  }
+  patches.length = count;
+  const ranges = patches.data;
+  for (let i = 0; i < count; i += 4) {
     const id = ranges[i];
     const start = ranges[i + 1];
     const len = ranges[i + 2];
+    const total = ranges[i + 3];
     const buf = bufferList[id];
-    if (!len) {
-      buf.length = 0;
-      continue;
+    if (!buf || buf === patches || start + len > total) throw new Error(`Invalid patch for buffer ${id}`);
+    reserve(buf, total);
+    if (len && studio.copy_range_into(id, start, len, start ? buf.data.subarray(start) : buf.data) !== len) {
+      throw new Error(`Cannot copy buffer ${id}`);
     }
-    const end = start + len;
-    if (end > buf.data.length) {
-      const grown = new buf.data.constructor(Math.max(end, buf.data.length * 2, 32));
-      if (start) grown.set(buf.data.subarray(0, buf.length));
-      buf.data = grown;
-    }
-    // The binding always writes to the destination prefix.
-    const dst = start ? buf.data.subarray(start) : buf.data;
-    if (studio.copy_range_into(id, start, len, dst) !== len) throw new Error(`Cannot copy buffer ${id}`);
-    buf.length = start ? Math.max(buf.length, end) : len;
+    buf.length = total;
   }
 }
 
@@ -125,10 +141,9 @@ function drawRows(top, bottom) {
   for (let i = 0, m = 0; i < rows.length; i += rows.stride, m += info.stride) {
     const y = rows.data[i];
     const h = rows.data[i + 1];
-    const flags = info.data[m + 4];
     const group = info.data[m + 3] === 0;
     const r = i / rows.stride;
-    context.fillStyle = flags & 1 ? "#2a2530" : group ? "#232631" : row_indices.data[r] % 2 ? "#1b1e27" : "#1f222c";
+    context.fillStyle = group ? "#232631" : row_indices.data[r] % 2 ? "#1b1e27" : "#1f222c";
     context.fillRect(0, y, width, h);
     context.fillStyle = "#30333d";
     context.fillRect(0, y + h - 1, width, 1);
@@ -196,7 +211,7 @@ function drawKey(x, y, size, interpolation, color, flags) {
 }
 
 function drawSheet(top, bottom) {
-  const { density_spans: density, summary_keys: summaries, summary_data: summaryInfo, keys_xy: keys, key_ids: ids } = buffers;
+  const { density_spans: density, summary_keys: summaries, keys_xy: keys, key_ids: ids } = buffers;
   context.save();
   clipRect(0, top, width, bottom - top);
   context.fillStyle = "#5ec5ab";
@@ -210,13 +225,12 @@ function drawSheet(top, bottom) {
     context.fillRect(x0, y - barHeight / 2, Math.max(1, x1 - x0 + 0.6), barHeight);
   }
   context.globalAlpha = 1;
-  for (let i = 0, m = 0; i < summaries.length; i += summaries.stride, m += summaryInfo.stride) {
-    const flags = summaryInfo.data[m + 5] & 1;
-    drawKey(summaries.data[i], summaries.data[i + 1], 3.4, 1, "#7f879d", flags);
+  for (let i = 0; i < summaries.length; i += summaries.stride) {
+    drawKey(summaries.data[i], summaries.data[i + 1], 3.4, 1, "#7f879d", 0);
   }
   for (let i = 0, m = 0; i < keys.length; i += keys.stride, m += ids.stride) {
     const flags = ids.data[m + 7];
-    drawKey(keys.data[i], keys.data[i + 1], flags & 1 ? 6.5 : 5.0, ids.data[m + 6], trackColor(ids.data[m]), flags);
+    drawKey(keys.data[i], keys.data[i + 1], 5.0, ids.data[m + 6], trackColor(ids.data[m]), flags);
   }
   drawClips();
   drawMarkers();
@@ -240,13 +254,12 @@ function drawClips() {
     if (span < 1 || h <= 0) continue;
     const clip = info.data[m + 2];
     const color = clip % clipColors.length;
-    const flags = info.data[m + 5];
     context.beginPath();
     context.roundRect(x0, y, span, h, 4);
     context.fillStyle = clipColors[color];
     context.fill();
-    context.strokeStyle = flags & 3 ? "#e2e9fa" : clipEdges[color];
-    context.lineWidth = flags & 1 ? 1.5 : 1;
+    context.strokeStyle = clipEdges[color];
+    context.lineWidth = 1;
     context.stroke();
     context.save();
     context.clip();
@@ -391,11 +404,6 @@ function drawMarkers() {
         context.fillText(text, x0 + 8, center, labelWidth);
       }
     }
-    if (info.data[m + 5]) {
-      context.fillStyle = "#f8e6fa";
-      const y = Math.min(rowTop + rowHeight - 1, center + 10);
-      context.fillRect(x0 - 2, y, Math.max(4, x1 - x0), 1);
-    }
     context.restore();
   }
 }
@@ -411,7 +419,7 @@ function tracePoints(buffer, start, count) {
 }
 
 function drawGraph(top) {
-  const { m4_strips: strips, m4_points: points, curve_lines: lines, curve_data: info, polyline_points: polyline } = buffers;
+  const { m4_strips: strips, m4_points: points } = buffers;
   context.save();
   clipRect(0, top, width, height - top);
   const ticks = studio.value_axis_ticks(56);
@@ -429,39 +437,25 @@ function drawGraph(top) {
     context.lineWidth = 1.15;
     context.stroke();
   }
-  // Adjacent primitives with the same style share one Canvas path.
-  let lastTrack = -1;
-  let lastSelected = -1;
-  for (let i = 0, m = 0; i < lines.length; i += lines.stride, m += info.stride) {
-    const track = info.data[m];
-    const selected = info.data[m + 3];
-    if (track !== lastTrack || selected !== lastSelected) {
-      if (lastTrack >= 0) context.stroke();
-      context.strokeStyle = trackColor(track);
-      context.lineWidth = selected ? 2.2 : 1.5;
-      context.globalAlpha = selected ? 1 : 0.86;
-      context.beginPath();
-      lastTrack = track;
-      lastSelected = selected;
-    }
-    const kind = info.data[m + 2];
-    if (kind === 3) {
-      tracePoints(polyline, info.data[m + 4], info.data[m + 5]);
-    } else {
-      const p = lines.data;
-      context.moveTo(p[i], p[i + 1]);
-      if (kind === 2) {
-        context.bezierCurveTo(p[i + 2], p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7]);
-      } else {
-        context.lineTo(p[i + 2], p[i + 3]);
-        if (kind === 1) context.lineTo(p[i + 4], p[i + 5]);
-      }
+  const spans = buffers.m4_spans;
+  const ranges = buffers.curve_ranges;
+  context.globalAlpha = 0.65;
+  for (let r = 0; r < ranges.length; r += ranges.stride) {
+    context.fillStyle = trackColor(ranges.data[r]);
+    const start = ranges.data[r + 12] * spans.stride;
+    const end = start + ranges.data[r + 13] * spans.stride;
+    for (let j = start; j < end; j += spans.stride) {
+      const p = spans.data;
+      context.fillRect(p[j], p[j + 2], Math.max(1, p[j + 1] - p[j]), Math.max(1, p[j + 3] - p[j + 2]));
     }
   }
-  if (lastTrack >= 0) context.stroke();
+  drawCurveSegments(null);
   context.globalAlpha = 1;
   drawValueLabels(ticks, top);
-  drawGraphKeys();
+  const { graph_keys: keys, graph_key_ids: ids } = buffers;
+  for (let i = 0, m = 0; i < keys.length; i += keys.stride, m += ids.stride) {
+    drawKey(keys.data[i], keys.data[i + 1], 3.6, ids.data[m + 4], trackColor(ids.data[m]), 0);
+  }
   context.restore();
   context.fillStyle = "#424453";
   context.fillRect(0, top, width, 1);
@@ -543,8 +537,54 @@ function drawValueLabels(ticks, top) {
   }
 }
 
-function drawGraphKeys() {
-  const { graph_keys: keys, graph_key_ids: ids, tangent_handles: handles, tangent_data: info } = buffers;
+// A selected segment list indexes the same static geometry as the base pass.
+function drawCurveSegments(selected) {
+  const { curve_lines: lines, curve_data: info, polyline_points: polyline } = buffers;
+  const count = selected ? selected.length : lines.length / lines.stride;
+  const p = lines.data;
+  let lastTrack = -1;
+  let lastCap;
+  context.lineJoin = "round";
+  context.lineWidth = selected ? 2.2 : 1.5;
+  context.globalAlpha = selected ? 1 : 0.86;
+  for (let n = 0; n < count; n++) {
+    const index = selected ? selected.data[n] : n;
+    const m = index * info.stride;
+    const i = index * lines.stride;
+    const track = info.data[m];
+    const metadata = info.data[m + 3];
+    const startFlags = metadata & 0xff;
+    const endFlags = (metadata >>> 8) & 0xff;
+    const origin = (metadata >>> 16) & 0xff;
+    // Avoid extending clipped endpoints or jump connectors past their bounds.
+    const cap = ((startFlags | endFlags) & 0x18) || (origin & 8) ? "butt" : "round";
+    if (track !== lastTrack || cap !== lastCap) {
+      if (lastTrack >= 0) context.stroke();
+      context.strokeStyle = trackColor(track);
+      context.lineCap = cap;
+      context.beginPath();
+      lastTrack = track;
+      lastCap = cap;
+    }
+    const kind = info.data[m + 2];
+    if (kind === 3) {
+      tracePoints(polyline, info.data[m + 4], info.data[m + 5]);
+    } else {
+      context.moveTo(p[i], p[i + 1]);
+      if (kind === 2) {
+        context.bezierCurveTo(p[i + 2], p[i + 3], p[i + 4], p[i + 5], p[i + 6], p[i + 7]);
+      } else {
+        context.lineTo(p[i + 2], p[i + 3]);
+        if (kind === 1) context.lineTo(p[i + 4], p[i + 5]);
+      }
+    }
+  }
+  if (lastTrack >= 0) context.stroke();
+  context.globalAlpha = 1;
+}
+
+function drawControls() {
+  const { dense_graph_keys: keys, dense_graph_key_ids: ids, tangent_handles: handles, tangent_data: info } = buffers;
   for (let i = 0, m = 0; i < handles.length; i += handles.stride, m += info.stride) {
     const x = handles.data[i + 2];
     const y = handles.data[i + 3];
@@ -564,6 +604,86 @@ function drawGraphKeys() {
     const flags = ids.data[m + 5];
     drawKey(keys.data[i], keys.data[i + 1], flags & 1 ? 5.5 : 3.6, ids.data[m + 4], trackColor(ids.data[m]), flags);
   }
+}
+
+function highlightRecords(selected, ids, kind, draw) {
+  const hover = buffers.hover_target;
+  const h = hover.data;
+  const matchKind = hover.length && (h[0] === kind || (kind === 1 && h[0] === 2) || (kind === 3 && h[0] === 4));
+  let hovered = -1;
+  if (matchKind) {
+    for (let i = 0; i < ids.length; i += ids.stride) {
+      if (ids.data[i] !== h[1] || ids.data[i + 1] !== h[2]) continue;
+      if (kind !== 6 && (ids.data[i + 2] !== h[3] || ids.data[i + 3] !== h[4])) continue;
+      hovered = i / ids.stride;
+      break;
+    }
+  }
+  for (let i = 0; i < selected.length; i++) {
+    const index = selected.data[i];
+    draw(index, index === hovered ? 3 : 1);
+    if (index === hovered) hovered = -1;
+  }
+  if (hovered >= 0) draw(hovered, 2);
+}
+
+function drawInteraction(top) {
+  const bottom = studio.dopesheet_bottom_px();
+  const graph = studio.graph_top_px();
+  if (bottom !== undefined) {
+    context.save();
+    clipRect(0, top, width, bottom - top);
+    const { rows, keys_xy: keys, key_ids: ids, summary_keys: summaries, summary_selections: selected, clips, markers } = buffers;
+    highlightRecords(buffers.selected_rows, buffers.row_data, 6, (index, flags) => {
+      const i = index * rows.stride;
+      context.fillStyle = flags & 1 ? "#ffae6a12" : "#ccddee0a";
+      context.fillRect(0, rows.data[i], width, rows.data[i + 1]);
+    });
+    for (let i = 0; i < selected.length; i += selected.stride) {
+      const j = selected.data[i] * summaries.stride;
+      drawKey(summaries.data[j], summaries.data[j + 1], 4, 1, "#c5a981", selected.data[i + 1]);
+    }
+    highlightRecords(buffers.selected_dopesheet_keys, ids, 1, (index, flags) => {
+      const i = index * keys.stride;
+      const m = index * ids.stride;
+      drawKey(keys.data[i], keys.data[i + 1], 6.5, ids.data[m + 6], trackColor(ids.data[m]), flags | ids.data[m + 7]);
+    });
+    context.strokeStyle = "#ffe1b2";
+    context.lineWidth = 1.5;
+    highlightRecords(buffers.selected_clips, buffers.clip_data, 3, index => {
+      const i = index * clips.stride;
+      const p = clips.data;
+      context.beginPath();
+      context.roundRect(p[i], p[i + 2] + 4, p[i + 1] - p[i], p[i + 3] - 8, 4);
+      context.stroke();
+    });
+    highlightRecords(buffers.selected_markers, buffers.marker_data, 5, index => {
+      const i = index * markers.stride;
+      const p = markers.data;
+      const row = buffers.marker_data.data[index * buffers.marker_data.stride];
+      for (let j = 0; j < rows.length; j += rows.stride) {
+        if (buffers.row_data.data[j / rows.stride * buffers.row_data.stride] !== row) continue;
+        const y = rows.data[j] + rows.data[j + 1] / 2;
+        context.strokeRect(p[i] - 5, y - 9, p[i + 1] - p[i] + 10, 18);
+        break;
+      }
+    });
+    context.restore();
+  }
+  if (graph !== undefined) {
+    context.save();
+    clipRect(0, graph, width, height - graph);
+    drawCurveSegments(buffers.selected_curve_segments);
+    drawControls();
+    const { graph_keys: keys, graph_key_ids: ids } = buffers;
+    highlightRecords(buffers.selected_graph_keys, ids, 1, (index, flags) => {
+      const i = index * keys.stride;
+      const m = index * ids.stride;
+      drawKey(keys.data[i], keys.data[i + 1], 5.5, ids.data[m + 4], trackColor(ids.data[m]), flags);
+    });
+    context.restore();
+  }
+  interactionContext.drawImage(canvas, 0, 0);
 }
 
 function drawCagePane(data, offset, paneTop, paneBottom) {
@@ -625,7 +745,7 @@ function drawOverlays(rulerHeight) {
   context.setLineDash(guideDash);
   for (let i = 0; i < guides.length; i++) strokeLine(guides.data[i], rulerHeight, guides.data[i], height);
   context.setLineDash(solid);
-  const x = buffers.playhead_x.data[0];
+  const x = studio.playhead_x_px();
   if (x < 0 || x > width) return;
   context.strokeStyle = "#f5b977";
   strokeLine(Math.floor(x) + 0.5, rulerHeight - 8, Math.floor(x) + 0.5, height);
@@ -665,18 +785,25 @@ function renderSnapshot() {
     const fresh = force || instance !== lastInstanceId;
     const rows = studio.rows_revision();
     const content = studio.static_content_revision();
-    const overlay = studio.non_playhead_revision();
+    const overlay = studio.overlay_revision();
+    const interaction = studio.interaction_revision();
+    const selection = studio.selection_revision();
     const playhead = studio.playhead_revision();
-    if (fresh || rows !== lastRowsRev) updateTracks(stats.rows);
-    if (fresh || content !== lastStaticRev) {
-      drawStatic();
-      drawOverlays(studio.ruler_height_px());
-    } else if (overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
+    if (fresh || rows !== lastRowsRev || selection !== lastSelectionRev) updateTracks(stats.rows);
+    const staticChanged = fresh || content !== lastStaticRev;
+    const interactionChanged = staticChanged || interaction !== lastInteractionRev;
+    if (staticChanged) drawStatic();
+    else if (interactionChanged || overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
       context.resetTransform();
-      context.drawImage(staticCanvas, 0, 0);
+      context.drawImage(interactionChanged ? staticCanvas : interactionCanvas, 0, 0);
       context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    }
+    if (interactionChanged) drawInteraction(studio.ruler_height_px());
+    if (interactionChanged || overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
       drawOverlays(studio.ruler_height_px());
     }
+    lastInteractionRev = interaction;
+    lastSelectionRev = selection;
     updateToolbar(stats, fresh || dirty);
     lastInstanceId = instance;
     lastStaticRev = content;
@@ -715,6 +842,7 @@ function updateTracks(count) {
   const bottom = studio.dopesheet_bottom_px() ?? height;
   tracks.style.height = `${Math.max(0, bottom - top)}px`;
   element("empty-tracks").hidden = count !== 0;
+  let selected = 0;
   for (let row = 0; row < count; row++) {
     const node = tracks.children[row] ?? makeTrackRow();
     const i = row * rows.stride;
@@ -732,7 +860,9 @@ function updateTracks(count) {
     node.dataset.generation = info.data[m + 1];
     node.dataset.kind = kind;
     node.dataset.odd = Boolean(buffers.row_indices.data[row] % 2);
-    node.setAttribute("aria-pressed", Boolean(info.data[m + 4] & 1));
+    const pressed = selected < buffers.selected_rows.length && buffers.selected_rows.data[selected] === row;
+    node.setAttribute("aria-pressed", pressed);
+    if (pressed) selected++;
     if (node.children[1].textContent !== name) node.children[1].textContent = name;
     if (node.children[2].textContent !== size) node.children[2].textContent = size;
     node.title = name;
@@ -826,6 +956,8 @@ function resize() {
   canvas.height = Math.max(1, Math.round(height * dpr));
   staticCanvas.width = canvas.width;
   staticCanvas.height = canvas.height;
+  interactionCanvas.width = canvas.width;
+  interactionCanvas.height = canvas.height;
   lastStaticRev = undefined;
   mutate(() => studio.resize(width, height));
   dirty = true;
@@ -1078,7 +1210,7 @@ function bindControls() {
 
 async function start() {
   try {
-    if (!context || !staticContext) throw new Error("A Canvas2D context is required.");
+    if (!context || !staticContext || !interactionContext) throw new Error("A Canvas2D context is required.");
     const { default: init, WasmStudio } = await import("./pkg/dopesheet_wasm.js");
     await init();
     studio = WasmStudio.new_studio_demo(canvas.clientWidth, canvas.clientHeight);
