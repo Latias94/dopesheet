@@ -79,26 +79,6 @@ impl WasmStudio {
             .collect()
     }
 
-    /// Track handle and six (first record, record count) pairs per visible curve.
-    pub fn curve_ranges(&self) -> Vec<u32> {
-        let snapshot = self.workspace.snapshot();
-        let mut words = Vec::with_capacity(snapshot.curve_count() * 14);
-        for ranges in (0..snapshot.curve_count()).filter_map(|i| snapshot.curve_ranges(i)) {
-            words.extend(super::pack::id_words(ranges.track_id.raw()));
-            for range in [
-                &ranges.curve_segments,
-                &ranges.polyline_points,
-                &ranges.m4_strips,
-                &ranges.m4_points,
-                &ranges.graph_keys,
-                &ranges.tangent_handles,
-            ] {
-                words.extend([range.start as u32, range.len() as u32]);
-            }
-        }
-        words
-    }
-
     /// Low/high u32 pairs for instance, document, history head, publication,
     /// preview sequence, preview owner and lease sequence. Empty before projection.
     pub fn snapshot_identity(&self) -> Vec<u32> {
@@ -123,7 +103,7 @@ impl WasmStudio {
         .collect()
     }
 
-    /// Bits 0 through 5 represent ruler, rows, geometry, curves, playhead and overlay.
+    /// Bits 0..8 cover ruler, rows, geometry, curves, playhead, overlay, selection, hover and controls.
     pub fn dirty_layers_mask(&self) -> u32 {
         let layers = self.dirty;
         u32::from(layers.ruler)
@@ -132,9 +112,30 @@ impl WasmStudio {
             | (u32::from(layers.curves) << 3)
             | (u32::from(layers.playhead) << 4)
             | (u32::from(layers.overlay) << 5)
+            | (u32::from(layers.selection) << 6)
+            | (u32::from(layers.hover) << 7)
+            | (u32::from(layers.controls) << 8)
     }
     pub fn static_content_revision(&self) -> u64 {
         self.workspace.layer_revisions().static_content
+    }
+    pub fn interaction_revision(&self) -> u64 {
+        self.workspace.layer_revisions().interaction
+    }
+    pub fn selection_revision(&self) -> u64 {
+        self.workspace.layer_revisions().selection
+    }
+    pub fn hover_revision(&self) -> u64 {
+        self.workspace.layer_revisions().hover
+    }
+    pub fn controls_revision(&self) -> u64 {
+        self.workspace.layer_revisions().controls
+    }
+    pub fn overlay_revision(&self) -> u64 {
+        self.workspace.layer_revisions().overlay
+    }
+    pub fn control_storage_revision(&self) -> u64 {
+        self.workspace.layer_revisions().control_storage
     }
     pub fn non_playhead_revision(&self) -> u64 {
         self.workspace.layer_revisions().non_playhead
@@ -180,15 +181,24 @@ impl WasmStudio {
             self.workspace.rebuild_snapshot().map_err(js_error)?;
             UpdatedLayers::ALL
         } else {
-            self.workspace.update_snapshot().map_err(js_error)?.0
+            self.workspace
+                .update_snapshot_detailed()
+                .map_err(js_error)?
+                .layers
         };
         let snapshot = self.workspace.snapshot();
         let doc = self.workspace.doc();
-        self.buffers.clear_layers(layers);
+        let replacements = self.buffers.begin_projection(snapshot, layers);
         if layers.rows {
             self.buffers.pack_rows(doc, self.workspace.header_rows());
         }
-        self.buffers.pack(doc, snapshot, layers);
+        self.buffers.pack(
+            doc,
+            snapshot,
+            replacements,
+            &self.workspace.session().selection.keys,
+        );
+        self.buffers.record_replacements(replacements);
         self.dirty = layers;
 
         let session = self.workspace.session();
@@ -196,7 +206,7 @@ impl WasmStudio {
         format_playhead_readout(
             doc.timebase(),
             session.viewport.ruler_mode,
-            session.playback.playhead,
+            session.playback().playhead(),
             &mut readout,
         );
         #[cfg(not(target_arch = "wasm32"))]
@@ -218,7 +228,7 @@ impl WasmStudio {
             max_track_keys: self.metrics.max_track_keys,
             can_undo: self.workspace.can_undo(),
             can_redo: self.workspace.can_redo(),
-            is_playing: session.playback.state == PlayState::Playing,
+            is_playing: session.playback().state() == PlayState::Playing,
             readout,
         })
     }

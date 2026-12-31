@@ -174,7 +174,10 @@ impl WasmStudio {
                 2 => TimelineCommand::CopySelection,
                 3 => TimelineCommand::PasteAtPlayhead,
                 4 => TimelineCommand::DuplicateSelection,
+                #[cfg(feature = "nle")]
                 5 => TimelineCommand::SplitAtPlayhead,
+                6 => TimelineCommand::JumpPrevMarker,
+                7 => TimelineCommand::JumpNextMarker,
                 _ => return Err(js_error("invalid command code")),
             };
             let outcome = studio

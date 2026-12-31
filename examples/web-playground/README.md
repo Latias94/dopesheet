@@ -4,7 +4,7 @@ A standalone Canvas2D editor for the Dopesheet WebAssembly bindings. The studio 
 
 ## Run locally
 
-Install the Rust `wasm32-unknown-unknown` target and use `wasm-bindgen` CLI `0.2.130`.
+Install the Rust `wasm32-unknown-unknown` target and use `wasm-bindgen` CLI `0.2.132`.
 
 From the repository root, build the module into your isolated Cargo target directory. Set `CARGO_TARGET_DIR` if your workstation does not already supply it.
 

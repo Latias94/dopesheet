@@ -2,6 +2,16 @@ use super::{WasmStudio, abi::checked_u32};
 use dopesheet::UpdatedLayers;
 use js_sys::{Float32Array, Uint8Array, Uint32Array};
 use wasm_bindgen::prelude::*;
+// The patch list describes the payload buffers and never describes itself.
+macro_rules! changed {
+    ($layers:ident, metadata) => {
+        false
+    };
+    ($layers:ident, $layer:ident) => {
+        $layers.$layer
+    };
+}
+
 // Each declaration ties one Rust buffer to its element count, stride, and copy API.
 macro_rules! snapshot_buffers {
     ($($id:literal $layer:ident $field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
@@ -13,25 +23,23 @@ macro_rules! snapshot_buffers {
         impl SnapshotBuffers {
             #[cfg(test)]
             pub(super) fn is_empty(&self) -> bool { true $(&& self.$field.is_empty())* }
-            pub(super) fn clear(&mut self) { self.clear_layers(UpdatedLayers::ALL); }
+            pub(super) fn clear(&mut self) { $(self.$field.clear();)* }
 
-            pub(super) fn clear_layers(&mut self, layers: UpdatedLayers) {
-                $(if layers.$layer { self.$field.clear(); })*
+            pub(super) fn begin_update(&mut self, layers: UpdatedLayers) {
+                self.dirty_ranges.clear();
+                $(if changed!(layers, $layer) { self.$field.clear(); })*
+            }
+
+            pub(super) fn record_replacements(&mut self, layers: UpdatedLayers) {
+                $(if changed!(layers, $layer) {
+                    let len = self.$field.len() as u32;
+                    self.dirty_ranges.extend([$id, 0, len, len]);
+                })*
             }
         }
 
         #[wasm_bindgen]
         impl WasmStudio {
-            /// Triples of buffer id, first element and replacement length.
-            /// Zero length means the previous contents were removed.
-            pub fn dirty_ranges(&self) -> Vec<u32> {
-                let mut ranges = Vec::new();
-                $(if self.dirty.$layer {
-                    ranges.extend([$id, 0, self.buffers.$field.len() as u32]);
-                })*
-                ranges
-            }
-
             pub fn buffer_name(&self, id: f64) -> Option<String> {
                 match checked_u32(id).ok()? {
                     $($id => Some(stringify!($field).to_owned()),)*
@@ -99,14 +107,14 @@ snapshot_buffers! {
     7 geometry density_spans: f32, Float32Array, 4, density_spans_len, density_spans_stride, copy_density_spans_into;
     8 geometry density_data: u32, Uint32Array, 3, density_data_len, density_data_stride, copy_density_data_into;
     9 curves curve_lines: f32, Float32Array, 8, curve_lines_len, curve_lines_stride, copy_curve_lines_into;
-    10 geometry curve_data: u32, Uint32Array, 6, curve_data_len, curve_data_stride, copy_curve_data_into;
+    10 curves curve_data: u32, Uint32Array, 6, curve_data_len, curve_data_stride, copy_curve_data_into;
     11 curves polyline_points: f32, Float32Array, 2, polyline_points_len, polyline_points_stride, copy_polyline_points_into;
     12 curves m4_strips: u32, Uint32Array, 4, m4_strips_len, m4_strips_stride, copy_m4_strips_into;
     13 curves m4_points: f32, Float32Array, 2, m4_points_len, m4_points_stride, copy_m4_points_into;
-    14 geometry graph_keys: f32, Float32Array, 2, graph_keys_len, graph_keys_stride, copy_graph_keys_into;
-    15 geometry graph_key_ids: u32, Uint32Array, 6, graph_key_ids_len, graph_key_ids_stride, copy_graph_key_ids_into;
-    16 geometry tangent_handles: f32, Float32Array, 4, tangent_handles_len, tangent_handles_stride, copy_tangent_handles_into;
-    17 geometry tangent_data: u32, Uint32Array, 6, tangent_data_len, tangent_data_stride, copy_tangent_data_into;
+    14 curves graph_keys: f32, Float32Array, 2, graph_keys_len, graph_keys_stride, copy_graph_keys_into;
+    15 curves graph_key_ids: u32, Uint32Array, 6, graph_key_ids_len, graph_key_ids_stride, copy_graph_key_ids_into;
+    16 controls tangent_handles: f32, Float32Array, 4, tangent_handles_len, tangent_handles_stride, copy_tangent_handles_into;
+    17 controls tangent_data: u32, Uint32Array, 6, tangent_data_len, tangent_data_stride, copy_tangent_data_into;
     18 geometry clips: f32, Float32Array, 4, clips_len, clips_stride, copy_clips_into;
     19 geometry clip_data: u32, Uint32Array, 12, clip_data_len, clip_data_stride, copy_clip_data_into;
     20 geometry clip_labels: u8, Uint8Array, 1, clip_labels_len, clip_labels_stride, copy_clip_labels_into;
@@ -129,4 +137,28 @@ snapshot_buffers! {
     37 rows row_indices: u32, Uint32Array, 1, row_indices_len, row_indices_stride, copy_row_indices_into;
     38 rows row_content_y: f32, Float32Array, 1, row_content_y_len, row_content_y_stride, copy_row_content_y_into;
     39 overlay retime_cage: f32, Float32Array, 9, retime_cage_len, retime_cage_stride, copy_retime_cage_into;
+    40 curves m4_spans: f32, Float32Array, 4, m4_spans_len, m4_spans_stride, copy_m4_spans_into;
+    41 selection selected_rows: u32, Uint32Array, 1, selected_rows_len, selected_rows_stride, copy_selected_rows_into;
+    42 selection selected_dopesheet_keys: u32, Uint32Array, 1, selected_dopesheet_keys_len, selected_dopesheet_keys_stride, copy_selected_dopesheet_keys_into;
+    43 selection selected_clips: u32, Uint32Array, 1, selected_clips_len, selected_clips_stride, copy_selected_clips_into;
+    44 selection selected_markers: u32, Uint32Array, 1, selected_markers_len, selected_markers_stride, copy_selected_markers_into;
+    45 selection selected_curve_segments: u32, Uint32Array, 1, selected_curve_segments_len, selected_curve_segments_stride, copy_selected_curve_segments_into;
+    46 selection selected_graph_keys: u32, Uint32Array, 1, selected_graph_keys_len, selected_graph_keys_stride, copy_selected_graph_keys_into;
+    47 selection summary_selections: u32, Uint32Array, 2, summary_selections_len, summary_selections_stride, copy_summary_selections_into;
+    48 controls dense_graph_keys: f32, Float32Array, 2, dense_graph_keys_len, dense_graph_keys_stride, copy_dense_graph_keys_into;
+    49 controls dense_graph_key_ids: u32, Uint32Array, 6, dense_graph_key_ids_len, dense_graph_key_ids_stride, copy_dense_graph_key_ids_into;
+    50 hover hover_target: u32, Uint32Array, 6, hover_target_len, hover_target_stride, copy_hover_target_into;
+    51 curves curve_ranges: u32, Uint32Array, 14, curve_ranges_len, curve_ranges_stride, copy_curve_ranges_into;
+    52 metadata dirty_ranges: u32, Uint32Array, 4, dirty_ranges_len, dirty_ranges_stride, copy_dirty_ranges_into;
+}
+
+impl WasmStudio {
+    /// Borrow the latest patches without copying. JS callers use the typed-array API.
+    pub fn dirty_ranges(&self) -> &[u32] {
+        &self.buffers.dirty_ranges
+    }
+    /// Borrow the visible curve ranges without copying.
+    pub fn curve_ranges(&self) -> &[u32] {
+        &self.buffers.curve_ranges
+    }
 }

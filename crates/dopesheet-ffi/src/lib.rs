@@ -44,7 +44,7 @@ use std::{ptr, slice};
 use dopesheet_core::binary::{DecodeLimits, decode_doc_with_limits, encode_doc};
 use dopesheet_core::curve::{Interpolation, KeyTangent, QuatInterp};
 use dopesheet_core::eval::{
-    BlendMode, CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, QuatBlendMode,
+    BlendMode, CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, EvalPolicy, QuatBlendMode,
     QuatEvalRequest, evaluate_curve_at, evaluate_quat_at,
 };
 use dopesheet_core::id::{DocId, TrackId};
@@ -809,9 +809,12 @@ pub unsafe extern "C" fn ds_curve_batch_compile(
         // SAFETY: The caller provides an initialized array or zero requests.
         let requests = unsafe { input_slice(reqs, req_len, "reqs")? };
         let requests = curve_requests(requests)?;
+        // curve_requests validated each slot against the maximum slice length.
+        let slots = requests.iter().map(|r| r.slot + 1).max().unwrap_or(0);
         let mut compiled = CompiledCurveBatch::new();
         // SAFETY: The caller keeps the checked document live and shared for the call.
-        compiled.compile_into(unsafe { &(*doc).0 }, &requests)?;
+        let doc = unsafe { &(*doc).0 };
+        compiled.compile_with_policy(doc, &requests, slots, EvalPolicy::playback())?;
         let scratch = vec![0.0; compiled.output_len()];
         let batch = Box::new(DsCurveBatch { compiled, scratch });
         // SAFETY: The checked result slot is writable and disjoint from the inputs.
@@ -940,7 +943,7 @@ pub unsafe extern "C" fn ds_quat_batch_compile(
         let requests = quat_requests(requests)?;
         let mut batch = CompiledQuatBatch::new();
         // SAFETY: The caller keeps the checked document live and shared for the call.
-        batch.compile_into(unsafe { &(*doc).0 }, &requests)?;
+        batch.compile_with_policy(unsafe { &(*doc).0 }, &requests, EvalPolicy::playback())?;
         // SAFETY: The checked result slot is writable and disjoint from the inputs.
         unsafe { out_batch.write(Box::into_raw(Box::new(DsQuatBatch(batch)))) };
         Ok(())

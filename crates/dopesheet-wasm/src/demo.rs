@@ -1,6 +1,6 @@
 use super::{WasmStudio, viewport::split_mode};
 use dopesheet::curve::{EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode};
-use dopesheet::interaction::LoopMode;
+
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
     MarkerTrack, TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
@@ -36,8 +36,8 @@ impl WasmStudio {
                 let session = studio.workspace.session_mut();
                 session.selection.tracks.push(demo.position);
                 session.selection.keys.push((demo.position, demo.key));
-                session.playback.playhead = seconds(3.4).into();
-                session.playback.loop_mode = LoopMode::Range(demo.loop_range);
+                session.playback_mut().seek(seconds(3.4).into());
+                session.set_loop_range(Some(demo.loop_range));
                 if let Err(error) = studio.fit_document() {
                     studio.initialization_error = Some(error);
                 }
@@ -297,7 +297,7 @@ fn studio_demo() -> dopesheet::Result<Demo> {
     })
 }
 
-pub(super) fn add_track(
+fn add_track(
     doc: &mut TimelineDoc,
     parent: Option<TrackId>,
     kind: TrackKind,
@@ -316,7 +316,7 @@ pub(super) fn add_track(
     Ok(track)
 }
 
-pub(super) fn seconds(value: f64) -> Tick {
+fn seconds(value: f64) -> Tick {
     Tick((value * FLICKS_PER_SECOND as f64).round() as i64)
 }
 

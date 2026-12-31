@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dopesheet_core::binary::{DSBIN_HEADER_LEN, decode_doc};
 use dopesheet_core::eval::{
-    BlendMode, CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, QuatBlendMode,
+    BlendMode, CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, EvalPolicy, QuatBlendMode,
     QuatEvalRequest,
 };
 use dopesheet_core::time::Tick;
@@ -361,7 +361,12 @@ fn reference_samples(scene: &Scene) -> ReferenceSamples {
     let core = decode_doc(scene.doc.encode().as_slice()).unwrap();
     let mut curve_batch = CompiledCurveBatch::new();
     curve_batch
-        .compile_into(&core, &rust_curve_requests(&scene.curves))
+        .compile_with_policy(
+            &core,
+            &rust_curve_requests(&scene.curves),
+            CURVES + 2,
+            EvalPolicy::playback(),
+        )
         .unwrap();
     let quat_requests: Vec<_> = scene
         .quats
@@ -378,7 +383,9 @@ fn reference_samples(scene: &Scene) -> ReferenceSamples {
         })
         .collect();
     let mut quat_batch = CompiledQuatBatch::new();
-    quat_batch.compile_into(&core, &quat_requests).unwrap();
+    quat_batch
+        .compile_with_policy(&core, &quat_requests, EvalPolicy::playback())
+        .unwrap();
 
     // The trailing slots exercise the C API's preservation of unused base values.
     let curve_base: Vec<_> = (0..CURVES + 2).map(|slot| -0.25 * slot as f64).collect();
@@ -714,8 +721,13 @@ fn report_curve_overhead() {
     let scene = make_scene(CHANNELS, 0);
     let core = decode_doc(scene.doc.encode().as_slice()).unwrap();
     let mut rust = CompiledCurveBatch::new();
-    rust.compile_into(&core, &rust_curve_requests(&scene.curves))
-        .unwrap();
+    rust.compile_with_policy(
+        &core,
+        &rust_curve_requests(&scene.curves),
+        CHANNELS,
+        EvalPolicy::playback(),
+    )
+    .unwrap();
     let mut ffi = CurveBatch::compile(&scene.doc.0, &scene.curves);
     let base = vec![0.5; CHANNELS];
     let (mut rust_out, mut ffi_out) = (vec![0.0; CHANNELS], vec![0.0; CHANNELS]);
