@@ -24,7 +24,8 @@ impl TimelineHistoryPanel {
         Self::default()
     }
 
-    /// Shows the retained history, returning whether a jump published any steps.
+    /// Returns true for published jumps. A jump awaiting approval is available
+    /// through [`DopesheetWorkspace::pending_transaction`] and returns false.
     pub fn show(&mut self, ui: &mut Ui, workspace: &mut DopesheetWorkspace) -> Result<bool> {
         self.show_target(ui, &mut TimelineEditor::Workspace(workspace))
     }
@@ -67,6 +68,13 @@ impl TimelineHistoryPanel {
     }
 
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
+        if target.history_policy() == dopesheet::HistoryPolicy::External {
+            self.rendered = None;
+            self.pressed = None;
+            ui.heading("History");
+            ui.weak("History is managed by the host");
+            return Ok(false);
+        }
         let stamp = target
             .history()
             .jump_stamp()
@@ -84,9 +92,10 @@ impl TimelineHistoryPanel {
         ui.push_id(
             ("history", stamp.doc.instance_id, target.session().id()),
             |ui| {
-                if !target
-                    .edit_capabilities()
-                    .contains(dopesheet::EditCapabilities::HISTORY)
+                if target.pending_transaction().is_some()
+                    || !target
+                        .edit_capabilities()
+                        .contains(dopesheet::EditCapabilities::HISTORY)
                 {
                     ui.disable();
                 }
@@ -102,7 +111,7 @@ impl TimelineHistoryPanel {
                                     ui.selectable_label(position == current, text)
                                 })
                                 .inner;
-                            if pressed && response.contains_pointer() {
+                            if pressed && response.enabled() && response.contains_pointer() {
                                 self.pressed = Some(Jump {
                                     stamp: rendered_stamp,
                                     position,

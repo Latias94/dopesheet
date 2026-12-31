@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dopesheet::curve::{Interpolation, KeyTangent, TangentMode};
-use dopesheet::interaction::{HitTarget, PlayState};
+use dopesheet::interaction::HitTarget;
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, TimelineDoc, TrackFlags,
     TrackKind, TrackProperties,
@@ -34,6 +34,7 @@ mod studio_example;
 
 #[path = "tests/audit.rs"]
 mod audit;
+mod wave4;
 
 struct Headless {
     ctx: Context,
@@ -994,7 +995,7 @@ fn history_panel_click_jumps_and_deferred_stale_click_is_rejected() {
 #[test]
 fn single_view_steps_playback_once_across_egui_layout_passes() {
     let mut ws = DopesheetWorkspace::new(DocId(12), Viewport2D::default());
-    ws.session_mut().playback.state = PlayState::Playing;
+    ws.editor().play();
     let mut widget = TimelineWidget::new();
     let mut harness = Headless::new(vec2(940.0, 450.0));
     let mut passes = 0;
@@ -1006,7 +1007,7 @@ fn single_view_steps_playback_once_across_egui_layout_passes() {
             expected = TickReal::try_from_f64(dt * FLICKS_PER_SECOND as f64).unwrap();
         }
         let output = widget.show(ui, &mut ws).unwrap();
-        assert_eq!(ws.session().playback.playhead, expected);
+        assert_eq!(ws.session().playback().playhead(), expected);
         assert!(output.needs_tick);
         if passes == 0 {
             interval = output.playback_interval;
@@ -1032,7 +1033,9 @@ fn two_controlled_panes_render_one_host_playback_step() {
         &[(0, 0.0), (4 * FLICKS_PER_SECOND, 1.0)],
     );
     let mut host = MultiViewHost::from_doc(doc).unwrap();
-    host.playback.state = PlayState::Playing;
+    let mut playback = host.playback();
+    playback.play();
+    host.set_playback(playback);
     let a = host.create_pane(Viewport2D::default()).unwrap();
     let b = host
         .create_pane(Viewport2D {
@@ -1057,11 +1060,11 @@ fn two_controlled_panes_render_one_host_playback_step() {
             output[1] = second.show_pane(&mut columns[1], &mut host, b).unwrap();
         });
     });
-    assert_eq!(host.playback.playhead, expected);
+    assert_eq!(host.playback().playhead(), expected);
     let a = host.pane(a).unwrap();
     let b = host.pane(b).unwrap();
-    assert_eq!(a.session().playback.playhead, expected);
-    assert_eq!(b.session().playback.playhead, expected);
+    assert_eq!(a.session().playback().playhead(), expected);
+    assert_eq!(b.session().playback().playhead(), expected);
     assert!(a.snapshot().identity.is_some() && b.snapshot().identity.is_some());
     assert_ne!(a.snapshot().dopesheet_keys.as_slice(), []);
     assert_ne!(b.snapshot().curve_segments.as_slice(), []);
@@ -1633,7 +1636,7 @@ fn studio_software_offscreen_screenshot() {
     let snapshot = studio.workspace.snapshot();
     assert_ne!(snapshot.m4_strips.as_slice(), []);
     assert_ne!(snapshot.curve_segments.as_slice(), []);
-    assert_ne!(snapshot.tangent_handles.as_slice(), []);
+    assert_ne!(snapshot.interaction.tangent_handles.as_slice(), []);
     assert_ne!(snapshot.crossfades.as_slice(), []);
     assert_ne!(snapshot.markers.as_slice(), []);
     assert!(
@@ -1773,7 +1776,13 @@ fn outliner_modifiers_and_playhead_only_revisions() {
         assert_eq!(ws.session().selection.tracks, expected);
         assert!(previous.changes.selection_changed);
     }
-    assert!(previous.header_rows_revision > first.header_rows_revision);
+    assert_eq!(previous.header_rows_revision, first.header_rows_revision);
+    assert_eq!(
+        previous.layer_revisions.static_content,
+        first.layer_revisions.static_content
+    );
+    assert!(previous.layer_revisions.selection > first.layer_revisions.selection);
+    assert_eq!(ws.snapshot().interaction.selected_rows, [0]);
 }
 
 #[test]
@@ -2051,9 +2060,18 @@ fn by_kind_stripes_and_key_hits_follow_projected_rows() {
     let theme = crate::TimelineTheme::default();
     let rows = &snapshot.visible_rows;
     assert_eq!(rows.len(), 3);
-    assert_eq!(theme.row_color(rows[0]), theme.row);
-    assert_eq!(theme.row_color(rows[1]), theme.alternate_row);
-    assert_eq!(theme.row_color(rows[2]), theme.row);
+    assert_eq!(
+        theme.row_color(rows[0], 0, &snapshot.interaction),
+        theme.row
+    );
+    assert_eq!(
+        theme.row_color(rows[1], 1, &snapshot.interaction),
+        theme.alternate_row
+    );
+    assert_eq!(
+        theme.row_color(rows[2], 2, &snapshot.interaction),
+        theme.row
+    );
     let x = snapshot
         .dopesheet_keys
         .iter()

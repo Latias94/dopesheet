@@ -1,4 +1,4 @@
-use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
+use dopesheet::view::{HoverTarget, InteractionSnapshot, VisibleTrackKind, VisibleTrackRow};
 use egui::{Color32, Context, Stroke, Visuals};
 
 /// Studio palette shared by the timeline, outliner, and inline curve controls.
@@ -166,8 +166,21 @@ impl TimelineTheme {
         }
     }
 
-    pub(crate) fn row_color(self, row: VisibleTrackRow) -> Color32 {
-        if row.selected {
+    pub(crate) fn row_color(
+        self,
+        row: VisibleTrackRow,
+        index: usize,
+        interaction: &InteractionSnapshot,
+    ) -> Color32 {
+        let selected = interaction.is_row_selected(index);
+        if interaction.hovered
+            == Some(HoverTarget::Row {
+                track_id: row.track_id,
+            })
+        {
+            self.selected_row
+                .lerp_to_gamma(self.snap, if selected { 0.32 } else { 0.12 })
+        } else if selected {
             self.selected_row
         } else if row.kind == VisibleTrackKind::Group {
             self.group_row

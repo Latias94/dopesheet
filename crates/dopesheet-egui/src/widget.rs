@@ -5,7 +5,7 @@ use dopesheet::error::Result;
 use dopesheet::eval::EvalInterval;
 use dopesheet::interaction::SelectionIntent;
 use dopesheet::interaction::{
-    CursorHint, InputOutcome, Modifiers, PlayState, PointerButton, TimelineInput, TimelineKey,
+    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineInput, TimelineKey,
 };
 use dopesheet::interaction::{EditCapabilities as Caps, InputChanges, TimelineCommand};
 use dopesheet::model::{TimelineDoc, TrackFlags};
@@ -27,10 +27,21 @@ use crate::{
     ClipContentPainter, ContextMenuState, StackLabel, TimelineTheme, format_playhead_readout,
 };
 
+/// Selects the single-view clock. Controlled panes always use host time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackDrive {
+    /// Advance once per egui frame using the stable frame delta.
+    #[default]
+    Widget,
+    /// The host supplies time. Transport controls and user seeks remain active.
+    Host,
+}
+
 /// Configuration shared by single-view and controlled timeline widgets.
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineWidgetConfig {
     pub theme: TimelineTheme,
+    pub playback_drive: PlaybackDrive,
     pub track_header_width: f32,
     /// Range to enable when Loop is clicked, or the visible time window by default.
     pub loop_range: Option<TickRange>,
@@ -40,13 +51,14 @@ impl Default for TimelineWidgetConfig {
     fn default() -> Self {
         Self {
             theme: TimelineTheme::default(),
+            playback_drive: PlaybackDrive::default(),
             track_header_width: 228.0,
             loop_range: None,
         }
     }
 }
 
-/// Effects produced by a widget frame. Edits have already been published into history.
+/// Effects produced by a widget frame. Edits may await host approval.
 #[derive(Clone, Debug, Default)]
 pub struct TimelineWidgetOutput {
     /// Data canvas in screen coordinates, excluding the header column.
@@ -69,6 +81,9 @@ pub struct TimelineWidgetOutput {
     pub capture: dopesheet::CaptureEffect,
     /// Last successful publication in this frame, retained across subsequent input.
     pub committed: Option<dopesheet::CommitSummary>,
+    /// Inspect `pending_transaction()` on the workspace or host and call
+    /// `accept_pending()` or `reject_pending()` when this is true.
+    pub pending_transaction: bool,
     pub view_stamp: Option<dopesheet::view::ViewStamp>,
     pub snapshot_identity: Option<dopesheet::view::SnapshotIdentity>,
     /// Publication consumed by the last successful projection.
@@ -77,6 +92,53 @@ pub struct TimelineWidgetOutput {
 }
 
 impl TimelineWidgetOutput {
+    /// Reset frame-local effects, keeping storage for bursts of seeks.
+    pub fn clear(&mut self) {
+        self.playback_intervals.clear();
+        self.playback_interval = None;
+        self.canvas_rect = None;
+        self.canvas_hovered = false;
+        self.needs_redraw = false;
+        self.needs_tick = false;
+        self.changes = InputChanges::default();
+        self.updated_layers = dopesheet::UpdatedLayers::default();
+        self.layer_revisions = dopesheet::LayerRevisions::default();
+        self.header_rows_revision = 0;
+        self.row_metrics = dopesheet::view::RowMetrics::default();
+        self.capture = dopesheet::CaptureEffect::default();
+        self.committed = None;
+        self.pending_transaction = false;
+        self.view_stamp = None;
+        self.snapshot_identity = None;
+        self.change_cursor = 0;
+        self.captured_button = None;
+    }
+
+    // Only accumulated effects survive a layout retry. Each pass refreshes
+    // bounds, revisions, capture and transport state from the live editor.
+    fn sync_effects_from(&mut self, other: &Self) {
+        self.needs_redraw = other.needs_redraw;
+        self.changes = other.changes;
+        self.updated_layers = other.updated_layers;
+        if self.committed != other.committed {
+            self.committed.clone_from(&other.committed);
+        }
+        self.playback_interval = other.playback_interval;
+        // Both sides start empty each frame. Retries only append events, so
+        // never copy the replayed prefix back into the widget's cache.
+        let copied = self.playback_intervals.len();
+        self.playback_intervals
+            .extend(other.playback_intervals[copied..].iter().copied());
+    }
+
+    // The host has one approval slot and one receipt-only inverse slot.
+    // Give it a chance to consume either before dispatching another edit.
+    fn awaiting_host(&self, target: &TimelineEditor<'_>) -> bool {
+        target.pending_transaction().is_some()
+            || (self.committed.is_some()
+                && target.history_policy() == dopesheet::HistoryPolicy::External)
+    }
+
     fn finish_capture(
         &mut self,
         target: &mut TimelineEditor<'_>,
@@ -101,13 +163,13 @@ impl TimelineWidgetOutput {
         Ok(())
     }
 
-    fn accept(&mut self, outcome: &InputOutcome) {
+    fn accept(&mut self, outcome: InputOutcome) {
         self.needs_redraw |= outcome.needs_redraw;
         self.needs_tick = outcome.needs_tick;
         self.changes.or_assign(outcome.changes);
         self.captured_button = outcome.captured_button;
         if outcome.committed.is_some() {
-            self.committed.clone_from(&outcome.committed);
+            self.committed = outcome.committed;
         }
         if let Some(interval) = outcome.playback_interval {
             self.playback_intervals.push(interval);
@@ -215,41 +277,77 @@ impl TimelineWidget {
         Self::default()
     }
 
-    /// Fills the available region and advances the single-view transport once per frame.
+    /// Shows a single-view timeline using the configured [`PlaybackDrive`].
     pub fn show(
         &mut self,
         ui: &mut Ui,
         workspace: &mut DopesheetWorkspace,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_target(ui, &mut TimelineEditor::Workspace(workspace), None)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_into(ui, workspace, &mut out)?;
+        Ok(out)
     }
 
-    /// Single-view timeline with host-owned clip media painting.
+    /// Like [`Self::show`], reusing the caller's interval storage across frames.
+    pub fn show_into(
+        &mut self,
+        ui: &mut Ui,
+        workspace: &mut DopesheetWorkspace,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_target(ui, &mut workspace.editor(), None, out)
+    }
+
+    /// Shows a single-view timeline with host-owned media painting.
     pub fn show_with_painter(
         &mut self,
         ui: &mut Ui,
         workspace: &mut DopesheetWorkspace,
         clip_painter: &mut dyn ClipContentPainter,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_target(
-            ui,
-            &mut TimelineEditor::Workspace(workspace),
-            Some(clip_painter),
-        )
+        let mut out = TimelineWidgetOutput::default();
+        self.show_with_painter_into(ui, workspace, clip_painter, &mut out)?;
+        Ok(out)
     }
 
-    /// Shows a controlled pane. Advance shared playback with [`MultiViewHost::step_playback`]
-    /// once in the host before showing the panes.
+    /// Like [`Self::show_with_painter`], reusing the caller's interval storage across frames.
+    pub fn show_with_painter_into(
+        &mut self,
+        ui: &mut Ui,
+        workspace: &mut DopesheetWorkspace,
+        clip_painter: &mut dyn ClipContentPainter,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_target(ui, &mut workspace.editor(), Some(clip_painter), out)
+    }
+
+    /// Shows a controlled pane. Advance playback on the host before showing panes.
     pub fn show_pane(
         &mut self,
         ui: &mut Ui,
         host: &mut MultiViewHost,
         pane: SessionId,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_target(ui, &mut host.editor(pane)?, None)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_pane_into(ui, host, pane, &mut out)?;
+        Ok(out)
     }
 
-    /// Controlled pane with host-owned clip media painting.
+    /// Like [`Self::show_pane`], reusing the caller's interval storage across frames.
+    pub fn show_pane_into(
+        &mut self,
+        ui: &mut Ui,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_target(ui, &mut host.editor(pane)?, None, out)
+    }
+
+    /// Shows a controlled pane with host-owned media painting and playback.
     pub fn show_pane_with_painter(
         &mut self,
         ui: &mut Ui,
@@ -257,7 +355,22 @@ impl TimelineWidget {
         pane: SessionId,
         clip_painter: &mut dyn ClipContentPainter,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_target(ui, &mut host.editor(pane)?, Some(clip_painter))
+        let mut out = TimelineWidgetOutput::default();
+        self.show_pane_with_painter_into(ui, host, pane, clip_painter, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::show_pane_with_painter`], reusing the caller's interval storage across frames.
+    pub fn show_pane_with_painter_into(
+        &mut self,
+        ui: &mut Ui,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        clip_painter: &mut dyn ClipContentPainter,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_target(ui, &mut host.editor(pane)?, Some(clip_painter), out)
     }
 
     pub const fn context_menu(&self) -> &ContextMenuState {
@@ -290,7 +403,11 @@ impl TimelineWidget {
         self.row_drag = None;
         self.resizing = None;
         self.context_menu.clear_target();
-        target.cancel_gesture()?;
+        if !target.pending_transaction().is_some_and(|tx| {
+            tx.preview_stamp().is_some() && tx.origin() == Some(target.session().id())
+        }) {
+            target.cancel_gesture()?;
+        }
         Ok(())
     }
 
@@ -299,7 +416,8 @@ impl TimelineWidget {
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         clip_painter: Option<&mut dyn ClipContentPainter>,
-    ) -> PlanResult<TimelineWidgetOutput> {
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
         let id = (target.doc().instance_id(), target.session().id());
         ui.push_id(id, |ui| {
             // Toolbar and outliner commands can publish outside the input event loop.
@@ -310,34 +428,42 @@ impl TimelineWidget {
             let preview = target.doc().active_preview_stamp();
             let frame = ui.ctx().cumulative_frame_nr();
             let new_frame = self.last_frame != Some(frame);
-            let mut out = if new_frame {
+            if new_frame {
                 self.last_frame = Some(frame);
+                self.frame_output.playback_intervals.clear();
                 // Input dispatch can consume a release queued by another pane.
                 self.frame_start_button = match target.take_pending_capture_release() {
                     dopesheet::CaptureEffect::Release(button) => Some(button),
                     _ => target.captured_button(),
                 };
-                TimelineWidgetOutput::default()
             } else {
-                self.frame_output.clone()
-            };
+                out.sync_effects_from(&self.frame_output);
+            }
             out.needs_redraw |= reconcile_modes(target)?;
             if new_frame
+                && self.config.playback_drive == PlaybackDrive::Widget
                 && matches!(target, TimelineEditor::Workspace(_))
-                && target.session().playback.state == PlayState::Playing
+                && target.playback().is_playing()
             {
                 let dt = ui.input(|input| f64::from(input.stable_dt.max(0.0)));
                 let ticks =
                     TickReal::try_from_f64(dt * target.doc().timebase().ticks_per_second as f64)?;
-                out.accept(&target.dispatch_input(TimelineInput::TickDt(ticks))?);
+                out.accept(target.dispatch_input(TimelineInput::TickDt(ticks))?);
             }
-            self.toolbar(ui, target, &mut out)?;
+            if target.pending_transaction().is_some() {
+                ui.disable();
+            }
+            self.toolbar(ui, target, out)?;
             if self.config.track_header_width > 0.0 {
-                self.filters(ui, target, &mut out)?;
+                self.filters(ui, target, out)?;
             }
             let size = ui.available_size();
-            self.canvas(ui, target, size, clip_painter, &mut out)?;
-            out.needs_tick = target.session().playback.state == PlayState::Playing;
+            self.canvas(ui, target, size, clip_painter, out)?;
+            let pending = target.pending_transaction().is_some();
+            out.needs_redraw |= pending != self.frame_output.pending_transaction;
+            out.pending_transaction = pending;
+            self.frame_output.pending_transaction = pending;
+            out.needs_tick = target.playback().is_playing();
             if out.needs_tick || out.needs_redraw {
                 ui.ctx().request_repaint();
             }
@@ -351,14 +477,15 @@ impl TimelineWidget {
                 scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
                 visibility_changed: before.visibility != after.visibility,
                 playhead_changed: before.playhead != after.playhead,
-                playback_changed: playback.state != target.playback().state
-                    || playback.loop_mode != target.playback().loop_mode,
+                playback_changed: playback.state() != target.playback().state()
+                    || playback.speed().to_bits() != target.playback().speed().to_bits()
+                    || playback.loop_mode() != target.playback().loop_mode(),
                 preview_changed: preview != target.doc().active_preview_stamp(),
                 overlay_changed: before.overlay != after.overlay,
             });
             out.finish_capture(target, self.frame_start_button);
-            self.frame_output = out.clone();
-            Ok(out)
+            self.frame_output.sync_effects_from(out);
+            Ok(())
         })
         .inner
     }
@@ -371,7 +498,7 @@ impl TimelineWidget {
     ) -> PlanResult<()> {
         ui.horizontal_wrapped(|ui| -> PlanResult<()> {
             let transport = target.edit_capabilities().contains(Caps::TRANSPORT);
-            let playing = target.session().playback.state == PlayState::Playing;
+            let playing = target.playback().is_playing();
             if ui
                 .add_enabled(
                     transport,
@@ -390,9 +517,9 @@ impl TimelineWidget {
                 .clicked()
             {
                 self.cancel_target(target)?;
-                out.accept(&target.stop()?);
+                out.accept(target.stop()?);
             }
-            let range = target.session().playback.loop_mode.range();
+            let range = target.playback().loop_mode().range();
             if ui
                 .add_enabled(transport, egui::Button::selectable(range.is_some(), "Loop"))
                 .clicked()
@@ -405,7 +532,7 @@ impl TimelineWidget {
             format_playhead_readout(
                 target.doc().timebase(),
                 mode,
-                target.playback().playhead,
+                target.playback().playhead(),
                 &mut readout,
             );
             let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -432,7 +559,7 @@ impl TimelineWidget {
                     target.redo_label()
                 };
                 let button = ui.add_enabled(
-                    label.is_some(),
+                    label.is_some() && !out.awaiting_host(target),
                     egui::Button::new(if undo { "Undo" } else { "Redo" }),
                 );
                 if button
@@ -449,10 +576,13 @@ impl TimelineWidget {
                     } else {
                         TimelineCommand::Redo
                     };
-                    out.accept(&target.execute_command(command)?);
+                    out.accept(target.execute_command(command)?);
                 }
             }
             ui.separator();
+            if target.pending_transaction().is_some() {
+                ui.weak("Awaiting approval");
+            }
             self.view_controls(ui, target, out)?;
             let config = &mut target.session_mut().snap_config;
             out.needs_redraw |= ui
@@ -639,16 +769,10 @@ impl TimelineWidget {
         ui: &mut Ui,
         workspace: &mut DopesheetWorkspace,
         size: Vec2,
+        out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
-        let mut target = TimelineEditor::Workspace(workspace);
-
-        self.canvas(
-            ui,
-            &mut target,
-            size,
-            None,
-            &mut TimelineWidgetOutput::default(),
-        )
+        out.clear();
+        self.canvas(ui, &mut workspace.editor(), size, None, out)
     }
 
     fn canvas(
@@ -751,7 +875,7 @@ impl TimelineWidget {
             self.context_menu.clear_target();
             egui::Popup::close_id(ui.ctx(), egui::Popup::context_menu(&response).get_id());
         }
-        if first_input && response.secondary_clicked() {
+        if first_input && !out.awaiting_host(target) && response.secondary_clicked() {
             self.context_menu.clear_target();
             if divider.is_none()
                 && target.captured_button().is_none()
@@ -770,7 +894,7 @@ impl TimelineWidget {
         }
         self.canvas_input(ui, &response, target, out, divider.is_some())?;
         let mut menu_action = None;
-        if self.context_menu.hit().is_some() {
+        if !out.awaiting_host(target) && self.context_menu.hit().is_some() {
             response.context_menu(|ui| {
                 menu_action = self.context_menu.menu(
                     ui,
@@ -794,10 +918,10 @@ impl TimelineWidget {
             self.scroll_headers(ui, canvas, target, out)?;
         }
         out.project(target)?;
-        if divider.is_none() && headers > 0.0 {
+        if !out.awaiting_host(target) && divider.is_none() && headers > 0.0 {
             let action = self.header_input(ui, canvas, target);
             if first_input && let Some(action) = action {
-                out.accept(&target.execute_outliner_command(action)?);
+                out.accept(target.execute_outliner_command(action)?);
                 out.project(target)?;
             }
         }
@@ -823,7 +947,7 @@ impl TimelineWidget {
             canvas,
             target.doc(),
             viewport,
-            target.header_rows(),
+            target.snapshot(),
             theme,
         );
         if let Some(divider) = divider {
@@ -935,7 +1059,7 @@ impl TimelineWidget {
             })?;
             self.hover_sample = Some(HoverSample::new(target, pointer_px, modifiers));
             self.last_cursor = Some(cursor_icon(outcome.cursor));
-            out.accept(&outcome);
+            out.accept(outcome);
         }
         Ok(())
     }
@@ -958,8 +1082,13 @@ impl TimelineWidget {
         }
         self.last_input_frame = Some(frame);
         self.grabbed = target.captured_button().map(egui_button);
+        if out.awaiting_host(target) {
+            self.row_drag = None;
+            self.hover_sample = None;
+            return Ok(());
+        }
         if !focused {
-            out.accept(&target.dispatch_input(TimelineInput::WindowBlur)?);
+            out.accept(target.dispatch_input(TimelineInput::WindowBlur)?);
         }
         if !focused || !response.enabled() {
             self.cancel_target(target)?;
@@ -991,6 +1120,9 @@ impl TimelineWidget {
                 .iter()
                 .any(|event| matches!(event, Event::Paste(_)));
             for event in &input.events {
+                if out.awaiting_host(target) {
+                    break;
+                }
                 match *event {
                     Event::PointerMoved(pos) => {
                         current = Some(pos);
@@ -1022,13 +1154,13 @@ impl TimelineWidget {
                                     })?;
                                 self.grabbed = outcome.captured_button.map(egui_button);
                                 self.last_cursor = Some(cursor_icon(outcome.cursor));
-                                out.accept(&outcome);
+                                out.accept(outcome);
                             }
                         } else if !pressed && self.grabbed == Some(button) {
                             self.grabbed = None;
                             self.hover_sample = None;
                             if let Some(mapped) = pointer_button(button) {
-                                out.accept(&target.dispatch_input(TimelineInput::PointerUp {
+                                out.accept(target.dispatch_input(TimelineInput::PointerUp {
                                     button: mapped,
                                     pointer_px: local(pos),
                                     modifiers: mods,
@@ -1064,18 +1196,18 @@ impl TimelineWidget {
                                 (-points.x, -points.y),
                                 mods,
                             );
-                            out.accept(&target.dispatch_input(input)?);
+                            out.accept(target.dispatch_input(input)?);
                         }
                     }
                     Event::Copy if key_focus && keyboard_available && !menu_open => {
                         if copy {
-                            out.accept(&target.execute_command(TimelineCommand::CopySelection)?);
+                            out.accept(target.execute_command(TimelineCommand::CopySelection)?);
                             copy = false;
                         }
                     }
                     Event::Paste(_) if key_focus && keyboard_available && !menu_open => {
                         if paste {
-                            out.accept(&target.execute_command(TimelineCommand::PasteAtPlayhead)?);
+                            out.accept(target.execute_command(TimelineCommand::PasteAtPlayhead)?);
                             paste = false;
                         }
                     }
@@ -1091,7 +1223,7 @@ impl TimelineWidget {
                             && !text_focused
                             && (self.grabbed.is_some() || target.captured_button().is_some());
                         if capture_escape && !menu_open && !repeat {
-                            out.accept(&target.execute_command(TimelineCommand::Cancel)?);
+                            out.accept(target.execute_command(TimelineCommand::Cancel)?);
                             self.grabbed = target.captured_button().map(egui_button);
                             continue;
                         }
@@ -1121,7 +1253,7 @@ impl TimelineWidget {
                                         | TimelineKey::Minus
                                 ))
                         {
-                            out.accept(&target.dispatch_input(TimelineInput::KeyDown {
+                            out.accept(target.dispatch_input(TimelineInput::KeyDown {
                                 key,
                                 modifiers: mods,
                             })?);
@@ -1140,6 +1272,9 @@ impl TimelineWidget {
             lock_canvas_focus(ui, response.id);
         }
 
+        if out.awaiting_host(target) {
+            return Ok(());
+        }
         if self
             .grabbed
             .is_some_and(|button| !ui.input(|input| input.pointer.button_down(button)))
@@ -1465,9 +1600,9 @@ fn widget_output_keeps_playback_and_seek_inline() {
     let alloc = allocation_counter::measure(|| {
         for i in 0..64 {
             let mut frame = TimelineWidgetOutput::default();
-            frame.accept(&event(i));
+            frame.accept(event(i));
             assert_eq!(frame.playback_intervals.len(), 1);
-            frame.accept(&event(i + 1));
+            frame.accept(event(i + 1));
             assert_eq!(
                 frame.clone().playback_intervals.as_slice(),
                 &[
@@ -1480,10 +1615,23 @@ fn widget_output_keeps_playback_and_seek_inline() {
     assert_eq!(alloc.bytes_total, 0);
     let mut frame = TimelineWidgetOutput::default();
     for i in 0..5 {
-        frame.accept(&event(i));
+        frame.accept(event(i));
     }
     for (i, interval) in frame.playback_intervals.iter().enumerate() {
         assert_eq!(Some(*interval), event(i as i64).playback_interval);
     }
     assert_eq!(frame.playback_intervals.len(), 5);
+    let mut cache = TimelineWidgetOutput::default();
+    cache.sync_effects_from(&frame);
+    let alloc = allocation_counter::measure(|| {
+        for _ in 0..32 {
+            frame.clear();
+            frame.sync_effects_from(&cache);
+            cache.sync_effects_from(&frame);
+            assert_eq!(frame.playback_intervals.len(), 5);
+            cache.clear();
+            cache.sync_effects_from(&frame);
+        }
+    });
+    assert_eq!(alloc.bytes_total, 0);
 }

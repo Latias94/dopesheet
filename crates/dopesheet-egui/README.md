@@ -6,22 +6,35 @@ Rust 1.95 or later and works with any egui backend, including a headless `Contex
 ## Single view
 
 Keep a widget and workspace across frames. They retain the input session and reusable view
-snapshot. The widget publishes each completed gesture to the workspace history.
+snapshot. By default the workspace publishes completed gestures to its internal history.
 
 ```rust
 use dopesheet::{DocId, DopesheetWorkspace, view::Viewport2D};
-use dopesheet_egui::TimelineWidget;
+use dopesheet_egui::{TimelineWidget, TimelineWidgetOutput};
 
 let mut workspace = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
 let mut timeline = TimelineWidget::new();
+let mut output = TimelineWidgetOutput::default();
 ```
 
-Use the retained instances inside the host's UI frame:
+Use the retained instances inside the host's UI frame.
 
 ```rust
-let output = timeline.show(ui, &mut workspace)?;
+timeline.show_into(ui, &mut workspace, &mut output)?;
 // Sample each traversal in output.playback_intervals in order.
 ```
+
+The `show_into` and `show_pane_into` methods clear the output for each frame and retain
+interval capacity. The versions with a media painter also offer an `_into` suffix.
+For a fixed-step or audio clock, set `timeline.config.playback_drive` to
+`dopesheet_egui::PlaybackDrive::Host` and advance the workspace yourself. User seeks
+still appear in the output. Controlled panes always use host time.
+
+With `CommitPolicy::External`, check `output.pending_transaction` and inspect the
+workspace or host's `pending_transaction()`. Call `accept_pending()` or `reject_pending()`
+before the next edit. Inspector, history and menu actions return false while awaiting approval.
+With `HistoryPolicy::External`, keep the inverse returned by `accept_pending()` or call
+`take_last_undo_record()` after each immediate publication. The host provides Undo and Redo.
 
 The toolbar controls view, snapping, playback and history. The outliner shares the session's
 track filter with rendering, hit-testing and marquee selection. Drag a track name to reorder it
@@ -53,7 +66,8 @@ Process `traversal` first, then each entry of `output.playback_intervals` in ord
 Call `render_snapshot_to_painter` with a projected snapshot and its matching document and
 viewport. The canvas rectangle starts at the time area, excluding the track header column. The
 headers occupy `viewport.layout.header_width_px` logical points immediately to its left.
-Graph-only projections obtain filtered outliner rows independently with `project_track_rows`.
+The painter reads `snapshot.interaction` for selection and hover in every view. Use
+`viewport.dense_curve_output` to select chronological strips, envelope spans or both.
 `show_with_painter`, `show_pane_with_painter`, and
 `render_snapshot_to_painter_with_clip_painter` accept a `ClipContentPainter` for host media.
 The painter clips callback geometry to the visible clip body. The callback receives the core's

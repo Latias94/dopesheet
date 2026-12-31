@@ -8,10 +8,10 @@ use dopesheet::format::{
 use dopesheet::model::{ClipLoopMode, TimelineDoc, TrackKind, UnitTag};
 use dopesheet::time::ruler::TickTier;
 use dopesheet::view::{
-    TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipMediaSegment, VisibleCurveSegment,
-    VisibleTrackKind, VisibleTrackRow, YAxisMode,
+    HoverTarget, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipMediaSegment,
+    VisibleCurveSegment, VisibleTrackKind, VisibleTrackRow, YAxisMode,
 };
-use egui::epaint::CubicBezierShape;
+use egui::epaint::{CubicBezierShape, Mesh, PathStroke, tessellator::Path};
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
@@ -49,14 +49,7 @@ pub fn render_snapshot_to_painter(
     theme: &TimelineTheme,
 ) {
     render_timeline(painter, canvas_rect, doc, viewport, snapshot, theme, None);
-    render_headers(
-        painter,
-        canvas_rect,
-        doc,
-        viewport,
-        &snapshot.visible_rows,
-        theme,
-    );
+    render_headers(painter, canvas_rect, doc, viewport, snapshot, theme);
 }
 
 /// Paints the timeline and invokes `clip_painter` for every visible clip body.
@@ -78,14 +71,7 @@ pub fn render_snapshot_to_painter_with_clip_painter(
         theme,
         Some(clip_painter),
     );
-    render_headers(
-        painter,
-        canvas_rect,
-        doc,
-        viewport,
-        &snapshot.visible_rows,
-        theme,
-    );
+    render_headers(painter, canvas_rect, doc, viewport, snapshot, theme);
 }
 
 pub(crate) fn render_timeline(
@@ -119,9 +105,14 @@ pub(crate) fn render_timeline(
             painter: &pane,
             ..canvas
         };
-        for &row in &snapshot.visible_rows {
+        for (index, &row) in snapshot.visible_rows.iter().enumerate() {
             let y = row.row_y_px + row.height_px;
-            panel.fill([0.0, row.row_y_px], [w, y], theme.row_color(row), 0);
+            panel.fill(
+                [0.0, row.row_y_px],
+                [w, y],
+                theme.row_color(row, index, &snapshot.interaction),
+                0,
+            );
             panel.line([0.0, y], [w, y], alpha(theme.border, 0.55), 1.0);
         }
     }
@@ -210,14 +201,6 @@ impl Canvas<'_> {
             FontId::proportional(12.0),
             color,
         );
-    }
-
-    fn stroke(self, points: impl IntoIterator<Item = [f32; 2]>, color: Color32, width: f32) {
-        let points: Vec<_> = points.into_iter().map(|point| self.point(point)).collect();
-        if points.len() >= 2 {
-            self.painter
-                .add(Shape::line(points, Stroke::new(width, color)));
-        }
     }
 
     fn ruler(self, viewport: &Viewport2D, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot) {
@@ -309,49 +292,57 @@ impl Canvas<'_> {
                 0,
             );
         }
-        for key in &snapshot.summary_keys {
+        let interaction = &snapshot.interaction;
+        let mut batch = Batch::new(self);
+        batch.reserve_diamonds(snapshot.dopesheet_keys.len() + snapshot.summary_keys.len());
+        for (index, key) in snapshot.summary_keys.iter().enumerate() {
             let points = diamond(self.point([key.x_px, key.row_y_px]), 4.0);
-            let color = if key.any_selected || key.all_selected {
+            let selection = interaction.summary_selection(index);
+            let color = if selection.is_some_and(|s| s.any_selected || s.all_selected) {
                 theme.playhead
             } else {
                 theme.muted_text
             };
-            self.painter.add(Shape::convex_polygon(
-                points.to_vec(),
-                if key.all_selected {
-                    color
-                } else {
-                    Color32::TRANSPARENT
-                },
-                Stroke::new(1.0_f32, color),
-            ));
-            if key.any_selected && !key.all_selected {
-                self.painter.add(Shape::convex_polygon(
-                    vec![points[0], points[2], points[3]],
-                    color,
-                    Stroke::NONE,
-                ));
-            }
+            let fill = if selection.is_some_and(|s| s.all_selected) {
+                color
+            } else {
+                if selection.is_some_and(|s| s.any_selected) {
+                    batch.polygon(&[points[0], points[2], points[3]], color);
+                }
+                Color32::TRANSPARENT
+            };
+            batch.path.clear();
+            batch.path.add_line_loop(&points);
+            batch.path.fill_and_stroke(
+                batch.feather,
+                fill,
+                &PathStroke::new(1.0, color),
+                &mut batch.mesh,
+            );
         }
-        for key in &snapshot.dopesheet_keys {
-            let color = if key.selected {
-                theme.playhead
-            } else if key.hovered {
+        let hovered = interaction.hovered.and_then(HoverTarget::key);
+        for (index, key) in snapshot.dopesheet_keys.iter().enumerate() {
+            let color = if hovered == Some((key.track_id, key.key_id)) {
                 theme.text
+            } else if interaction.is_dopesheet_key_selected(index) {
+                theme.playhead
             } else {
                 theme.curve(key.track_id.index())
             };
-            self.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
+            batch.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
             if key.has_dual_value {
-                self.line(
-                    [key.x_px, key.row_y_px - 2.0],
-                    [key.x_px, key.row_y_px + 2.0],
+                batch.stroke(
+                    [
+                        [key.x_px, key.row_y_px - 2.0],
+                        [key.x_px, key.row_y_px + 2.0],
+                    ],
                     theme.canvas,
                     1.0,
                 );
             }
         }
-        for clip in &snapshot.clips {
+        batch.flush();
+        for (index, clip) in snapshot.clips.iter().enumerate() {
             let rect = self.rect(
                 [clip.x0, clip.row_y + 3.0],
                 [clip.x1, clip.row_y + clip.height - 3.0],
@@ -359,10 +350,14 @@ impl Canvas<'_> {
             if !rect.is_positive() {
                 continue;
             }
-            let edge = if clip.selected {
-                theme.playhead
-            } else if clip.hovered {
+            let edge = if interaction.hovered
+                == Some(HoverTarget::ClipBody {
+                    track_id: clip.track_id,
+                    clip_id: clip.clip_id,
+                }) {
                 theme.text
+            } else if interaction.is_clip_selected(index) {
+                theme.playhead
             } else {
                 alpha(theme.clip, 0.82)
             };
@@ -378,6 +373,16 @@ impl Canvas<'_> {
             }
             self.clip_details(&clipped, doc, clip, snapshot, rect);
             self.outline(rect, edge, 4);
+            if let Some(HoverTarget::ClipEdge {
+                track_id,
+                clip_id,
+                is_end,
+            }) = interaction.hovered
+                && (track_id, clip_id) == (clip.track_id, clip.clip_id)
+            {
+                let x = if is_end { rect.right() } else { rect.left() };
+                clipped.vline(x, rect.y_range(), Stroke::new(4.0, theme.text));
+            }
         }
         for fade in &snapshot.crossfades {
             let top = fade.row_y + 3.0;
@@ -392,7 +397,7 @@ impl Canvas<'_> {
                 2,
             );
             for inverse in [false, true] {
-                self.stroke(
+                batch.stroke(
                     (0..=16).map(|step| {
                         let u = f64::from(step) / 16.0;
                         let weight = fade.weight_for_clip(fade.right_clip, u) as f32;
@@ -407,7 +412,11 @@ impl Canvas<'_> {
                 );
             }
         }
+        batch.flush();
         for (index, row) in snapshot.visible_rows.iter().enumerate() {
+            let Some(ranges) = snapshot.row_ranges(index) else {
+                continue;
+            };
             let markers = snapshot.row_markers(index);
             if markers.is_empty() {
                 continue;
@@ -423,8 +432,15 @@ impl Canvas<'_> {
                 painter: &painter,
                 ..self
             };
-            for marker in markers {
-                let color = if marker.selected {
+            let mut flags = Batch::new(row_canvas);
+            for (marker_index, marker) in ranges.markers.zip(markers) {
+                let color = if interaction.hovered
+                    == Some(HoverTarget::Marker {
+                        track_id: marker.track_id,
+                        marker_id: marker.marker_id,
+                    }) {
+                    theme.text
+                } else if interaction.is_marker_selected(marker_index) {
                     theme.playhead
                 } else {
                     theme.marker
@@ -442,15 +458,16 @@ impl Canvas<'_> {
                 }
                 row_canvas.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
                 let flag = 6.0_f32.min(bottom - top);
-                painter.add(Shape::convex_polygon(
-                    vec![
-                        self.point([marker.x0, top]),
-                        self.point([marker.x0 + flag, top]),
-                        self.point([marker.x0, top + flag]),
-                    ],
-                    color,
-                    Stroke::NONE,
-                ));
+                if flag > 0.0 {
+                    flags.polygon(
+                        &[
+                            self.point([marker.x0, top]),
+                            self.point([marker.x0 + flag, top]),
+                            self.point([marker.x0, top + flag]),
+                        ],
+                        color,
+                    );
+                }
                 if let Some(data) = doc.marker(marker.marker_id) {
                     painter.text(
                         self.point([marker.x0 + 10.0, center]),
@@ -461,6 +478,7 @@ impl Canvas<'_> {
                     );
                 }
             }
+            flags.flush();
         }
     }
 
@@ -543,40 +561,48 @@ impl Canvas<'_> {
     }
 
     pub(crate) fn curves(self, snapshot: &TimelineViewSnapshot) {
+        let mut batch = Batch::new(self);
+        if !snapshot.m4_spans.is_empty() {
+            batch.mesh.reserve_vertices(snapshot.m4_spans.len() * 4);
+            batch.mesh.reserve_triangles(snapshot.m4_spans.len() * 2);
+            for index in 0..snapshot.curve_count() {
+                let Some(curve) = snapshot.curve_ranges(index) else {
+                    continue;
+                };
+                let opacity = if curve.m4_strips.is_empty() {
+                    0.82
+                } else {
+                    0.32
+                };
+                let color = alpha(self.theme.curve(curve.track_id.index()), opacity);
+                for span in snapshot.m4_spans_for(index) {
+                    // A constant run still needs one physical pixel of coverage.
+                    let pad = ((batch.feather - (span.max_y - span.min_y)) * 0.5).max(0.0);
+                    let rect = self.rect([span.x0, span.min_y - pad], [span.x1, span.max_y + pad]);
+                    batch.mesh.add_colored_rect(rect, color);
+                }
+            }
+        }
         for strip in &snapshot.m4_strips {
             if let Some(points) = snapshot
                 .m4_points
                 .get(strip.point_start..strip.point_start.saturating_add(strip.point_len))
             {
-                self.stroke(
+                batch.stroke(
                     points.iter().copied(),
                     alpha(self.theme.curve(strip.color_token), 0.82),
                     1.15,
                 );
             }
         }
-        for segment in &snapshot.curve_segments {
-            let (token, selected) = match *segment {
-                VisibleCurveSegment::CubicBezier {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Line {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Step {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Polyline {
-                    color_token,
-                    selected,
-                    ..
-                } => (color_token, selected),
+        batch.flush();
+        for (index, segment) in snapshot.curve_segments.iter().enumerate() {
+            let selected = snapshot.interaction.is_curve_segment_selected(index);
+            let token = match *segment {
+                VisibleCurveSegment::CubicBezier { color_token, .. }
+                | VisibleCurveSegment::Line { color_token, .. }
+                | VisibleCurveSegment::Step { color_token, .. }
+                | VisibleCurveSegment::Polyline { color_token, .. } => color_token,
             };
             let color = self.theme.curve(token);
             let width = if selected { 2.6 } else { 1.8 };
@@ -589,9 +615,9 @@ impl Canvas<'_> {
                         Stroke::new(width, color),
                     ));
                 }
-                VisibleCurveSegment::Line { p0, p1, .. } => self.line(p0, p1, color, width),
+                VisibleCurveSegment::Line { p0, p1, .. } => batch.stroke([p0, p1], color, width),
                 VisibleCurveSegment::Step { p0, p1, p2, .. } => {
-                    self.stroke([p0, p1, p2], color, width);
+                    batch.stroke([p0, p1, p2], color, width);
                 }
                 VisibleCurveSegment::Polyline {
                     point_start,
@@ -602,16 +628,26 @@ impl Canvas<'_> {
                         .polyline_points
                         .get(point_start..point_start.saturating_add(point_len))
                     {
-                        self.stroke(points.iter().copied(), color, width);
+                        batch.stroke(points.iter().copied(), color, width);
                     }
                 }
             }
         }
+        batch.flush();
     }
 
     fn graph_controls(self, snapshot: &TimelineViewSnapshot) {
-        for handle in &snapshot.tangent_handles {
-            let color = if handle.selected {
+        let interaction = &snapshot.interaction;
+        for handle in &interaction.tangent_handles {
+            let hovered = interaction.hovered
+                == Some(HoverTarget::TangentHandle {
+                    track_id: handle.track_id,
+                    key_id: handle.key_id,
+                    side: handle.side,
+                });
+            let color = if hovered {
+                self.theme.snap
+            } else if handle.selected {
                 self.theme.playhead
             } else {
                 self.theme.text
@@ -619,45 +655,35 @@ impl Canvas<'_> {
             self.line(handle.knot_px, handle.handle_px, alpha(color, 0.69), 1.0);
             self.painter.circle(
                 self.point(handle.handle_px),
-                4.0,
+                if hovered { 5.0 } else { 4.0 },
                 self.theme.canvas,
                 Stroke::new(1.0_f32, color),
             );
         }
-        for key in &snapshot.graph_keys {
-            let color = if key.selected {
-                self.theme.playhead
-            } else if key.hovered {
+        let mut batch = Batch::new(self);
+        batch
+            .reserve_diamonds(2 * (snapshot.graph_keys.len() + interaction.dense_graph_keys.len()));
+        let hovered = interaction.hovered.and_then(HoverTarget::key);
+        let keys = snapshot
+            .graph_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key, interaction.is_graph_key_selected(i)));
+        // M4 controls only contain selected keys and the current hover target.
+        for (key, selected) in
+            keys.chain(interaction.dense_graph_keys.iter().map(|key| (key, true)))
+        {
+            let color = if hovered == Some((key.track_id, key.key_id)) {
                 self.theme.text
+            } else if selected {
+                self.theme.playhead
             } else {
                 self.theme.curve(key.track_id.index())
             };
-            self.key(key.position_px, key.interpolation, self.theme.canvas, 5.0);
-            self.key(key.position_px, key.interpolation, color, 3.5);
+            batch.key(key.position_px, key.interpolation, self.theme.canvas, 5.0);
+            batch.key(key.position_px, key.interpolation, color, 3.5);
         }
-    }
-
-    fn key(self, point: [f32; 2], interpolation: Interpolation, color: Color32, radius: f32) {
-        let center = self.point(point);
-        match interpolation {
-            Interpolation::Constant => {
-                self.painter.rect_filled(
-                    Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
-                    1,
-                    color,
-                );
-            }
-            Interpolation::Easing(_) => {
-                self.painter.circle_filled(center, radius, color);
-            }
-            _ => {
-                self.painter.add(Shape::convex_polygon(
-                    diamond(center, radius).to_vec(),
-                    color,
-                    Stroke::NONE,
-                ));
-            }
-        }
+        batch.flush();
     }
 
     fn axis_grid(self, w: f32, axis: dopesheet::view::ValueAxis) {
@@ -894,6 +920,78 @@ impl Canvas<'_> {
     }
 }
 
+// egui owns submitted meshes. Keep the tessellation scratch for every primitive
+// in a layer, including paths following a flush to a different paint order.
+struct Batch<'a> {
+    canvas: Canvas<'a>,
+    mesh: Mesh,
+    path: Path,
+    points: Vec<Pos2>,
+    feather: f32,
+}
+
+impl<'a> Batch<'a> {
+    fn new(canvas: Canvas<'a>) -> Self {
+        Self {
+            canvas,
+            mesh: Mesh::default(),
+            path: Path::default(),
+            points: Vec::new(),
+            feather: canvas.painter.pixels_per_point().recip(),
+        }
+    }
+
+    fn reserve_diamonds(&mut self, count: usize) {
+        // Four corners with inner and outer vertices for egui's antialiasing.
+        if count > 0 {
+            self.mesh.reserve_vertices(count * 8);
+            // The tessellator reserves twelve triangles before emitting ten.
+            self.mesh.reserve_triangles(count * 10 + 2);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.mesh.is_empty() {
+            self.canvas.painter.add(std::mem::take(&mut self.mesh));
+        }
+    }
+
+    fn stroke(&mut self, points: impl IntoIterator<Item = [f32; 2]>, color: Color32, width: f32) {
+        self.points.clear();
+        self.points
+            .extend(points.into_iter().map(|p| self.canvas.point(p)));
+        self.points.dedup();
+        if self.points.len() >= 2 {
+            self.path.clear();
+            self.path.add_open_points(&self.points);
+            self.path
+                .stroke_open(self.feather, &PathStroke::new(width, color), &mut self.mesh);
+        }
+    }
+
+    fn polygon(&mut self, points: &[Pos2], color: Color32) {
+        self.path.clear();
+        self.path.add_line_loop(points);
+        self.path.fill(self.feather, color, &mut self.mesh);
+    }
+
+    fn key(&mut self, point: [f32; 2], interpolation: Interpolation, color: Color32, radius: f32) {
+        let center = self.canvas.point(point);
+        match interpolation {
+            Interpolation::Constant => self.mesh.add_colored_rect(
+                Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+                color,
+            ),
+            Interpolation::Easing(_) => {
+                self.path.clear();
+                self.path.add_circle(center, radius);
+                self.path.fill(self.feather, color, &mut self.mesh);
+            }
+            _ => self.polygon(&diamond(center, radius), color),
+        }
+    }
+}
+
 fn diamond(center: Pos2, radius: f32) -> [Pos2; 4] {
     [
         center + vec2(0.0, -radius),
@@ -967,7 +1065,7 @@ pub(crate) fn render_headers(
     canvas: Rect,
     doc: &TimelineDoc,
     viewport: &Viewport2D,
-    rows: &[VisibleTrackRow],
+    snapshot: &TimelineViewSnapshot,
     theme: &TimelineTheme,
 ) {
     let header = header_rect(canvas, viewport);
@@ -1022,12 +1120,16 @@ pub(crate) fn render_headers(
             rows_painter.rect_filled(rect.shrink(1.0), 6, fill);
         }
     };
-    for &row in rows {
+    for (index, &row) in snapshot.visible_rows.iter().enumerate() {
         let Some(entry) = doc.track(row.track_id) else {
             continue;
         };
         let layout = header_row_layout(header, row);
-        rows_painter.rect_filled(layout.row, 0, theme.row_color(row));
+        rows_painter.rect_filled(
+            layout.row,
+            0,
+            theme.row_color(row, index, &snapshot.interaction),
+        );
         rows_painter.line_segment(
             [layout.row.left_bottom(), layout.row.right_bottom()],
             Stroke::new(1.0_f32, alpha(theme.border, 0.55)),
@@ -1050,10 +1152,9 @@ pub(crate) fn render_headers(
                     p + vec2(4.0, -2.0),
                 ]
             };
-            rows_painter.add(Shape::line(
-                points.to_vec(),
-                Stroke::new(1.5_f32, theme.muted_text),
-            ));
+            for [a, b] in points.array_windows() {
+                rows_painter.line_segment([*a, *b], Stroke::new(1.5_f32, theme.muted_text));
+            }
         }
         let name_painter = rows_painter.with_clip_rect(layout.name);
         name_painter.rect_filled(
@@ -1139,4 +1240,33 @@ pub(crate) fn render_headers(
         [header.right_top(), header.right_bottom()],
         Stroke::new(1.0_f32, theme.border),
     );
+}
+
+#[test]
+fn warmed_batch_tessellates_diamonds_and_strokes_without_per_primitive_allocations() {
+    let theme = TimelineTheme::default();
+    let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        let mut batch = Batch::new(Canvas {
+            painter: ui.painter(),
+            origin: Pos2::ZERO,
+            theme: &theme,
+        });
+        let mut draw = || {
+            batch.mesh.indices.clear();
+            batch.mesh.vertices.clear();
+            for i in 0..128 {
+                let x = i as f32 * 10.;
+                batch.key([x, 20.], Interpolation::Linear, theme.text, 4.);
+                batch.stroke(
+                    [[x, 40.], [x + 5., 40.], [x + 5., 60.]],
+                    theme.playhead,
+                    1.8,
+                );
+            }
+            assert!(batch.mesh.is_valid() && !batch.mesh.is_empty());
+        };
+        draw();
+        assert_eq!(allocation_counter::measure(draw).bytes_total, 0);
+    });
+    output.textures_delta.clear();
 }
