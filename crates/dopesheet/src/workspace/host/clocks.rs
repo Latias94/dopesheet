@@ -1,0 +1,176 @@
+use super::{
+    EvalInterval, MISSING_PANE, MultiViewHost, PlaybackController, Result, SessionId, TickReal, Vec,
+};
+use crate::{
+    BoundsScope, ClockBinding, PanePlaybackInterval, SeekCause, TickRange, TimeBounds,
+    TransportRevisions,
+};
+
+#[derive(Debug)]
+pub(super) struct GroupClock {
+    playback: PlaybackController,
+    interval: EvalInterval,
+    members: usize,
+}
+
+impl MultiViewHost {
+    pub fn clock_binding(&self, id: SessionId) -> Result<ClockBinding> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.clock)
+    }
+
+    /// The first member seeds a group's clock. Later members adopt its current state.
+    pub fn set_clock_binding(&mut self, id: SessionId, binding: ClockBinding) -> Result<()> {
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        if pane.clock == binding {
+            return Ok(());
+        }
+        if let ClockBinding::Group(group) = pane.clock {
+            let old = self.clocks.get_mut(&group).expect("registered clock");
+            old.members -= 1;
+            if old.members == 0 {
+                self.clocks.remove(&group);
+            }
+        }
+        let playback = pane.session.playback_mut();
+        match binding {
+            ClockBinding::Shared => playback.adopt_state_preserving_revisions(&self.playback),
+            ClockBinding::Group(group) => {
+                let clock = self.clocks.entry(group).or_insert(GroupClock {
+                    playback: *playback,
+                    interval: EvalInterval::default(),
+                    members: 0,
+                });
+                clock.members += 1;
+                playback.adopt_state_preserving_revisions(&clock.playback);
+            }
+            ClockBinding::Independent | ClockBinding::External => {}
+        }
+        pane.clock = binding;
+        pane.last_interval = None;
+        Ok(())
+    }
+    pub(super) fn reset_clocks(&mut self) {
+        self.playback.reset_for_reload();
+        for clock in self.clocks.values_mut() {
+            clock.playback.reset_for_reload();
+        }
+    }
+    pub const fn playback(&self) -> PlaybackController {
+        self.playback
+    }
+    pub fn set_playback(&mut self, playback: PlaybackController) {
+        self.playback.adopt_state_preserving_revisions(&playback);
+        self.propagate_clock(ClockBinding::Shared, &playback);
+    }
+    fn propagate_clock(&mut self, binding: ClockBinding, playback: &PlaybackController) {
+        for pane in self.panes.values_mut().filter(|p| p.clock == binding) {
+            pane.session
+                .playback_mut()
+                .adopt_state_preserving_revisions(playback);
+        }
+    }
+    pub(super) fn mirror_shared_playback(&mut self, id: SessionId) {
+        let pane = &self.panes[&id];
+        let playback = *pane.session.playback();
+        let binding = pane.clock;
+        let clock = match binding {
+            ClockBinding::Shared => &mut self.playback,
+            ClockBinding::Group(group) => {
+                &mut self
+                    .clocks
+                    .get_mut(&group)
+                    .expect("registered clock")
+                    .playback
+            }
+            _ => return,
+        };
+        let before = clock.revisions();
+        clock.adopt_state_preserving_revisions(&playback);
+        if clock.revisions() != before {
+            self.propagate_clock(binding, &playback);
+        }
+    }
+    pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
+        self.step_clocks(dt_secs, |_| {})
+    }
+    /// Clear and refill `out` in session order. External panes contribute no interval.
+    /// Return the shared traversal when it advanced, otherwise the first moving pane.
+    pub fn step_playback_into(
+        &mut self,
+        dt_secs: f64,
+        out: &mut Vec<PanePlaybackInterval>,
+    ) -> Result<EvalInterval> {
+        out.clear();
+        self.step_clocks(dt_secs, |entry| out.push(entry))
+    }
+    fn step_clocks(
+        &mut self,
+        dt_secs: f64,
+        mut emit: impl FnMut(PanePlaybackInterval),
+    ) -> Result<EvalInterval> {
+        let rate = self.doc.timebase().ticks_per_second;
+        let shared = self.playback.step_seconds(dt_secs, rate)?;
+        for group in self.clocks.values_mut() {
+            group.interval = group.playback.step_seconds(dt_secs, rate)?;
+        }
+        let mut result = shared;
+        for (&session_id, pane) in &mut self.panes {
+            let playback = pane.session.playback_mut();
+            let interval = match pane.clock {
+                ClockBinding::Shared => {
+                    playback.adopt_state_preserving_revisions(&self.playback);
+                    shared
+                }
+                ClockBinding::Group(id) => {
+                    let clock = &self.clocks[&id];
+                    playback.adopt_state_preserving_revisions(&clock.playback);
+                    clock.interval
+                }
+                ClockBinding::Independent => playback.step_seconds(dt_secs, rate)?,
+                ClockBinding::External => {
+                    pane.last_interval = None;
+                    continue;
+                }
+            };
+            if result.delta == TickReal::ZERO && interval.delta != TickReal::ZERO {
+                result = interval;
+            }
+            pane.link_state.observe_clock(playback.playhead());
+            pane.last_interval = Some(interval);
+            emit(PanePlaybackInterval {
+                session_id,
+                interval,
+            });
+        }
+        Ok(result)
+    }
+    pub fn playhead_seek_revision(&self, id: SessionId) -> Result<u64> {
+        Ok(self.transport_revisions(id)?.seek)
+    }
+    pub fn transport_revisions(&self, id: SessionId) -> Result<TransportRevisions> {
+        Ok(self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .transport_revisions())
+    }
+    pub fn last_seek_cause(&self, id: SessionId) -> Result<Option<SeekCause>> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.last_seek_cause())
+    }
+    pub fn work_range(&self, id: SessionId) -> Result<Option<TickRange>> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.work_range())
+    }
+    pub fn set_work_range(&mut self, id: SessionId, range: Option<TickRange>) -> Result<()> {
+        self.pane_mut(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .set_work_range(range);
+        Ok(())
+    }
+    pub fn time_bounds(&self, id: SessionId, scope: BoundsScope) -> Result<Option<TimeBounds>> {
+        self.pane(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .time_bounds(&self.doc, scope)
+    }
+}

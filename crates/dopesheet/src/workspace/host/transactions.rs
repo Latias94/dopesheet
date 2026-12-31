@@ -1,0 +1,390 @@
+//! A host owns one outstanding approval. Edits retain their original representation
+//! until publication, including sparse staged restores and structural split maps.
+use super::{
+    ApplyReceipt, CoalesceKey, CommitKind, CommitSummary, CoreError, EditCapabilities as Caps,
+    EditDelta, GestureCancellation, HistoryCommand, HistoryJumpStamp, MISSING_PANE, MultiViewHost,
+    ReadView, Result, SessionId, String,
+};
+use crate::{
+    EditPlan, HistoryLimits, PreparedEdit, PreviewStamp, PublicationStamp, TimelineUndoRecord,
+    transaction::AppliedDelta,
+};
+use crate::{Tick, model::preview::KeyCollisionPolicy};
+use alloc::boxed::Box;
+
+/// Select automatic publication or one outstanding approval at a time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CommitPolicy {
+    #[default]
+    Immediate,
+    External,
+}
+
+/// Store restores in the host stack or transfer them to the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryPolicy {
+    Internal(HistoryLimits),
+    External,
+}
+impl Default for HistoryPolicy {
+    fn default() -> Self {
+        Self::Internal(HistoryLimits::default())
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitDecision {
+    Accept,
+    Reject,
+}
+
+/// Result of a publication. An external inverse can be consumed exactly once.
+#[derive(Debug)]
+pub struct PublishedTransaction {
+    pub receipt: ApplyReceipt,
+    pub summary: CommitSummary,
+    pub undo: Option<TimelineUndoRecord>,
+}
+
+#[derive(Debug)]
+pub(super) enum Payload {
+    Prepared(Box<PreparedEdit>),
+    Plan(EditPlan),
+    Delta(EditDelta),
+    Paste {
+        delta: EditDelta,
+        at_tick: Tick,
+        collision_policy: KeyCollisionPolicy,
+    },
+    History(HistoryCommand, HistoryJumpStamp, usize),
+}
+
+/// Read-only proposal bound to a publication and, for live edits, a preview sequence.
+#[derive(Debug)]
+pub struct PendingTransaction {
+    origin: Option<SessionId>,
+    base: PublicationStamp,
+    kind: CommitKind,
+    label: String,
+    required: Caps,
+    coalesce: Option<CoalesceKey>,
+    payload: Payload,
+}
+impl PendingTransaction {
+    pub fn origin(&self) -> Option<SessionId> {
+        self.origin
+    }
+    pub fn base_stamp(&self) -> PublicationStamp {
+        self.base
+    }
+    pub fn kind(&self) -> CommitKind {
+        self.kind
+    }
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn required_capabilities(&self) -> Caps {
+        self.required
+    }
+    pub fn coalesce(&self) -> Option<CoalesceKey> {
+        self.coalesce
+    }
+    pub fn delta(&self) -> Option<&EditDelta> {
+        match &self.payload {
+            Payload::Prepared(e) => Some(e.delta()),
+            Payload::Plan(p) => Some(&p.delta),
+            Payload::Delta(d) | Payload::Paste { delta: d, .. } => Some(d),
+            Payload::History(..) => None,
+        }
+    }
+    pub fn edit_plan(&self) -> Option<&EditPlan> {
+        if let Payload::Plan(p) = &self.payload {
+            Some(p)
+        } else {
+            None
+        }
+    }
+    pub fn history_command(&self) -> Option<HistoryCommand> {
+        if let Payload::History(c, ..) = self.payload {
+            Some(c)
+        } else {
+            None
+        }
+    }
+    pub fn preview_stamp(&self) -> Option<PreviewStamp> {
+        if let Payload::Prepared(e) = &self.payload {
+            e.preview_stamp()
+        } else {
+            None
+        }
+    }
+    pub(super) fn matches_paste(
+        &self,
+        id: SessionId,
+        tick: Tick,
+        policy: KeyCollisionPolicy,
+    ) -> bool {
+        self.origin == Some(id)
+            && matches!(
+                self.payload,
+                Payload::Paste { at_tick, collision_policy, .. }
+                    if at_tick == tick && collision_policy == policy
+            )
+    }
+    fn validate(&self, host: &MultiViewHost) -> Result<()> {
+        self.base.validate(host.doc.publication_stamp())?;
+        if let Some(id) = self.origin {
+            host.require_capabilities(id, self.required)?;
+            if let Some(stamp) = self.preview_stamp()
+                && (host.panes[&id].session.read_view() != ReadView::Preview(stamp.lease)
+                    || host.doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq)))
+            {
+                return Err(CoreError::EditRejected("stale preview"));
+            }
+        }
+        if let Some(plan) = self.edit_plan() {
+            host.doc.validate_stamp(plan.stamp)?;
+        }
+        if let Some(delta) = self.delta() {
+            host.doc.validate_stamp(delta.stamp)?;
+        }
+        if let Payload::History(_, stamp, _) = self.payload
+            && host.history.jump_stamp() != Some(stamp)
+        {
+            return Err(CoreError::EditRejected("stale history positions"));
+        }
+        Ok(())
+    }
+}
+
+impl MultiViewHost {
+    pub const fn commit_policy(&self) -> CommitPolicy {
+        self.commit_policy
+    }
+    pub fn set_commit_policy(&mut self, policy: CommitPolicy) {
+        self.commit_policy = policy;
+    }
+    pub const fn history_policy(&self) -> HistoryPolicy {
+        self.history_policy
+    }
+    /// Start a new internal chain at this head or detach it and release its storage.
+    /// Use `set_history_limits` to adjust a live chain without resetting it.
+    pub fn set_history_policy(&mut self, policy: HistoryPolicy) {
+        self.history_policy = policy;
+        self.bind_history();
+    }
+    fn bind_history(&mut self) {
+        match self.history_policy {
+            HistoryPolicy::Internal(limits) => {
+                self.history.reset_to_document(&self.doc);
+                self.history.set_limits(limits);
+            }
+            HistoryPolicy::External => self.history.clear_and_release(),
+        }
+    }
+    pub(super) fn reset_history(&mut self) {
+        self.expected_head = self.doc.stamp();
+        self.last_undo = None;
+        self.bind_history();
+    }
+    /// Drain the inverse from a receipt-only immediate API. Direct publications
+    /// transfer their inverse in the returned transaction instead.
+    pub fn take_last_undo_record(&mut self) -> Option<TimelineUndoRecord> {
+        self.last_undo.take()
+    }
+    pub fn pending_transaction(&self) -> Option<&PendingTransaction> {
+        self.pending.as_ref()
+    }
+    pub(super) fn ensure_available(&self) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(CoreError::EditRejected("transaction awaiting approval"));
+        }
+        Ok(())
+    }
+    // Core exposes the authorization predicate. Recover its minimal mask without
+    // duplicating op-specific rules for mixed key, tangent and structural edits.
+    fn delta_capabilities(&self, delta: &EditDelta) -> Caps {
+        let mut required = Caps::empty();
+        let mut remaining = Caps::full().bits();
+        while remaining != 0 {
+            let flag = 1 << remaining.trailing_zeros();
+            remaining &= !flag;
+            let without = Caps::from_bits(Caps::full().bits() ^ flag).expect("known capability");
+            if !without.allows_delta(&self.doc, delta) {
+                required |= Caps::from_bits(flag).expect("known capability");
+            }
+        }
+        required
+    }
+    pub(super) fn stage(
+        &mut self,
+        origin: Option<SessionId>,
+        payload: Payload,
+        kind: CommitKind,
+        label: &str,
+        required: Caps,
+        coalesce: Option<CoalesceKey>,
+    ) -> Result<()> {
+        self.ensure_available()?;
+        self.reconcile_external_doc_edit()?;
+        let mut tx = PendingTransaction {
+            origin,
+            base: self.doc.publication_stamp(),
+            kind,
+            label: label.into(),
+            required,
+            coalesce,
+            payload,
+        };
+        if let Some(delta) = tx.delta()
+            && !required.allows_delta(&self.doc, delta)
+        {
+            tx.required |= self.delta_capabilities(delta);
+        }
+        tx.validate(self)?;
+        if tx.delta().is_none_or(|delta| !delta.forward_ops.is_empty()) {
+            self.pending = Some(tx);
+        }
+        Ok(())
+    }
+    pub(super) fn route_pending(&mut self) -> Result<Option<ApplyReceipt>> {
+        if self.commit_policy == CommitPolicy::External {
+            return Ok(None);
+        }
+        let Some(tx) = self.accept_pending()? else {
+            return Ok(None);
+        };
+        self.last_undo = tx.undo;
+        Ok(Some(tx.receipt))
+    }
+    /// Drop only the gesture that owns this proposal. A subsequent lease can
+    /// belong to the same pane, so a session ID alone is insufficient.
+    pub fn reject_pending(&mut self) -> Result<GestureCancellation> {
+        let Some(tx) = self.pending.take() else {
+            return Ok(GestureCancellation::default());
+        };
+        if let (Some(id), Some(stamp)) = (tx.origin, tx.preview_stamp())
+            && let Some(pane) = self.panes.get_mut(&id)
+            && pane.session.read_view() == ReadView::Preview(stamp.lease)
+            && self.doc.instance_id() == tx.base.document.instance_id
+        {
+            let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
+            self.observe_preview();
+            return Ok(cancelled);
+        }
+        Ok(GestureCancellation::default())
+    }
+    /// Validation failures leave the transaction available for inspection or rejection.
+    pub fn accept_pending(&mut self) -> Result<Option<PublishedTransaction>> {
+        let Some(tx) = &self.pending else {
+            return Ok(None);
+        };
+        tx.validate(self)?;
+        let PendingTransaction {
+            origin,
+            kind,
+            label,
+            coalesce,
+            payload,
+            ..
+        } = self.pending.take().expect("validated pending transaction");
+        let applied = match payload {
+            Payload::Prepared(edit) => self.doc.publish_prepared(*edit)?,
+            Payload::Delta(delta) | Payload::Paste { delta, .. } => self.doc.apply_owned(delta)?,
+            Payload::Plan(plan) => self.doc.apply_owned(plan.delta)?,
+            Payload::History(_, stamp, position) => {
+                let mut receipts = self
+                    .history
+                    .jump_to_stamped(&mut self.doc, stamp, position)?;
+                self.broadcast(None, &receipts)?;
+                return Ok(receipts
+                    .pop()
+                    .map(|receipt| self.history_publication(kind, label, receipt, None)));
+            }
+        };
+        applied
+            .into_inner()
+            .map(|edit| self.publish_applied(origin, edit, kind, &label, coalesce))
+            .transpose()
+    }
+    fn publish_applied(
+        &mut self,
+        origin: Option<SessionId>,
+        edit: AppliedDelta,
+        kind: CommitKind,
+        label: &str,
+        coalesce: Option<CoalesceKey>,
+    ) -> Result<PublishedTransaction> {
+        let summary = CommitSummary::from_delta(kind, label, edit.delta(), &edit.receipt);
+        let (receipt, undo) = match self.history_policy {
+            HistoryPolicy::External => {
+                let (receipt, record) = edit.into_undo_record(kind, label);
+                (receipt, Some(record))
+            }
+            HistoryPolicy::Internal(_) => {
+                let receipt = edit.receipt.clone();
+                self.history.record_coalesced(edit, label, coalesce)?;
+                (receipt, None)
+            }
+        };
+        self.broadcast(origin, core::slice::from_ref(&receipt))?;
+        self.last_commit = Some(summary.clone());
+        Ok(PublishedTransaction {
+            receipt,
+            summary,
+            undo,
+        })
+    }
+    fn history_publication(
+        &mut self,
+        kind: CommitKind,
+        label: String,
+        receipt: ApplyReceipt,
+        undo: Option<TimelineUndoRecord>,
+    ) -> PublishedTransaction {
+        let summary = CommitSummary::from_history(kind, label, &receipt);
+        self.last_commit = Some(summary.clone());
+        PublishedTransaction {
+            receipt,
+            summary,
+            undo,
+        }
+    }
+    /// Publish an already approved host edit, bypassing the input approval policy.
+    pub fn apply_external_delta(
+        &mut self,
+        origin: Option<SessionId>,
+        delta: &EditDelta,
+        kind: CommitKind,
+        label: &str,
+    ) -> Result<Option<PublishedTransaction>> {
+        self.doc.validate_stamp(delta.stamp)?;
+        if let Some(id) = origin {
+            let session = self.pane(id).ok_or(MISSING_PANE)?.session();
+            if !session.edit_capabilities().allows_delta(&self.doc, delta) {
+                return Err(CoreError::EditRejected("missing edit capability"));
+            }
+        }
+        self.reconcile_external_doc_edit()?;
+        let applied = super::apply_delta(&mut self.doc, delta)?;
+        applied
+            .into_inner()
+            .map(|edit| self.publish_applied(origin, edit, kind, label, None))
+            .transpose()
+    }
+    /// Swap a sparse restore for the next inverse, retaining all peer projection caches.
+    pub fn replay_undo(&mut self, record: TimelineUndoRecord) -> Result<PublishedTransaction> {
+        self.reconcile_external_doc_edit()?;
+        let kind = if record.is_redo() {
+            CommitKind::Redo
+        } else {
+            CommitKind::Undo
+        };
+        // Core validates the logical restore head, including after undoing a later record.
+        let (receipt, inverse) = record.replay(&mut self.doc)?;
+        if matches!(self.history_policy, HistoryPolicy::Internal(_)) {
+            self.history.reset_to_document(&self.doc);
+        }
+        self.broadcast(None, core::slice::from_ref(&receipt))?;
+        Ok(self.history_publication(kind, inverse.label().into(), receipt, Some(inverse)))
+    }
+}

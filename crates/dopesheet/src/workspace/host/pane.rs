@@ -9,6 +9,7 @@ pub struct TimelinePaneView {
     pub(super) session: TimelineSession,
     pub(super) snapshot: TimelineViewSnapshot,
     pub(super) consumed_publish_rev: u64,
+    pub(super) clock: crate::ClockBinding,
     pub(super) links: Option<(LinkGroupId, PaneLinkPolicy)>,
     pub(super) last_link: Option<(SessionId, u64)>,
     pub(super) link_state: LinkState,
@@ -71,6 +72,8 @@ impl TimelinePaneView {
         viewport.ruler_mode = viewport.ruler_mode.resolve_for_timebase(doc.timebase());
         viewport.validate_for_projection()?;
         let mut new = TimelineSession::new(id, viewport);
+        *new.playback_mut() = *old.playback();
+        new.playback_mut().reset_for_reload();
         new.apply_preferences(doc, old.preferences())?;
         new.sync_document(doc)?;
         new.reconcile_viewport(doc)?;

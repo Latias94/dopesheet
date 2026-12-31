@@ -31,6 +31,12 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
 
+mod clocks;
+mod transactions;
+pub use transactions::{
+    CommitDecision, CommitPolicy, HistoryPolicy, PendingTransaction, PublishedTransaction,
+};
+pub use view::SnapshotUpdate;
 mod edit;
 mod input;
 mod links;
@@ -48,6 +54,12 @@ pub use pane::TimelinePaneView;
 pub struct MultiViewHost {
     doc: TimelineDoc,
     history: HistoryStack,
+    history_policy: HistoryPolicy,
+    commit_policy: CommitPolicy,
+    expected_head: DocumentStamp,
+    pending: Option<PendingTransaction>,
+    last_undo: Option<crate::TimelineUndoRecord>,
+    clocks: BTreeMap<crate::ClockGroupId, clocks::GroupClock>,
     expected_preview: Option<(LeaseId, u64)>,
     clipboard: Option<KeyClipboard>,
     last_commit: Option<CommitSummary>,
@@ -78,6 +90,12 @@ impl MultiViewHost {
         let mut history = HistoryStack::default();
         history.reset_to_document(&doc);
         Self {
+            expected_head: doc.stamp(),
+            history_policy: HistoryPolicy::default(),
+            commit_policy: CommitPolicy::default(),
+            pending: None,
+            last_undo: None,
+            clocks: BTreeMap::new(),
             doc,
             history,
             last_commit: None,
@@ -95,12 +113,12 @@ impl MultiViewHost {
     pub fn reload_doc(&mut self, mut doc: TimelineDoc) -> Result<()> {
         prepare(&mut doc)?;
         Self::replace_sessions(&mut self.panes, &mut doc)?;
-        self.playback = PlaybackController::default();
+        self.reset_clocks();
         self.doc = doc;
         self.expected_preview = None;
         self.last_commit = None;
         self.publications.clear();
-        self.history.reset_to_document(&self.doc);
+        self.reset_history();
         Ok(())
     }
 
@@ -147,6 +165,9 @@ impl MultiViewHost {
 
     pub fn set_history_limits(&mut self, limits: crate::HistoryLimits) {
         self.history.set_limits(limits);
+        if matches!(self.history_policy, HistoryPolicy::Internal(_)) {
+            self.history_policy = HistoryPolicy::Internal(limits);
+        }
     }
 
     pub fn pane_ids(&self) -> impl ExactSizeIterator<Item = SessionId> + '_ {
@@ -199,7 +220,9 @@ impl MultiViewHost {
         let mut session = TimelineSession::new(id, viewport);
         session.set_interaction_profile(profile);
         session.follow_active_preview = true;
-        session.playback = self.playback;
+        session
+            .playback_mut()
+            .adopt_state_preserving_revisions(&self.playback);
         session.sync_document(&mut self.doc)?;
         self.panes.insert(
             id,
@@ -207,6 +230,7 @@ impl MultiViewHost {
                 session,
                 snapshot: TimelineViewSnapshot::default(),
                 consumed_publish_rev: self.doc.publish_rev(),
+                clock: crate::ClockBinding::Shared,
                 links: None,
                 last_link: None,
                 link_state: LinkState::default(),
@@ -222,14 +246,13 @@ impl MultiViewHost {
         }
         self.cancel_gesture(id)?;
 
+        self.set_clock_binding(id, crate::ClockBinding::Independent)?;
         self.panes.remove(&id);
         Ok(true)
     }
 
     fn instance_replaced(&self) -> bool {
-        self.history
-            .current_head()
-            .is_some_and(|head| head.instance_id != self.doc.instance_id())
+        self.expected_head.instance_id != self.doc.instance_id()
     }
 
     fn observe_preview(&mut self) {
@@ -238,7 +261,7 @@ impl MultiViewHost {
 
     /// Discard untracked previews without disconnecting an otherwise current history.
     pub fn reconcile_external_doc_edit(&mut self) -> Result<()> {
-        let disconnected = !self.history.is_current(&self.doc);
+        let disconnected = self.expected_head != self.doc.stamp();
         let preview_changed = self.expected_preview != self.doc.active_preview_stamp();
         if !disconnected && !preview_changed {
             return Ok(());
@@ -248,7 +271,7 @@ impl MultiViewHost {
         }
         if self.instance_replaced() {
             Self::replace_sessions(&mut self.panes, &mut self.doc)?;
-            self.playback = PlaybackController::default();
+            self.reset_clocks();
         } else {
             let mut restored = Vec::new();
             for (&id, pane) in &mut self.panes {
@@ -271,7 +294,7 @@ impl MultiViewHost {
         if disconnected {
             self.last_commit = None;
             self.publications.clear();
-            self.history.reset_to_document(&self.doc);
+            self.reset_history();
         }
         Ok(())
     }
@@ -282,8 +305,10 @@ impl MultiViewHost {
     ) -> Result<(&mut TimelineDoc, &mut TimelinePaneView)> {
         self.reconcile_external_doc_edit()?;
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        if pane.links.is_none() {
-            pane.session.playback = self.playback;
+        if pane.clock == crate::ClockBinding::Shared {
+            pane.session
+                .playback_mut()
+                .adopt_state_preserving_revisions(&self.playback);
         }
         pane.session.sync_document(&mut self.doc)?;
         Ok((&mut self.doc, pane))
@@ -299,73 +324,6 @@ impl MultiViewHost {
             return Err(CoreError::EditRejected("read-only session"));
         }
         Ok(())
-    }
-
-    pub const fn playback(&self) -> PlaybackController {
-        self.playback
-    }
-
-    pub fn set_playback(&mut self, playback: PlaybackController) {
-        self.playback = playback;
-        for pane in self.panes.values_mut() {
-            pane.session.playback = playback;
-        }
-    }
-
-    /// Step each independent clock once. The first playing pane in a PLAYHEAD
-    /// group drives its followers. Read each pane's [`TimelinePaneView::playback_interval`] for all
-    /// traversals. Prefer the shared interval when it actually advanced.
-    pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
-        use core::ops::Bound::{Excluded, Unbounded};
-
-        let rate = self.doc.timebase().ticks_per_second;
-        let shared = self.playback.step_seconds(dt_secs, rate)?;
-        let mut result = shared;
-        for pane in self.panes.values_mut() {
-            pane.last_interval = None;
-            if pane.links.is_none() {
-                pane.session.playback = self.playback;
-                pane.last_interval = Some(shared);
-            }
-        }
-
-        let mut start = Unbounded;
-        while let Some((&id, pane)) = self.panes.range((start, Unbounded)).find(|(_, pane)| {
-            pane.last_interval.is_none() && pane.session.playback.state == PlayState::Playing
-        }) {
-            let links = pane.links;
-            let source = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-            let interval = source.session.playback.step_seconds(dt_secs, rate)?;
-            source.last_interval = Some(interval);
-            if result.delta == TickReal::ZERO {
-                result = interval;
-            }
-            if let Some((group, policy)) = links
-                && policy.contains(PaneLinkPolicy::PLAYHEAD)
-            {
-                self.sync_fields(id, PaneLinkPolicy::PLAYHEAD)?;
-                for peer in self.panes.values_mut() {
-                    if peer
-                        .links
-                        .is_some_and(|(g, p)| g == group && p.contains(PaneLinkPolicy::PLAYHEAD))
-                    {
-                        peer.last_interval = Some(interval);
-                    }
-                }
-            }
-            start = Excluded(id);
-        }
-        Ok(result)
-    }
-
-    fn mirror_shared_playback(&mut self, id: SessionId) {
-        let pane = &self.panes[&id];
-        if pane.links.is_none() && self.playback != pane.session.playback {
-            self.playback = pane.session.playback;
-            for peer in self.panes.values_mut().filter(|peer| peer.links.is_none()) {
-                peer.session.playback = self.playback;
-            }
-        }
     }
 
     pub(super) fn transport(

@@ -1,12 +1,14 @@
 use super::{
     ApplyReceipt, CaptureEffect, CommitKind, ConstraintBlocker, CoreError, DocumentStamp,
-    EditCapabilities, EditPolicy, GestureCancellation, GestureKind, HistoryCommand, InputChanges,
-    InputOutcome, LeaseEvent, LeaseId, MISSING_PANE, MultiViewHost, OutlinerCommand,
-    PaneLinkPolicy, PendingAction, PlanError, PlanResult, PlayState, PlaybackController,
-    PointerButton, ReadView, Result, SessionId, TimelineCommand, TimelineDoc, TimelineInput,
-    TimelinePaneView, ViewRevisions, Viewport2D, delta_from_commit_proposal, plan_move_sibling,
-    plan_move_track, plan_toggle_track_flag,
+    EditCapabilities, EditPolicy, GestureCancellation, GestureKind, InputChanges, InputOutcome,
+    LeaseEvent, LeaseId, MISSING_PANE, MultiViewHost, OutlinerCommand, PaneLinkPolicy,
+    PendingAction, PlanError, PlanResult, PlayState, PlaybackController, PointerButton, ReadView,
+    Result, SessionId, TimelineCommand, TimelineDoc, TimelineInput, TimelinePaneView,
+    ViewRevisions, Viewport2D, delta_from_commit_proposal, plan_move_sibling, plan_move_track,
+    plan_toggle_track_flag,
 };
+use super::{CommitDecision, PendingTransaction, PublishedTransaction, transactions::Payload};
+use alloc::boxed::Box;
 
 struct InputState {
     stamp: DocumentStamp,
@@ -23,7 +25,7 @@ impl InputState {
         let session = &host.panes[&id].session;
         let after = session.revisions();
         let before = self.revisions;
-        let playback = session.playback;
+        let playback = *session.playback();
         let preview = host.doc.active_preview_stamp();
         let lost_lease = matches!(self.read_view, ReadView::Preview(lease)
             if session.read_view() != ReadView::Preview(lease));
@@ -35,9 +37,9 @@ impl InputState {
         out.changes.or_assign(InputChanges {
             document_changed: self.stamp != host.stamp(),
             selection_changed: before.selection != after.selection,
-            playhead_changed: self.playback.playhead != playback.playhead,
-            playback_changed: self.playback.state != playback.state
-                || self.playback.loop_mode != playback.loop_mode,
+            playhead_changed: self.playback.playhead() != playback.playhead(),
+            playback_changed: self.playback.state() != playback.state()
+                || self.playback.loop_mode() != playback.loop_mode(),
             viewport_changed: old != new,
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
@@ -58,26 +60,80 @@ impl InputState {
             out.capture = effect;
         }
         out.needs_redraw |= !out.changes.is_empty() || out.capture != CaptureEffect::NoChange;
-        out.needs_tick = playback.state == PlayState::Playing;
+        out.needs_tick = playback.state() == PlayState::Playing;
     }
 }
 
 impl MultiViewHost {
-    /// Controlled input. The caller decides whether to accept a proposal or plan.
+    /// Controlled input. Sparse releases and clipboard pastes retain their prepared
+    /// data on this host. Other proposals travel in the outcome until routed with
+    /// `apply_input_outcome`. No document publication occurs here.
     pub fn handle_input(
         &mut self,
         id: SessionId,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
-        self.controlled_input(id, input, false)
+        if let TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px,
+            modifiers,
+        } = input
+            && let Some(intent) = self.gesture_intent(id)?
+        {
+            return self.prepare_release(id, pointer_px, modifiers, intent);
+        }
+        let mut out = self.controlled_input(id, input, false)?;
+        self.freeze_paste(&mut out)?;
+        Ok(out)
+    }
+
+    // Clipboard requests only carry the insertion point and collision policy.
+    // Resolve the source now, while this event still owns the clipboard contents.
+    fn freeze_paste(&mut self, out: &mut InputOutcome) -> Result<()> {
+        let Some(PendingAction::Clipboard {
+            command: crate::ClipboardCommand::PasteAtPlayhead,
+            session,
+            at_tick,
+            collision_policy,
+            ..
+        }) = out.pending_action
+        else {
+            return Ok(());
+        };
+        self.ensure_available()?;
+        let options = crate::interaction::PasteOptions {
+            time_mode: crate::interaction::PasteTimeMode::AtPlayhead(at_tick),
+            collision_policy,
+            ..Default::default()
+        };
+        if let Some(keys) = &self.clipboard
+            && let Some(delta) =
+                crate::interaction::plan_paste_keys(&self.doc, keys, options)?.into_inner()
+        {
+            self.stage(
+                Some(session),
+                Payload::Paste {
+                    delta,
+                    at_tick,
+                    collision_policy,
+                },
+                CommitKind::Inserted,
+                "Paste keys",
+                EditCapabilities::CLIPBOARD | EditCapabilities::KEY_EDIT,
+                None,
+            )?;
+        } else {
+            out.pending_action = None;
+        }
+        Ok(())
     }
 
     fn before_input(&self, id: SessionId) -> Result<InputState> {
         let session = self.pane(id).ok_or(MISSING_PANE)?.session();
         Ok(InputState {
-            stamp: self.history.current_head().unwrap_or_else(|| self.stamp()),
+            stamp: self.expected_head,
             revisions: session.revisions(),
-            playback: session.playback,
+            playback: *session.playback(),
             preview: self.doc.active_preview_stamp(),
             read_view: session.read_view(),
             before_viewport: session.viewport,
@@ -95,8 +151,10 @@ impl MultiViewHost {
             self.reconcile_external_doc_edit()?;
         }
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        if pane.links.is_none() {
-            pane.session.playback = self.playback;
+        if pane.clock == crate::ClockBinding::Shared {
+            pane.session
+                .playback_mut()
+                .adopt_state_preserving_revisions(&self.playback);
         }
         Ok((&mut self.doc, pane))
     }
@@ -110,22 +168,25 @@ impl MultiViewHost {
         let before = self.before_input(id)?;
         // Reconcile external leases even when history has also disconnected.
         // Otherwise let core see the old pane state before a new press.
-        let disconnected = !self.history.is_current(&self.doc);
+        let disconnected = self.expected_head != self.doc.stamp();
         let active = self.doc.active_preview_stamp();
         if self.expected_preview != active && (!disconnected || active.is_some()) {
             self.reconcile_external_doc_edit()?;
         }
         let (doc, pane) = self.prepare_input(id)?;
-        let transport = pane.session.playback;
         let sync_only = !advance_clock && matches!(input, TimelineInput::TickDt(_));
-        if sync_only {
-            pane.session.playback.pause();
-        }
         let preview = doc.active_preview_stamp();
-        let result = pane.session.handle_input(doc, input);
-        if sync_only {
-            pane.session.playback = transport;
-        }
+        let result = if sync_only {
+            pane.session
+                .sync_document(doc)
+                .map(|lease_event| InputOutcome {
+                    lease_event,
+                    ..Default::default()
+                })
+                .map_err(PlanError::from)
+        } else {
+            pane.session.handle_input(doc, input)
+        };
         if preview != doc.active_preview_stamp() {
             self.observe_preview();
         }
@@ -146,57 +207,190 @@ impl MultiViewHost {
         Ok(outcome)
     }
 
-    /// Handle input and publish any resulting edit once through shared history.
+    fn gesture_intent(&self, id: SessionId) -> Result<Option<(CommitKind, &'static str)>> {
+        use GestureKind as G;
+        let session = self.pane(id).ok_or(MISSING_PANE)?.session();
+        Ok(match session.active_gesture() {
+            Some(G::MoveKeys) => Some((CommitKind::Moved, "Move keys")),
+            Some(G::Tangent) => Some((CommitKind::TangentEdited, "Edit tangent")),
+            Some(G::RetimeCage) => Some((CommitKind::Retimed, "Retime keys")),
+            Some(G::MoveMarkers) => Some((CommitKind::Moved, "Move markers")),
+            Some(G::TrimMarker) => Some((CommitKind::Trimmed, "Trim marker")),
+            _ => None,
+        })
+    }
+    // Keep the lease alive for inspection. Core's ordinary controlled PointerUp
+    // materializes a CommitProposal, losing the sparse local preview.
+    fn prepare_release(
+        &mut self,
+        id: SessionId,
+        pointer_px: (f32, f32),
+        modifiers: crate::Modifiers,
+        (kind, label): (CommitKind, &str),
+    ) -> PlanResult<InputOutcome> {
+        self.ensure_available()?;
+        let before = self.before_input(id)?;
+        let mut out = match self.controlled_input(
+            id,
+            TimelineInput::PointerMove {
+                pointer_px,
+                modifiers,
+            },
+            false,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                self.cancel_gesture(id)?;
+                return Err(err);
+            }
+        };
+        out.consumed = true;
+        out.needs_redraw = true;
+        if let ReadView::Preview(lease) = self.panes[&id].session.read_view() {
+            let staged = self.stage_lease(id, lease, kind, label);
+            if !matches!(staged, Ok(true)) {
+                out.lease_event = self.cancel_gesture(id)?.lease_event;
+            }
+            if staged? {
+                out.lease_event = Some(LeaseEvent::ProposedCommit(lease));
+            }
+        } else if self.panes[&id].session.captured_button() == Some(PointerButton::Primary) {
+            // A press below the activation threshold has no lease.
+            self.cancel_gesture(id)?;
+        }
+        before.finish(self, id, &mut out);
+        Ok(out)
+    }
+    fn stage_lease(
+        &mut self,
+        id: SessionId,
+        lease: LeaseId,
+        kind: CommitKind,
+        label: &str,
+    ) -> Result<bool> {
+        let Some(edit) = self.doc.prepare_lease(lease)?.into_inner() else {
+            return Ok(false);
+        };
+        self.stage(
+            Some(id),
+            Payload::Prepared(Box::new(edit)),
+            kind,
+            label,
+            EditCapabilities::empty(),
+            None,
+        )?;
+        Ok(true)
+    }
+    pub fn stop(&mut self, id: SessionId) -> PlanResult<InputOutcome> {
+        let before = self.before_input(id)?;
+        let (doc, pane) = self.sync_pane(id)?;
+        let session = &pane.session;
+        let mut out = InputOutcome::default();
+        if session
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            let target = match session
+                .work_range()
+                .or_else(|| session.playback().loop_mode().range())
+            {
+                Some(range) => crate::TickReal::from_tick(range.start()),
+                None => {
+                    session
+                        .time_bounds(doc, crate::BoundsScope::Filtered)?
+                        .unwrap_or_default()
+                        .min
+                }
+            };
+            let mut transport = *session.playback();
+            out.playback_interval = Some(transport.seek_with_cause(target, crate::SeekCause::Stop));
+            self.transport(id, |s| s.playback_mut().stop_at(target))?;
+            out.consumed = true;
+            out.needs_redraw = true;
+        }
+        before.finish(self, id, &mut out);
+        Ok(out)
+    }
     pub fn dispatch_input(
         &mut self,
         id: SessionId,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
-        if matches!(input, TimelineInput::PointerUp { .. }) {
-            return self.dispatch_release(id, input).map(|(out, _)| out);
-        }
-        let mut outcome = self.handle_input(id, input)?;
-        self.apply_input_outcome(id, &mut outcome)?;
-        Ok(outcome)
+        let mut out = self.handle_input(id, input)?;
+        self.apply_input_outcome(id, &mut out)?;
+        Ok(out)
     }
-
-    fn dispatch_release(
+    /// Invoke the gate only for a proposed transaction. The decision overrides
+    /// commit routing for this event and leaves history ownership unchanged.
+    pub fn dispatch_input_with_gate(
         &mut self,
         id: SessionId,
         input: TimelineInput,
-    ) -> PlanResult<(InputOutcome, Option<ApplyReceipt>)> {
-        let before = self.before_input(id)?;
-        self.reconcile_external_doc_edit()?;
-        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        let result = pane
-            .session
-            .dispatch_with_receipt(&mut self.doc, &mut self.history, input);
-        self.observe_preview();
-        let (mut outcome, receipt) = result?;
-        if let Some(receipt) = &receipt {
-            // Core has already remapped the initiating pane and summarized the prepared delta.
-            self.last_commit = outcome.committed.clone();
-            self.broadcast(None, core::slice::from_ref(receipt))?;
-        }
-        self.mirror_shared_playback(id);
-        before.finish(self, id, &mut outcome);
-        self.sync_links(id)?;
-        Ok((outcome, receipt))
+        gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+    ) -> PlanResult<(InputOutcome, Option<PublishedTransaction>)> {
+        self.ensure_available()?;
+        let out = self.handle_input(id, input)?;
+        Ok(self.decide(id, out, gate)?)
     }
-
-    /// A rejected outcome remains available to the host. `NoChange` consumes the
-    /// proposal without invalidating peer previews or the redo branch.
+    fn decide(
+        &mut self,
+        id: SessionId,
+        mut out: InputOutcome,
+        mut gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+    ) -> Result<(InputOutcome, Option<PublishedTransaction>)> {
+        let before = self.before_input(id)?;
+        self.stage_action(id, &mut out)?;
+        let published = match self.pending_transaction().map(&mut gate) {
+            None => None,
+            Some(CommitDecision::Accept) => self.accept_pending()?,
+            Some(CommitDecision::Reject) => {
+                let cancelled = self.reject_pending()?;
+                if cancelled.lease_event.is_some() {
+                    out.lease_event = cancelled.lease_event;
+                }
+                None
+            }
+        };
+        out.committed = published.as_ref().map(|tx| tx.summary.clone());
+        before.finish(self, id, &mut out);
+        Ok((out, published))
+    }
+    /// Consume only the transaction proposed by this event. A later input must
+    /// never implicitly approve an older release awaiting a host decision.
     pub fn apply_input_outcome(
         &mut self,
         id: SessionId,
         outcome: &mut InputOutcome,
     ) -> Result<Option<ApplyReceipt>> {
         let before = self.before_input(id)?;
-        let Some(action) = &outcome.pending_action else {
-            before.finish(self, id, outcome);
-            return Ok(None);
+        let receipt = if self.stage_action(id, outcome)? {
+            self.route_pending()?
+        } else {
+            None
         };
-        let receipt = match action {
+        if receipt.is_some() {
+            outcome.committed.clone_from(&self.last_commit);
+        }
+        before.finish(self, id, outcome);
+        Ok(receipt)
+    }
+    fn stage_action(&mut self, id: SessionId, out: &mut InputOutcome) -> Result<bool> {
+        let Some(action) = &out.pending_action else {
+            if let Some(LeaseEvent::ProposedCommit(lease)) = out.lease_event
+                && out.committed.is_none()
+            {
+                if lease.owner != id {
+                    return Err(CoreError::EditRejected("gesture session mismatch"));
+                }
+                if let Some(tx) = self.pending_transaction()
+                    && tx.preview_stamp().is_some_and(|s| s.lease == lease)
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        };
+        match action {
             PendingAction::Clipboard {
                 command,
                 stamp,
@@ -208,34 +402,32 @@ impl MultiViewHost {
                     return Err(CoreError::EditRejected("clipboard session mismatch"));
                 }
                 self.doc.validate_stamp(*stamp)?;
-                outcome.consumed = true;
                 match command {
                     crate::ClipboardCommand::Copy => {
                         let keys = self.copy_selection_from(id)?;
                         if !keys.tracks.is_empty() {
                             self.clipboard = Some(keys);
                         }
-                        None
+                        out.pending_action = None;
+                        out.consumed = true;
+                        return Ok(false);
                     }
-                    crate::ClipboardCommand::PasteAtPlayhead => self.paste_keys_into(
-                        id,
-                        None,
-                        crate::interaction::PasteOptions {
-                            time_mode: crate::interaction::PasteTimeMode::AtPlayhead(*at_tick),
-                            collision_policy: *collision_policy,
-                            ..Default::default()
-                        },
-                    )?,
+                    crate::ClipboardCommand::PasteAtPlayhead => {
+                        let tx = self
+                            .pending_transaction()
+                            .ok_or(CoreError::EditRejected("paste no longer pending"))?;
+                        if !tx.matches_paste(id, *at_tick, *collision_policy) {
+                            return Err(CoreError::EditRejected("paste request mismatch"));
+                        }
+                        self.require_capabilities(id, tx.required_capabilities())?;
+                    }
                     _ => return Err(CoreError::EditRejected("unsupported clipboard command")),
                 }
+                out.consumed = true;
             }
             PendingAction::History { command, stamp } => {
                 self.doc.validate_stamp(*stamp)?;
-                self.ensure_editable(id)?;
-                match command {
-                    HistoryCommand::Undo => self.undo()?,
-                    HistoryCommand::Redo => self.redo()?,
-                }
+                self.stage_history(Some(id), *command)?;
             }
             PendingAction::Curve {
                 proposal,
@@ -243,65 +435,105 @@ impl MultiViewHost {
                 label,
             } => {
                 let delta = delta_from_commit_proposal(&self.doc, proposal)?;
-                self.publish_edit(Some(id), &delta, *kind, label, None)?
+                self.stage(
+                    Some(id),
+                    Payload::Delta(delta),
+                    *kind,
+                    label,
+                    EditCapabilities::empty(),
+                    None,
+                )?;
             }
             PendingAction::Timeline {
                 plan,
-                kind,
-                label,
                 required_capabilities,
+                ..
             } => {
-                self.require_capabilities(id, *required_capabilities)?;
+                // Preserve a refused controlled action for inspection. Once validated,
+                // transfer the potentially large plan and split map without copying.
+                self.ensure_available()?;
                 self.doc.validate_stamp(plan.stamp)?;
-                self.publish_edit(Some(id), &plan.delta, *kind, label, None)?
+                self.doc.validate_stamp(plan.delta.stamp)?;
+                self.require_capabilities(id, *required_capabilities)?;
+                if !self.panes[&id]
+                    .session
+                    .edit_capabilities()
+                    .allows_delta(&self.doc, &plan.delta)
+                {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+                let Some(PendingAction::Timeline {
+                    plan,
+                    kind,
+                    label,
+                    required_capabilities,
+                }) = out.pending_action.take()
+                else {
+                    unreachable!("validated timeline action")
+                };
+                self.stage(
+                    Some(id),
+                    Payload::Plan(plan),
+                    kind,
+                    label,
+                    required_capabilities,
+                    None,
+                )?;
             }
             _ => return Err(CoreError::EditRejected("unsupported pending action")),
-        };
-        outcome.pending_action = None;
-        outcome.committed = receipt.as_ref().and(self.last_commit.as_ref()).cloned();
-        before.finish(self, id, outcome);
-        Ok(receipt)
+        }
+        out.pending_action = None;
+        Ok(self.pending.is_some())
     }
-
     pub fn commit_active_gesture(&mut self, id: SessionId) -> Result<Option<ApplyReceipt>> {
-        let (doc, pane) = self.sync_pane(id)?;
+        let (_, pane) = self.sync_pane(id)?;
         if let Some(button) = pane.session.captured_button() {
-            // A release without a finite sample commits the last Live position.
-            // Share Core's prepared publish path, including its exact semantic summary.
             let release = TimelineInput::PointerUp {
                 button,
                 pointer_px: (f32::NAN, f32::NAN),
-                modifiers: crate::interaction::Modifiers::default(),
+                modifiers: crate::Modifiers::default(),
             };
-            return self
-                .dispatch_release(id, release)
-                .map(|(_, receipt)| receipt)
-                .map_err(|err| match err {
-                    PlanError::Core(error) => error,
-                    PlanError::Blocked(ConstraintBlocker::LockedTrack(track)) => {
-                        CoreError::LockedTrack(track)
-                    }
-                    PlanError::Blocked(_) => {
-                        CoreError::EditRejected("gesture blocked by clip constraints")
-                    }
-                });
+            let mut out = self.handle_input(id, release).map_err(|err| match err {
+                PlanError::Core(error) => error,
+                PlanError::Blocked(ConstraintBlocker::LockedTrack(track)) => {
+                    CoreError::LockedTrack(track)
+                }
+                PlanError::Blocked(_) => {
+                    CoreError::EditRejected("gesture blocked by clip constraints")
+                }
+            })?;
+            return self.apply_input_outcome(id, &mut out);
         }
-        // Slider-driven breakdown scrubs do not capture a pointer.
-        let proposal = pane.session.commit_breakdown_scrub(doc);
-        self.observe_preview();
-        let Some(proposal) = proposal? else {
-            return Ok(None);
-        };
-        let delta = delta_from_commit_proposal(&self.doc, &proposal)?;
-        self.publish_edit(
-            Some(id),
-            &delta,
-            CommitKind::Breakdown,
-            "Breakdown tween",
-            None,
-        )
+        if pane.session.active_gesture() == Some(GestureKind::Breakdown)
+            && let ReadView::Preview(lease) = pane.session.read_view()
+        {
+            if self.stage_lease(id, lease, CommitKind::Breakdown, "Breakdown tween")? {
+                return self.route_pending();
+            }
+            self.cancel_gesture(id)?;
+        }
+        Ok(None)
     }
-
+    pub fn begin_breakdown_scrub(
+        &mut self,
+        id: SessionId,
+        tracks: &[crate::TrackId],
+        at_tick: crate::Tick,
+        tangent_mode: Option<crate::curve::TangentMode>,
+    ) -> Result<LeaseId> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane
+            .session
+            .begin_breakdown_scrub(doc, tracks, at_tick, tangent_mode);
+        self.observe_preview();
+        result
+    }
+    pub fn update_breakdown_scrub(&mut self, id: SessionId, factor: f64) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane.session.update_breakdown_scrub(doc, factor);
+        self.observe_preview();
+        result
+    }
     /// Drain a pending release once. A closed pane has no pending capture.
     pub fn take_pending_capture_release(&mut self, id: SessionId) -> CaptureEffect {
         self.panes.get_mut(&id).map_or(
@@ -375,8 +607,24 @@ impl MultiViewHost {
         id: SessionId,
         cmd: OutlinerCommand,
     ) -> Result<InputOutcome> {
+        let mut out = self.plan_outliner(id, cmd)?;
+        self.apply_input_outcome(id, &mut out)?;
+        Ok(out)
+    }
+    pub fn execute_outliner_command_with_gate(
+        &mut self,
+        id: SessionId,
+        cmd: OutlinerCommand,
+        gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+    ) -> Result<(InputOutcome, Option<PublishedTransaction>)> {
+        self.ensure_available()?;
+        let out = self.plan_outliner(id, cmd)?;
+        self.decide(id, out, gate)
+    }
+    fn plan_outliner(&mut self, id: SessionId, cmd: OutlinerCommand) -> Result<InputOutcome> {
         use EditCapabilities as Caps;
         use OutlinerCommand as Cmd;
+        self.ensure_available()?;
         let before = self.before_input(id)?;
         let (doc, pane) = self.sync_pane(id)?;
         let mut out = InputOutcome::default();
@@ -442,13 +690,26 @@ impl MultiViewHost {
         }
         session.sync_document(doc)?;
         self.observe_preview();
-        if let Some((edit, label)) = edit
-            && self.apply_outcome_from(Some(id), edit, label)?.is_some()
-        {
-            out.committed.clone_from(&self.last_commit);
-        } else {
-            self.sync_links(id)?;
+        if let Some((super::EditOutcome::Changed(delta), label)) = edit {
+            let kind = if required == Caps::HIERARCHY {
+                CommitKind::Reordered
+            } else {
+                CommitKind::Edited
+            };
+            let plan = crate::EditPlan {
+                stamp: delta.stamp,
+                affected_tracks: delta.dirty_tracks.clone(),
+                delta,
+                splits: alloc::vec::Vec::new(),
+            };
+            out.pending_action = Some(PendingAction::Timeline {
+                plan,
+                kind,
+                label,
+                required_capabilities: required,
+            });
         }
+        self.sync_links(id)?;
         before.finish(self, id, &mut out);
         Ok(out)
     }
@@ -458,13 +719,28 @@ impl MultiViewHost {
         id: SessionId,
         cmd: TimelineCommand,
     ) -> PlanResult<InputOutcome> {
+        let mut out = self.plan_command(id, cmd)?;
+        self.apply_input_outcome(id, &mut out)?;
+        Ok(out)
+    }
+    pub fn execute_command_with_gate(
+        &mut self,
+        id: SessionId,
+        cmd: TimelineCommand,
+        gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+    ) -> PlanResult<(InputOutcome, Option<PublishedTransaction>)> {
+        self.ensure_available()?;
+        let out = self.plan_command(id, cmd)?;
+        Ok(self.decide(id, out, gate)?)
+    }
+    fn plan_command(&mut self, id: SessionId, cmd: TimelineCommand) -> PlanResult<InputOutcome> {
         let before = self.before_input(id)?;
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane.session.execute_command(doc, cmd);
         self.observe_preview();
         let mut out = result?;
+        self.freeze_paste(&mut out)?;
         self.mirror_shared_playback(id);
-        self.apply_input_outcome(id, &mut out)?;
         self.sync_links(id)?;
         before.finish(self, id, &mut out);
         Ok(out)

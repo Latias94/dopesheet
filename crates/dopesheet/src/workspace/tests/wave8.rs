@@ -47,7 +47,12 @@ fn graph_headers_borrow_the_snapshot_and_scroll_only_damages_rows() {
     )
     .unwrap();
     let (layers, snapshot) = host.update_snapshot(a).unwrap();
-    assert!(layers.rows && !layers.curves && snapshot.visible_rows[0].selected);
+    assert!(
+        layers.selection
+            && !layers.rows
+            && !layers.curves
+            && snapshot.interaction.is_row_selected(0)
+    );
     let mut revision = snapshot.layer_revisions.rows;
     for offset in [35., -35.] {
         assert!(host.scroll_tracks(a, offset).unwrap());
@@ -56,6 +61,7 @@ fn graph_headers_borrow_the_snapshot_and_scroll_only_damages_rows() {
             layers,
             UpdatedLayers {
                 rows: true,
+                selection: true,
                 ..Default::default()
             }
         );
@@ -255,7 +261,7 @@ fn disabling_a_live_cage_releases_capture_and_preserves_committed_keys() {
     assert!(!ws.can_undo());
 }
 
-fn mixed() -> (DopesheetWorkspace, TrackId, KeyId, ClipId, MarkerId) {
+pub(super) fn mixed() -> (DopesheetWorkspace, TrackId, KeyId, ClipId, MarkerId) {
     let (mut doc, track, keys) = fixture();
     let clips = doc
         .add_track(None, TrackKind::Clip(ClipTrack::default()))
@@ -321,6 +327,7 @@ fn clipboard_and_commands_publish_once_and_nudges_have_distinct_undo_steps() {
         (K::KeyD, CommitKind::Inserted, "Duplicate keys"),
         (K::Right, CommitKind::Moved, "Nudge selection"),
         (K::Left, CommitKind::Moved, "Nudge selection"),
+        #[cfg(feature = "nle")]
         (K::KeyK, CommitKind::Edited, "Split clips"),
     ]
     .into_iter()
@@ -353,6 +360,7 @@ fn clipboard_and_commands_publish_once_and_nudges_have_distinct_undo_steps() {
             );
         }
     }
+    #[cfg(feature = "nle")]
     assert_eq!(ws.doc().clip(clip).unwrap().duration, Tick(190));
     ws.editor().set_clipboard(None);
     assert!(ws.clipboard().is_none());
@@ -383,6 +391,7 @@ fn shared_clipboard_rechecks_capabilities_for_delayed_actions_and_respects_key_m
             Err(CoreError::EditRejected(_))
         ));
         assert!(delayed.pending_action.is_some());
+        host.reject_pending().unwrap();
         for denied in [key, K::KeyD, K::KeyK, K::KeyA] {
             let out = host.dispatch_input(b, shortcut(denied)).unwrap();
             assert!(!out.consumed && out.committed.is_none());
@@ -482,10 +491,7 @@ fn property_scrubs_keep_every_publication_but_restore_each_initial_value_in_one_
 fn property_permissions_are_checked_even_for_no_change_or_invalid_input() {
     let (mut ws, track, key, clip, marker) = mixed();
     let stamp = ws.stamp();
-    for allowed in [
-        Caps::HISTORY,
-        Caps::KEY_EDIT | Caps::TANGENT_EDIT | Caps::CLIP_EDIT | Caps::MARKER_EDIT,
-    ] {
+    for allowed in [Caps::HISTORY, Caps::read_only()] {
         ws.set_edit_capabilities(allowed).unwrap();
         for result in [
             ws.apply_key_field_edit(track, key, KeyFieldEdit::Value(0.), None),
@@ -612,10 +618,12 @@ fn controlled_marker_only_drag_and_trim_publish() {
         host.handle_input(id, down(x)).unwrap();
         host.handle_input(id, motion(x + 10.)).unwrap();
         let mut out = host.handle_input(id, up(x + 10.)).unwrap();
-        assert!(matches!(
-            out.pending_action,
-            Some(crate::PendingAction::Curve { .. })
-        ));
+        assert!(
+            host.pending_transaction()
+                .unwrap()
+                .preview_stamp()
+                .is_some()
+        );
         host.apply_input_outcome(id, &mut out).unwrap().unwrap();
         assert_eq!(
             host.doc().marker(marker).unwrap().range,
@@ -636,6 +644,8 @@ fn delayed_clipboard_is_bound_to_pane_publication_and_paste_options() {
     host.editor(a).unwrap().seek(Tick(250).into());
     let mut paste = host.handle_input(a, shortcut(K::KeyV)).unwrap();
     assert!(host.apply_input_outcome(b, &mut paste).is_err());
+    let saved = host.clipboard().cloned();
+    host.set_clipboard(None);
     host.editor(a).unwrap().seek(Tick(300).into());
     host.pane_mut(a).unwrap().session_mut().selection.clear();
     host.apply_input_outcome(a, &mut paste).unwrap().unwrap();
@@ -644,6 +654,7 @@ fn delayed_clipboard_is_bound_to_pane_publication_and_paste_options() {
         host.doc().curve_track(t).unwrap().times().last(),
         Some(&Tick(250))
     );
+    host.set_clipboard(saved);
     host.editor(b).unwrap().seek(Tick(100).into());
     let mut collision = host.handle_input(b, shortcut(K::KeyV)).unwrap();
     host.pane_mut(b).unwrap().session_mut().key_collision_policy = KeyCollisionPolicy::Reject;
@@ -652,6 +663,7 @@ fn delayed_clipboard_is_bound_to_pane_publication_and_paste_options() {
             .unwrap()
             .is_none()
     );
+    host.editor(b).unwrap().seek(Tick(350).into());
     let mut copy = host.handle_input(b, shortcut(K::KeyC)).unwrap();
     let mut paste = host.handle_input(b, shortcut(K::KeyV)).unwrap();
     assert!(host.apply_input_outcome(a, &mut copy).is_err());
@@ -667,9 +679,7 @@ fn empty_copy_preserves_clipboard_and_profile_clears_owned_overrides() {
     let (mut ws, t, key, clip, marker) = mixed();
     ws.session_mut().selection.keys.push((t, key));
     ws.execute_command(TimelineCommand::CopySelection).unwrap();
-    let mut delayed = ws
-        .handle_input_controlled(shortcut(TimelineKey::KeyC))
-        .unwrap();
+    let mut delayed = ws.handle_input(shortcut(TimelineKey::KeyC)).unwrap();
     ws.session_mut().selection.clear();
     ws.session_mut().selection.clips.push(clip);
     ws.session_mut().selection.markers.push(marker);

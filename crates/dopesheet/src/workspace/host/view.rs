@@ -7,6 +7,21 @@ use super::{
 
 use crate::{KeyMap, RowHeightPolicy, time::ruler::RulerMode, view::ViewMode};
 
+use crate::{
+    DenseCurveOutput, ProjectionDamage, RangeBarConfig, RangeBarGeometry, SnapshotIdentity,
+    TickReal, TimeBounds, TimeRangeBar, TimeRangeDrag, ValueRangeBar, ValueRangeDrag,
+};
+
+/// Geometry, invalidation and identity from a single projection pass.
+#[derive(Debug)]
+pub struct SnapshotUpdate<'a> {
+    pub snapshot: &'a TimelineViewSnapshot,
+    pub layers: UpdatedLayers,
+    pub damage: &'a [ProjectionDamage],
+    pub identity: SnapshotIdentity,
+    pub full_rebuild: bool,
+}
+
 impl MultiViewHost {
     pub fn header_rows(&self, id: SessionId) -> Result<&[VisibleTrackRow]> {
         Ok(self.pane(id).ok_or(MISSING_PANE)?.header_rows())
@@ -253,7 +268,7 @@ impl MultiViewHost {
         let Some(pane) = self.pane(id) else {
             return PendingPaneChanges::FullRebuild;
         };
-        if pane.snapshot.identity.is_none() || !self.history.is_current(&self.doc) {
+        if pane.snapshot.identity.is_none() || self.expected_head != self.doc.stamp() {
             return PendingPaneChanges::FullRebuild;
         }
         self.publications
@@ -264,6 +279,10 @@ impl MultiViewHost {
         &mut self,
         id: SessionId,
     ) -> Result<(UpdatedLayers, &TimelineViewSnapshot)> {
+        let update = self.update_snapshot_detailed(id)?;
+        Ok((update.layers, update.snapshot))
+    }
+    pub fn update_snapshot_detailed(&mut self, id: SessionId) -> Result<SnapshotUpdate<'_>> {
         self.sync_pane(id)?;
         let (reset, count) = match self.pending_changes(id) {
             PendingPaneChanges::FullRebuild => (true, 0),
@@ -275,20 +294,26 @@ impl MultiViewHost {
             pane.clear_projection();
         }
 
-        let layers = match update_view_snapshot_with_changes(
+        let (layers, identity, full_rebuild) = match update_view_snapshot_with_changes(
             &mut self.doc,
             &pane.session,
             &mut pane.snapshot,
             self.publications.scopes(count),
         ) {
-            Ok(update) => update.layers,
+            Ok(update) => (update.layers, update.identity, update.full_rebuild),
             Err(err) => {
                 pane.clear_projection();
                 return Err(err);
             }
         };
         pane.consumed_publish_rev = self.doc.publish_rev();
-        Ok((layers, &pane.snapshot))
+        Ok(SnapshotUpdate {
+            layers,
+            identity,
+            full_rebuild,
+            snapshot: &pane.snapshot,
+            damage: pane.snapshot.damage(),
+        })
     }
 
     pub fn project_track_rows(
@@ -298,5 +323,59 @@ impl MultiViewHost {
     ) -> Result<RowMetrics> {
         let (doc, pane) = self.sync_pane(id)?;
         pane.session.project_track_rows(doc, out)
+    }
+
+    pub fn set_dense_curve_output(
+        &mut self,
+        id: SessionId,
+        mode: DenseCurveOutput,
+    ) -> Result<bool> {
+        self.mutate_viewport(id, |vp| vp.dense_curve_output = mode)
+    }
+    pub fn set_time_window(&mut self, id: SessionId, bounds: TimeBounds) -> Result<bool> {
+        self.mutate_viewport(id, |vp| {
+            vp.time_min = bounds.min;
+            vp.time_spanned = bounds.max.diff_f64(bounds.min);
+        })
+    }
+    pub fn time_range_bar(
+        &self,
+        id: SessionId,
+        domain: TimeBounds,
+        config: RangeBarConfig,
+    ) -> Result<RangeBarGeometry> {
+        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        TimeRangeBar::project(domain, TimeBounds::new(vp.time_min, vp.time_max()?), config)
+    }
+    pub fn apply_time_range_drag(
+        &mut self,
+        id: SessionId,
+        drag: &TimeRangeDrag,
+        x_px: f32,
+        min_span: TickReal,
+    ) -> Result<bool> {
+        self.set_time_window(id, TimeRangeBar::drag_to(drag, x_px, min_span)?)
+    }
+    pub fn value_range_bar(
+        &self,
+        id: SessionId,
+        domain: [f64; 2],
+        config: RangeBarConfig,
+    ) -> Result<RangeBarGeometry> {
+        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        ValueRangeBar::project(domain, [vp.value_min, vp.value_max], config)
+    }
+    pub fn apply_value_range_drag(
+        &mut self,
+        id: SessionId,
+        drag: &ValueRangeDrag,
+        y_px: f32,
+        min_span: f64,
+    ) -> Result<bool> {
+        let [lo, hi] = ValueRangeBar::drag_to(drag, y_px, min_span)?;
+        self.mutate_viewport(id, |vp| {
+            vp.value_min = lo;
+            vp.value_max = hi;
+        })
     }
 }

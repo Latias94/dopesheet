@@ -3,8 +3,11 @@
 mod controls;
 mod host;
 mod intervals;
-pub use host::{MultiViewHost, TimelinePaneView};
-pub use intervals::PlaybackIntervals;
+pub use host::{
+    CommitDecision, CommitPolicy, HistoryPolicy, MultiViewHost, PendingTransaction,
+    PublishedTransaction, SnapshotUpdate, TimelinePaneView,
+};
+pub use intervals::{ClockBinding, ClockGroupId, PanePlaybackInterval, PlaybackIntervals};
 
 use crate::curve::{
     BakeOptions, Interpolation, SimplifyOptions, SmoothOptions, TangentMode, plan_bake_curve,
@@ -225,7 +228,7 @@ impl DopesheetWorkspace {
     }
 
     pub fn playback(&self) -> PlaybackController {
-        self.session().playback
+        *self.session().playback()
     }
 
     pub fn set_playback(&mut self, playback: PlaybackController) {
@@ -234,7 +237,10 @@ impl DopesheetWorkspace {
 
     // Single-view clients may also edit session.playback directly.
     fn parts_mut(&mut self) -> (&mut MultiViewHost, SessionId) {
-        self.host.playback = self.playback();
+        let playback = self.playback();
+        self.host
+            .playback
+            .adopt_state_preserving_revisions(&playback);
         (&mut self.host, self.id)
     }
 
@@ -248,31 +254,25 @@ impl DopesheetWorkspace {
         Ok(())
     }
 
-    /// Retains the single-view convenience API. Use `handle_input_controlled` to inspect proposals.
+    /// Produce a controlled action or a sparse pending lease without publishing.
     pub fn handle_input(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
-        self.dispatch_input(input)
-    }
-
-    /// Produce proposals without publishing. The borrowed editor exposes this as
-    /// [`TimelineEditor::handle_input`].
-    pub fn handle_input_controlled(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
         let (host, id) = self.parts_mut();
-        host.controlled_input(id, input, true)
+        if matches!(input, TimelineInput::TickDt(_)) {
+            host.controlled_input(id, input, true)
+        } else {
+            host.handle_input(id, input)
+        }
     }
-
-    /// Return a proposal to an approval workflow without publishing it.
-    pub fn dispatch_input_controlled(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
-        self.handle_input_controlled(input)
-    }
-
     pub fn dispatch_input(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
         if matches!(input, TimelineInput::TickDt(_)) {
-            return self.handle_input_controlled(input);
+            return self.handle_input(input);
         }
         let (host, id) = self.parts_mut();
         host.dispatch_input(id, input)
     }
-
+    pub fn stop(&mut self) -> PlanResult<InputOutcome> {
+        self.editor().stop()
+    }
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
         self.parts_mut().0.step_playback(dt_secs)
     }
@@ -455,13 +455,20 @@ impl DopesheetWorkspace {
         offset: Tick,
         collision_policy: KeyCollisionPolicy,
     ) -> Result<bool> {
+        self.host.require_capabilities(
+            self.id,
+            EditCapabilities::KEY_EDIT | EditCapabilities::CLIPBOARD,
+        )?;
         let outcome = plan_duplicate_keys(
             self.doc(),
             &self.session().selection,
             offset,
             collision_policy,
         )?;
-        Ok(self.apply_outcome(outcome, "Duplicate keys")?.is_some())
+        Ok(self
+            .host
+            .insert_keys(Some(self.id), outcome, "Duplicate keys")?
+            .is_some())
     }
 
     /// Mirrors the current key selection across time or value in one undoable edit.
@@ -584,7 +591,7 @@ impl MultiViewHost {
         options: PasteOptions<'_>,
     ) -> Result<bool> {
         let outcome = plan_paste_keys(self.doc(), clipboard, options)?;
-        Ok(self.apply_outcome(outcome, "Paste keys")?.is_some())
+        Ok(self.insert_keys(None, outcome, "Paste keys")?.is_some())
     }
 
     pub fn duplicate_selection(
@@ -594,7 +601,7 @@ impl MultiViewHost {
         collision_policy: KeyCollisionPolicy,
     ) -> Result<bool> {
         let outcome = plan_duplicate_keys(self.doc(), selection, offset, collision_policy)?;
-        Ok(self.apply_outcome(outcome, "Duplicate keys")?.is_some())
+        Ok(self.insert_keys(None, outcome, "Duplicate keys")?.is_some())
     }
 
     pub fn mirror_selection(&mut self, selection: &SelectionSet, axis: MirrorAxis) -> Result<bool> {
@@ -825,7 +832,7 @@ impl TimelineEditor<'_> {
     }
 
     pub fn playback(&self) -> PlaybackController {
-        self.session().playback
+        *self.session().playback()
     }
 
     fn transport(&mut self, command: impl FnOnce(&mut TimelineSession)) {
@@ -834,46 +841,33 @@ impl TimelineEditor<'_> {
     }
 
     pub fn set_playback(&mut self, playback: PlaybackController) {
-        self.transport(|session| session.playback = playback);
+        self.transport(|session| {
+            session
+                .playback_mut()
+                .adopt_state_preserving_revisions(&playback);
+        });
     }
 
     pub fn play(&mut self) {
-        self.transport(|session| session.playback.play());
+        self.transport(|session| session.playback_mut().play());
     }
     pub fn pause(&mut self) {
-        self.transport(|session| session.playback.pause());
+        self.transport(|session| session.playback_mut().pause());
     }
     pub fn toggle_playback(&mut self) {
-        self.transport(|session| session.playback.toggle());
+        self.transport(|session| session.playback_mut().toggle());
     }
-    /// Pause and rewind to the first visible item, rearming marker dispatch.
+    /// Stop at the work range, active loop, filtered content start or zero.
     pub fn stop(&mut self) -> PlanResult<InputOutcome> {
-        if !self
-            .edit_capabilities()
-            .contains(EditCapabilities::TRANSPORT)
-        {
-            return Ok(InputOutcome {
-                needs_tick: self.playback().state == crate::interaction::PlayState::Playing,
-                captured_button: self.captured_button(),
-                ..Default::default()
-            });
-        }
-        let mut out = self.execute_command(TimelineCommand::SeekStart)?;
-        if out.playback_interval.is_some() {
-            out.changes.playback_changed |=
-                self.playback().state == crate::interaction::PlayState::Playing;
-            self.transport(|session| session.playback.stop_at(session.playback.playhead));
-            out.needs_tick = false;
-            out.needs_redraw |= out.changes.playback_changed;
-        }
-        Ok(out)
+        let (host, id) = self.parts_mut();
+        host.stop(id)
     }
     pub fn seek(&mut self, tick: TickReal) -> EvalInterval {
         let mut interval = EvalInterval {
-            start: self.playback().playhead,
+            start: self.playback().playhead(),
             ..Default::default()
         };
-        self.transport(|session| interval = session.playback.seek(tick));
+        self.transport(|session| interval = session.playback_mut().seek(tick));
         interval
     }
     pub fn set_loop_enabled(&mut self, enabled: bool) {
@@ -937,7 +931,7 @@ impl TimelineEditor<'_> {
     /// one `step_playback` call per frame and only synchronize on `TickDt`.
     pub fn handle_input(&mut self, input: TimelineInput) -> PlanResult<InputOutcome> {
         match self {
-            Self::Workspace(ws) => ws.handle_input_controlled(input),
+            Self::Workspace(ws) => ws.handle_input(input),
             Self::Pane { host, pane } => host.handle_input(*pane, input),
         }
     }
@@ -1109,13 +1103,13 @@ impl TimelineEditor<'_> {
     pub fn undo(&mut self) -> Result<Option<ApplyReceipt>> {
         let (host, id) = self.parts_mut();
         host.ensure_editable(id)?;
-        host.undo()
+        host.history_from(Some(id), crate::HistoryCommand::Undo)
     }
 
     pub fn redo(&mut self) -> Result<Option<ApplyReceipt>> {
         let (host, id) = self.parts_mut();
         host.ensure_editable(id)?;
-        host.redo()
+        host.history_from(Some(id), crate::HistoryCommand::Redo)
     }
 
     pub fn jump_history(
@@ -1126,7 +1120,11 @@ impl TimelineEditor<'_> {
         self.doc().validate_stamp(expected_stamp)?;
         let (host, id) = self.parts_mut();
         host.ensure_editable(id)?;
-        host.jump_history(expected_stamp, target_position)
+        let stamp = host
+            .history()
+            .jump_stamp()
+            .ok_or(crate::CoreError::EditRejected("unbound history"))?;
+        host.jump_from(Some(id), stamp, target_position)
     }
 
     pub fn jump_history_stamped(
@@ -1137,12 +1135,13 @@ impl TimelineEditor<'_> {
         self.doc().validate_stamp(stamp.doc)?;
         let (host, id) = self.parts_mut();
         host.ensure_editable(id)?;
-        host.jump_history_stamped(stamp, position)
+        host.jump_from(Some(id), stamp, position)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod wave3;
     mod wave4;
     mod wave8;
 
@@ -1216,18 +1215,18 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(host.playback.state, PlayState::Playing);
+        assert_eq!(host.playback.state(), PlayState::Playing);
         let dt = TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2));
         let interval = host.step_playback(0.5).unwrap();
         assert_eq!((interval.start, interval.delta), (TickReal::ZERO, dt));
         for pane in [first, second] {
             let outcome = host.handle_input(pane, TimelineInput::TickDt(dt)).unwrap();
             assert!(outcome.playback_interval.is_none());
-            assert_eq!(host.pane(pane).unwrap().session().playback.playhead, dt);
+            assert_eq!(host.pane(pane).unwrap().session().playback().playhead(), dt);
             let snapshot = host.rebuild_snapshot(pane).unwrap();
             assert!((snapshot.playhead_x_px - 100.0).abs() < 0.001);
         }
-        assert_eq!(host.playback.playhead, dt);
+        assert_eq!(host.playback.playhead(), dt);
 
         let start = host.pane(first).unwrap().snapshot().dopesheet_keys[0];
         let pointer_px = (start.x_px + 100.0, start.row_y_px);
@@ -1256,8 +1255,8 @@ mod tests {
         let preview_tick = a.dopesheet_keys[0].tick;
         assert_eq!(preview_tick, Tick(FLICKS_PER_SECOND * 3 / 2));
         assert_eq!(b.dopesheet_keys[0].tick, preview_tick);
-        assert!(a.dopesheet_keys[0].selected);
-        assert!(!b.dopesheet_keys[0].selected);
+        assert!(a.interaction.is_dopesheet_key_selected(0));
+        assert!(!b.interaction.is_dopesheet_key_selected(0));
         assert_eq!(
             host.doc().curve_track(track).unwrap().times()[0],
             start.tick
@@ -1273,7 +1272,12 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(outcome.commit_proposal().is_some());
+        assert!(
+            host.pending_transaction()
+                .unwrap()
+                .preview_stamp()
+                .is_some()
+        );
         assert_eq!(host.history().current_position(), 0);
         let receipt = host
             .apply_input_outcome(first, &mut outcome)
@@ -1289,7 +1293,7 @@ mod tests {
         assert_eq!(identity.history_head, receipt.new_head);
         assert_eq!(identity.read_view, ReadView::Committed);
         assert_eq!(b.dopesheet_keys[0].tick, preview_tick);
-        assert_eq!(host.playback.playhead, dt);
+        assert_eq!(host.playback.playhead(), dt);
         host.jump_history(host.stamp(), 0).unwrap();
         assert_eq!(
             host.rebuild_snapshot(second).unwrap().dopesheet_keys[0].tick,
@@ -1349,7 +1353,7 @@ mod tests {
         );
 
         // Release pointer -> commits into HistoryStack.
-        ws.handle_input(TimelineInput::PointerUp {
+        ws.dispatch_input(TimelineInput::PointerUp {
             button: PointerButton::Primary,
             pointer_px: (start_px.0 + 100.0, start_px.1),
             modifiers: Modifiers::default(),
@@ -1375,6 +1379,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "nle")]
     fn live_reflow_snapshot_projects_reflowed_clips_autosplit_fragments_and_markers_zero_alloc() {
         use crate::PayloadId;
         use crate::model::{Clip, ClipLoopMode, ClipTrack, Marker, MarkerTrack};
@@ -1579,7 +1584,7 @@ mod tests {
         assert_eq!(allocs.count_total, 0);
         assert_eq!(allocs.bytes_total, 0);
 
-        ws.handle_input(TimelineInput::PointerUp {
+        ws.dispatch_input(TimelineInput::PointerUp {
             button: PointerButton::Primary,
             pointer_px: (start_px.0 + 100.0, start_px.1),
             modifiers: alt,
@@ -1919,11 +1924,12 @@ mod tests {
         assert_eq!(session.shift_click_behavior, ShiftClickBehavior::Toggle);
         assert!(session.track_filter.animated_only);
         assert_eq!(session.active_gesture(), None);
-        assert_eq!(session.overlay_input().hovered_key, None);
+        assert_eq!(session.overlay_input().hovered_key(), None);
         assert_eq!(session.selection.len(), 0);
         assert_eq!(session.collapsed_tracks.len(), 0);
         assert_eq!(session.ripple_tracks.len(), 0);
-        assert_eq!(session.playback, PlaybackController::default());
+        assert_eq!(session.playback().playhead(), TickReal::ZERO);
+        assert!(session.transport_revisions().reset > 0);
         assert!(pane.snapshot().identity.is_none() && pane.snapshot().view_stamp.is_none());
         assert!(capacity > 0);
         assert_eq!(pane.snapshot().dopesheet_keys.capacity(), capacity);
@@ -1935,9 +1941,15 @@ mod tests {
         let [a, b, c] = ids;
         host.handle_input(a, down(90.)).unwrap();
         let mut proposal = host.handle_input(a, up(94.)).unwrap();
-        assert!(proposal.commit_proposal().is_some());
+        assert!(
+            host.pending_transaction()
+                .unwrap()
+                .preview_stamp()
+                .is_some()
+        );
         let mut incoming = host.doc().clone();
         let external = lease(&mut incoming, track);
+        host.cancel_gesture(a).unwrap();
         let old = host.stamp();
         let stale = EditDelta::new(host.doc(), Vec::new());
         host.set_edit_policy(b, EditPolicy::ReadOnly).unwrap();
@@ -1968,7 +1980,8 @@ mod tests {
             );
         }
         assert!(host.history().is_current(host.doc()));
-        assert_eq!(host.playback(), PlaybackController::default());
+        assert_eq!(host.playback().playhead(), TickReal::ZERO);
+        assert!(host.playback().revisions().reset > 0);
         assert!(host.doc().preview().active_lease().is_none());
         assert!(host.doc().validate_lease(external).is_err());
         host.handle_input(c, down(90.)).unwrap();
@@ -1977,7 +1990,12 @@ mod tests {
             host.apply_input_outcome(a, &mut proposal),
             Err(CoreError::InstanceMismatch { .. })
         ));
-        assert!(proposal.commit_proposal().is_some());
+        assert!(
+            host.pending_transaction()
+                .unwrap()
+                .preview_stamp()
+                .is_some()
+        );
         assert!(matches!(
             host.apply_edit(&stale, "stale"),
             Err(CoreError::InstanceMismatch { .. })
@@ -2115,7 +2133,12 @@ mod tests {
                 0 => {
                     let mut out = host.handle_input(a, up(100.)).unwrap();
                     assert!(!out.changes.document_changed);
-                    assert!(out.commit_proposal().is_some());
+                    assert!(
+                        host.pending_transaction()
+                            .unwrap()
+                            .preview_stamp()
+                            .is_some()
+                    );
                     host.apply_input_outcome(a, &mut out).unwrap().unwrap();
                     assert!(out.changes.document_changed && out.changes.selection_changed);
                     assert!(host.apply_input_outcome(a, &mut out).unwrap().is_none());
@@ -2219,7 +2242,13 @@ mod tests {
         editor.set_edit_policy(EditPolicy::Editable).unwrap();
         editor.handle_input(down(90.)).unwrap();
         let mut controlled = editor.handle_input(up(84.)).unwrap();
-        assert!(controlled.commit_proposal().is_some());
+        assert!(
+            editor
+                .pending_transaction()
+                .unwrap()
+                .preview_stamp()
+                .is_some()
+        );
         assert!(!controlled.changes.document_changed);
         editor
             .apply_input_outcome(&mut controlled)
@@ -2290,7 +2319,7 @@ mod tests {
                 modifiers: Modifiers::default(),
             })
             .unwrap();
-        assert_eq!(editor.playback().state, PlayState::Playing);
+        assert_eq!(editor.playback().state(), PlayState::Playing);
         assert!(editor.step_playback(0.).unwrap().include_start_closed);
         editor.update_snapshot().unwrap();
         let allocs = allocation_counter::measure(|| {
@@ -2311,7 +2340,7 @@ mod tests {
         });
         assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
         assert_eq!(
-            editor.playback().playhead,
+            editor.playback().playhead(),
             Tick(30 + FLICKS_PER_SECOND).into()
         );
     }
@@ -2325,8 +2354,11 @@ mod tests {
         let a = host.create_pane(viewport()).unwrap();
         let b = host.create_pane(viewport()).unwrap();
         exercise_editor(host.editor(a).unwrap(), track);
-        assert_eq!(ws.playback(), host.playback());
-        assert_eq!(host.pane(b).unwrap().session().playback, host.playback());
+        assert_eq!(ws.playback(), *host.pane(a).unwrap().session().playback());
+        assert_eq!(
+            host.pane(b).unwrap().session().playback().playhead(),
+            host.playback().playhead()
+        );
         let mut editor = host.editor(b).unwrap();
         let seek = editor
             .handle_input(TimelineInput::PointerDown {
@@ -2336,7 +2368,10 @@ mod tests {
             })
             .unwrap();
         assert!(seek.changes.playhead_changed);
-        assert_eq!(host.pane(a).unwrap().session().playback, host.playback());
+        assert_eq!(
+            host.pane(a).unwrap().session().playback().playhead(),
+            host.playback().playhead()
+        );
     }
 
     fn history_input(redo: bool) -> TimelineInput {
@@ -2374,9 +2409,9 @@ mod tests {
         let mut ws = DopesheetWorkspace::from_doc(doc.clone(), viewport()).unwrap();
         ws.session_mut().selection.keys.push((track, key));
         quantize(&mut ws.editor(), 20);
-        let mut delayed = ws.handle_input_controlled(history_input(false)).unwrap();
+        let mut delayed = ws.handle_input(history_input(false)).unwrap();
         ws.undo().unwrap();
-        let mut redo = ws.handle_input_controlled(history_input(true)).unwrap();
+        let mut redo = ws.handle_input(history_input(true)).unwrap();
         ws.reload_doc(doc).unwrap();
         ws.session_mut().selection.keys.push((track, key));
         quantize(&mut ws.editor(), 20);
@@ -2475,10 +2510,8 @@ mod tests {
             workspace.dispatch_input(down(140.)).unwrap();
             workspace.dispatch_input(motion(180.)).unwrap();
             if controlled {
-                let mut out = workspace.dispatch_input_controlled(up(180.)).unwrap();
-                assert!(out.commit_proposal().is_some());
-                assert!(workspace.apply_input_outcome(&mut out).is_err());
-                assert!(out.commit_proposal().is_some());
+                assert!(workspace.handle_input(up(180.)).is_err());
+                assert!(workspace.pending_transaction().is_none());
             } else {
                 assert!(workspace.dispatch_input(up(180.)).is_err());
             }
@@ -2556,18 +2589,19 @@ mod tests {
         assert_eq!(interval.delta, Tick(60).into());
         for id in [a, b, c] {
             let session = host.pane(id).unwrap().session();
-            assert_eq!(session.playback.state, PlayState::Playing);
-            assert_eq!(session.playback.playhead, Tick(60).into());
-            assert_eq!(session.playback.loop_mode.range(), Some(range));
+            assert_eq!(session.playback().state(), PlayState::Playing);
+            assert_eq!(session.playback().playhead(), Tick(60).into());
+            assert_eq!(session.playback().loop_mode().range(), Some(range));
             let out = host
                 .handle_input(id, TimelineInput::TickDt(Tick(5).into()))
                 .unwrap();
             assert!(out.needs_tick && out.playback_interval.is_none() && out.changes.is_empty());
         }
-        assert_eq!(host.playback().playhead, Tick(60).into());
+        assert_eq!(host.playback().playhead(), Tick(60).into());
     }
 
     #[test]
+    #[cfg(feature = "nle")]
     fn nle_dispatch_and_deletion_reconcile_selection_and_ripple_tracks() {
         use crate::model::{Clip, ClipTrack};
         let mut doc = TimelineDoc::new(DocId(775));

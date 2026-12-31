@@ -256,20 +256,18 @@ fn header_rows_revision_and_metrics_across_modes_and_reload() {
         assert!(!ws.update_snapshot().unwrap().0.rows);
         assert_eq!(ws.header_rows_revision(), rev);
         let layers = ws.layer_revisions();
-        let selected = !ws.header_rows()[0].selected;
+        let selected = !ws.snapshot().interaction.is_row_selected(0);
         ws.execute_outliner_command(Cmd::SelectTrack {
             track,
             intent: SelectionIntent::Toggle,
         })
         .unwrap();
-        assert!(ws.update_snapshot().unwrap().0.rows);
-        assert!(
-            ws.snapshot()
-                .damage()
-                .contains(&crate::ProjectionDamage::Rows)
-        );
-        assert_eq!(ws.header_rows()[0].selected, selected);
-        assert!(ws.header_rows_revision() > rev && ws.layer_revisions().rows > layers.rows);
+        let update = ws.update_snapshot_detailed().unwrap();
+        assert!(update.layers.selection && !update.layers.rows);
+        assert!(update.damage.contains(&crate::ProjectionDamage::Styles));
+        assert_eq!(ws.snapshot().interaction.is_row_selected(0), selected);
+        assert_eq!(ws.header_rows_revision(), rev);
+        assert!(ws.layer_revisions().interaction > layers.interaction);
         rev = ws.header_rows_revision();
     }
     let layers = ws.layer_revisions();
@@ -302,8 +300,11 @@ fn commit_summary_across_dispatch_undo_redo_and_direct_edits() {
         ws.dispatch_input(down(90.)).unwrap();
         ws.dispatch_input(motion(80.)).unwrap();
         let out = if controlled {
-            let mut out = ws.handle_input_controlled(up(80.)).unwrap();
-            assert_eq!(out.pending_kind(), Some(CommitKind::Moved));
+            let mut out = ws.handle_input(up(80.)).unwrap();
+            assert_eq!(
+                ws.pending_transaction().map(PendingTransaction::kind),
+                Some(CommitKind::Moved)
+            );
             assert!(out.committed.is_none());
             ws.apply_input_outcome(&mut out).unwrap().unwrap();
             assert!(!out.has_pending_action());
@@ -496,7 +497,7 @@ fn row_scaling_and_scroll_report_the_projected_anchor() {
         .unwrap();
     assert!(out.changes.scroll_changed && !out.changes.zoom_changed);
     let out = ws
-        .handle_input_controlled(TimelineInput::Wheel {
+        .handle_input(TimelineInput::Wheel {
             delta_x: 0.,
             delta_y: 1.,
             pointer_px: (50., 80.),

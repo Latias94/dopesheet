@@ -1,8 +1,8 @@
 use super::{
-    ApplyReceipt, CoalesceKey, CommitKind, CommitSummary, CoreError, DocumentStamp,
-    EditCapabilities, EditDelta, EditOutcome, EditPolicy, HistoryJumpStamp, KeyClipboard,
-    MISSING_PANE, MultiViewHost, PaneLinkPolicy, Result, SessionId, String, TrackId, Vec,
-    apply_delta, plan_move_sibling, plan_move_track,
+    ApplyReceipt, CoalesceKey, CommitKind, CoreError, DocumentStamp, EditCapabilities, EditDelta,
+    EditOutcome, HistoryCommand, HistoryJumpStamp, KeyClipboard, MISSING_PANE, MultiViewHost,
+    PaneLinkPolicy, Result, SessionId, String, TrackId, Vec, plan_move_sibling, plan_move_track,
+    transactions::Payload,
 };
 
 impl MultiViewHost {
@@ -16,6 +16,7 @@ impl MultiViewHost {
         if receipts.is_empty() {
             return Ok(());
         }
+        self.expected_head = self.doc.stamp();
         self.observe_preview();
         let mut restored = Vec::new();
         for (&id, pane) in &mut self.panes {
@@ -93,48 +94,35 @@ impl MultiViewHost {
         label: &str,
         coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        let kind = if matches!(
-            delta.forward_ops.as_slice(),
-            [crate::transaction::EditOp::MoveTrack { .. }]
-        ) {
-            CommitKind::Reordered
-        } else {
-            CommitKind::Edited
+        self.doc.validate_stamp(delta.stamp)?;
+        let forward = EditDelta {
+            stamp: delta.stamp,
+            forward_ops: delta.forward_ops.clone(),
+            dirty_tracks: delta.dirty_tracks.clone(),
+            selection: delta.selection.clone(),
+            inverse_ops: Vec::new(),
         };
-        self.publish_edit(origin, delta, kind, label, coalesce)
+        self.publish_outcome(origin, EditOutcome::Changed(forward), label, coalesce)
     }
 
-    pub(super) fn publish_edit(
+    /// Submit an owned NLE plan including split handles and affected tracks.
+    #[cfg(feature = "nle")]
+    pub fn apply_edit_plan(
         &mut self,
         origin: Option<SessionId>,
-        delta: &EditDelta,
+        plan: crate::EditPlan,
         kind: CommitKind,
         label: &str,
-        coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        if let Some(id) = origin {
-            let capabilities = self
-                .pane(id)
-                .ok_or(MISSING_PANE)?
-                .session
-                .edit_capabilities();
-            if self.panes[&id].session.edit_policy() == EditPolicy::ReadOnly
-                || !capabilities.allows_delta(&self.doc, delta)
-            {
-                return Err(CoreError::EditRejected("read-only session"));
-            }
-        }
-        self.doc.validate_stamp(delta.stamp)?;
-        self.reconcile_external_doc_edit()?;
-        let Some(applied) = apply_delta(&mut self.doc, delta)?.into_inner() else {
-            return Ok(None);
-        };
-        let receipt = applied.receipt.clone();
-        let summary = CommitSummary::from_delta(kind, label, applied.delta(), &receipt);
-        self.history.record_coalesced(applied, label, coalesce)?;
-        self.last_commit = Some(summary);
-        self.broadcast(origin, core::slice::from_ref(&receipt))?;
-        Ok(Some(receipt))
+        self.stage(
+            origin,
+            Payload::Plan(plan),
+            kind,
+            label,
+            EditCapabilities::CLIP_EDIT,
+            None,
+        )?;
+        self.route_pending()
     }
 
     pub fn apply_outcome(
@@ -180,17 +168,33 @@ impl MultiViewHost {
         label: &str,
         coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        match outcome {
-            EditOutcome::NoChange => Ok(None),
-            EditOutcome::Changed(delta) => self.publish_delta(origin, &delta, label, coalesce),
-        }
+        let Some(delta) = outcome.into_inner() else {
+            return Ok(None);
+        };
+        let kind = if matches!(
+            delta.forward_ops.as_slice(),
+            [crate::transaction::EditOp::MoveTrack { .. }]
+        ) {
+            CommitKind::Reordered
+        } else {
+            CommitKind::Edited
+        };
+        self.stage(
+            origin,
+            Payload::Delta(delta),
+            kind,
+            label,
+            EditCapabilities::empty(),
+            coalesce,
+        )?;
+        self.route_pending()
     }
 
     pub fn break_history_coalescing(&mut self) {
         self.history.break_coalescing();
     }
 
-    pub(super) fn require_capabilities(
+    pub(in crate::workspace) fn require_capabilities(
         &self,
         id: SessionId,
         required: EditCapabilities,
@@ -210,7 +214,7 @@ impl MultiViewHost {
         edit: crate::KeyFieldEdit,
         coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        self.require_capabilities(id, edit.required_capability() | EditCapabilities::HISTORY)?;
+        self.require_capabilities(id, edit.required_capability())?;
         let outcome = crate::plan_key_field_edit(&self.doc, track, key, edit)?;
         self.apply_outcome_from_coalesced(id, outcome, edit.label(), coalesce)
     }
@@ -222,7 +226,7 @@ impl MultiViewHost {
         edit: crate::ClipFieldEdit,
         coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        self.require_capabilities(id, edit.required_capability() | EditCapabilities::HISTORY)?;
+        self.require_capabilities(id, edit.required_capability())?;
         let outcome = crate::plan_clip_field_edit(&self.doc, clip, edit)?;
         self.apply_outcome_from_coalesced(id, outcome, edit.label(), coalesce)
     }
@@ -234,7 +238,7 @@ impl MultiViewHost {
         edit: crate::MarkerFieldEdit,
         coalesce: Option<CoalesceKey>,
     ) -> Result<Option<ApplyReceipt>> {
-        self.require_capabilities(id, edit.required_capability() | EditCapabilities::HISTORY)?;
+        self.require_capabilities(id, edit.required_capability())?;
         let label = edit.label();
         let outcome = crate::plan_marker_field_edit(&self.doc, marker, edit)?;
         self.apply_outcome_from_coalesced(id, outcome, label, coalesce)
@@ -261,73 +265,99 @@ impl MultiViewHost {
     }
 
     pub fn undo(&mut self) -> Result<Option<ApplyReceipt>> {
-        self.reconcile_external_doc_edit()?;
-        let label = self.history.undo_label().map(String::from);
-        let receipt = self.history.undo(&mut self.doc)?;
-        self.publish_history(CommitKind::Undo, label, receipt.as_slice())?;
-        Ok(receipt)
+        self.history_from(None, HistoryCommand::Undo)
     }
-
     pub fn redo(&mut self) -> Result<Option<ApplyReceipt>> {
-        self.reconcile_external_doc_edit()?;
-        let label = self.history.redo_label().map(String::from);
-        let receipt = self.history.redo(&mut self.doc)?;
-        self.publish_history(CommitKind::Redo, label, receipt.as_slice())?;
-        Ok(receipt)
+        self.history_from(None, HistoryCommand::Redo)
     }
-
-    fn publish_history(
+    pub(in crate::workspace) fn history_from(
         &mut self,
-        kind: CommitKind,
-        label: Option<String>,
-        receipts: &[ApplyReceipt],
-    ) -> Result<()> {
-        if let Some(receipt) = receipts.last() {
-            self.last_commit = Some(CommitSummary::from_history(
-                kind,
-                label.unwrap_or_default(),
-                receipt,
-            ));
-        }
-        self.broadcast(None, receipts)
+        origin: Option<SessionId>,
+        command: HistoryCommand,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.stage_history(origin, command)?;
+        self.route_pending()
     }
-
+    pub(super) fn stage_history(
+        &mut self,
+        origin: Option<SessionId>,
+        command: HistoryCommand,
+    ) -> Result<()> {
+        self.ensure_available()?;
+        self.reconcile_external_doc_edit()?;
+        if let Some(id) = origin {
+            self.ensure_editable(id)?;
+        }
+        let current = self.history.current_position();
+        let position = match command {
+            HistoryCommand::Undo if self.can_undo() => current - 1,
+            HistoryCommand::Redo if self.can_redo() => current + 1,
+            _ => return Ok(()),
+        };
+        self.stage_jump(
+            origin,
+            self.history.jump_stamp().expect("bound history"),
+            position,
+        )
+    }
+    fn stage_jump(
+        &mut self,
+        origin: Option<SessionId>,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<()> {
+        self.ensure_available()?;
+        self.doc.validate_stamp(stamp.doc)?;
+        self.reconcile_external_doc_edit()?;
+        if Some(stamp) != self.history.jump_stamp() {
+            return Err(CoreError::EditRejected("stale history positions"));
+        }
+        let current = self.history.current_position();
+        if position == current {
+            return Ok(());
+        }
+        let (cmd, kind, index) = if position < current {
+            (HistoryCommand::Undo, CommitKind::Undo, position + 1)
+        } else {
+            (HistoryCommand::Redo, CommitKind::Redo, position)
+        };
+        let label = String::from(
+            self.history
+                .entry_at(index)
+                .ok_or(CoreError::EditRejected("invalid history position"))?
+                .label,
+        );
+        self.stage(
+            origin,
+            Payload::History(cmd, stamp, position),
+            kind,
+            &label,
+            EditCapabilities::HISTORY,
+            None,
+        )
+    }
     pub fn jump_history_stamped(
         &mut self,
         stamp: HistoryJumpStamp,
         position: usize,
     ) -> Result<Option<ApplyReceipt>> {
-        self.doc.validate_stamp(stamp.doc)?;
-        self.reconcile_external_doc_edit()?;
-        let undo = position < self.history.current_position();
-        // Entries are one-based. The summary describes the final replayed edit.
-        let index = if undo { position + 1 } else { position };
-        let label = self
-            .history
-            .entry_at(index)
-            .map(|entry| String::from(entry.label));
-        let mut receipts = self
-            .history
-            .jump_to_stamped(&mut self.doc, stamp, position)?;
-        self.publish_history(
-            if undo {
-                CommitKind::Undo
-            } else {
-                CommitKind::Redo
-            },
-            label,
-            &receipts,
-        )?;
-        Ok(receipts.pop())
+        self.jump_from(None, stamp, position)
     }
-
-    /// Returns the last publication, after broadcasting every intermediate step.
+    pub(in crate::workspace) fn jump_from(
+        &mut self,
+        origin: Option<SessionId>,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.stage_jump(origin, stamp, position)?;
+        self.route_pending()
+    }
     pub fn jump_history(
         &mut self,
         expected_stamp: DocumentStamp,
         target_position: usize,
     ) -> Result<Option<ApplyReceipt>> {
-        self.doc().validate_stamp(expected_stamp)?;
+        self.doc.validate_stamp(expected_stamp)?;
         self.reconcile_external_doc_edit()?;
         let stamp = self
             .history
@@ -365,6 +395,25 @@ impl MultiViewHost {
         crate::interaction::plan_copy_keys(&self.doc, &self.panes[&id].session.selection)
     }
 
+    pub(in crate::workspace) fn insert_keys(
+        &mut self,
+        origin: Option<SessionId>,
+        outcome: EditOutcome,
+        label: &str,
+    ) -> Result<Option<ApplyReceipt>> {
+        let Some(delta) = outcome.into_inner() else {
+            return Ok(None);
+        };
+        self.stage(
+            origin,
+            Payload::Delta(delta),
+            CommitKind::Inserted,
+            label,
+            EditCapabilities::CLIPBOARD | EditCapabilities::KEY_EDIT,
+            None,
+        )?;
+        self.route_pending()
+    }
     pub fn paste_keys_from(
         &mut self,
         id: SessionId,
@@ -386,11 +435,7 @@ impl MultiViewHost {
         let Some(keys) = source.or(self.clipboard.as_ref()) else {
             return Ok(None);
         };
-        let EditOutcome::Changed(delta) =
-            crate::interaction::plan_paste_keys(&self.doc, keys, options)?
-        else {
-            return Ok(None);
-        };
-        self.publish_edit(Some(id), &delta, CommitKind::Inserted, "Paste keys", None)
+        let outcome = crate::interaction::plan_paste_keys(&self.doc, keys, options)?;
+        self.insert_keys(Some(id), outcome, "Paste keys")
     }
 }

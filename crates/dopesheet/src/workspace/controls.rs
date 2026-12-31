@@ -4,6 +4,13 @@ use super::{
     Result, SessionId, TimelineEditor, TrackId, Viewport2D,
 };
 use crate::{
+    BoundsScope, CommitDecision, CommitKind, CommitPolicy, DenseCurveOutput, HistoryPolicy,
+    OutlinerCommand, PendingTransaction, PlanResult, PublishedTransaction, RangeBarConfig,
+    RangeBarGeometry, SeekCause, SnapshotUpdate, TickRange, TickReal, TimeBounds, TimeRangeDrag,
+    TimelineCommand, TimelineUndoRecord, TransportRevisions, ValueRangeDrag,
+    interaction::{GestureCancellation, InputOutcome, TimelineInput},
+};
+use crate::{
     ClipFieldEdit, ClipId, CoalesceKey, KeyFieldEdit, KeyMap, MarkerFieldEdit, MarkerId,
     RowHeightPolicy, time::ruler::RulerMode, view::ViewMode,
 };
@@ -17,6 +24,159 @@ impl DopesheetWorkspace {
 macro_rules! pane_controls {
     ($ty:ty) => {
         impl $ty {
+            pub fn commit_policy(&self) -> CommitPolicy {
+                self.parts().0.commit_policy()
+            }
+            pub fn set_commit_policy(&mut self, policy: CommitPolicy) {
+                self.parts_mut().0.set_commit_policy(policy);
+            }
+            pub fn history_policy(&self) -> HistoryPolicy {
+                self.parts().0.history_policy()
+            }
+            pub fn set_history_policy(&mut self, policy: HistoryPolicy) {
+                self.parts_mut().0.set_history_policy(policy);
+            }
+            pub fn pending_transaction(&self) -> Option<&PendingTransaction> {
+                self.parts().0.pending_transaction()
+            }
+            pub fn accept_pending(&mut self) -> Result<Option<PublishedTransaction>> {
+                self.parts_mut().0.accept_pending()
+            }
+            pub fn reject_pending(&mut self) -> Result<GestureCancellation> {
+                self.parts_mut().0.reject_pending()
+            }
+            pub fn take_last_undo_record(&mut self) -> Option<TimelineUndoRecord> {
+                self.parts_mut().0.take_last_undo_record()
+            }
+            pub fn replay_undo(
+                &mut self,
+                record: TimelineUndoRecord,
+            ) -> Result<PublishedTransaction> {
+                self.parts_mut().0.replay_undo(record)
+            }
+            #[cfg(feature = "nle")]
+            pub fn apply_edit_plan(
+                &mut self,
+                plan: crate::EditPlan,
+                kind: CommitKind,
+                label: &str,
+            ) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.apply_edit_plan(Some(id), plan, kind, label)
+            }
+            pub fn apply_external_delta(
+                &mut self,
+                delta: &EditDelta,
+                kind: CommitKind,
+                label: &str,
+            ) -> Result<Option<PublishedTransaction>> {
+                let (host, id) = self.parts_mut();
+                host.apply_external_delta(Some(id), delta, kind, label)
+            }
+            pub fn dispatch_input_with_gate(
+                &mut self,
+                input: TimelineInput,
+                gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+            ) -> PlanResult<(InputOutcome, Option<PublishedTransaction>)> {
+                if matches!(input, TimelineInput::TickDt(_)) {
+                    return Ok((self.handle_input(input)?, None));
+                }
+                let (host, id) = self.parts_mut();
+                host.dispatch_input_with_gate(id, input, gate)
+            }
+            pub fn execute_command_with_gate(
+                &mut self,
+                command: TimelineCommand,
+                gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+            ) -> PlanResult<(InputOutcome, Option<PublishedTransaction>)> {
+                let (host, id) = self.parts_mut();
+                host.execute_command_with_gate(id, command, gate)
+            }
+            pub fn execute_outliner_command_with_gate(
+                &mut self,
+                command: OutlinerCommand,
+                gate: impl FnMut(&PendingTransaction) -> CommitDecision,
+            ) -> Result<(InputOutcome, Option<PublishedTransaction>)> {
+                let (host, id) = self.parts_mut();
+                host.execute_outliner_command_with_gate(id, command, gate)
+            }
+            pub fn playhead_seek_revision(&self) -> u64 {
+                self.session().playhead_seek_revision()
+            }
+            pub fn transport_revisions(&self) -> TransportRevisions {
+                self.session().transport_revisions()
+            }
+            pub fn last_seek_cause(&self) -> Option<SeekCause> {
+                self.session().last_seek_cause()
+            }
+            pub fn work_range(&self) -> Option<TickRange> {
+                self.session().work_range()
+            }
+            pub fn set_work_range(&mut self, range: Option<TickRange>) {
+                self.session_mut().set_work_range(range);
+            }
+            pub fn time_bounds(&self, scope: BoundsScope) -> Result<Option<TimeBounds>> {
+                self.session().time_bounds(self.doc(), scope)
+            }
+            pub fn begin_breakdown_scrub(
+                &mut self,
+                tracks: &[TrackId],
+                at_tick: crate::Tick,
+                tangent_mode: Option<crate::curve::TangentMode>,
+            ) -> Result<crate::LeaseId> {
+                let (host, id) = self.parts_mut();
+                host.begin_breakdown_scrub(id, tracks, at_tick, tangent_mode)
+            }
+            pub fn update_breakdown_scrub(&mut self, factor: f64) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.update_breakdown_scrub(id, factor)
+            }
+            pub fn update_snapshot_detailed(&mut self) -> Result<SnapshotUpdate<'_>> {
+                let (host, id) = self.parts_mut();
+                host.update_snapshot_detailed(id)
+            }
+            pub fn set_dense_curve_output(&mut self, mode: DenseCurveOutput) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.set_dense_curve_output(id, mode)
+            }
+            pub fn set_time_window(&mut self, bounds: TimeBounds) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.set_time_window(id, bounds)
+            }
+            pub fn time_range_bar(
+                &self,
+                domain: TimeBounds,
+                config: RangeBarConfig,
+            ) -> Result<RangeBarGeometry> {
+                let (host, id) = self.parts();
+                host.time_range_bar(id, domain, config)
+            }
+            pub fn apply_time_range_drag(
+                &mut self,
+                drag: &TimeRangeDrag,
+                x_px: f32,
+                min_span: TickReal,
+            ) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.apply_time_range_drag(id, drag, x_px, min_span)
+            }
+            pub fn value_range_bar(
+                &self,
+                domain: [f64; 2],
+                config: RangeBarConfig,
+            ) -> Result<RangeBarGeometry> {
+                let (host, id) = self.parts();
+                host.value_range_bar(id, domain, config)
+            }
+            pub fn apply_value_range_drag(
+                &mut self,
+                drag: &ValueRangeDrag,
+                y_px: f32,
+                min_span: f64,
+            ) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.apply_value_range_drag(id, drag, y_px, min_span)
+            }
             pub fn mutate_viewport(
                 &mut self,
                 mutate: impl FnOnce(&mut Viewport2D),

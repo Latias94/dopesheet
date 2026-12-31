@@ -121,6 +121,11 @@ fn shared_playhead_preserves_laps_and_steps_independent_sources_once() {
     let b = host.create_pane(Viewport2D::default()).unwrap();
     let c = host.create_pane(Viewport2D::default()).unwrap();
     for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+        host.set_clock_binding(
+            id,
+            crate::ClockBinding::Group(crate::ClockGroupId(u64::from(group))),
+        )
+        .unwrap();
         host.set_pane_link(
             id,
             Some(LinkGroupId::from_raw(group, 1)),
@@ -138,28 +143,40 @@ fn shared_playhead_preserves_laps_and_steps_independent_sources_once() {
             modifiers: Modifiers::default(),
         })
         .unwrap();
-    assert_eq!(host.playback().state, PlayState::Paused);
+    assert_eq!(host.playback().state(), PlayState::Paused);
     let dt = 225. / host.doc().timebase().ticks_per_second as f64;
     let interval = host.step_playback(dt).unwrap();
     assert_eq!(interval.start, Tick(100).into());
     assert_eq!(interval.delta, Tick(225).into());
     assert_eq!(interval.loop_window, Some(range));
     for id in [a, b] {
-        assert_eq!(host.panes[&id].session.playback.playhead, Tick(25).into());
+        assert_eq!(
+            host.panes[&id].session.playback().playhead(),
+            Tick(25).into()
+        );
         assert_eq!(host.panes[&id].playback_interval(), Some(interval));
     }
-    assert_eq!(host.panes[&b].session.playback.state, PlayState::Paused);
+    assert_eq!(
+        host.panes[&b].session.playback().state(),
+        PlayState::Playing
+    );
     host.editor(b).unwrap().play();
     host.editor(c).unwrap().play();
     let interval = host.step_playback(dt).unwrap();
     assert_eq!(interval.start, Tick(25).into());
-    assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+    assert_eq!(
+        host.panes[&b].session.playback().playhead(),
+        Tick(50).into()
+    );
     assert_eq!(host.panes[&b].playback_interval(), Some(interval));
     assert_eq!(
         host.panes[&c].playback_interval().unwrap().delta,
         Tick(225).into()
     );
-    assert_eq!(host.panes[&c].session.playback.playhead, Tick(225).into());
+    assert_eq!(
+        host.panes[&c].session.playback().playhead(),
+        Tick(225).into()
+    );
 }
 
 #[test]
@@ -168,6 +185,8 @@ fn pane_transport_respects_capabilities_and_group_boundaries() {
     let b = host.create_pane(Viewport2D::default()).unwrap();
     let c = host.create_pane(Viewport2D::default()).unwrap();
     for (id, group) in [(a, 1), (b, 1), (c, 2)] {
+        host.set_clock_binding(id, crate::ClockBinding::Independent)
+            .unwrap();
         host.set_pane_link(
             id,
             Some(LinkGroupId::from_raw(group, 1)),
@@ -180,12 +199,15 @@ fn pane_transport_respects_capabilities_and_group_boundaries() {
     editor.play();
     editor.set_loop_range(Some(range));
     editor.set_loop_enabled(false);
-    assert_eq!(editor.playback().loop_mode.range(), None);
+    assert_eq!(editor.playback().loop_mode().range(), None);
     editor.toggle_loop(None);
     editor.seek(Tick(20).into());
     let saved = editor.playback();
-    assert_eq!(saved.loop_mode.range(), Some(range));
-    assert_eq!(host.panes[&b].session.playback.playhead, Tick(20).into());
+    assert_eq!(saved.loop_mode().range(), Some(range));
+    assert_eq!(
+        host.panes[&b].session.playback().playhead(),
+        Tick(20).into()
+    );
     assert!(!host.panes[&b].session.loop_enabled());
     host.set_edit_capabilities(a, EditCapabilities::SELECTION)
         .unwrap();
@@ -201,10 +223,10 @@ fn pane_transport_respects_capabilities_and_group_boundaries() {
     host.set_edit_capabilities(a, EditCapabilities::TRANSPORT)
         .unwrap();
     host.editor(a).unwrap().stop().unwrap();
-    assert_eq!(host.panes[&a].session.playback.state, PlayState::Paused);
-    assert_eq!(host.panes[&b].session.playback.playhead, Tick(50).into());
+    assert_eq!(host.panes[&a].session.playback().state(), PlayState::Paused);
+    assert_eq!(host.panes[&b].session.playback().playhead(), Tick(0).into());
     assert_eq!(
-        host.panes[&c].session.playback,
+        *host.panes[&c].session.playback(),
         PlaybackController::default()
     );
     assert_eq!(host.playback(), PlaybackController::default());
@@ -337,14 +359,14 @@ fn linked_panes_accept_only_shared_fields_without_echo() {
     source.selection.keys.push((track, key));
     source.viewport.time_min = Tick(14).into();
     source.viewport.value_max = 36.;
-    source.playback.playhead = Tick(90).into();
+    source.playback_mut().seek(Tick(90).into());
     host.sync_links(origin).unwrap();
     let target_pane = host.pane(target).unwrap();
     let stamp = target_pane.last_link().unwrap();
     assert_eq!(stamp.0, origin);
     assert_eq!(target_pane.session.viewport.time_min, Tick(14).into());
     assert_ne!(target_pane.session.viewport.value_max, 36.);
-    assert_eq!(target_pane.session.playback.playhead, Tick(90).into());
+    assert_eq!(target_pane.session.playback().playhead(), Tick(90).into());
     assert_eq!(target_pane.session.selection.keys, [(track, key)]);
     host.sync_links(target).unwrap();
     assert_eq!(host.pane(origin).unwrap().last_link(), Some(stamp));
@@ -352,14 +374,15 @@ fn linked_panes_accept_only_shared_fields_without_echo() {
     host.execute_command(origin, TimelineCommand::TogglePlayback)
         .unwrap();
     host.step_playback(0.125).unwrap();
-    let advanced = host.pane(origin).unwrap().session.playback.playhead;
+    let advanced = host.pane(origin).unwrap().session.playback().playhead();
     assert!(advanced > Tick(90).into());
     let peer = host.pane(target).unwrap();
-    assert_eq!(peer.session.playback.playhead, advanced);
-    assert_eq!(peer.session.playback.state, PlayState::Paused);
+    assert_eq!(peer.session.playback().playhead(), advanced);
+    assert_eq!(peer.session.playback().state(), PlayState::Playing);
     let next_stamp = peer.last_link().unwrap();
     assert_eq!(next_stamp.0, origin);
-    assert!(next_stamp.1 > stamp.1);
+    // A shared clock step is not a link event.
+    assert_eq!(next_stamp, stamp);
     host.sync_links(target).unwrap();
     assert_eq!(host.pane(origin).unwrap().last_link(), Some(next_stamp));
 }

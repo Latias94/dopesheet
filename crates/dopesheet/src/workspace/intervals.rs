@@ -41,3 +41,93 @@ impl<'a> IntoIterator for &'a PlaybackIntervals {
         self.iter()
     }
 }
+
+impl PlaybackIntervals {
+    pub fn clear(&mut self) {
+        self.used = 0;
+        self.overflow.clear();
+    }
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+    pub fn capacity(&self) -> usize {
+        self.inline.len().max(self.overflow.capacity())
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.len().saturating_add(additional);
+        if needed > self.capacity() {
+            self.overflow.reserve(needed - self.overflow.len());
+        }
+    }
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut intervals = Self::default();
+        intervals.reserve(cap);
+        intervals
+    }
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, EvalInterval> {
+        if self.overflow.is_empty() {
+            self.inline[..self.used].iter_mut()
+        } else {
+            self.overflow.iter_mut()
+        }
+    }
+}
+impl Extend<EvalInterval> for PlaybackIntervals {
+    fn extend<I: IntoIterator<Item = EvalInterval>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
+        for interval in iter {
+            self.push(interval);
+        }
+    }
+}
+impl FromIterator<EvalInterval> for PlaybackIntervals {
+    fn from_iter<I: IntoIterator<Item = EvalInterval>>(iter: I) -> Self {
+        let mut intervals = Self::default();
+        intervals.extend(iter);
+        intervals
+    }
+}
+impl IntoIterator for PlaybackIntervals {
+    type Item = EvalInterval;
+    type IntoIter = core::iter::Chain<
+        core::iter::Take<core::array::IntoIter<EvalInterval, 2>>,
+        alloc::vec::IntoIter<EvalInterval>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        let count = if self.overflow.is_empty() {
+            self.used
+        } else {
+            0
+        };
+        self.inline.into_iter().take(count).chain(self.overflow)
+    }
+}
+impl<'a> IntoIterator for &'a mut PlaybackIntervals {
+    type Item = &'a mut EvalInterval;
+    type IntoIter = core::slice::IterMut<'a, EvalInterval>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ClockGroupId(pub u64);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClockBinding {
+    #[default]
+    Shared,
+    Independent,
+    Group(ClockGroupId),
+    External,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanePlaybackInterval {
+    pub session_id: crate::SessionId,
+    pub interval: EvalInterval,
+}

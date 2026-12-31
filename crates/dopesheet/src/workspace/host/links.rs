@@ -17,6 +17,9 @@ pub(super) struct LinkState {
 }
 
 impl LinkState {
+    pub(super) fn observe_clock(&mut self, playhead: TickReal) {
+        self.playhead = Some(playhead);
+    }
     fn observe(&mut self, session: &TimelineSession, fields: PaneLinkPolicy) -> PaneLinkPolicy {
         use PaneLinkPolicy as Link;
         let viewport = session.viewport;
@@ -35,7 +38,7 @@ impl LinkState {
             (viewport.time_min, viewport.time_spanned)
         );
         observe!(GRAPH_Y, graph, (viewport.value_min, viewport.value_max));
-        observe!(PLAYHEAD, playhead, session.playback.playhead);
+        observe!(PLAYHEAD, playhead, session.playback().playhead());
         observe!(COLLAPSE, collapse, session.collapsed_tracks.revision());
         observe!(FILTER, filter, session.track_filter.revision());
         observe!(SELECTION, selection, session.selection.revision());
@@ -67,6 +70,9 @@ impl MultiViewHost {
 
     /// Call after direct session writes. Input dispatch and framing propagate automatically.
     pub fn sync_links(&mut self, origin: SessionId) -> Result<()> {
+        if self.contains_pane(origin) {
+            self.mirror_shared_playback(origin);
+        }
         self.sync_fields(origin, PaneLinkPolicy::all())
     }
 
@@ -92,7 +98,7 @@ impl MultiViewHost {
             return;
         }
         let viewport = session.viewport;
-        let playhead = session.playback.playhead;
+        let playhead = session.playback().playhead();
         let follow = session.follow_active_preview;
         let selected = changed
             .contains(Link::SELECTION)
@@ -133,7 +139,9 @@ impl MultiViewHost {
             }
             if link.contains(Link::PLAYHEAD) {
                 accepted |= Link::PLAYHEAD;
-                session.playback.playhead = playhead;
+                if session.playback().playhead() != playhead {
+                    session.playback_mut().seek(playhead);
+                }
             }
             if link.contains(Link::FOLLOW_PREVIEW) {
                 accepted |= Link::FOLLOW_PREVIEW;

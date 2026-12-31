@@ -167,7 +167,7 @@ impl ShardedCurveBatch {
         requests: &[CurveEvalRequest],
         shard_count: usize,
     ) -> Result<Self> {
-        Self::compile_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_curve())
+        Self::compile_with_policy(doc, requests, shard_count, EvalPolicy::playback())
     }
 
     pub fn compile_with_policy(
@@ -186,7 +186,7 @@ impl ShardedCurveBatch {
         requests: &[LayerCurveRequest],
         shard_count: usize,
     ) -> Result<Self> {
-        Self::compile_layers_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_layer())
+        Self::compile_layers_with_policy(doc, requests, shard_count, EvalPolicy::playback())
     }
 
     pub fn compile_layers_with_policy(
@@ -210,7 +210,7 @@ impl ShardedCurveBatch {
         requests: &[CurveEvalRequest],
         shard_count: usize,
     ) -> Result<()> {
-        self.compile_into_with_policy(doc, requests, shard_count, EvalPolicy::legacy_v03_curve())
+        self.compile_into_with_policy(doc, requests, shard_count, EvalPolicy::playback())
     }
 
     pub fn compile_into_with_policy(
@@ -238,12 +238,7 @@ impl ShardedCurveBatch {
         requests: &[LayerCurveRequest],
         shard_count: usize,
     ) -> Result<()> {
-        self.compile_layers_into_with_policy(
-            doc,
-            requests,
-            shard_count,
-            EvalPolicy::legacy_v03_layer(),
-        )
+        self.compile_layers_into_with_policy(doc, requests, shard_count, EvalPolicy::playback())
     }
 
     pub fn compile_layers_into_with_policy(
@@ -324,7 +319,7 @@ struct QuatShard {
 
 /// A reusable, parallel batch of committed quaternion tracks.
 ///
-/// Shards use the serial quaternion mixer's document-wide `SOLO` and ancestor
+/// Shards use the serial quaternion mixer's request-wide `SOLO` and ancestor
 /// rules. Blend weights must be finite and are clamped to `[0, 1]` by the mixer.
 /// A positive shard count is capped at the output length.
 #[derive(Debug, Default)]
@@ -381,11 +376,31 @@ impl ShardedQuatBatch {
             }
         }
 
+        // Resolve playback solo over the original request set, before slot
+        // partitioning. A muted writer or a clamped zero gain cannot activate it.
+        let effective_solo = |request: &QuatEvalRequest| {
+            if request.weight <= 0.0 {
+                return false;
+            }
+            let mut solo = false;
+            for id in core::iter::once(request.track).chain(doc.ancestors_of(request.track)) {
+                let flags = doc.track(id).expect("validated track").properties().flags;
+                if flags.contains(crate::model::TrackFlags::MUTE) {
+                    return false;
+                }
+                solo |= flags.contains(crate::model::TrackFlags::SOLO);
+            }
+            solo
+        };
+        let solo = requests.iter().any(effective_solo);
         let shards = layout.slots.prepare_shards(&mut self.shards)?;
         for shard in &mut *shards {
             shard.requests.clear();
         }
         for &request in requests {
+            if solo && !effective_solo(&request) {
+                continue;
+            }
             let (index, slot) = layout.slots.locate(request.slot);
             shards[index]
                 .requests
@@ -829,15 +844,30 @@ mod tests {
         let mut actual = expected;
         for requests in [&layers, &static_layers] {
             serial.compile_layers_into(&doc, requests).unwrap();
+            // The free layer evaluator still filters locked ancestors. Compare
+            // that API with its explicit policy, and playback with the serial batch.
+            let mut filtered = ShardedCurveBatch::new();
             for count in SHARD_COUNTS {
                 sharded.compile_layers_into(&doc, requests, count).unwrap();
+                filtered
+                    .compile_layers_into_with_policy(
+                        &doc,
+                        requests,
+                        count,
+                        EvalPolicy {
+                            lock: crate::eval::LockEvalBehavior::AncestorsOnly,
+                            solo_inheritance: crate::eval::SoloInheritance::SelfOnly,
+                            ..EvalPolicy::playback()
+                        },
+                    )
+                    .unwrap();
                 for time in sample_times() {
                     evaluate_layers_batch(&doc, requests, time, &SCALAR_BASE, &mut expected)
                         .unwrap();
                     serial
                         .evaluate(&doc, time, &SCALAR_BASE, &mut compiled)
                         .unwrap();
-                    sharded
+                    filtered
                         .evaluate(&doc, time, &SCALAR_BASE, &mut actual)
                         .unwrap();
                     assert_eq!(
@@ -845,6 +875,9 @@ mod tests {
                         expected.map(f64::to_bits),
                         "{count} shards at {time:?}"
                     );
+                    sharded
+                        .evaluate(&doc, time, &SCALAR_BASE, &mut actual)
+                        .unwrap();
                     assert_eq!(
                         actual.map(f64::to_bits),
                         compiled.map(f64::to_bits),
