@@ -11,7 +11,7 @@ use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MarkerId, MultiViewHost, Sess
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
 use dopesheet::TimelineEditor;
 
-/// Reads the canonical key, replaces one field and records one undo entry if it changed.
+/// Reads the canonical key, replaces one field and submits the change under the workspace commit policy.
 pub fn apply_key_field_edit(
     ws: &mut DopesheetWorkspace,
     track: TrackId,
@@ -21,7 +21,7 @@ pub fn apply_key_field_edit(
     Ok(ws.apply_key_field_edit(track, id, edit, None)?.is_some())
 }
 
-/// Reads the canonical clip, replaces one field and records one undo entry if it changed.
+/// Reads the canonical clip, replaces one field and submits the change under the workspace commit policy.
 pub fn apply_clip_field_edit(
     ws: &mut DopesheetWorkspace,
     id: ClipId,
@@ -43,12 +43,12 @@ impl TimelineInspector {
         Self::default()
     }
 
-    /// Renders the inspector and returns whether a field committed into workspace history.
+    /// Renders the inspector and returns whether a field was published.
     pub fn show(&mut self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_view(ui, id, &mut TimelineEditor::Workspace(ws))
+        self.show_view(ui, id, &mut ws.editor())
     }
 
-    /// Renders the inspector for a pane selection and commits through the shared host history.
+    /// Renders the inspector for a pane selection and uses the host commit policy.
     pub fn show_pane(
         &mut self,
         ui: &Ui,

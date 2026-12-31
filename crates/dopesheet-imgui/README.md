@@ -4,10 +4,16 @@ Dear ImGui adapter and interactive timeline/F-Curve widget suite for [`dopesheet
 
 ## Highlights
 
-- **Zero-Allocation Draw Path**: Renders curves, M4 envelopes, and grid lines strictly via `DrawListMut::path_clear` / `path_line_to` / `path_stroke` with stack-formatted ruler and timecode labels.
+- **Zero-Allocation Draw Path**: Streams polylines through `DrawListMut::path_clear` / `path_line_to` / `path_stroke`. Set `viewport.dense_curve_output` to `DenseCurveOutput::Envelope` for filled extrema or `Both` to layer the polyline over the envelope.
 - **Complete Authoring Studio (`TimelineWidget`)**: DopeSheet, GraphEditor (`Raw` / `Normalized` / `GroupedByUnit`), synchronized `Split` view, variable-tempo musical & drop-frame SMPTE rulers, hit-locked context menu, field-diff `TimelineInspector`, filterable/reorderable Track Outliner, `TimelineHistoryPanel`, `ClipContentPainter` waveform/thumbnail hooks, and linked multi-pane `MultiViewHost` support (`show_pane`).
 - **Inline `CurveField`**: Compact inspector curve preview with click-to-edit popup curve editor.
 - **WGPU Studio Example**: Run `cargo run -p dopesheet-imgui --example studio --release` (supports interactive window mode or offscreen `--screenshot <path.png>` capture).
+
+## Clock ownership and output reuse
+
+For a single workspace, `PlaybackDrive::Widget` advances playback with the ImGui frame delta by default. If your engine already steps playback, set `config.playback_drive = PlaybackDrive::Host`. The widget still handles transport controls and reports user seeks. Host steps are excluded from the widget output.
+
+Keep a `TimelineWidgetOutput` alongside the widget. Each call to `widget.show_into(ui, "timeline", &mut workspace, &config, &mut output)?` clears the previous frame and retains interval capacity. The same applies to `show_pane_into` and the `_with_painter_into` variants. With `CommitPolicy::External`, inspect `pending_transaction()` and accept or reject the proposal on the host.
 
 ## Shared panes
 

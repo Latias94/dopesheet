@@ -6,8 +6,8 @@ use dopesheet::curve::Interpolation;
 use dopesheet::model::TimelineDoc;
 use dopesheet::time::ruler::TickTier;
 use dopesheet::view::{
-    TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipMediaSegment, VisibleCurveSegment,
-    YAxisMode,
+    HoverTarget, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipMediaSegment,
+    VisibleCurveSegment, YAxisMode,
 };
 
 use crate::theme::alpha;
@@ -119,6 +119,35 @@ impl Canvas<'_, '_> {
         self.draw.add_text(self.point(p), color, text);
     }
 
+    pub(crate) fn row_background(self, snapshot: &TimelineViewSnapshot, index: usize, width: f32) {
+        let row = snapshot.visible_rows[index];
+        let interaction = &snapshot.interaction;
+        let top = row.row_y_px;
+        let bottom = top + row.height_px;
+        let color = self
+            .theme
+            .row_color(row, interaction.is_row_selected(index));
+        self.fill([0.0, top], [width, bottom], color, 0.0);
+        if interaction.hovered
+            == Some(HoverTarget::Row {
+                track_id: row.track_id,
+            })
+        {
+            self.fill(
+                [0.0, top],
+                [width, bottom],
+                alpha(self.theme.text, 0.08),
+                0.0,
+            );
+        }
+        self.line(
+            [0.0, bottom],
+            [width, bottom],
+            alpha(self.theme.border, 0.55),
+            1.0,
+        );
+    }
+
     pub(crate) fn render(
         self,
         ui: &Ui,
@@ -145,20 +174,8 @@ impl Canvas<'_, '_> {
             let _pane =
                 self.draw
                     .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-            for row in &snapshot.visible_rows {
-                let color = self.theme.row_color(*row);
-                self.fill(
-                    [0.0, row.row_y_px],
-                    [w, row.row_y_px + row.height_px],
-                    color,
-                    0.0,
-                );
-                self.line(
-                    [0.0, row.row_y_px + row.height_px],
-                    [w, row.row_y_px + row.height_px],
-                    alpha(self.theme.border, 0.55),
-                    1.0,
-                );
+            for index in 0..snapshot.visible_rows.len() {
+                self.row_background(snapshot, index, w);
             }
         }
         if let Some((x0, x1)) = snapshot.loop_range_x_px {
@@ -299,10 +316,13 @@ impl Canvas<'_, '_> {
                 0.0,
             );
         }
-        for key in &snapshot.summary_keys {
+        let interaction = &snapshot.interaction;
+        for (index, key) in snapshot.summary_keys.iter().enumerate() {
+            let selection = interaction.summary_selection(index);
+            let any_selected = selection.is_some_and(|s| s.any_selected);
             let points = diamond([key.x_px, key.row_y_px], 4.0).map(|p| self.point(p));
             let [a, b, c, d] = points;
-            if key.all_selected {
+            if selection.is_some_and(|s| s.all_selected) {
                 self.draw.add_quad_filled(a, b, c, d, theme.playhead);
             } else {
                 self.draw.add_quad(
@@ -310,7 +330,7 @@ impl Canvas<'_, '_> {
                     b,
                     c,
                     d,
-                    if key.any_selected {
+                    if any_selected {
                         theme.playhead
                     } else {
                         theme.muted_text
@@ -318,7 +338,7 @@ impl Canvas<'_, '_> {
                     1.0,
                     DrawFlags::NONE,
                 );
-                if key.any_selected {
+                if any_selected {
                     self.draw
                         .add_triangle(a, c, d, theme.playhead)
                         .filled(true)
@@ -326,11 +346,12 @@ impl Canvas<'_, '_> {
                 }
             }
         }
-        for key in &snapshot.dopesheet_keys {
-            let color = if key.selected {
-                theme.playhead
-            } else if key.hovered {
+        let hovered_key = interaction.hovered.and_then(HoverTarget::key);
+        for (index, key) in snapshot.dopesheet_keys.iter().enumerate() {
+            let color = if hovered_key == Some((key.track_id, key.key_id)) {
                 theme.text
+            } else if interaction.is_dopesheet_key_selected(index) {
+                theme.playhead
             } else {
                 theme.curve(key.track_id.index())
             };
@@ -345,16 +366,20 @@ impl Canvas<'_, '_> {
             }
         }
         let mut fallback = StackLabel::<64>::new();
-        for clip in &snapshot.clips {
+        for (index, clip) in snapshot.clips.iter().enumerate() {
             let min = [clip.x0, clip.row_y + 3.0];
             let max = [clip.x1, clip.row_y + clip.height - 3.0];
             if max[1] <= min[1] {
                 continue;
             }
-            let edge = if clip.selected {
-                theme.playhead
-            } else if clip.hovered {
+            let edge = if interaction.hovered
+                == Some(HoverTarget::ClipBody {
+                    track_id: clip.track_id,
+                    clip_id: clip.clip_id,
+                }) {
                 theme.text
+            } else if interaction.is_clip_selected(index) {
+                theme.playhead
             } else {
                 alpha(theme.clip, 0.82)
             };
@@ -376,6 +401,16 @@ impl Canvas<'_, '_> {
                 );
             }
             self.outline(min, max, edge, 4.0);
+            if let Some(HoverTarget::ClipEdge {
+                track_id,
+                clip_id,
+                is_end,
+            }) = interaction.hovered
+                && (track_id, clip_id) == (clip.track_id, clip.clip_id)
+            {
+                let x = if is_end { max[0] } else { min[0] };
+                self.line([x, min[1]], [x, max[1]], theme.snap, 3.0);
+            }
             let width = (max[0] - min[0] - 8.0).max(0.0);
             if width > 10.0 {
                 let (a, b) = clip.source_uv;
@@ -491,10 +526,16 @@ impl Canvas<'_, '_> {
             }
         }
         for (index, row) in snapshot.visible_rows.iter().enumerate() {
-            let markers = snapshot.row_markers(index);
-            if markers.is_empty() {
+            let Some(range) = snapshot.row_ranges(index).map(|r| r.markers) else {
                 continue;
-            }
+            };
+            let Some(markers) = snapshot
+                .markers
+                .get(range.clone())
+                .filter(|m| !m.is_empty())
+            else {
+                continue;
+            };
             let center = row.row_y_px + row.height_px * 0.5;
             let half = (row.height_px * 0.5 - 1.0).max(0.0);
             let (top, bottom) = (center - half, center + half);
@@ -503,8 +544,14 @@ impl Canvas<'_, '_> {
                 self.point([viewport.canvas_px.0, row.row_y_px + row.height_px]),
                 true,
             );
-            for marker in markers {
-                let color = if marker.selected {
+            for (index, marker) in range.zip(markers) {
+                let color = if interaction.hovered
+                    == Some(HoverTarget::Marker {
+                        track_id: marker.track_id,
+                        marker_id: marker.marker_id,
+                    }) {
+                    theme.text
+                } else if interaction.is_marker_selected(index) {
                     theme.playhead
                 } else {
                     theme.marker
@@ -550,6 +597,36 @@ impl Canvas<'_, '_> {
     }
 
     pub(crate) fn curves(self, snapshot: &TimelineViewSnapshot) {
+        // Projection emits spans only for Envelope and Both. Draw them behind the strips.
+        if !snapshot.m4_spans.is_empty() {
+            for index in 0..snapshot.curve_count() {
+                let Some(ranges) = snapshot.curve_ranges(index) else {
+                    continue;
+                };
+                let opacity = if ranges.m4_strips.is_empty() {
+                    0.81
+                } else {
+                    0.32
+                };
+                let color = dear_imgui_rs::ImColor32::from(alpha(
+                    self.theme.curve(ranges.track_id.index()),
+                    opacity,
+                ));
+                for span in snapshot.m4_spans_for(index) {
+                    // A constant run still needs one visible pixel of height.
+                    let pad = (1.0 - (span.max_y - span.min_y)).max(0.0) * 0.5;
+                    // Emit a single quad without antialiased fringes between adjacent columns.
+                    self.draw.add_rect_filled_multicolor(
+                        self.point([span.x0, span.min_y - pad]),
+                        self.point([span.x1, span.max_y + pad]),
+                        color,
+                        color,
+                        color,
+                        color,
+                    );
+                }
+            }
+        }
         for strip in &snapshot.m4_strips {
             if let Some(points) = snapshot
                 .m4_points
@@ -562,28 +639,13 @@ impl Canvas<'_, '_> {
                 );
             }
         }
-        for segment in &snapshot.curve_segments {
-            let (token, selected) = match *segment {
-                VisibleCurveSegment::CubicBezier {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Line {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Step {
-                    color_token,
-                    selected,
-                    ..
-                }
-                | VisibleCurveSegment::Polyline {
-                    color_token,
-                    selected,
-                    ..
-                } => (color_token, selected),
+        for (index, segment) in snapshot.curve_segments.iter().enumerate() {
+            let selected = snapshot.interaction.is_curve_segment_selected(index);
+            let token = match *segment {
+                VisibleCurveSegment::CubicBezier { color_token, .. }
+                | VisibleCurveSegment::Line { color_token, .. }
+                | VisibleCurveSegment::Step { color_token, .. }
+                | VisibleCurveSegment::Polyline { color_token, .. } => color_token,
             };
             let color = self.theme.curve(token);
             let width = if selected { 2.6 } else { 1.8 };
@@ -621,8 +683,11 @@ impl Canvas<'_, '_> {
     }
 
     fn graph_controls(self, snapshot: &TimelineViewSnapshot) {
-        for handle in &snapshot.tangent_handles {
-            let color = if handle.selected {
+        let interaction = &snapshot.interaction;
+        for handle in &interaction.tangent_handles {
+            let color = if handle.hovered {
+                self.theme.snap
+            } else if handle.selected {
                 self.theme.playhead
             } else {
                 self.theme.text
@@ -636,11 +701,20 @@ impl Canvas<'_, '_> {
                 .add_circle(self.point(handle.handle_px), 4.0, color)
                 .build();
         }
-        for key in &snapshot.graph_keys {
-            let color = if key.selected {
-                self.theme.playhead
-            } else if key.hovered {
+        let hovered_key = interaction.hovered.and_then(HoverTarget::key);
+        // Dense controls contain only selected keys and the hovered key. Selection
+        // indices refer exclusively to the static graph key buffer.
+        for (index, key) in snapshot
+            .graph_keys
+            .iter()
+            .chain(&interaction.dense_graph_keys)
+            .enumerate()
+        {
+            let color = if hovered_key == Some((key.track_id, key.key_id)) {
                 self.theme.text
+            } else if index >= snapshot.graph_keys.len() || interaction.is_graph_key_selected(index)
+            {
+                self.theme.playhead
             } else {
                 self.theme.curve(key.track_id.index())
             };

@@ -151,6 +151,30 @@ fn marker_draft_cannot_publish_on_another_pane() {
 }
 
 #[test]
+fn external_history_panels_leave_publication_to_the_host() {
+    let (mut ws, _, track, key, _) = authored_keys();
+    ws.set_history_policy(dopesheet::HistoryPolicy::External);
+    ws.set_commit_policy(dopesheet::CommitPolicy::External);
+    let mut host = MultiViewHost::new(DocId(47));
+    host.set_history_policy(dopesheet::HistoryPolicy::External);
+    let mut imgui = Headless::new();
+    imgui.frame(|ui| {
+        assert!(!TimelineHistoryPanel.show(ui, "workspace", &mut ws).unwrap());
+        assert!(
+            !TimelineHistoryPanel
+                .show_host(ui, "host", &mut host)
+                .unwrap()
+        );
+    });
+    let head = ws.doc().stamp();
+    assert!(!apply_key_field_edit(&mut ws, track, key, KeyFieldEdit::Value(7.0)).unwrap());
+    assert_eq!(ws.doc().stamp(), head);
+    assert!(ws.pending_transaction().is_some());
+    assert!(ws.accept_pending().unwrap().unwrap().undo.is_some());
+    assert_eq!(ws.history().undo_len(), 0);
+}
+
+#[test]
 fn destructive_keys_go_to_one_canvas_in_a_shared_imgui_window() {
     let (mut first, _, track_a, key_a, _) = authored_keys();
     let (mut second, _, track_b, key_b, _) = authored_keys();
@@ -351,6 +375,13 @@ fn hovered_canvas_refreshes_cursor_on_stationary_document_change() {
     imgui.frame(|ui| {
         widget.show(ui, "timeline", &mut ws, &config).unwrap();
         assert_eq!(ui.mouse_cursor(), Some(dear_imgui_rs::MouseCursor::Hand));
+        assert_eq!(
+            ws.snapshot().interaction.hovered,
+            Some(dopesheet::view::HoverTarget::Key {
+                track_id: track,
+                key_id: key,
+            })
+        );
     });
     ws.apply_key_field_edit(track, key, KeyFieldEdit::Tick(Tick(360)), None)
         .unwrap()

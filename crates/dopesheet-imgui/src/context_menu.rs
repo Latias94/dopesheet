@@ -173,14 +173,14 @@ impl ContextMenuState {
         self.locked = None;
     }
 
-    /// Dispatches an action through workspace history after validating the captured target.
+    /// Validates the captured target and dispatches under the workspace commit policy.
     /// Returns whether the document or selection changed. Copy updates the workspace clipboard.
     pub fn dispatch(
         &mut self,
         ws: &mut DopesheetWorkspace,
         action: ContextMenuAction,
     ) -> Result<bool> {
-        self.dispatch_to_view(&mut TimelineEditor::Workspace(ws), action)
+        self.dispatch_to_view(&mut ws.editor(), action)
     }
 
     fn dispatch_to_view(
@@ -197,7 +197,7 @@ impl ContextMenuState {
         let doc = view.doc();
         locked.validate(doc)?;
         let track = locked.item.track();
-        let playhead = view.session().playback.playhead.floor_tick();
+        let playhead = view.playback().playhead().floor_tick();
         let rate = doc.timebase().frame_rate;
         let keys = &locked.keys;
         let reject = KeyCollisionPolicy::Reject;
