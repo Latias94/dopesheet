@@ -5,7 +5,6 @@ use dopesheet::curve::{
     CurveModifier, EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode,
     WaveBlend, WaveShape,
 };
-use dopesheet::interaction::LoopMode;
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTrack, CurveKey, CurveTrack, Marker, MarkerTrack,
     TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
@@ -22,7 +21,7 @@ use dopesheet::{
 };
 use dopesheet_egui::{
     ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, TimelineHistoryPanel,
-    TimelineInspector, TimelineTheme, TimelineWidget,
+    TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetOutput,
 };
 use egui::{Color32, Context, Painter, Rect, Stroke, pos2, vec2};
 
@@ -160,6 +159,7 @@ impl ClipContentPainter for Waveform {
 pub(crate) struct Studio {
     pub workspace: DopesheetWorkspace,
     timeline: TimelineWidget,
+    output: TimelineWidgetOutput,
     inspector: TimelineInspector,
     history: TimelineHistoryPanel,
     curve_field: CurveField,
@@ -372,8 +372,8 @@ impl Studio {
             animated_only: true,
             selected_only: false,
         })?;
-        workspace.session_mut().playback.playhead = seconds(3.45).into();
-        workspace.session_mut().playback.loop_mode = LoopMode::Range(range(1.0, 5.8)?);
+        workspace.editor().seek(seconds(3.45).into());
+        workspace.editor().set_loop_range(Some(range(1.0, 5.8)?));
         selected_data.value = 0.58;
         let edit = dopesheet::interaction::plan_update_curve_key(
             workspace.doc(),
@@ -405,6 +405,7 @@ impl Studio {
         Ok(Self {
             workspace,
             timeline: TimelineWidget::new(),
+            output: TimelineWidgetOutput::default(),
             inspector: TimelineInspector::new(),
             history: TimelineHistoryPanel::new(),
             curve_field: CurveField::new(DocId(43), CurvePreset::EaseInOut)?,
@@ -447,8 +448,12 @@ impl Studio {
             .inner?;
         egui::CentralPanel::default()
             .show(ui, |ui| {
-                self.timeline
-                    .show_with_painter(ui, &mut self.workspace, &mut self.waveform)
+                self.timeline.show_with_painter_into(
+                    ui,
+                    &mut self.workspace,
+                    &mut self.waveform,
+                    &mut self.output,
+                )
             })
             .inner?;
         Ok(())

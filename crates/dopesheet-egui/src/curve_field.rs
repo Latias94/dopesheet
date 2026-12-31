@@ -8,7 +8,7 @@ use dopesheet::{DocId, DopesheetWorkspace, FLICKS_PER_SECOND, Tick, TrackId};
 use egui::{Id, Rect, Sense, Ui, Vec2, Window, vec2};
 
 use crate::draw::Canvas;
-use crate::{TimelineTheme, TimelineWidget};
+use crate::{TimelineTheme, TimelineWidget, TimelineWidgetOutput};
 
 const START: Tick = Tick::ZERO;
 const END: Tick = Tick(FLICKS_PER_SECOND);
@@ -77,6 +77,7 @@ pub struct CurveField {
     preview: TimelineViewSnapshot,
     preview_viewport: Viewport2D,
     editor: TimelineWidget,
+    output: TimelineWidgetOutput,
     open: bool,
 }
 
@@ -111,6 +112,7 @@ impl CurveField {
             preview: TimelineViewSnapshot::default(),
             preview_viewport: viewport,
             editor,
+            output: TimelineWidgetOutput::default(),
             open: false,
         })
     }
@@ -231,7 +233,8 @@ impl CurveField {
                 })
                 .inner?;
                 self.editor.config.theme = config.theme;
-                self.editor.show_canvas(ui, &mut self.workspace, size)?;
+                self.editor
+                    .show_canvas(ui, &mut self.workspace, size, &mut self.output)?;
                 Ok(())
             });
         self.open = open;

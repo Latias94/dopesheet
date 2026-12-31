@@ -172,6 +172,7 @@ impl ContextMenuState {
 
     /// Executes a previously captured menu command for a single-view workspace.
     /// A stale head, changed track kind or locked ancestor rejects the command atomically.
+    /// Returns true only on publication. External approval leaves the proposal on the workspace.
     pub fn execute(
         &mut self,
         workspace: &mut DopesheetWorkspace,
@@ -180,7 +181,7 @@ impl ContextMenuState {
         self.apply(&mut TimelineEditor::Workspace(workspace), action)
     }
 
-    /// Executes a previously captured menu command against the shared host history.
+    /// Executes a captured command using the shared host's commit and history policies.
     pub fn execute_pane(
         &mut self,
         host: &mut MultiViewHost,
@@ -412,10 +413,10 @@ impl ContextMenuState {
             return action;
         }
         let playhead = session
-            .playback
-            .playhead
+            .playback()
+            .playhead()
             .round_tick()
-            .unwrap_or_else(|| session.playback.playhead.floor_tick());
+            .unwrap_or_else(|| session.playback().playhead().floor_tick());
         if target.key.is_some() {
             ui.menu_button("Mirror", |ui| {
                 command(

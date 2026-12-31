@@ -198,12 +198,13 @@ impl TimelineInspector {
         Self::default()
     }
 
-    /// Returns whether a numeric or discrete field published a history entry.
+    /// Returns true for published field edits. With external approval, inspect
+    /// [`DopesheetWorkspace::pending_transaction`] for an unpublished edit.
     pub fn show(&mut self, ui: &mut Ui, workspace: &mut DopesheetWorkspace) -> Result<bool> {
         self.show_target(ui, &mut TimelineEditor::Workspace(workspace))
     }
 
-    /// Inspects the pane's selection and records edits in the shared host's history.
+    /// Inspects the pane's selection using the shared host's commit and history policies.
     pub fn show_pane(
         &mut self,
         ui: &mut Ui,
@@ -280,7 +281,9 @@ impl TimelineInspector {
             SelectedItem::Marker(..) => "Marker · Times in ticks",
         });
         let editable = can_edit(target, item);
-        if !target
+        if target.pending_transaction().is_some() {
+            ui.weak("Awaiting approval");
+        } else if !target
             .edit_capabilities()
             .contains(item.capability() | Caps::HISTORY)
         {
@@ -391,6 +394,9 @@ impl TimelineInspector {
             .inner?;
         if mode != before {
             changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
             changed |= target
                 .apply_clip_field_edit(id, ClipFieldEdit::LoopMode(mode), None)?
                 .is_some();
@@ -402,6 +408,9 @@ impl TimelineInspector {
                 .clicked()
         {
             changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
             changed |= target
                 .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
                 .is_some();
@@ -472,6 +481,9 @@ impl TimelineInspector {
             && let SelectedItem::Clip(_, id) = item
         {
             changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
             self.end_fade_drag(target);
             let clip = target
                 .doc()
@@ -507,6 +519,9 @@ impl TimelineInspector {
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
         {
             changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
             self.end_fade_drag(target);
             self.fade_drag = Some(FadeDrag {
                 id: response.id,
@@ -518,7 +533,8 @@ impl TimelineInspector {
                 start_value: field.value(target.doc(), item)?,
             });
         }
-        if let Some(drag) = &mut self.fade_drag
+        if target.pending_transaction().is_none()
+            && let Some(drag) = &mut self.fade_drag
             && drag.id == response.id
             && (response.dragged() || response.drag_stopped())
         {
@@ -613,6 +629,9 @@ impl TimelineInspector {
         let Some(draft) = self.draft.take() else {
             return Ok(false);
         };
+        if target.pending_transaction().is_some() {
+            return Ok(false);
+        }
         let doc = target.doc();
         doc.validate_stamp(draft.stamp)?;
         doc.ensure_track_editable(draft.item.track())?;
@@ -669,9 +688,10 @@ fn loop_label(mode: ClipLoopMode) -> &'static str {
 }
 
 fn can_edit(target: &TimelineEditor<'_>, item: SelectedItem) -> bool {
-    target
-        .edit_capabilities()
-        .contains(item.capability() | Caps::HISTORY)
+    target.pending_transaction().is_none()
+        && target
+            .edit_capabilities()
+            .contains(item.capability() | Caps::HISTORY)
         && target.doc().ensure_track_editable(item.track()).is_ok()
 }
 

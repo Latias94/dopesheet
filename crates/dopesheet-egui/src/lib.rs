@@ -39,7 +39,7 @@ pub use draw::{
 pub use history_panel::TimelineHistoryPanel;
 pub use inspector::TimelineInspector;
 pub use theme::TimelineTheme;
-pub use widget::{TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
+pub use widget::{PlaybackDrive, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
 
 #[cfg(test)]
 extern crate self as dopesheet_egui;

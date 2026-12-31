@@ -326,7 +326,7 @@ fn native_clipboard_events_share_menu_clipboard_and_dedup_raw_shortcuts() {
         events.push(release_key(Key::V, command));
         widget_frame(&mut harness, &mut widget, &mut ws, events, command);
         assert_eq!(ws.history().undo_len(), before + 1);
-        let at = ws.playback().playhead.floor_tick();
+        let at = ws.playback().playhead().floor_tick();
         let track = ws.doc().curve_track(source).unwrap();
         let i = track.times().binary_search(&at).unwrap();
         assert_eq!(track.values()[i], 4.0);
@@ -395,7 +395,7 @@ fn captured_escape_cancels_and_focused_arrows_keep_routing_to_canvas() {
         press(point, PointerButton::Primary, false, Modifiers::NONE),
         Modifiers::NONE,
     );
-    let before = ws.playback().playhead;
+    let before = ws.playback().playhead();
     for _ in 0..2 {
         let (_, out) = widget_frame(
             &mut harness,
@@ -406,7 +406,7 @@ fn captured_escape_cancels_and_focused_arrows_keep_routing_to_canvas() {
         );
         assert!(out.changes.playhead_changed);
     }
-    assert!(ws.playback().playhead > before);
+    assert!(ws.playback().playhead() > before);
 }
 
 #[test]
