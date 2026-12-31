@@ -270,6 +270,27 @@ impl DopesheetWorkspace {
     pub fn stop(&mut self) -> PlanResult<InputOutcome> {
         self.editor().stop()
     }
+    pub fn play(&mut self) {
+        self.editor().play();
+    }
+    pub fn pause(&mut self) {
+        self.editor().pause();
+    }
+    pub fn toggle_playback(&mut self) {
+        self.editor().toggle_playback();
+    }
+    pub fn seek(&mut self, tick: TickReal) -> EvalInterval {
+        self.editor().seek(tick)
+    }
+    pub fn set_loop_enabled(&mut self, enabled: bool) {
+        self.editor().set_loop_enabled(enabled);
+    }
+    pub fn set_loop_range(&mut self, range: Option<TickRange>) {
+        self.editor().set_loop_range(range);
+    }
+    pub fn toggle_loop(&mut self, default_range: Option<TickRange>) {
+        self.editor().toggle_loop(default_range);
+    }
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
         self.parts_mut().0.step_playback(dt_secs)
     }

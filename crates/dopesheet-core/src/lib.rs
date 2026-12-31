@@ -106,11 +106,9 @@
 //! let update = update_view_snapshot_detailed(&mut doc, &session, &mut snapshot)?;
 //! assert!(update.layers.curves);
 //! assert!(snapshot.layer_revisions.static_content > 0);
-//! assert!(snapshot.curve_segments.iter().any(|seg| matches!(
-//!     seg,
-//!     VisibleCurveSegment::CubicBezier { endpoints, .. }
-//!         if endpoints.start.contains(SegmentEndpointFlags::AUTHORED_KNOT)
-//! )));
+//! assert!(snapshot.curve_segments.iter().any(|seg| {
+//!     seg.endpoints().start.is_authored_cap() && !seg.endpoints().start.continues()
+//! }));
 //!
 //! // Compute a skinless horizontal range bar from O(tracks) content bounds.
 //! let window = TimeBounds::new(viewport.time_min, viewport.time_max()?);
@@ -195,8 +193,8 @@ pub use transaction::{
 #[cfg(feature = "edit")]
 pub use view::{
     CurvePrimitiveRanges, DenseCurveOutput, ExpandedRowIndex, FilterWorkspace, HoverTarget,
-    InteractionSnapshot, LayerRevisions, ProjectionDamage, RangeBarConfig, RangeBarGeometry,
-    RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment,
+    HoveredIndices, InteractionSnapshot, LayerRevisions, ProjectionDamage, RangeBarConfig,
+    RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment,
     SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, SnapshotTextPool, SummarySelection,
     TangentSide, TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindHeights, TrackValueAxis,
     UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueTick, ValueTickIter,

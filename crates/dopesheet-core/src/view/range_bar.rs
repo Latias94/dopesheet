@@ -90,16 +90,19 @@ struct PointerDrag {
 }
 
 impl PointerDrag {
-    fn begin(geom: RangeBarGeometry, config: RangeBarConfig, start: f32) -> Result<Self> {
-        let hit = geom.hit_test(start);
-        if !start.is_finite() || matches!(hit, RangeBarHit::Before | RangeBarHit::After) {
-            return Err(CoreError::EditRejected("drag must start on the thumb"));
+    fn begin(geom: RangeBarGeometry, config: RangeBarConfig, start: f32) -> Result<Option<Self>> {
+        if !start.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("range bar pointer"));
         }
-        Ok(Self {
+        let hit = geom.hit_test(start);
+        if matches!(hit, RangeBarHit::Before | RangeBarHit::After) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             start,
             track: config.track_px,
             hit,
-        })
+        }))
     }
 
     fn delta(self, px: f32) -> Result<f64> {
@@ -194,6 +197,11 @@ impl TimeRangeDrag {
     pub const fn domain(&self) -> TimeBounds {
         self.initial_domain
     }
+
+    /// Which thumb region initiated this drag (`LeftHandle`, `Body`, or `RightHandle`).
+    pub const fn hit(&self) -> RangeBarHit {
+        self.pointer.hit
+    }
 }
 
 impl TimeRangeBar {
@@ -218,19 +226,47 @@ impl TimeRangeBar {
         geom.hit_test(px)
     }
 
+    /// Starts a thumb or edge-handle drag, returning `Ok(None)` when `pointer_px` falls
+    /// in the empty trough (`Before` / `After`). Invalid bounds, config, or non-finite
+    /// coordinates return `Err`.
     pub fn begin_drag(
         domain: TimeBounds,
         window: TimeBounds,
         config: RangeBarConfig,
         pointer_px: f32,
-    ) -> Result<TimeRangeDrag> {
-        let pointer =
-            PointerDrag::begin(Self::project(domain, window, config)?, config, pointer_px)?;
-        Ok(TimeRangeDrag {
+    ) -> Result<Option<TimeRangeDrag>> {
+        let Some(pointer) =
+            PointerDrag::begin(Self::project(domain, window, config)?, config, pointer_px)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(TimeRangeDrag {
             initial_domain: domain,
             window,
             pointer,
-        })
+        }))
+    }
+
+    /// Centers `window` around the track position `pointer_px`, clamped inside `domain`.
+    pub fn jump_to(
+        domain: TimeBounds,
+        window: TimeBounds,
+        config: RangeBarConfig,
+        pointer_px: f32,
+    ) -> Result<TimeBounds> {
+        Self::project(domain, window, config)?;
+        if !pointer_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("range bar pointer"));
+        }
+        let track = f64::from(config.track_px);
+        let clamped_px = f64::from(pointer_px).clamp(0.0, track);
+        let span = domain.max.0.abs_diff(domain.min.0);
+        let width = window.max.0.abs_diff(window.min.0);
+        let center = scale_span(span, clamped_px, track);
+        let left = center.saturating_sub(width / 2).min(span - width);
+        let right = left + width;
+        let at = |offset| TickReal(domain.min.0.wrapping_add_unsigned(offset));
+        Ok(TimeBounds::new(at(left), at(right)))
     }
 
     pub fn drag_to(
@@ -278,6 +314,17 @@ pub struct ValueRangeDrag {
 #[derive(Debug)]
 pub struct ValueRangeBar;
 
+impl ValueRangeDrag {
+    pub const fn domain(&self) -> [f64; 2] {
+        self.initial_domain
+    }
+
+    /// Which thumb region initiated this drag (`LeftHandle`, `Body`, or `RightHandle`).
+    pub const fn hit(&self) -> RangeBarHit {
+        self.pointer.hit
+    }
+}
+
 impl ValueRangeBar {
     pub fn project(
         domain: [f64; 2],
@@ -297,19 +344,60 @@ impl ValueRangeBar {
         geom.hit_test(px)
     }
 
+    /// Starts a thumb or edge-handle drag, returning `Ok(None)` when `pointer_px` falls
+    /// in the empty trough (`Before` / `After`). Invalid bounds, config, or non-finite
+    /// coordinates return `Err`.
     pub fn begin_drag(
         domain: [f64; 2],
         window: [f64; 2],
         config: RangeBarConfig,
         pointer_px: f32,
-    ) -> Result<ValueRangeDrag> {
-        let pointer =
-            PointerDrag::begin(Self::project(domain, window, config)?, config, pointer_px)?;
-        Ok(ValueRangeDrag {
+    ) -> Result<Option<ValueRangeDrag>> {
+        let Some(pointer) =
+            PointerDrag::begin(Self::project(domain, window, config)?, config, pointer_px)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ValueRangeDrag {
             initial_domain: domain,
             window,
             pointer,
-        })
+        }))
+    }
+
+    /// Centers `window` around the track position `pointer_px`, clamped inside `domain`.
+    pub fn jump_to(
+        domain: [f64; 2],
+        window: [f64; 2],
+        config: RangeBarConfig,
+        pointer_px: f32,
+    ) -> Result<[f64; 2]> {
+        Self::project(domain, window, config)?;
+        if !pointer_px.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("range bar pointer"));
+        }
+        let [min, max] = domain;
+        let [lo, hi] = window;
+        let span = max - min;
+        let width = hi - lo;
+        let track = f64::from(config.track_px);
+        let ratio = f64::from(pointer_px).clamp(0.0, track) / track;
+        let center = min + span * ratio;
+        let max_left = (max - width).max(min);
+        let mut left = (center - width * 0.5).clamp(min, max_left);
+        let mut right = if left >= max_left {
+            max
+        } else {
+            (left + width).min(max)
+        };
+        if width > 0.0 && right <= left {
+            if right.next_up() <= max {
+                right = right.next_up();
+            } else {
+                left = left.next_down().max(min);
+            }
+        }
+        Ok([left, right])
     }
 
     pub fn drag_to(drag: &ValueRangeDrag, pointer_px: f32, min_span: f64) -> Result<[f64; 2]> {
@@ -387,17 +475,41 @@ mod tests {
             (40., 0., bounds(-50, -10)),
             (40., 100., bounds(10, 50)),
         ] {
-            let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, start).unwrap();
+            let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, start)
+                .unwrap()
+                .unwrap();
             assert_eq!(TimeRangeBar::drag_to(&drag, px, tick(5)).unwrap(), expected);
             assert_eq!(TimeRangeBar::cancel_drag(&drag), window);
         }
-        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 40.).unwrap();
+        assert!(
+            TimeRangeBar::begin_drag(domain, window, CONFIG, 0.)
+                .unwrap()
+                .is_none()
+        );
+        assert!(TimeRangeBar::begin_drag(domain, window, CONFIG, f32::NAN).is_err());
+        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 40.)
+            .unwrap()
+            .unwrap();
+        assert_eq!(drag.hit(), RangeBarHit::Body);
         let first = TimeRangeBar::drag_to(&drag, 50., tick(1)).unwrap();
         TimeRangeBar::project(bounds(-200, 200), first, CONFIG).unwrap();
         assert_eq!(
             TimeRangeBar::drag_to(&drag, 60., tick(1)).unwrap(),
             bounds(-10, 30)
         );
+        assert_eq!(
+            TimeRangeBar::jump_to(domain, window, CONFIG, 0.).unwrap(),
+            bounds(-50, -10)
+        );
+        assert_eq!(
+            TimeRangeBar::jump_to(domain, window, CONFIG, 70.).unwrap(),
+            bounds(0, 40)
+        );
+        assert_eq!(
+            TimeRangeBar::jump_to(domain, window, CONFIG, 100.).unwrap(),
+            bounds(10, 50)
+        );
+        assert!(TimeRangeBar::jump_to(domain, window, CONFIG, f32::NAN).is_err());
     }
 
     #[test]
@@ -409,12 +521,17 @@ mod tests {
             (g.thumb_end_px - g.thumb_start_px).to_bits(),
             10f32.to_bits()
         );
-        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 50.).unwrap();
+        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 50.)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             TimeRangeBar::drag_to(&drag, 51., tick(1)).unwrap(),
             bounds(509, 511)
         );
-        let left = TimeRangeBar::begin_drag(domain, window, CONFIG, g.thumb_start_px).unwrap();
+        let left = TimeRangeBar::begin_drag(domain, window, CONFIG, g.thumb_start_px)
+            .unwrap()
+            .unwrap();
+        assert_eq!(left.hit(), RangeBarHit::LeftHandle);
         assert_eq!(
             TimeRangeBar::drag_to(&left, 60., tick(1)).unwrap(),
             bounds(500, 501)
@@ -425,7 +542,9 @@ mod tests {
     fn unsigned_span_keeps_fractional_ticks_and_exact_pixel_ratios() {
         let domain = bounds(i64::MIN, i64::MAX);
         let window = bounds(i64::MIN, i64::MIN + 1);
-        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 5.).unwrap();
+        let drag = TimeRangeBar::begin_drag(domain, window, CONFIG, 5.)
+            .unwrap()
+            .unwrap();
         let half = TimeRangeBar::drag_to(&drag, 55., tick(1)).unwrap();
         assert_eq!(
             half,
@@ -440,13 +559,21 @@ mod tests {
             TimeRangeBar::drag_to(&drag, 105., tick(1)).unwrap(),
             bounds(i64::MAX - 1, i64::MAX)
         );
-        let drag = TimeRangeBar::begin_drag(domain, domain, CONFIG, 100.).unwrap();
+        assert_eq!(
+            TimeRangeBar::jump_to(domain, window, CONFIG, 100.).unwrap(),
+            bounds(i64::MAX - 1, i64::MAX)
+        );
+        let drag = TimeRangeBar::begin_drag(domain, domain, CONFIG, 100.)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             TimeRangeBar::drag_to(&drag, 0., TickReal(1)).unwrap().max.0,
             i128::MIN + 1
         );
         let tiny = bounds(i64::MAX - 10, i64::MAX);
-        let drag = TimeRangeBar::begin_drag(tiny, tiny, CONFIG, 0.).unwrap();
+        let drag = TimeRangeBar::begin_drag(tiny, tiny, CONFIG, 0.)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             TimeRangeBar::drag_to(&drag, 5., TickReal(1)).unwrap().min.0,
             tiny.min.0 + (1_i128 << 63)
@@ -456,9 +583,13 @@ mod tests {
     #[test]
     fn tiny_value_window_survives_pan_to_large_endpoint() {
         let domain = [0., 1e9];
-        let drag = ValueRangeBar::begin_drag(domain, [0., 1e-8], CONFIG, 5.).unwrap();
+        let drag = ValueRangeBar::begin_drag(domain, [0., 1e-8], CONFIG, 5.)
+            .unwrap()
+            .unwrap();
         let [lo, hi] = ValueRangeBar::drag_to(&drag, 105., 1e-8).unwrap();
         assert!(lo < hi && hi - lo >= 1e-8 && hi <= domain[1]);
+        let [jlo, jhi] = ValueRangeBar::jump_to(domain, [0., 1e-8], CONFIG, 100.).unwrap();
+        assert!(jlo < jhi && jhi <= domain[1]);
     }
 
     #[test]
@@ -473,7 +604,9 @@ mod tests {
             (40., 140., [2., 10.]),
             (40., -60., [-10., -2.]),
         ] {
-            let drag = ValueRangeBar::begin_drag(domain, window, CONFIG, start).unwrap();
+            let drag = ValueRangeBar::begin_drag(domain, window, CONFIG, start)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 ValueRangeBar::drag_to(&drag, px, 1.)
                     .unwrap()
@@ -487,7 +620,21 @@ mod tests {
             assert!(ValueRangeBar::drag_to(&drag, px, 0.).is_err());
             assert!(ValueRangeBar::drag_to(&drag, f32::NAN, 1.).is_err());
         }
-        assert!(ValueRangeBar::begin_drag(domain, window, CONFIG, 0.).is_err());
+        assert!(
+            ValueRangeBar::begin_drag(domain, window, CONFIG, 0.)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ValueRangeBar::begin_drag(domain, window, CONFIG, f32::NAN).is_err());
+        assert_eq!(
+            ValueRangeBar::jump_to(domain, window, CONFIG, 75.).unwrap(),
+            [1., 9.]
+        );
+        assert_eq!(
+            ValueRangeBar::jump_to(domain, window, CONFIG, 100.).unwrap(),
+            [2., 10.]
+        );
+        assert!(ValueRangeBar::jump_to(domain, window, CONFIG, f32::NAN).is_err());
         assert!(ValueRangeBar::project(domain, [0., f64::NAN], CONFIG).is_err());
         assert!(TimeRangeBar::project(bounds(0, 0), bounds(0, 0), CONFIG).is_err());
         for bad in [0., -1., f32::INFINITY, f32::NAN] {

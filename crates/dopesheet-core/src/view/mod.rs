@@ -24,8 +24,8 @@ pub use m4::DENSE_SPANS_PER_PX;
 
 pub use rows::{ExpandedRowIndex, FilterWorkspace, RowAxis, ScrollAlignment, TrackFilter};
 pub use snapshot::{
-    CurvePrimitiveRanges, DensitySpan, HoverTarget, InteractionSnapshot, LayerRevisions,
-    ProjectionDamage, RowPrimitiveRanges, SegmentEndpointFlags, SegmentEndpoints,
+    CurvePrimitiveRanges, DensitySpan, HoverTarget, HoveredIndices, InteractionSnapshot,
+    LayerRevisions, ProjectionDamage, RowPrimitiveRanges, SegmentEndpointFlags, SegmentEndpoints,
     SegmentOriginFlags, SnapshotIdentity, SummaryKeyMarker, SummarySelection, TangentSide,
     TimelineViewSnapshot, TrackNormalizationRange, UpdatedLayers, ViewRevisions, ViewStamp,
     ViewUpdate, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade, VisibleCurveSegment,

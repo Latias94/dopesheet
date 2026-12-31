@@ -1064,6 +1064,16 @@ mod tests {
                     assert!(layers.hover && !layers.geometry && !layers.curves && !layers.rows);
                     let snapshot = &hover.scene.snapshot;
                     assert_eq!(snapshot.interaction.hovered, Some(target));
+                    let hi = snapshot.interaction.hovered_indices;
+                    match target {
+                        HoverTarget::Key { .. } => assert!(hi.dopesheet_key.is_some()),
+                        HoverTarget::ClipBody { .. } | HoverTarget::ClipEdge { .. } => {
+                            assert!(hi.clip.is_some());
+                        }
+                        HoverTarget::Marker { .. } => assert!(hi.marker.is_some()),
+                        HoverTarget::Row { .. } => assert!(hi.row.is_some()),
+                        HoverTarget::TangentHandle { .. } => assert!(hi.tangent_handle.is_some()),
+                    }
                     assert_eq!(
                         snapshot.layer_revisions.static_content,
                         before.static_content
@@ -1236,6 +1246,7 @@ mod tests {
                 let (patches, tail) = studio.dirty_ranges().as_chunks::<4>();
                 assert_eq!(tail, [] as [u32; 0]);
                 assert!(patches.iter().any(|p| p[0] == 50));
+                assert!(studio.hover_target_len() == 0 || studio.hover_target_len() == 13);
                 assert!(
                     patches
                         .iter()

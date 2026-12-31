@@ -184,6 +184,7 @@ impl MultiViewHost {
         self.bind_history();
     }
     fn bind_history(&mut self) {
+        self.pending_undos.clear();
         match self.history_policy {
             HistoryPolicy::Internal(limits) => {
                 self.history.reset_to_document(&self.doc);
@@ -194,13 +195,26 @@ impl MultiViewHost {
     }
     pub(super) fn reset_history(&mut self) {
         self.expected_head = self.doc.stamp();
-        self.last_undo = None;
+        self.pending_undos.clear();
         self.bind_history();
     }
-    /// Drain the inverse from a receipt-only immediate API. Direct publications
-    /// transfer their inverse in the returned transaction instead.
-    pub fn take_last_undo_record(&mut self) -> Option<TimelineUndoRecord> {
-        self.last_undo.take()
+    /// Number of FIFO inverse records queued by immediate receipt-only publications under
+    /// [`HistoryPolicy::External`].
+    pub fn pending_undo_count(&self) -> usize {
+        self.pending_undos.len()
+    }
+    /// Pop the oldest queued inverse record in chronological (FIFO) publication order.
+    /// Direct publication APIs (`accept_pending`, `dispatch_input_with_gate`, `replay_undo`,
+    /// `apply_external_delta`) return their inverse inside [`PublishedTransaction`] directly.
+    pub fn take_undo_record(&mut self) -> Option<TimelineUndoRecord> {
+        self.pending_undos.pop_front()
+    }
+    /// Drain all queued inverse records in chronological (FIFO) publication order while
+    /// retaining queue capacity for zero-allocation steady-state frames.
+    pub fn drain_undo_records(
+        &mut self,
+    ) -> alloc::collections::vec_deque::Drain<'_, TimelineUndoRecord> {
+        self.pending_undos.drain(..)
     }
     pub fn pending_transaction(&self) -> Option<&PendingTransaction> {
         self.pending.as_ref()
@@ -264,7 +278,9 @@ impl MultiViewHost {
         let Some(tx) = self.accept_pending()? else {
             return Ok(None);
         };
-        self.last_undo = tx.undo;
+        if let Some(undo) = tx.undo {
+            self.pending_undos.push_back(undo);
+        }
         Ok(Some(tx.receipt))
     }
     /// Drop only the gesture that owns this proposal. A subsequent lease can

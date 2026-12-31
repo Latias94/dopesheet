@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     BoundsScope, CaptureEffect, CoalesceKey, CommitKind, DenseCurveOutput, HistoryCommand,
     KeyFieldEdit, LinkGroupId, MarkerFieldEdit, PaneLinkPolicy, PendingPaneChanges, RangeBarConfig,
-    SeekCause, TimeBounds, TimeRangeBar, ValueRangeBar, interaction::ArrowStepMode,
+    SeekCause, TimeBounds, TimeRangeBar, interaction::ArrowStepMode,
 };
 use CommitDecision::{Accept, Reject};
 use TimelineCommand as Cmd;
@@ -364,8 +364,8 @@ fn sparse_external_history_keeps_publication_and_selection_contiguous() {
     incremental(&mut host, &ids);
     host.apply_key_field_edit(a, track, target, KeyFieldEdit::Value(10.), None)
         .unwrap();
-    let record = host.take_last_undo_record().unwrap();
-    assert!(host.take_last_undo_record().is_none());
+    let record = host.take_undo_record().unwrap();
+    assert!(host.take_undo_record().is_none());
     let stamp = host.stamp();
     assert!(host.replay_undo(redo.undo.unwrap()).is_err());
     assert_eq!(host.stamp(), stamp);
@@ -473,17 +473,31 @@ fn range_controls_snapshot_and_stop_precedence() {
         ws.time_range_bar(domain, config).unwrap(),
         TimeRangeBar::project(domain, window, config).unwrap()
     );
-    let drag = TimeRangeBar::begin_drag(domain, window, config, 100.).unwrap();
+    let drag = ws
+        .begin_time_range_drag(domain, config, 100.)
+        .unwrap()
+        .unwrap();
     ws.apply_time_range_drag(&drag, 120., Tick(1).into())
         .unwrap();
     assert_eq!(ws.session().viewport.time_min, Tick(70).into());
-    let vp = ws.session().viewport;
-    let values = [vp.value_min, vp.value_max];
-    let range = [vp.value_min - 10., vp.value_max + 10.];
+    assert!(
+        ws.begin_time_range_drag(domain, config, 1.)
+            .unwrap()
+            .is_none()
+    );
+    assert!(ws.jump_time_range_bar(domain, config, 0.).unwrap());
+    assert_eq!(ws.time_window().unwrap().min, Tick(0).into());
+    let values = ws.value_window();
+    let range = [values[0] - 10., values[1] + 10.];
     let bar = ws.value_range_bar(range, config).unwrap();
     let mid = f32::midpoint(bar.thumb_start_px, bar.thumb_end_px);
-    let drag = ValueRangeBar::begin_drag(range, values, config, mid).unwrap();
+    let drag = ws
+        .begin_value_range_drag(range, config, mid)
+        .unwrap()
+        .unwrap();
     assert!(ws.apply_value_range_drag(&drag, mid + 5., 0.1).unwrap());
+    assert!(ws.jump_value_range_bar(range, config, 0.).unwrap());
+    assert_eq!(ws.value_window()[0], range[0]);
     ws.set_dense_curve_output(DenseCurveOutput::Both).unwrap();
     let update = ws.update_snapshot_detailed().unwrap();
     assert!(update.full_rebuild);
@@ -536,10 +550,10 @@ fn external_history_returns_each_inverse_to_exactly_one_owner() {
                     .unwrap()
                     .is_some()
             );
-            workspace.take_last_undo_record().unwrap()
+            workspace.take_undo_record().unwrap()
         };
         assert_eq!(inverse.expected_stamp(), workspace.stamp());
-        assert!(workspace.take_last_undo_record().is_none());
+        assert!(workspace.take_undo_record().is_none());
         assert_eq!(
             workspace.doc().curve_track(track).unwrap().times()[0],
             Tick(94)

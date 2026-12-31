@@ -4,10 +4,10 @@ use super::{
     Result, SessionId, TimelineEditor, TrackId, Viewport2D,
 };
 use crate::{
-    BoundsScope, CommitDecision, CommitKind, CommitPolicy, DenseCurveOutput, HistoryPolicy,
-    OutlinerCommand, PendingTransaction, PlanResult, PublishedTransaction, RangeBarConfig,
-    RangeBarGeometry, SeekCause, SnapshotUpdate, TickRange, TickReal, TimeBounds, TimeRangeDrag,
-    TimelineCommand, TimelineUndoRecord, TransportRevisions, ValueRangeDrag,
+    BoundsScope, CommitDecision, CommitKind, CommitPolicy, DenseCurveOutput, EvalInterval,
+    HistoryPolicy, OutlinerCommand, PendingTransaction, PlanResult, PublishedTransaction,
+    RangeBarConfig, RangeBarGeometry, SeekCause, SnapshotUpdate, TickRange, TickReal, TimeBounds,
+    TimeRangeDrag, TimelineCommand, TimelineUndoRecord, TransportRevisions, ValueRangeDrag,
     interaction::{GestureCancellation, InputOutcome, TimelineInput},
 };
 use crate::{
@@ -45,8 +45,16 @@ macro_rules! pane_controls {
             pub fn reject_pending(&mut self) -> Result<GestureCancellation> {
                 self.parts_mut().0.reject_pending()
             }
-            pub fn take_last_undo_record(&mut self) -> Option<TimelineUndoRecord> {
-                self.parts_mut().0.take_last_undo_record()
+            pub fn pending_undo_count(&self) -> usize {
+                self.parts().0.pending_undo_count()
+            }
+            pub fn take_undo_record(&mut self) -> Option<TimelineUndoRecord> {
+                self.parts_mut().0.take_undo_record()
+            }
+            pub fn drain_undo_records(
+                &mut self,
+            ) -> alloc::collections::vec_deque::Drain<'_, TimelineUndoRecord> {
+                self.parts_mut().0.drain_undo_records()
             }
             pub fn check_replay_undo(&self, record: &TimelineUndoRecord) -> Result<()> {
                 self.parts().0.check_replay_undo(record)
@@ -120,6 +128,19 @@ macro_rules! pane_controls {
             pub fn last_seek_cause(&self) -> Option<SeekCause> {
                 self.session().last_seek_cause()
             }
+            pub fn seek_with_cause(&mut self, target: TickReal, cause: SeekCause) -> EvalInterval {
+                let (host, id) = self.parts_mut();
+                host.seek_with_cause(id, target, cause)
+                    .expect("live pane transport")
+            }
+            pub fn set_speed(&mut self, speed: f64) {
+                let (host, id) = self.parts_mut();
+                host.set_speed(id, speed).expect("live pane transport");
+            }
+            pub fn step_frame(&mut self, delta_frames: i64) -> Result<EvalInterval> {
+                let (host, id) = self.parts_mut();
+                host.step_frame(id, delta_frames)
+            }
             pub fn work_range(&self) -> Option<TickRange> {
                 self.session().work_range()
             }
@@ -150,6 +171,14 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.set_dense_curve_output(id, mode)
             }
+            pub fn time_window(&self) -> Result<TimeBounds> {
+                let (host, id) = self.parts();
+                host.time_window(id)
+            }
+            pub fn value_window(&self) -> [f64; 2] {
+                let vp = &self.session().viewport;
+                [vp.value_min, vp.value_max]
+            }
             pub fn set_time_window(&mut self, bounds: TimeBounds) -> Result<bool> {
                 let (host, id) = self.parts_mut();
                 host.set_time_window(id, bounds)
@@ -162,6 +191,15 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts();
                 host.time_range_bar(id, domain, config)
             }
+            pub fn begin_time_range_drag(
+                &self,
+                domain: TimeBounds,
+                config: RangeBarConfig,
+                x_px: f32,
+            ) -> Result<Option<TimeRangeDrag>> {
+                let (host, id) = self.parts();
+                host.begin_time_range_drag(id, domain, config, x_px)
+            }
             pub fn apply_time_range_drag(
                 &mut self,
                 drag: &TimeRangeDrag,
@@ -171,6 +209,15 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.apply_time_range_drag(id, drag, x_px, min_span)
             }
+            pub fn jump_time_range_bar(
+                &mut self,
+                domain: TimeBounds,
+                config: RangeBarConfig,
+                x_px: f32,
+            ) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.jump_time_range_bar(id, domain, config, x_px)
+            }
             pub fn value_range_bar(
                 &self,
                 domain: [f64; 2],
@@ -178,6 +225,15 @@ macro_rules! pane_controls {
             ) -> Result<RangeBarGeometry> {
                 let (host, id) = self.parts();
                 host.value_range_bar(id, domain, config)
+            }
+            pub fn begin_value_range_drag(
+                &self,
+                domain: [f64; 2],
+                config: RangeBarConfig,
+                y_px: f32,
+            ) -> Result<Option<ValueRangeDrag>> {
+                let (host, id) = self.parts();
+                host.begin_value_range_drag(id, domain, config, y_px)
             }
             pub fn apply_value_range_drag(
                 &mut self,
@@ -187,6 +243,15 @@ macro_rules! pane_controls {
             ) -> Result<bool> {
                 let (host, id) = self.parts_mut();
                 host.apply_value_range_drag(id, drag, y_px, min_span)
+            }
+            pub fn jump_value_range_bar(
+                &mut self,
+                domain: [f64; 2],
+                config: RangeBarConfig,
+                y_px: f32,
+            ) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.jump_value_range_bar(id, domain, config, y_px)
             }
             pub fn mutate_viewport(
                 &mut self,

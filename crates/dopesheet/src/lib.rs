@@ -30,8 +30,9 @@
 //! reject it before proposing the next edit. Rejecting a live edit releases its
 //! preview and returns the capture change. Undo ownership is independent. An
 //! external history owner takes the inverse from a direct publication or drains
-//! `take_last_undo_record` after each immediate receipt-only publication, then replays
-//! records incrementally through `replay_undo` or non-destructively via `try_replay_undo`.
+//! `drain_undo_records` (or `take_undo_record`) in FIFO order after immediate receipt-only
+//! publications, then replays records incrementally through `replay_undo` or non-destructively
+//! via `try_replay_undo`.
 //!
 //! ```
 //! # #[cfg(feature = "edit")]
@@ -65,7 +66,7 @@
 //! use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
 //! use dopesheet::{
 //!     ClockBinding, ClockGroupId, DenseCurveOutput, DocId, DopesheetWorkspace, MultiViewHost,
-//!     PanePlaybackInterval, RangeBarConfig, Tick, TickReal, TimeBounds, TimeRangeBar,
+//!     PanePlaybackInterval, RangeBarConfig, Tick, TickReal, TimeBounds,
 //! };
 //!
 //! // Single-view retained projection + explicit seek tracking + skinless range bar.
@@ -75,20 +76,18 @@
 //! })?;
 //! workspace.set_dense_curve_output(DenseCurveOutput::Envelope)?;
 //!
-//! workspace.session_mut().playback_mut().play();
+//! workspace.play();
 //! let rev_before_play = workspace.playhead_seek_revision();
 //! let _step = workspace.step_playback(1.0 / 60.0)?;
 //! assert_eq!(workspace.playhead_seek_revision(), rev_before_play);
 //!
-//! workspace.session_mut().playback_mut().seek(TickReal::from_tick(Tick(120)));
+//! workspace.seek(TickReal::from_tick(Tick(120)));
 //! assert_eq!(workspace.playhead_seek_revision(), rev_before_play + 1);
 //!
 //! let update = workspace.update_snapshot_detailed()?;
 //! assert!(update.snapshot.layer_revisions.static_content > 0);
 //! assert!(update.snapshot.interaction.hovered.is_none());
 //!
-//! let vp = workspace.session().viewport;
-//! let window = TimeBounds::new(vp.time_min, vp.time_max()?);
 //! let domain = TimeBounds::new(TickReal::ZERO, TickReal::from_tick(Tick(10_000_000_000)));
 //! let cfg = RangeBarConfig {
 //!     track_px: 400.0,
@@ -96,14 +95,19 @@
 //!     handle_hit_px: 6.0,
 //! };
 //! let geom = workspace.time_range_bar(domain, cfg)?;
-//! let drag = TimeRangeBar::begin_drag(domain, window, cfg, (geom.body_hit.0 + geom.body_hit.1) * 0.5)?;
-//! workspace.apply_time_range_drag(&drag, geom.body_hit.0 + 40.0, TickReal::from_tick(Tick(1)))?;
+//! if let Some(drag) =
+//!     workspace.begin_time_range_drag(domain, cfg, (geom.body_hit.0 + geom.body_hit.1) * 0.5)?
+//! {
+//!     workspace.apply_time_range_drag(&drag, geom.body_hit.0 + 40.0, TickReal::from_tick(Tick(1)))?;
+//! }
+//! workspace.jump_time_range_bar(domain, cfg, 0.0)?;
 //!
 //! // Multi-pane host with decoupled ClockBinding and reusable zero-alloc interval buffer.
 //! let mut host = MultiViewHost::new(DocId(2));
 //! let p1 = host.create_pane(Viewport2D::default())?;
 //! let p2 = host.create_pane(Viewport2D::default())?;
 //! host.set_clock_binding(p2, ClockBinding::Group(ClockGroupId(7)))?;
+//! host.play(p2)?;
 //! let mut stepped = Vec::<PanePlaybackInterval>::new();
 //! host.step_playback_into(1.0 / 60.0, &mut stepped)?;
 //! assert_eq!(stepped.len(), 2);

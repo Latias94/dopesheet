@@ -2,9 +2,8 @@
 //!
 //! Keep one [`TimelineWidget`], [`TimelineWidgetOutput`], and [`dopesheet::DopesheetWorkspace`]
 //! per single-view panel and call [`TimelineWidget::show_into`] each frame to reuse
-//! [`PlaybackIntervals`] capacity at `0 B`. Inspect
-//! [`dopesheet::DopesheetWorkspace::pending_transaction`] (or
-//! [`dopesheet::MultiViewHost::pending_transaction`]) under
+//! [`PlaybackIntervals`] capacity at `0 B`. Inspect [`TimelineWidgetOutput::pending_transaction`]
+//! (and [`dopesheet::DopesheetWorkspace::pending_transaction`] / `drain_undo_records`) under
 //! [`dopesheet::CommitPolicy::External`] / [`dopesheet::HistoryPolicy::External`]. For
 //! custom layouts, draw a prebuilt snapshot with [`render_snapshot_to_draw_list`]. For
 //! synchronized multi-view layouts, advance a shared [`dopesheet::MultiViewHost`] once per frame

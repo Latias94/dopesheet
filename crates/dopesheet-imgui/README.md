@@ -13,7 +13,7 @@ Dear ImGui adapter and interactive timeline/F-Curve widget suite for [`dopesheet
 
 For a single workspace, `PlaybackDrive::Widget` advances playback with the ImGui frame delta by default. If your engine already steps playback, set `config.playback_drive = PlaybackDrive::Host`. The widget still handles transport controls and reports user seeks. Host steps are excluded from the widget output.
 
-Keep a `TimelineWidgetOutput` alongside the widget. Each call to `widget.show_into(ui, "timeline", &mut workspace, &config, &mut output)?` clears the previous frame and retains interval capacity. The same applies to `show_pane_into` and the `_with_painter_into` variants. With `CommitPolicy::External`, inspect `pending_transaction()` and accept or reject the proposal on the host.
+Keep a `TimelineWidgetOutput` alongside the widget. Each call to `widget.show_into(ui, "timeline", &mut workspace, &config, &mut output)?` clears the previous frame and retains interval capacity. The same applies to `show_pane_into` and the `_with_painter_into` variants. With `CommitPolicy::External`, check `output.pending_transaction`, inspect `pending_transaction()`, and accept or reject the proposal on the host; with `HistoryPolicy::External`, drain `drain_undo_records()` (FIFO) after immediate publications.
 
 ## Shared panes
 

@@ -35,8 +35,8 @@ still appear in the output. Controlled panes always use host time.
 With `CommitPolicy::External`, check `output.pending_transaction` and inspect the
 workspace or host's `pending_transaction()`. Call `accept_pending()` or `reject_pending()`
 before the next edit. Inspector, history and menu actions return false while awaiting approval.
-With `HistoryPolicy::External`, keep the inverse returned by `accept_pending()` or call
-`take_last_undo_record()` after each immediate publication. The host provides Undo and Redo.
+With `HistoryPolicy::External`, keep the inverse returned by `accept_pending()` or drain
+`drain_undo_records()` (FIFO) at the end of each frame after immediate publications. The host provides Undo and Redo.
 
 The toolbar controls view, snapping, playback and history. The outliner shares the session's
 track filter with rendering, hit-testing and marquee selection. Drag a track name to reorder it

@@ -169,7 +169,8 @@ impl SnapshotBuffers {
         if layers.hover
             && let Some(target) = interaction.hovered
         {
-            self.hover_target.extend(hover_words(target));
+            self.hover_target
+                .extend(hover_words(target, interaction.hovered_indices));
         }
         if layers.controls {
             self.pack_controls(snapshot);
@@ -589,7 +590,7 @@ fn graph_key_words(key: &VisibleGraphKey) -> [u32; 6] {
     [ti, tg, ki, kg, interpolation_code(key.interpolation), 0]
 }
 
-fn hover_words(target: HoverTarget) -> [u32; 6] {
+fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32; 13] {
     let (kind, track, [i, g], detail) = match target {
         HoverTarget::Key { track_id, key_id } => (1, track_id, id_words(key_id.raw()), 0),
         HoverTarget::TangentHandle {
@@ -615,5 +616,20 @@ fn hover_words(target: HoverTarget) -> [u32; 6] {
         HoverTarget::Row { track_id } => (6, track_id, [0, 0], 0),
     };
     let [ti, tg] = id_words(track.raw());
-    [kind, ti, tg, i, g, detail]
+    let slot = |index: Option<u32>| index.unwrap_or(u32::MAX);
+    [
+        kind,
+        ti,
+        tg,
+        i,
+        g,
+        detail,
+        slot(indices.row),
+        slot(indices.dopesheet_key),
+        slot(indices.graph_key),
+        slot(indices.dense_graph_key),
+        slot(indices.clip),
+        slot(indices.marker),
+        slot(indices.tangent_handle),
+    ]
 }

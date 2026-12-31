@@ -210,7 +210,10 @@ fn check_release(policy: dopesheet::CommitPolicy) {
         let out = widget.show(ui, "timeline", ws, &config).unwrap();
         if policy == dopesheet::CommitPolicy::External {
             assert!(out.committed.is_none() && !out.changes.document_changed);
+            assert_eq!(out.pending_transaction, ws.pending_transaction().is_some());
             assert_eq!(ws.stamp(), stamp);
+        } else {
+            assert!(!out.pending_transaction);
         }
     };
     imgui.mouse(point);
@@ -225,7 +228,7 @@ fn check_release(policy: dopesheet::CommitPolicy) {
         assert!(ui.is_mouse_released(MouseButton::Left) && ui.is_key_pressed(Key::Delete));
         show(ui, &mut ws);
     });
-    let inverse = if policy == dopesheet::CommitPolicy::External {
+    if policy == dopesheet::CommitPolicy::External {
         let preview = ws.pending_transaction().unwrap().preview_stamp().unwrap();
         imgui.context.io_mut().add_key_event(Key::Backspace, true);
         imgui.frame(|ui| show(ui, &mut ws));
@@ -234,13 +237,21 @@ fn check_release(policy: dopesheet::CommitPolicy) {
             ws.pending_transaction().unwrap().preview_stamp(),
             Some(preview)
         );
-        ws.accept_pending().unwrap().unwrap().undo.unwrap()
+        let inverse = ws.accept_pending().unwrap().unwrap().undo.unwrap();
+        assert!(key(&ws, track, a).tick > original);
+        ws.replay_undo(inverse).unwrap();
+        assert_eq!(key(&ws, track, a).tick, original);
     } else {
-        ws.take_last_undo_record().unwrap()
-    };
-    assert!(key(&ws, track, a).tick > original);
-    ws.replay_undo(inverse).unwrap();
-    assert_eq!(key(&ws, track, a).tick, original);
+        // Under CommitPolicy::Immediate + HistoryPolicy::External, both the drag release
+        // and the same-frame Delete key enqueue FIFO undo records without silent drops.
+        let records: Vec<_> = ws.drain_undo_records().collect();
+        assert_eq!(records.len(), 2);
+        let mut iter = records.into_iter().rev();
+        ws.replay_undo(iter.next().unwrap()).unwrap();
+        assert!(key(&ws, track, a).tick > original);
+        ws.replay_undo(iter.next().unwrap()).unwrap();
+        assert_eq!(key(&ws, track, a).tick, original);
+    }
 }
 
 #[test]

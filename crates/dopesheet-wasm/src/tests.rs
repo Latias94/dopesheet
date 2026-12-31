@@ -1494,15 +1494,22 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
     let names = studio.buffers.track_names.clone();
     let curves = studio.buffers.curve_lines.clone();
     let keys = studio.buffers.keys_xy.clone();
-    for (x, y, kind) in [
-        (key.x_px, key.row_y_px, 1),
-        (clip.x0.midpoint(clip.x1), clip.row_y + clip.height / 2., 3),
-        (marker.x0, marker.row_y + 16., 5),
+    for (x, y, kind, slot) in [
+        (key.x_px, key.row_y_px, 1, 7usize),
+        (
+            clip.x0.midpoint(clip.x1),
+            clip.row_y + clip.height / 2.,
+            3,
+            10,
+        ),
+        (marker.x0, marker.row_y + 16., 5, 11),
     ] {
         let old = studio.hover_revision();
         studio.pointer_move(x, y, false, false, false).unwrap();
         studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.hover_target.len(), 13);
         assert_eq!(studio.buffers.hover_target.first(), Some(&kind));
+        assert_ne!(studio.buffers.hover_target[slot], u32::MAX);
         assert!(studio.hover_revision() > old);
         assert_eq!(
             revisions,
@@ -1584,11 +1591,49 @@ fn seek_counter_work_range_and_anchored_time_bar() {
     let (lo, hi) = (seconds(-5.).0, seconds(10.).0);
     let bar = studio.time_range_bar(lo, hi, 600., 12., 4.).unwrap();
     let x = bar[0].midpoint(bar[1]);
+    assert!(
+        studio
+            .begin_time_range_drag(lo, hi, 600., 12., 4., 1.)
+            .unwrap()
+            .is_none()
+    );
     let drag = studio
         .begin_time_range_drag(lo, hi, 600., 12., 4., x)
+        .unwrap()
         .unwrap();
     assert!(studio.apply_time_range_drag(&drag, x + 40., 1).unwrap());
     let moved = studio.time_range_bar(lo, hi, 600., 12., 4.).unwrap();
     assert!((moved[0] - bar[0] - 40.).abs() < 0.001);
     assert!(!studio.apply_time_range_drag(&drag, x + 40., 1).unwrap());
+    assert!(
+        studio
+            .jump_time_range_bar(lo, hi, 600., 12., 4., 0.)
+            .unwrap()
+    );
+    let jumped = studio.time_range_bar(lo, hi, 600., 12., 4.).unwrap();
+    assert!(jumped[0] < 1.0);
+
+    // Symmetric value range bar + trough jump
+    let vbar = studio.value_range_bar(-20., 20., 400., 12., 4.).unwrap();
+    let vx = vbar[0].midpoint(vbar[1]);
+    assert!(
+        studio
+            .begin_value_range_drag(-20., 20., 400., 12., 4., 0.)
+            .unwrap()
+            .is_none()
+    );
+    let vdrag = studio
+        .begin_value_range_drag(-20., 20., 400., 12., 4., vx)
+        .unwrap()
+        .unwrap();
+    assert!(
+        studio
+            .apply_value_range_drag(&vdrag, vx + 20., 0.1)
+            .unwrap()
+    );
+    assert!(
+        studio
+            .jump_value_range_bar(-20., 20., 400., 12., 4., 0.)
+            .unwrap()
+    );
 }

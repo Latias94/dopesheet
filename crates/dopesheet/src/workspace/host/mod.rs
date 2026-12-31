@@ -27,7 +27,11 @@ use crate::{
     LeaseId, LinkGroupId, PaneLinkPolicy, PaneQuery, PendingAction, PendingPaneChanges,
     PublicationLog, ScrollAlignment, TickReal,
 };
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
 
 const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
 
@@ -59,7 +63,7 @@ pub struct MultiViewHost {
     expected_head: DocumentStamp,
     proposal_id: u64,
     pending: Option<PendingTransaction>,
-    last_undo: Option<crate::TimelineUndoRecord>,
+    pending_undos: VecDeque<crate::TimelineUndoRecord>,
     clocks: BTreeMap<crate::ClockGroupId, clocks::GroupClock>,
     expected_preview: Option<(LeaseId, u64)>,
     clipboard: Option<KeyClipboard>,
@@ -96,7 +100,7 @@ impl MultiViewHost {
             commit_policy: CommitPolicy::default(),
             proposal_id: 0,
             pending: None,
-            last_undo: None,
+            pending_undos: VecDeque::new(),
             clocks: BTreeMap::new(),
             doc,
             history,
@@ -331,7 +335,9 @@ impl MultiViewHost {
         id: SessionId,
         command: impl FnOnce(&mut TimelineSession),
     ) -> Result<()> {
-        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        pane.follow_clock(&self.playback, &self.clocks);
+        let session = &mut pane.session;
         if !session
             .edit_capabilities()
             .contains(EditCapabilities::TRANSPORT)

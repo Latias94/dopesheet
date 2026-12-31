@@ -360,14 +360,30 @@ impl MultiViewHost {
             vp.time_spanned = candidate.time_spanned;
         })
     }
+    pub fn time_window(&self, id: SessionId) -> Result<TimeBounds> {
+        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        Ok(TimeBounds::new(vp.time_min, vp.time_max()?))
+    }
+    pub fn value_window(&self, id: SessionId) -> Result<[f64; 2]> {
+        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        Ok([vp.value_min, vp.value_max])
+    }
     pub fn time_range_bar(
         &self,
         id: SessionId,
         domain: TimeBounds,
         config: RangeBarConfig,
     ) -> Result<RangeBarGeometry> {
-        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
-        TimeRangeBar::project(domain, TimeBounds::new(vp.time_min, vp.time_max()?), config)
+        TimeRangeBar::project(domain, self.time_window(id)?, config)
+    }
+    pub fn begin_time_range_drag(
+        &self,
+        id: SessionId,
+        domain: TimeBounds,
+        config: RangeBarConfig,
+        x_px: f32,
+    ) -> Result<Option<TimeRangeDrag>> {
+        TimeRangeBar::begin_drag(domain, self.time_window(id)?, config, x_px)
     }
     pub fn apply_time_range_drag(
         &mut self,
@@ -383,14 +399,32 @@ impl MultiViewHost {
             drag.domain().max,
         )
     }
+    pub fn jump_time_range_bar(
+        &mut self,
+        id: SessionId,
+        domain: TimeBounds,
+        config: RangeBarConfig,
+        x_px: f32,
+    ) -> Result<bool> {
+        let target = TimeRangeBar::jump_to(domain, self.time_window(id)?, config, x_px)?;
+        self.write_time_window(id, target, TickReal(1), domain.max)
+    }
     pub fn value_range_bar(
         &self,
         id: SessionId,
         domain: [f64; 2],
         config: RangeBarConfig,
     ) -> Result<RangeBarGeometry> {
-        let vp = &self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
-        ValueRangeBar::project(domain, [vp.value_min, vp.value_max], config)
+        ValueRangeBar::project(domain, self.value_window(id)?, config)
+    }
+    pub fn begin_value_range_drag(
+        &self,
+        id: SessionId,
+        domain: [f64; 2],
+        config: RangeBarConfig,
+        y_px: f32,
+    ) -> Result<Option<ValueRangeDrag>> {
+        ValueRangeBar::begin_drag(domain, self.value_window(id)?, config, y_px)
     }
     pub fn apply_value_range_drag(
         &mut self,
@@ -400,6 +434,19 @@ impl MultiViewHost {
         min_span: f64,
     ) -> Result<bool> {
         let [lo, hi] = ValueRangeBar::drag_to(drag, y_px, min_span)?;
+        self.mutate_viewport(id, |vp| {
+            vp.value_min = lo;
+            vp.value_max = hi;
+        })
+    }
+    pub fn jump_value_range_bar(
+        &mut self,
+        id: SessionId,
+        domain: [f64; 2],
+        config: RangeBarConfig,
+        y_px: f32,
+    ) -> Result<bool> {
+        let [lo, hi] = ValueRangeBar::jump_to(domain, self.value_window(id)?, config, y_px)?;
         self.mutate_viewport(id, |vp| {
             vp.value_min = lo;
             vp.value_max = hi;

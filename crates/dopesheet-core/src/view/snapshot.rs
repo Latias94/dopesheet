@@ -366,11 +366,36 @@ pub struct SummarySelection {
     pub any_selected: bool,
 }
 
+/// O(1) flat-buffer indices for [`InteractionSnapshot::hovered`] in the current snapshot.
+///
+/// Populated alongside [`InteractionSnapshot::hovered`] so Pass-2 retained GPU and canvas
+/// renderers can look up hovered geometry directly without scanning static arrays. In split
+/// views, hovering a key or tangent handle can populate both Dope Sheet and Graph indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoveredIndices {
+    /// Index into [`TimelineViewSnapshot::visible_rows`] when hovering a row.
+    pub row: Option<u32>,
+    /// Index into [`TimelineViewSnapshot::dopesheet_keys`].
+    pub dopesheet_key: Option<u32>,
+    /// Index into [`TimelineViewSnapshot::graph_keys`].
+    pub graph_key: Option<u32>,
+    /// Index into [`InteractionSnapshot::dense_graph_keys`].
+    pub dense_graph_key: Option<u32>,
+    /// Index into [`TimelineViewSnapshot::clips`].
+    pub clip: Option<u32>,
+    /// Index into [`TimelineViewSnapshot::markers`].
+    pub marker: Option<u32>,
+    /// Index into [`InteractionSnapshot::tangent_handles`].
+    pub tangent_handle: Option<u32>,
+}
+
 /// Dynamic state for the current projection. Selection indices are sorted and
 /// refer to the corresponding flat static buffer. Only selected summaries are stored.
 #[derive(Debug, Default, PartialEq)]
 pub struct InteractionSnapshot {
     pub hovered: Option<HoverTarget>,
+    /// O(1) buffer indices matching [`Self::hovered`].
+    pub hovered_indices: HoveredIndices,
     pub selected_rows: Vec<u32>,
     pub selected_dopesheet_keys: Vec<u32>,
     pub selected_clips: Vec<u32>,
@@ -387,6 +412,7 @@ impl InteractionSnapshot {
     /// Drop interaction state while retaining all allocated capacity.
     pub fn clear(&mut self) {
         self.hovered = None;
+        self.hovered_indices = HoveredIndices::default();
         self.dense_graph_keys.clear();
         self.tangent_handles.clear();
         self.clear_selection();
@@ -493,11 +519,22 @@ impl SegmentOriginFlags {
     }
 }
 impl SegmentEndpointFlags {
-    pub fn is_internal_split(self) -> bool {
-        self.intersects(Self::INFLECTION_SPLIT | Self::MONOTONIC_SPLIT)
+    /// True when the curve was subdivided internally at an inflection or monotonic extremum.
+    pub const fn is_internal_split(self) -> bool {
+        self.intersects(Self(Self::INFLECTION_SPLIT.0 | Self::MONOTONIC_SPLIT.0))
     }
-    pub fn is_clipped(self) -> bool {
-        self.intersects(Self::CLIPPED_X | Self::CLIPPED_Y)
+    /// True when the endpoint was trimmed against a viewport X or Y boundary.
+    pub const fn is_clipped(self) -> bool {
+        self.intersects(Self(Self::CLIPPED_X.0 | Self::CLIPPED_Y.0))
+    }
+    /// True when the stroke continues seamlessly past this endpoint.
+    pub const fn continues(self) -> bool {
+        self.contains(Self::CONTINUES)
+    }
+    /// True when a GPU SDF stroke renderer should draw a round cap at this authored endpoint
+    /// rather than a seamless internal join or clipped cut.
+    pub const fn is_authored_cap(self) -> bool {
+        self.contains(Self::AUTHORED_KNOT) && !self.is_internal_split() && !self.is_clipped()
     }
 }
 /// Start and end topology flags packed into every [`VisibleCurveSegment`].
@@ -550,6 +587,44 @@ pub enum VisibleCurveSegment {
 }
 
 const _: () = assert!(core::mem::size_of::<VisibleCurveSegment>() == 48);
+
+impl VisibleCurveSegment {
+    pub const fn track_id(&self) -> TrackId {
+        match *self {
+            Self::CubicBezier { track_id, .. }
+            | Self::Line { track_id, .. }
+            | Self::Step { track_id, .. }
+            | Self::Polyline { track_id, .. } => track_id,
+        }
+    }
+
+    pub const fn color_token(&self) -> u32 {
+        match *self {
+            Self::CubicBezier { color_token, .. }
+            | Self::Line { color_token, .. }
+            | Self::Step { color_token, .. }
+            | Self::Polyline { color_token, .. } => color_token,
+        }
+    }
+
+    pub const fn endpoints(&self) -> SegmentEndpoints {
+        match *self {
+            Self::CubicBezier { endpoints, .. }
+            | Self::Line { endpoints, .. }
+            | Self::Step { endpoints, .. }
+            | Self::Polyline { endpoints, .. } => endpoints,
+        }
+    }
+
+    pub const fn origin(&self) -> SegmentOriginFlags {
+        match *self {
+            Self::CubicBezier { origin, .. }
+            | Self::Line { origin, .. }
+            | Self::Step { origin, .. }
+            | Self::Polyline { origin, .. } => origin,
+        }
+    }
+}
 
 /// Clipped extrema for adjacent screen columns belonging to a single curve.
 #[repr(C)]
@@ -850,6 +925,26 @@ impl TimelineViewSnapshot {
     }
     pub fn m4_spans_for(&self, curve_index: usize) -> &[VisibleM4Span] {
         self.curve_ranges(curve_index)
+            .and_then(|r| self.m4_spans.get(r.m4_spans.clone()))
+            .unwrap_or_default()
+    }
+    pub fn curve_segments_for_track(&self, track_id: TrackId) -> &[VisibleCurveSegment] {
+        self.curve_ranges_for_track(track_id)
+            .and_then(|r| self.curve_segments.get(r.curve_segments.clone()))
+            .unwrap_or_default()
+    }
+    pub fn m4_strips_for_track(&self, track_id: TrackId) -> &[VisibleM4Strip] {
+        self.curve_ranges_for_track(track_id)
+            .and_then(|r| self.m4_strips.get(r.m4_strips.clone()))
+            .unwrap_or_default()
+    }
+    pub fn graph_keys_for_track(&self, track_id: TrackId) -> &[VisibleGraphKey] {
+        self.curve_ranges_for_track(track_id)
+            .and_then(|r| self.graph_keys.get(r.graph_keys.clone()))
+            .unwrap_or_default()
+    }
+    pub fn m4_spans_for_track(&self, track_id: TrackId) -> &[VisibleM4Span] {
+        self.curve_ranges_for_track(track_id)
             .and_then(|r| self.m4_spans.get(r.m4_spans.clone()))
             .unwrap_or_default()
     }
@@ -1708,6 +1803,13 @@ fn render(
         let hover_only = layers.hover && !layers.selection && !layers.curves && !redraw_graph;
         control_rebased = super::graph::controls(doc, input, axis, snapshot, hover_only)?;
     }
+    if full || layers.hover || layers.rows || layers.geometry || layers.curves || layers.controls {
+        let before = snapshot.interaction.hovered_indices;
+        snapshot.interaction.hovered_indices = resolve_hovered_indices(doc, input, snapshot);
+        if snapshot.interaction.hovered_indices != before {
+            layers.hover = true;
+        }
+    }
     if layers.overlay {
         snapshot.snap_guides_px.clear();
         snapshot.ripple_ghosts_px.clear();
@@ -1829,4 +1931,252 @@ pub(super) type TimeWindow = super::TimeAxis;
 pub(super) fn finite_pixel(value: f64) -> f32 {
     let max = f64::from(f32::MAX);
     value.clamp(-max, max) as f32
+}
+
+fn visible_row_index(
+    input: ProjectionInput<'_>,
+    snapshot: &TimelineViewSnapshot,
+    track_id: TrackId,
+) -> Option<usize> {
+    let first = snapshot.visible_rows.first()?;
+    let expanded = input.rows.expanded.row_of_track(track_id)?;
+    let idx = expanded.checked_sub(first.row_index as usize)?;
+    snapshot
+        .visible_rows
+        .get(idx)
+        .filter(|r| r.track_id == track_id)
+        .map(|_| idx)
+}
+
+fn key_tick_in_view(
+    doc: &TimelineDoc,
+    read_view: ReadView,
+    track_id: TrackId,
+    key_id: KeyId,
+) -> Option<Tick> {
+    let preview = matches!(read_view, ReadView::Preview(_));
+    match doc.track(track_id)?.kind() {
+        crate::model::TrackKind::Curve(c) => {
+            if let Ok(crate::model::preview::ResolvedCurveTrack::Preview(p)) =
+                doc.resolve_curve_track(track_id, read_view)
+            {
+                let dense = p.projected().dense_index(key_id)?;
+                Some(p.projected().samples().times()[dense])
+            } else {
+                let dense = c.dense_index(key_id)?;
+                Some(c.times()[dense])
+            }
+        }
+        crate::model::TrackKind::Quat(q) => {
+            let dense = q.dense_index(key_id)?;
+            Some(
+                doc.preview()
+                    .quat(track_id)
+                    .filter(|_| preview)
+                    .map_or(q.times()[dense], |p| p.gesture_keys()[dense].current.tick),
+            )
+        }
+        crate::model::TrackKind::Discrete(d) => {
+            let dense = d.dense_index(key_id)?;
+            Some(
+                doc.preview()
+                    .discrete(track_id)
+                    .filter(|_| preview)
+                    .map_or(d.times()[dense], |p| p.gesture_keys()[dense].current.0),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn find_dopesheet_key(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    snapshot: &TimelineViewSnapshot,
+    track_id: TrackId,
+    key_id: KeyId,
+    tick: Option<Tick>,
+) -> Option<u32> {
+    let row = visible_row_index(input, snapshot, track_id)?;
+    let start = snapshot.row_offsets.get(row)?[0];
+    let len = snapshot.row_sizes.get(row)?[0];
+    let slice = snapshot.dopesheet_keys.get(start..start + len)?;
+    if let Some(tick) = tick {
+        let mut idx = slice.partition_point(|k| k.tick < tick);
+        while idx < slice.len() && slice[idx].tick == tick {
+            if slice[idx].key_id == key_id {
+                return u32::try_from(start + idx).ok();
+            }
+            idx += 1;
+        }
+    }
+    let _ = doc;
+    slice
+        .iter()
+        .position(|k| k.key_id == key_id)
+        .and_then(|i| u32::try_from(start + i).ok())
+}
+
+fn find_graph_key(
+    snapshot: &TimelineViewSnapshot,
+    track_id: TrackId,
+    key_id: KeyId,
+    tick: Option<Tick>,
+) -> Option<u32> {
+    let range = snapshot
+        .curve_ranges_for_track(track_id)?
+        .graph_keys
+        .clone();
+    let slice = snapshot.graph_keys.get(range.clone())?;
+    if let Some(tick) = tick {
+        let mut idx = slice.partition_point(|k| k.tick < tick);
+        while idx < slice.len() && slice[idx].tick == tick {
+            if slice[idx].key_id == key_id {
+                return u32::try_from(range.start + idx).ok();
+            }
+            idx += 1;
+        }
+    }
+    slice
+        .iter()
+        .position(|k| k.key_id == key_id)
+        .and_then(|i| u32::try_from(range.start + i).ok())
+}
+
+fn find_dense_graph_key(
+    snapshot: &TimelineViewSnapshot,
+    track_id: TrackId,
+    key_id: KeyId,
+) -> Option<u32> {
+    snapshot
+        .interaction
+        .dense_graph_keys
+        .iter()
+        .rposition(|k| k.track_id == track_id && k.key_id == key_id)
+        .and_then(|i| u32::try_from(i).ok())
+}
+
+fn resolve_hovered_indices(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    snapshot: &TimelineViewSnapshot,
+) -> HoveredIndices {
+    let Some(target) = snapshot.interaction.hovered else {
+        return HoveredIndices::default();
+    };
+    let mut out = HoveredIndices::default();
+    match target {
+        HoverTarget::Row { track_id } => {
+            out.row =
+                visible_row_index(input, snapshot, track_id).and_then(|i| u32::try_from(i).ok());
+        }
+        HoverTarget::Key { track_id, key_id } => {
+            let tick = key_tick_in_view(doc, input.read_view, track_id, key_id);
+            out.dopesheet_key = find_dopesheet_key(doc, input, snapshot, track_id, key_id, tick);
+            out.graph_key = find_graph_key(snapshot, track_id, key_id, tick);
+            out.dense_graph_key = find_dense_graph_key(snapshot, track_id, key_id);
+        }
+        HoverTarget::TangentHandle {
+            track_id,
+            key_id,
+            side,
+        } => {
+            let tick = key_tick_in_view(doc, input.read_view, track_id, key_id);
+            out.dopesheet_key = find_dopesheet_key(doc, input, snapshot, track_id, key_id, tick);
+            out.graph_key = find_graph_key(snapshot, track_id, key_id, tick);
+            out.dense_graph_key = find_dense_graph_key(snapshot, track_id, key_id);
+            out.tangent_handle = snapshot
+                .interaction
+                .tangent_handles
+                .iter()
+                .rposition(|h| h.track_id == track_id && h.key_id == key_id && h.side == side)
+                .and_then(|i| u32::try_from(i).ok());
+        }
+        HoverTarget::ClipBody { track_id, clip_id }
+        | HoverTarget::ClipEdge {
+            track_id, clip_id, ..
+        } => {
+            if let Some(row) = visible_row_index(input, snapshot, track_id)
+                && let (Some(offsets), Some(sizes)) =
+                    (snapshot.row_offsets.get(row), snapshot.row_sizes.get(row))
+            {
+                let start = offsets[3];
+                let len = sizes[3];
+                if let Some(slice) = snapshot.clips.get(start..start + len) {
+                    let clip_start = {
+                        #[cfg(feature = "nle")]
+                        {
+                            if matches!(input.read_view, ReadView::Preview(_)) {
+                                doc.preview()
+                                    .clip(clip_id)
+                                    .map(|c| c.start)
+                                    .or_else(|| doc.clip(clip_id).map(|c| c.start))
+                            } else {
+                                doc.clip(clip_id).map(|c| c.start)
+                            }
+                        }
+                        #[cfg(not(feature = "nle"))]
+                        {
+                            doc.clip(clip_id).map(|c| c.start)
+                        }
+                    };
+                    if let Some(t) = clip_start {
+                        let mut idx = slice.partition_point(|c| c.range.start() < t);
+                        while idx < slice.len() && slice[idx].range.start() == t {
+                            if slice[idx].clip_id == clip_id {
+                                out.clip = u32::try_from(start + idx).ok();
+                                break;
+                            }
+                            idx += 1;
+                        }
+                    }
+                    if out.clip.is_none() {
+                        out.clip = slice
+                            .iter()
+                            .position(|c| c.clip_id == clip_id)
+                            .and_then(|i| u32::try_from(start + i).ok());
+                    }
+                }
+            }
+        }
+        HoverTarget::Marker {
+            track_id,
+            marker_id,
+        } => {
+            if let Some(row) = visible_row_index(input, snapshot, track_id)
+                && let (Some(offsets), Some(sizes)) =
+                    (snapshot.row_offsets.get(row), snapshot.row_sizes.get(row))
+            {
+                let start = offsets[6];
+                let len = sizes[6];
+                if let Some(slice) = snapshot.markers.get(start..start + len) {
+                    let marker_start = if matches!(input.read_view, ReadView::Preview(_)) {
+                        doc.preview()
+                            .marker(marker_id)
+                            .map(|m| m.range.start())
+                            .or_else(|| doc.marker(marker_id).map(|m| m.range.start()))
+                    } else {
+                        doc.marker(marker_id).map(|m| m.range.start())
+                    };
+                    if let Some(t) = marker_start {
+                        let mut idx = slice.partition_point(|m| m.range.start() < t);
+                        while idx < slice.len() && slice[idx].range.start() == t {
+                            if slice[idx].marker_id == marker_id {
+                                out.marker = u32::try_from(start + idx).ok();
+                                break;
+                            }
+                            idx += 1;
+                        }
+                    }
+                    if out.marker.is_none() {
+                        out.marker = slice
+                            .iter()
+                            .position(|m| m.marker_id == marker_id)
+                            .and_then(|i| u32::try_from(start + i).ok());
+                    }
+                }
+            }
+        }
+    }
+    out
 }

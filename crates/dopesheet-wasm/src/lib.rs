@@ -14,7 +14,8 @@
 //! [`SCHEMA_VERSION`] is `3` (54 typed-array buffers `0..=53`):
 //! - Static geometry buffers (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`) are decoupled from
 //!   dynamic interaction buffers (`16..=17`, `41..=50`, `53 = selected_dense_graph_keys`) so hover
-//!   and selection changes never invalidate cached static layers.
+//!   and selection changes never invalidate cached static layers. Buffer `50` (`hover_target`)
+//!   packs both target identity and 7 O(1) buffer indices (`0xFFFFFFFF` when absent).
 //! - `dirty_ranges` (buffer `52`) emits 4-word sub-range patches
 //!   `[buffer_id, first_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, while pure
 //!   playback emits zero patches.
@@ -57,7 +58,7 @@ use metrics::DocumentMetrics;
 pub use playback::WasmCurvePlan;
 pub use projection::SnapshotStats;
 pub use transport::{WasmTimeBounds, WasmTransportRevisions};
-pub use viewport::WasmTimeRangeDrag;
+pub use viewport::{WasmTimeRangeDrag, WasmValueRangeDrag};
 use wasm_bindgen::prelude::*;
 
 /// Version of the typed-array record layouts exported by this crate.

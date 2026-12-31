@@ -600,26 +600,17 @@ function drawControls() {
     context.fill();
     context.stroke();
   }
-  highlightRecords(buffers.selected_dense_graph_keys, ids, 1, (index, flags) => {
+  highlightRecords(buffers.selected_dense_graph_keys, 3, (index, flags) => {
     const i = index * keys.stride;
     const m = index * ids.stride;
     drawKey(keys.data[i], keys.data[i + 1], flags & 1 ? 5.5 : 3.6, ids.data[m + 4], trackColor(ids.data[m]), flags);
   });
 }
 
-function highlightRecords(selected, ids, kind, draw) {
-  const hover = buffers.hover_target;
-  const h = hover.data;
-  const matchKind = hover.length && (h[0] === kind || (kind === 1 && h[0] === 2) || (kind === 3 && h[0] === 4));
-  let hovered = -1;
-  if (matchKind) {
-    for (let i = 0; i < ids.length; i += ids.stride) {
-      if (ids.data[i] !== h[1] || ids.data[i + 1] !== h[2]) continue;
-      if (kind !== 6 && (ids.data[i + 2] !== h[3] || ids.data[i + 3] !== h[4])) continue;
-      hovered = i / ids.stride;
-      break;
-    }
-  }
+const HOVER_NONE = 0xffffffff;
+function highlightRecords(selected, hoverSlot, draw) {
+  const h = buffers.hover_target;
+  let hovered = h.length >= 13 && h.data[6 + hoverSlot] !== HOVER_NONE ? h.data[6 + hoverSlot] : -1;
   for (let i = 0; i < selected.length; i++) {
     const index = selected.data[i];
     draw(index, index === hovered ? 3 : 1);
@@ -635,7 +626,7 @@ function drawInteraction(top) {
     context.save();
     clipRect(0, top, width, bottom - top);
     const { rows, keys_xy: keys, key_ids: ids, summary_keys: summaries, summary_selections: selected, clips, markers } = buffers;
-    highlightRecords(buffers.selected_rows, buffers.row_data, 6, (index, flags) => {
+    highlightRecords(buffers.selected_rows, 0, (index, flags) => {
       const i = index * rows.stride;
       context.fillStyle = flags & 1 ? "#ffae6a12" : "#ccddee0a";
       context.fillRect(0, rows.data[i], width, rows.data[i + 1]);
@@ -644,21 +635,21 @@ function drawInteraction(top) {
       const j = selected.data[i] * summaries.stride;
       drawKey(summaries.data[j], summaries.data[j + 1], 4, 1, "#c5a981", selected.data[i + 1]);
     }
-    highlightRecords(buffers.selected_dopesheet_keys, ids, 1, (index, flags) => {
+    highlightRecords(buffers.selected_dopesheet_keys, 1, (index, flags) => {
       const i = index * keys.stride;
       const m = index * ids.stride;
       drawKey(keys.data[i], keys.data[i + 1], 6.5, ids.data[m + 6], trackColor(ids.data[m]), flags | ids.data[m + 7]);
     });
     context.strokeStyle = "#ffe1b2";
     context.lineWidth = 1.5;
-    highlightRecords(buffers.selected_clips, buffers.clip_data, 3, index => {
+    highlightRecords(buffers.selected_clips, 4, index => {
       const i = index * clips.stride;
       const p = clips.data;
       context.beginPath();
       context.roundRect(p[i], p[i + 2] + 4, p[i + 1] - p[i], p[i + 3] - 8, 4);
       context.stroke();
     });
-    highlightRecords(buffers.selected_markers, buffers.marker_data, 5, index => {
+    highlightRecords(buffers.selected_markers, 5, index => {
       const i = index * markers.stride;
       const p = markers.data;
       const row = buffers.marker_data.data[index * buffers.marker_data.stride];
@@ -677,7 +668,7 @@ function drawInteraction(top) {
     drawCurveSegments(buffers.selected_curve_segments);
     drawControls();
     const { graph_keys: keys, graph_key_ids: ids } = buffers;
-    highlightRecords(buffers.selected_graph_keys, ids, 1, (index, flags) => {
+    highlightRecords(buffers.selected_graph_keys, 2, (index, flags) => {
       const i = index * keys.stride;
       const m = index * ids.stride;
       drawKey(keys.data[i], keys.data[i + 1], 5.5, ids.data[m + 4], trackColor(ids.data[m]), flags);

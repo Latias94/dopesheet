@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    CaptureEffect, CommitKind, LinkGroupId, PaneLinkPolicy, RangeBarConfig, TimeBounds,
-    TimeRangeBar, curve::TangentMode, interaction::SnapTieBreak,
+    CaptureEffect, CommitKind, KeyFieldEdit, LinkGroupId, PaneLinkPolicy, RangeBarConfig,
+    TimeBounds, curve::TangentMode, interaction::SnapTieBreak,
 };
 
 #[test]
@@ -296,8 +296,95 @@ fn fractional_time_drag_stays_inside_domain() {
         handle_hit_px: 3.,
     };
     host.set_time_window(a, domain).unwrap();
-    let drag = TimeRangeBar::begin_drag(domain, domain, config, 0.).unwrap();
+    let drag = host
+        .begin_time_range_drag(a, domain, config, 0.)
+        .unwrap()
+        .unwrap();
     host.apply_time_range_drag(a, &drag, 1., Tick(1).into())
         .unwrap();
     host.time_range_bar(a, domain, config).unwrap();
+}
+
+#[test]
+fn external_undo_queue_preserves_multiple_immediate_commits_in_fifo_order() {
+    let (mut host, [a, ..], track, [key, ..]) = host_fixture();
+    host.set_history_policy(HistoryPolicy::External);
+    let orig_val = host.doc().curve_track(track).unwrap().values()[0];
+
+    host.apply_key_field_edit(a, track, key, KeyFieldEdit::Value(10.0), None)
+        .unwrap();
+    host.apply_key_field_edit(a, track, key, KeyFieldEdit::Value(25.0), None)
+        .unwrap();
+    host.apply_key_field_edit(a, track, key, KeyFieldEdit::Value(40.0), None)
+        .unwrap();
+
+    assert_eq!(host.pending_undo_count(), 3);
+    let records: Vec<_> = host.drain_undo_records().collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(host.pending_undo_count(), 0);
+
+    // Replay in LIFO order to unwind all 3 commits without losing history.
+    let mut redos = Vec::new();
+    for rec in records.into_iter().rev() {
+        let replayed = host.try_replay_undo(rec).unwrap();
+        redos.push(replayed.undo.unwrap());
+    }
+    assert_eq!(host.doc().curve_track(track).unwrap().values()[0], orig_val);
+
+    // Replay redos in reverse (original chronological order) to reach 40.0 again.
+    for rec in redos.into_iter().rev() {
+        host.replay_undo(rec).unwrap();
+    }
+    assert_eq!(host.doc().curve_track(track).unwrap().values()[0], 40.0);
+}
+
+#[test]
+fn host_transport_methods_route_by_clock_binding_and_playhead_links() {
+    let (mut host, [a, b, c], ..) = host_fixture();
+    let group = crate::ClockGroupId(9);
+    host.set_clock_binding(a, crate::ClockBinding::Group(group))
+        .unwrap();
+    host.set_clock_binding(b, crate::ClockBinding::Group(group))
+        .unwrap();
+    host.set_clock_binding(c, crate::ClockBinding::Independent)
+        .unwrap();
+    let link = LinkGroupId::from_raw(1, 0);
+    host.set_pane_link(a, Some(link), crate::PaneLinkPolicy::PLAYHEAD)
+        .unwrap();
+    host.set_pane_link(c, Some(link), crate::PaneLinkPolicy::PLAYHEAD)
+        .unwrap();
+
+    host.seek(a, Tick(500).into()).unwrap();
+    assert_eq!(host.pane_playback(a).unwrap().playhead(), Tick(500).into());
+    assert_eq!(host.pane_playback(b).unwrap().playhead(), Tick(500).into());
+    assert_eq!(host.pane_playback(c).unwrap().playhead(), Tick(500).into());
+
+    host.set_speed(a, 2.0).unwrap();
+    host.play(a).unwrap();
+    assert_eq!(host.pane_playback(b).unwrap().speed(), 2.0);
+    assert_eq!(
+        host.pane_playback(b).unwrap().state(),
+        crate::interaction::PlayState::Playing
+    );
+    assert_eq!(
+        host.pane_playback(c).unwrap().state(),
+        crate::interaction::PlayState::Paused
+    );
+
+    host.step_frame(a, 1).unwrap();
+    assert!(host.pane_playback(a).unwrap().playhead() > Tick(500).into());
+    assert_eq!(
+        host.pane_playback(a).unwrap().playhead(),
+        host.pane_playback(b).unwrap().playhead()
+    );
+    assert_eq!(
+        host.pane_playback(a).unwrap().playhead(),
+        host.pane_playback(c).unwrap().playhead()
+    );
+
+    host.toggle_playback(b).unwrap();
+    assert_eq!(
+        host.pane_playback(a).unwrap().state(),
+        crate::interaction::PlayState::Paused
+    );
 }

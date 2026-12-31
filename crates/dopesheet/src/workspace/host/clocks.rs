@@ -240,4 +240,90 @@ impl MultiViewHost {
             .session
             .time_bounds(&self.doc, scope)
     }
+
+    /// Snapshot of the authoritative playback clock bound to `id` (`Shared`, `Group`,
+    /// `Independent`, or `External`).
+    pub fn pane_playback(&self, id: SessionId) -> Result<PlaybackController> {
+        let pane = self.pane(id).ok_or(MISSING_PANE)?;
+        Ok(pane
+            .clock_source(&self.playback, &self.clocks)
+            .copied()
+            .unwrap_or(*pane.session.playback()))
+    }
+
+    /// Seeks the clock bound to `id`, respecting `EditCapabilities::TRANSPORT` and
+    /// propagating to clock peers and `PLAYHEAD`-linked panes.
+    pub fn seek(&mut self, id: SessionId, target: TickReal) -> Result<EvalInterval> {
+        self.seek_with_cause(id, target, SeekCause::Programmatic)
+    }
+
+    /// Seeks the clock bound to `id` with an explicit [`SeekCause`].
+    pub fn seek_with_cause(
+        &mut self,
+        id: SessionId,
+        target: TickReal,
+        cause: SeekCause,
+    ) -> Result<EvalInterval> {
+        let mut interval = EvalInterval {
+            start: self.pane_playback(id)?.playhead(),
+            ..Default::default()
+        };
+        self.transport(id, |session| {
+            interval = session.playback_mut().seek_with_cause(target, cause);
+        })?;
+        Ok(interval)
+    }
+
+    /// Starts playback on the clock bound to `id`.
+    pub fn play(&mut self, id: SessionId) -> Result<()> {
+        self.transport(id, |session| session.playback_mut().play())
+    }
+
+    /// Pauses playback on the clock bound to `id`.
+    pub fn pause(&mut self, id: SessionId) -> Result<()> {
+        self.transport(id, |session| session.playback_mut().pause())
+    }
+
+    /// Toggles playback on the clock bound to `id`.
+    pub fn toggle_playback(&mut self, id: SessionId) -> Result<()> {
+        self.transport(id, |session| session.playback_mut().toggle())
+    }
+
+    /// Sets the playback speed multiplier on the clock bound to `id`.
+    pub fn set_speed(&mut self, id: SessionId, speed: f64) -> Result<()> {
+        self.transport(id, |session| session.playback_mut().set_speed(speed))
+    }
+
+    /// Enables or disables looping on the clock bound to `id`, remembering the last range.
+    pub fn set_loop_enabled(&mut self, id: SessionId, enabled: bool) -> Result<()> {
+        self.transport(id, |session| session.set_loop_enabled(enabled))
+    }
+
+    /// Sets or clears the loop range on the clock bound to `id`.
+    pub fn set_loop_range(&mut self, id: SessionId, range: Option<TickRange>) -> Result<()> {
+        self.transport(id, |session| session.set_loop_range(range))
+    }
+
+    /// Steps the clock bound to `id` by `delta_frames` using the document timebase.
+    pub fn step_frame(&mut self, id: SessionId, delta_frames: i64) -> Result<EvalInterval> {
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+        pane.follow_clock(&self.playback, &self.clocks);
+        if !pane
+            .session
+            .edit_capabilities()
+            .contains(crate::EditCapabilities::TRANSPORT)
+        {
+            return Ok(EvalInterval {
+                start: pane.session.playback().playhead(),
+                ..Default::default()
+            });
+        }
+        let interval = pane
+            .session
+            .playback_mut()
+            .step_frame(self.doc.timebase(), delta_frames)?;
+        self.mirror_shared_playback(id);
+        self.sync_fields(id, crate::PaneLinkPolicy::PLAYHEAD)?;
+        Ok(interval)
+    }
 }

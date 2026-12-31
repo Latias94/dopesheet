@@ -68,7 +68,9 @@ if let Some(published) = published {
 
 ### Replaying External Undo / Redo Without Full Projection Rebuilds
 
-Store the opaque, move-only `TimelineUndoRecord` inside your engine's compound Undo entry. When the user triggers Undo or Redo, replay it back through `try_replay_undo` (which returns your record intact on a recoverable stamp mismatch so history is never lost):
+Store the opaque, move-only `TimelineUndoRecord` inside your engine's compound Undo entry. Direct publication APIs (`accept_pending`, `dispatch_input_with_gate`, `apply_external_delta`, `replay_undo`) return `PublishedTransaction { undo: Some(record), .. }` directly; when mixing `CommitPolicy::Immediate` with `HistoryPolicy::External` (e.g., via `dispatch_input`, `egui`/`imgui` widgets, or `apply_edit`), drain all records emitted during the frame in exact FIFO publication order via `host.drain_undo_records()` (retaining queue capacity at `0 B` steady state, never dropping multi-commit frames).
+
+When the user triggers Undo or Redo, replay each record back through `try_replay_undo` (which returns your record intact on a recoverable stamp mismatch so history is never lost):
 
 ```rust
 match host.try_replay_undo(record) {
@@ -101,30 +103,27 @@ Call `let update = editor.update_snapshot_detailed()?;` (or `host.update_snapsho
 | Pass | Cache Key (`LayerRevisions`) | What to Upload / Draw | Typical Frequency |
 |---|---|---|---|
 | **Pass 1 — Static Base** | `(snapshot_id, static_content, storage)` | `ruler_ticks`, `visible_rows`, `dopesheet_keys`, `summary_keys`, `density_spans`, `curve_segments`, `polyline_points`, `m4_strips`/`m4_points`/`m4_spans`, `graph_keys`, `clips`, `crossfades`, `markers` | Only on doc edit, zoom/pan/scroll, or filter/collapse change |
-| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`), `selected_*` index lists, `summary_selections`, `dense_graph_keys` (+ `selected_dense_graph_keys`), `tangent_handles` | Hover & selection changes (**0 B**, never touches Pass 1!) |
+| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`), O(1) `hovered_indices` (`HoveredIndices`), `selected_*` index lists, `summary_selections`, `dense_graph_keys` (+ `selected_dense_graph_keys`), `tangent_handles` | Hover & selection changes (**0 B**, O(1) lookup, never touches Pass 1!) |
 | **Pass 3 — Transient Overlays** | `(snapshot_id, overlay)` | `loop_range_x_px`, `snap_guides_px`, `selection_rect`, `retime_cage_px`, `ripple_ghosts_px` | Marquee drags, snapping, live cage |
 | **Pass 4 — Playhead** | `(snapshot_id, playhead)` | `playhead_x_px` | 60–240 Hz playback & scrub (**O(1)**, **0 B**) |
 
 For fine-grained GPU sub-buffer patching during single-track live edits, inspect `update.damage`:
 - If `update.full_rebuild` or `ProjectionDamage::StorageRebased` is present, re-upload Pass 1 static buffers.
-- If only `ProjectionDamage::Track(track_id)` is present (same-length edit), look up `snapshot.curve_ranges_for_track(track_id)` in O(1) and `queue.write_buffer` only that sub-slice.
+- If only `ProjectionDamage::Track(track_id)` is present (same-length edit), look up `snapshot.curve_ranges_for_track(track_id)` (or `snapshot.curve_segments_for_track(track_id)` / `snapshot.m4_spans_for_track(track_id)`) in O(1) and `queue.write_buffer` only that sub-slice.
 
 ### GPU SDF Cubic Bézier Caps (`SegmentEndpoints`)
 
-`dopesheet` splits cubic curves at inflection points, monotonic extrema, and viewport boundaries so GPU SDF solvers receive well-conditioned arcs. To avoid double-alpha round-cap dots at internal splits on translucent or sub-pixel curves, read `endpoints` and `origin` on every `VisibleCurveSegment` (48 B total, zero extra memory):
+`dopesheet` splits cubic curves at inflection points, monotonic extrema, and viewport boundaries so GPU SDF solvers receive well-conditioned arcs. To avoid double-alpha round-cap dots at internal splits on translucent or sub-pixel curves, read `seg.endpoints()` and `seg.origin()` on every `VisibleCurveSegment` (48 B total, zero extra memory):
 
 ```rust
-use dopesheet::{SegmentEndpointFlags, VisibleCurveSegment};
+use dopesheet::{SegmentOriginFlags, VisibleCurveSegment};
 
-if let VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, endpoints, origin, .. } = seg {
+if let VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } = seg {
     // Only draw round caps on true authored endpoints that are neither internal splits nor viewport cuts.
-    let round_start = endpoints.start.contains(SegmentEndpointFlags::AUTHORED_KNOT)
-        && !endpoints.start.is_internal_split()
-        && !endpoints.start.is_clipped();
-    let round_end = endpoints.end.contains(SegmentEndpointFlags::AUTHORED_KNOT)
-        && !endpoints.end.is_internal_split()
-        && !endpoints.end.is_clipped();
-    let is_extrapolated = origin.contains(dopesheet::SegmentOriginFlags::EXTRAPOLATED);
+    let ends = seg.endpoints();
+    let round_start = ends.start.is_authored_cap();
+    let round_end = ends.end.is_authored_cap();
+    let is_extrapolated = seg.origin().contains(SegmentOriginFlags::EXTRAPOLATED);
     // Feed (p0..p3, round_start, round_end, is_extrapolated) into your GPU SDF instance buffer.
 }
 ```
@@ -172,6 +171,8 @@ Joining a `PaneLinkPolicy` group (e.g., `SELECTION | TIME_WINDOW`) no longer det
 - `ClockBinding::Group(ClockGroupId)`: Shares one clock across explicit group members.
 - `ClockBinding::External`: Driven solely by external host time (`step_playback` skips it).
 
+Drive transport directly through first-class clock-aware methods on `MultiViewHost` (taking `SessionId`), `DopesheetWorkspace`, and `TimelineEditor` (`play`, `pause`, `toggle_playback`, `seek`, `seek_with_cause`, `set_speed`, `set_loop_enabled`, `set_loop_range`, `step_frame`, plus `MultiViewHost::pane_playback`) — they automatically route to the pane's bound clock, sync group peers, and propagate `PaneLinkPolicy::PLAYHEAD`.
+
 Step all active clocks once per frame without allocating by reusing a `Vec<PanePlaybackInterval>`:
 
 ```rust
@@ -185,26 +186,22 @@ for entry in &stepped {
 }
 ```
 
-When embedding `dopesheet-egui` or `dopesheet-imgui` inside an engine that already advances playback, set `config.playback_drive = PlaybackDrive::Host` and call `widget.show_into(..., &mut output)` (reusing `TimelineWidgetOutput` so `PlaybackIntervals` retains its overflow capacity at `0 B`).
+When embedding `dopesheet-egui` or `dopesheet-imgui` inside an engine that already advances playback, set `config.playback_drive = PlaybackDrive::Host` and call `widget.show_into(..., &mut output)` (reusing `TimelineWidgetOutput` so `PlaybackIntervals` retains its overflow capacity at `0 B`). Both adapters expose `output.pending_transaction` for `CommitPolicy::External` approval checks.
 
 ---
 
 ## 5. Skinless Navigation: `TimeBounds`, `work_range`, & `TimeRangeBar`
 
-`TimeRangeBar` (horizontal time) and `ValueRangeBar` (vertical Graph Editor axis) compute exact thumb geometry, handle hit zones, and clamped drags without any UI toolkit dependency:
+`TimeRangeBar` (horizontal time) and `ValueRangeBar` (vertical Graph Editor axis) compute exact thumb geometry, handle hit zones, clamped drags, and trough center-jumps without any UI toolkit dependency:
 
 ```rust
-use dopesheet::{
-    BoundsScope, RangeBarConfig, RangeBarHit, Tick, TickReal, TimeBounds, TimeRangeBar,
-};
+use dopesheet::{BoundsScope, RangeBarConfig, Tick, TickReal};
 
 // 1. Compute domain once (O(tracks), never scans all keys).
-let content = editor.time_bounds(BoundsScope::Document)?;
-let window = TimeBounds::new(
-    editor.session().viewport.time_min,
-    editor.session().viewport.time_max()?,
-);
-let domain = content.map_or(window, |c| c.union(window));
+let window = editor.time_window()?;
+let domain = editor
+    .time_bounds(BoundsScope::Document)?
+    .map_or(window, |c| c.union(window));
 
 // 2. Project thumb and hit regions into your scrollbar track pixels.
 let cfg = RangeBarConfig {
@@ -214,18 +211,17 @@ let cfg = RangeBarConfig {
 };
 let geom = editor.time_range_bar(domain, cfg)?;
 
-// 3. On pointer down inside the thumb, begin_drag freezes `domain` to prevent edge feedback jitter.
-if matches!(
-    TimeRangeBar::hit_test(&geom, pointer_x_px),
-    RangeBarHit::LeftHandle | RangeBarHit::Body | RangeBarHit::RightHandle
-) {
-    let drag = TimeRangeBar::begin_drag(domain, window, cfg, pointer_x_px)?;
+// 3. On pointer down: thumb/handle returns Some(drag) with frozen `domain`;
+//    empty trough returns None, ready for a one-line center-jump.
+if let Some(drag) = editor.begin_time_range_drag(domain, cfg, pointer_x_px)? {
     // 4. On pointer move, apply clamped window safely (handles Q64.64 rounding & linked TIME_WINDOW).
     editor.apply_time_range_drag(&drag, next_x_px, TickReal::from_tick(Tick(1)))?;
+} else {
+    editor.jump_time_range_bar(domain, cfg, pointer_x_px)?;
 }
 ```
 
-Set `editor.set_work_range(Some(range))` to unify `Stop` target resolution (`work_range.start() -> loop_range.start() -> filtered content start -> 0`) consistently across native and WebAssembly hosts.
+Symmetric `value_window`, `value_range_bar`, `begin_value_range_drag`, `apply_value_range_drag`, and `jump_value_range_bar` drive the vertical Graph Editor range bar. Set `editor.set_work_range(Some(range))` to unify `Stop` target resolution (`work_range.start() -> loop_range.start() -> filtered content start -> 0`) consistently across native and WebAssembly hosts.
 
 ---
 
@@ -238,9 +234,10 @@ Set `editor.set_work_range(Some(range))` to unify `Stop` target resolution (`wor
 3. Process 4-word patch records `[bufferId, firstElem, patchLen, newTotalLen]`:
    - Resize / grow your JS typed array to `newTotalLen`, then call `studio.copy_range_into(bufferId, firstElem, patchLen, dstSubarray)`!
    - On pure playback, `dirty_ranges_len() === 0` — read `studio.playhead_x_px()` directly.
-   - On pure hover, only `hover` / `controls` buffers appear in `dirty_ranges` — skip redrawing your offscreen static canvas whenever `studio.static_content_revision()` is unchanged!
+   - On pure hover, only `hover` / `controls` buffers appear in `dirty_ranges` — skip redrawing your offscreen static canvas whenever `studio.static_content_revision()` is unchanged, and read the 7 O(1) hovered buffer indices directly from `hover_target[6..13]` (`0xFFFFFFFF` = absent) with zero static-buffer scanning!
 4. Read `SegmentEndpoints` (`bits 0..8` start, `bits 8..16` end) and `SegmentOriginFlags` (`bits 16..24`) directly from `curve_data` word 3.
-5. For slim `--no-default-features` bundles, feature-detect `WasmStudio.new_studio_demo`, `studio.load_dsbin`, and `studio.export_dsbin` before wiring demo or archive buttons.
+5. Use `time_range_bar` / `begin_time_range_drag` / `apply_time_range_drag` / `jump_time_range_bar` (and symmetric `value_range_bar` / `begin_value_range_drag` / `apply_value_range_drag` / `jump_value_range_bar`) for scrollbar widgets.
+6. For slim `--no-default-features` bundles, feature-detect `WasmStudio.new_studio_demo`, `studio.load_dsbin`, and `studio.export_dsbin` before wiring demo or archive buttons.
 
 ### Native C/C++ (`dopesheet-ffi`, `DS_ABI_VERSION = 1`)
 

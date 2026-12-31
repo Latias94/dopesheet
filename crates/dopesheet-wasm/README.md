@@ -29,7 +29,7 @@ The host owns each destination array. Its contents remain valid across Rust real
 
 `time_bounds(scope)` returns the closed extent of the document (0), filtered content (1) or selection (2), or `undefined` for an empty scope. The signed floors `min` and `max` pair with unsigned `min_subtick` and `max_subtick`. Free returned bounds and transport records with `.free()`.
 
-`time_range_bar(min, max, trackPx, minThumbPx, handleHitPx)` takes a whole-tick domain containing the viewport. The returned eight floats form pixel pairs for the thumb, left hit, right hit and body hit intervals. Call `begin_time_range_drag` with the same arguments plus the initial pointer X. Reuse that drag in `apply_time_range_drag(drag, xPx, minimumSpanTicks)` for every move and free the drag on release.
+`time_range_bar(min, max, trackPx, minThumbPx, handleHitPx)` takes a whole-tick domain containing the viewport. The returned eight floats form pixel pairs for the thumb, left hit, right hit and body hit intervals. Call `begin_time_range_drag` with the same arguments plus the initial pointer X; it returns `undefined` when the pointer lands in the empty trough (use `jump_time_range_bar` to center-jump there) or a `WasmTimeRangeDrag` handle on the thumb. Reuse that drag in `apply_time_range_drag(drag, xPx, minimumSpanTicks)` for every move and free the drag on release. Symmetric `value_range_bar`, `begin_value_range_drag`, `apply_value_range_drag`, and `jump_value_range_bar` manage the vertical Graph Editor value axis.
 
 ## Schema 3 host contract
 
@@ -133,7 +133,7 @@ Row kinds `0` through `5` denote group, scalar curve, quaternion, discrete, clip
 | 47 | `summary_selections` | Summary index and flags (all selected in bit 0, any selected in bit 1) |
 | 48 | `dense_graph_keys` | Two f32 coordinates for selected or hovered keys on dense curves |
 | 49 | `dense_graph_key_ids` | Track, key, interpolation, flags |
-| 50 | `hover_target` | Empty or six u32 words for kind, track pair, object pair and detail |
+| 50 | `hover_target` | Empty or 13 u32 words: kind, track pair, object pair, detail, plus 7 O(1) buffer indices (`row`, `dopesheet_key`, `graph_key`, `dense_graph_key`, `clip`, `marker`, `tangent_handle`, using `0xFFFFFFFF` when absent) |
 | 51 | `curve_ranges` | Track and six record ranges as above |
 | 52 | `dirty_ranges` | Four u32 words per patch as above |
 | 53 | `selected_dense_graph_keys` | Sorted u32 record indices into `dense_graph_keys`, replaced with the controls layer |

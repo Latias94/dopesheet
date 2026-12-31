@@ -75,6 +75,9 @@ pub struct TimelineWidgetOutput {
     pub capture: dopesheet::CaptureEffect,
     /// Last successful publication in this frame, retained across subsequent input.
     pub committed: Option<dopesheet::CommitSummary>,
+    /// Inspect `pending_transaction()` on the workspace or host and call
+    /// `accept_pending()` or `reject_pending()` when this is true.
+    pub pending_transaction: bool,
     pub view_stamp: Option<dopesheet::view::ViewStamp>,
     pub snapshot_identity: Option<dopesheet::view::SnapshotIdentity>,
     /// Publication consumed by the last successful projection.
@@ -90,13 +93,6 @@ impl TimelineWidgetOutput {
             playback_intervals: core::mem::take(&mut self.playback_intervals),
             ..Self::default()
         };
-    }
-
-    // External history gives the host one inverse to take after this frame.
-    pub(crate) fn awaiting_host(&self, ws: &TimelineEditor<'_>) -> bool {
-        ws.pending_transaction().is_some()
-            || (self.committed.is_some()
-                && ws.history_policy() == dopesheet::HistoryPolicy::External)
     }
 
     fn finish_capture(
@@ -341,7 +337,7 @@ impl TimelineWidget {
             dopesheet::CaptureEffect::Release(button) => Some(button),
             _ => ws.captured_button(),
         };
-        let pending = out.awaiting_host(&ws);
+        let pending = ws.pending_transaction().is_some();
         let disabled = ui.begin_disabled_with_cond(pending);
         out.needs_redraw = !pending && reconcile_modes(&mut ws)?;
         if !pending
@@ -352,7 +348,7 @@ impl TimelineWidget {
         }
         self.toolbar(ui, &mut ws, config, out)?;
         drop(disabled);
-        let disabled = ui.begin_disabled_with_cond(out.awaiting_host(&ws));
+        let disabled = ui.begin_disabled_with_cond(ws.pending_transaction().is_some());
         if config.track_header_width > 0.0 {
             let current = &ws.session().track_filter;
             self.filter_scratch
@@ -385,6 +381,7 @@ impl TimelineWidget {
             overlay_changed: before.overlay != after.overlay,
         });
         out.finish_capture(&mut ws, start_button);
+        out.pending_transaction = ws.pending_transaction().is_some();
         out.needs_tick = transport.is_playing();
         Ok(())
     }
@@ -655,7 +652,7 @@ impl TimelineWidget {
         let split_top = split_sash_top(viewport);
         let [mx, my] = ui.mouse_pos();
         let (x, y) = (mx - origin[0], my - origin[1]);
-        let blocked = out.awaiting_host(ws);
+        let blocked = ws.pending_transaction().is_some();
         if blocked
             || !ui.is_window_focused()
             || !ui.is_mouse_pos_valid()
@@ -764,7 +761,7 @@ impl TimelineWidget {
         };
         out.canvas_hovered = divider.is_none() && canvas_hovered;
         self.input.update(ui, ws, canvas_origin, out)?;
-        let blocked = out.awaiting_host(ws);
+        let blocked = ws.pending_transaction().is_some();
         if !blocked
             && out.canvas_hovered
             && ui.is_mouse_clicked(MouseButton::Right)
@@ -819,7 +816,7 @@ impl TimelineWidget {
             out.accept(&outcome);
         }
         let stamp = ws.stamp();
-        if !out.awaiting_host(ws) {
+        if ws.pending_transaction().is_none() {
             changed |= self.context_menu.show_popup(ui, ws)?;
         }
         if stamp != ws.stamp() {
@@ -883,7 +880,8 @@ fn history_button(
         ("Redo", ws.redo_label())
     };
     let clicked = {
-        let _disabled = ui.begin_disabled_with_cond(label.is_none() || out.awaiting_host(ws));
+        let _disabled =
+            ui.begin_disabled_with_cond(label.is_none() || ws.pending_transaction().is_some());
         let clicked = ui.button_with_size(button, [50.0, 0.0]);
         tooltip(
             ui,

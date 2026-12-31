@@ -6,7 +6,7 @@ use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind};
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
 use dopesheet::{
-    CoreError, DenseCurveOutput, RangeBarConfig, Tick, TimeBounds, TimeRangeBar, TimeRangeDrag,
+    CoreError, DenseCurveOutput, RangeBarConfig, Tick, TimeBounds, TimeRangeDrag, ValueRangeDrag,
 };
 use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
@@ -166,6 +166,11 @@ pub(super) fn split_mode(viewport: Viewport2D) -> ViewMode {
 #[wasm_bindgen]
 pub struct WasmTimeRangeDrag(TimeRangeDrag);
 
+/// A vertical graph range-bar drag anchored to its initial value domain.
+#[derive(Debug)]
+#[wasm_bindgen]
+pub struct WasmValueRangeDrag(ValueRangeDrag);
+
 #[wasm_bindgen]
 impl WasmStudio {
     /// Choose polyline (0), envelope (1), or both (2) for dense graph curves.
@@ -224,20 +229,19 @@ impl WasmStudio {
         min_thumb_px: f32,
         handle_hit_px: f32,
         x_px: f32,
-    ) -> Result<WasmTimeRangeDrag, JsValue> {
-        let vp = &self.workspace.session().viewport;
-        TimeRangeBar::begin_drag(
-            TimeBounds::new(Tick(min).into(), Tick(max).into()),
-            TimeBounds::new(vp.time_min, vp.time_max().map_err(js_error)?),
-            RangeBarConfig {
-                track_px,
-                min_thumb_px,
-                handle_hit_px,
-            },
-            x_px,
-        )
-        .map(WasmTimeRangeDrag)
-        .map_err(js_error)
+    ) -> Result<Option<WasmTimeRangeDrag>, JsValue> {
+        self.workspace
+            .begin_time_range_drag(
+                TimeBounds::new(Tick(min).into(), Tick(max).into()),
+                RangeBarConfig {
+                    track_px,
+                    min_thumb_px,
+                    handle_hit_px,
+                },
+                x_px,
+            )
+            .map(|drag| drag.map(WasmTimeRangeDrag))
+            .map_err(js_error)
     }
 
     pub fn apply_time_range_drag(
@@ -250,6 +254,125 @@ impl WasmStudio {
             studio
                 .workspace
                 .apply_time_range_drag(&drag.0, x_px, Tick(min_span).into())
+                .map_err(js_error)
+        })
+    }
+
+    pub fn jump_time_range_bar(
+        &mut self,
+        min: i64,
+        max: i64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        x_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio
+                .workspace
+                .jump_time_range_bar(
+                    TimeBounds::new(Tick(min).into(), Tick(max).into()),
+                    RangeBarConfig {
+                        track_px,
+                        min_thumb_px,
+                        handle_hit_px,
+                    },
+                    x_px,
+                )
+                .map_err(js_error)
+        })
+    }
+
+    /// Pixel pairs for thumb, left handle, right handle, and body hit regions on the graph value axis.
+    pub fn value_range_bar(
+        &self,
+        min: f64,
+        max: f64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+    ) -> Result<Vec<f32>, JsValue> {
+        let bar = self
+            .workspace
+            .value_range_bar(
+                [min, max],
+                RangeBarConfig {
+                    track_px,
+                    min_thumb_px,
+                    handle_hit_px,
+                },
+            )
+            .map_err(js_error)?;
+        Ok(vec![
+            bar.thumb_start_px,
+            bar.thumb_end_px,
+            bar.left_hit.0,
+            bar.left_hit.1,
+            bar.right_hit.0,
+            bar.right_hit.1,
+            bar.body_hit.0,
+            bar.body_hit.1,
+        ])
+    }
+
+    pub fn begin_value_range_drag(
+        &self,
+        min: f64,
+        max: f64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        y_px: f32,
+    ) -> Result<Option<WasmValueRangeDrag>, JsValue> {
+        self.workspace
+            .begin_value_range_drag(
+                [min, max],
+                RangeBarConfig {
+                    track_px,
+                    min_thumb_px,
+                    handle_hit_px,
+                },
+                y_px,
+            )
+            .map(|drag| drag.map(WasmValueRangeDrag))
+            .map_err(js_error)
+    }
+
+    pub fn apply_value_range_drag(
+        &mut self,
+        drag: &WasmValueRangeDrag,
+        y_px: f32,
+        min_span: f64,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio
+                .workspace
+                .apply_value_range_drag(&drag.0, y_px, min_span)
+                .map_err(js_error)
+        })
+    }
+
+    pub fn jump_value_range_bar(
+        &mut self,
+        min: f64,
+        max: f64,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        y_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio
+                .workspace
+                .jump_value_range_bar(
+                    [min, max],
+                    RangeBarConfig {
+                        track_px,
+                        min_thumb_px,
+                        handle_hit_px,
+                    },
+                    y_px,
+                )
                 .map_err(js_error)
         })
     }

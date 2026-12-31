@@ -147,7 +147,7 @@ snapshot_buffers! {
     47 selection summary_selections: u32, Uint32Array, 2, summary_selections_len, summary_selections_stride, copy_summary_selections_into;
     48 controls dense_graph_keys: f32, Float32Array, 2, dense_graph_keys_len, dense_graph_keys_stride, copy_dense_graph_keys_into;
     49 controls dense_graph_key_ids: u32, Uint32Array, 6, dense_graph_key_ids_len, dense_graph_key_ids_stride, copy_dense_graph_key_ids_into;
-    50 hover hover_target: u32, Uint32Array, 6, hover_target_len, hover_target_stride, copy_hover_target_into;
+    50 hover hover_target: u32, Uint32Array, 13, hover_target_len, hover_target_stride, copy_hover_target_into;
     51 curves curve_ranges: u32, Uint32Array, 14, curve_ranges_len, curve_ranges_stride, copy_curve_ranges_into;
     52 metadata dirty_ranges: u32, Uint32Array, 4, dirty_ranges_len, dirty_ranges_stride, copy_dirty_ranges_into;
     53 controls selected_dense_graph_keys: u32, Uint32Array, 1, selected_dense_graph_keys_len, selected_dense_graph_keys_stride, copy_selected_dense_graph_keys_into;

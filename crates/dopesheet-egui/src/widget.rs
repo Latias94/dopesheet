@@ -131,14 +131,6 @@ impl TimelineWidgetOutput {
             .extend(other.playback_intervals[copied..].iter().copied());
     }
 
-    // The host has one approval slot and one receipt-only inverse slot.
-    // Give it a chance to consume either before dispatching another edit.
-    fn awaiting_host(&self, target: &TimelineEditor<'_>) -> bool {
-        target.pending_transaction().is_some()
-            || (self.committed.is_some()
-                && target.history_policy() == dopesheet::HistoryPolicy::External)
-    }
-
     fn finish_capture(
         &mut self,
         target: &mut TimelineEditor<'_>,
@@ -560,7 +552,7 @@ impl TimelineWidget {
                     target.redo_label()
                 };
                 let button = ui.add_enabled(
-                    label.is_some() && !out.awaiting_host(target),
+                    label.is_some() && target.pending_transaction().is_none(),
                     egui::Button::new(if undo { "Undo" } else { "Redo" }),
                 );
                 if button
@@ -876,7 +868,7 @@ impl TimelineWidget {
             self.context_menu.clear_target();
             egui::Popup::close_id(ui.ctx(), egui::Popup::context_menu(&response).get_id());
         }
-        if first_input && !out.awaiting_host(target) && response.secondary_clicked() {
+        if first_input && target.pending_transaction().is_none() && response.secondary_clicked() {
             self.context_menu.clear_target();
             if divider.is_none()
                 && target.captured_button().is_none()
@@ -895,7 +887,7 @@ impl TimelineWidget {
         }
         self.canvas_input(ui, &response, target, out, divider.is_some())?;
         let mut menu_action = None;
-        if !out.awaiting_host(target) && self.context_menu.hit().is_some() {
+        if target.pending_transaction().is_none() && self.context_menu.hit().is_some() {
             response.context_menu(|ui| {
                 menu_action = self.context_menu.menu(
                     ui,
@@ -919,7 +911,7 @@ impl TimelineWidget {
             self.scroll_headers(ui, canvas, target, out)?;
         }
         out.project(target)?;
-        if !out.awaiting_host(target) && divider.is_none() && headers > 0.0 {
+        if target.pending_transaction().is_none() && divider.is_none() && headers > 0.0 {
             let action = self.header_input(ui, canvas, target);
             if first_input && let Some(action) = action {
                 out.accept(target.execute_outliner_command(action)?);
@@ -1083,7 +1075,7 @@ impl TimelineWidget {
         }
         self.last_input_frame = Some(frame);
         self.grabbed = target.captured_button().map(egui_button);
-        if out.awaiting_host(target) {
+        if target.pending_transaction().is_some() {
             self.row_drag = None;
             self.hover_sample = None;
             return Ok(());
@@ -1121,7 +1113,7 @@ impl TimelineWidget {
                 .iter()
                 .any(|event| matches!(event, Event::Paste(_)));
             for event in &input.events {
-                if out.awaiting_host(target) {
+                if target.pending_transaction().is_some() {
                     break;
                 }
                 match *event {
@@ -1273,7 +1265,7 @@ impl TimelineWidget {
             lock_canvas_focus(ui, response.id);
         }
 
-        if out.awaiting_host(target) {
+        if target.pending_transaction().is_some() {
             return Ok(());
         }
         if self

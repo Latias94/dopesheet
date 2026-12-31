@@ -96,7 +96,7 @@ impl CanvasInput {
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let canvas_id = ui.get_id("##dopesheet-canvas");
-        if out.awaiting_host(ws) {
+        if ws.pending_transaction().is_some() {
             self.hover_sample = None;
             if !ui.is_window_focused() {
                 self.clear_keyboard(ui, canvas_id);
@@ -154,7 +154,7 @@ impl CanvasInput {
                 self.last_cursor = Some(outcome.cursor);
                 self.grabbed = outcome.captured_button.map(mouse_binding);
                 out.accept(&outcome);
-                if out.awaiting_host(ws) {
+                if ws.pending_transaction().is_some() {
                     return Ok(());
                 }
             }
@@ -178,7 +178,7 @@ impl CanvasInput {
         {
             self.cancel(ws, out)?;
         }
-        if out.awaiting_host(ws) {
+        if ws.pending_transaction().is_some() {
             return Ok(());
         }
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
@@ -187,7 +187,7 @@ impl CanvasInput {
                 ws.session()
                     .wheel_input(pointer_px, (-wheel.0 * 40., -wheel.1 * 40.), modifiers);
             out.accept(&ws.dispatch_input(input)?);
-            if out.awaiting_host(ws) {
+            if ws.pending_transaction().is_some() {
                 return Ok(());
             }
         }
@@ -201,7 +201,7 @@ impl CanvasInput {
             && (self.has_capture() || !ui.is_any_item_active())
         {
             self.shortcuts(ui, ws, modifiers, out)?;
-            if out.awaiting_host(ws) {
+            if ws.pending_transaction().is_some() {
                 return Ok(());
             }
             if ui.is_key_pressed(Key::Escape) {
@@ -290,7 +290,7 @@ impl CanvasInput {
                     key: mapped,
                     modifiers,
                 })?);
-                if mapped == TimelineKey::Escape || out.awaiting_host(ws) {
+                if mapped == TimelineKey::Escape || ws.pending_transaction().is_some() {
                     self.grabbed = ws.captured_button().map(mouse_binding);
                     break;
                 }

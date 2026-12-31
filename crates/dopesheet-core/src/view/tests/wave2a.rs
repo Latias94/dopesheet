@@ -556,3 +556,202 @@ fn modified_segments_split_at_authored_domain() {
         );
     }
 }
+
+#[test]
+fn hovered_indices_resolve_all_targets_and_track_segment_accessors() {
+    use crate::interaction::{Modifiers, TimelineInput, TimelineSession};
+    use crate::model::{Clip, ClipTrack, Marker, MarkerTrack};
+    use crate::view::{HoverTarget, TangentSide, update_view_snapshot_detailed};
+    use crate::{FrameRate, PayloadId, SessionId, TickRange};
+
+    let mut doc = TimelineDoc::new(DocId(905));
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    let _k1 = curve
+        .insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    let curve_track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let clip_id = doc
+        .add_clip(
+            clip_track,
+            Clip::new(
+                TickRange::try_new(Tick(10), Tick(40)).unwrap(),
+                Tick(0),
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let marker_track = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let marker_id = doc
+        .add_marker(
+            marker_track,
+            Marker::new(
+                TickRange::try_new(Tick(20), Tick(30)).unwrap(),
+                PayloadId(2),
+                alloc::string::String::from("m1"),
+            ),
+        )
+        .unwrap();
+
+    let vp = Viewport2D {
+        mode: ViewMode::Split {
+            split_ratio: 0.5,
+            y_mode: YAxisMode::Raw,
+        },
+        time_min: Tick(0).into(),
+        time_spanned: 120.0,
+        canvas_px: (400.0, 300.0),
+        dense_curve_output: Output::Both,
+        ..Default::default()
+    };
+
+    let mut snap = TimelineViewSnapshot::default();
+    let project_hover =
+        |doc: &mut TimelineDoc, snap: &mut TimelineViewSnapshot, hovered: Option<HoverTarget>| {
+            let overlay = ViewOverlayInput {
+                hovered,
+                ..ViewOverlayInput::default()
+            };
+            build_view_snapshot(doc, ReadView::Committed, &vp, &overlay, snap).unwrap();
+        };
+
+    project_hover(&mut doc, &mut snap, None);
+    // Segment accessors & *_for_track helpers
+    let segs = snap.curve_segments_for_track(curve_track);
+    assert_ne!(segs, []);
+    let authored = segs
+        .iter()
+        .find(|s| !s.origin().contains(Origin::EXTRAPOLATED))
+        .expect("authored segment");
+    assert_eq!(authored.track_id(), curve_track);
+    assert_eq!(authored.color_token(), curve_track.index());
+    assert!(authored.endpoints().start.is_authored_cap());
+    assert!(!authored.endpoints().start.continues());
+    assert_eq!(snap.graph_keys_for_track(curve_track).len(), 2);
+    assert_eq!(snap.m4_spans_for_track(curve_track), []);
+    assert_eq!(snap.m4_strips_for_track(curve_track), []);
+
+    // Hover Row
+    project_hover(
+        &mut doc,
+        &mut snap,
+        Some(HoverTarget::Row {
+            track_id: clip_track,
+        }),
+    );
+    let row_idx = snap.interaction.hovered_indices.row.unwrap() as usize;
+    assert_eq!(snap.visible_rows[row_idx].track_id, clip_track);
+    assert!(snap.interaction.hovered_indices.clip.is_none());
+
+    // Hover Key -> populates both Dope Sheet and Graph indices in Split view
+    project_hover(
+        &mut doc,
+        &mut snap,
+        Some(HoverTarget::Key {
+            track_id: curve_track,
+            key_id: k0,
+        }),
+    );
+    let ds_idx = snap.interaction.hovered_indices.dopesheet_key.unwrap() as usize;
+    let g_idx = snap.interaction.hovered_indices.graph_key.unwrap() as usize;
+    assert_eq!(snap.dopesheet_keys[ds_idx].key_id, k0);
+    assert_eq!(snap.graph_keys[g_idx].key_id, k0);
+    assert!(snap.interaction.hovered_indices.row.is_none());
+
+    // Hover TangentHandle -> populates tangent_handle + owning key indices
+    project_hover(
+        &mut doc,
+        &mut snap,
+        Some(HoverTarget::TangentHandle {
+            track_id: curve_track,
+            key_id: k0,
+            side: TangentSide::Outgoing,
+        }),
+    );
+    let th_idx = snap.interaction.hovered_indices.tangent_handle.unwrap() as usize;
+    assert_eq!(snap.interaction.tangent_handles[th_idx].key_id, k0);
+    assert_eq!(
+        snap.interaction.tangent_handles[th_idx].side,
+        TangentSide::Outgoing
+    );
+    assert_eq!(
+        snap.interaction.hovered_indices.graph_key,
+        Some(g_idx as u32)
+    );
+
+    // Hover ClipEdge & Marker
+    project_hover(
+        &mut doc,
+        &mut snap,
+        Some(HoverTarget::ClipEdge {
+            track_id: clip_track,
+            clip_id,
+            is_end: true,
+        }),
+    );
+    let c_idx = snap.interaction.hovered_indices.clip.unwrap() as usize;
+    assert_eq!(snap.clips[c_idx].clip_id, clip_id);
+
+    // Incremental session hover + index shift invalidation:
+    let mut session = TimelineSession::new(SessionId(1), vp);
+    let mut inc_snap = TimelineViewSnapshot::default();
+    update_view_snapshot_detailed(&mut doc, &session, &mut inc_snap).unwrap();
+    let marker_row = inc_snap
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == marker_track)
+        .unwrap();
+    let marker_px = (
+        f32::midpoint(inc_snap.markers[0].x0, inc_snap.markers[0].x1),
+        marker_row.row_y_px + marker_row.height_px * 0.5,
+    );
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: marker_px,
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.hovered(),
+        Some(HoverTarget::Marker {
+            track_id: marker_track,
+            marker_id,
+        })
+    );
+    let u = update_view_snapshot_detailed(&mut doc, &session, &mut inc_snap).unwrap();
+    assert!(u.layers.hover && !u.layers.geometry && !u.layers.curves);
+    let m_idx = inc_snap.interaction.hovered_indices.marker.unwrap() as usize;
+    assert_eq!(inc_snap.markers[m_idx].marker_id, marker_id);
+
+    // Inserting a new marker before the hovered marker shifts its index; hover layer must bump!
+    let prev_hover_rev = inc_snap.layer_revisions.hover;
+    doc.add_marker(
+        marker_track,
+        Marker::new(
+            TickRange::try_new(Tick(1), Tick(5)).unwrap(),
+            PayloadId(3),
+            alloc::string::String::from("m0"),
+        ),
+    )
+    .unwrap();
+    let u = update_view_snapshot_detailed(&mut doc, &session, &mut inc_snap).unwrap();
+    assert!(u.layers.hover);
+    assert_eq!(inc_snap.layer_revisions.hover, prev_hover_rev + 1);
+    let shifted_idx = inc_snap.interaction.hovered_indices.marker.unwrap() as usize;
+    assert_eq!(shifted_idx, m_idx + 1);
+    assert_eq!(inc_snap.markers[shifted_idx].marker_id, marker_id);
+}
