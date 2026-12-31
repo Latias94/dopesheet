@@ -195,7 +195,7 @@ impl Clip {
         Ok(())
     }
 
-    #[cfg(feature = "edit")]
+    #[cfg(feature = "nle")]
     pub(crate) fn refit_legacy_fades(&mut self, original: &Self) -> Result<()> {
         self.set_legacy_fades(
             original.fade_in_duration().min(self.duration),

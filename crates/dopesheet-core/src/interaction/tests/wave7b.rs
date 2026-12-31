@@ -540,6 +540,7 @@ fn jumps_zoom_and_mixed_nudges_are_atomic() {
     assert_eq!(doc.curve_track(track).unwrap().times(), [Tick(10)]);
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn split_multiple_linked_and_independent_clips_once() {
     let mut doc = setup(748);

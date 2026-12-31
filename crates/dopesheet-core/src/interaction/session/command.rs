@@ -147,6 +147,7 @@ impl TimelineSession {
                         });
             }
             ToggleRetimeCage => self.retime_cage_enabled = !self.retime_cage_enabled,
+            #[cfg(feature = "nle")]
             SplitAtPlayhead => {
                 if !self.capabilities.contains(Caps::CLIP_EDIT) {
                     return Ok(());
@@ -177,6 +178,8 @@ impl TimelineSession {
                             required_capabilities: Caps::CLIP_EDIT,
                         });
             }
+            #[cfg(not(feature = "nle"))]
+            SplitAtPlayhead => return Ok(()),
             ZoomIn | ZoomOut => {
                 let axis = self.viewport.time_axis()?;
                 let anchor = if axis.contains(self.playback.playhead()) {

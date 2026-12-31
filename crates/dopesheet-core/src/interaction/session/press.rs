@@ -1,10 +1,14 @@
 use super::{
-    Caps, ClipAction, ClipDrag, ClipEdge, ClipId, CoreError, CursorHint, CurveAction, CurveDrag,
-    CurveStart, EPHEMERAL_KEY, EditPolicy, Gesture, HitTarget, InputOutcome, KeyId, LeaseEvent,
-    LeaseId, Marquee, Modifiers, PendingDrag, PlanResult, Point, PointerButton, PreparedCurveDrag,
-    Result, SelectionIntent, SelectionScope, SelectionSet, TimelineDoc, TimelineSession, TrackId,
-    TrackKind, TrimEdge, Vec, editable, hint, peer_preview, selection_rect, state, vec,
+    Caps, CursorHint, CurveAction, CurveDrag, CurveStart, EPHEMERAL_KEY, EditPolicy, Gesture,
+    HitTarget, InputOutcome, KeyId, LeaseEvent, LeaseId, Marquee, Modifiers, PendingDrag,
+    PlanResult, Point, PointerButton, PreparedCurveDrag, Result, SelectionIntent, SelectionScope,
+    SelectionSet, TimelineDoc, TimelineSession, TrackId, Vec, editable, hint, peer_preview,
+    selection_rect, state, vec,
 };
+#[cfg(feature = "nle")]
+use super::{ClipAction, ClipDrag, ClipId, CoreError, TrackKind};
+#[cfg(feature = "nle")]
+use crate::{interaction::ClipEdge, nle::TrimEdge};
 
 impl TimelineSession {
     pub(super) fn pointer_down(
@@ -72,26 +76,40 @@ impl TimelineSession {
                         self.start_marker(doc, track, marker, edge, pointer, modifiers)
                             .map_err(Into::into)
                     }
-                    HitTarget::ClipEdge { track, clip, edge } => self.start_clip(
-                        doc,
-                        ClipStart {
-                            track,
-                            clip,
-                            edge: Some(edge),
-                            pointer,
-                            modifiers,
-                        },
-                    ),
-                    HitTarget::ClipBody { track, clip } => self.start_clip(
-                        doc,
-                        ClipStart {
-                            track,
-                            clip,
-                            edge: None,
-                            pointer,
-                            modifiers,
-                        },
-                    ),
+                    HitTarget::ClipEdge { track, clip, .. }
+                    | HitTarget::ClipBody { track, clip } => {
+                        let edge = if let HitTarget::ClipEdge { edge, .. } = hit {
+                            Some(edge)
+                        } else {
+                            None
+                        };
+                        let intent = if edge.is_some() && modifiers.shift && !modifiers.toggle() {
+                            SelectionIntent::Extend
+                        } else {
+                            self.intent(modifiers)
+                        };
+                        self.choose(
+                            SelectionSet {
+                                clips: vec![clip],
+                                ..SelectionSet::default()
+                            },
+                            intent,
+                        );
+                        if !self.capabilities.contains(Caps::CLIP_EDIT)
+                            || intent == SelectionIntent::Toggle
+                            || !editable(doc, track)
+                        {
+                            return Ok(());
+                        }
+                        #[cfg(feature = "nle")]
+                        {
+                            self.begin_clip_drag(doc, track, clip, edge, pointer, modifiers)
+                        }
+                        #[cfg(not(feature = "nle"))]
+                        {
+                            Ok(())
+                        }
+                    }
                     _ => self
                         .start_key(doc, hit, pointer, modifiers)
                         .map_err(Into::into),
@@ -445,32 +463,16 @@ impl TimelineSession {
         self.gesture = Some(Gesture::Marquee(marquee));
     }
 
-    fn start_clip(&mut self, doc: &mut TimelineDoc, start: ClipStart) -> PlanResult<()> {
-        let ClipStart {
-            track,
-            clip,
-            edge,
-            pointer,
-            modifiers,
-        } = start;
-        let intent = if edge.is_some() && modifiers.shift && !modifiers.toggle() {
-            SelectionIntent::Extend
-        } else {
-            self.intent(modifiers)
-        };
-        self.choose(
-            SelectionSet {
-                clips: vec![clip],
-                ..SelectionSet::default()
-            },
-            intent,
-        );
-        if !self.capabilities.contains(Caps::CLIP_EDIT)
-            || intent == SelectionIntent::Toggle
-            || !editable(doc, track)
-        {
-            return Ok(());
-        }
+    #[cfg(feature = "nle")]
+    fn begin_clip_drag(
+        &mut self,
+        doc: &mut TimelineDoc,
+        track: TrackId,
+        clip: ClipId,
+        edge: Option<ClipEdge>,
+        pointer: Point,
+        modifiers: Modifiers,
+    ) -> PlanResult<()> {
         let range = doc
             .clip(clip)
             .ok_or(CoreError::InvalidHandle("clip"))?
@@ -563,12 +565,4 @@ impl TimelineSession {
         });
         Ok(())
     }
-}
-#[derive(Clone, Copy)]
-struct ClipStart {
-    track: TrackId,
-    clip: ClipId,
-    edge: Option<ClipEdge>,
-    pointer: Point,
-    modifiers: Modifiers,
 }

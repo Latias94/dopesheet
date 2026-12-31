@@ -1,9 +1,10 @@
+#[cfg(feature = "nle")]
+use super::ClipAction;
 use super::{
-    Caps, ClipAction, CoreError, CurveAction, EditPolicy, FrameKeyBehavior, Gesture,
-    GestureCancellation, GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers,
-    PointerButton, ReadView, Result, RippleOptions, SelectionIntent, SelectionSet,
-    ShiftClickBehavior, SnapConfig, SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession,
-    TrackFilter, TrackId, Vec,
+    Caps, CoreError, CurveAction, EditPolicy, FrameKeyBehavior, Gesture, GestureCancellation,
+    GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers, PointerButton,
+    ReadView, Result, RippleOptions, SelectionIntent, SelectionSet, ShiftClickBehavior, SnapConfig,
+    SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession, TrackFilter, TrackId, Vec,
 };
 
 impl TimelineSession {
@@ -94,6 +95,7 @@ impl TimelineSession {
                 CurveAction::Tangent { .. } => GestureKind::Tangent,
                 CurveAction::Cage { .. } => GestureKind::RetimeCage,
             },
+            #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => match drag.action {
                 ClipAction::Move(_) => GestureKind::MoveClips,
                 ClipAction::Trim(..) => GestureKind::Trim,
@@ -104,15 +106,9 @@ impl TimelineSession {
     }
 
     pub fn has_active_mutation(&self) -> bool {
-        matches!(
+        !matches!(
             self.gesture,
-            Some(
-                Gesture::Pending(_)
-                    | Gesture::Marker(_)
-                    | Gesture::Curve(_)
-                    | Gesture::Clip { .. }
-                    | Gesture::Breakdown { .. }
-            )
+            None | Some(Gesture::Pan | Gesture::Scrub | Gesture::Marquee(_))
         )
     }
 

@@ -240,6 +240,7 @@ fn delete_undo_redo_preserve_the_correct_label_and_borrow_history_in_order() {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn clip_gestures_publish_intent_and_exact_clip_counts() {
     for (start, end, shift, alt, kind, label, count) in [
@@ -420,6 +421,7 @@ fn pixel_deltas_round_identically_for_picking_panning_and_dragging() {
     view.handle_input(&mut doc, down((200., 64.), Modifiers::default()))
         .unwrap();
     view.handle_input(&mut doc, motion((204., 64.))).unwrap();
+    #[cfg(feature = "nle")]
     assert_eq!(
         view.overlay_input().ripple_ghosts[0].range,
         range(1907, 2837)

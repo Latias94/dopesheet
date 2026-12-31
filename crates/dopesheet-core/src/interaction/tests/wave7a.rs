@@ -11,6 +11,7 @@ use crate::model::{
     DiscreteTrack, Marker, MarkerTrack, QuatTrack, TrackFlags, TrackProperties,
     preview::{KeyCollisionPolicy as Policy, LocalEditIntent, PreviewLimits},
 };
+#[cfg(feature = "nle")]
 use crate::nle::RipplePreviewMode;
 use crate::transaction::{CommitKind, HistoryStack};
 use crate::view::{TimelineViewSnapshot, update_view_snapshot};
@@ -547,6 +548,7 @@ fn invalid_targets_budgets_and_failed_callbacks_do_not_publish() {
         ids,
     } = mixed(&mut doc);
     let (t, [a, b, _]) = markers(&mut doc, None);
+    #[cfg(feature = "nle")]
     let clips = clip_track(&mut doc);
     let seq = doc.preview_seq();
     doc.set_preview_limits(PreviewLimits {
@@ -572,6 +574,7 @@ fn invalid_targets_budgets_and_failed_callbacks_do_not_publish() {
         doc.begin_marker_lease(SessionId(1), &[(t, vec![a])]),
         Err(CoreError::CapacityExceeded { .. })
     ));
+    #[cfg(feature = "nle")]
     assert!(matches!(
         doc.begin_clip_preview_lease(SessionId(1), &[clips]),
         Err(CoreError::CapacityExceeded { .. })
@@ -598,6 +601,7 @@ fn invalid_targets_budgets_and_failed_callbacks_do_not_publish() {
     assert!(doc.update_marker_lease(lease, |_, _, r| Ok(r)).is_err());
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn live_reflow_is_shared_and_blur_cancel_commit_or_external_publication_end_it() {
     let mut doc = setup(709);
@@ -656,6 +660,7 @@ fn live_reflow_is_shared_and_blur_cancel_commit_or_external_publication_end_it()
     assert_eq!(doc.clip(id).unwrap().start, Tick(100));
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn reflow_ripple_shares_split_clip_and_marker_events_with_other_readers() {
     use crate::nle::{MarkerRipplePolicy, SpanningClipPolicy};
@@ -696,6 +701,7 @@ fn reflow_ripple_shares_split_clip_and_marker_events_with_other_readers() {
     assert_eq!(doc.resolve_marker(b, LIVE).unwrap().range, range(180, 180));
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn reflow_crossfade_and_trim_source_match_the_committed_plan() {
     use crate::model::ClipPlacementPolicy;
@@ -773,6 +779,7 @@ fn timed_only_summary_and_cage_respect_key_capability_and_locks() {
     assert_eq!(bounds.min_val, None);
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn ripple_split_inside_overlap_preserves_the_shifted_phase() {
     let mut doc = setup(1010);
@@ -855,6 +862,7 @@ fn clip_samples_use_the_same_warp_view_as_projection() {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn insufficient_crossfade_handles_keep_previous_frame() {
     let mut doc = setup(1012);

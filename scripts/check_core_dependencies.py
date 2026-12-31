@@ -102,6 +102,12 @@ def main() -> int:
         ["--no-default-features", "--features", "eval,binary"],
         "eval+binary",
     )
+    for features in ("edit", "edit,binary", "edit,nle,binary"):
+        rc |= check_profile(
+            repo_root,
+            ["--no-default-features", "--features", features],
+            features.replace(",", "+"),
+        )
     rc |= check_profile(repo_root, ["--all-features"], "all-features")
     return rc
 

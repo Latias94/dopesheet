@@ -8,8 +8,10 @@
 //!   loops/warps, and [`SubSequenceResolver`] composition.
 //! - `binary`: Zero-dependency `.dsbin` v2 codec with v1 decoding, CRC-32 framing,
 //!   and bounded `binary::DecodeLimits`.
-//! - `edit` *(default)*: Full authoring kernel adding `time::ruler`, `curve::process`,
-//!   `model::envelope` (4-ary M4 pyramid), `nle`, `transaction`, `interaction`, and `view`.
+//! - `edit` *(default)*: Authoring kernel adding `time::ruler`, `curve::process`,
+//!   `model::envelope` (4-ary M4 pyramid), `transaction`, `interaction`, and `view`.
+//! - `nle` *(default)*: Adds clip planning, drag gestures, and live reflow to `edit`.
+//!   Clip storage, sampling, projection, and archive fidelity are independent of this switch.
 //! - `std` *(default)*: Enables `std::error::Error` and standard-library conveniences.
 //! - `serde`: Validated `Serialize` / `Deserialize` DTO adapters preserving sparse generation
 //!   high-water marks.
@@ -108,7 +110,11 @@ pub use interaction::{
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
 #[cfg(feature = "edit")]
-pub use nle::{CrossfadeEditPolicy, FadeSplitPolicy, NleEditOptions};
+pub use nle::{
+    ConstraintBlocker, CrossfadeEditPolicy, EditFeasibility, EditPlan, FadePlacement, FadeSide,
+    FadeSplitPolicy, MarkerRipplePolicy, NleEditOptions, PlanError, PlanOutcome, PlanResult,
+    RippleOptions, RipplePreviewMode, SpanningClipPolicy, SplitMap, SplitRecord,
+};
 #[cfg(feature = "edit")]
 pub use transaction::{
     ChangeScope, ChangeSet, CoalesceKey, CommitCounts, CommitKind, CommitPrimary, CommitSummary,

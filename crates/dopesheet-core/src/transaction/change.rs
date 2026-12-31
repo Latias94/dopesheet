@@ -200,6 +200,7 @@ impl ChangeSet {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn before_edit(
         doc: &TimelineDoc,
         ops: &[EditOp],

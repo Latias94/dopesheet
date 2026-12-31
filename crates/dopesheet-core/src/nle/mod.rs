@@ -1,5 +1,6 @@
 //! Pure planning for nonlinear clip edits. Apply a plan through the transaction layer.
 //!
+//! The `edit` feature provides plan types and publication. The `nle` feature adds the solver.
 //! Feasibility functions report the drag range connected to zero. Planning functions also
 //! accept exact snap placements past a disconnected barrier, provided the final layout is legal.
 //! New timeline placements start at or after zero. Existing pre-roll starts can stay in place
@@ -15,16 +16,22 @@ use crate::time::Tick;
 use crate::transaction::{AppliedDelta, EditDelta, EditOutcome, apply_delta};
 
 pub use crate::transaction::PlanOutcome;
+#[cfg(feature = "nle")]
 mod draft;
+#[cfg(feature = "nle")]
 mod geometry;
+#[cfg(feature = "nle")]
 pub(crate) use geometry::transition_translation;
+#[cfg(feature = "nle")]
 mod operations;
+#[cfg(feature = "nle")]
 mod structural;
 
-pub use geometry::{
-    FadePlacement, project_clip_fades_for_placement, project_transition_envelope_for_placement,
-};
+#[cfg(feature = "nle")]
+pub use geometry::{project_clip_fades_for_placement, project_transition_envelope_for_placement};
+#[cfg(feature = "nle")]
 pub use operations::*;
+#[cfg(feature = "nle")]
 pub use structural::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -235,6 +242,19 @@ pub struct SplitRecord {
     pub right_link_group: Option<LinkGroupId>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FadePlacement {
+    /// A retained interval in the original timeline, before any ripple shift.
+    Fragment,
+    /// Keep both authored edges, including when revealing previously hidden material.
+    Trim,
+    /// Rigid timeline movement or a source-only slip.
+    Rigid,
+}
+
+/// Split records in plan order, including the source and fragment identities.
+pub type SplitMap = Vec<SplitRecord>;
+
 /// The inclusive connected legal interval for a continuous drag starting at zero.
 /// A blocked request that cannot start reports `(0, 0)` with both blockers set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,7 +275,7 @@ impl EditFeasibility {
 pub struct EditPlan {
     pub stamp: DocumentStamp,
     pub delta: EditDelta,
-    pub splits: Vec<SplitRecord>,
+    pub splits: SplitMap,
     pub affected_tracks: Vec<TrackId>,
 }
 
@@ -265,5 +285,5 @@ pub fn apply_plan(doc: &mut TimelineDoc, plan: &EditPlan) -> Result<EditOutcome<
     apply_delta(doc, &plan.delta)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "nle"))]
 mod tests;

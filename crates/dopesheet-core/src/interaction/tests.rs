@@ -14,6 +14,8 @@ use super::{
 
 mod authoring;
 mod clips;
+#[cfg(not(feature = "nle"))]
+mod edit_only;
 mod effects;
 mod host;
 mod pane;

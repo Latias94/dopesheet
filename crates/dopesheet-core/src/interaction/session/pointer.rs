@@ -1,9 +1,11 @@
+#[cfg(feature = "nle")]
+use super::{super::geometry::round_tick, ClipAction, SnapGuide};
 use super::{
-    ClipAction, CommitKind, CursorHint, CurveAction, EPHEMERAL_KEY, Geometry, Gesture, HitTarget,
-    InputOutcome, InteractionProfile, LeaseEvent, Modifiers, PendingAction, PlanResult, Point,
-    ReadView, Result, SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions,
-    SnapGuide, SnapScope, TickReal, TimelineDoc, TimelineSession, TrackVisibility,
-    finish_breakdown, hint, in_pane, peer_preview, round_tick, rounded_delta, shifted_time, vec,
+    CommitKind, CursorHint, CurveAction, EPHEMERAL_KEY, Geometry, Gesture, HitTarget, InputOutcome,
+    InteractionProfile, LeaseEvent, Modifiers, PendingAction, PlanResult, Point, ReadView, Result,
+    SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions, SnapScope, TickReal,
+    TimelineDoc, TimelineSession, TrackVisibility, finish_breakdown, hint, in_pane, peer_preview,
+    rounded_delta, shifted_time, vec,
 };
 
 impl TimelineSession {
@@ -16,6 +18,61 @@ impl TimelineSession {
     ) -> Result<()> {
         let prior = self.last_pointer.replace(pointer);
         self.last_modifiers = modifiers;
+        if matches!(self.gesture, Some(Gesture::Pending(_)))
+            && !self.move_pending(doc, pointer, outcome)?
+        {
+            return Ok(());
+        }
+        self.try_refresh_rows(doc)?;
+        let mut profile = self.profile;
+        if let Some(previous) = prior {
+            profile.snap_policy.drag_direction = pointer.0.total_cmp(&previous.0);
+        }
+        let config = profile.drag_config(self.snap_config, modifiers);
+        match self.gesture {
+            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
+            Some(Gesture::Scrub) => {
+                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
+            }
+            Some(Gesture::Pan) => {
+                if let Some(prior) = prior {
+                    self.viewport.pan_x(prior.0 - pointer.0)?;
+                    self.pan_vertical(doc, pointer.1, prior.1 - pointer.1)?;
+                }
+            }
+            Some(Gesture::Marquee(_)) => self.move_marquee(doc, pointer),
+            Some(Gesture::Curve(_)) => {
+                self.move_curve(doc, pointer, modifiers, profile, config, outcome)?;
+            }
+            Some(Gesture::Marker(_)) => {
+                self.move_marker(doc, pointer, modifiers, profile, config, outcome)?;
+            }
+            #[cfg(feature = "nle")]
+            Some(Gesture::Clip { .. }) => {
+                self.move_clip(doc, pointer, modifiers, profile, config, outcome)?;
+            }
+            None => {
+                self.update_hover(doc, pointer, outcome);
+                return Ok(());
+            }
+        }
+        outcome.consumed = true;
+        outcome.needs_redraw = true;
+        outcome.cursor = self
+            .gesture
+            .as_ref()
+            .map_or(CursorHint::Default, Gesture::cursor);
+        Ok(())
+    }
+
+    // Crossing the threshold activates the drag and processes this same pointer sample.
+    #[inline(never)]
+    fn move_pending(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        outcome: &mut InputOutcome,
+    ) -> Result<bool> {
         if let Some(Gesture::Pending(pending)) = &self.gesture {
             if pending.stamp != doc.publication_stamp()
                 || pending.view != self.read_view()
@@ -28,14 +85,14 @@ impl TimelineSession {
                 })
             {
                 self.cancel_if_active(doc)?;
-                return Ok(());
+                return Ok(false);
             }
             let threshold = self.profile.drag_threshold_px;
             if libm::hypotf(pointer.0 - pending.origin.0, pointer.1 - pending.origin.1) < threshold
             {
                 outcome.consumed = true;
                 outcome.cursor = CursorHint::Grab;
-                return Ok(());
+                return Ok(false);
             }
             let Some(Gesture::Pending(pending)) = self.gesture.take() else {
                 unreachable!()
@@ -48,233 +105,269 @@ impl TimelineSession {
                 }
             }
         }
-        self.try_refresh_rows(doc)?;
-        let mut profile = self.profile;
-        if let Some(previous) = prior {
-            profile.snap_policy.drag_direction = pointer.0.total_cmp(&previous.0);
-        }
-        let config = profile.drag_config(self.snap_config, modifiers);
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn move_marquee(&mut self, doc: &TimelineDoc, pointer: Point) {
         let view = self.read_view();
-        match &mut self.gesture {
-            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
-            Some(Gesture::Scrub) => {
-                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
-            }
-            Some(Gesture::Pan) => {
-                if let Some(prior) = prior {
-                    self.viewport.pan_x(prior.0 - pointer.0)?;
-                    self.pan_vertical(doc, pointer.1, prior.1 - pointer.1)?;
-                }
-            }
-            Some(Gesture::Marquee(marquee)) => {
-                let geometry = Geometry::new(
-                    doc,
-                    &self.viewport,
-                    view,
-                    TrackVisibility {
-                        cache: Some(&self.rows),
-                        ..TrackVisibility::default()
-                    },
-                );
-                self.selection.update(|set| {
-                    let (rect, changed) = marquee.update(geometry, set, pointer);
-                    self.selection_rect = Some(rect);
-                    changed
-                });
-            }
-            Some(Gesture::Curve(drag)) => {
-                self.guide = None;
-                self.guide = drag.update(
-                    doc,
-                    pointer,
-                    &mut self.snap,
-                    &config,
-                    self.playback.playhead(),
-                    profile,
-                    &self.snap_overrides,
-                    modifiers,
-                    &self.rows.borrow().query(
-                        &self.viewport,
-                        self.viewport
-                            .pane_y_ranges()
-                            .graph
-                            .is_some_and(|pane| in_pane(drag.origin.1, pane)),
-                    ),
-                )?;
-                outcome
-                    .lease_event
-                    .get_or_insert(LeaseEvent::Updated(drag.lease));
-            }
-            Some(Gesture::Marker(drag)) => {
-                let pointer = profile.drag_point(drag.origin, pointer, modifiers);
-                let dx = f64::from(pointer.0) - f64::from(drag.origin.0);
-                let anchor = TickReal::from_tick(drag.anchor);
-                let candidate = shifted_time(&self.viewport, anchor, dx);
-                let delta = if dx == 0.0 {
-                    self.snap.release_time();
-                    self.guide = None;
-                    0
-                } else {
-                    let result = self.snap.snap_time_with_policy_and_filter(
-                        &config,
-                        candidate,
-                        SnapContext {
-                            doc,
-                            viewport: &self.viewport,
-                            read_view: ReadView::Committed,
-                            playhead: self.playback.playhead(),
-                            exclusions: SnapExclusions {
-                                markers: &drag.markers,
-                                ..Default::default()
-                            },
-                        },
-                        &profile.policy(&config, &self.snap_overrides),
-                        SnapScope {
-                            tracks: profile.snap_scope.into(),
-                            ..Default::default()
-                        },
-                        Some(&self.rows.borrow().query(&self.viewport, false)),
-                        |target| drag.feasible(target.tick.diff_i128(drag.anchor)),
-                    );
-                    self.guide = result.guide;
-                    if result.guide.is_some() {
-                        result.tick.diff_i128(drag.anchor)
-                    } else {
-                        rounded_delta(candidate, anchor)
-                    }
-                };
-                drag.update(doc, delta)?;
-                outcome.lease_event = Some(LeaseEvent::Updated(drag.lease));
-            }
-            Some(Gesture::Clip { drag, origin, .. }) => {
-                let pointer = profile.drag_point(*origin, pointer, modifiers);
-                let dx = f64::from(pointer.0) - f64::from(origin.0);
-                let rows = self.rows.borrow();
-                let visibility = rows.query(&self.viewport, false);
-                let policy = profile.policy(&config, &self.snap_overrides);
-                let anchors = core::iter::once(drag.anchor)
-                    .chain(drag.second_anchor)
-                    .filter(|_| dx != 0.0)
-                    .map(|anchor| (anchor, shifted_time(&self.viewport, anchor.into(), dx)));
-                let best = self
-                    .snap
-                    .snap_sources(
-                        &config,
-                        anchors,
-                        SnapContext {
-                            doc,
-                            viewport: &self.viewport,
-                            read_view: ReadView::Committed,
-                            playhead: self.playback.playhead(),
-                            exclusions: drag.exclusions(),
-                        },
-                        &policy,
-                        SnapScope {
-                            tracks: profile.snap_scope.into(),
-                            ..Default::default()
-                        },
-                        Some(&visibility),
-                        Some(drag.feasibility.contiguous_delta_range),
-                        |anchor, target| drag.feasible(target.tick.diff_i128(anchor)),
-                    )
-                    .map(|(anchor, target)| {
-                        let tick = round_tick(target.time);
-                        (
-                            SnapGuide {
-                                tick,
-                                kind: target.kind,
-                            },
-                            tick.diff_i128(anchor),
-                        )
-                    });
-                let anchor = TickReal::from_tick(drag.anchor);
-                let guide = best.map(|(guide, _)| guide);
-                let previous_delta = drag.delta;
-                let used = drag.update(
-                    rounded_delta(shifted_time(&self.viewport, anchor, dx), anchor),
-                    best.map(|(_, delta)| delta),
-                )?;
-                if let Some(lease) = drag.lease
-                    && drag.delta != previous_delta
-                {
-                    if let Err(error) = drag.publish_reflow(doc, lease) {
-                        drag.update(i128::from(previous_delta), None)?;
-                        return Err(error);
-                    }
-                    outcome.lease_event = Some(LeaseEvent::Updated(lease));
-                }
-                self.guide = if used {
-                    guide
-                } else {
-                    self.snap.release_time();
-                    None
-                };
-            }
-            None => {
-                use crate::interaction::{ClipEdge, HandleSide, HoverTarget as Hover};
-                use crate::view::TangentSide;
-                let hit = self.hit_test(doc, pointer);
-                let hovered = match hit {
-                    HitTarget::Key {
-                        track: track_id,
-                        keys,
-                    } if keys.primary != EPHEMERAL_KEY => Some(Hover::Key {
-                        track_id,
-                        key_id: keys.primary,
-                    }),
-                    HitTarget::TangentHandle {
-                        track: track_id,
-                        key: key_id,
-                        side,
-                    } if key_id != EPHEMERAL_KEY => Some(Hover::TangentHandle {
-                        track_id,
-                        key_id,
-                        side: match side {
-                            HandleSide::In => TangentSide::Incoming,
-                            HandleSide::Out => TangentSide::Outgoing,
-                        },
-                    }),
-                    HitTarget::ClipEdge {
-                        track: track_id,
-                        clip: clip_id,
-                        edge,
-                    } => Some(Hover::ClipEdge {
-                        track_id,
-                        clip_id,
-                        is_end: edge == ClipEdge::End,
-                    }),
-                    HitTarget::ClipBody {
-                        track: track_id,
-                        clip: clip_id,
-                    } => Some(Hover::ClipBody { track_id, clip_id }),
-                    HitTarget::Marker {
-                        track: track_id,
-                        marker: marker_id,
-                    }
-                    | HitTarget::MarkerEdge {
-                        track: track_id,
-                        marker: marker_id,
-                        ..
-                    } => Some(Hover::Marker {
-                        track_id,
-                        marker_id,
-                    }),
-                    HitTarget::TrackRow { track: track_id } => Some(Hover::Row { track_id }),
-                    _ => None,
-                };
-                outcome.cursor = hint(hit);
-                outcome.needs_redraw |= self.hovered != hovered;
-                self.hovered = hovered;
-                return Ok(());
-            }
-        }
-        outcome.consumed = true;
-        outcome.needs_redraw = true;
-        outcome.cursor = self
-            .gesture
-            .as_ref()
-            .map_or(CursorHint::Default, Gesture::cursor);
+        let Some(Gesture::Marquee(marquee)) = &mut self.gesture else {
+            unreachable!("dispatched marquee gesture")
+        };
+
+        let geometry = Geometry::new(
+            doc,
+            &self.viewport,
+            view,
+            TrackVisibility {
+                cache: Some(&self.rows),
+                ..TrackVisibility::default()
+            },
+        );
+        self.selection.update(|set| {
+            let (rect, changed) = marquee.update(geometry, set, pointer);
+            self.selection_rect = Some(rect);
+            changed
+        });
+    }
+
+    #[inline(never)]
+    fn move_curve(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+        outcome: &mut InputOutcome,
+    ) -> Result<()> {
+        let Some(Gesture::Curve(drag)) = &mut self.gesture else {
+            unreachable!("dispatched curve gesture")
+        };
+
+        self.guide = None;
+        self.guide = drag.update(
+            doc,
+            pointer,
+            &mut self.snap,
+            &config,
+            self.playback.playhead(),
+            profile,
+            &self.snap_overrides,
+            modifiers,
+            &self.rows.borrow().query(
+                &self.viewport,
+                self.viewport
+                    .pane_y_ranges()
+                    .graph
+                    .is_some_and(|pane| in_pane(drag.origin.1, pane)),
+            ),
+        )?;
+        outcome
+            .lease_event
+            .get_or_insert(LeaseEvent::Updated(drag.lease));
         Ok(())
+    }
+
+    #[inline(never)]
+    fn move_marker(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+        outcome: &mut InputOutcome,
+    ) -> Result<()> {
+        let Some(Gesture::Marker(drag)) = &mut self.gesture else {
+            unreachable!("dispatched marker gesture")
+        };
+
+        let pointer = profile.drag_point(drag.origin, pointer, modifiers);
+        let dx = f64::from(pointer.0) - f64::from(drag.origin.0);
+        let anchor = TickReal::from_tick(drag.anchor);
+        let candidate = shifted_time(&self.viewport, anchor, dx);
+        let delta = if dx == 0.0 {
+            self.snap.release_time();
+            self.guide = None;
+            0
+        } else {
+            let result = self.snap.snap_time_with_policy_and_filter(
+                &config,
+                candidate,
+                SnapContext {
+                    doc,
+                    viewport: &self.viewport,
+                    read_view: ReadView::Committed,
+                    playhead: self.playback.playhead(),
+                    exclusions: SnapExclusions {
+                        markers: &drag.markers,
+                        ..Default::default()
+                    },
+                },
+                &profile.policy(&config, &self.snap_overrides),
+                SnapScope {
+                    tracks: profile.snap_scope.into(),
+                    ..Default::default()
+                },
+                Some(&self.rows.borrow().query(&self.viewport, false)),
+                |target| drag.feasible(target.tick.diff_i128(drag.anchor)),
+            );
+            self.guide = result.guide;
+            if result.guide.is_some() {
+                result.tick.diff_i128(drag.anchor)
+            } else {
+                rounded_delta(candidate, anchor)
+            }
+        };
+        drag.update(doc, delta)?;
+        outcome.lease_event = Some(LeaseEvent::Updated(drag.lease));
+        Ok(())
+    }
+
+    #[cfg(feature = "nle")]
+    #[inline(never)]
+    fn move_clip(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+        outcome: &mut InputOutcome,
+    ) -> Result<()> {
+        let Some(Gesture::Clip { drag, origin, .. }) = &mut self.gesture else {
+            unreachable!("dispatched clip gesture")
+        };
+
+        let pointer = profile.drag_point(*origin, pointer, modifiers);
+        let dx = f64::from(pointer.0) - f64::from(origin.0);
+        let rows = self.rows.borrow();
+        let visibility = rows.query(&self.viewport, false);
+        let policy = profile.policy(&config, &self.snap_overrides);
+        let source =
+            |anchor: crate::Tick| (anchor, shifted_time(&self.viewport, anchor.into(), dx));
+        let mut anchors = [source(drag.anchor); 2];
+        let count = if dx == 0.0 {
+            0
+        } else if let Some(second) = drag.second_anchor {
+            anchors[1] = source(second);
+            2
+        } else {
+            1
+        };
+        let best = self
+            .snap
+            .snap_sources(
+                &config,
+                &anchors[..count],
+                SnapContext {
+                    doc,
+                    viewport: &self.viewport,
+                    read_view: ReadView::Committed,
+                    playhead: self.playback.playhead(),
+                    exclusions: drag.exclusions(),
+                },
+                &policy,
+                SnapScope {
+                    tracks: profile.snap_scope.into(),
+                    ..Default::default()
+                },
+                Some(&visibility),
+                Some(drag.feasibility.contiguous_delta_range),
+                &mut |anchor, target| drag.feasible(target.tick.diff_i128(anchor)),
+            )
+            .map(|(anchor, target)| {
+                let tick = round_tick(target.time);
+                (
+                    SnapGuide {
+                        tick,
+                        kind: target.kind,
+                    },
+                    tick.diff_i128(anchor),
+                )
+            });
+        let anchor = TickReal::from_tick(drag.anchor);
+        let guide = best.map(|(guide, _)| guide);
+        let previous_delta = drag.delta;
+        let used = drag.update(
+            rounded_delta(shifted_time(&self.viewport, anchor, dx), anchor),
+            best.map(|(_, delta)| delta),
+        )?;
+        if let Some(lease) = drag.lease
+            && drag.delta != previous_delta
+        {
+            if let Err(error) = drag.publish_reflow(doc, lease) {
+                drag.update(i128::from(previous_delta), None)?;
+                return Err(error);
+            }
+            outcome.lease_event = Some(LeaseEvent::Updated(lease));
+        }
+        self.guide = if used {
+            guide
+        } else {
+            self.snap.release_time();
+            None
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn update_hover(&mut self, doc: &TimelineDoc, pointer: Point, outcome: &mut InputOutcome) {
+        use crate::interaction::{ClipEdge, HandleSide, HoverTarget as Hover};
+        use crate::view::TangentSide;
+        let hit = self.hit_test(doc, pointer);
+        let hovered = match hit {
+            HitTarget::Key {
+                track: track_id,
+                keys,
+            } if keys.primary != EPHEMERAL_KEY => Some(Hover::Key {
+                track_id,
+                key_id: keys.primary,
+            }),
+            HitTarget::TangentHandle {
+                track: track_id,
+                key: key_id,
+                side,
+            } if key_id != EPHEMERAL_KEY => Some(Hover::TangentHandle {
+                track_id,
+                key_id,
+                side: match side {
+                    HandleSide::In => TangentSide::Incoming,
+                    HandleSide::Out => TangentSide::Outgoing,
+                },
+            }),
+            HitTarget::ClipEdge {
+                track: track_id,
+                clip: clip_id,
+                edge,
+            } => Some(Hover::ClipEdge {
+                track_id,
+                clip_id,
+                is_end: edge == ClipEdge::End,
+            }),
+            HitTarget::ClipBody {
+                track: track_id,
+                clip: clip_id,
+            } => Some(Hover::ClipBody { track_id, clip_id }),
+            HitTarget::Marker {
+                track: track_id,
+                marker: marker_id,
+            }
+            | HitTarget::MarkerEdge {
+                track: track_id,
+                marker: marker_id,
+                ..
+            } => Some(Hover::Marker {
+                track_id,
+                marker_id,
+            }),
+            HitTarget::TrackRow { track: track_id } => Some(Hover::Row { track_id }),
+            _ => None,
+        };
+        outcome.cursor = hint(hit);
+        outcome.needs_redraw |= self.hovered != hovered;
+        self.hovered = hovered;
     }
 
     pub(super) fn finish(
@@ -327,6 +420,7 @@ impl TimelineSession {
                     LeaseEvent::Cancelled(lease)
                 });
             }
+            #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => {
                 if let Some(lease) = drag.lease {
                     doc.cancel_lease(lease)?;

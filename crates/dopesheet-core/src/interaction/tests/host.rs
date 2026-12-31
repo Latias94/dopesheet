@@ -194,6 +194,7 @@ fn read_only_summary_cage_and_nonleased_clip_cancellation() {
     clip(&mut doc, row, 160, 210);
     let mut view = session(1);
     view.shift_click_behavior = ShiftClickBehavior::Toggle;
+    #[cfg(feature = "nle")]
     for (x, m, kind) in [
         (160., shift(), GestureKind::Roll),
         (90., Modifiers::default(), GestureKind::Trim),
@@ -221,6 +222,9 @@ fn read_only_summary_cage_and_nonleased_clip_cancellation() {
         doc.validate_lease(lease).unwrap();
         peer.cancel_gesture(&mut doc).unwrap();
     }
+    #[cfg(not(feature = "nle"))]
+    view.set_edit_policy(&mut doc, EditPolicy::ReadOnly)
+        .unwrap();
     view.toggle_collapsed(&doc, group).unwrap();
     view.handle_input(&mut doc, down((80., 40.), Modifiers::default()))
         .unwrap();
@@ -721,7 +725,7 @@ fn policy_interrupts_breakdown_and_blocks_a_pending_controlled_publication() {
 
 #[test]
 fn rejected_begins_preserve_selection_and_its_revision() {
-    use crate::nle::{ConstraintBlocker, PlanError};
+    use crate::nle::PlanError;
     let mut doc = setup(131);
     let (track, [a, _]) = add_curve(&mut doc, None, [key(80, 1.), key(140, 2.)]);
     let row = clip_track(&mut doc);
@@ -738,9 +742,12 @@ fn rejected_begins_preserve_selection_and_its_revision() {
         view.handle_input(&mut doc, down((140., 40.), Modifiers::default())),
         Err(PlanError::Core(crate::CoreError::LeaseAlreadyActive))
     ));
+    #[cfg(feature = "nle")]
     assert!(matches!(
         view.handle_input(&mut doc, down((80., 64.), shift())),
-        Err(PlanError::Blocked(ConstraintBlocker::RollNotAdjacent))
+        Err(PlanError::Blocked(
+            crate::ConstraintBlocker::RollNotAdjacent
+        ))
     ));
     assert_eq!(view.revisions().selection, old.selection);
     assert_eq!(view.selection.keys, [(track, a)]);

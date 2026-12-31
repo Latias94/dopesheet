@@ -21,9 +21,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [features]
-default = ["edit", "std"]
+default = ["edit", "nle", "std"]
 eval = []
 edit = ["eval"]
+nle = ["edit"]
 binary = ["eval"]
 std = []
 serde = ["dep:serde"]

@@ -89,7 +89,7 @@ impl TimelineDoc {
     }
     pub fn resolve_clip_track(&self, track: TrackId, view: ReadView) -> Result<&ClipTrack> {
         self.validate_view(view)?;
-        #[cfg(feature = "edit")]
+        #[cfg(feature = "nle")]
         if view != ReadView::Committed
             && let Some(c) = self.preview().clip_track(track)
         {
@@ -109,7 +109,7 @@ impl TimelineDoc {
     }
     pub fn resolve_clip(&self, id: ClipId, view: ReadView) -> Option<&Clip> {
         self.validate_view(view).ok()?;
-        #[cfg(feature = "edit")]
+        #[cfg(feature = "nle")]
         if view != ReadView::Committed
             && let Some(c) = self.preview().clip(id)
         {
@@ -125,7 +125,7 @@ impl TimelineDoc {
         view: ReadView,
     ) -> Option<&CrossfadeEdge> {
         self.validate_view(view).ok()?;
-        #[cfg(feature = "edit")]
+        #[cfg(feature = "nle")]
         if view != ReadView::Committed && self.preview().clip_track(track).is_some() {
             return self.preview().edge(track, left, right);
         }

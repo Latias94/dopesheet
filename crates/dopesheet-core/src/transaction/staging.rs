@@ -13,8 +13,8 @@ use crate::id::{
     TrackId, TransitionId,
 };
 use crate::model::{
-    Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, DiscreteTrack,
-    QuatTrack, TrackEntry, TrackKind, TransitionCurve,
+    Clip, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, DiscreteTrack, QuatTrack, TrackEntry,
+    TrackKind, TransitionCurve,
 };
 use crate::time::{TickRange, Timebase};
 use crate::transaction::{ChangeSet, EditOp};
@@ -175,20 +175,7 @@ pub(crate) fn prepare(
                 patch.push(RestoreBatch::Snapshot(Box::new(state)));
             }
         } else {
-            let mut staged = Staging::new(doc, ops);
-            for op in ops {
-                staged.run(op)?;
-            }
-            hierarchy = staged.doc.revisions().structure != 0;
-            if !hierarchy
-                && ops.iter().all(|op| {
-                    matches!(op, EditOp::MoveTrack { .. } | EditOp::ReparentTrack { .. })
-                        || unchanged_curve_op(doc, op)
-                })
-            {
-                return Ok(None);
-            }
-            let Some((state, tracks)) = staged.finish()? else {
+            let Some((state, tracks)) = stage_full(doc, ops, &mut hierarchy)? else {
                 return Ok(None);
             };
             dirty = tracks;
@@ -209,6 +196,28 @@ pub(crate) fn prepare(
         effects,
         to: None,
     }))
+}
+
+#[inline(never)]
+fn stage_full(
+    doc: &TimelineDoc,
+    ops: &[EditOp],
+    hierarchy: &mut bool,
+) -> Result<Option<(StatePatch, BTreeSet<TrackId>)>> {
+    let mut staged = Staging::new(doc, ops);
+    for op in ops {
+        staged.run(op)?;
+    }
+    *hierarchy = staged.doc.revisions().structure != 0;
+    if !*hierarchy
+        && ops.iter().all(|op| {
+            matches!(op, EditOp::MoveTrack { .. } | EditOp::ReparentTrack { .. })
+                || unchanged_curve_op(doc, op)
+        })
+    {
+        return Ok(None);
+    }
+    staged.finish()
 }
 
 impl StagedEdit {
@@ -314,22 +323,26 @@ impl RestoreEdit {
     }
 }
 
+#[cfg(feature = "nle")]
 pub(crate) fn clip_id_at(doc: &TimelineDoc, index: usize) -> Result<ClipId> {
     next_id(&doc.clips, index)
 }
 
+#[cfg(feature = "nle")]
 pub(crate) fn link_id_at(doc: &TimelineDoc, index: usize) -> Result<LinkGroupId> {
     next_id(&doc.link_groups, index)
 }
 
+#[cfg(feature = "nle")]
 fn next_id<K: SlotKey, T>(arena: &SlotArena<K, T>, index: usize) -> Result<K> {
     arena
         .peek_next_key_at(index)
         .ok_or(CoreError::ArithmeticOverflow)
 }
 
+#[cfg(feature = "nle")]
 pub(crate) fn clip_overlaps(
-    policy: ClipPlacementPolicy,
+    policy: crate::model::ClipPlacementPolicy,
     intervals: Vec<(ClipId, TickRange)>,
 ) -> Result<Vec<(ClipId, ClipId)>> {
     ClipTrack::rebuild(policy, intervals).map(|(_, pairs)| pairs)
@@ -372,15 +385,20 @@ fn overlay_track_mut<'a>(
     }
 }
 
-/// Fast `O(dirty)` copy-on-write path for transactions that only mutate track-local keys,
-/// curve settings, or track properties without touching clip warp dependents or document arenas.
-///
-/// Avoids cloning untouched tracks (e.g., dense 100k-key mocap curves) and all secondary arenas.
-fn try_apply_track_local(
-    doc: &TimelineDoc,
-    ops: &[EditOp],
-) -> Option<Result<(StatePatch, BTreeSet<TrackId>)>> {
-    for op in ops {
+// Only raw curve edits affect warp dependents. Modifier-only writes stay track-local.
+#[derive(Clone, Copy)]
+enum Domain {
+    Curve(TrackId),
+    Modifiers(TrackId),
+    Quat(TrackId),
+    Discrete(TrackId),
+    Properties(TrackId),
+    ClipMarker,
+    Hierarchy,
+}
+
+impl Domain {
+    fn of(op: &EditOp) -> Self {
         match op {
             EditOp::InsertCurveKey { track, .. }
             | EditOp::UpdateCurveKey { track, .. }
@@ -389,247 +407,90 @@ fn try_apply_track_local(
             | EditOp::SetCurveTrackKeys { track, .. }
             | EditOp::ReplaceCurveRange { track, .. }
             | EditOp::SetCurveSettings { track, .. }
-            | EditOp::SetCurveDefaultValue { track, .. } => {
-                // Warp curves with dependent clips require full crossfade/source-handle checks.
-                if doc.warp_dependents.contains_key(track) {
-                    return None;
-                }
-            }
-            EditOp::AddCurveModifier { .. }
-            | EditOp::UpdateCurveModifier { .. }
-            | EditOp::RemoveCurveModifier { .. }
-            | EditOp::ReorderCurveModifiers { .. }
-            | EditOp::SetCurveModifiers { .. }
-            | EditOp::InsertQuatHermiteKey { .. }
-            | EditOp::UpdateQuatHermiteKey { .. }
-            | EditOp::InsertQuatKey { .. }
-            | EditOp::UpdateQuatKey { .. }
-            | EditOp::RemoveQuatKey { .. }
-            | EditOp::InsertDiscreteKey { .. }
-            | EditOp::UpdateDiscreteKey { .. }
-            | EditOp::RemoveDiscreteKey { .. }
-            | EditOp::SetTrackProperties { .. } => {}
-            _ => return None,
+            | EditOp::SetCurveDefaultValue { track, .. } => Self::Curve(*track),
+            EditOp::AddCurveModifier { track, .. }
+            | EditOp::UpdateCurveModifier { track, .. }
+            | EditOp::RemoveCurveModifier { track, .. }
+            | EditOp::ReorderCurveModifiers { track, .. }
+            | EditOp::SetCurveModifiers { track, .. } => Self::Modifiers(*track),
+            EditOp::InsertQuatHermiteKey { track, .. }
+            | EditOp::UpdateQuatHermiteKey { track, .. }
+            | EditOp::InsertQuatKey { track, .. }
+            | EditOp::UpdateQuatKey { track, .. }
+            | EditOp::RemoveQuatKey { track, .. } => Self::Quat(*track),
+            EditOp::InsertDiscreteKey { track, .. }
+            | EditOp::UpdateDiscreteKey { track, .. }
+            | EditOp::RemoveDiscreteKey { track, .. } => Self::Discrete(*track),
+            EditOp::SetTrackProperties { track, .. } => Self::Properties(*track),
+            EditOp::AddMarker { .. }
+            | EditOp::ReplaceMarker { .. }
+            | EditOp::RemoveMarker { .. }
+            | EditOp::AddClip { .. }
+            | EditOp::ReplaceClip { .. }
+            | EditOp::RemoveClip { .. }
+            | EditOp::SetClipPolicy { .. }
+            | EditOp::SetClipFades { .. }
+            | EditOp::SetTransitionEnvelope { .. }
+            | EditOp::SetTransitionCurve { .. }
+            | EditOp::SetCrossfadeCurve { .. }
+            | EditOp::AddLinkGroup { .. }
+            | EditOp::ReplaceLinkGroup { .. }
+            | EditOp::RemoveLinkGroup { .. } => Self::ClipMarker,
+            EditOp::AddTrack { .. }
+            | EditOp::RemoveTrack { .. }
+            | EditOp::ReparentTrack { .. }
+            | EditOp::MoveTrack { .. }
+            | EditOp::SetTimebase { .. }
+            | EditOp::AddChannelGroup { .. }
+            | EditOp::RemoveChannelGroup { .. }
+            | EditOp::Restore(_) => Self::Hierarchy,
         }
     }
 
-    let mut overlay: BTreeMap<TrackId, TrackEntry> = BTreeMap::new();
-
-    let result: Result<()> = (|| {
-        for op in ops {
-            match op {
-                EditOp::InsertCurveKey { track, key } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.insert_key(*key)?;
-                }
-                EditOp::UpdateCurveKey { track, id, key } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.update_key(*id, *key)?;
-                }
-                EditOp::UpdateCurveKeys { track, changes } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    update_curve_keys(curve, changes)?;
-                }
-                EditOp::RemoveCurveKey { track, id } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.remove_key(*id)?;
-                }
-                EditOp::SetCurveTrackKeys { track, keys } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    set_curve_keys(curve, keys)?;
-                }
-                EditOp::ReplaceCurveRange {
-                    track,
-                    min_tick,
-                    max_tick,
-                    keys,
-                } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.replace_range(*min_tick, *max_tick, keys)?;
-                }
-                EditOp::SetCurveSettings {
-                    track,
-                    smooth_mode,
-                    pre_extrapolation,
-                    post_extrapolation,
-                    cyclic_handles,
-                } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.smooth_mode = *smooth_mode;
-                    curve.pre_extrapolation = *pre_extrapolation;
-                    curve.post_extrapolation = *post_extrapolation;
-                    curve.cyclic_handles = *cyclic_handles;
-                }
-                EditOp::SetCurveDefaultValue { track, value } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    curve.set_default_value(*value)?;
-                }
-                EditOp::AddCurveModifier { track, .. }
-                | EditOp::UpdateCurveModifier { track, .. }
-                | EditOp::RemoveCurveModifier { track, .. }
-                | EditOp::ReorderCurveModifiers { track, .. }
-                | EditOp::SetCurveModifiers { track, .. } => {
-                    let TrackKind::Curve(curve) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    apply_modifier_op(curve, op)?;
-                }
-                EditOp::InsertQuatHermiteKey {
-                    track,
-                    tick,
-                    quat,
-                    interp,
-                    in_tangent,
-                    out_tangent,
-                } => {
-                    let TrackKind::Quat(quats) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    quats.write_authored_key(
-                        None,
-                        *tick,
-                        *quat,
-                        *interp,
-                        *in_tangent,
-                        *out_tangent,
-                    )?;
-                }
-                EditOp::UpdateQuatHermiteKey {
-                    track,
-                    id,
-                    tick,
-                    quat,
-                    interp,
-                    in_tangent,
-                    out_tangent,
-                } => {
-                    let TrackKind::Quat(quats) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    quats.write_authored_key(
-                        Some(*id),
-                        *tick,
-                        *quat,
-                        *interp,
-                        *in_tangent,
-                        *out_tangent,
-                    )?;
-                }
-                EditOp::InsertQuatKey {
-                    track,
-                    tick,
-                    quat,
-                    interp,
-                } => {
-                    let TrackKind::Quat(quats) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    quats.insert_key(*tick, *quat, *interp)?;
-                }
-                EditOp::UpdateQuatKey {
-                    track,
-                    id,
-                    tick,
-                    quat,
-                    interp,
-                } => {
-                    let TrackKind::Quat(quats) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    quats.update_key(*id, *tick, *quat, *interp)?;
-                }
-                EditOp::RemoveQuatKey { track, id } => {
-                    let TrackKind::Quat(quats) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    quats.remove_key(*id)?;
-                }
-                EditOp::InsertDiscreteKey {
-                    track,
-                    tick,
-                    payload,
-                } => {
-                    let TrackKind::Discrete(keys) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    keys.insert_key(*tick, *payload)?;
-                }
-                EditOp::UpdateDiscreteKey {
-                    track,
-                    id,
-                    tick,
-                    payload,
-                } => {
-                    let TrackKind::Discrete(keys) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    keys.update_key(*id, *tick, *payload)?;
-                }
-                EditOp::RemoveDiscreteKey { track, id } => {
-                    let TrackKind::Discrete(keys) =
-                        &mut overlay_track_mut(doc, &mut overlay, *track)?.kind
-                    else {
-                        return Err(CoreError::TrackKindMismatch { track: *track });
-                    };
-                    keys.remove_key(*id)?;
-                }
-                EditOp::SetTrackProperties { track, properties } => {
-                    overlay_track_mut(doc, &mut overlay, *track)?.properties = properties.clone();
-                }
-                _ => unreachable!("filtered track-local ops"),
-            }
+    fn local_track(self) -> Option<TrackId> {
+        match self {
+            Self::Curve(t)
+            | Self::Modifiers(t)
+            | Self::Quat(t)
+            | Self::Discrete(t)
+            | Self::Properties(t) => Some(t),
+            Self::ClipMarker | Self::Hierarchy => None,
         }
-        Ok(())
-    })();
+    }
+}
 
+/// Fast `O(dirty)` copy-on-write path for transactions that only mutate track-local keys,
+/// curve settings, or track properties without touching clip warp dependents or document arenas.
+///
+/// Avoids cloning untouched tracks (e.g., dense 100k-key mocap curves) and all secondary arenas.
+#[inline(never)]
+fn try_apply_track_local(
+    doc: &TimelineDoc,
+    ops: &[EditOp],
+) -> Option<Result<(StatePatch, BTreeSet<TrackId>)>> {
+    // Decide eligibility before validating any write. A later structural edit can
+    // require final-layout validation even when the first operation is local.
+    for op in ops {
+        let domain = Domain::of(op);
+        let track = domain.local_track()?;
+        if matches!(domain, Domain::Curve(_)) && doc.warp_dependents.contains_key(&track) {
+            return None;
+        }
+    }
+    let mut overlay = BTreeMap::new();
+    let result = ops.iter().try_for_each(|op| {
+        let domain = Domain::of(op);
+        let track = domain
+            .local_track()
+            .expect("preflighted track-local operation");
+        let entry = overlay_track_mut(doc, &mut overlay, track)?;
+        if let EditOp::SetTrackProperties { properties, .. } = op {
+            entry.properties = properties.clone();
+            Ok(())
+        } else {
+            run_key_op(domain, track, &mut entry.kind, op)
+        }
+    });
     Some(result.map(|()| {
         overlay.retain(|id, entry| !same_track(doc.track(*id).expect("live track"), entry));
         let dirty: BTreeSet<TrackId> = overlay.keys().copied().collect();
@@ -638,6 +499,125 @@ fn try_apply_track_local(
             dirty,
         )
     }))
+}
+
+fn run_key_op(domain: Domain, track: TrackId, kind: &mut TrackKind, op: &EditOp) -> Result<()> {
+    match (domain, kind) {
+        (Domain::Curve(_), TrackKind::Curve(curve)) => run_curve_op(curve, op),
+        (Domain::Modifiers(_), TrackKind::Curve(curve)) => apply_modifier_op(curve, op),
+        (Domain::Quat(_), TrackKind::Quat(quat)) => run_quat_op(quat, op),
+        (Domain::Discrete(_), TrackKind::Discrete(keys)) => run_discrete_op(keys, op),
+        _ => Err(CoreError::TrackKindMismatch { track }),
+    }
+}
+
+#[inline(never)]
+fn run_curve_op(curve: &mut CurveTrack, op: &EditOp) -> Result<()> {
+    match op {
+        EditOp::InsertCurveKey { key, .. } => {
+            curve.insert_key(*key)?;
+        }
+        EditOp::UpdateCurveKey { id, key, .. } => {
+            curve.update_key(*id, *key)?;
+        }
+        EditOp::RemoveCurveKey { id, .. } => {
+            curve.remove_key(*id)?;
+        }
+        EditOp::UpdateCurveKeys { changes, .. } => {
+            update_curve_keys(curve, changes)?;
+        }
+        EditOp::SetCurveTrackKeys { keys, .. } => set_curve_keys(curve, keys)?,
+        EditOp::ReplaceCurveRange {
+            min_tick,
+            max_tick,
+            keys,
+            ..
+        } => {
+            curve.replace_range(*min_tick, *max_tick, keys)?;
+        }
+        EditOp::SetCurveSettings {
+            smooth_mode,
+            pre_extrapolation,
+            post_extrapolation,
+            cyclic_handles,
+            ..
+        } => {
+            curve.smooth_mode = *smooth_mode;
+            curve.pre_extrapolation = *pre_extrapolation;
+            curve.post_extrapolation = *post_extrapolation;
+            curve.cyclic_handles = *cyclic_handles;
+        }
+        EditOp::SetCurveDefaultValue { value, .. } => {
+            curve.set_default_value(*value)?;
+        }
+        _ => unreachable!("classified key operation"),
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_quat_op(keys: &mut QuatTrack, op: &EditOp) -> Result<()> {
+    match op {
+        EditOp::InsertQuatHermiteKey {
+            tick,
+            quat,
+            interp,
+            in_tangent,
+            out_tangent,
+            ..
+        } => {
+            keys.write_authored_key(None, *tick, *quat, *interp, *in_tangent, *out_tangent)?;
+        }
+        EditOp::UpdateQuatHermiteKey {
+            id,
+            tick,
+            quat,
+            interp,
+            in_tangent,
+            out_tangent,
+            ..
+        } => {
+            keys.write_authored_key(Some(*id), *tick, *quat, *interp, *in_tangent, *out_tangent)?;
+        }
+        EditOp::InsertQuatKey {
+            tick, quat, interp, ..
+        } => {
+            keys.insert_key(*tick, *quat, *interp)?;
+        }
+        EditOp::UpdateQuatKey {
+            id,
+            tick,
+            quat,
+            interp,
+            ..
+        } => {
+            keys.update_key(*id, *tick, *quat, *interp)?;
+        }
+        EditOp::RemoveQuatKey { id, .. } => {
+            keys.remove_key(*id)?;
+        }
+        _ => unreachable!("classified key operation"),
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_discrete_op(discrete: &mut DiscreteTrack, op: &EditOp) -> Result<()> {
+    match op {
+        EditOp::InsertDiscreteKey { tick, payload, .. } => {
+            discrete.insert_key(*tick, *payload)?;
+        }
+        EditOp::UpdateDiscreteKey {
+            id, tick, payload, ..
+        } => {
+            discrete.update_key(*id, *tick, *payload)?;
+        }
+        EditOp::RemoveDiscreteKey { id, .. } => {
+            discrete.remove_key(*id)?;
+        }
+        _ => unreachable!("classified key operation"),
+    }
+    Ok(())
 }
 
 fn apply_modifier_op(curve: &mut CurveTrack, op: &EditOp) -> Result<()> {
@@ -667,6 +647,10 @@ impl<'a> Staging<'a> {
         let mut needed_key_tracks = BTreeSet::new();
 
         for op in ops {
+            if let Some(track) = Domain::of(op).local_track() {
+                needed_key_tracks.insert(track);
+                continue;
+            }
             match op {
                 EditOp::AddTrack { .. }
                 | EditOp::RemoveTrack { .. }
@@ -691,30 +675,6 @@ impl<'a> Staging<'a> {
                 | EditOp::ReplaceMarker { .. }
                 | EditOp::RemoveMarker { .. } => {
                     needs_markers = true;
-                }
-                EditOp::InsertCurveKey { track, .. }
-                | EditOp::UpdateCurveKey { track, .. }
-                | EditOp::UpdateCurveKeys { track, .. }
-                | EditOp::RemoveCurveKey { track, .. }
-                | EditOp::SetCurveTrackKeys { track, .. }
-                | EditOp::ReplaceCurveRange { track, .. }
-                | EditOp::SetCurveSettings { track, .. }
-                | EditOp::SetCurveDefaultValue { track, .. }
-                | EditOp::AddCurveModifier { track, .. }
-                | EditOp::UpdateCurveModifier { track, .. }
-                | EditOp::RemoveCurveModifier { track, .. }
-                | EditOp::ReorderCurveModifiers { track, .. }
-                | EditOp::SetCurveModifiers { track, .. }
-                | EditOp::InsertQuatHermiteKey { track, .. }
-                | EditOp::UpdateQuatHermiteKey { track, .. }
-                | EditOp::InsertQuatKey { track, .. }
-                | EditOp::UpdateQuatKey { track, .. }
-                | EditOp::RemoveQuatKey { track, .. }
-                | EditOp::InsertDiscreteKey { track, .. }
-                | EditOp::UpdateDiscreteKey { track, .. }
-                | EditOp::RemoveDiscreteKey { track, .. }
-                | EditOp::SetTrackProperties { track, .. } => {
-                    needed_key_tracks.insert(*track);
                 }
                 EditOp::AddClip { clip, .. } | EditOp::ReplaceClip { clip, .. } => {
                     if let ClipTimeWarp::Curve(ScalarCurveRef(warp)) = clip.time_warp {
@@ -814,129 +774,25 @@ impl<'a> Staging<'a> {
     }
 
     fn run(&mut self, op: &EditOp) -> Result<()> {
+        let domain = Domain::of(op);
+        match domain {
+            Domain::ClipMarker => self.run_clip_marker_op(op),
+            Domain::Hierarchy | Domain::Properties(_) => self.run_hierarchy_op(op),
+            Domain::Curve(track)
+            | Domain::Modifiers(track)
+            | Domain::Quat(track)
+            | Domain::Discrete(track) => {
+                if matches!(domain, Domain::Curve(_)) {
+                    self.edited_warps.insert(track);
+                }
+                run_key_op(domain, track, self.track_kind(track)?, op)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_clip_marker_op(&mut self, op: &EditOp) -> Result<()> {
         match op {
-            EditOp::InsertCurveKey { track, key } => {
-                self.curve(*track)?.insert_key(*key)?;
-            }
-            EditOp::UpdateCurveKey { track, id, key } => {
-                self.curve(*track)?.update_key(*id, *key)?;
-            }
-            EditOp::RemoveCurveKey { track, id } => {
-                self.curve(*track)?.remove_key(*id)?;
-            }
-            EditOp::UpdateCurveKeys { track, changes } => {
-                update_curve_keys(self.curve(*track)?, changes)?;
-            }
-            EditOp::SetCurveTrackKeys { track, keys } => set_curve_keys(self.curve(*track)?, keys)?,
-            EditOp::ReplaceCurveRange {
-                track,
-                min_tick,
-                max_tick,
-                keys,
-            } => {
-                self.curve(*track)?
-                    .replace_range(*min_tick, *max_tick, keys)?;
-            }
-            EditOp::SetCurveSettings {
-                track,
-                smooth_mode,
-                pre_extrapolation,
-                post_extrapolation,
-                cyclic_handles,
-            } => {
-                let curve = self.curve(*track)?;
-                curve.smooth_mode = *smooth_mode;
-                curve.pre_extrapolation = *pre_extrapolation;
-                curve.post_extrapolation = *post_extrapolation;
-                curve.cyclic_handles = *cyclic_handles;
-            }
-            EditOp::SetCurveDefaultValue { track, value } => {
-                self.curve(*track)?.set_default_value(*value)?;
-            }
-            EditOp::AddCurveModifier { track, .. }
-            | EditOp::UpdateCurveModifier { track, .. }
-            | EditOp::RemoveCurveModifier { track, .. }
-            | EditOp::ReorderCurveModifiers { track, .. }
-            | EditOp::SetCurveModifiers { track, .. } => {
-                // Modifier-only edits do not change a clip's raw scalar warp.
-                let TrackKind::Curve(curve) = self.track_kind(*track)? else {
-                    return Err(CoreError::TrackKindMismatch { track: *track });
-                };
-                apply_modifier_op(curve, op)?;
-            }
-            EditOp::InsertQuatHermiteKey {
-                track,
-                tick,
-                quat,
-                interp,
-                in_tangent,
-                out_tangent,
-            } => {
-                self.quat(*track)?.write_authored_key(
-                    None,
-                    *tick,
-                    *quat,
-                    *interp,
-                    *in_tangent,
-                    *out_tangent,
-                )?;
-            }
-            EditOp::UpdateQuatHermiteKey {
-                track,
-                id,
-                tick,
-                quat,
-                interp,
-                in_tangent,
-                out_tangent,
-            } => {
-                self.quat(*track)?.write_authored_key(
-                    Some(*id),
-                    *tick,
-                    *quat,
-                    *interp,
-                    *in_tangent,
-                    *out_tangent,
-                )?;
-            }
-            EditOp::InsertQuatKey {
-                track,
-                tick,
-                quat,
-                interp,
-            } => {
-                self.quat(*track)?.insert_key(*tick, *quat, *interp)?;
-            }
-            EditOp::UpdateQuatKey {
-                track,
-                id,
-                tick,
-                quat,
-                interp,
-            } => {
-                self.quat(*track)?.update_key(*id, *tick, *quat, *interp)?;
-            }
-            EditOp::RemoveQuatKey { track, id } => {
-                self.quat(*track)?.remove_key(*id)?;
-            }
-            EditOp::InsertDiscreteKey {
-                track,
-                tick,
-                payload,
-            } => {
-                self.discrete(*track)?.insert_key(*tick, *payload)?;
-            }
-            EditOp::UpdateDiscreteKey {
-                track,
-                id,
-                tick,
-                payload,
-            } => {
-                self.discrete(*track)?.update_key(*id, *tick, *payload)?;
-            }
-            EditOp::RemoveDiscreteKey { track, id } => {
-                self.discrete(*track)?.remove_key(*id)?;
-            }
             EditOp::AddMarker { track, marker } => {
                 self.doc.add_marker(*track, marker.clone())?;
                 self.mark_markers(*track);
@@ -999,6 +855,14 @@ impl<'a> Staging<'a> {
                 let group = self.doc.remove_link_group(*id)?;
                 self.mark_links(group.clips);
             }
+            _ => unreachable!("classified clip or marker operation"),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_hierarchy_op(&mut self, op: &EditOp) -> Result<()> {
+        match op {
             EditOp::AddTrack { parent, kind } => {
                 let track = self.doc.add_track(*parent, kind.clone())?;
                 self.mark_hierarchy(track, *parent, true);
@@ -1055,6 +919,7 @@ impl<'a> Staging<'a> {
             EditOp::Restore(_) => {
                 return Err(CoreError::EditRejected("restore must be a standalone edit"));
             }
+            _ => unreachable!("classified document operation"),
         }
         Ok(())
     }
@@ -1067,28 +932,6 @@ impl<'a> Staging<'a> {
             .get_mut(track)
             .ok_or(CoreError::InvalidHandle("track"))?;
         Ok(&mut entry.kind)
-    }
-
-    fn curve(&mut self, track: TrackId) -> Result<&mut CurveTrack> {
-        self.edited_warps.insert(track);
-        match self.track_kind(track)? {
-            TrackKind::Curve(curve) => Ok(curve),
-            _ => Err(CoreError::TrackKindMismatch { track }),
-        }
-    }
-
-    fn quat(&mut self, track: TrackId) -> Result<&mut QuatTrack> {
-        match self.track_kind(track)? {
-            TrackKind::Quat(quat) => Ok(quat),
-            _ => Err(CoreError::TrackKindMismatch { track }),
-        }
-    }
-
-    fn discrete(&mut self, track: TrackId) -> Result<&mut DiscreteTrack> {
-        match self.track_kind(track)? {
-            TrackKind::Discrete(keys) => Ok(keys),
-            _ => Err(CoreError::TrackKindMismatch { track }),
-        }
     }
 
     fn clip_track_mut(&mut self, track: TrackId) -> Result<&mut ClipTrack> {
@@ -1641,6 +1484,7 @@ fn authored_quat(q: &QuatTrack, index: usize, op: &EditOp) -> Result<QuatPoint> 
 
 // Independent track writes compose without building an arena overlay. Operations
 // with intermediate dependencies use the general final-layout validator.
+#[inline(never)]
 fn stage_sparse(
     doc: &TimelineDoc,
     ops: &[EditOp],
@@ -1648,300 +1492,361 @@ fn stage_sparse(
     dirty: &mut BTreeSet<TrackId>,
     hierarchy: &mut bool,
 ) -> Result<bool> {
-    use RestoreBatch as Batch;
     let mut keyed = BTreeSet::new();
     let mut properties = BTreeSet::new();
     for op in ops {
-        if matches!(op,EditOp::UpdateCurveKeys{changes,..} if changes.is_empty())
+        if matches!(op, EditOp::UpdateCurveKeys { changes, .. } if changes.is_empty())
             && unchanged_curve_op(doc, op)
         {
             continue;
         }
-        let (track, record) = match op {
-            EditOp::UpdateCurveKey { track, .. } | EditOp::UpdateCurveKeys { track, .. } => {
-                if !keyed.insert(*track) || doc.warp_dependents.contains_key(track) {
-                    return Ok(false);
-                }
-                let curve = doc.curve_track(*track)?;
-                let one;
-                let changes = match op {
-                    EditOp::UpdateCurveKey { id, key, .. } => {
-                        one = [(*id, *key)];
-                        &one[..]
-                    }
-                    EditOp::UpdateCurveKeys { changes, .. } => changes.as_slice(),
-                    _ => unreachable!(),
-                };
-                let Some(points) = curve_points(curve, changes)? else {
-                    return Ok(false);
-                };
-                if points.is_empty() {
-                    continue;
-                }
-                (*track, Batch::CurvePoints(*track, points))
+        let domain = Domain::of(op);
+        // Property and key records can coexist on a track. Repeated writes in
+        // either domain need an overlay to see the intermediate state.
+        let handled = match domain {
+            Domain::Properties(track) => {
+                properties.insert(track)
+                    && stage_sparse_hierarchy(doc, op, patch, dirty, hierarchy)?
             }
-            EditOp::SetTrackProperties {
-                track,
-                properties: next,
-            } => {
-                if !properties.insert(*track) {
-                    return Ok(false);
+            Domain::Curve(track) | Domain::Modifiers(track) => {
+                keyed.insert(track)
+                    && (!matches!(domain, Domain::Curve(_))
+                        || !doc.warp_dependents.contains_key(&track))
+                    && stage_sparse_curve(doc, op, patch, dirty)?
+            }
+            Domain::Quat(track) | Domain::Discrete(track) => {
+                keyed.insert(track) && stage_sparse_timed(doc, op, patch, dirty)?
+            }
+            Domain::ClipMarker if ops.len() == 1 => {
+                stage_sparse_clip_marker(doc, op, patch, dirty)?
+            }
+            Domain::Hierarchy if ops.len() == 1 => {
+                stage_sparse_hierarchy(doc, op, patch, dirty, hierarchy)?
+            }
+            _ => false,
+        };
+        if !handled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn stage_sparse_curve(
+    doc: &TimelineDoc,
+    op: &EditOp,
+    patch: &mut Vec<RestoreBatch>,
+    dirty: &mut BTreeSet<TrackId>,
+) -> Result<bool> {
+    use RestoreBatch as Batch;
+    let (track, record) = match op {
+        EditOp::UpdateCurveKey { track, .. } | EditOp::UpdateCurveKeys { track, .. } => {
+            let curve = doc.curve_track(*track)?;
+            let one;
+            let changes = match op {
+                EditOp::UpdateCurveKey { id, key, .. } => {
+                    one = [(*id, *key)];
+                    &one[..]
                 }
-                let old = doc.require_track(*track)?.properties();
-                let change = if old.name == next.name
-                    && old.unit == next.unit
-                    && old.binding == next.binding
+                EditOp::UpdateCurveKeys { changes, .. } => changes.as_slice(),
+                _ => unreachable!(),
+            };
+            let Some(points) = curve_points(curve, changes)? else {
+                return Ok(false);
+            };
+            if points.is_empty() {
+                return Ok(true);
+            }
+            (*track, Batch::CurvePoints(*track, points))
+        }
+        EditOp::SetCurveSettings {
+            track,
+            smooth_mode,
+            pre_extrapolation,
+            post_extrapolation,
+            cyclic_handles,
+        } => {
+            let next = Settings {
+                smooth: *smooth_mode,
+                pre: *pre_extrapolation,
+                post: *post_extrapolation,
+                cyclic: *cyclic_handles,
+            };
+            if same_settings(doc.curve_track(*track)?) == next {
+                return Ok(true);
+            }
+            (*track, Batch::CurveSettings(*track, next))
+        }
+        EditOp::SetCurveDefaultValue { track, value } => {
+            if !value.is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("curve default value"));
+            }
+            if doc.curve_track(*track)?.default_value.to_bits() == value.to_bits() {
+                return Ok(true);
+            }
+            (*track, Batch::CurveDefault(*track, *value))
+        }
+        EditOp::AddCurveModifier { track, .. }
+        | EditOp::UpdateCurveModifier { track, .. }
+        | EditOp::RemoveCurveModifier { track, .. }
+        | EditOp::ReorderCurveModifiers { track, .. }
+        | EditOp::SetCurveModifiers { track, .. } => {
+            let old = doc.curve_track(*track)?.modifiers();
+            let mut temp = CurveTrack {
+                modifiers: old.to_vec(),
+                ..CurveTrack::default()
+            };
+            apply_modifier_op(&mut temp, op)?;
+            let next = temp.modifiers;
+            if same_modifiers(old, &next) {
+                return Ok(true);
+            }
+            let first = old
+                .iter()
+                .zip(&next)
+                .take_while(|(a, b)| {
+                    same_modifiers(core::slice::from_ref(*a), core::slice::from_ref(*b))
+                })
+                .count();
+            let tail = old[first..]
+                .iter()
+                .rev()
+                .zip(next[first..].iter().rev())
+                .take_while(|(a, b)| {
+                    same_modifiers(core::slice::from_ref(*a), core::slice::from_ref(*b))
+                })
+                .count();
+            (
+                *track,
+                Batch::ModifierSplice(
+                    *track,
+                    first,
+                    old.len() - first - tail,
+                    next[first..next.len() - tail].to_vec(),
+                ),
+            )
+        }
+        _ => return Ok(false),
+    };
+    dirty.insert(track);
+    patch.push(record);
+    Ok(true)
+}
+
+#[inline(never)]
+fn stage_sparse_timed(
+    doc: &TimelineDoc,
+    op: &EditOp,
+    patch: &mut Vec<RestoreBatch>,
+    dirty: &mut BTreeSet<TrackId>,
+) -> Result<bool> {
+    use RestoreBatch as Batch;
+    let (track, record) = match op {
+        EditOp::UpdateDiscreteKey {
+            track,
+            id,
+            tick,
+            payload,
+        } => {
+            let TrackKind::Discrete(d) = doc.require_track(*track)?.kind() else {
+                return Err(CoreError::TrackKindMismatch { track: *track });
+            };
+            let i = d.keys.require(*id)?;
+            crate::model::update_index(&d.times, i, *tick)?;
+            if d.times[i] == *tick && d.payloads[i] == *payload {
+                return Ok(true);
+            }
+            (*track, Batch::DiscretePoints(*track, *id, *tick, *payload))
+        }
+        EditOp::UpdateQuatKey { track, id, .. }
+        | EditOp::UpdateQuatHermiteKey { track, id, .. } => {
+            let TrackKind::Quat(q) = doc.require_track(*track)?.kind() else {
+                return Err(CoreError::TrackKindMismatch { track: *track });
+            };
+            let i = q.keys.require(*id)?;
+            let point = authored_quat(q, i, op)?;
+            if same_quat(QuatPoint::read(q, i), point) {
+                return Ok(true);
+            }
+            (*track, Batch::QuatPoints(*track, *id, point))
+        }
+        _ => return Ok(false),
+    };
+    dirty.insert(track);
+    patch.push(record);
+    Ok(true)
+}
+
+#[inline(never)]
+fn stage_sparse_clip_marker(
+    doc: &TimelineDoc,
+    op: &EditOp,
+    patch: &mut Vec<RestoreBatch>,
+    dirty: &mut BTreeSet<TrackId>,
+) -> Result<bool> {
+    use RestoreBatch as Batch;
+    let (track, record) = match op {
+        EditOp::ReplaceMarker { track, id, marker } => {
+            doc.require_marker_on_track(*track, *id)?;
+            let old = doc.marker(*id).expect("live marker");
+            let mut next = marker.clone();
+            next.id = *id;
+            if old.range == next.range {
+                if old.label == next.label
+                    && old.color_token == next.color_token
+                    && old.payload == next.payload
                 {
+                    return Ok(true);
+                }
+                (*track, Batch::MarkerValue(next))
+            } else {
+                TickRange::try_new(next.range.start(), next.range.duration())?;
+                (*track, Batch::MarkerPlacement(*track, next))
+            }
+        }
+        EditOp::AddLinkGroup { .. }
+        | EditOp::ReplaceLinkGroup { .. }
+        | EditOp::RemoveLinkGroup { .. } => {
+            if let Some(change) = stage_link(doc, op, dirty)? {
+                patch.push(change);
+            }
+            return Ok(true);
+        }
+        EditOp::ReplaceClip { track, id, clip } => {
+            let old = doc.clip_on_track(*track, *id)?;
+            if old.start != clip.start || old.duration != clip.duration {
+                return Ok(false);
+            }
+            let mut next = clip.clone();
+            next.id = *id;
+            if same_clip(old, &next) {
+                return Ok(true);
+            }
+            doc.validate_clip_replacement(*track, *id, &next)?;
+            if old.link_group != next.link_group {
+                for group in old.link_group.into_iter().chain(next.link_group) {
+                    dirty.extend(
+                        doc.link_group(group)
+                            .expect("validated link")
+                            .clips()
+                            .iter()
+                            .filter_map(|&c| doc.clip_owner(c)),
+                    );
+                }
+            }
+            (*track, Batch::ClipSource(next))
+        }
+        EditOp::SetClipFades { clip, fades } => {
+            fades.validate()?;
+            let old = doc.require_clip(*clip)?;
+            let mut next = old.clone();
+            next.fades = *fades;
+            if same_clip(old, &next) {
+                return Ok(true);
+            }
+            (
+                doc.clip_owner(*clip).expect("live clip"),
+                Batch::ClipFields(next),
+            )
+        }
+        EditOp::SetClipPolicy { track, policy } if doc.clip_track(*track)?.policy == *policy => {
+            return Ok(true);
+        }
+        EditOp::SetTransitionCurve { .. }
+        | EditOp::SetTransitionEnvelope { .. }
+        | EditOp::SetCrossfadeCurve { .. } => {
+            let Some(change) = stage_transition(doc, op)? else {
+                return Ok(true);
+            };
+            change
+        }
+        _ => return Ok(false),
+    };
+    dirty.insert(track);
+    patch.push(record);
+    Ok(true)
+}
+
+#[inline(never)]
+fn stage_sparse_hierarchy(
+    doc: &TimelineDoc,
+    op: &EditOp,
+    patch: &mut Vec<RestoreBatch>,
+    dirty: &mut BTreeSet<TrackId>,
+    hierarchy: &mut bool,
+) -> Result<bool> {
+    use RestoreBatch as Batch;
+    let (track, record) = match op {
+        EditOp::SetTrackProperties {
+            track,
+            properties: next,
+        } => {
+            let old = doc.require_track(*track)?.properties();
+            let change =
+                if old.name == next.name && old.unit == next.unit && old.binding == next.binding {
                     if old.flags == next.flags {
-                        continue;
+                        return Ok(true);
                     }
                     Batch::TrackFlags(*track, next.flags)
                 } else {
                     Batch::TrackProperties(*track, next.clone())
                 };
-                (*track, change)
+            (*track, change)
+        }
+        EditOp::MoveTrack { track, parent, .. } | EditOp::ReparentTrack { track, parent } => {
+            let anchor = if let EditOp::MoveTrack { insert_before, .. } = op {
+                *insert_before
+            } else {
+                if doc.require_track(*track)?.parent() == *parent {
+                    return Ok(true);
+                }
+                None
+            };
+            let (old, from, to) = doc.move_indices(*track, *parent, anchor)?;
+            if old == *parent && from == to {
+                return Ok(true);
             }
-            EditOp::UpdateDiscreteKey {
-                track,
-                id,
-                tick,
-                payload,
-            } => {
-                if !keyed.insert(*track) {
-                    return Ok(false);
-                }
-                let TrackKind::Discrete(d) = doc.require_track(*track)?.kind() else {
-                    return Err(CoreError::TrackKindMismatch { track: *track });
-                };
-                let i = d.keys.require(*id)?;
-                crate::model::update_index(&d.times, i, *tick)?;
-                if d.times[i] == *tick && d.payloads[i] == *payload {
-                    continue;
-                }
-                (*track, Batch::DiscretePoints(*track, *id, *tick, *payload))
-            }
-            EditOp::UpdateQuatKey { track, id, .. }
-            | EditOp::UpdateQuatHermiteKey { track, id, .. } => {
-                if !keyed.insert(*track) {
-                    return Ok(false);
-                }
-                let TrackKind::Quat(q) = doc.require_track(*track)?.kind() else {
-                    return Err(CoreError::TrackKindMismatch { track: *track });
-                };
-                let i = q.keys.require(*id)?;
-                let point = authored_quat(q, i, op)?;
-                if same_quat(QuatPoint::read(q, i), point) {
-                    continue;
-                }
-                (*track, Batch::QuatPoints(*track, *id, point))
-            }
-            EditOp::SetCurveSettings {
-                track,
-                smooth_mode,
-                pre_extrapolation,
-                post_extrapolation,
-                cyclic_handles,
-            } => {
-                if !keyed.insert(*track) || doc.warp_dependents.contains_key(track) {
-                    return Ok(false);
-                }
-                let next = Settings {
-                    smooth: *smooth_mode,
-                    pre: *pre_extrapolation,
-                    post: *post_extrapolation,
-                    cyclic: *cyclic_handles,
-                };
-                if same_settings(doc.curve_track(*track)?) == next {
-                    continue;
-                }
-                (*track, Batch::CurveSettings(*track, next))
-            }
-            EditOp::SetCurveDefaultValue { track, value } => {
-                if !keyed.insert(*track) || doc.warp_dependents.contains_key(track) {
-                    return Ok(false);
-                }
-                if !value.is_finite() {
-                    return Err(CoreError::NonFiniteOrOutOfDomain("curve default value"));
-                }
-                if doc.curve_track(*track)?.default_value.to_bits() == value.to_bits() {
-                    continue;
-                }
-                (*track, Batch::CurveDefault(*track, *value))
-            }
-            EditOp::AddCurveModifier { track, .. }
-            | EditOp::UpdateCurveModifier { track, .. }
-            | EditOp::RemoveCurveModifier { track, .. }
-            | EditOp::ReorderCurveModifiers { track, .. }
-            | EditOp::SetCurveModifiers { track, .. } => {
-                if !keyed.insert(*track) {
-                    return Ok(false);
-                }
-                let old = doc.curve_track(*track)?.modifiers();
-                let mut temp = CurveTrack {
-                    modifiers: old.to_vec(),
-                    ..CurveTrack::default()
-                };
-                apply_modifier_op(&mut temp, op)?;
-                let next = temp.modifiers;
-                if same_modifiers(old, &next) {
-                    continue;
-                }
-                let first = old
-                    .iter()
-                    .zip(&next)
-                    .take_while(|(a, b)| {
-                        same_modifiers(core::slice::from_ref(*a), core::slice::from_ref(*b))
-                    })
-                    .count();
-                let tail = old[first..]
-                    .iter()
-                    .rev()
-                    .zip(next[first..].iter().rev())
-                    .take_while(|(a, b)| {
-                        same_modifiers(core::slice::from_ref(*a), core::slice::from_ref(*b))
-                    })
-                    .count();
-                (
-                    *track,
-                    Batch::ModifierSplice(
-                        *track,
-                        first,
-                        old.len() - first - tail,
-                        next[first..next.len() - tail].to_vec(),
-                    ),
-                )
-            }
-            _ if ops.len() > 1 => return Ok(false),
-            EditOp::MoveTrack { track, parent, .. } | EditOp::ReparentTrack { track, parent } => {
-                let anchor = if let EditOp::MoveTrack { insert_before, .. } = op {
-                    *insert_before
+            dirty.extend(old);
+            dirty.extend(parent);
+            *hierarchy = true;
+            (
+                *track,
+                if old == *parent {
+                    Batch::SiblingMove(old, from, to)
                 } else {
-                    if doc.require_track(*track)?.parent() == *parent {
-                        continue;
-                    }
-                    None
-                };
-                let (old, from, to) = doc.move_indices(*track, *parent, anchor)?;
-                if old == *parent && from == to {
-                    continue;
-                }
-                dirty.extend(old);
-                dirty.extend(parent);
-                *hierarchy = true;
-                (
-                    *track,
-                    if old == *parent {
-                        Batch::SiblingMove(old, from, to)
-                    } else {
-                        Batch::Reparent(*track, old, from, *parent, to)
-                    },
-                )
+                    Batch::Reparent(*track, old, from, *parent, to)
+                },
+            )
+        }
+        EditOp::SetTimebase { timebase } => {
+            super::validate_timebase(timebase)?;
+            if same_timebase(timebase, &doc.timebase) {
+                return Ok(true);
             }
-            EditOp::SetTimebase { timebase } => {
-                super::validate_timebase(timebase)?;
-                if same_timebase(timebase, &doc.timebase) {
-                    continue;
-                }
-                dirty.extend(doc.tracks().map(|(id, _)| id));
-                patch.push(Batch::TimebaseSwap(timebase.clone()));
-                continue;
-            }
-            EditOp::ReplaceMarker { track, id, marker } => {
-                doc.require_marker_on_track(*track, *id)?;
-                let old = doc.marker(*id).expect("live marker");
-                let mut next = marker.clone();
-                next.id = *id;
-                if old.range == next.range {
-                    if old.label == next.label
-                        && old.color_token == next.color_token
-                        && old.payload == next.payload
-                    {
-                        continue;
-                    }
-                    (*track, Batch::MarkerValue(next))
-                } else {
-                    TickRange::try_new(next.range.start(), next.range.duration())?;
-                    (*track, Batch::MarkerPlacement(*track, next))
-                }
-            }
-            EditOp::AddChannelGroup { group } => {
-                doc.validate_channel_group(group)?;
-                let id = doc.vacancies.channel_groups.next(&doc.channel_groups)?;
-                dirty.extend(group.tracks());
-                patch.push(Batch::ChannelGroupSlot(id, Some(*group)));
-                continue;
-            }
-            EditOp::RemoveChannelGroup { id } => {
-                let group = doc
-                    .channel_group(*id)
-                    .ok_or(CoreError::InvalidHandle("channel group"))?;
-                dirty.extend(group.tracks());
-                patch.push(Batch::ChannelGroupSlot(*id, None));
-                continue;
-            }
-            EditOp::AddLinkGroup { .. }
-            | EditOp::ReplaceLinkGroup { .. }
-            | EditOp::RemoveLinkGroup { .. } => {
-                if let Some(change) = stage_link(doc, op, dirty)? {
-                    patch.push(change);
-                }
-                continue;
-            }
-            EditOp::ReplaceClip { track, id, clip } => {
-                let old = doc.clip_on_track(*track, *id)?;
-                if old.start != clip.start || old.duration != clip.duration {
-                    return Ok(false);
-                }
-                let mut next = clip.clone();
-                next.id = *id;
-                if same_clip(old, &next) {
-                    continue;
-                }
-                doc.validate_clip_replacement(*track, *id, &next)?;
-                if old.link_group != next.link_group {
-                    for group in old.link_group.into_iter().chain(next.link_group) {
-                        dirty.extend(
-                            doc.link_group(group)
-                                .expect("validated link")
-                                .clips()
-                                .iter()
-                                .filter_map(|&c| doc.clip_owner(c)),
-                        );
-                    }
-                }
-                (*track, Batch::ClipSource(next))
-            }
-            EditOp::SetClipFades { clip, fades } => {
-                fades.validate()?;
-                let old = doc.require_clip(*clip)?;
-                let mut next = old.clone();
-                next.fades = *fades;
-                if same_clip(old, &next) {
-                    continue;
-                }
-                (
-                    doc.clip_owner(*clip).expect("live clip"),
-                    Batch::ClipFields(next),
-                )
-            }
-            EditOp::SetClipPolicy { track, policy }
-                if doc.clip_track(*track)?.policy == *policy =>
-            {
-                continue;
-            }
-            EditOp::SetTransitionCurve { .. }
-            | EditOp::SetTransitionEnvelope { .. }
-            | EditOp::SetCrossfadeCurve { .. } => {
-                let Some(change) = stage_transition(doc, op)? else {
-                    continue;
-                };
-                change
-            }
-            _ => return Ok(false),
-        };
-        dirty.insert(track);
-        patch.push(record);
-    }
+            dirty.extend(doc.tracks().map(|(id, _)| id));
+            patch.push(Batch::TimebaseSwap(timebase.clone()));
+            return Ok(true);
+        }
+        EditOp::AddChannelGroup { group } => {
+            doc.validate_channel_group(group)?;
+            let id = doc.vacancies.channel_groups.next(&doc.channel_groups)?;
+            dirty.extend(group.tracks());
+            patch.push(Batch::ChannelGroupSlot(id, Some(*group)));
+            return Ok(true);
+        }
+        EditOp::RemoveChannelGroup { id } => {
+            let group = doc
+                .channel_group(*id)
+                .ok_or(CoreError::InvalidHandle("channel group"))?;
+            dirty.extend(group.tracks());
+            patch.push(Batch::ChannelGroupSlot(*id, None));
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    };
+    dirty.insert(track);
+    patch.push(record);
     Ok(true)
 }
 

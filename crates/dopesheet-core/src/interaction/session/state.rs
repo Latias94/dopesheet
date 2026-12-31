@@ -1,9 +1,10 @@
 //! Constant-size observations of public pane state, including in-place collection edits.
 use super::{
     DocumentStamp, Gesture, InputOutcome, LeaseId, PlayState, ReadView, RetimeCageBounds,
-    RipplePreviewMode, SelectionRectPx, SnapGuide, TickRange, TickReal, TimelineDoc,
-    TimelineSession, Viewport2D,
+    SelectionRectPx, SnapGuide, TickRange, TickReal, TimelineDoc, TimelineSession, Viewport2D,
 };
+#[cfg(feature = "nle")]
+use crate::RipplePreviewMode;
 use crate::view::ViewRevisions;
 use core::{
     cell::Cell,
@@ -157,15 +158,19 @@ impl TimelineSession {
             }
             _ => None,
         };
-        let placements = match &self.gesture {
+        let (placements, reflow) = match &self.gesture {
+            #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. })
                 if !drag.placements.is_empty()
                     || (drag.mode == RipplePreviewMode::LiveReflow
                         && !drag.marker_placements.is_empty()) =>
             {
-                Some((self.gesture_token, drag.delta))
+                (
+                    Some((self.gesture_token, drag.delta)),
+                    drag.mode == RipplePreviewMode::LiveReflow,
+                )
             }
-            _ => None,
+            _ => (None, false),
         };
         ViewState {
             viewport: self.viewport,
@@ -183,7 +188,7 @@ impl TimelineSession {
                 loop_enabled: self.loop_enabled(),
                 locks,
                 placements,
-                reflow: matches!(&self.gesture,Some(Gesture::Clip{drag,..}) if drag.mode == RipplePreviewMode::LiveReflow && placements.is_some()),
+                reflow,
             },
         }
     }

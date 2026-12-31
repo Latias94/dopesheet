@@ -1,13 +1,19 @@
+#[cfg(feature = "nle")]
 use proptest::prelude::*;
 
-use crate::model::{ClipPlacementPolicy, Marker, MarkerTrack};
+#[cfg(feature = "nle")]
+use crate::model::ClipPlacementPolicy;
+use crate::model::{Marker, MarkerTrack};
+#[cfg(feature = "nle")]
 use crate::nle::{
     ConstraintBlocker, MarkerRipplePolicy, RipplePreviewMode, SpanningClipPolicy, apply_plan,
 };
 
+#[cfg(feature = "nle")]
 use super::super::clip_gesture::{ClipAction, ClipDrag};
 use super::*;
 
+#[cfg(feature = "nle")]
 #[test]
 fn body_drag_stops_at_the_connected_overlap_boundary_and_moves_linked_peers() {
     let mut doc = setup(21);
@@ -62,6 +68,7 @@ fn body_drag_stops_at_the_connected_overlap_boundary_and_moves_linked_peers() {
     assert!(apply_plan(&mut doc, plan).is_err());
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
     let mut doc = setup(22);
@@ -96,6 +103,7 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
     assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(20));
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
     for mode in [
@@ -177,6 +185,7 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn external_edit_discards_structural_preview_and_delayed_release() {
     let mut doc = setup(24);
@@ -195,6 +204,7 @@ fn external_edit_discards_structural_preview_and_delayed_release() {
     assert_eq!(view.selection.clips.len(), 0);
 }
 
+#[cfg(feature = "nle")]
 proptest! {
     #[test]
     fn move_feasibility_matches_first_blocking_integer_placement(
@@ -215,6 +225,7 @@ proptest! {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn live_head_trim_keeps_the_exact_envelope_phase_of_the_commit() {
     for edit in [
@@ -246,6 +257,7 @@ fn live_head_trim_keeps_the_exact_envelope_phase_of_the_commit() {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn infeasible_nearest_marker_does_not_mask_a_legal_snap() {
     let mut doc = setup(511);
@@ -293,6 +305,7 @@ fn marker_only_marquee_selects_points_and_overlapping_regions() {
     assert_eq!(view.selection.keys.len(), 0);
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn both_clip_anchors_share_priority_ties_and_one_identity_lock() {
     use crate::interaction::{ClipSnapAnchor, SnapRanking, SnapTieBreak};
@@ -336,6 +349,7 @@ fn both_clip_anchors_share_priority_ties_and_one_identity_lock() {
     }
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn frame_grid_checks_the_feasible_side_of_an_exact_but_blocked_line() {
     use crate::time::{TempoMap, Timebase};
@@ -360,6 +374,7 @@ fn frame_grid_checks_the_feasible_side_of_an_exact_but_blocked_line() {
     assert_eq!(view.overlay_input().ripple_ghosts[0].range, range(108, 148));
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn selection_bounds_retain_the_far_edge_across_more_than_i64_ticks() {
     use crate::interaction::ClipSnapAnchor;

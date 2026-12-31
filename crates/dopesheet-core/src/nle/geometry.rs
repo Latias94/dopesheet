@@ -11,20 +11,13 @@ use crate::model::doc::edit::clip_overlaps;
 use crate::model::{Clip, ClipPlacementPolicy, ClipTimeWarp, CurveTrack, TimelineDoc};
 use crate::time::{Tick, TickRange};
 
-use super::{ConstraintBlocker, CrossfadeEditPolicy, FadeSide, FadeSplitPolicy, NleEditOptions};
+use super::{
+    ConstraintBlocker, CrossfadeEditPolicy, FadePlacement, FadeSide, FadeSplitPolicy,
+    NleEditOptions,
+};
 use crate::{ClipFades, FadeEnvelope, TransitionEnvelope};
 
 pub(super) type GeometryResult<T> = core::result::Result<T, ConstraintBlocker>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FadePlacement {
-    /// A retained interval in the original timeline, before any ripple shift.
-    Fragment,
-    /// Keep both authored edges, including when revealing previously hidden material.
-    Trim,
-    /// Rigid timeline movement or a source-only slip.
-    Rigid,
-}
 
 /// Allocation-free projection from the gesture's original clip, never from a prior preview.
 pub fn project_clip_fades_for_placement(

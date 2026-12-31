@@ -1,5 +1,6 @@
 //! Multi-view `TimelineSession`, `PreviewWorkspace` leases, hit-testing, snapping, retiming, and playback.
 
+#[cfg(feature = "nle")]
 mod clip_gesture;
 mod curve_gesture;
 mod geometry;

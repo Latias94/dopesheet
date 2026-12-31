@@ -393,16 +393,39 @@ impl SnapEngine {
         visibility: Option<&VisibilityQuery<'_>>,
         mut filter: impl FnMut(&SnapCandidate) -> bool,
     ) -> SnapResult {
+        self.snap_filtered(
+            config,
+            candidate,
+            context,
+            policy,
+            scope,
+            visibility,
+            &mut filter,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn snap_filtered(
+        &mut self,
+        config: &SnapConfig,
+        candidate: TickReal,
+        context: SnapContext<'_>,
+        policy: &SnapPolicy<'_>,
+        scope: SnapScope<'_>,
+        visibility: Option<&VisibilityQuery<'_>>,
+        filter: &mut dyn FnMut(&SnapCandidate) -> bool,
+    ) -> SnapResult {
         let target = self
             .snap_sources(
                 config,
-                [(Tick(0), candidate)],
+                &[(Tick(0), candidate)],
                 context,
                 policy,
                 scope,
                 visibility,
                 None,
-                |_, target| filter(target),
+                &mut |_, target| filter(target),
             )
             .map(|(_, target)| target);
         let time = target.map_or(candidate, |target| target.time);
@@ -419,16 +442,17 @@ impl SnapEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub(super) fn snap_sources(
         &mut self,
         config: &SnapConfig,
-        sources: impl IntoIterator<Item = (Tick, TickReal)>,
+        sources: &[(Tick, TickReal)],
         context: SnapContext<'_>,
         policy: &SnapPolicy<'_>,
         scope: SnapScope<'_>,
         visibility: Option<&VisibilityQuery<'_>>,
         feasible: Option<(i64, i64)>,
-        filter: impl FnMut(Tick, &SnapCandidate) -> bool,
+        filter: &mut dyn FnMut(Tick, &SnapCandidate) -> bool,
     ) -> Option<(Tick, SnapTargetId)> {
         let px_per_tick = context.viewport.px_per_tick();
         let radii = policy.hysteresis;
@@ -448,7 +472,7 @@ impl SnapEngine {
                 sticky: None,
                 best: None,
             };
-            for (anchor, candidate) in sources {
+            for &(anchor, candidate) in sources {
                 search.anchor = anchor;
                 search.candidate = candidate;
                 if config.snap_playhead && !context.exclusions.playhead {
@@ -541,19 +565,19 @@ impl SnapEngine {
     }
 }
 
-struct Search<'a, F> {
+struct Search<'a, 'f> {
     anchor: Tick,
     candidate: TickReal,
     px_per_tick: f64,
     policy: &'a SnapPolicy<'a>,
     bounds: Option<TickRange>,
     previous: Option<(Tick, SnapTargetId)>,
-    filter: F,
+    filter: &'f mut dyn FnMut(Tick, &SnapCandidate) -> bool,
     sticky: Option<(Tick, SnapTargetId)>,
     best: Option<(Tick, SnapCandidate)>,
 }
 
-impl<F: FnMut(Tick, &SnapCandidate) -> bool> Search<'_, F> {
+impl Search<'_, '_> {
     fn consider(&mut self, target: SnapTargetId) {
         if self
             .bounds

@@ -6,14 +6,15 @@ use super::{
     TrackKind, Vec, scale_curve_key, scale_offset,
 };
 use crate::interaction::ops::{KeyTrack, QuatKey, append_timed_projection, quat_key};
-use crate::model::{
-    Clip, ClipTrack, CrossfadeEdge, DiscreteTrack, Marker, MarkerTrack, QuatTrack, arena::KeyIndex,
-};
-use crate::{ClipId, MarkerId, PayloadId, TickRange};
+use crate::model::{DiscreteTrack, Marker, MarkerTrack, QuatTrack, arena::KeyIndex};
+use crate::{MarkerId, PayloadId, TickRange};
 
+#[path = "preview_markers.rs"]
+mod markers;
+use markers::PreviewMarkerTrack;
+#[cfg(feature = "nle")]
 #[path = "preview_placements.rs"]
 mod placements;
-use placements::{PreviewClipTrack, PreviewMarkerTrack};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TimedPreviewKey<K> {
@@ -220,7 +221,8 @@ pub(super) struct MultiPreview {
     quats: Vec<PreviewQuatTrack>,
     discretes: Vec<PreviewDiscreteTrack>,
     markers: Vec<PreviewMarkerTrack>,
-    clips: Vec<PreviewClipTrack>,
+    #[cfg(feature = "nle")]
+    clips: Vec<placements::PreviewClipTrack>,
     reflow: bool,
 }
 
@@ -238,12 +240,15 @@ impl MultiPreview {
             }));
     }
     pub(super) fn track_ids(&self) -> impl Iterator<Item = TrackId> + '_ {
-        self.quats
+        let tracks = self
+            .quats
             .iter()
             .map(|p| p.track)
             .chain(self.discretes.iter().map(|p| p.track))
-            .chain(self.markers.iter().map(|p| p.track))
-            .chain(self.clips.iter().map(|p| p.track))
+            .chain(self.markers.iter().map(|p| p.track));
+        #[cfg(feature = "nle")]
+        let tracks = tracks.chain(self.clips.iter().map(|p| p.track));
+        tracks
     }
     pub(super) fn append_delta(&self, doc: &TimelineDoc, delta: &mut EditDelta) -> Result<()> {
         if self.reflow {

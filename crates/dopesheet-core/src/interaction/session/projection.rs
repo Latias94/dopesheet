@@ -1,8 +1,10 @@
 use super::{
     Caps, EditFeasibility, Geometry, Gesture, HitTarget, HitTest, MarkerId, PaneRows, Point,
-    ReadView, Result, RippleGhostClip, RipplePreviewMode, TickRange, TimelineDoc, TimelineSession,
-    TrackVisibility, ViewOverlayInput,
+    ReadView, Result, RippleGhostClip, TickRange, TimelineDoc, TimelineSession, TrackVisibility,
+    ViewOverlayInput,
 };
+#[cfg(feature = "nle")]
+use crate::RipplePreviewMode;
 
 impl TimelineSession {
     pub fn overlay_input(&self) -> ViewOverlayInput<'_> {
@@ -22,6 +24,7 @@ impl TimelineSession {
                 drag.extremum_lock,
                 drag.track_extremum_locks.as_slice(),
             ),
+            #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => (
                 drag.placements.as_slice(),
                 &[][..],
@@ -30,6 +33,7 @@ impl TimelineSession {
                 None,
                 &[][..],
             ),
+            #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::LiveReflow => (
                 &[][..],
                 drag.placements.as_slice(),
@@ -72,31 +76,31 @@ impl TimelineSession {
     /// In live reflow, the renderer substitutes these ranges for committed placements and
     /// draws new split fragments by ID. An empty slice means the Begin layout is in effect.
     pub fn live_reflow_clips(&self) -> &[RippleGhostClip] {
+        #[cfg(feature = "nle")]
         if let Some(Gesture::Clip { drag, .. }) = &self.gesture
             && drag.mode == RipplePreviewMode::LiveReflow
         {
-            &drag.placements
-        } else {
-            &[]
+            return &drag.placements;
         }
+        &[]
     }
 
     pub fn live_reflow_markers(&self) -> &[(MarkerId, TickRange)] {
+        #[cfg(feature = "nle")]
         if let Some(Gesture::Clip { drag, .. }) = &self.gesture
             && drag.mode == RipplePreviewMode::LiveReflow
         {
-            &drag.marker_placements
-        } else {
-            &[]
+            return &drag.marker_placements;
         }
+        &[]
     }
 
     pub fn clip_feasibility(&self) -> Option<EditFeasibility> {
+        #[cfg(feature = "nle")]
         if let Some(Gesture::Clip { drag, .. }) = &self.gesture {
-            Some(drag.feasibility)
-        } else {
-            None
+            return Some(drag.feasibility);
         }
+        None
     }
 
     pub fn hit_test(&self, doc: &TimelineDoc, pointer_px: Point) -> HitTarget {

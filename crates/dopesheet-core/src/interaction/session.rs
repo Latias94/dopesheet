@@ -12,9 +12,7 @@ use crate::error::{CoreError, Result};
 use crate::id::{ClipId, DocumentStamp, KeyId, LeaseId, MarkerId, SessionId, TrackId};
 use crate::model::preview::{CommitProposal, EPHEMERAL_KEY, KeyCollisionPolicy, ReadView};
 use crate::model::{TimelineDoc, TrackKind};
-use crate::nle::{
-    EditFeasibility, EditPlan, PlanResult, RippleOptions, RipplePreviewMode, TrimEdge,
-};
+use crate::nle::{EditFeasibility, EditPlan, PlanResult, RippleOptions};
 use crate::time::{Tick, TickRange, TickReal};
 use crate::transaction::{
     ApplyReceipt, EditDelta, EditOp, HistoryStack, delta_from_commit_proposal,
@@ -26,12 +24,13 @@ use crate::view::{
 
 pub use crate::view::TrackFilter;
 
+#[cfg(feature = "nle")]
 use super::clip_gesture::{ClipAction, ClipDrag};
 use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
 use super::geometry::{
-    Geometry, Point, editable, in_pane, round_tick, rounded_delta, selection_rect, shifted_time,
+    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
 };
-use super::hit::{CageHandle, ClipEdge, HitRadii, HitTarget, HitTest};
+use super::hit::{CageHandle, HitRadii, HitTarget, HitTest};
 use super::input::{
     CursorHint, InputOutcome, LeaseEvent, Modifiers, PointerButton, TimelineInput, TimelineKey,
 };
@@ -162,6 +161,7 @@ enum Gesture {
         lease: LeaseId,
         changed: bool,
     },
+    #[cfg(feature = "nle")]
     Clip {
         drag: ClipDrag,
         origin: Point,
@@ -253,6 +253,7 @@ impl Gesture {
         match self {
             Self::Curve(drag) => Some(drag.lease),
             Self::Marker(drag) => Some(drag.lease),
+            #[cfg(feature = "nle")]
             Self::Clip { drag, .. } => drag.lease,
             Self::Breakdown { lease, .. } => Some(*lease),
             _ => None,
@@ -267,6 +268,7 @@ impl Gesture {
                 CurveAction::Cage { handle, .. } => cage_cursor(handle),
                 _ => CursorHint::Grabbing,
             },
+            #[cfg(feature = "nle")]
             Self::Clip { cursor, .. } => *cursor,
             Self::Marker(drag) => {
                 if drag.edge.is_some() {

@@ -312,25 +312,28 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     assert!(out.changes.document_changed);
     assert!(doc.validate_lease(lease).is_err());
     check_projection(&mut doc, &view, &mut snapshot);
-    view.handle_input(&mut doc, down((225., 64.), Modifiers::default()))
-        .unwrap();
-    let moved = view.handle_input(&mut doc, motion((240., 64.))).unwrap();
-    assert!(moved.changes.overlay_changed);
-    assert!(
-        view.handle_input(&mut doc, motion((240., 64.)))
+    #[cfg(feature = "nle")]
+    {
+        view.handle_input(&mut doc, down((225., 64.), Modifiers::default()))
+            .unwrap();
+        let moved = view.handle_input(&mut doc, motion((240., 64.))).unwrap();
+        assert!(moved.changes.overlay_changed);
+        assert!(
+            view.handle_input(&mut doc, motion((240., 64.)))
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+        check_projection(&mut doc, &view, &mut snapshot);
+        let mut out = view.handle_input(&mut doc, up((240., 64.))).unwrap();
+        assert!(out.nle_plan().is_some() && !out.changes.document_changed);
+        view.apply_input_outcome(&mut doc, &mut history, &mut out)
             .unwrap()
-            .changes
-            .is_empty()
-    );
-    check_projection(&mut doc, &view, &mut snapshot);
-    let mut out = view.handle_input(&mut doc, up((240., 64.))).unwrap();
-    assert!(out.nle_plan().is_some() && !out.changes.document_changed);
-    view.apply_input_outcome(&mut doc, &mut history, &mut out)
-        .unwrap()
-        .unwrap();
-    assert!(out.changes.document_changed);
-    assert!(!out.changes.preview_changed);
-    check_projection(&mut doc, &view, &mut snapshot);
+            .unwrap();
+        assert!(out.changes.document_changed);
+        assert!(!out.changes.preview_changed);
+        check_projection(&mut doc, &view, &mut snapshot);
+    }
     let lease = begin_immediate(&mut view, &mut doc, (100., 40.));
     check_projection(&mut doc, &view, &mut snapshot);
     doc.cancel_lease(lease).unwrap();
@@ -1031,6 +1034,7 @@ fn graph_hit_uses_the_collision_survivor_at_the_rendered_knot() {
     assert_eq!(keys.companion_count, 0);
 }
 
+#[cfg(feature = "nle")]
 #[test]
 fn ghost_and_snap_guide_motion_only_damage_overlays() {
     let mut doc = setup(516);
@@ -1079,23 +1083,26 @@ fn live_reflow_and_marker_commits_refresh_only_affected_rows() {
     view.handle_input(&mut doc, down((100., 40.), Modifiers::default()))
         .unwrap();
     check_projection(&mut doc, &view, &mut out);
-    for (i, x) in [115., 135., 100., 145.].into_iter().enumerate() {
-        view.handle_input(&mut doc, motion((x, 40.))).unwrap();
-        expect_update(
-            &mut doc,
-            &view,
-            &mut out,
-            UpdatedLayers {
-                geometry: true,
-                selection: true,
-                overlay: true,
-                ..Default::default()
-            },
-            &[Damage::Track(track), Damage::Overlay],
-            i > 0,
-        );
+    #[cfg(feature = "nle")]
+    {
+        for (i, x) in [115., 135., 100., 145.].into_iter().enumerate() {
+            view.handle_input(&mut doc, motion((x, 40.))).unwrap();
+            expect_update(
+                &mut doc,
+                &view,
+                &mut out,
+                UpdatedLayers {
+                    geometry: true,
+                    selection: true,
+                    overlay: true,
+                    ..Default::default()
+                },
+                &[Damage::Track(track), Damage::Overlay],
+                i > 0,
+            );
+        }
+        view.cancel_gesture(&mut doc).unwrap();
     }
-    view.cancel_gesture(&mut doc).unwrap();
     check_projection(&mut doc, &view, &mut out);
     let mut history = HistoryStack::default();
     for i in 0..4 {

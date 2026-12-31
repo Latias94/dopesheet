@@ -745,13 +745,7 @@ fn graph_only_heights_and_live_header_tracks_do_not_damage_content() {
             }
         );
     }
-    let lease = doc
-        .begin_clip_preview_lease(SessionId(2), &[lane, cues])
-        .unwrap();
-    let mut moved = doc.clip(id).unwrap().clone();
-    moved.start = Tick(200);
-    doc.update_clip_preview_lease(lease, &[(lane, moved)], &[(cue, range(200, 205))])
-        .unwrap();
+    preview_header_tracks(&mut doc, SessionId(2), lane, id, cues, cue);
     let update = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
     assert!(!update.layers.geometry && !update.layers.curves);
     for track in [lane, cues] {
@@ -770,19 +764,45 @@ fn following_marquee_selects_live_clip_and_marker_positions() {
     let cue = doc
         .add_marker(cues, Marker::new(range(20, 25), PayloadId(1), "cue".into()))
         .unwrap();
-    let lease = doc
-        .begin_clip_preview_lease(SessionId(1), &[lane, cues])
-        .unwrap();
-    let mut moved = doc.clip(id).unwrap().clone();
-    moved.start = Tick(200);
-    doc.update_clip_preview_lease(lease, &[(lane, moved)], &[(cue, range(200, 205))])
-        .unwrap();
+    preview_header_tracks(&mut doc, SessionId(1), lane, id, cues, cue);
     let mut peer = session(2);
     peer.follow_active_preview = true;
     peer.profile.marquee_targets |= crate::interaction::MarqueeTargetMask::MARKERS;
     peer.handle_input(&mut doc, down((180., 32.), Modifiers::default()))
         .unwrap();
     peer.handle_input(&mut doc, motion((240., 75.))).unwrap();
+    #[cfg(feature = "nle")]
     assert_eq!(peer.selection.clips, [id]);
+    #[cfg(not(feature = "nle"))]
+    assert_eq!(peer.selection.clips, [] as [ClipId; 0]);
     assert_eq!(peer.selection.markers, [cue]);
+}
+
+fn preview_header_tracks(
+    doc: &mut TimelineDoc,
+    owner: SessionId,
+    lane: TrackId,
+    id: ClipId,
+    cues: TrackId,
+    cue: crate::MarkerId,
+) {
+    #[cfg(feature = "nle")]
+    {
+        let lease = doc.begin_clip_preview_lease(owner, &[lane, cues]).unwrap();
+        let mut moved = doc.clip(id).unwrap().clone();
+        moved.start = Tick(200);
+        doc.update_clip_preview_lease(lease, &[(lane, moved)], &[(cue, range(200, 205))])
+            .unwrap();
+    }
+    #[cfg(not(feature = "nle"))]
+    {
+        assert_eq!(doc.clip_owner(id), Some(lane));
+        let lease = doc.begin_marker_lease(owner, &[(cues, vec![cue])]).unwrap();
+        doc.update_marker_lease(lease, |_, _, _| Ok(range(200, 205)))
+            .unwrap();
+        assert_eq!(
+            doc.resolve_clip(id, ReadView::ActivePreview).unwrap().start,
+            doc.clip(id).unwrap().start
+        );
+    }
 }
