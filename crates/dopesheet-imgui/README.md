@@ -21,7 +21,7 @@ Keep a `SessionId` for each pane created by `host.create_pane(viewport)?`. The h
 
 ```rust
 let traversal = host.step_playback(dt_secs)?;
-let output = widget.show_pane(ui, "timeline", &mut host, pane, &config)?;
+widget.show_pane_into(ui, "timeline", &mut host, pane, &config, &mut output)?;
 ```
 
 Process `traversal` first, then each entry of `output.playback_intervals` in order. The first two intervals stay inline in `PlaybackIntervals`. Use `.as_slice()` or `.iter()` to access every interval. The compatibility field `playback_interval` holds only the last event. Use `output.changes` and `output.captured_button` for input routing. `host.editor(pane)?` borrows a `TimelineEditor` for commands. `host.set_edit_policy(pane, EditPolicy::ReadOnly)?` keeps navigation and selection available. `host.reload_doc(doc)?` preserves pane IDs and clears stale interactions.

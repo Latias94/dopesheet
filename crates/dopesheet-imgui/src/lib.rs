@@ -1,10 +1,17 @@
 //! Dear `ImGui` timeline and F-Curve widget suite backed by [`dopesheet`].
 //!
-//! Keep one [`TimelineWidget`] and [`dopesheet::DopesheetWorkspace`] per single-view panel and
-//! call [`TimelineWidget::show`] each frame. For custom layouts, draw a prebuilt snapshot with
-//! [`render_snapshot_to_draw_list`]. For synchronized multi-view layouts, advance a shared
-//! [`dopesheet::MultiViewHost`] once per frame and render each pane with
-//! [`TimelineWidget::show_pane`].
+//! Keep one [`TimelineWidget`], [`TimelineWidgetOutput`], and [`dopesheet::DopesheetWorkspace`]
+//! per single-view panel and call [`TimelineWidget::show_into`] each frame to reuse
+//! [`PlaybackIntervals`] capacity at `0 B`. Inspect
+//! [`dopesheet::DopesheetWorkspace::pending_transaction`] (or
+//! [`dopesheet::MultiViewHost::pending_transaction`]) under
+//! [`dopesheet::CommitPolicy::External`] / [`dopesheet::HistoryPolicy::External`]. For
+//! custom layouts, draw a prebuilt snapshot with [`render_snapshot_to_draw_list`]. For
+//! synchronized multi-view layouts, advance a shared [`dopesheet::MultiViewHost`] once per frame
+//! and render each pane with [`TimelineWidget::show_pane_into`].
+//!
+//! See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md)
+//! for engine Undo and playback clock recipes.
 //!
 //! ```no_run
 //! use dopesheet::view::Viewport2D;

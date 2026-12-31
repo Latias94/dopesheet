@@ -15,15 +15,19 @@ use alloc::boxed::Box;
 /// Select automatic publication or one outstanding approval at a time.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CommitPolicy {
+    /// Publish eligible edits immediately during `dispatch_input` and command helpers.
     #[default]
     Immediate,
+    /// Hold each edit in [`PendingTransaction`] until accepted or rejected by the host.
     External,
 }
 
 /// Store restores in the host stack or transfer them to the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryPolicy {
+    /// Maintain an internal [`crate::HistoryStack`] bounded by [`HistoryLimits`].
     Internal(HistoryLimits),
+    /// Transfer each sparse [`TimelineUndoRecord`] to the host's external Undo stack.
     External,
 }
 impl Default for HistoryPolicy {
@@ -31,9 +35,14 @@ impl Default for HistoryPolicy {
         Self::Internal(HistoryLimits::default())
     }
 }
+
+/// Host verdict returned from a synchronous gate such as
+/// [`MultiViewHost::dispatch_input_with_gate`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitDecision {
+    /// Atomically publish the staged transaction and broadcast incremental pane updates.
     Accept,
+    /// Abort the transaction and roll back any active live preview across linked panes.
     Reject,
 }
 

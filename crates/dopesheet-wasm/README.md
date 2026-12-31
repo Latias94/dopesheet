@@ -1,6 +1,6 @@
 # dopesheet-wasm
 
-WebAssembly bindings for Dopesheet's single-view authoring workspace. The crate uses `wasm-bindgen` and `js-sys` and leaves rendering to the host. See the [Canvas2D studio playground](../../examples/web-playground/) for build commands and a complete browser adapter.
+WebAssembly bindings for Dopesheet's single-view authoring workspace. The crate uses `wasm-bindgen` and `js-sys` and leaves rendering to the host. See the [Canvas2D studio playground](../../examples/web-playground/) for build commands and a complete browser adapter, and [`docs/HOST_INTEGRATION.md`](../../docs/HOST_INTEGRATION.md) for retained rendering and clock-sync best practices.
 
 The default features are `nle` (nonlinear editing), `binary` (archive I/O) and `demo` (the sample scene). Each is optional. Use `new WasmStudio(width, height)` for an empty workspace with any feature set.
 

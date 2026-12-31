@@ -2,6 +2,8 @@
 
 A renderer adapter for the headless `dopesheet` timeline engine using egui 0.38. It runs on
 Rust 1.95 or later and works with any egui backend, including a headless `Context::run_ui` loop.
+See [`docs/HOST_INTEGRATION.md`](../../docs/HOST_INTEGRATION.md) for single-stack external Undo,
+host-clock playback, and GPU curve integration playbooks.
 
 ## Single view
 

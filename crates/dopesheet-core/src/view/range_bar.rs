@@ -4,6 +4,7 @@
 
 use crate::{CoreError, Result, TickReal, TimeBounds};
 
+/// Hit-test region along a [`RangeBarGeometry`] track.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RangeBarHit {
     LeftHandle,
@@ -13,6 +14,7 @@ pub enum RangeBarHit {
     After,
 }
 
+/// Pixel-space layout parameters for projecting a [`TimeRangeBar`] or [`ValueRangeBar`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RangeBarConfig {
     pub track_px: f32,
@@ -33,6 +35,7 @@ impl RangeBarConfig {
     }
 }
 
+/// Projected pixel intervals for a range-bar thumb and its draggable hit regions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RangeBarGeometry {
     pub thumb_start_px: f32,
@@ -175,6 +178,7 @@ fn scale_span(span: u128, pixels: f64, track: f64) -> u128 {
     (half_units >> 1) + (half_units & 1)
 }
 
+/// Captured horizontal range-bar drag state anchored to its initial domain and pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeRangeDrag {
     initial_domain: TimeBounds,
@@ -182,6 +186,7 @@ pub struct TimeRangeDrag {
     pointer: PointerDrag,
 }
 
+/// Stateless horizontal time range-bar projector and Q64.64 drag solver.
 #[derive(Debug)]
 pub struct TimeRangeBar;
 
@@ -261,6 +266,7 @@ impl TimeRangeBar {
     }
 }
 
+/// Captured vertical Graph Editor value range-bar drag state anchored to its initial domain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ValueRangeDrag {
     initial_domain: [f64; 2],
@@ -268,6 +274,7 @@ pub struct ValueRangeDrag {
     pointer: PointerDrag,
 }
 
+/// Stateless vertical Graph Editor value range-bar projector and drag solver.
 #[derive(Debug)]
 pub struct ValueRangeBar;
 

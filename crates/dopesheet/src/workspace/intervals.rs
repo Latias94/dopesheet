@@ -43,6 +43,7 @@ impl<'a> IntoIterator for &'a PlaybackIntervals {
 }
 
 impl PlaybackIntervals {
+    /// Clear all recorded intervals while preserving any overflow heap capacity.
     pub fn clear(&mut self) {
         self.used = 0;
         self.overflow.clear();
@@ -114,18 +115,26 @@ impl<'a> IntoIterator for &'a mut PlaybackIntervals {
     }
 }
 
+/// Identifier for a shared playback clock group on [`crate::MultiViewHost`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ClockGroupId(pub u64);
 
+/// Explicit clock ownership for a pane on [`crate::MultiViewHost`], independent of
+/// [`crate::PaneLinkPolicy`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClockBinding {
+    /// Driven by the host's primary shared playback clock.
     #[default]
     Shared,
+    /// Driven by a private clock owned solely by this pane.
     Independent,
+    /// Driven by an explicit shared clock group identified by [`ClockGroupId`].
     Group(ClockGroupId),
+    /// Driven externally by the host; skipped by [`crate::MultiViewHost::step_playback`].
     External,
 }
 
+/// One pane's traversal emitted by [`crate::MultiViewHost::step_playback_into`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanePlaybackInterval {
     pub session_id: crate::SessionId,

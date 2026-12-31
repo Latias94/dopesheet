@@ -312,6 +312,7 @@ pub struct DensitySpan {
     pub normalized_density: f32,
 }
 
+/// Object currently under the pointer, stored separately in [`InteractionSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoverTarget {
     Key {
@@ -357,6 +358,7 @@ impl HoverTarget {
         }
     }
 }
+/// Selection coverage for one group summary diamond in [`TimelineViewSnapshot::summary_keys`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SummarySelection {
     pub summary_index: u32,
@@ -428,6 +430,11 @@ impl InteractionSnapshot {
         u32::try_from(index).is_ok_and(|i| self.selected_graph_keys.binary_search(&i).is_ok())
     }
 }
+/// Bitflags describing the topology of one [`VisibleCurveSegment`] endpoint.
+///
+/// GPU SDF curve renderers can inspect [`Self::AUTHORED_KNOT`], [`Self::is_internal_split`],
+/// and [`Self::is_clipped`] to draw round caps only on true authored endpoints without
+/// double-alpha seams at internal inflection or monotonic splits.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentEndpointFlags(pub u8);
@@ -458,6 +465,7 @@ impl SegmentEndpointFlags {
         self.0 & other.0 != 0
     }
 }
+/// Bitflags describing how a [`VisibleCurveSegment`] was synthesized during projection.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentOriginFlags(pub u8);
@@ -492,6 +500,7 @@ impl SegmentEndpointFlags {
         self.intersects(Self::CLIPPED_X | Self::CLIPPED_Y)
     }
 }
+/// Start and end topology flags packed into every [`VisibleCurveSegment`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentEndpoints {
     pub start: SegmentEndpointFlags,
@@ -562,12 +571,14 @@ pub struct VisibleM4Strip {
     pub point_len: usize,
 }
 
+/// Which Bézier handle of a graph key is referenced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TangentSide {
     Incoming,
     Outgoing,
 }
 
+/// Projected Bézier tangent handle stored in [`InteractionSnapshot::tangent_handles`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleTangentHandle {
     pub track_id: TrackId,

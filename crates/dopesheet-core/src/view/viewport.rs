@@ -278,13 +278,17 @@ impl TimeAxis {
     }
 }
 
+/// Representation emitted for dense scalar curves exceeding [`super::DENSE_SPANS_PER_PX`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum DenseCurveOutput {
+    /// Octave-locked chronological 4-point-per-column M4 strips (`m4_strips` / `m4_points`).
     #[default]
     Polyline,
+    /// Pre-merged 16 B column extrema (`m4_spans`) aligned to integer screen columns for GPU fills.
     Envelope,
+    /// Emit both chronological strips and merged column spans.
     Both,
 }
 

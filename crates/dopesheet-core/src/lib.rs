@@ -16,6 +16,9 @@
 //! - `serde`: Validated `Serialize` / `Deserialize` DTO adapters preserving sparse generation
 //!   high-water marks.
 //!
+//! For end-to-end engine, GPU renderer, WebAssembly, and C99 integration patterns, see the
+//! [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md).
+//!
 //! # Quick Start (`eval` profile)
 //!
 //! ```
@@ -55,6 +58,74 @@
 //!     )
 //!     .unwrap();
 //! assert!((out[0] - 5.0).abs() < 1e-12);
+//! ```
+//!
+//! # Retained Projection & Skinless Range Bars (`edit` profile)
+//!
+//! Under `edit`, `TimelineViewSnapshot` isolates static geometry (`LayerRevisions::static_content`)
+//! from interactive state (`InteractionSnapshot` / `LayerRevisions::interaction`), attaches
+//! 16-bit `SegmentEndpoints` and 8-bit `SegmentOriginFlags` inside every 48 B `VisibleCurveSegment`,
+//! supports GPU-ready 16 B `VisibleM4Span` output via `DenseCurveOutput::Envelope`, and provides
+//! toolkit-free `TimeRangeBar` / `ValueRangeBar` geometry.
+//!
+//! ```
+//! # #[cfg(feature = "edit")]
+//! # fn example() -> dopesheet_core::Result<()> {
+//! use dopesheet_core::curve::{Interpolation, KeyTangent};
+//! use dopesheet_core::interaction::TimelineSession;
+//! use dopesheet_core::model::{CurveKey, CurveTrack, TimelineDoc, TrackKind};
+//! use dopesheet_core::view::{
+//!     TimelineViewSnapshot, ViewMode, Viewport2D, YAxisMode, update_view_snapshot_detailed,
+//! };
+//! use dopesheet_core::{
+//!     DenseCurveOutput, DocId, FLICKS_PER_SECOND, RangeBarConfig, SegmentEndpointFlags, SessionId,
+//!     Tick, TickReal, TimeBounds, TimeRangeBar, VisibleCurveSegment,
+//! };
+//!
+//! let mut doc = TimelineDoc::new(DocId(1));
+//! let mut curve = CurveTrack::default();
+//! curve.insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))?;
+//! curve.insert_key(CurveKey::new(
+//!     Tick(FLICKS_PER_SECOND),
+//!     1.0,
+//!     KeyTangent {
+//!         interpolation: Interpolation::CubicBezier,
+//!         ..KeyTangent::default()
+//!     },
+//! ))?;
+//! doc.add_track(None, TrackKind::Curve(curve))?;
+//!
+//! let mut viewport = Viewport2D::default();
+//! viewport.mode = ViewMode::GraphEditor {
+//!     y_mode: YAxisMode::Raw,
+//! };
+//! viewport.dense_curve_output = DenseCurveOutput::Envelope;
+//! let session = TimelineSession::new(SessionId(1), viewport);
+//! let mut snapshot = TimelineViewSnapshot::default();
+//!
+//! let update = update_view_snapshot_detailed(&mut doc, &session, &mut snapshot)?;
+//! assert!(update.layers.curves);
+//! assert!(snapshot.layer_revisions.static_content > 0);
+//! assert!(snapshot.curve_segments.iter().any(|seg| matches!(
+//!     seg,
+//!     VisibleCurveSegment::CubicBezier { endpoints, .. }
+//!         if endpoints.start.contains(SegmentEndpointFlags::AUTHORED_KNOT)
+//! )));
+//!
+//! // Compute a skinless horizontal range bar from O(tracks) content bounds.
+//! let window = TimeBounds::new(viewport.time_min, viewport.time_max()?);
+//! let domain = doc.content_bounds().map_or(window, |b| b.union(window));
+//! let cfg = RangeBarConfig {
+//!     track_px: 640.0,
+//!     min_thumb_px: 20.0,
+//!     handle_hit_px: 6.0,
+//! };
+//! let geom = TimeRangeBar::project(domain, window, cfg)?;
+//! assert!(geom.thumb_end_px > geom.thumb_start_px);
+//! # Ok(())
+//! # }
+//! # #[cfg(feature = "edit")]
+//! # example().unwrap();
 //! ```
 
 #![no_std]

@@ -14,4 +14,6 @@ Zero-allocation, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` headless nonl
 
 All runtime and authoring profiles build cleanly for `wasm32-unknown-unknown` with MSRV Rust `1.88`.
 
-See the [repository README](https://github.com/Latias94/dopesheet) for architecture overview, examples, and benchmark/stress reports.
+Key `v0.6.0` primitives include `InteractionSnapshot` static-vs-interactive layering (`0 B` hover/selection without touching `static_content` or `storage`), 48 B `VisibleCurveSegment` with 16-bit `SegmentEndpoints` + 8-bit `SegmentOriginFlags`, 16 B `VisibleM4Span` direct column envelopes (`DenseCurveOutput::Envelope`), 3-tier Y-axis viewport culling, skinless `TimeRangeBar` / `ValueRangeBar`, opaque sparse `TimelineUndoRecord`, monotonic `TransportRevisions` / `SeekCause`, and `CurveProcessingWorkspace` (`0 B` `_into` curve filters).
+
+See the [Host Integration Best Practices Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) and [repository README](https://github.com/Latias94/dopesheet) for architecture overview, recipes, and benchmark reports.

@@ -31,12 +31,17 @@ impl LoopMode {
 /// including reverse traversal and whole laps, leave all four counters unchanged.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransportRevisions {
+    /// Increments on every explicit seek, scrub, jump, or stop (even to the same tick).
     pub seek: u64,
+    /// Increments when [`PlayState`] or playback speed changes.
     pub state: u64,
+    /// Increments when [`LoopMode`] changes.
     pub loop_range: u64,
+    /// Increments when playback is reset for a document reload.
     pub reset: u64,
 }
 
+/// Reason recorded alongside the latest explicit [`TransportRevisions::seek`] bump.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SeekCause {
     Scrub,

@@ -1,7 +1,32 @@
-//! Browser bindings for a Dopesheet workspace and its renderer-independent snapshot.
+//! Browser bindings for a Dopesheet workspace and its renderer-independent Schema 3 snapshot.
 //!
-//! Snapshot extractors copy into caller-owned typed arrays. Lengths and strides
-//! are measured in elements. See the crate README for the record layouts.
+//! # Optional Cargo Features
+//!
+//! - `nle` *(default)*: Enables clip planning, drag gestures, and `LiveReflow`.
+//! - `binary` *(default)*: Enables `.dsbin` v2/v1 import and export (`load_dsbin`, `export_dsbin`).
+//! - `demo` *(default)*: Enables the built-in studio showcase scene (`WasmStudio::new_studio_demo`).
+//!
+//! Curve-only browser editors can disable all default features (`default-features = false`) and
+//! construct an empty workspace via `new WasmStudio(width, height)`.
+//!
+//! # Schema 3 Retained Contract
+//!
+//! [`SCHEMA_VERSION`] is `3` (54 typed-array buffers `0..=53`):
+//! - Static geometry buffers (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`) are decoupled from
+//!   dynamic interaction buffers (`16..=17`, `41..=50`, `53 = selected_dense_graph_keys`) so hover
+//!   and selection changes never invalidate cached static layers.
+//! - `dirty_ranges` (buffer `52`) emits 4-word sub-range patches
+//!   `[buffer_id, first_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, while pure
+//!   playback emits zero patches.
+//! - `curve_data` word 3 packs `SegmentEndpointFlags` (`bits 0..8` start, `8..16` end) and
+//!   `SegmentOriginFlags` (`16..24`).
+//! - `playhead_seek_revision()` and `transport_revisions()` distinguish explicit seeks from
+//!   normal playback steps so `requestAnimationFrame` loops never jump on seek-while-playing.
+//!
+//! Snapshot extractors copy into caller-owned typed arrays (lengths and strides are in elements).
+//! See the crate `README.md` for full buffer layouts and the
+//! [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md)
+//! for browser integration recipes.
 
 #![forbid(unsafe_code)]
 

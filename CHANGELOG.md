@@ -7,30 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.0] - 2026-12-31
 
-Dopesheet 0.6 unlocks single-stack external engine Undo integration and host-gated commits, splits interactive hover/selection/tangent controls out of static snapshot geometry for zero-rebuild GPU curve editors, adds 48 B curve endpoint topology flags, direct M4 column envelope spans, 3-tier Y-axis viewport culling, skinless `TimeRangeBar`/`ValueRangeBar` geometry, explicit transport seek revisions, and optional `nle` feature slimming with WASM Schema 3 partial dirty ranges.
+Dopesheet 0.6 makes single-stack engine Undo and host-gated commits first-class, separates interactive hover/selection/tangent controls from static snapshot geometry for zero-rebuild GPU curve editors, adds 48 B curve endpoint topology flags, direct M4 column envelope spans, 3-tier Y-axis viewport culling, skinless `TimeRangeBar`/`ValueRangeBar` geometry, explicit transport seek revisions, and optional `nle` feature slimming with WASM Schema 3 partial dirty ranges. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) for end-to-end engine, GPU, WASM, and C99 integration patterns.
 
 ### Highlights
 
-- **Host-controlled commits & first-class external Undo**: `MultiViewHost` and `DopesheetWorkspace` add orthogonal `CommitPolicy` (`Immediate` / `External`), `HistoryPolicy` (`Internal` / `External`), synchronous `dispatch_input_with_gate`, and opaque sparse `TimelineUndoRecord` values that embed directly into an external engine Undo stack and replay incrementally through `PublicationLog` without full projection rebuilds.
-- **True static vs. interactive snapshot layering**: Hover, selection, dense active keys, and tangent handles now live in `TimelineViewSnapshot::interaction` (`InteractionSnapshot`) with independent `interaction` / `selection` / `hover` / `controls` / `control_storage` revisions; hovering across 10k curves allocates `0 B` and leaves `static_content` and `storage` untouched.
-- **GPU curve rendering primitives & 3-tier Y-axis culling**: `VisibleCurveSegment` packs 16-bit `SegmentEndpoints` and 8-bit `SegmentOriginFlags` across all four variants while staying `48 B` on x64 and wasm32; `DenseCurveOutput::Envelope` emits merged 16 B column `VisibleM4Span`s directly without extremum X-bisection; 3-tier Y-axis culling skips off-screen tracks, envelope subtrees, and span hulls while preserving independent modifier control vs. evaluated curve visibility.
-- **Transport seek revisions, `ClockBinding`, & skinless range bars**: Encapsulated `PlaybackController` tracks monotonic `TransportRevisions` (`seek`, `state`, `loop_range`, `reset`) and `SeekCause` across `Shared`/`Independent`/`Group`/`External` clocks decoupled from `PaneLinkPolicy`, alongside `TimeBounds`, `WorkRange`, `JumpPrevMarker`/`JumpNextMarker`, and pure-geometry `TimeRangeBar`/`ValueRangeBar`.
-- **Optional `nle` feature slimming & WASM Schema 3**: Disabling the default-on `nle` feature sheds the NLE planning/reflow solver while keeping `ClipTrack`, `sample_clips`, and `.dsbin` v2 lossless (`-291 KB` / `-12.6%` wasm32 core code section; `-547 KB` / `-16.3%` raw release `dopesheet-wasm` `--no-default-features`), and `dopesheet-wasm` Schema 3 upgrades `dirty_ranges` to true 4-word sub-range patches across 54 separated buffers.
+- **Single-stack external engine Undo & host-gated commits**: Hosts can inspect, approve, or atomically roll back every persistent timeline mutation across linked panes and embed sparse `TimelineUndoRecord` values into their own Undo stack without full snapshot rebuilds.
+- **Zero-rebuild static vs. interactive snapshot layering**: Hovering or changing selection (without `selected_only`) now updates only `TimelineViewSnapshot::interaction` at `0 B` while leaving static geometry buffers, `static_content`, and `storage` untouched.
+- **GPU SDF curve endpoints, direct M4 column envelopes & 3-tier Y-axis culling**: Every curve segment carries 16-bit `SegmentEndpoints` and 8-bit `SegmentOriginFlags` within the existing `48 B` layout, `DenseCurveOutput::Envelope` emits pre-merged `16 B` `VisibleM4Span`s directly without X-bisection, and 3-tier Y-axis culling skips off-screen curves while keeping modifier control vs. evaluated curve visibility independent.
+- **Explicit seek revisions, decoupled clocks & skinless range bars**: Monotonic `TransportRevisions` eliminate RAF/game-loop seek-while-playing frame jumps, `ClockBinding` decouples playback clocks from `PaneLinkPolicy`, and `TimeRangeBar` / `ValueRangeBar` provide toolkit-free range-slider geometry.
+- **Optional `nle` slimming & WASM Schema 3 partial patches**: Curve-only builds can disable the default-on `nle` solver (`-12.6%` wasm32 core code section; `-16.3%` / `-547 KB` raw release `dopesheet-wasm --no-default-features`) while preserving 100% lossless `.dsbin` v2 archives, and WASM Schema 3 upgrades `dirty_ranges` to true 4-word sub-range patches across 54 separated buffers.
 
 ### Breaking Changes & Migration
 
-- **Uniform controlled vs. policy-routed input**: `DopesheetWorkspace::handle_input` is now controlled (matching `MultiViewHost::handle_input` and `TimelineEditor::handle_input`) and never auto-publishes; use `dispatch_input` (or `dispatch_input_with_gate`) for policy-routed publishing. Removed redundant `handle_input_controlled` and `dispatch_input_controlled` aliases.
+- **Uniform controlled vs. policy-routed input**: `DopesheetWorkspace::handle_input` is now controlled (matching `MultiViewHost::handle_input` and `TimelineEditor::handle_input`) and never auto-publishes; use `dispatch_input` or `dispatch_input_with_gate` for policy-routed publishing, and remove calls to the deleted `handle_input_controlled` / `dispatch_input_controlled` aliases.
+
+```rust
+// Before (0.5): DopesheetWorkspace::handle_input auto-published
+let outcome = workspace.handle_input(input)?;
+
+// After (0.6): handle_input is always controlled; dispatch_input follows CommitPolicy
+let outcome = workspace.dispatch_input(input)?;
+// Or gate synchronously with host validation:
+let (outcome, published) = workspace.dispatch_input_with_gate(input, |tx| decision(tx))?;
+```
+
 - **Static primitives split from `InteractionSnapshot`**: Removed embedded `selected` / `hovered` fields from `VisibleTrackRow`, `VisibleKeyMarker`, `VisibleCurveSegment`, `VisibleGraphKey`, `VisibleClip`, and `VisibleMarker`, and removed `all_selected` / `any_selected` from `SummaryKeyMarker`. Read selection, hover (`HoverTarget`), `dense_graph_keys`, `selected_dense_graph_keys`, and `tangent_handles` from `snapshot.interaction` (`InteractionSnapshot`). `UpdatedLayers` and `LayerRevisions` add `selection`, `hover`, `controls`, `interaction`, and `control_storage`.
+
+```rust
+// Before (0.5): selection lived on every static segment and key
+for seg in &snapshot.curve_segments {
+    let selected = matches!(seg, VisibleCurveSegment::CubicBezier { selected: true, .. });
+}
+
+// After (0.6): static geometry is immutable; query snapshot.interaction
+for (idx, seg) in snapshot.curve_segments.iter().enumerate() {
+    let selected = snapshot.interaction.is_curve_segment_selected(idx);
+}
+```
+
 - **`VisibleCurveSegment` endpoint metadata & `Viewport2D::dense_curve_output`**: All four `VisibleCurveSegment` variants add `endpoints: SegmentEndpoints` and `origin: SegmentOriginFlags` (maintaining `size_of::<VisibleCurveSegment>() == 48`), and `Viewport2D` adds `dense_curve_output: DenseCurveOutput` (default `Polyline`).
 - **Encapsulated `PlaybackController` & decoupled `ClockBinding`**: Direct field writes on `PlaybackController` and `TimelineSession::playback` are replaced with getters (`playhead()`, `state()`, `speed()`, `loop_mode()`, `revisions()`, `last_seek_cause()`) and tracked mutators (`seek`, `seek_with_cause`, `set_speed`, `set_loop_range`, `stop_at`, `adopt_state_preserving_revisions`, `reset_for_reload`). Linking panes with `PaneLinkPolicy` no longer changes clock ownership; configure clocks explicitly via `MultiViewHost::set_clock_binding`.
+
+```rust
+// Before (0.5): direct field read/write
+let t = session.playback.playhead;
+session.playback.speed = 2.0;
+
+// After (0.6): tracked getters and mutators
+let t = session.playback().playhead();
+session.playback_mut().set_speed(2.0);
+let seek_rev = session.playhead_seek_revision();
+```
+
 - **Removed `EvalPolicy::legacy_v03_*` presets**: Removed `legacy_v03_curve`, `legacy_v03_layer`, `legacy_v03_rotation`, and `legacy_v03_group`. `CompiledCurveBatch`, `CompiledQuatBatch`, `CompiledGroupBatch`, `evaluate_layers_batch`, `ShardedCurveBatch`, `ShardedQuatBatch`, and `dopesheet-ffi` batches now uniformly default to `EvalPolicy::playback()`; pass explicit `EvalPolicy` via `*_with_policy` constructors when custom mute/lock/solo rules are needed.
 - **Optional `nle` feature**: `default` features in `dopesheet-core` and `dopesheet` are now `["edit", "nle", "std"]`; `edit` no longer enables `nle` automatically, and `otio` depends on `nle`.
 - **WASM Schema 3**: `dopesheet-wasm` bumped `SCHEMA_VERSION` from `2` to `3` (54 buffers `0..=53`, separating static buffers from `selection`/`hover`/`controls` buffers, packing `SegmentEndpoints` and `SegmentOriginFlags` into `curve_data` word 3, adding `m4_spans`, persistent `curve_ranges`, and 4-word partial `dirty_ranges` `[buffer_id, offset, patch_len, new_total_len]`). `dopesheet-wasm` now exposes default-on `nle`, `binary`, and `demo` Cargo features.
 
+```js
+// Before (0.5, Schema 2): 3-word whole-buffer dirty_ranges
+// [bufferId, start, len]
+
+// After (0.6, Schema 3): 4-word true sub-range patches
+for (let i = 0; i < patchLen; i += 4) {
+  const [bufId, offset, len, newTotalLen] = [
+    patches[i], patches[i + 1], patches[i + 2], patches[i + 3],
+  ];
+  // Resize JS buffer to newTotalLen, then copy_range_into(bufId, offset, len, dst.subarray(offset, offset + len))
+}
+```
+
 ### Added
 
 - **Core & Workspace — Host-controlled transactions & external Undo**: Added `PreparedEdit::{delta, publication_stamp, preview_stamp}`, opaque move-only `TimelineUndoRecord` (`replay`, `try_replay`, `check_replay`, `can_coalesce_with`, `coalesce`, `estimated_bytes`), `HistoryStack::{jump_to_into, jump_to_stamped_into}`, `encode_doc_v1_compatible_into`, `CommitPolicy`, `HistoryPolicy`, `CommitDecision`, `PendingTransaction`, `PublishedTransaction`, `MultiViewHost::{pending_transaction, accept_pending, reject_pending, dispatch_input_with_gate, execute_command_with_gate, execute_outliner_command_with_gate, apply_external_delta, replay_undo, try_replay_undo, check_replay_undo, take_last_undo_record}`, and `SnapshotUpdate<'_>` (`update_snapshot_detailed`).
-- **Core & Workspace — Transport, clocks, bounds & range bars**: Added `TransportRevisions`, `SeekCause`, `EvalInterval::{is_seek, direction, wrap_count, normalized_destination}`, `TimelineCommand::{JumpPrevMarker, JumpNextMarker}`, `ClockGroupId`, `ClockBinding`, `PanePlaybackInterval`, `MultiViewHost::step_playback_into`, complete reusable `PlaybackIntervals` (`clear`, `len`, `is_empty`, `capacity`, `reserve`, `with_capacity`, `Extend`, `FromIterator`, `IntoIterator`), O(tracks) `TimelineDoc::content_bounds`, `TimeBounds`, `BoundsScope`, `WorkRange`, and pure-geometry `TimeRangeBar` / `ValueRangeBar` (`RangeBarConfig`, `RangeBarGeometry`, `RangeBarHit`, `TimeRangeDrag`, `ValueRangeDrag`).
+- **Core & Workspace — Transport, clocks, bounds & range bars**: Added `TransportRevisions`, `SeekCause`, `EvalInterval::{is_seek, direction, wrap_count, normalized_destination}`, `TimelineCommand::{JumpPrevMarker, JumpNextMarker}`, `ClockGroupId`, `ClockBinding`, `PanePlaybackInterval`, `MultiViewHost::step_playback_into`, complete reusable `PlaybackIntervals` (`clear`, `len`, `is_empty`, `capacity`, `reserve`, `with_capacity`, `Extend`, `FromIterator`, `IntoIterator`), O(tracks) `TimelineDoc::content_bounds`, `TimeBounds`, `BoundsScope`, session `work_range` / `set_work_range`, and pure-geometry `TimeRangeBar` / `ValueRangeBar` (`RangeBarConfig`, `RangeBarGeometry`, `RangeBarHit`, `TimeRangeDrag`, `ValueRangeDrag`).
 - **Core — Layered projection, GPU curve metadata, M4 envelopes & zero-alloc authoring**: Added `HoverTarget` (covering `Key`, `TangentHandle` side, `ClipBody`, `ClipEdge`, `Marker`, and `Row`), `InteractionSnapshot`, `SummarySelection`, `SegmentEndpointFlags`, `SegmentEndpoints`, `SegmentOriginFlags`, `DenseCurveOutput::{Polyline, Envelope, Both}`, 16 B `VisibleM4Span`, `CurveEnvelopeTree::cached_full_bounds`, 3-tier Y-axis viewport culling, `CurveProcessingWorkspace` (`*_curve_into` zero-alloc curve processors), `TimelineSession::curve_selection_into`, and `ShardedQuatBatch::{compile_with_policy, compile_into_with_policy}`.
 - **Desktop UI (`dopesheet-egui`, `dopesheet-imgui`)**: Added `PlaybackDrive::{Widget, Host}` for host-driven clocks, reusable `TimelineWidgetOutput::clear()` with `show_into` / `show_pane_into` preserving `PlaybackIntervals` overflow capacity at `0 B`, `DenseCurveOutput::Envelope` rendering, `CommitPolicy::External` / `HistoryPolicy::External` pending-transaction awareness, and batched `egui::Mesh` rendering for keyframe diamonds, polylines, and M4 envelopes.
 - **WebAssembly & Playground (`dopesheet-wasm`, `examples/web-playground/`)**: Upgraded to Schema 3 with true partial sub-range `dirty_ranges`, persistent `curve_ranges`, `m4_spans`, `set_dense_curve_output`, `playhead_seek_revision`, `transport_revisions`, `time_bounds`, `set_work_range`, `time_range_bar` / `apply_time_range_drag`, `JumpPrevMarker` / `JumpNextMarker`, slim `--no-default-features` support, and upgraded `wasm-bindgen` to `0.2.132` (`js-sys` `0.3.109`).
@@ -41,7 +90,7 @@ Dopesheet 0.6 unlocks single-stack external engine Undo integration and host-gat
 
 ### Fixed
 
-- **Core & Workspace**: Fixed reversed `Extrapolation::PingPong` spans omitting dual-value vertical jump connectors, stopped modifier-only edits from invalidating raw authored `CurveEnvelopeTree` caches, returned exact `0.0` / `width_px` in `TimeAxis::tick_to_x` for exact viewport boundary ticks, stopped `apply_*_field_edit` from requiring `EditCapabilities::HISTORY` (restoring `review_markers_only()` and external-history property edits), fixed `EditPolicy::from_capabilities` classifying `HISTORY`/`CLIPBOARD`-only sets as editable, and unified `Stop` target resolution (`WorkRange -> Loop -> Filtered -> 0`) across native and WASM.
+- **Core & Workspace**: Fixed reversed `Extrapolation::PingPong` spans omitting dual-value vertical jump connectors, stopped modifier-only edits from invalidating raw authored `CurveEnvelopeTree` caches, returned exact `0.0` / `width_px` in `TimeAxis::tick_to_x` for exact viewport boundary ticks, stopped `apply_*_field_edit` from requiring `EditCapabilities::HISTORY` (restoring `review_markers_only()` and external-history property edits), fixed `EditPolicy::from_capabilities` classifying `HISTORY`/`CLIPBOARD`-only sets as editable, and unified `Stop` target resolution (`work_range -> loop_range -> filtered content -> 0`) across native and WASM.
 - **Desktop UI**: Eliminated per-keyframe diamond and per-polyline `Vec` allocations in `dopesheet-egui` via batched `egui::Mesh` rendering while preserving exact snapshot z-order across `CubicBezierShape` flushes.
 
 Full diff: https://github.com/Latias94/dopesheet/compare/v0.5.0...v0.6.0

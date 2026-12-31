@@ -1,9 +1,16 @@
 //! C99 boundary for Dopesheet documents, `.dsbin` archives, and compiled evaluation.
 //!
+//! Compare [`ds_abi_version`] against [`DS_ABI_VERSION`] (`1`) before using a loaded library.
+//! Both single-threaded batches ([`DsCurveBatch`], [`DsQuatBatch`]) and immutable multi-threaded
+//! playback plans ([`DsCurvePlan`], [`DsQuatPlan`], [`DsGroupPlan`] paired with one exclusive
+//! [`DsPlaybackScratch`] per worker thread) share the same `EvalPolicy::playback()` semantics by
+//! default (`DS_EVAL_PLAYBACK`), with explicit plan flags available to override mute/lock/solo.
+//!
 //! The public contract for pointers, buffer lengths, and synchronization lives in
-//! [`dopesheet.h`](https://github.com/Latias94/dopesheet/blob/main/crates/dopesheet-ffi/include/dopesheet.h).
-//! The safety requirements below apply to non-null pointers. Null arguments
-//! follow the documented input and error rules.
+//! [`dopesheet.h`](https://github.com/Latias94/dopesheet/blob/main/crates/dopesheet-ffi/include/dopesheet.h)
+//! and the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md).
+//! The safety requirements below apply to non-null pointers. Null arguments follow the documented
+//! input and error rules.
 
 mod error;
 mod plan;
