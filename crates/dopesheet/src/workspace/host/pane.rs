@@ -9,6 +9,8 @@ pub struct TimelinePaneView {
     pub(super) session: TimelineSession,
     pub(super) snapshot: TimelineViewSnapshot,
     pub(super) consumed_publish_rev: u64,
+    pub(super) observed_clock: crate::TransportRevisions,
+    pub(super) observed_local: crate::TransportRevisions,
     pub(super) clock: crate::ClockBinding,
     pub(super) links: Option<(LinkGroupId, PaneLinkPolicy)>,
     pub(super) last_link: Option<(SessionId, u64)>,

@@ -533,7 +533,6 @@ impl PreviewCurveTrack {
             .order
             .chunk_by(|&a, &b| self.staged[a].tick == self.staged[b].tick)
         {
-            self.projected.has_collisions |= group.len() > 1;
             let (survivor, key) = project_group(&self.keys, &self.staged, group, policy);
             // Compare Begin adjacency in survivor order. Delay each mark until
             // both neighbors are known so the scratch holds at most N indices.
@@ -869,17 +868,14 @@ impl PreviewWorkspace {
     }
 
     pub(crate) fn track_index(&self, id: TrackId) -> Option<usize> {
-        if !self.mirror_slots.is_empty() {
-            let index = *self.mirror_slots.get(&id)?;
-            return (index < self.active_tracks().len()).then_some(index);
-        }
-        self.active_tracks()
-            .iter()
-            .position(|preview| preview.track == Some(id))
+        let index = *self.mirror_slots.get(&id)?;
+        (index < self.active_tracks().len()).then_some(index)
     }
 
     fn select_mirrors(&mut self, targets: &[(TrackId, Vec<KeyId>)], required: usize) {
-        if self.mirror_slots.is_empty() {
+        // Full leases index scratch tracks but do not retain budgeted local mirrors.
+        if self.mirror_bytes == 0 {
+            self.mirror_slots.clear();
             self.tracks.clear();
         }
         for (slot, (track, _)) in targets.iter().enumerate() {
@@ -1212,14 +1208,15 @@ impl TimelineDoc {
         if self.preview.active.is_some() {
             return Err(CoreError::LeaseAlreadyActive);
         }
-        let mut seen = BTreeSet::new();
-        for &track in tracks {
-            if !seen.insert(track) {
+        let mut slots = BTreeMap::new();
+        for (index, &track) in tracks.iter().enumerate() {
+            if slots.insert(track, index).is_some() {
                 return Err(CoreError::EditRejected("duplicate preview track"));
             }
         }
         let seq = self.next_preview_seq()?;
         self.prewarm_preview(tracks)?;
+        self.preview.mirror_slots = slots;
         for (i, &track) in tracks.iter().enumerate() {
             let Some(TrackKind::Curve(curve)) = self.tracks.get(track).map(super::TrackEntry::kind)
             else {
@@ -1907,4 +1904,115 @@ fn mirror_budget(keys: usize, auto: bool) -> usize {
         + 64
         + if auto { size_of::<CurveKey>() + 256 } else { 0 };
     2048usize.saturating_add(keys.saturating_mul(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocId;
+    use alloc::vec;
+
+    fn add_curve(doc: &mut TimelineDoc) -> (TrackId, KeyId) {
+        let mut curve = CurveTrack::default();
+        let [id, ..] = [0, 10, 20].map(|t| {
+            curve
+                .insert_key(CurveKey::new(Tick(t), t as f64, KeyTangent::default()))
+                .unwrap()
+        });
+        (doc.add_track(None, TrackKind::Curve(curve)).unwrap(), id)
+    }
+
+    #[test]
+    fn failed_second_track_does_not_publish_first_collision() {
+        let mut doc = TimelineDoc::new(DocId(920));
+        let [(a, x), (b, y)] = core::array::from_fn(|_| add_curve(&mut doc));
+        let lease = doc
+            .begin_local_lease(
+                SessionId(1),
+                &[(a, vec![x]), (b, vec![y])],
+                LocalEditIntent {
+                    recalculate_tangents: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let stamp = doc.active_preview_stamp();
+        let collide = |k: PreviewKey| CurveKey {
+            tick: Tick(10),
+            ..k.begin
+        };
+        assert!(
+            doc.update_local_lease(lease, |t, k| if t == a {
+                Ok(collide(k))
+            } else {
+                Err(CoreError::ArithmeticOverflow)
+            })
+            .is_err()
+        );
+        assert_eq!(doc.active_preview_stamp(), stamp);
+        assert!(!doc.preview.tracks[0].projected.has_collisions());
+        doc.update_local_lease(lease, |t, k| Ok(if t == a { collide(k) } else { k.begin }))
+            .unwrap();
+        assert!(doc.preview.tracks[0].projected.has_collisions());
+    }
+
+    #[test]
+    fn full_and_breakdown_leases_index_every_preview_source() {
+        use crate::eval::{
+            BlendMode, CompiledCurvePlan, CurveEvalRequest, EvalReadView, PlaybackParams,
+            PlaybackScratch,
+        };
+        let mut doc = TimelineDoc::new(DocId(921));
+        let mut ids = (0..128).map(|_| add_curve(&mut doc)).collect::<Vec<_>>();
+        ids.reverse();
+        let tracks = ids.iter().map(|p| p.0).collect::<Vec<_>>();
+        let requests = tracks
+            .iter()
+            .enumerate()
+            .map(|(slot, &track)| CurveEvalRequest {
+                track,
+                slot,
+                weight: 1.,
+                blend: BlendMode::Override,
+            })
+            .collect::<Vec<_>>();
+        let plan = CompiledCurvePlan::compile(&doc, &requests, 128).unwrap();
+        let mut scratch = PlaybackScratch::new();
+        scratch.prepare(&plan.requirements()).unwrap();
+        for breakdown in [false, true] {
+            let lease = if breakdown {
+                let lease = doc
+                    .begin_breakdown_lease(SessionId(1), &tracks, Tick(10), None)
+                    .unwrap();
+                doc.update_lease_breakdown(lease, 0.25).unwrap();
+                lease
+            } else {
+                doc.begin_lease(SessionId(1), &tracks, KeyCollisionPolicy::Reject)
+                    .unwrap()
+            };
+            for (j, id) in tracks.iter().enumerate() {
+                assert_eq!(doc.preview.mirror_slots.get(id), Some(&j));
+            }
+            let params = PlaybackParams::new(Tick(10).into())
+                .with_view(EvalReadView::from_view(&doc, ReadView::Preview(lease)).unwrap());
+            let mut out = [0.; 128];
+            let alloc = allocation_counter::measure(|| {
+                plan.evaluate(&doc, params, &mut scratch, &[0.; 128], &mut out)
+                    .unwrap();
+            });
+            assert_eq!(alloc.bytes_total, 0);
+            assert_eq!(
+                out.map(f64::to_bits),
+                [if breakdown { 5_f64 } else { 10. }; 128].map(f64::to_bits)
+            );
+            doc.cancel_lease(lease).unwrap();
+        }
+        doc.begin_local_lease(
+            SessionId(1),
+            &[(ids[0].0, vec![ids[0].1])],
+            LocalEditIntent::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.preview.track_index(tracks[1]), None);
+    }
 }

@@ -2099,3 +2099,147 @@ fn unsorted_selection_hit_index_is_reusable_and_track_qualified() {
         );
     }
 }
+
+#[test]
+fn dense_linear_selection_excludes_hover_only_key() {
+    let mut doc = setup(910);
+    let (track, ids) = add_curve(
+        &mut doc,
+        None,
+        core::array::from_fn::<_, 201, _>(|i| key(i as i64, 0.)),
+    );
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.canvas_px.0 = 64.;
+    view.viewport.time_spanned = 200.;
+    view.selection.keys.push((track, ids[150]));
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let y = out.value_axis(&view.viewport).unwrap().value_to_y_f32(0.);
+    view.handle_input(&mut doc, motion((16., y))).unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.graph_keys, []);
+    assert_eq!(out.interaction.tangent_handles, []);
+    assert_eq!(out.interaction.dense_graph_keys.len(), 2);
+    for (j, k) in out.interaction.dense_graph_keys.iter().enumerate() {
+        assert_eq!(
+            out.interaction.is_dense_graph_key_selected(j),
+            k.key_id == ids[150]
+        );
+    }
+}
+
+#[test]
+fn large_selection_hover_damages_only_changed_tracks() {
+    let mut doc = setup(911);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    let mut tracks = Vec::new();
+    for i in 0..10_000 {
+        let mut start = key(
+            80,
+            if i == 0 {
+                1.
+            } else if i == 1 {
+                -1.
+            } else {
+                0.
+            },
+        );
+        start.tangent.interpolation = Interpolation::CubicBezier;
+        start.tangent.out_dt = 20.;
+        let (track, [id, _]) = add_curve(&mut doc, None, [start, key(140, start.value)]);
+        view.selection.keys.push((track, id));
+        tracks.push(track);
+    }
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    assert_eq!(out.interaction.tangent_handles.len(), 10_000);
+    let storage = out.layer_revisions.control_storage;
+    for j in [0, 1, 0, 1] {
+        let point = out.interaction.tangent_handles[j].handle_px.into();
+        view.handle_input(&mut doc, motion(point)).unwrap();
+        let allocation = allocation_counter::measure(|| {
+            let layers = update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+            assert!(layers.controls && layers.hover && !layers.selection && !layers.curves);
+        });
+        assert_eq!(storage, out.layer_revisions.control_storage);
+        assert!(out.interaction.tangent_handles[j].hovered);
+        let damaged = out
+            .damage()
+            .iter()
+            .filter_map(|d| {
+                if let Damage::Handles(t) = d {
+                    Some(*t)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(damaged.contains(&tracks[j]));
+        if j == 1 {
+            assert_eq!(damaged, [tracks[0], tracks[1]]);
+            assert_eq!(allocation.bytes_total, 0);
+        }
+    }
+    assert_reference(&mut doc, &view, &out);
+}
+
+#[test]
+fn sparse_selection_counts_only_matching_summary_ancestors() {
+    let mut doc = setup(912);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let nested = doc.add_track(Some(group), TrackKind::Group).unwrap();
+    let mut view = session(1);
+    view.collapsed_tracks.push(nested);
+    let mut last = None;
+    for _ in 0..10_000 {
+        let (track, [id]) = add_curve(&mut doc, Some(nested), [key(50, 1.)]);
+        last = Some((track, id));
+    }
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    view.selection.keys.extend([last.unwrap(); 2]);
+    let layers = check_projection(&mut doc, &view, &mut out);
+    assert!(layers.selection && !layers.geometry);
+    assert_eq!(out.interaction.summary_selections.len(), 2);
+    for j in 0..2 {
+        let entry = out.interaction.summary_selection(j).unwrap();
+        assert!(entry.any_selected && !entry.all_selected);
+        assert_eq!(out.summary_keys[j].key_count, 10_000);
+    }
+}
+
+#[test]
+fn coincident_handles_pick_same_key_in_reverse_selection_order() {
+    use crate::interaction::{HandleSide, HitTarget, HitTest};
+    let mut doc = setup(913);
+    let mut a = key(80, 0.);
+    a.tangent.interpolation = Interpolation::CubicBezier;
+    a.tangent.out_dt = 30.;
+    let mut b = key(140, 0.);
+    b.tangent.in_dt = -30.;
+    let (track, [left, right]) = add_curve(&mut doc, None, [a, b]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.selection.keys = vec![(track, right), (track, left)];
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let handles = &out.interaction.tangent_handles;
+    assert_eq!(handles[0].handle_px, handles[1].handle_px);
+    let point = handles[0].handle_px.into();
+    let standalone = HitTest::new(&doc, &view.viewport, view.read_view(), view.overlay_input());
+    let expected = HitTarget::TangentHandle {
+        track,
+        key: left,
+        side: HandleSide::Out,
+    };
+    assert_eq!(view.hit_test(&doc, point), expected);
+    assert_eq!(standalone.hit_test(point), expected);
+}

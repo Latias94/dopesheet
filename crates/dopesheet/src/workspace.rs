@@ -237,10 +237,7 @@ impl DopesheetWorkspace {
 
     // Single-view clients may also edit session.playback directly.
     fn parts_mut(&mut self) -> (&mut MultiViewHost, SessionId) {
-        let playback = self.playback();
-        self.host
-            .playback
-            .adopt_state_preserving_revisions(&playback);
+        self.host.mirror_shared_playback(self.id);
         (&mut self.host, self.id)
     }
 
@@ -842,9 +839,7 @@ impl TimelineEditor<'_> {
 
     pub fn set_playback(&mut self, playback: PlaybackController) {
         self.transport(|session| {
-            session
-                .playback_mut()
-                .adopt_state_preserving_revisions(&playback);
+            MultiViewHost::apply_playback_snapshot(session.playback_mut(), &playback);
         });
     }
 
@@ -1141,6 +1136,7 @@ impl TimelineEditor<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod audit;
     mod wave3;
     mod wave4;
     mod wave8;

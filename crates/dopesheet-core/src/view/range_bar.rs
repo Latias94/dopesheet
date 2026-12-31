@@ -185,6 +185,12 @@ pub struct TimeRangeDrag {
 #[derive(Debug)]
 pub struct TimeRangeBar;
 
+impl TimeRangeDrag {
+    pub const fn domain(&self) -> TimeBounds {
+        self.initial_domain
+    }
+}
+
 impl TimeRangeBar {
     pub fn project(
         domain: TimeBounds,
@@ -310,13 +316,24 @@ impl ValueRangeBar {
         if delta == 0. && hi - lo >= min_span {
             return Ok(drag.window);
         }
-        Ok(drag_window(
+        let [mut left, mut right] = drag_window(
             drag.pointer.hit,
             drag.initial_domain,
             drag.window,
             min_span,
             |v| v + delta,
-        ))
+        );
+        if right - left < min_span {
+            if drag.pointer.hit == RangeBarHit::LeftHandle || right.next_up() > max {
+                left = left.next_down().max(min);
+            } else {
+                right = right.next_up();
+            }
+        }
+        if !(min <= left && left < right && right <= max && right - left >= min_span) {
+            return Err(CoreError::NonFiniteOrOutOfDomain("minimum value span"));
+        }
+        Ok([left, right])
     }
 
     pub const fn cancel_drag(drag: &ValueRangeDrag) -> [f64; 2] {
@@ -427,6 +444,14 @@ mod tests {
             TimeRangeBar::drag_to(&drag, 5., TickReal(1)).unwrap().min.0,
             tiny.min.0 + (1_i128 << 63)
         );
+    }
+
+    #[test]
+    fn tiny_value_window_survives_pan_to_large_endpoint() {
+        let domain = [0., 1e9];
+        let drag = ValueRangeBar::begin_drag(domain, [0., 1e-8], CONFIG, 5.).unwrap();
+        let [lo, hi] = ValueRangeBar::drag_to(&drag, 105., 1e-8).unwrap();
+        assert!(lo < hi && hi - lo >= 1e-8 && hi <= domain[1]);
     }
 
     #[test]

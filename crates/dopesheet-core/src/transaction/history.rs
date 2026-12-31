@@ -142,7 +142,23 @@ impl TimelineUndoRecord {
     /// Exchange the patch for its inverse. The restore checks document identity and
     /// the logical head, including states reached by undoing subsequent records.
     pub fn replay(self, doc: &mut TimelineDoc) -> Result<(ApplyReceipt, Self)> {
-        self.restore.check(doc)?;
+        self.try_replay(doc).map_err(|(error, _)| error)
+    }
+
+    /// Validate identity, logical head and capacity without consuming the record.
+    pub fn check_replay(&self, doc: &TimelineDoc) -> Result<()> {
+        self.restore.check(doc)
+    }
+
+    /// Return the untouched record if validation fails.
+    #[allow(clippy::result_large_err)]
+    pub fn try_replay(
+        self,
+        doc: &mut TimelineDoc,
+    ) -> core::result::Result<(ApplyReceipt, Self), (CoreError, Self)> {
+        if let Err(error) = self.check_replay(doc) {
+            return Err((error, self));
+        }
         Ok(self.replay_checked(doc))
     }
 

@@ -14,6 +14,9 @@ impl TimelineSession {
         tangent_mode: Option<TangentMode>,
     ) -> Result<LeaseId> {
         self.require_editable()?;
+        if tangent_mode.is_some() && !self.capabilities.contains(super::Caps::TANGENT_EDIT) {
+            return Err(CoreError::EditRejected("missing tangent capability"));
+        }
         self.sync_document(doc)?;
         if self.gesture.is_some() {
             return Err(CoreError::EditRejected(

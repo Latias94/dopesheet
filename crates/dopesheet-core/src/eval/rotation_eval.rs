@@ -378,6 +378,19 @@ impl CompiledQuatPlan {
         Ok(())
     }
 
+    /// Request indices that contribute at the compiled weights, in blend order.
+    /// Resolve solo before partitioning these writes into independent output shards.
+    pub fn active_request_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let solo = self
+            .writes
+            .iter()
+            .any(|write| write.solo && write.weight != 0.0);
+        self.writes
+            .iter()
+            .filter(move |write| write.weight != 0.0 && (!solo || write.solo))
+            .map(|write| write.request)
+    }
+
     /// Applies writes in place. Slerp reads unit quaternions from the destination.
     #[allow(clippy::float_cmp)]
     pub fn evaluate(

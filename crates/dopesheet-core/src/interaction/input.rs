@@ -178,6 +178,8 @@ pub struct InputOutcome {
     pub needs_tick: bool,
     pub cursor: CursorHint,
     pub lease_event: Option<LeaseEvent>,
+    /// Host-issued identity of a frozen clipboard request. Zero means none.
+    pub proposal_id: u64,
     pub pending_action: Option<PendingAction>,
     /// Present only after a successful publication.
     pub committed: Option<CommitSummary>,

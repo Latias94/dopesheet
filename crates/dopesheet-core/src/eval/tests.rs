@@ -173,14 +173,12 @@ fn fixed_layers_match_scalar_blend_order_and_respect_ancestor_flags() {
         assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
     }
     flags(&mut doc, b, TrackFlags::SOLO);
-    for group_flags in [TrackFlags::MUTE, TrackFlags::LOCKED] {
-        flags(&mut doc, group, group_flags);
-        evaluate_layers_batch(&doc, &layers, t(0), &base, &mut actual).unwrap();
-        assert_eq!(
-            actual.map(f64::to_bits),
-            [1.0_f64.to_bits(), (-0.35_f64).to_bits()]
-        );
-    }
+    flags(&mut doc, group, TrackFlags::MUTE);
+    evaluate_layers_batch(&doc, &layers, t(0), &base, &mut actual).unwrap();
+    assert_eq!(
+        actual.map(f64::to_bits),
+        [1.0_f64.to_bits(), (-0.35_f64).to_bits()]
+    );
 }
 
 #[test]
@@ -292,4 +290,27 @@ fn runtime_views_fall_back_to_committed_tracks_and_reject_expired_leases() {
     assert!(evaluate_quat_at_view(&doc, q, t(2), stale, None).is_err());
     assert!(sample_clips_view(&doc, c, t(2), stale, &mut clips).is_err());
     assert!(sample_events_interval_view(&doc, d, interval, stale, None, &mut hits).is_err());
+}
+
+#[test]
+fn locked_parent_matches_compiled_playback_layers() {
+    let mut doc = TimelineDoc::new(DocId(606));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let track = scalar(&mut doc, Some(group), 3.);
+    flags(&mut doc, group, TrackFlags::LOCKED);
+    let requests = [LayerCurveRequest {
+        track,
+        slot: 0,
+        weight: 1.,
+        weight_track: None,
+        blend: BlendMode::Override,
+    }];
+    let mut batch = super::CompiledCurveBatch::new();
+    batch.compile_layers_into(&doc, &requests).unwrap();
+    let mut actual = [0.];
+    let mut reference = [0.];
+    batch.evaluate(&doc, t(0), &[0.], &mut actual).unwrap();
+    evaluate_layers_batch(&doc, &requests, t(0), &[0.], &mut reference).unwrap();
+    assert_eq!(actual.map(f64::to_bits), [3_f64.to_bits()]);
+    assert_eq!(actual.map(f64::to_bits), reference.map(f64::to_bits));
 }

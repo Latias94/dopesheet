@@ -730,15 +730,28 @@ fn envelope(
     let rect = graph.rect();
     let first = out.m4_spans.len();
     let times = doc.resolve_curve_track(id, view)?.samples().times();
-    let left = window.x(times[0].into()).clamp(0., rect.width);
-    let right = window
-        .x(times[times.len() - 1].into())
-        .clamp(left, rect.width);
-    let mut lo = window.x_to_tick_real(libm::floor(left))?;
-    for c in libm::floor(left) as usize..libm::ceil(right) as usize {
+    let start = window.min.max(times[0].into());
+    let end = window.max.min(times[times.len() - 1].into());
+    if start >= end {
+        return Ok(());
+    }
+    let mut left = libm::floor(window.x(start)) as usize;
+    let mut right = libm::ceil(window.x(end)) as usize;
+    let columns = libm::ceil(rect.width) as usize;
+    // A nonempty interval can round onto a column boundary from either side.
+    if left >= right {
+        left = left.saturating_sub(1);
+        right = right.saturating_add(1);
+    }
+    let mut lo = window.x_to_tick_real(left as f64)?;
+    for c in left..right.min(columns) {
         let x0 = c as f64;
         let x1 = (x0 + 1.).min(rect.width);
         let hi = window.x_to_tick_real(x1)?;
+        if hi < start || lo > end {
+            lo = hi;
+            continue;
+        }
         let samples = doc.resolve_curve_track(id, view)?.samples();
         let bounds =
             if super::graph::span_indices(samples.times(), lo, hi).len() <= 2 * LEAF_SPAN_COUNT {

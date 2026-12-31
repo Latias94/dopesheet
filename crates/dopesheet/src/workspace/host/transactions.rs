@@ -51,6 +51,7 @@ pub(super) enum Payload {
     Plan(EditPlan),
     Delta(EditDelta),
     Paste {
+        proposal_id: u64,
         delta: EditDelta,
         at_tick: Tick,
         collision_policy: KeyCollisionPolicy,
@@ -120,14 +121,15 @@ impl PendingTransaction {
     pub(super) fn matches_paste(
         &self,
         id: SessionId,
+        proposal_id: u64,
         tick: Tick,
         policy: KeyCollisionPolicy,
     ) -> bool {
         self.origin == Some(id)
             && matches!(
                 self.payload,
-                Payload::Paste { at_tick, collision_policy, .. }
-                    if at_tick == tick && collision_policy == policy
+                Payload::Paste { proposal_id: frozen, at_tick, collision_policy, .. }
+                    if frozen == proposal_id && at_tick == tick && collision_policy == policy
             )
     }
     fn validate(&self, host: &MultiViewHost) -> Result<()> {
@@ -279,6 +281,29 @@ impl MultiViewHost {
             return Ok(None);
         };
         tx.validate(self)?;
+        let tx = self
+            .pending
+            .as_mut()
+            .expect("validated pending transaction");
+        let prepared = match &mut tx.payload {
+            Payload::Prepared(_) => None,
+            Payload::Delta(delta)
+            | Payload::Paste { delta, .. }
+            | Payload::Plan(EditPlan { delta, .. }) => {
+                Some(PreparedEdit::prepare_pending(&self.doc, delta)?)
+            }
+            Payload::History(_, stamp, position) => {
+                let mut receipts =
+                    self.history
+                        .jump_to_stamped(&mut self.doc, *stamp, *position)?;
+                let tx = self.pending.take().expect("published history");
+                self.broadcast(None, &receipts)?;
+                return Ok(receipts
+                    .pop()
+                    .map(|receipt| self.history_publication(tx.kind, tx.label, receipt, None)));
+            }
+        };
+        // Both paths have validated the exact publication and preflighted capacity.
         let PendingTransaction {
             origin,
             kind,
@@ -286,21 +311,16 @@ impl MultiViewHost {
             coalesce,
             payload,
             ..
-        } = self.pending.take().expect("validated pending transaction");
-        let applied = match payload {
-            Payload::Prepared(edit) => self.doc.publish_prepared(*edit)?,
-            Payload::Delta(delta) | Payload::Paste { delta, .. } => self.doc.apply_owned(delta)?,
-            Payload::Plan(plan) => self.doc.apply_owned(plan.delta)?,
-            Payload::History(_, stamp, position) => {
-                let mut receipts = self
-                    .history
-                    .jump_to_stamped(&mut self.doc, stamp, position)?;
-                self.broadcast(None, &receipts)?;
-                return Ok(receipts
-                    .pop()
-                    .map(|receipt| self.history_publication(kind, label, receipt, None)));
-            }
+        } = self.pending.take().expect("staged transaction");
+        let edit = match (prepared, payload) {
+            (Some(outcome), _) => match outcome.into_inner() {
+                Some(edit) => edit,
+                None => return Ok(None),
+            },
+            (None, Payload::Prepared(edit)) => *edit,
+            _ => unreachable!("prepared payload"),
         };
+        let applied = self.doc.publish_prepared(edit)?;
         applied
             .into_inner()
             .map(|edit| self.publish_applied(origin, edit, kind, &label, coalesce))
@@ -373,18 +393,36 @@ impl MultiViewHost {
     }
     /// Swap a sparse restore for the next inverse, retaining all peer projection caches.
     pub fn replay_undo(&mut self, record: TimelineUndoRecord) -> Result<PublishedTransaction> {
-        self.reconcile_external_doc_edit()?;
+        self.try_replay_undo(record).map_err(|(error, _)| error)
+    }
+    pub fn check_replay_undo(&self, record: &TimelineUndoRecord) -> Result<()> {
+        record.check_replay(&self.doc)
+    }
+    #[allow(clippy::result_large_err)]
+    pub fn try_replay_undo(
+        &mut self,
+        record: TimelineUndoRecord,
+    ) -> core::result::Result<PublishedTransaction, (CoreError, TimelineUndoRecord)> {
+        if let Err(error) = self
+            .check_replay_undo(&record)
+            .and_then(|()| self.reconcile_external_doc_edit())
+        {
+            return Err((error, record));
+        }
         let kind = if record.is_redo() {
             CommitKind::Redo
         } else {
             CommitKind::Undo
         };
         // Core validates the logical restore head, including after undoing a later record.
-        let (receipt, inverse) = record.replay(&mut self.doc)?;
+        let (receipt, inverse) = record.try_replay(&mut self.doc)?;
         if matches!(self.history_policy, HistoryPolicy::Internal(_)) {
             self.history.reset_to_document(&self.doc);
         }
-        self.broadcast(None, core::slice::from_ref(&receipt))?;
+        // After replay the inverse is the only record valid at the new head.
+        if let Err(error) = self.broadcast(None, core::slice::from_ref(&receipt)) {
+            return Err((error, inverse));
+        }
         Ok(self.history_publication(kind, inverse.label().into(), receipt, Some(inverse)))
     }
 }

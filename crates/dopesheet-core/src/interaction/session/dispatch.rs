@@ -6,6 +6,12 @@ use super::{
 };
 
 impl TimelineSession {
+    /// A repeated release sample would erase the direction of the last movement.
+    pub fn needs_release_sample(&self, pointer: (f32, f32), modifiers: super::Modifiers) -> bool {
+        finite_point(pointer)
+            && (Some(pointer) != self.last_pointer || modifiers != self.last_modifiers)
+    }
+
     /// Handles input in controlled mode. The host publishes proposals and plans through
     /// the transaction layer. Alt starts a ripple or cage skew; Shift on a clip edge rolls.
     pub fn handle_input(
@@ -62,8 +68,7 @@ impl TimelineSession {
                 pointer_px,
                 modifiers,
             } if self.captured_button() == Some(button) => {
-                if finite_point(pointer_px)
-                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
+                if self.needs_release_sample(pointer_px, modifiers)
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut outcome)
                 {
                     self.cancel_if_active(doc)?;
@@ -129,8 +134,7 @@ impl TimelineSession {
                 ..Default::default()
             };
             if self.gesture.is_some() {
-                if finite_point(pointer_px)
-                    && (Some(pointer_px) != self.last_pointer || modifiers != self.last_modifiers)
+                if self.needs_release_sample(pointer_px, modifiers)
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut out)
                 {
                     self.cancel_if_active(doc)?;

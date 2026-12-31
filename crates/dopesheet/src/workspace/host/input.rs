@@ -110,9 +110,15 @@ impl MultiViewHost {
             && let Some(delta) =
                 crate::interaction::plan_paste_keys(&self.doc, keys, options)?.into_inner()
         {
+            self.proposal_id = self
+                .proposal_id
+                .checked_add(1)
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            out.proposal_id = self.proposal_id;
             self.stage(
                 Some(session),
                 Payload::Paste {
+                    proposal_id: self.proposal_id,
                     delta,
                     at_tick,
                     collision_policy,
@@ -151,11 +157,7 @@ impl MultiViewHost {
             self.reconcile_external_doc_edit()?;
         }
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        if pane.clock == crate::ClockBinding::Shared {
-            pane.session
-                .playback_mut()
-                .adopt_state_preserving_revisions(&self.playback);
-        }
+        pane.follow_clock(&self.playback, &self.clocks);
         Ok((&mut self.doc, pane))
     }
 
@@ -228,19 +230,36 @@ impl MultiViewHost {
         modifiers: crate::Modifiers,
         (kind, label): (CommitKind, &str),
     ) -> PlanResult<InputOutcome> {
-        self.ensure_available()?;
+        if let Err(error) = self.ensure_available() {
+            if !self
+                .pending
+                .as_ref()
+                .and_then(PendingTransaction::preview_stamp)
+                .is_some_and(|stamp| {
+                    self.panes[&id].session.read_view() == ReadView::Preview(stamp.lease)
+                })
+            {
+                self.cancel_release(id)?;
+            }
+            return Err(error.into());
+        }
         let before = self.before_input(id)?;
-        let mut out = match self.controlled_input(
-            id,
+        let input = if self.panes[&id]
+            .session
+            .needs_release_sample(pointer_px, modifiers)
+        {
             TimelineInput::PointerMove {
                 pointer_px,
                 modifiers,
-            },
-            false,
-        ) {
+            }
+        } else {
+            // Synchronize external edits without sampling or stepping the clock.
+            TimelineInput::TickDt(crate::TickReal::ZERO)
+        };
+        let mut out = match self.controlled_input(id, input, false) {
             Ok(out) => out,
             Err(err) => {
-                self.cancel_gesture(id)?;
+                self.cancel_release(id)?;
                 return Err(err);
             }
         };
@@ -249,7 +268,7 @@ impl MultiViewHost {
         if let ReadView::Preview(lease) = self.panes[&id].session.read_view() {
             let staged = self.stage_lease(id, lease, kind, label);
             if !matches!(staged, Ok(true)) {
-                out.lease_event = self.cancel_gesture(id)?.lease_event;
+                out.lease_event = self.cancel_release(id)?;
             }
             if staged? {
                 out.lease_event = Some(LeaseEvent::ProposedCommit(lease));
@@ -260,6 +279,17 @@ impl MultiViewHost {
         }
         before.finish(self, id, &mut out);
         Ok(out)
+    }
+    // Errors have no outcome to carry the capture transition. Leave it queued.
+    fn cancel_release(&mut self, id: SessionId) -> Result<Option<LeaseEvent>> {
+        let event = self
+            .panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .cancel_if_active(&mut self.doc)?;
+        self.observe_preview();
+        Ok(event)
     }
     fn stage_lease(
         &mut self,
@@ -416,7 +446,7 @@ impl MultiViewHost {
                         let tx = self
                             .pending_transaction()
                             .ok_or(CoreError::EditRejected("paste no longer pending"))?;
-                        if !tx.matches_paste(id, *at_tick, *collision_policy) {
+                        if !tx.matches_paste(id, out.proposal_id, *at_tick, *collision_policy) {
                             return Err(CoreError::EditRejected("paste request mismatch"));
                         }
                         self.require_capabilities(id, tx.required_capabilities())?;
@@ -507,10 +537,14 @@ impl MultiViewHost {
         if pane.session.active_gesture() == Some(GestureKind::Breakdown)
             && let ReadView::Preview(lease) = pane.session.read_view()
         {
-            if self.stage_lease(id, lease, CommitKind::Breakdown, "Breakdown tween")? {
+            self.ensure_available()?;
+            let staged = self.stage_lease(id, lease, CommitKind::Breakdown, "Breakdown tween");
+            if !matches!(staged, Ok(true)) {
+                self.cancel_gesture(id)?;
+            }
+            if staged? {
                 return self.route_pending();
             }
-            self.cancel_gesture(id)?;
         }
         Ok(None)
     }
@@ -521,6 +555,7 @@ impl MultiViewHost {
         at_tick: crate::Tick,
         tangent_mode: Option<crate::curve::TangentMode>,
     ) -> Result<LeaseId> {
+        self.ensure_available()?;
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane
             .session

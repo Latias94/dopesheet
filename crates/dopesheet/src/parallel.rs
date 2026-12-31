@@ -11,7 +11,9 @@ use crate::eval::{
     CompiledCurveBatch, CompiledQuatBatch, CurveEvalRequest, EvalPolicy, LayerCurveRequest,
     PlaybackParams, QuatEvalRequest,
 };
-use crate::model::{TimelineDoc, TrackKind};
+use crate::model::TimelineDoc;
+#[cfg(test)]
+use crate::model::TrackKind;
 use crate::{CoreError, PublicationStamp, Result, TickReal};
 
 // Match the scalar plan output limit before reserving shard storage.
@@ -304,13 +306,6 @@ impl ShardedCurveBatch {
     }
 }
 
-fn validate_weight(weight: f64, label: &'static str) -> Result<()> {
-    if !weight.is_finite() {
-        return Err(CoreError::NonFiniteOrOutOfDomain(label));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Default)]
 struct QuatShard {
     batch: CompiledQuatBatch,
@@ -324,6 +319,7 @@ struct QuatShard {
 /// A positive shard count is capped at the output length.
 #[derive(Debug, Default)]
 pub struct ShardedQuatBatch {
+    global: CompiledQuatBatch,
     layout: Option<BatchLayout>,
     shards: Vec<QuatShard>,
 }
@@ -340,8 +336,16 @@ impl ShardedQuatBatch {
         requests: &[QuatEvalRequest],
         shard_count: usize,
     ) -> Result<Self> {
+        Self::compile_with_policy(doc, requests, shard_count, EvalPolicy::playback())
+    }
+    pub fn compile_with_policy(
+        doc: &TimelineDoc,
+        requests: &[QuatEvalRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<Self> {
         let mut batch = Self::new();
-        batch.compile_into(doc, requests, shard_count)?;
+        batch.compile_into_with_policy(doc, requests, shard_count, policy)?;
         Ok(batch)
     }
 
@@ -357,6 +361,15 @@ impl ShardedQuatBatch {
         requests: &[QuatEvalRequest],
         shard_count: usize,
     ) -> Result<()> {
+        self.compile_into_with_policy(doc, requests, shard_count, EvalPolicy::playback())
+    }
+    pub fn compile_into_with_policy(
+        &mut self,
+        doc: &TimelineDoc,
+        requests: &[QuatEvalRequest],
+        shard_count: usize,
+        policy: EvalPolicy,
+    ) -> Result<()> {
         self.layout = None;
         let layout = BatchLayout::new(
             doc,
@@ -364,50 +377,23 @@ impl ShardedQuatBatch {
             shard_count,
             usize::MAX,
         )?;
-        for request in requests {
-            validate_weight(request.weight, "quaternion blend weight")?;
-            let entry = doc
-                .track(request.track)
-                .ok_or(CoreError::InvalidHandle("track"))?;
-            if !matches!(entry.kind(), TrackKind::Quat(_)) {
-                return Err(CoreError::TrackKindMismatch {
-                    track: request.track,
-                });
-            }
-        }
-
-        // Resolve playback solo over the original request set, before slot
-        // partitioning. A muted writer or a clamped zero gain cannot activate it.
-        let effective_solo = |request: &QuatEvalRequest| {
-            if request.weight <= 0.0 {
-                return false;
-            }
-            let mut solo = false;
-            for id in core::iter::once(request.track).chain(doc.ancestors_of(request.track)) {
-                let flags = doc.track(id).expect("validated track").properties().flags;
-                if flags.contains(crate::model::TrackFlags::MUTE) {
-                    return false;
-                }
-                solo |= flags.contains(crate::model::TrackFlags::SOLO);
-            }
-            solo
-        };
-        let solo = requests.iter().any(effective_solo);
+        self.global.compile_with_policy(doc, requests, policy)?;
+        let plan = self.global.plan().expect("compiled quaternion plan");
         let shards = layout.slots.prepare_shards(&mut self.shards)?;
         for shard in &mut *shards {
             shard.requests.clear();
         }
-        for &request in requests {
-            if solo && !effective_solo(&request) {
-                continue;
-            }
+        for request in plan.active_request_indices().map(|i| requests[i]) {
             let (index, slot) = layout.slots.locate(request.slot);
             shards[index]
                 .requests
                 .push(QuatEvalRequest { slot, ..request });
         }
         for shard in shards {
-            shard.batch.compile_into(doc, &shard.requests)?;
+            // All eligibility, including document-wide solo, was resolved globally.
+            shard
+                .batch
+                .compile_with_policy(doc, &shard.requests, EvalPolicy::raw())?;
         }
         self.layout = Some(layout);
         Ok(())
@@ -844,28 +830,30 @@ mod tests {
         let mut actual = expected;
         for requests in [&layers, &static_layers] {
             serial.compile_layers_into(&doc, requests).unwrap();
-            // The free layer evaluator still filters locked ancestors. Compare
-            // that API with its explicit policy, and playback with the serial batch.
+            let policy = EvalPolicy {
+                lock: crate::eval::LockEvalBehavior::AncestorsOnly,
+                solo_inheritance: crate::eval::SoloInheritance::SelfOnly,
+                ..EvalPolicy::playback()
+            };
             let mut filtered = ShardedCurveBatch::new();
+            let mut filtered_serial = CompiledCurveBatch::new();
+            filtered_serial
+                .compile_layers_with_policy(&doc, requests, policy)
+                .unwrap();
             for count in SHARD_COUNTS {
                 sharded.compile_layers_into(&doc, requests, count).unwrap();
                 filtered
-                    .compile_layers_into_with_policy(
-                        &doc,
-                        requests,
-                        count,
-                        EvalPolicy {
-                            lock: crate::eval::LockEvalBehavior::AncestorsOnly,
-                            solo_inheritance: crate::eval::SoloInheritance::SelfOnly,
-                            ..EvalPolicy::playback()
-                        },
-                    )
+                    .compile_layers_into_with_policy(&doc, requests, count, policy)
                     .unwrap();
                 for time in sample_times() {
                     evaluate_layers_batch(&doc, requests, time, &SCALAR_BASE, &mut expected)
                         .unwrap();
                     serial
                         .evaluate(&doc, time, &SCALAR_BASE, &mut compiled)
+                        .unwrap();
+                    assert_eq!(compiled.map(f64::to_bits), expected.map(f64::to_bits));
+                    filtered_serial
+                        .evaluate(&doc, time, &SCALAR_BASE, &mut expected)
                         .unwrap();
                     filtered
                         .evaluate(&doc, time, &SCALAR_BASE, &mut actual)
@@ -947,6 +935,61 @@ mod tests {
             request(hermite, 1, 0.75, Slerp),
         ];
         (doc, group, requests)
+    }
+
+    #[test]
+    fn explicit_shard_policies_match_global_serial_mix() {
+        let (doc, requests, _) = scalar_fixture();
+        let raw = EvalPolicy::raw();
+        let mut curves = ShardedCurveBatch::compile_with_policy(&doc, &requests, 4, raw).unwrap();
+        let mut serial = CompiledCurveBatch::new();
+        let (rotations, _, quats) = quat_fixture();
+        let mut parallel =
+            ShardedQuatBatch::compile_with_policy(&rotations, &quats, 4, raw).unwrap();
+        let mut reference = CompiledQuatBatch::new();
+        for policy in [
+            raw,
+            EvalPolicy::playback(),
+            EvalPolicy {
+                solo_scope: crate::eval::SoloScope::Document,
+                ..EvalPolicy::playback()
+            },
+            EvalPolicy {
+                solo_activation: crate::eval::SoloActivation::Flagged,
+                ..EvalPolicy::playback()
+            },
+        ] {
+            curves
+                .compile_into_with_policy(&doc, &requests, 4, policy)
+                .unwrap();
+            serial
+                .compile_with_policy(&doc, &requests, SLOT_COUNT, policy)
+                .unwrap();
+            parallel
+                .compile_into_with_policy(&rotations, &quats, 4, policy)
+                .unwrap();
+            reference
+                .compile_with_policy(&rotations, &quats, policy)
+                .unwrap();
+            for time in sample_times() {
+                let mut expected = SCALAR_BASE;
+                let mut actual = SCALAR_BASE;
+                serial
+                    .evaluate(&doc, time, &SCALAR_BASE, &mut expected)
+                    .unwrap();
+                curves
+                    .evaluate(&doc, time, &SCALAR_BASE, &mut actual)
+                    .unwrap();
+                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+                let mut expected = QUAT_BASE;
+                let mut actual = QUAT_BASE;
+                reference.evaluate(&rotations, time, &mut expected).unwrap();
+                parallel
+                    .evaluate(&rotations, time, &QUAT_BASE, &mut actual)
+                    .unwrap();
+                assert_eq!(actual.map(quat_bits), expected.map(quat_bits));
+            }
+        }
     }
 
     fn quat_bits(value: [f64; 4]) -> [u64; 4] {

@@ -444,16 +444,27 @@ impl<'a> PolylineWriter<'a> {
         if a == b && self.rect.contains(a) {
             return None;
         }
-        let mut edges = self.edges;
+        let mut edges = SegmentEndpoints {
+            start: self.edges.start,
+            end: End::CONTINUES,
+        };
         self.edges.start = End::CONTINUES;
         let Some(line) = self.rect.clip_line([a, b], &mut edges) else {
-            return self.finish();
+            // A crossing exactly at a vertex clips to a point. Carry the
+            // boundary flag onto the adjacent non-degenerate edge.
+            if self.rect.contains(a) && edges.end.is_clipped() {
+                self.current.end = edges.end;
+            }
+            if self.rect.contains(b) && edges.start.is_clipped() {
+                self.edges.start = edges.start;
+            }
+            return self.flush();
         };
         let [a, b] = line.map(pixel);
         let completed = if self.points[self.start..].last() == Some(&a) {
             None
         } else {
-            let completed = self.finish();
+            let completed = self.flush();
             self.current.start = edges.start;
             self.points.push(a);
             completed
@@ -464,6 +475,13 @@ impl<'a> PolylineWriter<'a> {
     }
 
     pub fn finish(&mut self) -> Option<(Range<usize>, SegmentEndpoints)> {
+        if self.current.end == End::CONTINUES {
+            self.current.end = self.edges.end;
+        }
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Option<(Range<usize>, SegmentEndpoints)> {
         let end = self.points.len();
         let range = self.start..end;
         self.start = end;

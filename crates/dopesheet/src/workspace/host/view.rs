@@ -333,9 +333,31 @@ impl MultiViewHost {
         self.mutate_viewport(id, |vp| vp.dense_curve_output = mode)
     }
     pub fn set_time_window(&mut self, id: SessionId, bounds: TimeBounds) -> Result<bool> {
+        self.write_time_window(id, bounds, TickReal(1), bounds.max)
+    }
+    fn write_time_window(
+        &mut self,
+        id: SessionId,
+        bounds: TimeBounds,
+        min_span: TickReal,
+        limit: TickReal,
+    ) -> Result<bool> {
+        let mut candidate = self.pane(id).ok_or(MISSING_PANE)?.session.viewport;
+        candidate.time_min = bounds.min;
+        candidate.time_spanned = bounds.max.diff_f64(bounds.min);
+        if !candidate.time_max().is_ok_and(|end| end <= limit) {
+            candidate.time_spanned = candidate.time_spanned.next_down();
+        }
+        if candidate.time_max()?.0.abs_diff(bounds.min.0) < min_span.0 as u128 {
+            candidate.time_spanned = candidate.time_spanned.next_up();
+        }
+        let end = candidate.time_max()?;
+        if end > limit || end <= bounds.min || end.0.abs_diff(bounds.min.0) < min_span.0 as u128 {
+            return Err(crate::CoreError::NonFiniteOrOutOfDomain("time window"));
+        }
         self.mutate_viewport(id, |vp| {
             vp.time_min = bounds.min;
-            vp.time_spanned = bounds.max.diff_f64(bounds.min);
+            vp.time_spanned = candidate.time_spanned;
         })
     }
     pub fn time_range_bar(
@@ -354,7 +376,12 @@ impl MultiViewHost {
         x_px: f32,
         min_span: TickReal,
     ) -> Result<bool> {
-        self.set_time_window(id, TimeRangeBar::drag_to(drag, x_px, min_span)?)
+        self.write_time_window(
+            id,
+            TimeRangeBar::drag_to(drag, x_px, min_span)?,
+            min_span,
+            drag.domain().max,
+        )
     }
     pub fn value_range_bar(
         &self,

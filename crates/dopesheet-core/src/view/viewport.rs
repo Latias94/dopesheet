@@ -206,7 +206,13 @@ impl TimeAxis {
 
     #[inline]
     pub fn tick_to_x(self, time: TickReal) -> f64 {
-        time.diff_f64(self.min) * self.px_per_tick
+        if time == self.min {
+            0.0
+        } else if time == self.max {
+            self.width_px
+        } else {
+            time.diff_f64(self.min) * self.px_per_tick
+        }
     }
 
     #[inline]

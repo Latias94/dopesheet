@@ -397,3 +397,162 @@ fn sampled_edges_and_cycles_distinguish_clips_from_seams() {
     assert!(out.curve_segments.iter().any(|s|matches!(s,VisibleCurveSegment::Line{origin,endpoints,..} if origin.contains(Origin::EXTRAPOLATED|Origin::JUMP_CONNECTOR)&&endpoints.start.contains(End::CYCLE_SEAM|End::DISCONTINUITY))));
     assert!(out.curve_segments.iter().any(|s|matches!(s,VisibleCurveSegment::Line{origin,endpoints,..} if !origin.contains(Origin::EXTRAPOLATED)&&endpoints.start.is_clipped())));
 }
+
+#[test]
+fn wide_window_keeps_subpixel_envelope_on_column_boundary() {
+    let mut doc = TimelineDoc::new(DocId(901));
+    let mut track = CurveTrack::default();
+    for i in -16..=16 {
+        let value = if i % 2 == 0 { -1. } else { 1. };
+        track
+            .insert_key(CurveKey::new(
+                Tick((1_i64 << 61) + i),
+                value,
+                linear_tangent(),
+            ))
+            .unwrap();
+    }
+    doc.add_track(None, TrackKind::Curve(track)).unwrap();
+    let mut vp = viewport(8., 0, (1_i64 << 62) as f64);
+    vp.dense_curve_output = Output::Envelope;
+    let out = build(&mut doc, &vp);
+    let axis = out.value_axis(&vp).unwrap();
+    assert!(
+        out.m4_spans
+            .iter()
+            .any(|s| s.min_y <= axis.value_to_y_f32(1.) && s.max_y >= axis.value_to_y_f32(-1.))
+    );
+    assert_eq!(out.m4_spans.first().unwrap().x0, 3.);
+    assert_eq!(out.m4_spans.last().unwrap().x1, 5.);
+}
+
+#[test]
+fn wide_linear_tail_bounds_match_scan_and_pyramid() {
+    let mut track = CurveTrack::default();
+    let span = 1_i64 << 60;
+    for i in -256..=0 {
+        track
+            .insert_key(CurveKey::new(Tick(i - span), span as f64, linear_tangent()))
+            .unwrap();
+    }
+    track
+        .insert_key(CurveKey::new(Tick(0), 0., linear_tangent()))
+        .unwrap();
+    let (lo, hi) = (TickReal::from_tick(Tick(-8)), TickReal::from_tick(Tick(-4)));
+    let scan = track.samples().span_range_bounds(lo, hi).unwrap();
+    track.query_range_bounds(Tick(-span - 256), Tick(0));
+    assert!(track.envelope().cached_full_bounds(257).is_some());
+    let pyramid = track.query_range_bounds(lo, hi).unwrap();
+    assert_eq!((scan.min_v, scan.max_v), (4., 8.));
+    assert_eq!(scan, pyramid);
+}
+
+#[test]
+fn warm_culling_preserves_first_dual_value_jump() {
+    let mut doc = TimelineDoc::new(DocId(902));
+    let mut track = CurveTrack::default();
+    track.pre_extrapolation = Extrapolation::Linear;
+    for i in 0..=256 {
+        let mut key = CurveKey::new(Tick(i), 10., linear_tangent());
+        if i == 0 {
+            key.pre_value = Some(-10.);
+            // Even the last representable time before zero samples above the
+            // viewport. Only the incoming limit exposes the vertical jump.
+            key.tangent.in_dt = -1e-21;
+            key.tangent.in_dv = 1.;
+        }
+        track.insert_key(key).unwrap();
+    }
+    let id = doc.add_track(None, TrackKind::Curve(track)).unwrap();
+    let vp = viewport(960., -5, 16.);
+    let cold = build(&mut doc, &vp);
+    assert!(crate::eval::evaluate_curve_at(&doc, id, TickReal(-1), None).unwrap() > vp.value_max);
+    assert!(cold.curve_segments.iter().any(|segment| matches!(
+        segment, VisibleCurveSegment::Line {origin,..} if origin.contains(Origin::JUMP_CONNECTOR)
+    )));
+    doc.query_curve_range_bounds(id, ReadView::Committed, Tick(0).into(), Tick(256).into())
+        .unwrap();
+    assert!(
+        doc.curve_track(id)
+            .unwrap()
+            .envelope()
+            .cached_full_bounds(256)
+            .is_some()
+    );
+    assert_eq!(cold.curve_segments, build(&mut doc, &vp).curve_segments);
+}
+
+#[test]
+fn right_viewport_endpoint_remains_authored() {
+    let mut doc = TimelineDoc::new(DocId(903));
+    let mut track = CurveTrack::default();
+    for tick in [0, 29] {
+        track
+            .insert_key(CurveKey::new(Tick(tick), 0., linear_tangent()))
+            .unwrap();
+    }
+    doc.add_track(None, TrackKind::Curve(track)).unwrap();
+    let out = build(&mut doc, &viewport(960., 0, 29.));
+    let VisibleCurveSegment::Line { endpoints, p1, .. } = out.curve_segments[0] else {
+        panic!()
+    };
+    assert_eq!(endpoints.end, End::AUTHORED_KNOT);
+    assert_eq!(p1[0], 960.);
+}
+
+#[test]
+fn boundary_vertex_marks_polyline_exit_and_entry() {
+    use crate::view::bezier_clip::PolylineWriter;
+    let rect = PixelRect {
+        width: 10.,
+        top: 0.,
+        bottom: 10.,
+    };
+    let mut points = Vec::new();
+    let mut writer = PolylineWriter::new(
+        &mut points,
+        rect,
+        CurveStyle::authored(TrackId::default()).endpoints,
+    );
+    assert!(writer.line([0., 5.], [4., 10.]).is_none());
+    let (_, first) = writer.line([4., 10.], [8., 15.]).unwrap();
+    assert_eq!(first.start, End::AUTHORED_KNOT);
+    assert_eq!(first.end, End::CONTINUES | End::CLIPPED_Y);
+    assert!(writer.line([8., 15.], [9., 10.]).is_none());
+    assert!(writer.line([9., 10.], [10., 5.]).is_none());
+    let (_, last) = writer.finish().unwrap();
+    assert_eq!(last.start, End::CONTINUES | End::CLIPPED_Y);
+    assert_eq!(last.end, End::AUTHORED_KNOT);
+}
+
+#[test]
+fn modified_segments_split_at_authored_domain() {
+    let mut doc = TimelineDoc::new(DocId(904));
+    let mut track = CurveTrack::default();
+    for tick in [3, 7] {
+        track
+            .insert_key(CurveKey::new(Tick(tick), 0., linear_tangent()))
+            .unwrap();
+    }
+    track.add_modifier(limits()).unwrap();
+    doc.add_track(None, TrackKind::Curve(track)).unwrap();
+    let out = build(&mut doc, &viewport(100., 0, 10.));
+    assert_eq!(out.curve_segments.len(), 3);
+    for (j, s) in out.curve_segments.iter().enumerate() {
+        let VisibleCurveSegment::Polyline {
+            origin,
+            point_start,
+            point_len,
+            ..
+        } = *s
+        else {
+            panic!()
+        };
+        assert_eq!(origin.contains(Origin::EXTRAPOLATED), j != 1);
+        assert_eq!(out.polyline_points[point_start][0], [0., 30., 70.][j]);
+        assert_eq!(
+            out.polyline_points[point_start + point_len - 1][0],
+            [30., 70., 100.][j]
+        );
+    }
+}

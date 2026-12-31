@@ -48,6 +48,17 @@ macro_rules! pane_controls {
             pub fn take_last_undo_record(&mut self) -> Option<TimelineUndoRecord> {
                 self.parts_mut().0.take_last_undo_record()
             }
+            pub fn check_replay_undo(&self, record: &TimelineUndoRecord) -> Result<()> {
+                self.parts().0.check_replay_undo(record)
+            }
+            #[allow(clippy::result_large_err)]
+            pub fn try_replay_undo(
+                &mut self,
+                record: TimelineUndoRecord,
+            ) -> core::result::Result<PublishedTransaction, (crate::CoreError, TimelineUndoRecord)>
+            {
+                self.parts_mut().0.try_replay_undo(record)
+            }
             pub fn replay_undo(
                 &mut self,
                 record: TimelineUndoRecord,

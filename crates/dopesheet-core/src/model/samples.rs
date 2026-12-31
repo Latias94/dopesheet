@@ -298,7 +298,8 @@ impl Span<'_> {
                     hi,
                 )
             }
-            Interpolation::Linear | Interpolation::Easing(_) => {
+            Interpolation::Linear => bounds_of(self.value_at(min), self.value_at(max)),
+            Interpolation::Easing(_) => {
                 let lo = min
                     .ratio_in_span(self.left_tick, self.right_tick)
                     .clamp(0.0, 1.0);

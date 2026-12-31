@@ -124,6 +124,35 @@ impl PlaybackController {
         };
     }
 
+    /// Follow a running clock without issuing transport commands.
+    pub fn sync_progress_from(&mut self, other: &Self) {
+        self.playhead = other.playhead;
+        self.state = other.state;
+        self.speed = other.speed;
+        self.loop_mode = other.loop_mode;
+        self.cursor_unstarted = other.cursor_unstarted;
+    }
+
+    /// Forward commands issued since the last observation of this clock.
+    pub fn sync_commands_from(&mut self, other: &Self, observed: TransportRevisions) {
+        let next = other.revisions;
+        let advance = |counter: &mut u64, old: u64, new: u64| {
+            *counter = counter
+                .checked_add(new.saturating_sub(old))
+                .expect("transport revision exhausted");
+        };
+        advance(&mut self.revisions.seek, observed.seek, next.seek);
+        advance(&mut self.revisions.state, observed.state, next.state);
+        advance(
+            &mut self.revisions.loop_range,
+            observed.loop_range,
+            next.loop_range,
+        );
+        advance(&mut self.revisions.reset, observed.reset, next.reset);
+        self.last_seek_cause = other.last_seek_cause;
+        self.sync_progress_from(other);
+    }
+
     /// Adopt another transport's values without importing its independent counters.
     pub fn adopt_state_preserving_revisions(&mut self, other: &Self) {
         if self.playhead != other.playhead

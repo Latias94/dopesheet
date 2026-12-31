@@ -57,6 +57,7 @@ pub struct MultiViewHost {
     history_policy: HistoryPolicy,
     commit_policy: CommitPolicy,
     expected_head: DocumentStamp,
+    proposal_id: u64,
     pending: Option<PendingTransaction>,
     last_undo: Option<crate::TimelineUndoRecord>,
     clocks: BTreeMap<crate::ClockGroupId, clocks::GroupClock>,
@@ -93,6 +94,7 @@ impl MultiViewHost {
             expected_head: doc.stamp(),
             history_policy: HistoryPolicy::default(),
             commit_policy: CommitPolicy::default(),
+            proposal_id: 0,
             pending: None,
             last_undo: None,
             clocks: BTreeMap::new(),
@@ -227,6 +229,8 @@ impl MultiViewHost {
         self.panes.insert(
             id,
             TimelinePaneView {
+                observed_clock: self.playback.revisions(),
+                observed_local: session.playback().revisions(),
                 session,
                 snapshot: TimelineViewSnapshot::default(),
                 consumed_publish_rev: self.doc.publish_rev(),
@@ -305,11 +309,7 @@ impl MultiViewHost {
     ) -> Result<(&mut TimelineDoc, &mut TimelinePaneView)> {
         self.reconcile_external_doc_edit()?;
         let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        if pane.clock == crate::ClockBinding::Shared {
-            pane.session
-                .playback_mut()
-                .adopt_state_preserving_revisions(&self.playback);
-        }
+        pane.follow_clock(&self.playback, &self.clocks);
         pane.session.sync_document(&mut self.doc)?;
         Ok((&mut self.doc, pane))
     }

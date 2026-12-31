@@ -8,9 +8,39 @@ use crate::{
 
 #[derive(Debug)]
 pub(super) struct GroupClock {
-    playback: PlaybackController,
+    pub(super) playback: PlaybackController,
     interval: EvalInterval,
     members: usize,
+}
+
+impl super::TimelinePaneView {
+    pub(super) fn clock_source<'a>(
+        &self,
+        shared: &'a PlaybackController,
+        groups: &'a super::BTreeMap<crate::ClockGroupId, GroupClock>,
+    ) -> Option<&'a PlaybackController> {
+        match self.clock {
+            ClockBinding::Shared => Some(shared),
+            ClockBinding::Group(id) => Some(&groups[&id].playback),
+            _ => None,
+        }
+    }
+    fn observe(&mut self, clock: &PlaybackController) {
+        self.observed_clock = clock.revisions();
+        self.observed_local = self.session.playback().revisions();
+    }
+    pub(super) fn follow_clock(
+        &mut self,
+        shared: &PlaybackController,
+        groups: &super::BTreeMap<crate::ClockGroupId, GroupClock>,
+    ) {
+        if let Some(clock) = self.clock_source(shared, groups) {
+            self.session
+                .playback_mut()
+                .sync_commands_from(clock, self.observed_clock);
+            self.observe(clock);
+        }
+    }
 }
 
 impl MultiViewHost {
@@ -46,6 +76,9 @@ impl MultiViewHost {
             ClockBinding::Independent | ClockBinding::External => {}
         }
         pane.clock = binding;
+        if let Some(clock) = pane.clock_source(&self.playback, &self.clocks) {
+            pane.observe(clock);
+        }
         pane.last_interval = None;
         Ok(())
     }
@@ -54,23 +87,50 @@ impl MultiViewHost {
         for clock in self.clocks.values_mut() {
             clock.playback.reset_for_reload();
         }
+        for pane in self.panes.values_mut() {
+            if let Some(clock) = pane.clock_source(&self.playback, &self.clocks) {
+                pane.observe(clock);
+            }
+        }
     }
     pub const fn playback(&self) -> PlaybackController {
         self.playback
     }
-    pub fn set_playback(&mut self, playback: PlaybackController) {
-        self.playback.adopt_state_preserving_revisions(&playback);
-        self.propagate_clock(ClockBinding::Shared, &playback);
-    }
-    fn propagate_clock(&mut self, binding: ClockBinding, playback: &PlaybackController) {
-        for pane in self.panes.values_mut().filter(|p| p.clock == binding) {
-            pane.session
-                .playback_mut()
-                .adopt_state_preserving_revisions(playback);
+    // A read-modify-write of a clock snapshot can carry multiple commands,
+    // including repeated seeks to the same position. Replacements with unrelated
+    // or unchanged counters retain the value-based adoption semantics.
+    pub(in crate::workspace) fn apply_playback_snapshot(
+        current: &mut PlaybackController,
+        next: &PlaybackController,
+    ) {
+        let before = current.revisions();
+        let after = next.revisions();
+        if after != before
+            && after.seek >= before.seek
+            && after.state >= before.state
+            && after.reset >= before.reset
+            && after.loop_range >= before.loop_range
+        {
+            current.sync_commands_from(next, before);
+        } else {
+            current.adopt_state_preserving_revisions(next);
         }
     }
-    pub(super) fn mirror_shared_playback(&mut self, id: SessionId) {
-        let pane = &self.panes[&id];
+    pub fn set_playback(&mut self, playback: PlaybackController) {
+        Self::apply_playback_snapshot(&mut self.playback, &playback);
+        self.propagate_clock(ClockBinding::Shared, None);
+    }
+    fn propagate_clock(&mut self, binding: ClockBinding, origin: Option<SessionId>) {
+        for (&id, pane) in &mut self.panes {
+            if pane.clock == binding && Some(id) != origin {
+                pane.follow_clock(&self.playback, &self.clocks);
+                pane.link_state
+                    .observe_clock(pane.session.playback().playhead());
+            }
+        }
+    }
+    pub(in crate::workspace) fn mirror_shared_playback(&mut self, id: SessionId) {
+        let pane = self.panes.get_mut(&id).expect("live pane");
         let playback = *pane.session.playback();
         let binding = pane.clock;
         let clock = match binding {
@@ -84,11 +144,24 @@ impl MultiViewHost {
             }
             _ => return,
         };
-        let before = clock.revisions();
-        clock.adopt_state_preserving_revisions(&playback);
-        if clock.revisions() != before {
-            self.propagate_clock(binding, &playback);
+        if pane.observed_local == playback.revisions() {
+            if pane.observed_clock != clock.revisions() {
+                pane.session
+                    .playback_mut()
+                    .sync_commands_from(clock, pane.observed_clock);
+                pane.observe(clock);
+                self.propagate_clock(binding, Some(id));
+                return;
+            }
+            if playback.playhead() == clock.playhead()
+                && playback.cursor_unstarted() == clock.cursor_unstarted()
+            {
+                return;
+            }
         }
+        clock.sync_commands_from(&playback, pane.observed_local);
+        pane.observe(clock);
+        self.propagate_clock(binding, Some(id));
     }
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
         self.step_clocks(dt_secs, |_| {})
@@ -115,17 +188,11 @@ impl MultiViewHost {
         }
         let mut result = shared;
         for (&session_id, pane) in &mut self.panes {
+            pane.follow_clock(&self.playback, &self.clocks);
             let playback = pane.session.playback_mut();
             let interval = match pane.clock {
-                ClockBinding::Shared => {
-                    playback.adopt_state_preserving_revisions(&self.playback);
-                    shared
-                }
-                ClockBinding::Group(id) => {
-                    let clock = &self.clocks[&id];
-                    playback.adopt_state_preserving_revisions(&clock.playback);
-                    clock.interval
-                }
+                ClockBinding::Shared => shared,
+                ClockBinding::Group(id) => self.clocks[&id].interval,
                 ClockBinding::Independent => playback.step_seconds(dt_secs, rate)?,
                 ClockBinding::External => {
                     pane.last_interval = None;

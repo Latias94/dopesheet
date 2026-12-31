@@ -661,10 +661,26 @@ pub(crate) fn prepare(
     mut delta: EditDelta,
     preview: Option<crate::id::PreviewStamp>,
 ) -> Result<EditOutcome<PreparedEdit>> {
+    prepare_borrowed(doc, &mut delta, preview)
+}
+
+impl PreparedEdit {
+    /// Transfer the delta only after staging succeeds. A rejected proposal remains intact.
+    pub fn prepare_pending(doc: &TimelineDoc, delta: &mut EditDelta) -> Result<EditOutcome<Self>> {
+        prepare_borrowed(doc, delta, None)
+    }
+}
+
+fn prepare_borrowed(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    preview: Option<crate::id::PreviewStamp>,
+) -> Result<EditOutcome<PreparedEdit>> {
     doc.validate_stamp(delta.stamp)?;
     let Some(staged) = edit::prepare(doc, &delta.forward_ops, &delta.dirty_tracks)? else {
         return Ok(EditOutcome::NoChange);
     };
+    let mut delta = core::mem::replace(delta, EditDelta::new(doc, Vec::new()));
     delta.inverse_ops = Vec::new();
     Ok(EditOutcome::Changed(PreparedEdit {
         before: doc.publication_stamp(),

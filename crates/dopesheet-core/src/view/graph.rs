@@ -35,6 +35,7 @@ pub(super) struct CurveRange {
     sizes: [usize; 6],
     tail: Option<[usize; 6]>,
     dense: bool,
+    selection: [usize; 2],
 }
 
 pub(super) fn project(
@@ -60,6 +61,7 @@ pub(super) fn project(
                         sizes: [0; 6],
                         tail: None,
                         dense: false,
+                        selection: [0; 2],
                     }),
             );
     }
@@ -196,6 +198,9 @@ pub(super) fn project(
 /// Reused only for batches that change the length of at least one curve.
 #[derive(Debug, Default)]
 pub(super) struct GraphBuffers {
+    hover: HoverControls,
+    handle_starts: Vec<usize>,
+    changed: Vec<TrackId>,
     handles: Vec<VisibleTangentHandle>,
     dense: Vec<VisibleGraphKey>,
     curve_segments: Vec<VisibleCurveSegment>,
@@ -573,7 +578,26 @@ fn project_curve(
             base,
         )
         .is_none_or(|b| !outside(axis, b));
-        if !evaluated_curve_visible {
+        // The first incoming value is outside the authored span tree. A linear
+        // tail can cross the viewport at the jump even when its last sample misses.
+        let first_jump_visible = committed.modifiers().is_empty()
+            && window.min < times[0].into()
+            && window.max >= times[0].into()
+            && matches!(
+                committed.pre_extrapolation,
+                Extrapolation::Hold | Extrapolation::Linear
+            )
+            && samples.right_in_value(0).is_some_and(|incoming| {
+                let outgoing = samples.values()[0];
+                !outside(
+                    axis,
+                    SpanValueBounds {
+                        min_v: incoming.min(outgoing),
+                        max_v: incoming.max(outgoing),
+                    },
+                )
+            });
+        if !evaluated_curve_visible && !first_jump_visible {
             return Ok(dense);
         }
     }
@@ -625,19 +649,40 @@ fn project_modified_curve(
         .resolve_curve_track(graph.style.track_id, graph.input.read_view)?
         .samples()
         .times();
-    let knot = |t: TickReal| {
-        times
-            .binary_search_by_key(&t, |time| TickReal::from_tick(*time))
-            .is_ok()
-    };
-    let mut style = graph.style.trimmed(!knot(window.min), !knot(window.max));
-    if times.first().is_none_or(|t| window.min < (*t).into())
-        || times.last().is_none_or(|t| window.max > (*t).into())
-    {
-        style.origin |= Origin::EXTRAPOLATED;
+    let first = times.first().copied().map(TickReal::from_tick);
+    let last = times.last().copied().map(TickReal::from_tick);
+    let mut start = window.min;
+    for end in [first, last, Some(window.max)].into_iter().flatten() {
+        if end <= start || end > window.max {
+            continue;
+        }
+        let knot = |t: TickReal| {
+            times
+                .binary_search_by_key(&t, |time| TickReal::from_tick(*time))
+                .is_ok()
+        };
+        let mut style = graph.style.trimmed(!knot(start), !knot(end));
+        if first.is_none_or(|t| start < t) || last.is_none_or(|t| end > t) {
+            style.origin |= Origin::EXTRAPOLATED;
+        }
+        project_modified_interval(doc, graph, modifiers, out, style, start, end)?;
+        start = end;
     }
-    let steps = libm::ceil(window.width_px * 2.0).clamp(2.0, 4096.0) as u128;
-    let extent = window.max.0.abs_diff(window.min.0);
+    Ok(())
+}
+
+fn project_modified_interval(
+    doc: &TimelineDoc,
+    graph: GraphCurve<'_>,
+    modifiers: &[CurveModifier],
+    out: &mut TimelineViewSnapshot,
+    style: CurveStyle,
+    start: TickReal,
+    end: TickReal,
+) -> Result<()> {
+    let window = graph.input.window;
+    let steps = libm::ceil((window.x(end) - window.x(start)) * 2.0).clamp(2.0, 4096.0) as u128;
+    let extent = end.0.abs_diff(start.0);
     let whole = extent / steps;
     let remainder = extent % steps;
     let mut writer = PolylineWriter::new(&mut out.polyline_points, graph.rect(), style.endpoints);
@@ -665,18 +710,18 @@ fn project_modified_curve(
         }
         previous = Some((time, point));
     };
-    let mut boundary = next_range_boundary(modifiers, window.min, window.max);
+    let mut boundary = next_range_boundary(modifiers, start, end);
     for step in 0..=steps {
         // Unsigned local interpolation spans even opposite i64 extremes without
         // conversion of the absolute coordinate to floating point.
         let offset = whole * step + remainder * step / steps;
-        let time = TickReal(window.min.0.wrapping_add(offset as i128));
+        let time = TickReal(start.0.wrapping_add(offset as i128));
         while let Some(edge) = boundary.filter(|&edge| edge <= time) {
             // Sample both sides even when a whole modifier range fits between
             // adjacent pixel samples. The boundary owns the outgoing value.
             append(TickReal(edge.0 - 1));
             append(edge);
-            boundary = next_range_boundary(modifiers, edge, window.max);
+            boundary = next_range_boundary(modifiers, edge, end);
         }
         append(time);
     }
@@ -1370,6 +1415,11 @@ pub(super) fn select(
     input: ProjectionInput<'_>,
     out: &mut TimelineViewSnapshot,
 ) -> Result<()> {
+    for &(i, _) in &out.active_keys {
+        if let Some(range) = out.scratch_curve_ranges.get_mut(i) {
+            range.selection = [0; 2];
+        }
+    }
     out.active_keys.clear();
     for group in input.keys.chunk_by(|a, b| a.0 == b.0) {
         let track = group[0].0;
@@ -1393,8 +1443,11 @@ pub(super) fn select(
                 .extend(range.map(|j| j as u32));
         }
     }
+    let mut offset = 0;
     for keys in out.active_keys.chunk_by(|a, b| a.0 == b.0) {
         let i = keys[0].0;
+        out.scratch_curve_ranges[i].selection = [offset, offset + keys.len()];
+        offset += keys.len();
         let r = &out.curve_offsets[i];
         let curve = doc.resolve_curve_track(r.track_id, input.read_view)?;
         let selected = |index| keys.binary_search(&(i, index)).is_ok();
@@ -1416,97 +1469,221 @@ pub(super) fn select(
     Ok(())
 }
 
-pub(super) fn controls(
+fn append_controls(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    axis: Option<ValueAxis>,
+    out: &mut TimelineViewSnapshot,
+    (i, index): (usize, usize),
+    selected: bool,
+) -> Result<()> {
+    let Some(axis) = axis else {
+        return Ok(());
+    };
+    let state = &mut out.interaction;
+    let range = &out.scratch_curve_ranges[i];
+    let track_id = range.track;
+    let axis = out
+        .y_axis_info
+        .normalization_ranges
+        .get(i)
+        .map_or(axis, |r| axis.with_range([r.min, r.max]));
+    let graph = GraphCurve {
+        input,
+        axis,
+        style: CurveStyle::authored(track_id),
+    };
+    let curve = doc.resolve_curve_track(track_id, input.read_view)?;
+    let samples = curve.samples();
+    if !input.window.contains(samples.times()[index].into()) {
+        return Ok(());
+    }
+    if range.dense
+        && let Some(key) = graph.key(curve, index)
+    {
+        state.dense_graph_keys.push(key);
+    }
+    let key_id = key_id(curve, index);
+    for (left, side) in [
+        (index.checked_sub(1), TangentSide::Incoming),
+        (
+            (index + 1 < samples.times().len()).then_some(index),
+            TangentSide::Outgoing,
+        ),
+    ] {
+        let Some(left) = left else {
+            continue;
+        };
+        if samples.tangents()[left].interpolation != Interpolation::CubicBezier {
+            continue;
+        }
+        let [p0, p1, p2, p3] = CurveSpan::new(samples, left).controls(graph);
+        let (knot, handle) = match side {
+            TangentSide::Incoming => (p3, p2),
+            TangentSide::Outgoing => (p0, p1),
+        };
+        if !graph.rect().contains(knot)
+            || handle
+                .iter()
+                .any(|p| !p.is_finite() || p.abs() > f64::from(f32::MAX))
+        {
+            continue;
+        }
+        let hovered = !selected
+            && matches!(input.overlay.hovered,Some(super::HoverTarget::TangentHandle{side:s,..}) if s==side);
+        state.tangent_handles.push(VisibleTangentHandle {
+            track_id,
+            key_id,
+            side,
+            knot_px: knot.map(finite_pixel),
+            handle_px: handle.map(finite_pixel),
+            selected,
+            hovered,
+        });
+    }
+    Ok(())
+}
+
+// Selected controls occupy a stable prefix. The only transient storage is the
+// hovered key and its two handles, or one highlight within the selected prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HoverControls {
+    highlighted: Option<usize>,
+    extra_handles: usize,
+    extra_dense: bool,
+    track: Option<TrackId>,
+}
+
+fn apply_hover(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    axis: Option<ValueAxis>,
+    out: &mut TimelineViewSnapshot,
+) -> Result<HoverControls> {
+    let mut result = HoverControls::default();
+    let Some((track, key)) = input.overlay.hovered_key() else {
+        return Ok(result);
+    };
+    let Some(i) = out.curve_index(track) else {
+        return Ok(result);
+    };
+    let Some(index) = dense_index(doc.resolve_curve_track(track, input.read_view)?, key) else {
+        return Ok(result);
+    };
+    let [start, end] = out.scratch_curve_ranges[i].selection;
+    if let Ok(offset) = out.active_keys[start..end].binary_search(&(i, index)) {
+        if let Some(super::HoverTarget::TangentHandle { side, .. }) = input.overlay.hovered {
+            let positions = &out.scratch_graph.handle_starts;
+            let first = positions[start + offset];
+            let handles =
+                &mut out.interaction.tangent_handles[first..positions[start + offset + 1]];
+            for (local, handle) in handles.iter_mut().enumerate() {
+                if handle.side == side {
+                    handle.hovered = true;
+                    result.highlighted = Some(first + local);
+                    result.track = Some(track);
+                }
+            }
+        }
+    } else {
+        let handles = out.interaction.tangent_handles.len();
+        let dense = out.interaction.dense_graph_keys.len();
+        append_controls(doc, input, axis, out, (i, index), false)?;
+        result.extra_handles = out.interaction.tangent_handles.len() - handles;
+        result.extra_dense = out.interaction.dense_graph_keys.len() != dense;
+        if result.extra_handles != 0 || result.extra_dense {
+            result.track = Some(track);
+        }
+    }
+    Ok(result)
+}
+
+fn update_hover(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
     axis: Option<ValueAxis>,
     out: &mut TimelineViewSnapshot,
 ) -> Result<bool> {
-    let hovered = if let Some((track, key)) = input.overlay.hovered_key()
-        && let Some(i) = out.curve_index(track)
-    {
-        dense_index(doc.resolve_curve_track(track, input.read_view)?, key).map(|index| (i, index))
+    let old = out.scratch_graph.hover;
+    let state = &mut out.interaction;
+    if let Some(j) = old.highlighted {
+        state.tangent_handles[j].hovered = false;
+    }
+    let start = state.tangent_handles.len() - old.extra_handles;
+    let handles = [
+        state.tangent_handles.get(start).copied(),
+        state.tangent_handles.get(start + 1).copied(),
+    ];
+    state.tangent_handles.truncate(start);
+    let dense = if old.extra_dense {
+        state.dense_graph_keys.pop()
     } else {
         None
     };
+    let next = apply_hover(doc, input, axis, out)?;
+    out.scratch_graph.hover = next;
+    let state = &out.interaction;
+    let next_handles = [
+        state.tangent_handles.get(start).copied(),
+        state.tangent_handles.get(start + 1).copied(),
+    ];
+    let next_dense = state
+        .dense_graph_keys
+        .get(state.selected_dense_graph_keys.len())
+        .copied();
+    if old != next || handles != next_handles || dense != next_dense {
+        for id in [old.track, next.track.filter(|id| Some(*id) != old.track)]
+            .into_iter()
+            .flatten()
+        {
+            out.damage.push(super::ProjectionDamage::Handles(id));
+        }
+    }
+    let identity = |h: VisibleTangentHandle| (h.track_id, h.key_id, h.side);
+    Ok(dense != next_dense
+        || handles.map(|h| h.map(identity)) != next_handles.map(|h| h.map(identity)))
+}
+
+pub(super) fn controls(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    axis: Option<ValueAxis>,
+    out: &mut TimelineViewSnapshot,
+    hover_only: bool,
+) -> Result<bool> {
+    if hover_only {
+        return update_hover(doc, input, axis, out);
+    }
     let state = &mut out.interaction;
     let old = &mut out.scratch_graph;
     old.handles.clone_from(&state.tangent_handles);
     old.dense.clone_from(&state.dense_graph_keys);
+    let old_hover = old.hover;
+    let old_selected = old
+        .dense
+        .len()
+        .saturating_sub(usize::from(old.hover.extra_dense));
     state.tangent_handles.clear();
     state.dense_graph_keys.clear();
-    let split = hovered.map_or(0, |h| out.active_keys.partition_point(|&key| key < h));
-    let extra = hovered.filter(|h| out.active_keys.get(split) != Some(h));
-    for (i, index) in out.active_keys[..split]
-        .iter()
-        .copied()
-        .chain(extra)
-        .chain(out.active_keys[split..].iter().copied())
-    {
-        let Some(axis) = axis else {
-            break;
-        };
-        let range = &out.scratch_curve_ranges[i];
-        let track_id = range.track;
-        let axis = out
-            .y_axis_info
-            .normalization_ranges
-            .get(i)
-            .map_or(axis, |r| axis.with_range([r.min, r.max]));
-        let graph = GraphCurve {
-            input,
-            axis,
-            style: CurveStyle::authored(track_id),
-        };
-        let curve = doc.resolve_curve_track(track_id, input.read_view)?;
-        let samples = curve.samples();
-        if !input.window.contains(samples.times()[index].into()) {
-            continue;
-        }
-        if range.dense
-            && let Some(key) = graph.key(curve, index)
-        {
-            state.dense_graph_keys.push(key);
-        }
-        let key_id = key_id(curve, index);
-        for (left, side) in [
-            (index.checked_sub(1), TangentSide::Incoming),
-            (
-                (index + 1 < samples.times().len()).then_some(index),
-                TangentSide::Outgoing,
-            ),
-        ] {
-            let Some(left) = left else {
-                continue;
-            };
-            if samples.tangents()[left].interpolation != Interpolation::CubicBezier {
-                continue;
-            }
-            let [p0, p1, p2, p3] = CurveSpan::new(samples, left).controls(graph);
-            let (knot, handle) = match side {
-                TangentSide::Incoming => (p3, p2),
-                TangentSide::Outgoing => (p0, p1),
-            };
-            if !graph.rect().contains(knot)
-                || handle
-                    .iter()
-                    .any(|p| !p.is_finite() || p.abs() > f64::from(f32::MAX))
-            {
-                continue;
-            }
-            let hovered = hovered == Some((i, index))
-                && matches!(input.overlay.hovered,Some(super::HoverTarget::TangentHandle{side:s,..}) if s==side);
-            state.tangent_handles.push(VisibleTangentHandle {
-                track_id,
-                key_id,
-                side,
-                knot_px: knot.map(finite_pixel),
-                handle_px: handle.map(finite_pixel),
-                selected: extra != Some((i, index)),
-                hovered,
-            });
-        }
+    state.selected_dense_graph_keys.clear();
+    old.handle_starts.clear();
+    for j in 0..out.active_keys.len() {
+        let key = out.active_keys[j];
+        out.scratch_graph
+            .handle_starts
+            .push(out.interaction.tangent_handles.len());
+        append_controls(doc, input, axis, out, key, true)?;
     }
+    out.scratch_graph
+        .handle_starts
+        .push(out.interaction.tangent_handles.len());
+    let state = &mut out.interaction;
+    state
+        .selected_dense_graph_keys
+        .extend((0..state.dense_graph_keys.len()).map(|i| i as u32));
+    out.scratch_graph.hover = apply_hover(doc, input, axis, out)?;
+    let state = &out.interaction;
+    let old = &mut out.scratch_graph;
     let handles = |h: &VisibleTangentHandle| (h.track_id, h.key_id, h.side);
     let keys = |k: &VisibleGraphKey| (k.track_id, k.key_id);
     let rebased = !old
@@ -1519,28 +1696,78 @@ pub(super) fn controls(
             .iter()
             .map(keys)
             .eq(state.dense_graph_keys.iter().map(keys));
-    if out.damage.contains(&super::ProjectionDamage::Styles)
-        && (old.handles != state.tangent_handles || old.dense != state.dense_graph_keys)
-    {
-        for track in old
-            .handles
-            .iter()
-            .chain(&state.tangent_handles)
-            .map(|h| h.track_id)
-            .chain(
-                old.dense
-                    .iter()
-                    .chain(&state.dense_graph_keys)
-                    .map(|k| k.track_id),
-            )
+    if out.damage.contains(&super::ProjectionDamage::Styles) {
+        let changed = &mut old.changed;
+        changed.clear();
+        let old_handles = old.handles.len().saturating_sub(old_hover.extra_handles);
+        let new_handles = state.tangent_handles.len() - old.hover.extra_handles;
+        let new_selected = state.selected_dense_graph_keys.len();
+        changed_tracks(
+            &old.handles[..old_handles],
+            &state.tangent_handles[..new_handles],
+            |h| h.track_id,
+            &out.curve_by_slot,
+            changed,
+        );
+        changed_tracks(
+            &old.dense[..old_selected],
+            &state.dense_graph_keys[..new_selected],
+            |k| k.track_id,
+            &out.curve_by_slot,
+            changed,
+        );
+        if old.handles[old_handles..] != state.tangent_handles[new_handles..]
+            || old.dense[old_selected..] != state.dense_graph_keys[new_selected..]
         {
-            let damage = super::ProjectionDamage::Handles(track);
-            if out.damage.last() != Some(&damage) {
-                out.damage.push(damage);
-            }
+            changed.extend(old_hover.track);
+            changed.extend(old.hover.track);
         }
+        changed.sort_unstable();
+        changed.dedup();
+        out.damage.extend(
+            changed
+                .iter()
+                .copied()
+                .map(super::ProjectionDamage::Handles),
+        );
     }
     Ok(rebased)
+}
+
+// Compare per-track runs, ignoring shifts caused by inserts on earlier tracks.
+fn changed_tracks<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    track: impl Fn(&T) -> TrackId,
+    slots: &[usize],
+    changed: &mut Vec<TrackId>,
+) {
+    let order = |id: TrackId| {
+        slots
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    let mut a = old.chunk_by(|x, y| track(x) == track(y)).peekable();
+    let mut b = new.chunk_by(|x, y| track(x) == track(y)).peekable();
+    while let Some((x, y)) = a.peek().zip(b.peek()) {
+        let left = track(&x[0]);
+        let right = track(&y[0]);
+        if left == right {
+            if x != y {
+                changed.push(left);
+            }
+            a.next();
+            b.next();
+        } else if order(right) < order(left) {
+            changed.push(right);
+            b.next();
+        } else {
+            changed.push(left);
+            a.next();
+        }
+    }
+    changed.extend(a.chain(b).map(|run| track(&run[0])));
 }
 
 impl TimelineViewSnapshot {

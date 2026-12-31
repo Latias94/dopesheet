@@ -65,7 +65,7 @@ impl HitRadii {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum HandleSide {
     In,
     Out,
@@ -186,12 +186,11 @@ impl<'a> HitTest<'a> {
         overlay: &ViewOverlayInput<'a>,
         grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
     ) -> Self {
-        let sorted =
-            (grouped.is_none() && !overlay.selected_keys.is_sorted_by_key(|p| p.0)).then(|| {
-                let mut keys = overlay.selected_keys.to_vec();
-                keys.sort_unstable();
-                keys
-            });
+        let sorted = (grouped.is_none() && !overlay.selected_keys.is_sorted()).then(|| {
+            let mut keys = overlay.selected_keys.to_vec();
+            keys.sort_unstable();
+            keys
+        });
         Self {
             doc,
             viewport,
@@ -652,20 +651,17 @@ impl<'a> HitTest<'a> {
                     }
                     let hx = libm::fma(dt, self.viewport.px_per_tick(), time);
                     let hy = geometry.y_offset(value, dv, axis, pane);
-                    keep_nearest(
-                        &mut closest,
-                        libm::hypot(hx - x, hy - y),
-                        self.radii.handle_px,
-                        HitTarget::TangentHandle {
-                            track,
-                            key: ids[index],
-                            side,
-                        },
-                    );
+                    let distance = libm::hypot(hx - x, hy - y);
+                    let target = (track, ids[index], side);
+                    if within(distance, self.radii.handle_px)
+                        && closest.is_none_or(|best| (distance, target) < best)
+                    {
+                        closest = Some((distance, target));
+                    }
                 }
             }
         }
-        closest.map(|(_, target)| target)
+        closest.map(|(_, (track, key, side))| HitTarget::TangentHandle { track, key, side })
     }
 
     fn cage_handle(

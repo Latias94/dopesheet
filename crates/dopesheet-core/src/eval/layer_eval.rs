@@ -3,8 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::error::{CoreError, Result};
-use crate::id::TrackId;
-use crate::model::{TimelineDoc, TrackFlags, TrackKind};
+use crate::model::{TimelineDoc, TrackKind};
 use crate::time::TickReal;
 
 pub use super::curve_eval::LayerCurveRequest;
@@ -33,7 +32,7 @@ impl LayerBatchPlan {
 /// Applies scalar layers in request order, starting from `base_values` on every call.
 ///
 /// An unmuted, nonzero solo layer suppresses other requests across all output slots.
-/// Muted layers and descendants of muted or locked groups are inactive. Control tracks
+/// Playback honors inherited mute and solo. Locks only affect edits. Control tracks
 /// are sampled with modifiers independently of mixer flags and need no layer request.
 pub fn evaluate_layers_batch(
     doc: &TimelineDoc,
@@ -97,11 +96,11 @@ pub fn evaluate_layers_batch_with_plan(
                 return Err(CoreError::NonFiniteOrOutOfDomain("effective layer weight"));
             }
         }
-        let flags = entry.properties().flags;
-        if flags.contains(TrackFlags::MUTE) || layer_ancestor_blocked(doc, request.track) {
+        let eligibility = super::EvalPolicy::playback().eligibility(doc, request.track);
+        if eligibility.blocked {
             weight = 0.0;
         }
-        let layer_solo = doc.has_solo_track() && flags.contains(TrackFlags::SOLO);
+        let layer_solo = eligibility.solo_eligible;
         solo |= layer_solo && weight != 0.0;
         plan.weights.push(LayerWeight {
             weight,
@@ -120,13 +119,4 @@ pub fn evaluate_layers_batch_with_plan(
         }
     }
     Ok(())
-}
-
-fn layer_ancestor_blocked(doc: &TimelineDoc, track: TrackId) -> bool {
-    doc.ancestors_of(track).any(|ancestor| {
-        doc.track(ancestor).is_some_and(|entry| {
-            let flags = entry.properties().flags;
-            flags.contains(TrackFlags::MUTE) || flags.contains(TrackFlags::LOCKED)
-        })
-    })
 }

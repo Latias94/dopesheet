@@ -139,8 +139,15 @@ impl MultiViewHost {
             }
             if link.contains(Link::PLAYHEAD) {
                 accepted |= Link::PLAYHEAD;
-                if session.playback().playhead() != playhead {
-                    session.playback_mut().seek(playhead);
+                let clock = match pane.clock {
+                    crate::ClockBinding::Shared => &mut self.playback,
+                    crate::ClockBinding::Group(id) => {
+                        &mut self.clocks.get_mut(&id).expect("registered clock").playback
+                    }
+                    _ => session.playback_mut(),
+                };
+                if clock.playhead() != playhead {
+                    clock.seek(playhead);
                 }
             }
             if link.contains(Link::FOLLOW_PREVIEW) {
@@ -185,6 +192,19 @@ impl MultiViewHost {
             if accepted != Link::empty() {
                 pane.last_link = Some(stamp);
                 pane.link_state.observe(session, accepted);
+            }
+        }
+        if changed.contains(Link::PLAYHEAD) {
+            // Visit each member once even when several linked targets share a clock.
+            for pane in self.panes.values_mut() {
+                if pane
+                    .clock_source(&self.playback, &self.clocks)
+                    .is_some_and(|clock| clock.revisions() != pane.observed_clock)
+                {
+                    pane.follow_clock(&self.playback, &self.clocks);
+                    pane.link_state
+                        .observe_clock(pane.session.playback().playhead());
+                }
             }
         }
         if let Some(source) = self.panes.get_mut(&origin) {

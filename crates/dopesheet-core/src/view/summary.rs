@@ -320,7 +320,7 @@ pub(super) fn select(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
     out: &mut TimelineViewSnapshot,
-) -> Result<()> {
+) {
     fn select_indices<T: Copy + Ord>(
         scratch: &mut Vec<T>,
         selection: &[T],
@@ -370,45 +370,98 @@ pub(super) fn select(
                 state.selected_dopesheet_keys.push(i as u32);
             }
         }
-        // Resolve each contributing owner only once per group, including gesture duplicates.
-        let mut offset = 0;
-        for group in out
-            .summary_keys
-            .chunk_by(|a, b| a.group_track_id == b.group_track_id)
-        {
-            let counts = &mut out.summary_counts;
-            counts.clear();
-            counts.resize(group.len(), 0);
-            for track in input.rows.summary(group[0].group_track_id) {
-                if input.selected_keys(track).is_empty() {
-                    continue;
+        select_summaries(doc, input, out);
+    }
+}
+
+// The filter index already accounts for selected-only queries and collapsed
+// descendants. Walk only selected owners and their visible summary ancestors.
+fn select_summaries(doc: &TimelineDoc, input: ProjectionInput<'_>, out: &mut TimelineViewSnapshot) {
+    let Some(first) = out
+        .visible_rows
+        .first()
+        .filter(|_| !out.summary_keys.is_empty())
+    else {
+        return;
+    };
+    let hits = &mut out.summary_counts;
+    hits.clear();
+    let rows = input.rows;
+    for group in input.keys.chunk_by(|a, b| a.0 == b.0) {
+        let track = group[0].0;
+        if !rows.expanded.matches_summary(track) {
+            continue;
+        }
+        let Some(entry) = doc.track(track) else {
+            continue;
+        };
+        let preview = input.read_view != crate::model::preview::ReadView::Committed;
+        let curve_preview = if preview && matches!(entry.kind(), TrackKind::Curve(_)) {
+            match doc.resolve_curve_track(track, input.read_view) {
+                Ok(ResolvedCurveTrack::Preview(p)) => Some(p),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let tick_of = |key| -> Option<Tick> {
+            Some(match entry.kind() {
+                TrackKind::Curve(curve) => {
+                    let i = curve.dense_index(key)?;
+                    curve_preview.map_or(curve.times()[i], |p| p.gesture_keys()[i].current.tick)
                 }
-                let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
-                if let Some(keys) =
-                    key_series(doc, input, track, entry.kind(), &mut out.scratch_key_order)?
-                {
-                    for i in keys.in_window(input.window) {
-                        if input.key_selected(track, keys.id(i))
-                            && let Ok(j) = group.binary_search_by_key(&keys.tick(i), |m| m.tick)
-                        {
-                            counts[j] += 1;
-                        }
+                TrackKind::Quat(q) => {
+                    let i = q.dense_index(key)?;
+                    doc.preview()
+                        .quat(track)
+                        .filter(|_| preview)
+                        .map_or(q.times()[i], |p| p.gesture_keys()[i].current.tick)
+                }
+                TrackKind::Discrete(d) => {
+                    let i = d.dense_index(key)?;
+                    doc.preview()
+                        .discrete(track)
+                        .filter(|_| preview)
+                        .map_or(d.times()[i], |p| p.gesture_keys()[i].current.0)
+                }
+                _ => return None,
+            })
+        };
+        for selected in group.chunk_by(|a, b| a == b) {
+            let Some(tick) = tick_of(selected[0].1) else {
+                continue;
+            };
+            for parent in doc.ancestors_of(track) {
+                let Some(row) = rows
+                    .expanded
+                    .row_of_track(parent)
+                    .and_then(|i| i.checked_sub(first.row_index as usize))
+                else {
+                    continue;
+                };
+                if let Some(offsets) = out.row_offsets.get(row) {
+                    let start = offsets[1];
+                    let end = start + out.row_sizes[row][1];
+                    if let Ok(j) =
+                        out.summary_keys[start..end].binary_search_by_key(&tick, |m| m.tick)
+                    {
+                        hits.push(start + j);
                     }
                 }
             }
-            for (i, (&count, summary)) in counts.iter().zip(group).enumerate() {
-                if count != 0 {
-                    state.summary_selections.push(super::SummarySelection {
-                        summary_index: (offset + i) as u32,
-                        all_selected: count == summary.key_count,
-                        any_selected: true,
-                    });
-                }
-            }
-            offset += group.len();
         }
     }
-    Ok(())
+    hits.sort_unstable();
+    for group in hits.chunk_by(|a, b| a == b) {
+        let index = group[0];
+        out.interaction
+            .summary_selections
+            .push(super::SummarySelection {
+                summary_index: index as u32,
+                all_selected: group.len() == out.summary_keys[index].key_count,
+                any_selected: true,
+            });
+    }
 }
 
 #[derive(Clone, Copy)]

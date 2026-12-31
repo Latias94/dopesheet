@@ -375,6 +375,7 @@ pub struct InteractionSnapshot {
     pub selected_markers: Vec<u32>,
     pub selected_curve_segments: Vec<u32>,
     pub selected_graph_keys: Vec<u32>,
+    pub selected_dense_graph_keys: Vec<u32>,
     pub summary_selections: Vec<SummarySelection>,
     /// Visible selected or hovered keys on curves rendered at M4 density.
     pub dense_graph_keys: Vec<VisibleGraphKey>,
@@ -396,6 +397,7 @@ impl InteractionSnapshot {
         self.selected_markers.clear();
         self.selected_curve_segments.clear();
         self.selected_graph_keys.clear();
+        self.selected_dense_graph_keys.clear();
     }
     pub fn summary_selection(&self, index: usize) -> Option<SummarySelection> {
         let index = u32::try_from(index).ok()?;
@@ -418,6 +420,9 @@ impl InteractionSnapshot {
     }
     pub fn is_curve_segment_selected(&self, index: usize) -> bool {
         u32::try_from(index).is_ok_and(|i| self.selected_curve_segments.binary_search(&i).is_ok())
+    }
+    pub fn is_dense_graph_key_selected(&self, index: usize) -> bool {
+        u32::try_from(index).is_ok_and(|i| self.selected_dense_graph_keys.binary_search(&i).is_ok())
     }
     pub fn is_graph_key_selected(&self, index: usize) -> bool {
         u32::try_from(index).is_ok_and(|i| self.selected_graph_keys.binary_search(&i).is_ok())
@@ -1682,14 +1687,15 @@ fn render(
     let axis = snapshot.value_axis(viewport).ok();
     if layers.selection {
         snapshot.interaction.clear_selection();
-        super::summary::select(doc, input, snapshot)?;
+        super::summary::select(doc, input, snapshot);
         super::graph::select(doc, input, snapshot)?;
     }
     if layers.hover {
         snapshot.interaction.hovered = input.overlay.hovered;
     }
     if layers.controls {
-        control_rebased = super::graph::controls(doc, input, axis, snapshot)?;
+        let hover_only = layers.hover && !layers.selection && !layers.curves && !redraw_graph;
+        control_rebased = super::graph::controls(doc, input, axis, snapshot, hover_only)?;
     }
     if layers.overlay {
         snapshot.snap_guides_px.clear();

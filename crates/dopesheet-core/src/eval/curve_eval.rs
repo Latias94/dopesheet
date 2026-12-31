@@ -49,13 +49,11 @@ pub(crate) fn resolved_sampler(
     view: ReadView,
 ) -> Result<ScalarRead<'_>> {
     let (entry, curve) = scalar_entry(doc, track_id)?;
-    let mut read = ScalarRead::new(doc, track_id, entry, curve);
-    if let ResolvedCurveTrack::Preview(preview) = doc.resolve_curve_track(track_id, view)? {
-        read.samples = preview.projected().samples();
-        read.default_value = preview.default_value();
-        read.binding.preview_seq = doc.preview_seq();
-    }
-    Ok(read)
+    let read = ScalarRead::new(doc, track_id, entry, curve);
+    Ok(match doc.resolve_curve_track(track_id, view)? {
+        ResolvedCurveTrack::Preview(preview) => read.with_preview(preview, doc.preview_seq()),
+        ResolvedCurveTrack::Committed(_) => read,
+    })
 }
 
 fn scalar_entry(doc: &TimelineDoc, track: TrackId) -> Result<(&TrackEntry, &CurveTrack)> {
@@ -77,6 +75,18 @@ pub(crate) struct ScalarRead<'a> {
 impl<'a> ScalarRead<'a> {
     fn new(doc: &TimelineDoc, track: TrackId, entry: &TrackEntry, curve: &'a CurveTrack) -> Self {
         Self::from_curve(curve, CursorBinding::new(doc, track, entry))
+    }
+
+    #[cfg(feature = "edit")]
+    fn with_preview(
+        mut self,
+        preview: &'a crate::model::preview::PreviewCurveTrack,
+        seq: u64,
+    ) -> Self {
+        self.samples = preview.projected().samples();
+        self.default_value = preview.default_value();
+        self.binding.preview_seq = seq;
+        self
     }
 
     fn from_curve(curve: &'a CurveTrack, binding: CursorBinding) -> Self {
@@ -739,10 +749,14 @@ impl CurveSources {
         if matches!(params.view, EvalReadView::Preview(_)) {
             // Preview samples never enter the committed span cache.
             for ((&track, span), value) in self.tracks.iter().zip(spans).zip(values) {
-                if doc.preview().track_index(track).is_some() {
-                    *value =
-                        evaluate_curve_at_view(doc, track, ReadView::ActivePreview, time, None)
-                            .expect("validated publication and scalar source");
+                if let ResolvedCurveTrack::Preview(preview) = doc
+                    .resolve_curve_track(track, ReadView::ActivePreview)
+                    .expect("validated scalar source")
+                {
+                    let (entry, curve) = scalar_entry(doc, track).expect("validated scalar source");
+                    *value = ScalarRead::new(doc, track, entry, curve)
+                        .with_preview(preview, doc.preview_seq())
+                        .sample(time, None);
                 } else {
                     let modifiers = compiled_curve(doc, track.index()).modifiers();
                     let mapped = eval_modifier_time(modifiers, time);
