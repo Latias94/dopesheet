@@ -175,6 +175,75 @@ fn external_history_panels_leave_publication_to_the_host() {
 }
 
 #[test]
+fn external_release_blocks_same_frame_delete_and_next_edit_until_hidden_preview_is_accepted() {
+    check_release(dopesheet::CommitPolicy::External);
+}
+
+#[test]
+fn external_history_preserves_immediate_drag_inverse_against_same_frame_delete() {
+    check_release(dopesheet::CommitPolicy::Immediate);
+}
+
+fn check_release(policy: dopesheet::CommitPolicy) {
+    let (mut ws, track, a, ..) = mixed_rows();
+    let original = key(&ws, track, a).tick;
+    ws.session_mut().snap_config.enabled_time = false;
+    ws.set_commit_policy(policy);
+    ws.set_history_policy(dopesheet::HistoryPolicy::External);
+    let stamp = ws.stamp();
+    let mut imgui = Headless::new();
+    imgui
+        .context
+        .io_mut()
+        .set_config_input_trickle_event_queue(false);
+    let config = TimelineWidgetConfig::default();
+    let mut widget = TimelineWidget::new();
+    let mut point = [0.; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        let viewport = &ws.session().viewport;
+        let [x, y] = outliner_origin(ui, viewport);
+        let (px, py) = local_key(&ws, a);
+        point = [x + viewport.layout.header_width_px + px, y + py];
+    });
+    let mut show = |ui: &Ui, ws: &mut DopesheetWorkspace| {
+        let out = widget.show(ui, "timeline", ws, &config).unwrap();
+        if policy == dopesheet::CommitPolicy::External {
+            assert!(out.committed.is_none() && !out.changes.document_changed);
+            assert_eq!(ws.stamp(), stamp);
+        }
+    };
+    imgui.mouse(point);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| show(ui, &mut ws));
+    imgui.mouse([point[0] + 80., point[1]]);
+    imgui.frame(|ui| show(ui, &mut ws));
+    assert!(ws.doc().active_preview_stamp().is_some());
+    imgui.button(MouseButton::Left, false);
+    imgui.context.io_mut().add_key_event(Key::Delete, true);
+    imgui.frame(|ui| {
+        assert!(ui.is_mouse_released(MouseButton::Left) && ui.is_key_pressed(Key::Delete));
+        show(ui, &mut ws);
+    });
+    let inverse = if policy == dopesheet::CommitPolicy::External {
+        let preview = ws.pending_transaction().unwrap().preview_stamp().unwrap();
+        imgui.context.io_mut().add_key_event(Key::Backspace, true);
+        imgui.frame(|ui| show(ui, &mut ws));
+        widget.cancel_input(&mut ws).unwrap();
+        assert_eq!(
+            ws.pending_transaction().unwrap().preview_stamp(),
+            Some(preview)
+        );
+        ws.accept_pending().unwrap().unwrap().undo.unwrap()
+    } else {
+        ws.take_last_undo_record().unwrap()
+    };
+    assert!(key(&ws, track, a).tick > original);
+    ws.replay_undo(inverse).unwrap();
+    assert_eq!(key(&ws, track, a).tick, original);
+}
+
+#[test]
 fn destructive_keys_go_to_one_canvas_in_a_shared_imgui_window() {
     let (mut first, _, track_a, key_a, _) = authored_keys();
     let (mut second, _, track_b, key_b, _) = authored_keys();

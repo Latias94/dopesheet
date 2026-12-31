@@ -136,6 +136,7 @@ Row kinds `0` through `5` denote group, scalar curve, quaternion, discrete, clip
 | 50 | `hover_target` | Empty or six u32 words for kind, track pair, object pair and detail |
 | 51 | `curve_ranges` | Track and six record ranges as above |
 | 52 | `dirty_ranges` | Four u32 words per patch as above |
+| 53 | `selected_dense_graph_keys` | Sorted u32 record indices into `dense_graph_keys`, replaced with the controls layer |
 
 Hover kinds 1 through 6 denote key, tangent, clip body, clip edge, marker and row. Detail is one for an outgoing tangent or end edge and zero otherwise. Rows have a zero object pair. Tangent buffers 16 and 17 also belong to the dynamic controls layer.
 

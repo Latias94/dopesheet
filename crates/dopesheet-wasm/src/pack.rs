@@ -123,7 +123,6 @@ impl SnapshotBuffers {
         doc: &TimelineDoc,
         snapshot: &TimelineViewSnapshot,
         layers: UpdatedLayers,
-        selected_keys: &[(dopesheet::TrackId, dopesheet::KeyId)],
     ) {
         if layers.geometry {
             self.pack_keys(snapshot, None);
@@ -173,7 +172,7 @@ impl SnapshotBuffers {
             self.hover_target.extend(hover_words(target));
         }
         if layers.controls {
-            self.pack_controls(snapshot, selected_keys);
+            self.pack_controls(snapshot);
         }
         if layers.ruler {
             self.pack_ruler(doc.timebase(), snapshot);
@@ -328,20 +327,16 @@ impl SnapshotBuffers {
         );
     }
 
-    fn pack_controls(
-        &mut self,
-        snapshot: &TimelineViewSnapshot,
-        selected_keys: &[(dopesheet::TrackId, dopesheet::KeyId)],
-    ) {
-        for key in &snapshot.interaction.dense_graph_keys {
+    fn pack_controls(&mut self, snapshot: &TimelineViewSnapshot) {
+        let interaction = &snapshot.interaction;
+        self.selected_dense_graph_keys
+            .extend_from_slice(&interaction.selected_dense_graph_keys);
+        let hover = interaction.hovered.and_then(HoverTarget::key);
+        for (index, key) in interaction.dense_graph_keys.iter().enumerate() {
             self.dense_graph_keys.extend(key.position_px);
             let mut words = graph_key_words(key);
-            let hovered = snapshot.interaction.hovered.and_then(HoverTarget::key)
-                == Some((key.track_id, key.key_id));
-            words[5] = selection_flags(
-                !hovered || selected_keys.contains(&(key.track_id, key.key_id)),
-                hovered,
-            );
+            let hovered = hover == Some((key.track_id, key.key_id));
+            words[5] = selection_flags(interaction.is_dense_graph_key_selected(index), hovered);
             self.dense_graph_key_ids.extend(words);
         }
         for handle in &snapshot.interaction.tangent_handles {

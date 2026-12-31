@@ -92,6 +92,13 @@ impl TimelineWidgetOutput {
         };
     }
 
+    // External history gives the host one inverse to take after this frame.
+    pub(crate) fn awaiting_host(&self, ws: &TimelineEditor<'_>) -> bool {
+        ws.pending_transaction().is_some()
+            || (self.committed.is_some()
+                && ws.history_policy() == dopesheet::HistoryPolicy::External)
+    }
+
     fn finish_capture(
         &mut self,
         target: &mut TimelineEditor<'_>,
@@ -334,13 +341,18 @@ impl TimelineWidget {
             dopesheet::CaptureEffect::Release(button) => Some(button),
             _ => ws.captured_button(),
         };
-        out.needs_redraw = reconcile_modes(&mut ws)?;
-        if config.playback_drive == PlaybackDrive::Widget
+        let pending = out.awaiting_host(&ws);
+        let disabled = ui.begin_disabled_with_cond(pending);
+        out.needs_redraw = !pending && reconcile_modes(&mut ws)?;
+        if !pending
+            && config.playback_drive == PlaybackDrive::Widget
             && let TimelineEditor::Workspace(workspace) = &mut ws
         {
             advance_playback(ui, workspace, out)?;
         }
         self.toolbar(ui, &mut ws, config, out)?;
+        drop(disabled);
+        let disabled = ui.begin_disabled_with_cond(out.awaiting_host(&ws));
         if config.track_header_width > 0.0 {
             let current = &ws.session().track_filter;
             self.filter_scratch
@@ -353,6 +365,7 @@ impl TimelineWidget {
                 out.needs_redraw |= ws.set_track_filter(self.filter_scratch.clone())?;
             }
         }
+        drop(disabled);
         self.show_canvas(ui, &mut ws, ui.content_region_avail(), config, painter, out)?;
         let transport = ws.playback();
         let after = ws.session().revisions();
@@ -642,11 +655,16 @@ impl TimelineWidget {
         let split_top = split_sash_top(viewport);
         let [mx, my] = ui.mouse_pos();
         let (x, y) = (mx - origin[0], my - origin[1]);
-        if !ui.is_window_focused() || !ui.is_mouse_pos_valid() || ws.captured_button().is_some() {
+        let blocked = out.awaiting_host(ws);
+        if blocked
+            || !ui.is_window_focused()
+            || !ui.is_mouse_pos_valid()
+            || ws.captured_button().is_some()
+        {
             self.resizing = None;
         }
         let mut hovered = None;
-        if ws.captured_button().is_none() && ui.drag_drop_payload().is_none() {
+        if !blocked && ws.captured_button().is_none() && ui.drag_drop_payload().is_none() {
             let half = SASH_HALF_WIDTH;
             let header_left = if headers > 0.0 {
                 (headers - half).max(0.0)
@@ -746,7 +764,9 @@ impl TimelineWidget {
         };
         out.canvas_hovered = divider.is_none() && canvas_hovered;
         self.input.update(ui, ws, canvas_origin, out)?;
-        if out.canvas_hovered
+        let blocked = out.awaiting_host(ws);
+        if !blocked
+            && out.canvas_hovered
             && ui.is_mouse_clicked(MouseButton::Right)
             && !self.input.has_capture()
         {
@@ -756,7 +776,7 @@ impl TimelineWidget {
                 ui.open_popup("##timeline-context");
             }
         }
-        if headers > 0. {
+        if !blocked && headers > 0. {
             let [x, y] = ui.mouse_pos();
             let wheel = ui.io().mouse_wheel();
             if wheel != 0.
@@ -775,22 +795,23 @@ impl TimelineWidget {
             }
         }
         out.project(ws)?;
-        let row_action = if headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
-            ui.with_window_draw_list(|draw| {
-                header_input(
-                    ui,
-                    Canvas {
-                        draw,
-                        origin,
-                        theme: &config.theme,
-                    },
-                    headers,
-                    ws,
-                )
-            })
-        } else {
-            None
-        };
+        let row_action =
+            if !blocked && headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
+                ui.with_window_draw_list(|draw| {
+                    header_input(
+                        ui,
+                        Canvas {
+                            draw,
+                            origin,
+                            theme: &config.theme,
+                        },
+                        headers,
+                        ws,
+                    )
+                })
+            } else {
+                None
+            };
         let mut changed = false;
         if let Some(action) = row_action {
             let outcome = ws.execute_outliner_command(action)?;
@@ -798,7 +819,9 @@ impl TimelineWidget {
             out.accept(&outcome);
         }
         let stamp = ws.stamp();
-        changed |= self.context_menu.show_popup(ui, ws)?;
+        if !out.awaiting_host(ws) {
+            changed |= self.context_menu.show_popup(ui, ws)?;
+        }
         if stamp != ws.stamp() {
             out.committed = ws.last_commit().cloned();
         }
@@ -860,7 +883,7 @@ fn history_button(
         ("Redo", ws.redo_label())
     };
     let clicked = {
-        let _disabled = ui.begin_disabled_with_cond(label.is_none());
+        let _disabled = ui.begin_disabled_with_cond(label.is_none() || out.awaiting_host(ws));
         let clicked = ui.button_with_size(button, [50.0, 0.0]);
         tooltip(
             ui,

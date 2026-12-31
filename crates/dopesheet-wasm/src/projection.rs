@@ -192,12 +192,7 @@ impl WasmStudio {
         if layers.rows {
             self.buffers.pack_rows(doc, self.workspace.header_rows());
         }
-        self.buffers.pack(
-            doc,
-            snapshot,
-            replacements,
-            &self.workspace.session().selection.keys,
-        );
+        self.buffers.pack(doc, snapshot, replacements);
         self.buffers.record_replacements(replacements);
         self.dirty = layers;
 

@@ -190,6 +190,7 @@ pub struct TimelineWidget {
     last_frame: Option<u64>,
     last_input_frame: Option<u64>,
     frame_output: TimelineWidgetOutput,
+    last_pending: bool,
     frame_start_button: Option<PointerButton>,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
@@ -430,7 +431,7 @@ impl TimelineWidget {
             let new_frame = self.last_frame != Some(frame);
             if new_frame {
                 self.last_frame = Some(frame);
-                self.frame_output.playback_intervals.clear();
+                self.frame_output.clear();
                 // Input dispatch can consume a release queued by another pane.
                 self.frame_start_button = match target.take_pending_capture_release() {
                     dopesheet::CaptureEffect::Release(button) => Some(button),
@@ -460,9 +461,9 @@ impl TimelineWidget {
             let size = ui.available_size();
             self.canvas(ui, target, size, clip_painter, out)?;
             let pending = target.pending_transaction().is_some();
-            out.needs_redraw |= pending != self.frame_output.pending_transaction;
+            out.needs_redraw |= pending != self.last_pending;
             out.pending_transaction = pending;
-            self.frame_output.pending_transaction = pending;
+            self.last_pending = pending;
             out.needs_tick = target.playback().is_playing();
             if out.needs_tick || out.needs_redraw {
                 ui.ctx().request_repaint();

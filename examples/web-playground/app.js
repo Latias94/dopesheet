@@ -37,7 +37,7 @@ const layouts = {
   m4_spans: Float32Array, curve_ranges: Uint32Array, dirty_ranges: Uint32Array,
   selected_rows: Uint32Array, selected_dopesheet_keys: Uint32Array, selected_clips: Uint32Array,
   selected_markers: Uint32Array, selected_curve_segments: Uint32Array, selected_graph_keys: Uint32Array,
-  summary_selections: Uint32Array, dense_graph_keys: Float32Array, dense_graph_key_ids: Uint32Array,
+  summary_selections: Uint32Array, dense_graph_keys: Float32Array, dense_graph_key_ids: Uint32Array, selected_dense_graph_keys: Uint32Array,
   hover_target: Uint32Array,
   snap_guide_data: Uint32Array, retime_cage: Float32Array,
 };
@@ -600,10 +600,11 @@ function drawControls() {
     context.fill();
     context.stroke();
   }
-  for (let i = 0, m = 0; i < keys.length; i += keys.stride, m += ids.stride) {
-    const flags = ids.data[m + 5];
+  highlightRecords(buffers.selected_dense_graph_keys, ids, 1, (index, flags) => {
+    const i = index * keys.stride;
+    const m = index * ids.stride;
     drawKey(keys.data[i], keys.data[i + 1], flags & 1 ? 5.5 : 3.6, ids.data[m + 4], trackColor(ids.data[m]), flags);
-  }
+  });
 }
 
 function highlightRecords(selected, ids, kind, draw) {
@@ -1169,6 +1170,8 @@ function bindControls() {
     perform(() => studio.scroll_tracks(event.deltaY * wheelFactor(event)));
   }, { passive: false });
 
+  if (typeof studio.load_dsbin !== "function" || typeof studio.export_dsbin !== "function") return;
+  element("file-controls").disabled = false;
   const fileInput = element("file-input");
   let importRequest = 0;
   element("import").addEventListener("click", () => fileInput.click());
@@ -1213,7 +1216,16 @@ async function start() {
     if (!context || !staticContext || !interactionContext) throw new Error("A Canvas2D context is required.");
     const { default: init, WasmStudio } = await import("./pkg/dopesheet_wasm.js");
     await init();
-    studio = WasmStudio.new_studio_demo(canvas.clientWidth, canvas.clientHeight);
+    if (typeof WasmStudio.new_studio_demo === "function") {
+      studio = WasmStudio.new_studio_demo(canvas.clientWidth, canvas.clientHeight);
+    } else {
+      studio = new WasmStudio(canvas.clientWidth, canvas.clientHeight);
+      // Empty workspaces start in Dope Sheet view with a seconds ruler.
+      for (const button of element("view-modes").querySelectorAll("button")) {
+        button.setAttribute("aria-pressed", button.dataset.mode === "0");
+      }
+      element("ruler-mode").value = "0";
+    }
     prepareBuffers();
     syncTimebase();
     resize();
@@ -1221,7 +1233,7 @@ async function start() {
     bindControls();
     new ResizeObserver(resize).observe(canvas);
     element("loading").hidden = true;
-    for (const id of ["toolbar", "file-controls", "track-controls"]) element(id).disabled = false;
+    for (const id of ["toolbar", "track-controls"]) element(id).disabled = false;
     requestAnimationFrame(frame);
   } catch (error) {
     element("loading").textContent = "Could not start the studio. See README.md to build the WASM package and serve this directory over HTTP.";

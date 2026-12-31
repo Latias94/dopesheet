@@ -109,6 +109,25 @@ fn dense_curves_draw_filled_extrema_and_chronological_paths_without_allocating()
         assert!(controls.iter().any(|&(color, [vx, vy])| {
             color == bits(theme.playhead) && (vx - x).abs() < 1.0 && (vy - (y - 3.5)).abs() < 1.0
         }));
+        snapshot.interaction.hovered = Some(HoverTarget::Key {
+            track_id: track,
+            key_id: key,
+        });
+        for selected in [true, false] {
+            if !selected {
+                snapshot.interaction.selected_dense_graph_keys.clear();
+            }
+            let controls = vertices(&mut imgui, |ui, draw| {
+                render_snapshot_to_draw_list(ui, draw, [0.0; 2], &vp, &doc, &snapshot, &theme);
+            });
+            let near_key = |color| {
+                controls.iter().any(|&(c, [vx, vy])| {
+                    c == bits(color) && (vx - x).abs() < 1. && (vy - y).abs() < 6.
+                })
+            };
+            assert!(near_key(theme.text));
+            assert_eq!(near_key(theme.playhead), selected);
+        }
     }
 }
 

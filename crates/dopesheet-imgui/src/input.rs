@@ -76,10 +76,15 @@ impl CanvasInput {
         self.hover_sample = None;
         self.last_cursor = None;
         self.keyboard = None;
+        out.captured_button = None;
+        if ws.pending_transaction().is_some_and(|tx| {
+            tx.preview_stamp().is_some() && tx.origin() == Some(ws.session().id())
+        }) {
+            return Ok(());
+        }
         let cancelled = ws.cancel_gesture()?;
         out.needs_redraw |= cancelled.gesture.is_some();
         out.changes.selection_changed |= cancelled.selection_changed;
-        out.captured_button = None;
         Ok(())
     }
 
@@ -91,6 +96,13 @@ impl CanvasInput {
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let canvas_id = ui.get_id("##dopesheet-canvas");
+        if out.awaiting_host(ws) {
+            self.hover_sample = None;
+            if !ui.is_window_focused() {
+                self.clear_keyboard(ui, canvas_id);
+            }
+            return Ok(());
+        }
         let owner_key = keyboard_owner_key();
         self.grabbed = ws.captured_button().map(mouse_binding);
         let mouse_valid = ui.is_mouse_pos_valid();
@@ -142,6 +154,9 @@ impl CanvasInput {
                 self.last_cursor = Some(outcome.cursor);
                 self.grabbed = outcome.captured_button.map(mouse_binding);
                 out.accept(&outcome);
+                if out.awaiting_host(ws) {
+                    return Ok(());
+                }
             }
         }
         if let Some((_, button)) = self
@@ -163,12 +178,18 @@ impl CanvasInput {
         {
             self.cancel(ws, out)?;
         }
+        if out.awaiting_host(ws) {
+            return Ok(());
+        }
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
         if hovered && self.grabbed.is_none() && wheel != (0.0, 0.0) {
             let input =
                 ws.session()
                     .wheel_input(pointer_px, (-wheel.0 * 40., -wheel.1 * 40.), modifiers);
             out.accept(&ws.dispatch_input(input)?);
+            if out.awaiting_host(ws) {
+                return Ok(());
+            }
         }
         let owner = self.keyboard == Some(canvas_id)
             && ui.with_current_state_storage(|storage| {
@@ -180,6 +201,9 @@ impl CanvasInput {
             && (self.has_capture() || !ui.is_any_item_active())
         {
             self.shortcuts(ui, ws, modifiers, out)?;
+            if out.awaiting_host(ws) {
+                return Ok(());
+            }
             if ui.is_key_pressed(Key::Escape) {
                 self.clear_keyboard(ui, canvas_id);
             }
@@ -266,7 +290,7 @@ impl CanvasInput {
                     key: mapped,
                     modifiers,
                 })?);
-                if mapped == TimelineKey::Escape {
+                if mapped == TimelineKey::Escape || out.awaiting_host(ws) {
                     self.grabbed = ws.captured_button().map(mouse_binding);
                     break;
                 }

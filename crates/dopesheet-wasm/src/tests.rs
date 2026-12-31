@@ -270,7 +270,7 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
     });
     studio
         .buffers
-        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, &[]);
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
     assert_eq!(studio.buffers.keys_xy, [12.5, 32.0]);
     assert_eq!(
         &studio.buffers.key_ids[..4],
@@ -1196,7 +1196,7 @@ fn cage_packs_independent_graph_and_sheet_hit_ranges() {
     });
     studio
         .buffers
-        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, &[]);
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
     assert_eq!(studio.retime_cage_len(), studio.retime_cage_stride());
     assert_eq!(
         studio.buffers.retime_cage,
@@ -1387,6 +1387,68 @@ fn same_length_edit_patches_only_the_middle_curve_and_matches_full_projection() 
 }
 
 #[test]
+fn dense_output_rejects_invalid_js_numbers_without_changing_mode() {
+    let (mut studio, _) = small_studio();
+    studio.set_dense_curve_output(1.).unwrap();
+    for invalid in [f64::NAN, f64::INFINITY, 1.9, -1., 3., 4_294_967_298.] {
+        assert!(studio.set_dense_curve_output(invalid).is_err());
+        assert_eq!(
+            studio.workspace.session().viewport.dense_curve_output,
+            dopesheet::view::DenseCurveOutput::Envelope
+        );
+    }
+}
+
+#[test]
+fn dense_selection_indices_and_flags_follow_snapshot_controls() {
+    use dopesheet::view::HoverTarget;
+    let (mut studio, _) = small_studio();
+    studio.set_view_mode(1.).unwrap();
+    studio.update_snapshot().unwrap();
+    let mut snapshot = TimelineViewSnapshot::default();
+    let keys = &studio.workspace.snapshot().graph_keys[..2];
+    snapshot
+        .interaction
+        .dense_graph_keys
+        .extend_from_slice(keys);
+    snapshot.interaction.hovered = Some(HoverTarget::Key {
+        track_id: keys[0].track_id,
+        key_id: keys[0].key_id,
+    });
+    let layers = UpdatedLayers {
+        controls: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        studio.buffer_name(53.).as_deref(),
+        Some("selected_dense_graph_keys")
+    );
+    for (selected, flags) in [(&[1][..], [2, 1]), (&[0, 1][..], [3, 1]), (&[][..], [2, 0])] {
+        snapshot.interaction.selected_dense_graph_keys = selected.to_vec();
+        let buffers = &mut studio.buffers;
+        buffers.begin_update(layers);
+        buffers.pack(studio.workspace.doc(), &snapshot, layers);
+        buffers.record_replacements(layers);
+        assert_eq!(buffers.selected_dense_graph_keys, selected);
+        let len = selected.len() as u32;
+        assert!(
+            buffers
+                .dirty_ranges
+                .as_chunks::<4>()
+                .0
+                .contains(&[53, 0, len, len])
+        );
+        assert_eq!(
+            [
+                buffers.dense_graph_key_ids[5],
+                buffers.dense_graph_key_ids[11]
+            ],
+            flags
+        );
+    }
+}
+
+#[test]
 fn segment_flags_round_trip_in_the_existing_six_words() {
     use dopesheet::view::{
         SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, VisibleCurveSegment,
@@ -1407,7 +1469,7 @@ fn segment_flags_round_trip_in_the_existing_six_words() {
         origin,
     });
     let mut buffers = SnapshotBuffers::default();
-    buffers.pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, &[]);
+    buffers.pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
     assert_eq!(buffers.curve_data.len(), 6);
     assert_eq!(
         buffers.curve_data[3].to_le_bytes(),
@@ -1456,7 +1518,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|p| matches!(p[0], 16 | 17 | 48..=50)),
+                .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53)),
             "{:?}",
             studio.dirty_ranges()
         );
@@ -1471,7 +1533,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
 fn envelope_output_packs_direct_spans_and_marker_jumps_seek() {
     let mut studio = WasmStudio::new_studio_demo(1080., 640.);
     studio.update_snapshot().unwrap();
-    studio.set_dense_curve_output(1).unwrap();
+    studio.set_dense_curve_output(1.).unwrap();
     studio.update_snapshot().unwrap();
     assert!(studio.m4_spans_len() > 0);
     assert_eq!(studio.m4_points_len(), 0);
@@ -1480,10 +1542,10 @@ fn envelope_output_packs_direct_spans_and_marker_jumps_seek() {
     for (words, span) in studio.buffers.m4_spans.as_chunks::<4>().0.iter().zip(spans) {
         assert_eq!(*words, [span.x0, span.x1, span.min_y, span.max_y]);
     }
-    studio.set_dense_curve_output(2).unwrap();
+    studio.set_dense_curve_output(2.).unwrap();
     studio.update_snapshot().unwrap();
     assert!(studio.m4_spans_len() > 0 && studio.m4_points_len() > 0);
-    studio.set_dense_curve_output(0).unwrap();
+    studio.set_dense_curve_output(0.).unwrap();
     studio.update_snapshot().unwrap();
     assert_eq!(studio.m4_spans_len(), 0);
     let seek = studio.playhead_seek_revision();

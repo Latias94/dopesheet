@@ -1175,6 +1175,15 @@ mod tests {
         });
         assert_eq!(alloc.bytes_total, 0, "CompiledCurveBatch allocated");
 
+        let compat = allocation_counter::measure(|| {
+            compiled.compile(&batch_doc, &requests, base.len()).unwrap();
+        });
+        assert_eq!(compat.bytes_total, 0, "compile allocated");
+        let inferred = allocation_counter::measure(|| {
+            compiled.compile_into(&batch_doc, &requests).unwrap();
+        });
+        assert_eq!(inferred.bytes_total, 0, "compile_into allocated");
+
         // 3. sample_clips & sample_events_interval
         let (clip_doc, c_track, _, _) = build_clip_scene(200, true, true);
         let mut clip_hits = Vec::with_capacity(4);
@@ -1336,6 +1345,11 @@ mod tests {
             allocations.bytes_total, 0,
             "animated layer compile and evaluation allocated"
         );
+
+        let compat = allocation_counter::measure(|| {
+            batch.compile_layers_into(&doc, &layers).unwrap();
+        });
+        assert_eq!(compat.bytes_total, 0, "compile_layers_into allocated");
 
         let (doc, requests, base, lease) = build_preview_batch_scene(4096);
         batch

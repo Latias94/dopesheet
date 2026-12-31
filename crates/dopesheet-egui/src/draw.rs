@@ -608,6 +608,7 @@ impl Canvas<'_> {
             let width = if selected { 2.6 } else { 1.8 };
             match *segment {
                 VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
+                    batch.flush();
                     self.painter.add(CubicBezierShape::from_points_stroke(
                         [p0, p1, p2, p3].map(|p| self.point(p)),
                         false,
@@ -669,18 +670,26 @@ impl Canvas<'_> {
             .iter()
             .enumerate()
             .map(|(i, key)| (key, interaction.is_graph_key_selected(i)));
-        // M4 controls only contain selected keys and the current hover target.
-        for (key, selected) in
-            keys.chain(interaction.dense_graph_keys.iter().map(|key| (key, true)))
-        {
-            let color = if hovered == Some((key.track_id, key.key_id)) {
+        let dense = interaction
+            .dense_graph_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key, interaction.is_dense_graph_key_selected(i)));
+        for (key, selected) in keys.chain(dense) {
+            let is_hovered = hovered == Some((key.track_id, key.key_id));
+            let color = if is_hovered {
                 self.theme.text
             } else if selected {
                 self.theme.playhead
             } else {
                 self.theme.curve(key.track_id.index())
             };
-            batch.key(key.position_px, key.interpolation, self.theme.canvas, 5.0);
+            let outline = if selected && is_hovered {
+                self.theme.playhead
+            } else {
+                self.theme.canvas
+            };
+            batch.key(key.position_px, key.interpolation, outline, 5.0);
             batch.key(key.position_px, key.interpolation, color, 3.5);
         }
         batch.flush();

@@ -701,24 +701,32 @@ impl Canvas<'_, '_> {
                 .add_circle(self.point(handle.handle_px), 4.0, color)
                 .build();
         }
-        let hovered_key = interaction.hovered.and_then(HoverTarget::key);
-        // Dense controls contain only selected keys and the hovered key. Selection
-        // indices refer exclusively to the static graph key buffer.
-        for (index, key) in snapshot
+        let hovered = interaction.hovered.and_then(HoverTarget::key);
+        let keys = snapshot
             .graph_keys
             .iter()
-            .chain(&interaction.dense_graph_keys)
             .enumerate()
-        {
-            let color = if hovered_key == Some((key.track_id, key.key_id)) {
+            .map(|(i, key)| (key, interaction.is_graph_key_selected(i)));
+        let dense = interaction
+            .dense_graph_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key, interaction.is_dense_graph_key_selected(i)));
+        for (key, selected) in keys.chain(dense) {
+            let is_hovered = hovered == Some((key.track_id, key.key_id));
+            let color = if is_hovered {
                 self.theme.text
-            } else if index >= snapshot.graph_keys.len() || interaction.is_graph_key_selected(index)
-            {
+            } else if selected {
                 self.theme.playhead
             } else {
                 self.theme.curve(key.track_id.index())
             };
-            self.key(key.position_px, key.interpolation, self.theme.canvas, 5.0);
+            let outline = if selected && is_hovered {
+                self.theme.playhead
+            } else {
+                self.theme.canvas
+            };
+            self.key(key.position_px, key.interpolation, outline, 5.0);
             self.key(key.position_px, key.interpolation, color, 3.5);
         }
     }

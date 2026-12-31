@@ -2,8 +2,8 @@ use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
 use dopesheet::{
-    ClipFieldEdit, CoalesceKey, FadeCurve, FadeEnvelope, InstanceId, KeyFieldEdit, MarkerFieldEdit,
-    MarkerId,
+    ClipFieldEdit, CoalesceKey, CommitPolicy, FadeCurve, FadeEnvelope, InstanceId, KeyFieldEdit,
+    MarkerFieldEdit, MarkerId,
 };
 use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
 use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
@@ -136,7 +136,7 @@ impl Field {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum FieldValue {
     Label(String),
     Ticks(Tick),
@@ -234,6 +234,7 @@ impl TimelineInspector {
         if let Some(drag) = &self.fade_drag
             && (cancelled
                 || drag.stamp != stamp
+                || drag.policy != target.commit_policy()
                 || drag.session != session
                 || item != Some(drag.item)
                 || !can_edit(target, drag.item)
@@ -531,6 +532,8 @@ impl TimelineInspector {
                 stamp: target.doc().stamp(),
                 start_x: origin.x,
                 start_value: field.value(target.doc(), item)?,
+                policy: target.commit_policy(),
+                draft: None,
             });
         }
         if target.pending_transaction().is_none()
@@ -538,15 +541,24 @@ impl TimelineInspector {
             && drag.id == response.id
             && (response.dragged() || response.drag_stopped())
         {
-            if let Some(pos) = response.interact_pointer_pos()
-                && let Some(value) = drag.value_at(pos.x)
+            if let Some(pos) = response.interact_pointer_pos() {
+                drag.draft = drag.value_at(pos.x);
+            }
+            let immediate = drag.policy == CommitPolicy::Immediate;
+            if (immediate || response.drag_stopped())
+                && drag.stamp == target.doc().stamp()
+                && let Some(value) = drag.draft.take()
                 && value != field.value(target.doc(), item)?
                 && let SelectedItem::Clip(_, clip) = item
                 && let Field::Fade(incoming, field) = field
             {
                 let edit = fade_edit(target.doc(), clip, incoming, field, value)?;
                 changed |= target
-                    .apply_clip_field_edit(clip, edit, Some(CoalesceKey(drag.id.value())))?
+                    .apply_clip_field_edit(
+                        clip,
+                        edit,
+                        immediate.then_some(CoalesceKey(drag.id.value())),
+                    )?
                     .is_some();
                 drag.stamp = target.doc().stamp();
             }
@@ -586,11 +598,19 @@ impl TimelineInspector {
         width: f32,
     ) -> Result<bool> {
         let current = field.value(target.doc(), item)?;
+        let scrub = self
+            .fade_drag
+            .as_ref()
+            .filter(|drag| drag.item == item && drag.field == field)
+            .and_then(|drag| drag.draft.as_ref());
         let mut text = self
             .draft
             .as_ref()
             .filter(|draft| draft.id == id)
-            .map_or_else(|| current.text(), |draft| draft.text.clone());
+            .map_or_else(
+                || scrub.cloned().unwrap_or(current).text(),
+                |draft| draft.text.clone(),
+            );
         let response = ui.add(
             TextEdit::singleline(&mut text)
                 .id(id)
@@ -765,6 +785,8 @@ struct FadeDrag {
     stamp: DocumentStamp,
     start_x: f32,
     start_value: FieldValue,
+    policy: CommitPolicy,
+    draft: Option<FieldValue>,
 }
 
 impl FadeDrag {

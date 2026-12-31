@@ -150,6 +150,7 @@ snapshot_buffers! {
     50 hover hover_target: u32, Uint32Array, 6, hover_target_len, hover_target_stride, copy_hover_target_into;
     51 curves curve_ranges: u32, Uint32Array, 14, curve_ranges_len, curve_ranges_stride, copy_curve_ranges_into;
     52 metadata dirty_ranges: u32, Uint32Array, 4, dirty_ranges_len, dirty_ranges_stride, copy_dirty_ranges_into;
+    53 controls selected_dense_graph_keys: u32, Uint32Array, 1, selected_dense_graph_keys_len, selected_dense_graph_keys_stride, copy_selected_dense_graph_keys_into;
 }
 
 impl WasmStudio {

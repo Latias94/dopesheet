@@ -148,6 +148,57 @@ fn fade_text_commits_exact_ticks_once_across_layout_passes_and_escape_discards()
 }
 
 #[test]
+fn external_fade_drag_submits_only_the_release_for_accept_or_reject() {
+    for accept in [false, true] {
+        let (mut ws, clip) = fade_workspace();
+        ws.set_commit_policy(dopesheet::CommitPolicy::External);
+        let mut inspector = TimelineInspector::new();
+        let mut harness = Headless::new(vec2(540., 620.));
+        let mut draw = |ws: &mut DopesheetWorkspace, events| {
+            inspector_frame(&mut harness, &mut inspector, ws, events, Modifiers::NONE)
+        };
+        draw(&mut ws, vec![]);
+        let start = text_rect(&draw(&mut ws, vec![]), "Start tick").center();
+        let stamp = ws.stamp();
+        let count = ws.history().undo_len();
+        draw(
+            &mut ws,
+            press(start, PointerButton::Primary, true, Modifiers::NONE),
+        );
+        for dx in [17., 32., 24.] {
+            let frame = draw(&mut ws, vec![Event::PointerMoved(start + vec2(dx, 0.))]);
+            text_rect(&frame, &(LARGE_TICK + dx as i64).to_string());
+            assert!(ws.pending_transaction().is_none());
+            assert_eq!(ws.stamp(), stamp);
+        }
+        draw(
+            &mut ws,
+            press(
+                start + vec2(24., 0.),
+                PointerButton::Primary,
+                false,
+                Modifiers::NONE,
+            ),
+        );
+        draw(&mut ws, vec![]);
+        assert!(ws.pending_transaction().is_some());
+        assert_eq!(ws.stamp(), stamp);
+        if accept {
+            ws.accept_pending().unwrap().unwrap();
+        } else {
+            ws.reject_pending().unwrap();
+            assert_eq!(ws.stamp(), stamp);
+        }
+        assert!(ws.pending_transaction().is_none());
+        assert_eq!(ws.history().undo_len(), count + usize::from(accept));
+        assert_eq!(
+            ws.doc().clip(clip).unwrap().fades.incoming.unwrap().start,
+            Tick(LARGE_TICK + if accept { 24 } else { 0 })
+        );
+    }
+}
+
+#[test]
 fn disappearing_fade_cancels_scrub_and_preserves_the_other_side() {
     let (mut ws, clip) = fade_workspace();
     let mut inspector = TimelineInspector::new();

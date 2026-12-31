@@ -789,6 +789,8 @@ mod tests {
                 let mut ends = [0; 6];
                 let interaction = &snapshot.interaction;
                 assert_eq!(interaction.dense_graph_keys.len(), 2);
+                assert_eq!(interaction.selected_dense_graph_keys, [0, 1]);
+                assert!((0..2).all(|i| interaction.is_dense_graph_key_selected(i)));
                 assert_eq!(interaction.tangent_handles.len(), 2 * tracks.len());
                 for (i, (track, value, selected, counts)) in tracks.into_iter().enumerate() {
                     let entry = snapshot.curve_ranges(i).unwrap();
@@ -1234,7 +1236,11 @@ mod tests {
                 let (patches, tail) = studio.dirty_ranges().as_chunks::<4>();
                 assert_eq!(tail, [] as [u32; 0]);
                 assert!(patches.iter().any(|p| p[0] == 50));
-                assert!(patches.iter().all(|p| matches!(p[0], 16 | 17 | 48..=50)));
+                assert!(
+                    patches
+                        .iter()
+                        .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53))
+                );
             }
         });
         assert!(

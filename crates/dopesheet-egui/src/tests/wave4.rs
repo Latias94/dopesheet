@@ -63,6 +63,54 @@ fn host_clock_and_show_into_keep_seek_bursts_across_layout_retries() {
 }
 
 #[test]
+fn failed_first_pass_does_not_replay_previous_frame_commit_or_playback() {
+    let (mut ws, track, key, ..) = mixed_rows();
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(1024., 480.));
+    let canvas = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE)
+        .1
+        .canvas_rect
+        .unwrap();
+    let from = key_point(&ws, canvas, track, key);
+    let to = from + vec2(80., 0.);
+    ws.session_mut().snap_config.enabled_time = false;
+    for events in [
+        press(from, PointerButton::Primary, true, Modifiers::NONE),
+        vec![Event::PointerMoved(to)],
+    ] {
+        widget_frame(&mut harness, &mut widget, &mut ws, events, Modifiers::NONE);
+    }
+    ws.editor().play();
+    let published = widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        press(to, PointerButton::Primary, false, Modifiers::NONE),
+        Modifiers::NONE,
+    )
+    .1;
+    assert!(published.committed.is_some() && published.playback_interval.is_some());
+    widget.config.playback_drive = PlaybackDrive::Host;
+    let span = ws.session().viewport.time_spanned;
+    let mut first = true;
+    let frame = harness.panel(vec![], Modifiers::NONE, |ui| {
+        if first {
+            first = false;
+            ws.session_mut().viewport.time_spanned = f64::NAN;
+            assert!(widget.show(ui, &mut ws).is_err());
+            ws.session_mut().viewport.time_spanned = span;
+            ui.ctx()
+                .request_discard("Retry after restoring the viewport");
+        } else {
+            let out = widget.show(ui, &mut ws).unwrap();
+            assert!(out.committed.is_none() && !out.changes.document_changed);
+            assert!(out.playback_interval.is_none() && out.playback_intervals.is_empty());
+        }
+    });
+    assert_eq!(frame.platform_output.num_completed_passes, 2);
+}
+
+#[test]
 fn external_approval_preserves_live_release_until_host_decision() {
     let (mut ws, track, key, ..) = mixed_rows();
     ws.set_commit_policy(CommitPolicy::External);
@@ -169,6 +217,64 @@ fn one_diamond_mesh_uses_flat_selection_and_hover_indices() {
 }
 
 #[test]
+fn crossing_line_and_cubic_follow_snapshot_order_in_both_directions() {
+    use dopesheet::view::{SegmentEndpoints, SegmentOriginFlags, VisibleCurveSegment};
+    let (_, track_id, ..) = mixed_rows();
+    let mut harness = Headless::new(vec2(300., 300.));
+    let mut snapshot = TimelineViewSnapshot::default();
+    snapshot.curve_segments.push(VisibleCurveSegment::Line {
+        track_id,
+        color_token: 0,
+        p0: [40., 60.],
+        p1: [240., 260.],
+        endpoints: SegmentEndpoints::default(),
+        origin: SegmentOriginFlags::default(),
+    });
+    snapshot
+        .curve_segments
+        .push(VisibleCurveSegment::CubicBezier {
+            track_id,
+            color_token: 1,
+            p0: [40., 260.],
+            p1: [140., 260.],
+            p2: [140., 60.],
+            p3: [240., 60.],
+            endpoints: SegmentEndpoints::default(),
+            origin: SegmentOriginFlags::default(),
+        });
+    let theme = TimelineTheme::default();
+    for expected in [[0, 1], [1, 0]] {
+        let output = harness.frame(vec![], Modifiers::NONE, |ui| {
+            crate::draw::Canvas {
+                painter: ui.painter(),
+                origin: Pos2::ZERO,
+                theme: &theme,
+            }
+            .curves(&snapshot);
+        });
+        let order: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == theme.curve(0)) => {
+                    Some(0)
+                }
+                Shape::CubicBezier(curve) => {
+                    assert_eq!(
+                        curve.stroke.color,
+                        egui::epaint::ColorMode::Solid(theme.curve(1))
+                    );
+                    Some(1)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, expected);
+        snapshot.curve_segments.reverse();
+    }
+}
+
+#[test]
 fn envelopes_batch_flat_and_varying_spans_with_optional_strips() {
     let mut doc = TimelineDoc::new(DocId(403));
     let samples: Vec<_> = (0..=1000)
@@ -217,6 +323,39 @@ fn envelopes_batch_flat_and_varying_spans_with_optional_strips() {
                 .vertices
                 .iter()
                 .any(|v| v.color == TimelineTheme::default().playhead)
+        );
+    }
+    let theme = TimelineTheme::default();
+    let vp = ws.session().viewport;
+    let mut snapshot = TimelineViewSnapshot::default();
+    for selected in [false, true] {
+        let key = (track, keys[500]);
+        let overlay = ViewOverlayInput {
+            selected_keys: if selected {
+                std::slice::from_ref(&key)
+            } else {
+                &[]
+            },
+            hovered: Some(HoverTarget::Key {
+                track_id: track,
+                key_id: key.1,
+            }),
+            ..Default::default()
+        };
+        build_view_snapshot(
+            ws.doc_mut(),
+            ReadView::Committed,
+            &vp,
+            &overlay,
+            &mut snapshot,
+        )
+        .unwrap();
+        let output = paint(&ws, &snapshot);
+        let controls = meshes(&output).last().unwrap();
+        assert!(controls.vertices.iter().any(|v| v.color == theme.text));
+        assert_eq!(
+            controls.vertices.iter().any(|v| v.color == theme.playhead),
+            selected
         );
     }
 }

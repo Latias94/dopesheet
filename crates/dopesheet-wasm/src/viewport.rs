@@ -169,9 +169,9 @@ pub struct WasmTimeRangeDrag(TimeRangeDrag);
 #[wasm_bindgen]
 impl WasmStudio {
     /// Choose polyline (0), envelope (1), or both (2) for dense graph curves.
-    pub fn set_dense_curve_output(&mut self, mode: u32) -> Result<bool, JsValue> {
+    pub fn set_dense_curve_output(&mut self, mode: f64) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            let output = match mode {
+            let output = match checked_u8(mode)? {
                 0 => DenseCurveOutput::Polyline,
                 1 => DenseCurveOutput::Envelope,
                 2 => DenseCurveOutput::Both,
