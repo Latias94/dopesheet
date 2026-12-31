@@ -1159,11 +1159,18 @@ fn outliner_modifiers_and_playhead_only_revisions() {
     );
     assert_eq!(seek.header_rows_revision, first.header_rows_revision);
     assert_eq!(seek.row_metrics, ws.header_row_metrics());
+    // Dear ImGui enables ConfigMacOSXBehaviors on macOS, remapping Ctrl+Left-Click to
+    // Right-Click; Command (ModSuper) is the native macOS toggle-selection modifier.
+    let toggle = if cfg!(target_os = "macos") {
+        Key::ModSuper
+    } else {
+        Key::ModCtrl
+    };
     let mut previous = seek;
     for (index, modifier, expected) in [
         (0, None, &[a][..]),
         (1, Some(Key::ModShift), &[a, b][..]),
-        (0, Some(Key::ModCtrl), &[b][..]),
+        (0, Some(toggle), &[b][..]),
         (0, None, &[a][..]),
     ] {
         let row = ws.header_rows()[index];
@@ -1171,7 +1178,7 @@ fn outliner_modifiers_and_playhead_only_revisions() {
             origin[0] + 56.,
             origin[1] + row.row_y_px + row.height_px * 0.5,
         ]);
-        for key in [Key::ModShift, Key::ModCtrl] {
+        for key in [Key::ModShift, toggle] {
             imgui
                 .context
                 .io_mut()
