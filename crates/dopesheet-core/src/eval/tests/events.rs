@@ -58,6 +58,44 @@ fn advance(start: i64, delta: i64) -> EvalInterval {
 }
 
 #[test]
+fn interval_helpers_fold_fractional_carries_and_unfolded_departures() {
+    use core::cmp::Ordering;
+    for (start, delta, laps, expected) in [
+        (-10.25, 0.25, 1, -10.),
+        (-10., -0.25, -1, -0.25),
+        (21.5, -32., -4, -0.5),
+        (-32.5, 42.5, 5, -10.),
+        (20., 0., 0, -10.),
+    ] {
+        let interval = EvalInterval {
+            start: real(start),
+            delta: real(delta),
+            loop_window: Some(range(-10, 10)),
+            ..Default::default()
+        };
+        assert_eq!(interval.wrap_count(), laps);
+        assert_eq!(interval.normalized_destination(), real(expected));
+    }
+    let interval = EvalInterval {
+        start: TickReal(i128::MAX),
+        delta: TickReal(1),
+        loop_window: Some(range(0, 1)),
+        ..Default::default()
+    };
+    assert_eq!(interval.wrap_count(), 1);
+    assert_eq!(interval.direction(), Ordering::Greater);
+    assert_eq!(interval.normalized_destination(), TickReal::ZERO);
+    let seek = EvalInterval {
+        mode: TraversalMode::Seek,
+        ..advance(6, -10)
+    };
+    assert!(seek.is_seek());
+    assert_eq!(seek.direction(), Ordering::Less);
+    assert_eq!(seek.normalized_destination(), t(-4));
+    assert_eq!(seek.wrap_count(), 0);
+}
+
+#[test]
 fn cold_start_reverse_boundary_and_seek_obey_edge_ownership() {
     let mut doc = TimelineDoc::new(DocId(1));
     let states = discrete(&mut doc, [0, 4, 10]);

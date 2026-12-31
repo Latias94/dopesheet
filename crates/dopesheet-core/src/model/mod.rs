@@ -34,7 +34,7 @@ pub use clip_track::{
 };
 pub use curve_track::{CurveKey, CurveTrack};
 pub use discrete_track::DiscreteTrack;
-pub use doc::{DocumentRevisions, LayerOrderPolicy, LayerStackDirection, TimelineDoc};
+pub use doc::{DocumentRevisions, LayerOrderPolicy, LayerStackDirection, TimeBounds, TimelineDoc};
 pub use fade::{ClipFades, FadeCurve, FadeEnvelope, TransitionEnvelope};
 pub use marker_track::{Marker, MarkerTrack};
 pub use quat_track::QuatTrack;

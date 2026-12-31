@@ -204,10 +204,15 @@ pub fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()> {
 
 /// Emits a v1 archive only if migrating it back preserves the entire document.
 pub fn encode_doc_v1_compatible(doc: &TimelineDoc) -> Result<Vec<u8>> {
-    doc.validate_legacy_envelopes()?;
     let mut out = Vec::new();
-    encode::encode_doc_into(doc, &mut out, 1)?;
+    encode_doc_v1_compatible_into(doc, &mut out)?;
     Ok(out)
+}
+
+/// Reuses the output buffer for a lossless v1 downgrade.
+pub fn encode_doc_v1_compatible_into(doc: &TimelineDoc, out: &mut Vec<u8>) -> Result<()> {
+    doc.validate_legacy_envelopes()?;
+    encode::encode_doc_into(doc, out, 1)
 }
 
 /// Decodes and validates a `.dsbin` v1 or v2 byte slice using [`DecodeLimits::default()`].

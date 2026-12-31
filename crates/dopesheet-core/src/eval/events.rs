@@ -42,6 +42,45 @@ pub struct EvalInterval {
     pub include_start_closed: bool,
 }
 
+impl EvalInterval {
+    pub const fn is_seek(&self) -> bool {
+        matches!(self.mode, TraversalMode::Seek)
+    }
+    pub fn direction(&self) -> core::cmp::Ordering {
+        self.delta.cmp(&TickReal::ZERO)
+    }
+
+    /// Signed crossings of the half-open loop boundary, including complete laps.
+    pub fn wrap_count(&self) -> i64 {
+        self.folded().0
+    }
+
+    pub fn normalized_destination(&self) -> TickReal {
+        self.folded().1
+    }
+
+    fn folded(&self) -> (i64, TickReal) {
+        let Some(window) = self.loop_window.filter(|w| !w.is_empty()) else {
+            return (0, TickReal(self.start.0.saturating_add(self.delta.0)));
+        };
+        // Keep the fractional carry separate so even an unfolded end beyond Q64.64 fits.
+        let period = i128::from(window.duration().0);
+        let offset = self
+            .start
+            .floor_tick()
+            .diff_i128(window.start())
+            .rem_euclid(period);
+        let (fraction, carry) = (self.start.0 as u64).overflowing_add(self.delta.0 as u64);
+        let end = offset + i128::from(self.delta.floor_tick().0) + i128::from(carry);
+        let laps = end.div_euclid(period);
+        let tick = i128::from(window.start().0) + end.rem_euclid(period);
+        (
+            laps.min(i128::from(i64::MAX)) as i64,
+            TickReal((tick << TickReal::FRAC_BITS) | i128::from(fraction)),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventHitKind {
     Discrete {

@@ -488,7 +488,7 @@ fn jumps_zoom_and_mixed_nudges_are_atomic() {
         &view.selection.keys[..3],
         [(track, first), (qt, second), (dt, third)]
     );
-    view.playback.playhead = real(10);
+    view.playback_mut().seek(real(10));
     for (cmd, tick) in [
         (Cmd::JumpNextKey, 20),
         (Cmd::JumpNextKey, 30),
@@ -501,12 +501,13 @@ fn jumps_zoom_and_mixed_nudges_are_atomic() {
                 .playback_interval
                 .is_some()
         );
-        assert_eq!(view.playback.playhead, real(tick));
+        assert_eq!(view.playback().playhead(), real(tick));
+        assert_eq!(view.last_seek_cause(), Some(crate::SeekCause::KeyJump));
     }
     view.execute_command(&mut doc, Cmd::ZoomIn).unwrap();
     assert_eq!(view.viewport.time_spanned.to_bits(), 320_f64.to_bits());
     assert!((view.viewport.tick_to_x_f64(real(10)) - 10.).abs() < 1e-6);
-    view.playback.playhead = real(1000);
+    view.playback_mut().seek(real(1000));
     let center = view.viewport.x_to_tick_real(200.).unwrap();
     view.execute_command(&mut doc, Cmd::ZoomOut).unwrap();
     assert_eq!(view.viewport.x_to_tick_real(200.).unwrap(), center);
@@ -548,7 +549,7 @@ fn split_multiple_linked_and_independent_clips_once() {
     lock(&mut doc, events);
     let mut view = session(1);
     view.selection.clips.extend(ids);
-    view.playback.playhead = real(40);
+    view.playback_mut().seek(real(40));
     let mut history = HistoryStack::default();
     commit(&mut view, &mut doc, &mut history, Cmd::SplitAtPlayhead);
     for track in [first, second, third] {

@@ -311,6 +311,16 @@ impl TimelineSession {
         self.selected_keys_in(doc, scope, false)
     }
 
+    /// Replace the buffer with live scalar key identities in the requested scope.
+    pub fn curve_selection_into(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+        out: &mut Vec<(TrackId, KeyId)>,
+    ) {
+        self.selected_keys_into(doc, scope, false, out);
+    }
+
     fn drag_selection(
         &self,
         doc: &TimelineDoc,
@@ -331,6 +341,19 @@ impl TimelineSession {
         scope: SelectionScope,
         timed: bool,
     ) -> Vec<(TrackId, KeyId)> {
+        let mut out = Vec::new();
+        self.selected_keys_into(doc, scope, timed, &mut out);
+        out
+    }
+
+    fn selected_keys_into(
+        &self,
+        doc: &TimelineDoc,
+        scope: SelectionScope,
+        timed: bool,
+        keys: &mut Vec<(TrackId, KeyId)>,
+    ) {
+        keys.clear();
         let valid = |track, key| {
             if timed {
                 crate::interaction::geometry::key_tick(doc, track, key, super::ReadView::Committed)
@@ -341,19 +364,19 @@ impl TimelineSession {
             }
         };
         if scope == SelectionScope::AllSelected {
-            return self
-                .selection
-                .keys
-                .iter()
-                .copied()
-                .filter(|&(t, k)| valid(t, k))
-                .collect();
+            keys.extend(
+                self.selection
+                    .keys
+                    .iter()
+                    .copied()
+                    .filter(|&(t, k)| valid(t, k)),
+            );
+            return;
         }
         let Ok(rows) = self.indexed_rows(doc) else {
             // A live query owns the index. Preserve document order even when a
             // group summary includes descendants hidden by a collapsed row.
             let visible = self.overlay_input().track_visibility();
-            let mut keys = Vec::new();
             for row in super::TrackVisibility::default().rows(doc) {
                 let track = row.id;
 
@@ -372,7 +395,7 @@ impl TimelineSession {
                     );
                 }
             }
-            return keys;
+            return;
         };
         let summary = match scope {
             SelectionScope::GroupSummary(group) => rows
@@ -381,23 +404,23 @@ impl TimelineSession {
                 .map(|i| i + 1..rows.topology.nodes()[i].subtree_end),
             _ => None,
         };
-        let mut keys: Vec<_> = self
-            .selection
-            .keys
-            .iter()
-            .copied()
-            .filter(|&(track, id)| {
-                let Some(index) = rows.topology.index_of(track) else {
-                    return false;
-                };
-                let visible = rows.expanded.row_of_track(track).is_some()
-                    || (summary.as_ref().is_some_and(|range| range.contains(&index))
-                        && rows.filter.self_match(index));
-                visible && !rows.topology.nodes()[index].effective_locked && valid(track, id)
-            })
-            .collect();
-        keys.sort_by_key(|&(track, _)| rows.topology.index_of(track));
-        keys
+        // Sorting selection indices with an ordinal tie-break preserves key order on
+        // each track without the temporary allocation of a large stable slice sort.
+        let selected = &self.selection.keys;
+        let mut order = self.selection_order.borrow_mut();
+        order.clear();
+        order.extend((0..selected.len()).filter(|&i| {
+            let (track, id) = selected[i];
+            let Some(index) = rows.topology.index_of(track) else {
+                return false;
+            };
+            let visible = rows.expanded.row_of_track(track).is_some()
+                || (summary.as_ref().is_some_and(|range| range.contains(&index))
+                    && rows.filter.self_match(index));
+            visible && !rows.topology.nodes()[index].effective_locked && valid(track, id)
+        }));
+        order.sort_unstable_by_key(|&i| (rows.topology.index_of(selected[i].0), i));
+        keys.extend(order.iter().map(|&i| selected[i]));
     }
 
     fn start_marquee(

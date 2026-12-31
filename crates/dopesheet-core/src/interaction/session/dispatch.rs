@@ -41,7 +41,7 @@ impl TimelineSession {
             }
             TimelineInput::TickDt(dt)
                 if self.capabilities.contains(Caps::TRANSPORT)
-                    && self.playback.state == PlayState::Playing =>
+                    && self.playback.state() == PlayState::Playing =>
             {
                 outcome.playback_interval = Some(self.playback.step(dt));
                 outcome.needs_redraw = true;
@@ -93,7 +93,7 @@ impl TimelineSession {
         }
         self.refresh_cage(doc);
         before.finish(self, doc, &mut outcome);
-        outcome.needs_tick = self.playback.state == PlayState::Playing;
+        outcome.needs_tick = self.playback.state() == PlayState::Playing;
         Ok(outcome)
     }
 
@@ -142,7 +142,7 @@ impl TimelineSession {
                 let receipt = self.commit_gesture(doc, history, &mut out)?;
                 out.consumed = true;
                 out.needs_redraw = true;
-                out.needs_tick = self.playback.state == PlayState::Playing;
+                out.needs_tick = self.playback.state() == PlayState::Playing;
                 out.lease_event = lease.map(|id| {
                     if receipt.is_some() {
                         LeaseEvent::ProposedCommit(id)

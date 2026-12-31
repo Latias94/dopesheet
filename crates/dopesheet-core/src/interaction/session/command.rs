@@ -5,6 +5,7 @@ use super::{
     TimelineDoc, TimelineInput, TimelineKey, TimelineSession, TrackKind, Vec, editable,
 };
 use crate::interaction::{ClipboardCommand, MarqueeTargetMask, ops};
+use crate::{BoundsScope, SeekCause, TimeBounds, TrackVisibilityScope};
 
 impl TimelineSession {
     pub(super) fn resolve_key(
@@ -60,7 +61,7 @@ impl TimelineSession {
         }
         self.refresh_cage(doc);
         before.finish(self, doc, &mut out);
-        out.needs_tick = self.playback.state == PlayState::Playing;
+        out.needs_tick = self.playback.state() == PlayState::Playing;
         Ok(out)
     }
 
@@ -72,10 +73,10 @@ impl TimelineSession {
     ) -> PlanResult<()> {
         use TimelineCommand::{
             Cancel, ClearSelection, CopySelection, DeleteSelection, DuplicateSelection, FrameAll,
-            FrameSelection, FrameSelectionOrAll, FrameVisible, JumpNextKey, JumpPrevKey, NudgeLeft,
-            NudgeRight, PasteAtPlayhead, SeekEnd, SeekStart, SelectAll, SplitAtPlayhead,
-            StepBackward, StepForward, ToggleLoop, TogglePlayback, ToggleRetimeCage, ZoomIn,
-            ZoomOut,
+            FrameSelection, FrameSelectionOrAll, FrameVisible, JumpNextKey, JumpNextMarker,
+            JumpPrevKey, JumpPrevMarker, NudgeLeft, NudgeRight, PasteAtPlayhead, SeekEnd,
+            SeekStart, SelectAll, SplitAtPlayhead, StepBackward, StepForward, ToggleLoop,
+            TogglePlayback, ToggleRetimeCage, ZoomIn, ZoomOut,
         };
         match cmd {
             Cancel => return Ok(()),
@@ -119,7 +120,7 @@ impl TimelineSession {
                     command: request,
                     stamp: doc.stamp(),
                     session: self.id(),
-                    at_tick: self.playback.playhead.floor_tick(),
+                    at_tick: self.playback.playhead().floor_tick(),
                     collision_policy: self.key_collision_policy,
                 });
             }
@@ -150,7 +151,7 @@ impl TimelineSession {
                 if !self.capabilities.contains(Caps::CLIP_EDIT) {
                     return Ok(());
                 }
-                let cut = self.playback.playhead.floor_tick();
+                let cut = self.playback.playhead().floor_tick();
                 let clips: Vec<_> = self
                     .selection
                     .clips
@@ -178,8 +179,8 @@ impl TimelineSession {
             }
             ZoomIn | ZoomOut => {
                 let axis = self.viewport.time_axis()?;
-                let anchor = if axis.contains(self.playback.playhead) {
-                    axis.visible_x(self.playback.playhead)
+                let anchor = if axis.contains(self.playback.playhead()) {
+                    axis.visible_x(self.playback.playhead())
                 } else {
                     self.viewport.canvas_px.0 * 0.5
                 };
@@ -231,9 +232,11 @@ impl TimelineSession {
                 self.frame_visible(doc)?;
             }
             FrameSelectionOrAll => {
-                let bounds = self
-                    .content_bounds(doc, FrameScope::Selection)
-                    .or_else(|| self.content_bounds(doc, FrameScope::All));
+                let bounds = self.time_bounds(doc, BoundsScope::Selection)?;
+                let bounds = match bounds {
+                    Some(_) => bounds,
+                    None => self.row_bounds(doc, TrackVisibilityScope::AllTracks)?,
+                };
                 self.frame_bounds(doc, bounds)?;
             }
             DeleteSelection => {
@@ -255,7 +258,13 @@ impl TimelineSession {
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
             JumpPrevKey | JumpNextKey => {
                 let target = self.adjacent_key(doc, cmd == JumpNextKey);
-                outcome.playback_interval = Some(self.playback.seek(target));
+                outcome.playback_interval =
+                    Some(self.playback.seek_with_cause(target, SeekCause::KeyJump));
+            }
+            JumpPrevMarker | JumpNextMarker => {
+                let target = self.adjacent_marker(doc, cmd == JumpNextMarker);
+                outcome.playback_interval =
+                    Some(self.playback.seek_with_cause(target, SeekCause::MarkerJump));
             }
             TogglePlayback => self.playback.toggle(),
             ToggleLoop => self.set_loop_enabled(!self.loop_enabled()),
@@ -263,14 +272,15 @@ impl TimelineSession {
                 outcome.playback_interval = Some(self.step_arrow(doc, cmd == StepForward)?);
             }
             SeekStart | SeekEnd => {
-                let (min, max) = self
-                    .content_bounds(doc, FrameScope::Visible)
+                let bounds = self
+                    .time_bounds(doc, BoundsScope::Filtered)?
                     .unwrap_or_default();
-                outcome.playback_interval = Some(self.playback.seek(if cmd == SeekStart {
-                    min.into()
+                let (target, cause) = if cmd == SeekStart {
+                    (bounds.min, SeekCause::RangeStart)
                 } else {
-                    max.into()
-                }));
+                    (bounds.max, SeekCause::RangeEnd)
+                };
+                outcome.playback_interval = Some(self.playback.seek_with_cause(target, cause));
             }
         }
         outcome.consumed = true;
@@ -284,7 +294,7 @@ impl TimelineSession {
         forward: bool,
     ) -> Result<crate::eval::EvalInterval> {
         let direction = if forward { 1 } else { -1 };
-        let now = self.playback.playhead;
+        let now = self.playback.playhead();
         let target = match self.profile.arrow_step_mode {
             ArrowStepMode::Frame => return self.playback.step_frame(doc.timebase(), direction),
             ArrowStepMode::Tick(step) => {
@@ -302,11 +312,53 @@ impl TimelineSession {
             }
             ArrowStepMode::NextKey => self.adjacent_key(doc, forward),
         };
-        Ok(self.playback.seek(target))
+        let cause = if self.profile.arrow_step_mode == ArrowStepMode::NextKey {
+            SeekCause::KeyJump
+        } else {
+            SeekCause::FrameStep
+        };
+        Ok(self.playback.seek_with_cause(target, cause))
+    }
+
+    fn adjacent_marker(&self, doc: &TimelineDoc, forward: bool) -> TickReal {
+        let now = self.playback.playhead();
+        let view = self.read_view();
+        // Marker indices are sorted by (start, id). Skip every tie at the cursor.
+        self.geometry(doc)
+            .rows()
+            .filter_map(|(track, entry)| {
+                if !matches!(entry.kind(), TrackKind::Marker(_)) {
+                    return None;
+                }
+                let markers = doc.resolve_marker_track(track, view).ok()?.markers();
+                let start = |id| {
+                    TickReal::from_tick(
+                        doc.resolve_marker(id, view)
+                            .expect("indexed marker")
+                            .range
+                            .start(),
+                    )
+                };
+                let split = markers.partition_point(|&id| {
+                    if forward {
+                        start(id) <= now
+                    } else {
+                        start(id) < now
+                    }
+                });
+                let id = *markers.get(if forward {
+                    split
+                } else {
+                    split.checked_sub(1)?
+                })?;
+                Some((start(id), track, id))
+            })
+            .min_by_key(|&(time, track, id)| (time.0.abs_diff(now.0), track, id))
+            .map_or(now, |(time, _, _)| time)
     }
 
     fn adjacent_key(&self, doc: &TimelineDoc, forward: bool) -> TickReal {
-        let now = self.playback.playhead;
+        let now = self.playback.playhead();
         let geometry = self.geometry(doc);
         geometry
             .rows()
@@ -351,7 +403,7 @@ impl TimelineSession {
     fn nudge_step(&self, doc: &TimelineDoc, forward: bool) -> Result<Tick> {
         let base = doc.timebase();
         let direction = if forward { 1 } else { -1 };
-        let now = self.playback.playhead;
+        let now = self.playback.playhead();
         match self.profile.arrow_step_mode {
             ArrowStepMode::Frame => base
                 .frame_rate
@@ -415,89 +467,94 @@ impl TimelineSession {
     }
     /// Frames non-hidden content, including collapsed and filtered-out rows.
     pub fn frame_all(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::All))
+        self.frame_bounds(doc, self.row_bounds(doc, TrackVisibilityScope::AllTracks)?)
     }
 
     /// Frames selected content independently of collapse and temporary filters.
     pub fn frame_selection(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::Selection))
+        self.frame_bounds(doc, self.time_bounds(doc, BoundsScope::Selection)?)
     }
 
     /// Frames matching rows in the current tree, including rows scrolled off screen.
     pub fn frame_visible(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.content_bounds(doc, FrameScope::Visible))
+        self.frame_bounds(doc, self.time_bounds(doc, BoundsScope::Filtered)?)
     }
 
-    fn frame_bounds(&mut self, doc: &TimelineDoc, bounds: Option<(Tick, Tick)>) -> Result<bool> {
+    fn frame_bounds(&mut self, doc: &TimelineDoc, bounds: Option<TimeBounds>) -> Result<bool> {
         self.check_document(doc)?;
         if self.has_active_mutation() {
             return Err(CoreError::EditRejected(
                 "cannot frame during a mutation gesture",
             ));
         }
-        let Some((min, max)) = bounds else {
+        let Some(TimeBounds { min, max }) = bounds else {
             return Ok(false);
         };
         let mut framed = self.viewport;
-        framed.frame_ticks(min, max, true)?;
+        framed.frame_ticks(min.floor_tick(), max.floor_tick(), true)?;
         let changed = core::mem::replace(&mut self.viewport, framed) != framed;
         self.refresh_cage(doc);
         Ok(changed)
     }
 
-    fn content_bounds(&self, doc: &TimelineDoc, scope: FrameScope) -> Option<(Tick, Tick)> {
-        let mut bounds: Option<(Tick, Tick)> = None;
-        let mut include = |a: Tick, b: Tick| {
-            bounds = Some(bounds.map_or((a, b), |(min, max)| (min.min(a), max.max(b))));
-        };
-        let geometry = self.geometry(doc);
-        let rows = self.indexed_rows(doc).ok()?;
-        let scope_tracks = if scope == FrameScope::Visible {
-            crate::interaction::TrackVisibilityScope::FilteredTree
-        } else {
-            crate::interaction::TrackVisibilityScope::AllTracks
-        };
-        for track in rows
-            .query(&self.viewport, false)
-            .tracks(scope_tracks, false)
-        {
-            let entry = doc.track(track)?;
-            let all = scope != FrameScope::Selection || self.selection.tracks.contains(&track);
-            match entry.kind() {
-                TrackKind::Clip(clips) => {
-                    for &id in clips
-                        .clips()
-                        .iter()
-                        .filter(|id| all || self.selection.clips.contains(id))
-                    {
-                        if let Some(range) = doc.clip(id).and_then(|clip| clip.range().ok()) {
-                            include(range.start(), range.end());
-                        }
-                    }
-                }
-                TrackKind::Marker(markers) => {
-                    for &id in markers
-                        .markers()
-                        .iter()
-                        .filter(|id| all || self.selection.markers.contains(id))
-                    {
-                        if let Some(marker) = doc.marker(id) {
-                            include(marker.range.start(), marker.range.end());
-                        }
-                    }
-                }
-                _ => {
-                    for key in geometry
-                        .keys(track, entry)
-                        .iter()
-                        .filter(|key| all || self.selection.keys.contains(&(track, key.id)))
-                    {
-                        include(key.tick, key.tick);
-                    }
-                }
+    fn row_bounds(
+        &self,
+        doc: &TimelineDoc,
+        scope: TrackVisibilityScope<'_>,
+    ) -> Result<Option<TimeBounds>> {
+        self.check_document(doc)?;
+        let rows = self.indexed_rows(doc)?;
+        let query = rows.query(&self.viewport, false);
+        Ok(query
+            .tracks(scope, false)
+            .filter_map(|track| doc.track_bounds(doc.track(track)?.kind()))
+            .reduce(TimeBounds::union))
+    }
+
+    /// Committed content in the document, expanded filtered rows, or non-hidden selection.
+    pub fn time_bounds(&self, doc: &TimelineDoc, scope: BoundsScope) -> Result<Option<TimeBounds>> {
+        self.check_document(doc)?;
+        match scope {
+            BoundsScope::Document => return Ok(doc.content_bounds()),
+            BoundsScope::Filtered => {
+                return self.row_bounds(doc, TrackVisibilityScope::FilteredTree);
             }
+            BoundsScope::Selection => {}
         }
-        bounds
+        let rows = self.indexed_rows(doc)?;
+        let query = rows.query(&self.viewport, false);
+        let visible = |track| query.is_visible(track, TrackVisibilityScope::AllTracks);
+        let tracks = self.selection.tracks.iter().filter_map(|&track| {
+            if !visible(track) {
+                return None;
+            }
+            doc.track_bounds(doc.track(track)?.kind())
+        });
+        let keys = self.selection.keys.iter().filter_map(|&(track, id)| {
+            if !visible(track) {
+                return None;
+            }
+            let tick =
+                crate::interaction::geometry::key_tick(doc, track, id, super::ReadView::Committed)?;
+            Some(TimeBounds::new(tick.into(), tick.into()))
+        });
+        let clips = self.selection.clips.iter().filter_map(|&id| {
+            if !visible(doc.clip_owner(id)?) {
+                return None;
+            }
+            Some(TimeBounds::from_tick_range(doc.clip(id)?.range().ok()?))
+        });
+        let markers = self.selection.markers.iter().filter_map(|&id| {
+            if !visible(doc.marker_owner(id)?) {
+                return None;
+            }
+            Some(TimeBounds::from_tick_range(doc.marker(id)?.range))
+        });
+        Ok(tracks
+            .chain(keys)
+            .chain(clips)
+            .chain(markers)
+            .reduce(TimeBounds::union))
     }
 
     fn delete_plan(&self, doc: &TimelineDoc) -> Option<EditPlan> {
@@ -577,10 +634,4 @@ fn timeline_plan(mut delta: EditDelta) -> EditPlan {
         delta,
         splits: Vec::new(),
     }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameScope {
-    All,
-    Selection,
-    Visible,
 }

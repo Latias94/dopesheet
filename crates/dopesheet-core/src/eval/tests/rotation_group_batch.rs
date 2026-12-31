@@ -258,6 +258,7 @@ fn batch_validates_publication_and_output_before_writing() {
 
 #[test]
 fn batch_applies_global_solo_ancestor_mute_and_ordered_blends() {
+    use crate::eval::{EvalPolicy, SoloActivation, SoloScope};
     let mut doc = TimelineDoc::new(DocId(16));
     let root = doc.add_track(None, TrackKind::Group).unwrap();
     let child = doc.add_track(Some(root), TrackKind::Group).unwrap();
@@ -291,8 +292,13 @@ fn batch_applies_global_solo_ancestor_mute_and_ordered_blends() {
         request(empty, 4),
         partial(y, 5, -1.0, QuatBlendMode::Override),
     ];
+    let policy = EvalPolicy {
+        solo_scope: SoloScope::Document,
+        solo_activation: SoloActivation::Flagged,
+        ..EvalPolicy::playback()
+    };
     let mut batch = CompiledQuatBatch::new();
-    batch.compile_into(&doc, &requests).unwrap();
+    batch.compile_with_policy(&doc, &requests, policy).unwrap();
     out[3] = X;
     out[4] = X;
     batch.evaluate(&doc, time, &mut out).unwrap();
@@ -311,7 +317,7 @@ fn batch_applies_global_solo_ancestor_mute_and_ordered_blends() {
     );
 
     flags(&mut doc, unrelated, TrackFlags::SOLO);
-    batch.compile_into(&doc, &requests).unwrap();
+    batch.compile_with_policy(&doc, &requests, policy).unwrap();
     assert_eq!(batch.unique_track_count(), 0);
     out = [Y; 6];
     batch.evaluate(&doc, time, &mut out).unwrap();
@@ -323,7 +329,7 @@ fn batch_applies_global_solo_ancestor_mute_and_ordered_blends() {
     flags(&mut doc, root, TrackFlags::SOLO);
     flags(&mut doc, child, TrackFlags::MUTE);
     flags(&mut doc, y, TrackFlags::SOLO);
-    batch.compile_into(&doc, &requests).unwrap();
+    batch.compile_with_policy(&doc, &requests, policy).unwrap();
     batch.evaluate(&doc, time, &mut out).unwrap();
     assert_eq!(batch.unique_track_count(), 2);
     assert_eq!(

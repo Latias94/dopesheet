@@ -6,6 +6,11 @@ pub mod viewport;
 mod bezier_clip;
 mod graph;
 mod m4;
+pub mod range_bar;
+pub use range_bar::{
+    RangeBarConfig, RangeBarGeometry, RangeBarHit, TimeRangeBar, TimeRangeDrag, ValueRangeBar,
+    ValueRangeDrag,
+};
 mod rows;
 mod snapshot;
 mod summary;

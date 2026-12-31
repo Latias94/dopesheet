@@ -19,6 +19,26 @@ use super::{
 
 const MAX_MONOTONE_HANDLE_RATIO: f64 = 4.0 / 3.0;
 
+/// Reusable result and scratch buffers for offline scalar processing. Each operation
+/// replaces the previous result. Repeat calls reuse the retained storage.
+#[derive(Debug, Default)]
+pub struct CurveProcessingWorkspace {
+    output: Vec<CurveKey>,
+    pinned: Vec<bool>,
+    stack: Vec<(usize, usize, bool)>,
+    values: Vec<f64>,
+    tangents: Vec<KeyTangent>,
+    affected: Vec<[bool; 2]>,
+    pending: Vec<usize>,
+    solver: TangentScratch,
+}
+
+impl CurveProcessingWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Sampling grid for an offline bake or resample.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BakeStep {
@@ -77,8 +97,23 @@ pub fn bake_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<Vec<CurveKey>> {
+    let mut workspace = CurveProcessingWorkspace::default();
+    bake_curve_into(doc, track, view, options, &mut workspace)?;
+    Ok(workspace.output)
+}
+
+/// Reuses the workspace for [`bake_curve`] and borrows its output.
+pub fn bake_curve_into<'a>(
+    doc: &TimelineDoc,
+    track: TrackId,
+    view: ReadView,
+    options: BakeOptions,
+    workspace: &'a mut CurveProcessingWorkspace,
+) -> Result<&'a [CurveKey]> {
+    let keys = &mut workspace.output;
+    keys.clear();
     let Some((start, end, grid)) = bake_grid(doc, track, view, options)? else {
-        return Ok(Vec::new());
+        return Ok(keys);
     };
     let source = doc.resolve_curve_track(track, view)?;
     let count = grid.estimate(start, end)?;
@@ -90,7 +125,6 @@ pub fn bake_curve(
         });
     }
     let mut cursor = EvalCursor::default();
-    let mut keys = Vec::new();
     keys.try_reserve_exact(count.min(limit))
         .map_err(|_| CoreError::ArithmeticOverflow)?;
     let mut sample = |keys: &mut Vec<CurveKey>, tick: Tick| {
@@ -123,14 +157,14 @@ pub fn bake_curve(
         Ok(())
     };
 
-    sample(&mut keys, start)?;
+    sample(keys, start)?;
     if end > start {
         match grid {
             SampleGrid::Ticks(step) => {
                 for index in 1..count - 1 {
                     let raw = i128::from(start.0) + index as i128 * i128::from(step.0);
                     sample(
-                        &mut keys,
+                        keys,
                         Tick(i64::try_from(raw).map_err(|_| CoreError::ArithmeticOverflow)?),
                     )?;
                 }
@@ -138,7 +172,7 @@ pub fn bake_curve(
             SampleGrid::Frames { rate, first, stop } => {
                 for frame in first..stop {
                     sample(
-                        &mut keys,
+                        keys,
                         rate.frame_to_tick(frame, doc.timebase().ticks_per_second)?,
                     )?;
                 }
@@ -148,11 +182,11 @@ pub fn bake_curve(
                 (start, end),
                 step,
                 (first, last),
-                &mut keys,
+                keys,
                 &mut sample,
             )?,
         }
-        sample(&mut keys, end)?;
+        sample(keys, end)?;
     }
     Ok(keys)
 }
@@ -164,7 +198,20 @@ pub fn resample_curve(
     view: ReadView,
     options: BakeOptions,
 ) -> Result<Vec<CurveKey>> {
-    bake_curve(doc, track, view, options)
+    let mut workspace = CurveProcessingWorkspace::default();
+    resample_curve_into(doc, track, view, options, &mut workspace)?;
+    Ok(workspace.output)
+}
+
+/// Reuses the workspace for [`resample_curve`] and borrows its output.
+pub fn resample_curve_into<'a>(
+    doc: &TimelineDoc,
+    track: TrackId,
+    view: ReadView,
+    options: BakeOptions,
+    workspace: &'a mut CurveProcessingWorkspace,
+) -> Result<&'a [CurveKey]> {
+    bake_curve_into(doc, track, view, options, workspace)
 }
 
 /// Allocation-free upper bound including endpoints, independent of the configured cap.
@@ -490,19 +537,35 @@ pub fn simplify_curve_bezier(
     pinned_indices: &[usize],
     options: SimplifyOptions,
 ) -> Result<Vec<CurveKey>> {
+    let mut workspace = CurveProcessingWorkspace::default();
+    simplify_curve_bezier_into(keys, pinned_indices, options, &mut workspace)?;
+    Ok(workspace.output)
+}
+
+/// Reuses the workspace for [`simplify_curve_bezier`] and borrows its output.
+pub fn simplify_curve_bezier_into<'a>(
+    keys: &[CurveKey],
+    pinned_indices: &[usize],
+    options: SimplifyOptions,
+    workspace: &'a mut CurveProcessingWorkspace,
+) -> Result<&'a [CurveKey]> {
     positive_finite(options.max_error, "simplification max error")?;
     validate_keys(keys)?;
-    let mut pinned = vec![false; keys.len()];
+    let pinned = &mut workspace.pinned;
+    pinned.clear();
+    pinned.resize(keys.len(), false);
+    workspace.output.clear();
     for &index in pinned_indices {
         *pinned
             .get_mut(index)
             .ok_or(CoreError::InvalidHandle("pinned key index"))? = true;
     }
     if keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok(&workspace.output);
     }
 
-    let mut simplifier = Simplifier::new(keys, options);
+    let mut simplifier =
+        Simplifier::new(keys, options, &mut workspace.stack, &mut workspace.output);
     let mut start = 0;
     for right in 1..keys.len() {
         let left = right - 1;
@@ -518,7 +581,7 @@ pub fn simplify_curve_bezier(
         }
     }
     simplifier.fit_run(start, keys.len() - 1);
-    Ok(simplifier.output)
+    Ok(&workspace.output)
 }
 
 fn has_jump(keys: &[CurveKey], index: usize) -> bool {
@@ -532,20 +595,27 @@ struct Simplifier<'a> {
     keys: &'a [CurveKey],
     options: SimplifyOptions,
     remaining_splits: usize,
-    stack: Vec<(usize, usize, bool)>,
-    output: Vec<CurveKey>,
+    stack: &'a mut Vec<(usize, usize, bool)>,
+    output: &'a mut Vec<CurveKey>,
     #[cfg(test)]
     fitted_samples: usize,
 }
 
 impl<'a> Simplifier<'a> {
-    fn new(keys: &'a [CurveKey], options: SimplifyOptions) -> Self {
+    fn new(
+        keys: &'a [CurveKey],
+        options: SimplifyOptions,
+        stack: &'a mut Vec<(usize, usize, bool)>,
+        output: &'a mut Vec<CurveKey>,
+    ) -> Self {
+        stack.clear();
+        output.push(keys[0]);
         Self {
             keys,
             options,
             remaining_splits: options.max_split_budget.unwrap_or(usize::MAX),
-            stack: Vec::new(),
-            output: vec![keys[0]],
+            stack,
+            output,
             #[cfg(test)]
             fitted_samples: 0,
         }
@@ -849,11 +919,30 @@ pub fn smooth_curve(
     bounds: Option<(Tick, Tick)>,
     options: SmoothOptions,
 ) -> Result<Vec<CurveKey>> {
+    let mut workspace = CurveProcessingWorkspace::default();
+    smooth_curve_into(curve, bounds, options, &mut workspace)?;
+    Ok(workspace.output)
+}
+
+/// Reuses the workspace for [`smooth_curve`] and borrows its output.
+pub fn smooth_curve_into<'a>(
+    curve: &CurveTrack,
+    bounds: Option<(Tick, Tick)>,
+    options: SmoothOptions,
+    workspace: &'a mut CurveProcessingWorkspace,
+) -> Result<&'a [CurveKey]> {
     if let SmoothFilter::Gaussian { sigma_ticks, .. } = options.filter {
         positive_finite(sigma_ticks, "Gaussian sigma in ticks")?;
     }
     let mut selected = selected_keys(curve, bounds)?;
-    let mut keys = read_keys(curve, 0..curve.times().len());
+    let keys = &mut workspace.output;
+    keys.clear();
+    keys.extend(
+        curve
+            .dense_to_key()
+            .iter()
+            .map(|&id| curve.key(id).expect("valid dense key id")),
+    );
     if options.pin_endpoints && selected.len() >= 2 {
         selected.start += 1;
         selected.end -= 1;
@@ -865,47 +954,56 @@ pub fn smooth_curve(
     }
 
     let original = curve.values();
-    let mut values = original.to_vec();
+    let values = &mut workspace.values;
+    values.clear();
+    values.extend_from_slice(original);
     let mut start = 0;
     for i in 1..keys.len() {
         if keys[i - 1].tangent.interpolation == Interpolation::Constant {
-            filter_values(&keys, &mut values, start..i, &selected, options.filter);
+            filter_values(keys, values, start..i, &selected, options.filter);
             start = i;
         } else if keys[i].pre_value.is_some() {
-            filter_values(&keys, &mut values, start..i + 1, &selected, options.filter);
+            filter_values(keys, values, start..i + 1, &selected, options.filter);
             start = i;
         }
     }
-    filter_values(
-        &keys,
-        &mut values,
-        start..keys.len(),
-        &selected,
-        options.filter,
-    );
-    if values == original {
+    filter_values(keys, values, start..keys.len(), &selected, options.filter);
+    if values.as_slice() == original {
         return Ok(keys);
     }
 
-    let affected = affected_handles(&keys, original, &values, curve);
-    let mut tangents = curve.tangents().to_vec();
+    let affected = &mut workspace.affected;
+    affected_handles(
+        keys,
+        original,
+        values,
+        curve,
+        affected,
+        &mut workspace.pending,
+    );
+    let tangents = &mut workspace.tangents;
+    tangents.clear();
+    tangents.extend_from_slice(curve.tangents());
     // Unaffected knots have no solver dependency on the edited values.
-    for (tangent, &sides) in tangents.iter_mut().zip(&affected) {
+    for (tangent, &sides) in tangents.iter_mut().zip(affected.iter()) {
         if sides == [false; 2] {
             tangent.tangent_mode = TangentMode::Free;
         }
     }
     recalc_tangents_with_scratch(
         curve.times(),
-        &values,
-        |i| smoothing_pre_value(&keys, &values, i),
-        &mut tangents,
+        values,
+        |i| smoothing_pre_value(keys, values, i),
+        tangents,
         curve.smooth_mode,
         curve.cyclic_handles,
-        &mut TangentScratch::default(),
+        &mut workspace.solver,
     )?;
-    for (((key, value), tangent), [incoming, outgoing]) in
-        keys.iter_mut().zip(values).zip(tangents).zip(affected)
+    for (((key, value), tangent), [incoming, outgoing]) in keys
+        .iter_mut()
+        .zip(values.iter().copied())
+        .zip(tangents)
+        .zip(affected.iter().copied())
     {
         key.value = value;
         if incoming {
@@ -917,7 +1015,7 @@ pub fn smooth_curve(
             key.tangent.out_dv = tangent.out_dv;
         }
     }
-    validate_keys(&keys)?;
+    validate_keys(keys)?;
     Ok(keys)
 }
 
@@ -985,8 +1083,11 @@ fn affected_handles(
     original: &[f64],
     values: &[f64],
     curve: &CurveTrack,
-) -> Vec<[bool; 2]> {
-    let mut affected = vec![[false; 2]; keys.len()];
+    affected: &mut Vec<[bool; 2]>,
+    pending: &mut Vec<usize>,
+) {
+    affected.clear();
+    affected.resize(keys.len(), [false; 2]);
     let last = keys.len() - 1;
     let jump = |i, samples: &[f64]| {
         smoothing_pre_value(keys, samples, i).is_some_and(|v| !same_value(v, samples[i]))
@@ -1035,7 +1136,7 @@ fn affected_handles(
         affected[0] = [true; 2];
         affected[last] = [true; 2];
     }
-    let mut pending = Vec::new();
+    pending.clear();
     let coupled = |i| automatic(i) && !jump(i, values);
     for (i, sides) in affected.iter_mut().enumerate() {
         if sides[0] || sides[1] {
@@ -1071,7 +1172,6 @@ fn affected_handles(
             }
         }
     }
-    affected
 }
 
 /// Plans an inclusive value filter and the resulting tangent updates as one undoable edit.
@@ -1109,14 +1209,28 @@ pub fn plan_smooth_curve(
 /// Endpoints, dual-valued knots and the location and values of constant jumps are retained.
 /// Bounds on successive merges accumulate against the original spans.
 pub fn clean_redundant_keys(keys: &[CurveKey], epsilon: f64) -> Result<Vec<CurveKey>> {
+    let mut workspace = CurveProcessingWorkspace::default();
+    clean_redundant_keys_into(keys, epsilon, &mut workspace)?;
+    Ok(workspace.output)
+}
+
+/// Reuses the workspace for [`clean_redundant_keys`] and borrows its output.
+pub fn clean_redundant_keys_into<'a>(
+    keys: &[CurveKey],
+    epsilon: f64,
+    workspace: &'a mut CurveProcessingWorkspace,
+) -> Result<&'a [CurveKey]> {
     if !epsilon.is_finite() || epsilon < 0.0 {
         return Err(CoreError::NonFiniteOrOutOfDomain("key cleanup epsilon"));
     }
     validate_keys(keys)?;
+    let output = &mut workspace.output;
+    output.clear();
     let [first, middle, tail @ ..] = keys else {
-        return Ok(keys.to_vec());
+        output.extend_from_slice(keys);
+        return Ok(output);
     };
-    let mut output = vec![*first];
+    output.push(*first);
     let mut middle = *middle;
     let mut prior_error = 0.0;
     for &right in tail {
@@ -1321,6 +1435,7 @@ fn certify_deviation(
     part: [[f64; 2]; 4],
     epsilon: f64,
 ) -> Option<f64> {
+    const MAX_DEPTH: usize = 10;
     let start = TickReal::from_tick(original.left.tick);
     let end = TickReal::from_tick(original.right.tick);
     let deviation = |time| error_at(original.at(time), merged.at(time));
@@ -1357,8 +1472,12 @@ fn certify_deviation(
 
     // For distinct time maps, certify the image of each time cell by enclosing both
     // evaluated curves. A cell unresolved at the depth limit keeps the original key.
-    let mut pending = vec![(start, end, 0)];
-    while let Some((lo, hi, depth)) = pending.pop() {
+    // Depth-first traversal retains at most one sibling per level.
+    let mut pending = [(start, end, 0); MAX_DEPTH + 1];
+    let mut len = 1;
+    while len != 0 {
+        len -= 1;
+        let (lo, hi, depth) = pending[len];
         let mid = TickReal(lo.0.midpoint(hi.0));
         let observed = deviation(mid);
         if observed > epsilon {
@@ -1369,11 +1488,12 @@ fn certify_deviation(
         let bound = error_at(a.max_v, b.min_v).max(error_at(b.max_v, a.min_v));
         if bound <= epsilon {
             error = error.max(bound).max(observed);
-        } else if depth == 10 || mid == lo || mid == hi {
+        } else if depth == MAX_DEPTH || mid == lo || mid == hi {
             return None;
         } else {
-            pending.push((mid, hi, depth + 1));
-            pending.push((lo, mid, depth + 1));
+            pending[len] = (mid, hi, depth + 1);
+            pending[len + 1] = (lo, mid, depth + 1);
+            len += 2;
         }
     }
     Some(error)
@@ -1562,6 +1682,66 @@ mod tests {
                 ..KeyTangent::default()
             },
         )
+    }
+
+    #[test]
+    fn warmed_processing_reuses_all_scratch_and_matches_one_shot_bits() {
+        let mut keys: Vec<_> = (0..96)
+            .map(|i| {
+                let mut k = key(i * 10, f64::from((i % 7) as i32));
+                k.tangent = KeyTangent::default();
+                k
+            })
+            .collect();
+        keys[0].value = -0.;
+        keys[20].pre_value = Some(-0.);
+        let (doc, track) = fixture(&keys);
+        let curve = doc.curve_track(track).unwrap();
+        let bake = BakeOptions::new(BakeStep::FixedTickStep(Tick(3)));
+        let fit = SimplifyOptions::default();
+        let filter = SmoothOptions {
+            filter: SmoothFilter::MovingAverage { window_radius: 3 },
+            pin_endpoints: true,
+        };
+        let view = ReadView::Committed;
+        let baked = bake_curve(&doc, track, view, bake).unwrap();
+        let resampled = resample_curve(&doc, track, view, bake).unwrap();
+        let simplified = simplify_curve_bezier(&keys, &[10], fit).unwrap();
+        let smoothed = smooth_curve(curve, None, filter).unwrap();
+        let cleaned = clean_redundant_keys(&keys, 0.01).unwrap();
+        let mut workspace = CurveProcessingWorkspace::new();
+        let check = |a: &[CurveKey], b: &[CurveKey]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter()
+                    .zip(b)
+                    .all(|(&x, &y)| crate::transaction::same_key(x, y))
+            );
+        };
+        let mut run = || {
+            check(
+                bake_curve_into(&doc, track, view, bake, &mut workspace).unwrap(),
+                &baked,
+            );
+            check(
+                resample_curve_into(&doc, track, view, bake, &mut workspace).unwrap(),
+                &resampled,
+            );
+            check(
+                simplify_curve_bezier_into(&keys, &[10], fit, &mut workspace).unwrap(),
+                &simplified,
+            );
+            check(
+                smooth_curve_into(curve, None, filter, &mut workspace).unwrap(),
+                &smoothed,
+            );
+            check(
+                clean_redundant_keys_into(&keys, 0.01, &mut workspace).unwrap(),
+                &cleaned,
+            );
+        };
+        run();
+        assert_eq!(allocation_counter::measure(run).bytes_total, 0);
     }
 
     fn evaluate(keys: &[CurveKey], at: TickReal) -> f64 {
@@ -1760,10 +1940,11 @@ mod tests {
             max_error: 1e-6,
             ..SimplifyOptions::default()
         };
-        let mut full = Simplifier::new(&keys, options);
+        let mut stack = Vec::new();
+        let mut complete = Vec::new();
+        let mut full = Simplifier::new(&keys, options, &mut stack, &mut complete);
         full.fit_run(0, keys.len() - 1);
         assert!(full.fitted_samples < 32 * keys.len());
-        let complete = full.output;
         let limited = simplify_curve_bezier(
             &keys,
             &[],

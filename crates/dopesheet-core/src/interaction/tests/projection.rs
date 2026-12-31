@@ -290,7 +290,7 @@ fn incremental_matches_reference_during_direct_changes_preview_publication_and_e
     check_projection(&mut doc, &view, &mut snapshot);
     view.track_filter.name_query.clear();
     view.viewport = viewport();
-    view.playback.set_loop_range(Some(range(20, 360)));
+    view.playback_mut().set_loop_range(Some(range(20, 360)));
     assert!(check_projection(&mut doc, &view, &mut snapshot).overlay);
     view.handle_input(&mut doc, motion((80., 40.))).unwrap();
     assert!(check_projection(&mut doc, &view, &mut snapshot).overlay);
@@ -367,7 +367,7 @@ fn pure_playback_keeps_dense_geometry_and_cage_and_allocates_nothing() {
     assert_ne!(snapshot.m4_strips.len(), 0);
     let before = view.revisions();
     let points = snapshot.m4_points.as_ptr();
-    view.playback.play();
+    view.playback_mut().play();
     let alloc = allocation_counter::measure(|| {
         for _ in 0..64 {
             let out = view
@@ -456,8 +456,8 @@ proptest::proptest! {
                 7 => view.viewport.mode = ViewMode::Split {
                     split_ratio: 0.5, y_mode: YAxisMode::Normalized,
                 },
-                8 => view.playback.set_loop_range(Some(range(50, 150))),
-                _ => view.playback.playhead = real(view.playback.playhead.floor_tick().0 + 3),
+                8 => view.playback_mut().set_loop_range(Some(range(50, 150))),
+                _ => { let tick = view.playback().playhead().floor_tick().0 + 3; view.playback_mut().seek(real(tick)); },
             }
             check_projection(&mut doc, &view, &mut snapshot);
             let after = view.revisions();
@@ -545,7 +545,7 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
     };
     for pass in 0..3 {
         let warmed = pass != 0;
-        view.playback.playhead = real(300 + pass);
+        view.playback_mut().seek(real(300 + pass));
         expect_update(
             &mut doc,
             &view,
@@ -1140,11 +1140,11 @@ fn profile_commands_live_modifiers_and_visibility_scopes_are_observed() {
     add_curve(&mut doc, Some(group), [key(105, 0.)]);
     let mut view = session(1);
     view.toggle_collapsed(&doc, group).unwrap();
-    view.playback.playhead = real(80);
+    view.playback_mut().seek(real(80));
     view.profile.arrow_step_mode = ArrowStepMode::NextKey;
     view.execute_command(&mut doc, TimelineCommand::StepForward)
         .unwrap();
-    assert_eq!(view.playback.playhead, real(150));
+    assert_eq!(view.playback().playhead(), real(150));
     view.profile.arrow_step_mode = ArrowStepMode::Tick(Tick(70));
     view.handle_input(
         &mut doc,
@@ -1154,7 +1154,7 @@ fn profile_commands_live_modifiers_and_visibility_scopes_are_observed() {
         },
     )
     .unwrap();
-    assert_eq!(view.playback.playhead, real(80));
+    assert_eq!(view.playback().playhead(), real(80));
     assert_eq!(
         view.hit_test(&doc, (80., 40.)),
         crate::interaction::HitTarget::Playhead
@@ -1523,7 +1523,7 @@ fn retained_layer_revisions_row_ranges_and_metadata_contracts() {
 
     // 1) Playhead-only update bumps ONLY playhead, leaving static_content/non_playhead/storage O(1)-intact and 0 B alloc!
     let before_playhead = out.layer_revisions;
-    view.playback.playhead = real(100);
+    view.playback_mut().seek(real(100));
     let alloc = allocation_counter::measure(|| {
         update_view_snapshot(&mut doc, &view, &mut out).unwrap();
     });

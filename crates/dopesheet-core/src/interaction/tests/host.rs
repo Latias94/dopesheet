@@ -171,7 +171,7 @@ fn read_only_preserves_navigation_and_locked_selection_and_never_cancels_a_peer(
         .unwrap();
     }
     view.viewport = viewport();
-    view.playback.stop_at(real(-100));
+    view.playback_mut().stop_at(real(-100));
     view.handle_input(&mut doc, down((70., 30.), Modifiers::default()))
         .unwrap();
     let live = view.handle_input(&mut doc, motion((180., 74.))).unwrap();
@@ -379,6 +379,14 @@ fn filtered_drag_and_cage_transform_only_the_visible_hard_selection() {
         view.curve_selection(&doc, SelectionScope::VisibleEditable),
         [(track, a), (track, b)]
     );
+    let mut out = Vec::with_capacity(3);
+    let allocations = allocation_counter::measure(|| {
+        view.curve_selection_into(&doc, SelectionScope::AllSelected, &mut out);
+        assert_eq!(out.len(), 3);
+        view.curve_selection_into(&doc, SelectionScope::VisibleEditable, &mut out);
+        assert_eq!(out, [(track, a), (track, b)]);
+    });
+    assert_eq!(allocations.bytes_total, 0);
     for cage in [false, true] {
         view.retime_cage_enabled = cage;
         view.sync_document(&mut doc).unwrap();
@@ -590,11 +598,12 @@ fn transport_preserves_initial_dispatch_and_distinguishes_full_laps() {
     assert!(transport.step_seconds(0., 40).unwrap().include_start_closed);
     assert_eq!(transport.step_seconds(0.5, 40).unwrap().delta, real(20));
     transport.pause();
-    assert_eq!(transport.state, PlayState::Paused);
+    assert_eq!(transport.state(), PlayState::Paused);
     transport.toggle();
     let mut doc = setup(109);
     let mut view = session(1);
-    view.playback = transport;
+    view.playback_mut()
+        .adopt_state_preserving_revisions(&transport);
     let out = view
         .handle_input(&mut doc, TimelineInput::TickDt(real(40)))
         .unwrap();
@@ -851,4 +860,57 @@ fn deferred_publication_reports_the_loss_of_a_peer_preview() {
         .unwrap();
     assert!(out.changes.document_changed && out.changes.preview_changed);
     assert!(doc.validate_lease(peer).is_err());
+}
+
+#[test]
+fn history_and_clipboard_alone_do_not_enable_editing() {
+    use crate::EditCapabilities as Caps;
+    let mut doc = setup(642);
+    let mut view = session(1);
+    let caps = Caps::read_only() | Caps::HISTORY | Caps::CLIPBOARD;
+    view.set_edit_capabilities(&mut doc, caps).unwrap();
+    assert_eq!(view.edit_policy(), EditPolicy::ReadOnly);
+    for edit in [
+        Caps::KEY_EDIT,
+        Caps::TANGENT_EDIT,
+        Caps::MARKER_EDIT,
+        Caps::CLIP_EDIT,
+        Caps::HIERARCHY,
+        Caps::TRACK_PROPERTIES,
+    ] {
+        assert_eq!(
+            EditPolicy::from_capabilities(caps | edit),
+            EditPolicy::Editable
+        );
+    }
+}
+
+#[test]
+fn large_warmed_curve_selection_retains_track_and_intra_track_order() {
+    let mut doc = setup(643);
+    let mut view = session(1);
+    let mut curve = CurveTrack::default();
+    let keys: Vec<_> = (0..512)
+        .map(|i| curve.insert_key(key(i, 1.)).unwrap())
+        .collect();
+    let a = doc
+        .add_track(None, TrackKind::Curve(curve.clone()))
+        .unwrap();
+    let b = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    for &id in keys.iter().rev() {
+        view.selection.keys.extend([(b, id), (a, id)]);
+    }
+    let mut out = Vec::new();
+    let mut collect = || view.curve_selection_into(&doc, SelectionScope::VisibleEditable, &mut out);
+    collect();
+    assert_eq!(allocation_counter::measure(collect).bytes_total, 0);
+    assert_eq!(out.len(), 1024);
+    for (track, chunk) in [a, b].into_iter().zip(out.as_chunks::<512>().0) {
+        assert!(
+            chunk
+                .iter()
+                .copied()
+                .eq(keys.iter().rev().map(|&id| (track, id)))
+        );
+    }
 }

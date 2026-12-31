@@ -273,7 +273,7 @@ impl CompiledGroupPlan {
     }
 }
 
-/// Compatibility player using raw scalar axes by default.
+/// Single-owner group player using the playback policy by default.
 #[derive(Clone, Debug)]
 pub struct CompiledGroupBatch {
     plan: CompiledGroupPlan,
@@ -317,10 +317,10 @@ impl CompiledGroupBatch {
         self.plan.active_sources
     }
 
-    /// Compiles raw scalar axes in request order, including their modifiers.
+    /// Compiles scalar axes in request order, including their modifiers.
     /// A failed compilation leaves the player uncompiled.
     pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[GroupEvalRequest]) -> Result<()> {
-        self.compile_with_policy(doc, requests, EvalPolicy::legacy_v03_group())
+        self.compile_with_policy(doc, requests, EvalPolicy::playback())
     }
 
     pub fn compile_with_policy(
@@ -437,7 +437,9 @@ mod tests {
         let requests =
             groups.map(|group| GroupEvalRequest::new(doc.add_channel_group(group).unwrap()));
         let mut batch = CompiledGroupBatch::new();
-        batch.compile_into(&doc, &requests).unwrap();
+        batch
+            .compile_with_policy(&doc, &requests, crate::eval::EvalPolicy::raw())
+            .unwrap();
         assert_eq!(batch.unique_track_count(), 4);
         assert_eq!(batch.output_len(), 17);
         for (index, (offset, width)) in [(0, 2), (2, 4), (6, 3), (9, 4), (13, 4)]

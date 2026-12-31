@@ -633,6 +633,11 @@ fn frozen_v1_archive_migrates_and_reencodes_exactly() {
         crate::LayerOrderPolicy::LegacySlotOrder
     );
     assert_eq!(super::encode_doc_v1_compatible(&doc).unwrap(), GOLDEN);
+    let mut reused = alloc::vec![0xff; GOLDEN.len() + 10];
+    let ptr = reused.as_ptr();
+    super::encode_doc_v1_compatible_into(&doc, &mut reused).unwrap();
+    assert_eq!(reused, GOLDEN);
+    assert_eq!(reused.as_ptr(), ptr);
     let migrated = decode_doc(&encode_doc(&doc).unwrap()).unwrap();
     assert_eq!(super::encode_doc_v1_compatible(&migrated).unwrap(), GOLDEN);
     assert!(super::encode_doc_v1_compatible(&TimelineDoc::new(DocId(42))).is_err());

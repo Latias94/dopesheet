@@ -173,7 +173,7 @@ impl TimelineSession {
             heights: self.row_height_overrides.version,
             visibility: self.visibility_versions(),
             selection: self.selection.version,
-            playhead: self.playback.playhead,
+            playhead: self.playback.playhead(),
             read_view: self.read_view(),
             overlay: OverlayState {
                 hover_key: self.hovered_key,
@@ -252,8 +252,8 @@ impl BeforeInput {
             view: session.view_state(),
             head: doc.history_head(),
             preview: doc.active_preview_stamp(),
-            state: session.playback.state,
-            loop_mode: session.playback.loop_mode,
+            state: session.playback.state(),
+            loop_mode: session.playback.loop_mode(),
         }
     }
     pub(super) fn finish(
@@ -283,8 +283,8 @@ impl BeforeInput {
             document_changed: self.head != doc.history_head(),
             selection_changed: self.view.selection != after.selection,
             playhead_changed: self.view.playhead != after.playhead,
-            playback_changed: self.state != session.playback.state
-                || self.loop_mode != session.playback.loop_mode,
+            playback_changed: self.state != session.playback.state()
+                || self.loop_mode != session.playback.loop_mode(),
             viewport_changed: old != new || self.view.heights != after.heights,
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),

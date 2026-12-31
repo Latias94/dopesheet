@@ -28,7 +28,7 @@ pub type PlanOutcome = EditOutcome<crate::nle::EditPlan>;
 pub use edit::RestoreEdit;
 pub use history::{
     CoalesceKey, HistoryEntrySummary, HistoryJumpStamp, HistoryLimits, HistoryStack,
-    OversizedEntryPolicy,
+    OversizedEntryPolicy, TimelineUndoRecord,
 };
 
 /// User-facing intent of a successful publication.
@@ -645,7 +645,13 @@ pub struct PreparedEdit {
 }
 
 impl PreparedEdit {
-    pub(crate) fn delta(&self) -> &EditDelta {
+    pub const fn publication_stamp(&self) -> PublicationStamp {
+        self.before
+    }
+    pub const fn preview_stamp(&self) -> Option<crate::PreviewStamp> {
+        self.preview
+    }
+    pub const fn delta(&self) -> &EditDelta {
         &self.delta
     }
 }

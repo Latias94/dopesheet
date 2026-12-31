@@ -54,7 +54,7 @@ fn quat_request(track: TrackId) -> QuatEvalRequest {
 }
 
 #[test]
-fn family_presets_keep_legacy_rules_and_playback_unifies_hierarchy_filters() {
+fn batches_default_to_playback_and_honor_explicit_hierarchy_filters() {
     let mut doc = TimelineDoc::new(DocId(31));
     let bone = doc.add_track(None, TrackKind::Group).unwrap();
     let x = axis(&mut doc, Some(bone), -0.0);
@@ -83,8 +83,8 @@ fn family_presets_keep_legacy_rules_and_playback_unifies_hierarchy_filters() {
     let locked = TrackFlags::LOCKED;
     let muted = TrackFlags::MUTE;
     for (parent_flags, policy, expected) in [
-        (locked, None, [true, false, false, true]),
-        (muted, None, [true, false, false, true]),
+        (locked, None, [true; 4]),
+        (muted, None, [false; 4]),
         (locked, Some(playback), [true; 4]),
         (muted, Some(playback), [false; 4]),
         (muted, Some(raw), [true; 4]),
@@ -126,22 +126,10 @@ fn family_presets_keep_legacy_rules_and_playback_unifies_hierarchy_filters() {
             layer.compile_layers_into(&doc, &layers).unwrap();
             quat.compile_into(&doc, &quats).unwrap();
             packed.compile_into(&doc, &groups).unwrap();
-            assert_eq!(
-                curve.plan().unwrap().policy(),
-                EvalPolicy::legacy_v03_curve()
-            );
-            assert_eq!(
-                layer.plan().unwrap().policy(),
-                EvalPolicy::legacy_v03_layer()
-            );
-            assert_eq!(
-                quat.plan().unwrap().policy(),
-                EvalPolicy::legacy_v03_rotation()
-            );
-            assert_eq!(
-                packed.plan().unwrap().policy(),
-                EvalPolicy::legacy_v03_group()
-            );
+            assert_eq!(curve.plan().unwrap().policy(), EvalPolicy::playback());
+            assert_eq!(layer.plan().unwrap().policy(), EvalPolicy::playback());
+            assert_eq!(quat.plan().unwrap().policy(), EvalPolicy::playback());
+            assert_eq!(packed.plan().unwrap().policy(), EvalPolicy::playback());
         }
         for sentinel in [-777.0, 999.0] {
             for (batch, enabled) in [(&mut curve, expected[0]), (&mut layer, expected[1])] {

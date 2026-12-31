@@ -666,12 +666,17 @@ impl CurveBatchPlan {
     }
 }
 
+const _: () = assert!(core::mem::size_of::<CurveWrite>() <= 40);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<CurveWrite>() == 40);
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(core::mem::size_of::<CurveWrite>() == 24);
 const MAX_COMPILED_SLOTS: usize = 1 << 30;
 #[derive(Clone, Copy, Debug)]
 struct CurveWrite {
     slot: usize,
     source: usize,
-    control: Option<usize>,
+    control: Option<core::num::NonZeroUsize>,
     weight: f64,
     blend: BlendMode,
     eligibility: Eligibility,
@@ -914,7 +919,7 @@ impl CompiledCurvePlan {
             self.writes.push(CurveWrite {
                 slot: r.slot,
                 source,
-                control,
+                control: control.and_then(|index| core::num::NonZeroUsize::new(index + 1)),
                 weight: r.weight,
                 blend: r.blend,
                 eligibility,
@@ -927,7 +932,7 @@ impl CompiledCurvePlan {
         self.active_writes = 0;
         for write in &self.writes {
             if let Some(index) = write.control {
-                builder.marks[index] |= 2;
+                builder.marks[index.get() - 1] |= 2;
             }
             if write.weight != 0.0 && write.eligibility.contributes(!animated && default_solo) {
                 builder.marks[write.source] |= 1;
@@ -1020,7 +1025,7 @@ impl CompiledCurvePlan {
             for (index, write) in self.writes.iter().enumerate() {
                 let mut weight = params.weight(index, write.weight);
                 if let Some(control) = write.control {
-                    let gain = scratch.values[control];
+                    let gain = scratch.values[control.get() - 1];
                     if !gain.is_finite() {
                         return Err(CoreError::NonFiniteOrOutOfDomain("animated layer weight"));
                     }
@@ -1181,7 +1186,7 @@ impl CompiledCurveBatch {
         }
     }
 
-    /// Reserves storage for recompilation with the legacy presets. Count all
+    /// Reserves storage for recompilation with the playback policy. Count all
     /// distinct source and control tracks, output slots and requests.
     pub fn prewarm(&mut self, unique_tracks: usize, slots: usize, writes: usize) {
         reserve_to(&mut self.builder.tracks.tracks, unique_tracks);
@@ -1232,7 +1237,7 @@ impl CompiledCurveBatch {
         requests: &[CurveEvalRequest],
         output_len: usize,
     ) -> Result<()> {
-        self.compile_with_policy(doc, requests, output_len, EvalPolicy::legacy_v03_curve())
+        self.compile_with_policy(doc, requests, output_len, EvalPolicy::playback())
     }
 
     pub fn compile_with_policy(
@@ -1262,7 +1267,7 @@ impl CompiledCurveBatch {
             requests.iter().map(as_layer),
             len,
             false,
-            EvalPolicy::legacy_v03_curve(),
+            EvalPolicy::playback(),
             &mut self.builder,
         )?;
         self.prepare()
@@ -1274,14 +1279,14 @@ impl CompiledCurveBatch {
         Ok(batch)
     }
 
-    /// Uses the v0.3 layer mixer. Control curves are independent of mixer flags.
+    /// Uses the playback policy. Control curves are independent of mixer flags.
     /// A failed compilation leaves the player uncompiled.
     pub fn compile_layers_into(
         &mut self,
         doc: &TimelineDoc,
         requests: &[LayerCurveRequest],
     ) -> Result<()> {
-        self.compile_layers_with_policy(doc, requests, EvalPolicy::legacy_v03_layer())
+        self.compile_layers_with_policy(doc, requests, EvalPolicy::playback())
     }
 
     pub fn compile_layers_with_policy(

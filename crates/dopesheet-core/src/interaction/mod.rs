@@ -27,13 +27,13 @@ pub use input::{
 };
 pub use keymap::{KeyBinding, KeyMap, ModifierMask};
 pub use ops::*;
-pub use playback::{LoopMode, PlayState, PlaybackController};
+pub use playback::{LoopMode, PlayState, PlaybackController, SeekCause, TransportRevisions};
 pub use property::{
     ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit, plan_clip_field_edit, plan_key_field_edit,
     plan_marker_field_edit,
 };
 pub use selection::{SelectionIntent, SelectionScope, SelectionSet};
-pub use session::{PaneQuery, SessionPreferences, TimelineSession, TrackFilter};
+pub use session::{BoundsScope, PaneQuery, SessionPreferences, TimelineSession, TrackFilter};
 pub use snap::{
     ClipSnapAnchor, HysteresisPolicy, OwnedSnapPolicy, SnapCandidate, SnapConfig, SnapContext,
     SnapEdgeKind, SnapEngine, SnapExclusions, SnapObjectId, SnapPolicy, SnapRanking, SnapResult,

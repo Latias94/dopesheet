@@ -8,20 +8,7 @@ use super::{
 
 impl TimelineSession {
     pub fn edit_policy(&self) -> EditPolicy {
-        if self.capabilities.intersects(
-            Caps::KEY_EDIT
-                | Caps::TANGENT_EDIT
-                | Caps::CLIP_EDIT
-                | Caps::MARKER_EDIT
-                | Caps::HIERARCHY
-                | Caps::TRACK_PROPERTIES
-                | Caps::HISTORY
-                | Caps::CLIPBOARD,
-        ) {
-            EditPolicy::Editable
-        } else {
-            EditPolicy::ReadOnly
-        }
+        EditPolicy::from_capabilities(self.capabilities)
     }
 
     pub fn edit_capabilities(&self) -> Caps {
@@ -55,7 +42,7 @@ impl TimelineSession {
         self.loop_range().is_some()
     }
     pub fn loop_range(&self) -> Option<TickRange> {
-        self.playback.loop_mode.range()
+        self.playback.loop_mode().range()
     }
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
         self.remembered_loop = range.or_else(|| self.loop_selection());

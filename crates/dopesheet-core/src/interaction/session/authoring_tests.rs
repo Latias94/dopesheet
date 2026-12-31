@@ -16,7 +16,7 @@ fn session() -> TimelineSession {
     );
     view.profile.drag_threshold_px = 0.;
     view.snap_config.enabled_time = false;
-    view.playback.playhead = Tick(-100).into();
+    view.playback_mut().seek(Tick(-100).into());
     view
 }
 

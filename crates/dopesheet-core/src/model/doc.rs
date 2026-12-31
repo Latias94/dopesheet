@@ -25,6 +25,60 @@ use super::{
 
 pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
 
+/// Closed time extent. A single point is a valid content bound.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimeBounds {
+    pub min: TickReal,
+    pub max: TickReal,
+}
+
+impl TimeBounds {
+    pub const fn new(min: TickReal, max: TickReal) -> Self {
+        Self { min, max }
+    }
+    pub const fn from_tick_range(range: TickRange) -> Self {
+        Self::new(
+            TickReal::from_tick(range.start()),
+            TickReal::from_tick(range.end()),
+        )
+    }
+    pub const fn is_valid(self) -> bool {
+        self.min.0 <= self.max.0
+    }
+    pub const fn contains(self, time: TickReal) -> bool {
+        self.min.0 <= time.0 && time.0 <= self.max.0
+    }
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self::new(self.min.min(other.min), self.max.max(other.max))
+    }
+}
+
+impl TimelineDoc {
+    /// Committed extent across all tracks, including hidden content. O(tracks).
+    pub fn content_bounds(&self) -> Option<TimeBounds> {
+        self.tracks()
+            .filter_map(|(_, entry)| self.track_bounds(entry.kind()))
+            .reduce(TimeBounds::union)
+    }
+
+    pub(crate) fn track_bounds(&self, kind: &TrackKind) -> Option<TimeBounds> {
+        let endpoints = |times: &[Tick]| Some((*times.first()?, *times.last()?));
+        let (min, max) = match kind {
+            TrackKind::Group => return None,
+            TrackKind::Curve(c) => endpoints(c.times())?,
+            TrackKind::Quat(q) => endpoints(q.times())?,
+            TrackKind::Discrete(d) => endpoints(d.times())?,
+            TrackKind::Clip(c) => (self.clip(*c.clips().first()?)?.start, *c.max_end().last()?),
+            TrackKind::Marker(m) => (
+                self.marker(*m.markers().first()?)?.range.start(),
+                *m.max_end().last()?,
+            ),
+        };
+        Some(TimeBounds::new(min.into(), max.into()))
+    }
+}
+
 /// Runtime watermarks. Each affected tier receives the publication revision, including on restore.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DocumentRevisions {

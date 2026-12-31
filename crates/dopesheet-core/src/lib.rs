@@ -90,7 +90,7 @@ pub use id::{
 };
 pub use model::{
     ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
-    ReadView, TopologyIndex, TopologyNode, TransitionEnvelope,
+    ReadView, TimeBounds, TopologyIndex, TopologyNode, TransitionEnvelope,
 };
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,
@@ -99,11 +99,11 @@ pub use time::{
 
 #[cfg(feature = "edit")]
 pub use interaction::{
-    CaptureEffect, ClipFieldEdit, ClipboardCommand, EditCapabilities, HistoryCommand,
+    BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand, EditCapabilities, HistoryCommand,
     InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers,
-    PaneQuery, PendingAction, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand,
-    TimelineKey, TrackVisibilityScope, plan_clip_field_edit, plan_key_field_edit,
-    plan_marker_field_edit,
+    PaneQuery, PendingAction, PlaybackController, SeekCause, SessionPreferences, SnapPolicy,
+    SnapScope, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
+    plan_clip_field_edit, plan_key_field_edit, plan_marker_field_edit,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
@@ -113,11 +113,13 @@ pub use nle::{CrossfadeEditPolicy, FadeSplitPolicy, NleEditOptions};
 pub use transaction::{
     ChangeScope, ChangeSet, CoalesceKey, CommitCounts, CommitKind, CommitPrimary, CommitSummary,
     HistoryJumpStamp, HistoryLimits, HistoryStack, OversizedEntryPolicy, PreparedEdit,
+    TimelineUndoRecord,
 };
 #[cfg(feature = "edit")]
 pub use view::{
     CurvePrimitiveRanges, ExpandedRowIndex, FilterWorkspace, LayerRevisions, ProjectionDamage,
-    RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment, SnapshotTextPool, TimeAxis,
-    TrackKindHeights, TrackValueAxis, UpdatedLayers, ValueAxis, ValueTick, ValueTickIter,
-    ValueTickSolver, ViewUpdate,
+    RangeBarConfig, RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges,
+    ScrollAlignment, SnapshotTextPool, TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindHeights,
+    TrackValueAxis, UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueTick,
+    ValueTickIter, ValueTickSolver, ViewUpdate,
 };

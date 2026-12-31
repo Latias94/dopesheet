@@ -945,7 +945,7 @@ fn update<'c>(
         flags.ruler = x
             || old.viewport.ruler_mode != vp.ruler_mode
             || stamp_before.document.timebase != stamp.document.timebase;
-        flags.playhead = x || out.projected_playhead != session.playback.playhead;
+        flags.playhead = x || out.projected_playhead != session.playback().playhead();
         flags.selection = old.selection != state.selection;
         flags.graph_styles = flags.selection || old.overlay.hover_key != state.overlay.hover_key;
         flags.styles = flags.graph_styles || old.overlay.hover_clip != state.overlay.hover_clip;
@@ -1064,7 +1064,7 @@ fn update<'c>(
         out.capture_structure(doc, &rows);
         out.view_stamp = Some(stamp);
         out.dependencies = Some((token, state));
-        out.projected_playhead = session.playback.playhead;
+        out.projected_playhead = session.playback().playhead();
         return Ok((identity, UpdatedLayers::ALL));
     }
     let mut layers = {
@@ -1122,7 +1122,7 @@ fn update<'c>(
         )?;
     }
     if layers.playhead {
-        out.playhead_x_px = finite_pixel(window.x(session.playback.playhead));
+        out.playhead_x_px = finite_pixel(window.x(session.playback().playhead()));
     }
     if layers.rows {
         out.damage.push(ProjectionDamage::Rows);
@@ -1187,7 +1187,7 @@ fn update<'c>(
     out.identity = Some(identity);
     out.view_stamp = Some(stamp);
     out.dependencies = Some((token, state));
-    out.projected_playhead = session.playback.playhead;
+    out.projected_playhead = session.playback().playhead();
     out.layer_revisions.bump(layers, storage_rebased);
     Ok((identity, layers))
 }

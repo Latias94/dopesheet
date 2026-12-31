@@ -424,7 +424,7 @@ impl CompiledQuatPlan {
     }
 }
 
-/// Compatibility player. Its default policy preserves document-wide flagged solo.
+/// Single-owner rotation player using the playback policy by default.
 #[derive(Clone, Debug)]
 pub struct CompiledQuatBatch {
     plan: CompiledQuatPlan,
@@ -464,10 +464,10 @@ impl CompiledQuatBatch {
         self.plan.active_sources
     }
 
-    /// Uses v0.3 document-wide flagged solo and inherited mute. A failed
+    /// Uses the playback policy. A failed
     /// compilation leaves the player uncompiled.
     pub fn compile_into(&mut self, doc: &TimelineDoc, requests: &[QuatEvalRequest]) -> Result<()> {
-        self.compile_with_policy(doc, requests, EvalPolicy::legacy_v03_rotation())
+        self.compile_with_policy(doc, requests, EvalPolicy::playback())
     }
 
     pub fn compile_with_policy(

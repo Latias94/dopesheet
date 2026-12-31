@@ -50,8 +50,7 @@ pub enum ZeroWeightEventPolicy {
 }
 
 /// Mixer filters are compiled for the publication. Only gains and effective
-/// solo selection can change at playback time. New plans default to playback,
-/// while compatibility batches select the v0.3 preset for their family.
+/// solo selection can change at playback time. Plans and batches default to playback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EvalPolicy {
     pub mute: MuteBehavior,
@@ -87,34 +86,6 @@ impl EvalPolicy {
             solo_scope: SoloScope::Ignore,
             ..Self::playback()
         }
-    }
-
-    pub const fn legacy_v03_curve() -> Self {
-        Self {
-            mute: MuteBehavior::SelfOnly,
-            solo_inheritance: SoloInheritance::SelfOnly,
-            ..Self::playback()
-        }
-    }
-
-    pub const fn legacy_v03_layer() -> Self {
-        Self {
-            lock: LockEvalBehavior::AncestorsOnly,
-            solo_inheritance: SoloInheritance::SelfOnly,
-            ..Self::playback()
-        }
-    }
-
-    pub const fn legacy_v03_rotation() -> Self {
-        Self {
-            solo_scope: SoloScope::Document,
-            solo_activation: SoloActivation::Flagged,
-            ..Self::playback()
-        }
-    }
-
-    pub const fn legacy_v03_group() -> Self {
-        Self::raw()
     }
 
     fn blocked(self, flags: TrackFlags, ancestor: bool) -> bool {

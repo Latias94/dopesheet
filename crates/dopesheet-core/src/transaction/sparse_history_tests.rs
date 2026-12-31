@@ -571,3 +571,120 @@ fn quaternion_updates_preserve_normalized_bits_and_negative_zero_in_both_paths()
         );
     }
 }
+
+#[test]
+fn host_record_replays_sparse_collision_with_fresh_heads_and_redo_selection() {
+    let mut doc = TimelineDoc::new(DocId(301));
+    let track = curve(&mut doc);
+    let (a, b) = doc
+        .edit_curve_track(track, |c| {
+            Ok((c.insert_key(key(0, 1.))?, c.insert_key(key(8, 8.))?))
+        })
+        .unwrap();
+    let lease = doc
+        .begin_lease(SessionId(1), &[track], KeyCollisionPolicy::DualValuedKnot)
+        .unwrap();
+    doc.scale_lease_curve(lease, track, Tick(0), 0.).unwrap();
+    let prepared = doc.prepare_lease(lease).unwrap().into_inner().unwrap();
+    assert_eq!(prepared.publication_stamp(), doc.publication_stamp());
+    assert_eq!(
+        prepared.preview_stamp(),
+        Some(crate::PreviewStamp {
+            lease,
+            preview_seq: doc.preview_seq()
+        })
+    );
+    assert_eq!(prepared.delta().selection.replaced_keys, [(track, a, b)]);
+    let applied = doc
+        .publish_prepared(prepared)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let (receipt, undo) = applied.into_undo_record(CommitKind::Retimed, "collapse");
+    assert_eq!(undo.expected_stamp(), doc.stamp());
+    assert_eq!(undo.label(), "collapse");
+    assert_eq!(undo.kind(), CommitKind::Retimed);
+    assert!(!undo.is_redo());
+    assert!(undo.estimated_bytes() > size_of::<TimelineUndoRecord>());
+    doc.begin_lease(SessionId(2), &[track], KeyCollisionPolicy::Reject)
+        .unwrap();
+    let (undone, redo) = undo.replay(&mut doc).unwrap();
+    assert_eq!(undone.before_stamp, receipt.after_stamp);
+    assert_eq!(undone.after_stamp, doc.publication_stamp());
+    assert_eq!(undone.selection.replaced_keys, []);
+    assert!(doc.preview().active_lease().is_none());
+    assert_eq!(doc.curve_track(track).unwrap().dense_to_key(), &[a, b]);
+    assert!(redo.is_redo());
+    assert_eq!(redo.expected_stamp(), doc.stamp());
+    let (redone, undo) = redo.replay(&mut doc).unwrap();
+    assert!(!undo.is_redo());
+    assert_eq!(redone.before_stamp, undone.after_stamp);
+    assert_eq!(redone.new_head.0, receipt.new_head.0 + 2);
+    assert_eq!(redone.publish_rev, receipt.publish_rev + 2);
+    assert_eq!(redone.selection.replaced_keys, [(track, a, b)]);
+    assert_eq!(redone.changes.selection, redone.selection);
+    assert_eq!(doc.curve_track(track).unwrap().dense_to_key(), &[b]);
+    doc.add_track(None, TrackKind::Group).unwrap();
+    let stamp = doc.publication_stamp();
+    assert!(matches!(
+        undo.replay(&mut doc),
+        Err(CoreError::HistoryHeadMismatch { .. })
+    ));
+    assert_eq!(doc.publication_stamp(), stamp);
+}
+
+#[test]
+fn only_contiguous_host_records_coalesce_and_jump_buffers_clear_on_rejection() {
+    let mut doc = TimelineDoc::new(DocId(302));
+    let track = curve(&mut doc);
+    let set = |doc: &mut TimelineDoc, value| {
+        doc.apply_owned(EditDelta::new(
+            doc,
+            vec![EditOp::SetCurveDefaultValue { track, value }],
+        ))
+        .unwrap()
+        .into_inner()
+        .unwrap()
+    };
+    let (_, mut first) = set(&mut doc, 1.).into_undo_record(CommitKind::Edited, "one");
+    let (_, second) = set(&mut doc, 2.).into_undo_record(CommitKind::Edited, "two");
+    let (_, third) = set(&mut doc, 3.).into_undo_record(CommitKind::Edited, "three");
+    assert!(!first.can_coalesce_with(&third));
+    assert!(first.can_coalesce_with(&second));
+    first.coalesce(second).unwrap();
+    first.coalesce(third).unwrap();
+    assert_eq!(first.label(), "three");
+    let (_, redo) = first.replay(&mut doc).unwrap();
+    assert_eq!(doc.curve_track(track).unwrap().default_value().to_bits(), 0);
+    let (_, mut replayed) = redo.replay(&mut doc).unwrap();
+    assert_eq!(
+        doc.curve_track(track).unwrap().default_value().to_bits(),
+        3f64.to_bits()
+    );
+    let mut stack = HistoryStack::default();
+    let fourth = set(&mut doc, 4.);
+    let (_, newer) = fourth.clone().into_undo_record(CommitKind::Edited, "four");
+    assert!(!replayed.can_coalesce_with(&newer));
+    assert!(replayed.coalesce(newer).is_err());
+    stack.record(fourth, "four").unwrap();
+    stack.record(set(&mut doc, 5.), "five").unwrap();
+    let stamp = stack.jump_stamp().unwrap();
+    let mut out = Vec::with_capacity(2);
+    let ptr = out.as_ptr();
+    stack
+        .jump_to_stamped_into(&mut doc, stamp, 0, &mut out)
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].after_stamp, out[1].before_stamp);
+    let head = doc.stamp();
+    stack.jump_to_into(&mut doc, head, 2, &mut out).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out.as_ptr(), ptr);
+    stack.clear();
+    assert!(
+        stack
+            .jump_to_stamped_into(&mut doc, stamp, 1, &mut out)
+            .is_err()
+    );
+    assert_eq!(out, []);
+}

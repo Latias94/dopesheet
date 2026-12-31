@@ -5,9 +5,7 @@ use crate::model::{Marker, MarkerTrack};
 use crate::time::{TempoCurve, TempoMap, TempoPoint, Timebase};
 use crate::view::SnapTargetKind;
 
-use super::super::{
-    LoopMode, PlayState, PlaybackController, SnapConfig, SnapContext, SnapEngine, SnapExclusions,
-};
+use super::super::{PlaybackController, SnapConfig, SnapContext, SnapEngine, SnapExclusions};
 use super::*;
 
 #[test]
@@ -30,13 +28,11 @@ fn cold_start_and_exact_loop_edges_in_both_directions() {
         Marker::new(range(10, 10), PayloadId(3), "exclusive".into()),
     )
     .unwrap();
-    let mut play = PlaybackController {
-        loop_mode: LoopMode::Range(range(0, 10)),
-        ..PlaybackController::default()
-    };
+    let mut play = PlaybackController::default();
+    play.set_loop_range(Some(range(0, 10)));
     assert!(!play.step(real(50)).include_start_closed);
-    assert_eq!(play.playhead, TickReal::ZERO);
-    play.state = PlayState::Playing;
+    assert_eq!(play.playhead(), TickReal::ZERO);
+    play.play();
     let cold = play.step(TickReal::ZERO);
     assert!(cold.include_start_closed);
     let mut hits = Vec::new();
@@ -50,16 +46,16 @@ fn cold_start_and_exact_loop_edges_in_both_directions() {
     assert!(!lap.include_start_closed);
     assert_eq!(lap.start, TickReal::ZERO);
     assert_eq!(lap.delta, real(20));
-    assert_eq!(play.playhead, TickReal::ZERO);
+    assert_eq!(play.playhead(), TickReal::ZERO);
     sample_events_interval(&doc, &[track], lap, &mut hits).unwrap();
     assert_eq!(
         hits.iter().map(marker_id).collect::<Vec<_>>(),
         [middle, zero, middle, zero]
     );
-    play.speed = -1.0;
+    play.set_speed(-1.0);
     let reverse = play.step(real(20));
     assert_eq!(reverse.delta, real(-20));
-    assert_eq!(play.playhead, TickReal::ZERO);
+    assert_eq!(play.playhead(), TickReal::ZERO);
     sample_events_interval(&doc, &[track], reverse, &mut hits).unwrap();
     assert_eq!(
         hits.iter().map(marker_id).collect::<Vec<_>>(),
@@ -85,7 +81,7 @@ fn frame_step_is_exact_and_failure_leaves_playhead_unchanged() {
     let mut play = PlaybackController::new(frame_to_tick(-123_456_789).into());
     let seek = play.step_frame(&timebase, 1).unwrap();
     assert_eq!(seek.mode, TraversalMode::Seek);
-    assert_eq!(play.playhead, frame_to_tick(-123_456_788).into());
+    assert_eq!(play.playhead(), frame_to_tick(-123_456_788).into());
     let before = play;
     assert!(play.step_frame(&timebase, i64::MIN).is_err());
     assert_eq!(play, before);
@@ -98,7 +94,7 @@ fn frame_step_is_exact_and_failure_leaves_playhead_unchanged() {
     for (at, expected) in [(0.75, 2), (-0.75, -2), (0.5, 0), (-0.5, 0)] {
         play.seek(TickReal::try_from_f64(at).unwrap());
         play.step_frame(&subframe, 0).unwrap();
-        assert_eq!(play.playhead, real(expected));
+        assert_eq!(play.playhead(), real(expected));
     }
 }
 
@@ -118,16 +114,14 @@ fn loop_wrapping_survives_fixed_point_endpoint_overflow() {
             i64::MIN + 2,
         ),
     ] {
-        let mut play = PlaybackController {
-            state: PlayState::Playing,
-            speed,
-            loop_mode: LoopMode::Range(window),
-            ..PlaybackController::new(real(start))
-        };
+        let mut play = PlaybackController::new(real(start));
+        play.play();
+        play.set_speed(speed);
+        play.set_loop_range(Some(window));
         let interval = play.step(real(20));
         assert_eq!(interval.delta, real(if speed < 0.0 { -20 } else { 20 }));
         assert!(interval.start.checked_add(interval.delta).is_some());
-        assert_eq!(play.playhead, real(expected));
+        assert_eq!(play.playhead(), real(expected));
         sample_events_interval(&setup(4), &[], interval, &mut Vec::new()).unwrap();
     }
 }
@@ -248,13 +242,18 @@ proptest! {
         let period_real = real(period);
         let start = TickReal(origin.0 + real(from % period).0 + (1 << 63));
         let window = TickRange::try_new(origin.floor_tick(), Tick(period)).unwrap();
-        let mut play = PlaybackController { state: PlayState::Playing, speed, loop_mode: LoopMode::Range(window), ..PlaybackController::new(start) };
+        let mut play = PlaybackController::new(start);
+        play.play();
+        play.set_speed(speed);
+        play.set_loop_range(Some(window));
         let interval = play.step(real(dt));
         let delta = real(dt).checked_mul_f64(speed).unwrap();
         prop_assert_eq!(interval.start, start);
         prop_assert_eq!(interval.delta, delta);
         prop_assert!(interval.include_start_closed);
-        prop_assert_eq!(play.playhead, TickReal(origin.0 + (start.0 - origin.0 + delta.0).rem_euclid(period_real.0)));
+        prop_assert_eq!(interval.wrap_count(), (start.0 - origin.0 + delta.0).div_euclid(period_real.0) as i64);
+        prop_assert_eq!(interval.normalized_destination(), play.playhead());
+        prop_assert_eq!(play.playhead(), TickReal(origin.0 + (start.0 - origin.0 + delta.0).rem_euclid(period_real.0)));
     }
 }
 
@@ -281,7 +280,7 @@ fn scrub_keeps_fractional_grid_time_and_obeys_live_snap_policy() {
     view.profile.disable_snap = DragModifier::Alt;
     view.handle_input(&mut doc, down((101., 10.), Modifiers::default()))
         .unwrap();
-    assert_eq!(view.playback.playhead, exact);
+    assert_eq!(view.playback().playhead(), exact);
     view.handle_input(
         &mut doc,
         TimelineInput::PointerMove {
@@ -293,9 +292,10 @@ fn scrub_keeps_fractional_grid_time_and_obeys_live_snap_policy() {
         },
     )
     .unwrap();
-    assert_eq!(view.playback.playhead, real(103));
+    assert_eq!(view.playback().playhead(), real(103));
+    assert_eq!(view.last_seek_cause(), Some(crate::SeekCause::Scrub));
     view.handle_input(&mut doc, up((103., 10.))).unwrap();
-    assert_eq!(view.playback.playhead, exact);
+    assert_eq!(view.playback().playhead(), exact);
 
     add_curve(&mut doc, None, [key(150, 0.), key(160, 0.)]);
     view.profile.snap_policy.tie_break = SnapTieBreak::DragDirection;
@@ -303,7 +303,7 @@ fn scrub_keeps_fractional_grid_time_and_obeys_live_snap_policy() {
     view.handle_input(&mut doc, down((130., 10.), Modifiers::default()))
         .unwrap();
     view.handle_input(&mut doc, motion((155., 10.))).unwrap();
-    assert_eq!(view.playback.playhead, real(160));
+    assert_eq!(view.playback().playhead(), real(160));
 }
 
 #[test]
@@ -337,4 +337,211 @@ fn temporarily_unsnapping_a_value_releases_the_old_grid_lock() {
     assert!(free > 1.2);
     view.handle_input(&mut doc, motion(point)).unwrap();
     assert_eq!(value(&doc).to_bits(), free.to_bits());
+}
+
+#[test]
+fn explicit_transport_commands_are_distinct_from_unfolded_advances() {
+    use crate::{SeekCause, TransportRevisions};
+    use core::cmp::Ordering;
+    let mut p = PlaybackController::new(real(9));
+    assert_eq!(p.revisions(), TransportRevisions::default());
+    assert_eq!(p.last_seek_cause(), None);
+    for n in 1..=2 {
+        let seek = p.seek(real(9));
+        assert!(seek.is_seek());
+        assert_eq!(seek.direction(), Ordering::Equal);
+        assert_eq!(p.revisions().seek, n);
+        assert_eq!(p.last_seek_cause(), Some(SeekCause::Programmatic));
+    }
+    p.set_loop_range(Some(range(0, 10)));
+    p.play();
+    for (delta, laps, destination) in [(0, 0, 9), (1, 1, 0), (35, 3, 5), (-36, -4, 9)] {
+        let interval = p.step(real(delta));
+        assert_eq!(interval.direction(), delta.cmp(&0));
+        assert_eq!(interval.wrap_count(), laps);
+        assert_eq!(interval.normalized_destination(), real(destination));
+        assert!(!interval.is_seek());
+    }
+    p.set_speed(-1.);
+    let reverse = p.step_seconds(1., 20).unwrap();
+    assert_eq!(reverse.wrap_count(), -2);
+    assert_eq!(
+        p.revisions(),
+        TransportRevisions {
+            seek: 2,
+            state: 2,
+            loop_range: 1,
+            reset: 0
+        }
+    );
+    p.stop_at(p.playhead());
+    assert_eq!(p.revisions().seek, 3);
+    assert_eq!(p.revisions().state, 3);
+    assert_eq!(p.last_seek_cause(), Some(SeekCause::Stop));
+    assert!(!p.is_playing() && p.cursor_unstarted());
+    p.step_frame(&Timebase::default(), 0).unwrap();
+    assert_eq!(p.revisions().seek, 4);
+    assert_eq!(p.last_seek_cause(), Some(SeekCause::FrameStep));
+    p.toggle();
+    p.pause();
+    p.reset_for_reload();
+    assert_eq!(
+        p.revisions(),
+        TransportRevisions {
+            seek: 4,
+            state: 5,
+            loop_range: 1,
+            reset: 1
+        }
+    );
+    let mut other = PlaybackController::new(real(-3));
+    other.play();
+    other.set_loop_range(Some(range(-10, 5)));
+    for _ in 0..2 {
+        p.adopt_state_preserving_revisions(&other);
+        assert_eq!(
+            p.revisions(),
+            TransportRevisions {
+                seek: 5,
+                state: 6,
+                loop_range: 2,
+                reset: 1
+            }
+        );
+        assert!(p.is_playing());
+        assert_eq!(p.playhead(), real(-3));
+        assert_eq!(p.loop_mode(), other.loop_mode());
+    }
+}
+
+#[test]
+fn marker_commands_skip_ties_ends_hidden_and_filtered_tracks() {
+    use crate::SeekCause;
+    use crate::interaction::TimelineCommand::{JumpNextMarker, JumpPrevMarker, SeekEnd, SeekStart};
+    use crate::model::{TrackFlags, TrackProperties};
+    let mut doc = setup(640);
+    for (name, hidden, starts) in [
+        ("keep A", false, [5, 30]),
+        ("keep B", false, [5, 20]),
+        ("skip", false, [7, 19]),
+        ("keep hidden", true, [10, 11]),
+    ] {
+        let track = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        doc.set_track_properties(
+            track,
+            TrackProperties {
+                name: name.into(),
+                flags: if hidden {
+                    TrackFlags::HIDDEN
+                } else {
+                    TrackFlags::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for t in starts {
+            doc.add_marker(
+                track,
+                Marker::new(range(t, t + 1), PayloadId(1), name.into()),
+            )
+            .unwrap();
+        }
+    }
+    let mut view = session(2);
+    view.track_filter.name_query = "keep".into();
+    for (cmd, target, cause) in [
+        (JumpNextMarker, 5, SeekCause::MarkerJump),
+        (JumpNextMarker, 20, SeekCause::MarkerJump),
+        (JumpNextMarker, 30, SeekCause::MarkerJump),
+        (JumpPrevMarker, 20, SeekCause::MarkerJump),
+        (JumpPrevMarker, 5, SeekCause::MarkerJump),
+        (SeekStart, 5, SeekCause::RangeStart),
+        (SeekEnd, 31, SeekCause::RangeEnd),
+    ] {
+        let rev = view.playhead_seek_revision();
+        let interval = view
+            .execute_command(&mut doc, cmd)
+            .unwrap()
+            .playback_interval
+            .unwrap();
+        assert!(interval.is_seek());
+        assert_eq!(view.transport_revisions().seek, rev + 1);
+        assert_eq!(view.playback().playhead(), real(target));
+        assert_eq!(view.last_seek_cause(), Some(cause));
+    }
+}
+
+#[test]
+fn content_bounds_use_track_extrema_and_selection_independently_of_work_range() {
+    use crate::curve::QuatInterp;
+    use crate::model::{DiscreteTrack, QuatTrack, TrackProperties};
+    use crate::{BoundsScope, TimeBounds};
+    let mut doc = setup(641);
+    let mut view = session(1);
+    let bounds = |a, b| Some(TimeBounds::new(real(a), real(b)));
+    assert_eq!(doc.content_bounds(), None);
+    let (curve, [id]) = add_curve(&mut doc, None, [key(1, 1.)]);
+    assert_eq!(doc.content_bounds(), bounds(1, 1));
+    let lane = clip_track(&mut doc);
+    let clip_id = clip(&mut doc, lane, -10, 0);
+    let markers = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.set_track_properties(
+        markers,
+        TrackProperties {
+            name: "cues".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mark = doc
+        .add_marker(
+            markers,
+            Marker::new(range(10, 90), PayloadId(0), "long".into()),
+        )
+        .unwrap();
+    doc.add_marker(
+        markers,
+        Marker::new(range(50, 50), PayloadId(1), "point".into()),
+    )
+    .unwrap();
+    assert_eq!(doc.content_bounds(), bounds(-10, 90));
+    let mut q = QuatTrack::default();
+    q.insert_key(Tick(i64::MIN), [0., 0., 0., 1.], QuatInterp::Slerp)
+        .unwrap();
+    doc.add_track(None, TrackKind::Quat(q)).unwrap();
+    let mut d = DiscreteTrack::default();
+    d.insert_key(Tick(i64::MAX), PayloadId(2)).unwrap();
+    doc.add_track(None, TrackKind::Discrete(d)).unwrap();
+    view.track_filter.name_query = "cues".into();
+    view.set_work_range(Some(range(20, 40)));
+    assert_eq!(view.work_range(), Some(range(20, 40)));
+    assert!(!view.loop_enabled());
+    assert_eq!(
+        view.time_bounds(&doc, BoundsScope::Document).unwrap(),
+        bounds(i64::MIN, i64::MAX)
+    );
+    assert_eq!(
+        view.time_bounds(&doc, BoundsScope::Filtered).unwrap(),
+        bounds(10, 90)
+    );
+    assert_eq!(
+        view.time_bounds(&doc, BoundsScope::Selection).unwrap(),
+        None
+    );
+    view.selection.keys.push((curve, id));
+    assert_eq!(
+        view.time_bounds(&doc, BoundsScope::Selection).unwrap(),
+        bounds(1, 1)
+    );
+    view.selection.clips.push(clip_id);
+    view.selection.markers.push(mark);
+    assert_eq!(
+        view.time_bounds(&doc, BoundsScope::Selection).unwrap(),
+        bounds(-10, 90)
+    );
 }

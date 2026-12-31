@@ -136,7 +136,13 @@ fn compiled_animated_override_recomputes_from_base_and_assigns_at_unit_weight() 
 
 #[test]
 fn compiled_layers_match_reference_flags_shared_controls_and_blend_order() {
+    use crate::eval::{EvalPolicy, LockEvalBehavior, SoloInheritance};
     use BlendMode::{Additive, Override};
+    let policy = EvalPolicy {
+        lock: LockEvalBehavior::AncestorsOnly,
+        solo_inheritance: SoloInheritance::SelfOnly,
+        ..EvalPolicy::playback()
+    };
 
     let mut doc = TimelineDoc::new(DocId(103));
     let a = add_curve(&mut doc, &[key(0, 1.25), key(12, 5.5)]);
@@ -174,7 +180,9 @@ fn compiled_layers_match_reference_flags_shared_controls_and_blend_order() {
     ] {
         set_flags(&mut doc, a, a_flags);
         set_flags(&mut doc, group, group_flags);
-        batch.compile_layers_into(&doc, &requests).unwrap();
+        batch
+            .compile_layers_with_policy(&doc, &requests, policy)
+            .unwrap();
         assert_eq!(batch.unique_track_count(), 4);
         for time in [-2.5, 0.0, 0.5, 4.0, 5.75, 8.0, 11.5, 12.0, 17.25, 0.0].map(real) {
             evaluate_layers_batch(&doc, &requests, time, &base, &mut reference).unwrap();
@@ -195,7 +203,9 @@ fn compiled_layers_match_reference_flags_shared_controls_and_blend_order() {
             weight_track: None,
             ..request
         });
-        batch.compile_layers_into(&doc, &static_layers).unwrap();
+        batch
+            .compile_layers_with_policy(&doc, &static_layers, policy)
+            .unwrap();
         evaluate_layers_batch(&doc, &static_layers, t(4), &base, &mut reference).unwrap();
         batch.evaluate(&doc, t(4), &base, &mut out).unwrap();
         assert_eq!(out.map(f64::to_bits), reference.map(f64::to_bits));

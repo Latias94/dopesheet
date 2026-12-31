@@ -189,8 +189,8 @@ fn scrubbing_produces_only_seeks_and_leaves_the_shared_document_alone() {
             .unwrap();
         assert_eq!(outcome.playback_interval.unwrap().mode, TraversalMode::Seek);
     }
-    assert_eq!(first.playback.playhead, real(160));
-    assert_eq!(second.playback.playhead, real(-100));
+    assert_eq!(first.playback().playhead(), real(160));
+    assert_eq!(second.playback().playhead(), real(-100));
     assert_eq!(second.sync_document(&mut doc).unwrap(), None);
     assert_eq!(doc.history_head(), head);
     assert_eq!(doc.preview().active_lease(), None);
@@ -498,7 +498,7 @@ proptest! {
         if partial { doc.edit_curve_track(track, |curve| curve.insert_key(key(base + 290, 3.0))).unwrap(); }
         let mut view = session(1);
         view.viewport.time_min = real(base);
-        view.playback.playhead = real(base);
+        view.playback_mut().seek(real(base));
         view.retime_cage_enabled = true;
         view.selection.keys = vec![(track, a), (track, b)];
         let lease = begin(&mut view, &mut doc, (200.0, 40.0));

@@ -313,7 +313,7 @@ fn both_clip_anchors_share_priority_ties_and_one_identity_lock() {
             view.profile.snap_policy.ranking = ranking;
             view.profile.snap_policy.tie_break = SnapTieBreak::Later;
             view.profile.snap_policy.priorities = &[(crate::view::SnapTargetKind::Playhead, 1)];
-            view.playback.playhead = real(playhead);
+            view.playback_mut().seek(real(playhead));
             view.handle_input(doc, down((75., 40.), Modifiers::default()))
                 .unwrap();
             view
@@ -372,7 +372,7 @@ fn selection_bounds_retain_the_far_edge_across_more_than_i64_ticks() {
     view.profile.snap_policy.clip_anchor = ClipSnapAnchor::SelectionBounds;
     view.snap_config.enabled_time = true;
     view.snap_config.snap_frame_grid = false;
-    view.playback.playhead = real(i64::MIN + 35);
+    view.playback_mut().seek(real(i64::MIN + 35));
     view.handle_input(&mut doc, down((75., 40.), Modifiers::default()))
         .unwrap();
     view.handle_input(&mut doc, motion((98., 40.))).unwrap();

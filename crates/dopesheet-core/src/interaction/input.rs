@@ -517,6 +517,23 @@ impl EditCapabilities {
     }
 }
 
+impl EditPolicy {
+    pub fn from_capabilities(capabilities: EditCapabilities) -> Self {
+        if capabilities.intersects(
+            EditCapabilities::KEY_EDIT
+                | EditCapabilities::TANGENT_EDIT
+                | EditCapabilities::CLIP_EDIT
+                | EditCapabilities::MARKER_EDIT
+                | EditCapabilities::HIERARCHY
+                | EditCapabilities::TRACK_PROPERTIES,
+        ) {
+            EditPolicy::Editable
+        } else {
+            EditPolicy::ReadOnly
+        }
+    }
+}
+
 impl From<EditPolicy> for EditCapabilities {
     fn from(policy: EditPolicy) -> Self {
         match policy {
@@ -666,6 +683,8 @@ pub enum TimelineCommand {
     SplitAtPlayhead,
     JumpPrevKey,
     JumpNextKey,
+    JumpPrevMarker,
+    JumpNextMarker,
     ZoomIn,
     ZoomOut,
     NudgeLeft,

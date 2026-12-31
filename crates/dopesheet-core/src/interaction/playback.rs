@@ -27,13 +27,43 @@ impl LoopMode {
     }
 }
 
+/// Independent counters for explicit transport commands. Ordinary advances,
+/// including reverse traversal and whole laps, leave all four counters unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransportRevisions {
+    pub seek: u64,
+    pub state: u64,
+    pub loop_range: u64,
+    pub reset: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeekCause {
+    Scrub,
+    Programmatic,
+    FrameStep,
+    KeyJump,
+    MarkerJump,
+    RangeStart,
+    RangeEnd,
+    Stop,
+}
+
+fn bump(counter: &mut u64) {
+    *counter = counter
+        .checked_add(1)
+        .expect("transport revision exhausted");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaybackController {
-    pub playhead: TickReal,
-    pub state: PlayState,
-    pub speed: f64,
-    pub loop_mode: LoopMode,
-    pub cursor_unstarted: bool,
+    playhead: TickReal,
+    state: PlayState,
+    speed: f64,
+    loop_mode: LoopMode,
+    cursor_unstarted: bool,
+    revisions: TransportRevisions,
+    last_seek_cause: Option<SeekCause>,
 }
 
 impl Default for PlaybackController {
@@ -50,14 +80,82 @@ impl PlaybackController {
             speed: 1.0,
             loop_mode: LoopMode::None,
             cursor_unstarted: true,
+            revisions: TransportRevisions {
+                seek: 0,
+                state: 0,
+                loop_range: 0,
+                reset: 0,
+            },
+            last_seek_cause: None,
         }
     }
 
+    pub const fn playhead(&self) -> TickReal {
+        self.playhead
+    }
+    pub const fn state(&self) -> PlayState {
+        self.state
+    }
+    pub const fn speed(&self) -> f64 {
+        self.speed
+    }
+    pub const fn loop_mode(&self) -> LoopMode {
+        self.loop_mode
+    }
+    pub const fn is_playing(&self) -> bool {
+        matches!(self.state, PlayState::Playing)
+    }
+    pub const fn cursor_unstarted(&self) -> bool {
+        self.cursor_unstarted
+    }
+    pub const fn revisions(&self) -> TransportRevisions {
+        self.revisions
+    }
+    pub const fn last_seek_cause(&self) -> Option<SeekCause> {
+        self.last_seek_cause
+    }
+
+    /// Start a cold transport at zero. The reset revision invalidates all prior state.
+    pub fn reset_for_reload(&mut self) {
+        bump(&mut self.revisions.reset);
+        *self = Self {
+            revisions: self.revisions,
+            ..Self::default()
+        };
+    }
+
+    /// Adopt another transport's values without importing its independent counters.
+    pub fn adopt_state_preserving_revisions(&mut self, other: &Self) {
+        if self.playhead != other.playhead
+            || self.cursor_unstarted != other.cursor_unstarted
+            || self.last_seek_cause != other.last_seek_cause
+        {
+            bump(&mut self.revisions.seek);
+        }
+        if self.state != other.state || self.speed.to_bits() != other.speed.to_bits() {
+            bump(&mut self.revisions.state);
+        }
+        if self.loop_mode != other.loop_mode {
+            bump(&mut self.revisions.loop_range);
+        }
+        *self = Self {
+            revisions: self.revisions,
+            ..*other
+        };
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        bump(&mut self.revisions.state);
+        self.speed = speed;
+    }
+
     pub fn play(&mut self) {
+        bump(&mut self.revisions.state);
         self.state = PlayState::Playing;
     }
 
     pub fn pause(&mut self) {
+        bump(&mut self.revisions.state);
         self.state = PlayState::Paused;
     }
 
@@ -71,11 +169,12 @@ impl PlaybackController {
     /// Rearm initial marker dispatch at the new starting position.
     pub fn stop_at(&mut self, tick: TickReal) {
         self.pause();
-        self.playhead = tick;
+        self.seek_with_cause(tick, SeekCause::Stop);
         self.cursor_unstarted = true;
     }
 
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
+        bump(&mut self.revisions.loop_range);
         self.loop_mode = range.map_or(LoopMode::None, LoopMode::Range);
     }
 
@@ -114,23 +213,26 @@ impl PlaybackController {
             || (self.playhead.0, self.playhead.0.saturating_add(delta.0)),
             |range| loop_traversal(self.playhead, delta, range),
         );
-        self.playhead = window.map_or(TickReal(end), |range| {
-            let origin = TickReal::from_tick(range.start()).0;
-            let period = TickReal::from_tick(range.duration()).0;
-            TickReal(origin + residue(end, origin, period))
-        });
-        EvalInterval {
+        let interval = EvalInterval {
             start: TickReal(start),
             delta: TickReal(end - start),
             loop_window: window,
             include_start_closed: core::mem::take(&mut self.cursor_unstarted),
             ..EvalInterval::default()
-        }
+        };
+        self.playhead = interval.normalized_destination();
+        interval
     }
 
     /// Samples an absolute destination. Looping affects advances, and scrubbing may seek
     /// anywhere on the timeline. Seeking starts the cursor at the destination.
     pub fn seek(&mut self, target: TickReal) -> EvalInterval {
+        self.seek_with_cause(target, SeekCause::Programmatic)
+    }
+
+    pub fn seek_with_cause(&mut self, target: TickReal, cause: SeekCause) -> EvalInterval {
+        bump(&mut self.revisions.seek);
+        self.last_seek_cause = Some(cause);
         let start = core::mem::replace(&mut self.playhead, target);
         self.cursor_unstarted = false;
         let (start, delta) = target
@@ -152,7 +254,7 @@ impl PlaybackController {
         let tick = timebase
             .frame_rate
             .frame_to_tick(frame, timebase.ticks_per_second)?;
-        Ok(self.seek(tick.into()))
+        Ok(self.seek_with_cause(tick.into(), SeekCause::FrameStep))
     }
 }
 

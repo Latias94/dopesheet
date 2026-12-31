@@ -48,6 +48,16 @@ use state::{BeforeInput, CageDependencies, Observed};
 mod breakdown;
 mod cage;
 mod command;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundsScope {
+    /// All committed tracks, including hidden and collapsed tracks.
+    Document,
+    /// Expanded matching rows, including rows outside the viewport.
+    Filtered,
+    /// Selected objects and whole selected tracks, excluding hidden subtrees.
+    Selection,
+}
 mod dispatch;
 mod markers;
 mod navigation;
@@ -75,7 +85,8 @@ pub use query::PaneQuery;
 pub struct TimelineSession {
     id: SessionId,
     pub viewport: Viewport2D,
-    pub playback: PlaybackController,
+    playback: PlaybackController,
+    work_range: Option<TickRange>,
     pub selection: Tracked<SelectionSet>,
     row_height_overrides: Tracked<Vec<(TrackId, f32)>>,
     pub collapsed_tracks: Tracked<Vec<TrackId>>,
@@ -99,6 +110,7 @@ pub struct TimelineSession {
     capabilities: Caps,
     remembered_loop: Option<TickRange>,
     rows: RefCell<PaneRows>,
+    selection_order: RefCell<Vec<usize>>,
     runtime_token: u64,
     gesture_token: u64,
     observed: Observed,
@@ -158,11 +170,35 @@ enum Gesture {
 }
 
 impl TimelineSession {
+    pub const fn playback(&self) -> &PlaybackController {
+        &self.playback
+    }
+    pub fn playback_mut(&mut self) -> &mut PlaybackController {
+        &mut self.playback
+    }
+    pub const fn playhead_seek_revision(&self) -> u64 {
+        self.playback.revisions().seek
+    }
+    pub const fn transport_revisions(&self) -> super::TransportRevisions {
+        self.playback.revisions()
+    }
+    pub const fn last_seek_cause(&self) -> Option<super::SeekCause> {
+        self.playback.last_seek_cause()
+    }
+    /// Host-defined working extent, independent of looping and the current viewport.
+    pub const fn work_range(&self) -> Option<TickRange> {
+        self.work_range
+    }
+    pub fn set_work_range(&mut self, range: Option<TickRange>) {
+        self.work_range = range;
+    }
+
     pub fn new(id: SessionId, viewport: Viewport2D) -> Self {
         let session = Self {
             id,
             viewport,
             playback: PlaybackController::default(),
+            work_range: None,
             selection: Tracked::default(),
             row_height_overrides: Tracked::default(),
             collapsed_tracks: Tracked::default(),
@@ -184,6 +220,7 @@ impl TimelineSession {
             capabilities: Caps::full(),
             remembered_loop: None,
             rows: RefCell::default(),
+            selection_order: RefCell::default(),
             runtime_token: state::token(),
             gesture_token: 0,
             observed: Observed::default(),

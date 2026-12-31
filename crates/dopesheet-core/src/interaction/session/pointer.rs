@@ -89,7 +89,7 @@ impl TimelineSession {
                     pointer,
                     &mut self.snap,
                     &config,
-                    self.playback.playhead,
+                    self.playback.playhead(),
                     profile,
                     &self.snap_overrides,
                     modifiers,
@@ -122,7 +122,7 @@ impl TimelineSession {
                             doc,
                             viewport: &self.viewport,
                             read_view: ReadView::Committed,
-                            playhead: self.playback.playhead,
+                            playhead: self.playback.playhead(),
                             exclusions: SnapExclusions {
                                 markers: &drag.markers,
                                 ..Default::default()
@@ -165,7 +165,7 @@ impl TimelineSession {
                             doc,
                             viewport: &self.viewport,
                             read_view: ReadView::Committed,
-                            playhead: self.playback.playhead,
+                            playhead: self.playback.playhead(),
                             exclusions: drag.exclusions(),
                         },
                         &policy,
@@ -353,7 +353,7 @@ impl TimelineSession {
                 doc,
                 viewport: &self.viewport,
                 read_view: self.read_view(),
-                playhead: self.playback.playhead,
+                playhead: self.playback.playhead(),
                 exclusions: SnapExclusions {
                     playhead: true,
                     ..SnapExclusions::default()
@@ -371,7 +371,9 @@ impl TimelineSession {
             |_| true,
         );
         self.guide = result.guide;
-        Ok(self.playback.seek(result.time))
+        Ok(self
+            .playback
+            .seek_with_cause(result.time, crate::SeekCause::Scrub))
     }
 
     pub(super) fn clear_drag_overlays(&mut self) {

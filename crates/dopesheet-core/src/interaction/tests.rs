@@ -35,7 +35,7 @@ fn viewport() -> Viewport2D {
 fn session(id: u64) -> TimelineSession {
     let mut session = TimelineSession::new(SessionId(id), viewport());
     session.snap_config.enabled_time = false;
-    session.playback.playhead = Tick(-100).into();
+    session.playback_mut().seek(Tick(-100).into());
     session
 }
 

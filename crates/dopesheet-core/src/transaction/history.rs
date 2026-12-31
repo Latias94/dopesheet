@@ -4,7 +4,7 @@ use crate::error::{CoreError, Result};
 use crate::id::{DocumentStamp, HistoryHeadId};
 use crate::model::TimelineDoc;
 
-use super::{AppliedDelta, ApplyReceipt, EditOp, RestoreEdit, SelectionRemap, receipt};
+use super::{AppliedDelta, ApplyReceipt, CommitKind, EditOp, RestoreEdit, SelectionRemap, receipt};
 use crate::{KeyId, TrackId};
 
 /// Host-defined identity of a continuous edit, such as one inspector drag.
@@ -86,8 +86,12 @@ impl HistoryLimits {
     }
 }
 
+/// Move-only sparse inverse for a host-managed history chain.
 #[derive(Debug)]
-struct Entry {
+pub struct TimelineUndoRecord {
+    kind: CommitKind,
+    is_redo: bool,
+    coalesce_start: Option<crate::PublicationStamp>,
     coalesce: Option<CoalesceKey>,
     after_stamp: crate::PublicationStamp,
     restore: RestoreEdit,
@@ -95,8 +99,106 @@ struct Entry {
     label: String,
 }
 
-impl Entry {
-    fn bytes(&self) -> usize {
+impl AppliedDelta {
+    /// Split the publication receipt from its single-use sparse inverse.
+    pub fn into_undo_record(
+        self,
+        kind: CommitKind,
+        label: impl Into<String>,
+    ) -> (ApplyReceipt, TimelineUndoRecord) {
+        let Self { receipt, mut delta } = self;
+        let Some(EditOp::Restore(restore)) = delta.inverse_ops.pop() else {
+            unreachable!("publication always captures a restore")
+        };
+        let record = TimelineUndoRecord {
+            coalesce_start: Some(receipt.before_stamp),
+            after_stamp: receipt.after_stamp,
+            kind,
+            is_redo: false,
+            coalesce: None,
+            restore,
+            label: label.into(),
+            replaced_keys: delta.selection.replaced_keys,
+        };
+        (receipt, record)
+    }
+}
+
+impl TimelineUndoRecord {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub const fn kind(&self) -> CommitKind {
+        self.kind
+    }
+    pub const fn is_redo(&self) -> bool {
+        self.is_redo
+    }
+    /// Publication at which this inverse was issued.
+    pub const fn expected_stamp(&self) -> DocumentStamp {
+        self.after_stamp.document
+    }
+
+    /// Exchange the patch for its inverse. The restore checks document identity and
+    /// the logical head, including states reached by undoing subsequent records.
+    pub fn replay(self, doc: &mut TimelineDoc) -> Result<(ApplyReceipt, Self)> {
+        self.restore.check(doc)?;
+        Ok(self.replay_checked(doc))
+    }
+
+    fn replay_checked(mut self, doc: &mut TimelineDoc) -> (ApplyReceipt, Self) {
+        let before = doc.publication_stamp();
+        let (inverse, mut changes) = self.restore.replay(doc);
+        self.restore = inverse;
+        if self.is_redo {
+            changes.selection = SelectionRemap {
+                replaced_keys: self.replaced_keys.clone(),
+                ..SelectionRemap::default()
+            };
+        }
+
+        self.is_redo = !self.is_redo;
+        self.after_stamp = doc.publication_stamp();
+        self.coalesce = None;
+        self.coalesce_start = None;
+        (receipt(doc, before, changes), self)
+    }
+
+    /// Hosts choose gesture boundaries. Only contiguous undo records may be combined.
+    pub fn can_coalesce_with(&self, newer: &Self) -> bool {
+        self.coalesce_start.is_some()
+            && newer.coalesce_start == Some(self.after_stamp)
+            && self.restore.compatible_rows(&newer.restore)
+    }
+
+    pub fn coalesce(&mut self, newer: Self) -> Result<()> {
+        if !self.can_coalesce_with(&newer) {
+            return Err(CoreError::EditRejected("incompatible undo records"));
+        }
+        self.merge(newer);
+        Ok(())
+    }
+
+    fn merge(&mut self, newer: Self) {
+        self.restore.coalesce(newer.restore);
+        self.after_stamp = newer.after_stamp;
+        if !newer.label.is_empty() {
+            self.label = newer.label;
+        }
+        let next = newer.replaced_keys;
+        if !next.is_empty() {
+            for (track, _, dest) in &mut self.replaced_keys {
+                if let Some((_, _, target)) =
+                    next.iter().find(|(t, id, _)| t == track && id == dest)
+                {
+                    *dest = *target;
+                }
+            }
+            self.replaced_keys.extend(next);
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
         size_of::<Self>()
             + self.label.capacity()
             + self.restore.heap_bytes()
@@ -127,8 +229,8 @@ pub struct HistoryStack {
     undo_bytes: usize,
     redo_bytes: usize,
     head: Option<DocumentStamp>,
-    undo: VecDeque<Entry>,
-    redo: VecDeque<Entry>,
+    undo: VecDeque<TimelineUndoRecord>,
+    redo: VecDeque<TimelineUndoRecord>,
 }
 
 impl Default for HistoryStack {
@@ -215,9 +317,17 @@ impl HistoryStack {
             if self.undo.len() > self.redo.len()
                 || (prefer_redo && self.undo.len() == self.redo.len())
             {
-                self.undo_bytes -= self.undo.pop_front().expect("oldest undo").bytes();
+                self.undo_bytes -= self
+                    .undo
+                    .pop_front()
+                    .expect("oldest undo")
+                    .estimated_bytes();
             } else {
-                self.redo_bytes -= self.redo.pop_front().expect("furthest redo").bytes();
+                self.redo_bytes -= self
+                    .redo
+                    .pop_front()
+                    .expect("furthest redo")
+                    .estimated_bytes();
             }
         }
     }
@@ -268,44 +378,30 @@ impl HistoryStack {
         label: alloc::borrow::Cow<'_, str>,
         coalesce: Option<CoalesceKey>,
     ) -> Result<()> {
-        let AppliedDelta { receipt, mut delta } = applied;
+        let stamp = applied.delta.stamp;
         if let Some(head) = self.head {
-            head.validate(delta.stamp)?;
+            head.validate(stamp)?;
         }
         let published = DocumentStamp {
-            history_head: HistoryHeadId(delta.stamp.history_head.0 + 1),
-            ..delta.stamp
+            history_head: HistoryHeadId(stamp.history_head.0 + 1),
+            ..stamp
         };
-        published.validate(receipt.stamp)?;
-        let Some(EditOp::Restore(restore)) = delta.inverse_ops.pop() else {
-            return Err(CoreError::InvariantViolation("missing history restore"));
-        };
+        published.validate(applied.receipt.stamp)?;
+        // Defer owning the label until we know whether we can reuse the old one.
+        let (_, mut entry) = applied.into_undo_record(CommitKind::Edited, String::new());
         self.head = Some(published);
         if coalesce.is_some()
             && self.redo.is_empty()
             && let Some(last) = self.undo.back_mut()
             && last.coalesce == coalesce
-            && last.after_stamp == receipt.before_stamp
-            && last.restore.compatible_rows(&restore)
+            && last.can_coalesce_with(&entry)
         {
-            self.undo_bytes -= last.bytes();
-            last.restore.coalesce(restore);
-            last.after_stamp = receipt.after_stamp;
-            if !label.is_empty() && label != last.label {
-                last.label = label.into_owned();
+            self.undo_bytes -= last.estimated_bytes();
+            if label != last.label {
+                entry.label = label.into_owned();
             }
-            let next = delta.selection.replaced_keys;
-            if !next.is_empty() {
-                for (track, _, dest) in &mut last.replaced_keys {
-                    if let Some((_, _, target)) =
-                        next.iter().find(|(t, id, _)| t == track && id == dest)
-                    {
-                        *dest = *target;
-                    }
-                }
-                last.replaced_keys.extend(next);
-            }
-            self.undo_bytes += last.bytes();
+            last.merge(entry);
+            self.undo_bytes += last.estimated_bytes();
             self.evict(false);
             return Ok(());
         }
@@ -315,14 +411,9 @@ impl HistoryStack {
         self.redo.clear();
         self.redo_bytes = 0;
         if self.limits.max_entries != 0 {
-            let entry = Entry {
-                coalesce,
-                after_stamp: receipt.after_stamp,
-                restore,
-                label: label.into_owned(),
-                replaced_keys: delta.selection.replaced_keys,
-            };
-            self.undo_bytes += entry.bytes();
+            entry.coalesce = coalesce;
+            entry.label = label.into_owned();
+            self.undo_bytes += entry.estimated_bytes();
             self.undo.push_back(entry);
             self.evict(false);
         }
@@ -401,10 +492,24 @@ impl HistoryStack {
         stamp: HistoryJumpStamp,
         target_position: usize,
     ) -> Result<Vec<ApplyReceipt>> {
+        let mut out = Vec::new();
+        self.jump_to_stamped_into(doc, stamp, target_position, &mut out)?;
+        Ok(out)
+    }
+
+    /// Clear the buffer before checking the retained positions and replaying the jump.
+    pub fn jump_to_stamped_into(
+        &mut self,
+        doc: &mut TimelineDoc,
+        stamp: HistoryJumpStamp,
+        target_position: usize,
+        out: &mut Vec<ApplyReceipt>,
+    ) -> Result<()> {
+        out.clear();
         if stamp.epoch != self.epoch || self.epoch == u64::MAX {
             return Err(CoreError::EditRejected("stale history positions"));
         }
-        self.jump_to(doc, stamp.doc, target_position)
+        self.jump_to_into(doc, stamp.doc, target_position, out)
     }
 
     /// Replays the steps to a retained position and returns receipts in publication order.
@@ -416,6 +521,20 @@ impl HistoryStack {
         expected_stamp: DocumentStamp,
         target_position: usize,
     ) -> Result<Vec<ApplyReceipt>> {
+        let mut out = Vec::new();
+        self.jump_to_into(doc, expected_stamp, target_position, &mut out)?;
+        Ok(out)
+    }
+
+    /// Replace the buffer with receipts in publication order. Clears it even on rejection.
+    pub fn jump_to_into(
+        &mut self,
+        doc: &mut TimelineDoc,
+        expected_stamp: DocumentStamp,
+        target_position: usize,
+        out: &mut Vec<ApplyReceipt>,
+    ) -> Result<()> {
+        out.clear();
         doc.validate_stamp(expected_stamp)?;
         self.validate(doc)?;
         if target_position > self.undo_len() + self.redo_len() {
@@ -436,12 +555,12 @@ impl HistoryStack {
             return Err(CoreError::ArithmeticOverflow);
         }
         let undo = target_position < current;
-        let mut receipts = Vec::with_capacity(steps);
+        out.reserve(steps);
         for _ in 0..steps {
-            receipts.push(self.step(doc, undo)?.expect("validated history position"));
+            out.push(self.step(doc, undo)?.expect("validated history position"));
         }
         self.evict(undo);
-        Ok(receipts)
+        Ok(())
     }
 
     pub fn undo(&mut self, doc: &mut TimelineDoc) -> Result<Option<ApplyReceipt>> {
@@ -478,20 +597,12 @@ impl HistoryStack {
             return Ok(None);
         };
         entry.restore.check(doc)?;
-        let before = doc.publication_stamp();
-        let mut entry = source.pop_back().expect("checked history entry");
-        *source_bytes -= entry.bytes();
-        let (inverse, mut changes) = entry.restore.replay(doc);
-        entry.restore = inverse;
-        if !undo {
-            changes.selection = SelectionRemap {
-                replaced_keys: entry.replaced_keys.clone(),
-                ..SelectionRemap::default()
-            };
-        }
+        let entry = source.pop_back().expect("checked history entry");
+        *source_bytes -= entry.estimated_bytes();
+        let (receipt, entry) = entry.replay_checked(doc);
         self.head = Some(doc.stamp());
-        *dest_bytes += entry.bytes();
+        *dest_bytes += entry.estimated_bytes();
         dest.push_back(entry);
-        Ok(Some(receipt(doc, before, changes)))
+        Ok(Some(receipt))
     }
 }
