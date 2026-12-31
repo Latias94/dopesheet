@@ -133,8 +133,8 @@ impl TimelineTheme {
         }
     }
 
-    pub(crate) fn row_color(self, row: VisibleTrackRow) -> Color {
-        if row.selected {
+    pub(crate) fn row_color(self, row: VisibleTrackRow, selected: bool) -> Color {
+        if selected {
             self.selected_row
         } else if row.kind == VisibleTrackKind::Group {
             self.group_row

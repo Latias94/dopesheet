@@ -1,7 +1,7 @@
 use dear_imgui_rs::{Color, Condition, Context, DrawListMut, Key, MouseButton, Ui, WindowFlags};
 use dopesheet::curve::{Interpolation, KeyTangent, TangentMode};
 use dopesheet::error::CoreError;
-use dopesheet::interaction::{HitTarget, PlayState};
+use dopesheet::interaction::HitTarget;
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, TimelineDoc, TrackFlags,
     TrackKind, TrackProperties,
@@ -21,6 +21,8 @@ use crate::{
 
 #[path = "audit.rs"]
 mod audit;
+#[path = "render.rs"]
+mod render;
 
 struct Headless {
     context: Context,
@@ -956,7 +958,7 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
     let b = host.create_pane(Viewport2D::default()).unwrap();
     let mut widget_a = TimelineWidget::new();
     let mut widget_b = TimelineWidget::new();
-    host.playback.state = PlayState::Playing;
+    host.editor(a).unwrap().play();
     let expected = TickReal::from_tick(Tick(FLICKS_PER_SECOND / 2));
     assert_eq!(host.step_playback(0.5).unwrap().delta, expected);
     let mut imgui = Headless::new();
@@ -977,23 +979,31 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
             assert!(output.playback_interval.is_none());
         });
         ui.child_window("second").size([0.0, 260.0]).build(|| {
-            let output = widget_b
-                .show_pane(
+            let mut output = crate::TimelineWidgetOutput::default();
+            output
+                .playback_intervals
+                .extend([dopesheet::EvalInterval::default(); 5]);
+            let capacity = output.playback_intervals.capacity();
+            widget_b
+                .show_pane_into(
                     ui,
                     "timeline",
                     &mut host,
                     b,
                     &TimelineWidgetConfig::default(),
+                    &mut output,
                 )
                 .unwrap();
             assert!(output.needs_tick);
             assert!(output.playback_interval.is_none());
+            assert!(output.playback_intervals.is_empty());
+            assert_eq!(output.playback_intervals.capacity(), capacity);
         });
     });
-    assert_eq!(host.playback.playhead, expected);
+    assert_eq!(host.playback().playhead(), expected);
     for id in [a, b] {
         let pane = host.pane(id).unwrap();
-        assert_eq!(pane.session().playback.playhead, expected);
+        assert_eq!(pane.session().playback().playhead(), expected);
         assert!(
             (pane.snapshot().playhead_x_px - pane.session().viewport.canvas_px.0 * 0.1).abs()
                 < 0.001
@@ -1005,6 +1015,70 @@ fn controlled_panes_share_one_host_step_and_paint_clip_content() {
         recorder.0[0].media[0].source_end_tick,
         Tick(FLICKS_PER_SECOND).into()
     );
+}
+
+#[test]
+fn host_drive_leaves_advancement_to_the_engine_and_still_delivers_seeks() {
+    let mut ws = DopesheetWorkspace::new(DocId(104), Viewport2D::default());
+    let mut widget = TimelineWidget::new();
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig {
+        playback_drive: crate::PlaybackDrive::Host,
+        ..Default::default()
+    };
+    ws.editor().play();
+    let traversal = ws.step_playback(0.5).unwrap();
+    let mut point = [0.0; 2];
+    imgui.frame(|ui| {
+        let out = widget.show(ui, "transport", &mut ws, &config).unwrap();
+        assert!(out.needs_tick);
+        assert!(out.playback_intervals.is_empty());
+        assert_eq!(out.playback_interval, None);
+        assert_eq!(ws.playback().playhead(), traversal.delta);
+        let [x, y] = outliner_origin(ui, &ws.session().viewport);
+        point = [x + 500., y + 5.];
+    });
+    imgui.mouse(point);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        let out = widget.show(ui, "transport", &mut ws, &config).unwrap();
+        assert_eq!(out.playback_intervals.len(), 1);
+        assert_eq!(out.playback_intervals[0].start, traversal.delta);
+        assert_ne!(ws.playback().playhead(), traversal.delta);
+    });
+}
+
+#[test]
+fn show_into_reuses_interval_overflow_and_resets_frame_effects() {
+    let mut ws = DopesheetWorkspace::new(DocId(105), Viewport2D::default());
+    let mut widget = TimelineWidget::new();
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig::default();
+    let mut out = crate::TimelineWidgetOutput::default();
+    let interval = dopesheet::eval::EvalInterval::default();
+    out.playback_intervals.extend([interval; 8]);
+    let capacity = out.playback_intervals.capacity();
+    // Dear ImGui's binding grows a rotating scratch buffer for labels across frames.
+    for i in 0..64 {
+        out.playback_interval = Some(interval);
+        out.changes.document_changed = true;
+        out.needs_tick = true;
+        imgui.frame(|ui| {
+            let alloc = allocation_counter::measure(|| {
+                widget
+                    .show_into(ui, "reuse", &mut ws, &config, &mut out)
+                    .unwrap();
+                assert!(out.playback_intervals.is_empty());
+                assert_eq!(out.playback_intervals.capacity(), capacity);
+                assert!(out.playback_interval.is_none());
+                assert!(!out.changes.document_changed && !out.needs_tick);
+                out.playback_intervals.extend([interval; 8]);
+            });
+            if i >= 32 {
+                assert_eq!(alloc.bytes_total, 0, "{alloc:?}");
+            }
+        });
+    }
 }
 
 #[test]
@@ -1115,8 +1189,17 @@ fn outliner_modifiers_and_playhead_only_revisions() {
         }
         assert_eq!(ws.session().selection.tracks, expected);
         assert!(previous.changes.selection_changed);
+        assert!(previous.updated_layers.selection);
+        let snapshot = ws.snapshot();
+        for (index, row) in snapshot.visible_rows.iter().enumerate() {
+            assert_eq!(
+                snapshot.interaction.is_row_selected(index),
+                expected.contains(&row.track_id)
+            );
+        }
     }
-    assert!(previous.header_rows_revision > first.header_rows_revision);
+    assert_eq!(previous.header_rows_revision, first.header_rows_revision);
+    assert!(previous.layer_revisions.selection > first.layer_revisions.selection);
 }
 
 #[test]
@@ -1412,9 +1495,18 @@ fn by_kind_stripes_and_key_hits_follow_projected_rows() {
     let theme = crate::TimelineTheme::default();
     let rows = &snapshot.visible_rows;
     assert_eq!(rows.len(), 3);
-    assert_eq!(theme.row_color(rows[0]), theme.row);
-    assert_eq!(theme.row_color(rows[1]), theme.alternate_row);
-    assert_eq!(theme.row_color(rows[2]), theme.row);
+    assert_eq!(
+        theme.row_color(rows[0], snapshot.interaction.is_row_selected(0)),
+        theme.row
+    );
+    assert_eq!(
+        theme.row_color(rows[1], snapshot.interaction.is_row_selected(1)),
+        theme.alternate_row
+    );
+    assert_eq!(
+        theme.row_color(rows[2], snapshot.interaction.is_row_selected(2)),
+        theme.row
+    );
     let x = snapshot
         .dopesheet_keys
         .iter()

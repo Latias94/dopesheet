@@ -236,6 +236,7 @@ fn headless_imgui_context_renders_timeline_widget_and_curve_field() {
         ..Viewport2D::default()
     };
     let mut ws = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
+    ws.session_mut().selection.tracks.push(curve_id);
     let mut widget = TimelineWidget::new();
     let mut curve_field = CurveField::new(DocId(8), CurvePreset::EaseInOut).unwrap();
 
@@ -267,6 +268,13 @@ fn headless_imgui_context_renders_timeline_widget_and_curve_field() {
                 .show(ui, "Falloff", &CurveFieldConfig::default())
                 .unwrap();
         });
+    let snapshot = ws.snapshot();
+    let index = snapshot
+        .visible_rows
+        .iter()
+        .position(|r| r.track_id == curve_id)
+        .unwrap();
+    assert!(snapshot.interaction.is_row_selected(index));
     let frame = ctx.render_legacy();
     let draw_data = frame.draw_data();
     assert!(draw_data.total_vtx_count() > 0);

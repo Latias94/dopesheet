@@ -22,7 +22,6 @@ use dear_imgui_wgpu::{FramebufferExtent, GammaMode, WgpuInitInfo, WgpuRenderer};
 use dopesheet::curve::{
     CurveSmoothMode, EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode,
 };
-use dopesheet::interaction::{LoopMode, PlayState};
 use dopesheet::model::{
     Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
     MarkerTrack, TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
@@ -33,11 +32,14 @@ use dopesheet::time::{
     TickReal, TimeSigChange, TimeSigMap, Timebase,
 };
 
-use dopesheet::view::{ViewMode, Viewport2D, VisibleClip, VisibleClipMediaSegment, YAxisMode};
+use dopesheet::view::{
+    DenseCurveOutput, ViewMode, Viewport2D, VisibleClip, VisibleClipMediaSegment, YAxisMode,
+};
 use dopesheet::{DocId, MultiViewHost, PayloadId, SessionId};
 use dopesheet_imgui::{
-    ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, TimelineHistoryPanel,
-    TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
+    ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, PlaybackDrive,
+    TimelineHistoryPanel, TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
+    TimelineWidgetOutput,
 };
 
 struct CliOptions {
@@ -176,6 +178,7 @@ struct StudioState {
     host: MultiViewHost,
     pane: SessionId,
     timeline: TimelineWidget,
+    output: TimelineWidgetOutput,
     inspector: TimelineInspector,
     history: TimelineHistoryPanel,
     waveform: Waveform,
@@ -494,13 +497,15 @@ impl StudioState {
             canvas_px: (900.0, 720.0),
             mode,
             ruler_mode: ruler,
+            dense_curve_output: DenseCurveOutput::Both,
             ..Viewport2D::default()
         };
         viewport.layout.row_height_px = 33.0;
         let mut host = MultiViewHost::from_doc(doc).unwrap();
-        host.playback.playhead = TickReal::from_tick(sec(3.4));
-        host.playback.loop_mode = LoopMode::Range(TickRange::try_new(sec(1.0), sec(7.0)).unwrap());
         let pane = host.create_pane(viewport).unwrap();
+        let mut editor = host.editor(pane).unwrap();
+        editor.seek(TickReal::from_tick(sec(3.4)));
+        editor.set_loop_range(Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()));
         let session = host.pane_mut(pane).unwrap().session_mut();
         session.selection.keys.push((pos_track, selected_key));
         session.selection.tracks.push(pos_track);
@@ -525,6 +530,7 @@ impl StudioState {
         let config = TimelineWidgetConfig {
             theme: TimelineTheme::dark_studio(),
             track_header_width: 245.0,
+            playback_drive: PlaybackDrive::Host,
             loop_range: Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()),
             payload_label: Some(payload_label),
         };
@@ -533,6 +539,7 @@ impl StudioState {
             host,
             pane,
             timeline: TimelineWidget::new(),
+            output: TimelineWidgetOutput::default(),
             inspector: TimelineInspector::new(),
             history: TimelineHistoryPanel,
             waveform: Waveform,
@@ -550,7 +557,7 @@ impl StudioState {
     }
 
     fn draw_ui(&mut self, ui: &Ui) {
-        if self.host.playback.state == PlayState::Playing
+        if self.host.playback().is_playing()
             && let Err(error) = self.host.step_playback(f64::from(ui.io().delta_time()))
         {
             self.status = Some(error.to_string());
@@ -577,13 +584,14 @@ impl StudioState {
                 ui.child_window("##TimelinePane")
                     .size([timeline_w, avail[1]])
                     .build(|| {
-                        let result = self.timeline.show_pane_with_painter(
+                        let result = self.timeline.show_pane_with_painter_into(
                             ui,
                             "main_timeline",
                             &mut self.host,
                             self.pane,
                             &self.config,
                             Some(&mut self.waveform),
+                            &mut self.output,
                         );
                         if let Err(error) = result {
                             self.status = Some(error.to_string());

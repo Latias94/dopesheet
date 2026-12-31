@@ -1,7 +1,5 @@
 use dear_imgui_rs::{Id, Key, MouseButton, MouseCursor, PopupQueryFlags, Ui};
-use dopesheet::interaction::{
-    CursorHint, Modifiers, PlayState, PointerButton, TimelineInput, TimelineKey,
-};
+use dopesheet::interaction::{CursorHint, Modifiers, PointerButton, TimelineInput, TimelineKey};
 use dopesheet::nle::PlanResult;
 use dopesheet::time::TickReal;
 use dopesheet::view::{ViewRevisions, Viewport2D};
@@ -283,10 +281,10 @@ pub(crate) fn advance_playback(
     ws: &mut DopesheetWorkspace,
     out: &mut TimelineWidgetOutput,
 ) -> PlanResult<()> {
-    if ws.session().playback.state == PlayState::Playing {
+    if ws.playback().is_playing() {
         let elapsed =
             f64::from(ui.io().delta_time().max(0.0)) * ws.doc().timebase().ticks_per_second as f64;
-        out.accept(&ws.dispatch_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
+        out.accept(&ws.handle_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
     }
     Ok(())
 }

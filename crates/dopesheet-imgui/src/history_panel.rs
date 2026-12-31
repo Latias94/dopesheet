@@ -18,21 +18,14 @@ impl TimelineHistoryPanel {
             !ws.edit_capabilities()
                 .contains(dopesheet::EditCapabilities::HISTORY),
         );
-        let rendered_stamp = ws
-            .history()
-            .jump_stamp()
-            .expect("workspace history is bound");
-        let position = history_rows(ui, id, rendered_stamp, ws.history());
-        position.map_or(Ok(false), |position| {
+        history_rows(ui, id, ws.history()).map_or(Ok(false), |(rendered_stamp, position)| {
             Self::jump_to(ws, rendered_stamp, position)
         })
     }
 
     /// Shows the shared history of a controlled multi-view host.
     pub fn show_host(&self, ui: &Ui, id: &str, host: &mut MultiViewHost) -> Result<bool> {
-        let rendered_stamp = host.history().jump_stamp().expect("host history is bound");
-        let position = history_rows(ui, id, rendered_stamp, host.history());
-        position.map_or(Ok(false), |position| {
+        history_rows(ui, id, host.history()).map_or(Ok(false), |(rendered_stamp, position)| {
             Ok(host
                 .jump_history_stamped(rendered_stamp, position)?
                 .is_some())
@@ -51,13 +44,14 @@ impl TimelineHistoryPanel {
     }
 }
 
-fn history_rows(
-    ui: &Ui,
-    id: &str,
-    stamp: HistoryJumpStamp,
-    history: &HistoryStack,
-) -> Option<usize> {
+fn history_rows(ui: &Ui, id: &str, history: &HistoryStack) -> Option<(HistoryJumpStamp, usize)> {
     let _scope = ui.push_id(id);
+    ui.text("History");
+    ui.separator();
+    let Some(stamp) = history.jump_stamp() else {
+        ui.text_disabled("History managed by host");
+        return None;
+    };
     // A press in one history state cannot activate a row rendered after a publication.
     let mut publication = StackLabel::<96>::new();
     let _ = write!(
@@ -66,8 +60,6 @@ fn history_rows(
         stamp.doc.instance_id, stamp.doc.history_head.0, stamp.epoch
     );
     let _publication = ui.push_id(publication.as_str());
-    ui.text("History");
-    ui.separator();
     let head_position = history.current_position();
     let mut clicked = None;
     for (position, label, _) in history_items(history) {
@@ -81,7 +73,7 @@ fn history_rows(
             label
         };
         if ui.selectable_config(text).selected(active).build() {
-            clicked = Some(position);
+            clicked = Some((stamp, position));
         }
     }
     clicked

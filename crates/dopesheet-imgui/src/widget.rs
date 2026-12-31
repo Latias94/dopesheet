@@ -3,8 +3,7 @@ use dear_imgui_rs::{
     Ui,
 };
 use dopesheet::eval::EvalInterval;
-use dopesheet::interaction::InputChanges;
-use dopesheet::interaction::{InputOutcome, PlayState};
+use dopesheet::interaction::{InputChanges, InputOutcome};
 use dopesheet::nle::PlanResult;
 use dopesheet::time::TickRange;
 use dopesheet::time::ruler::RulerMode;
@@ -19,10 +18,22 @@ use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_reado
 use dopesheet::TimelineEditor;
 use dopesheet::view::Viewport2D;
 
+/// Chooses who advances a single-view workspace. Multi-view panes always use the host clock.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlaybackDrive {
+    /// Advance by the Dear `ImGui` frame delta while playing.
+    #[default]
+    Widget,
+    /// Leave advancement to the host. Transport controls and seeks remain active.
+    Host,
+}
+
 /// Presentation options. The workspace owns view mode, zoom, and transport.
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineWidgetConfig {
     pub theme: TimelineTheme,
+    /// Controls automatic advancement for single-view workspaces.
+    pub playback_drive: PlaybackDrive,
     pub track_header_width: f32,
     /// Range used when Loop is first enabled. Defaults to the visible time window.
     pub loop_range: Option<TickRange>,
@@ -34,6 +45,7 @@ impl Default for TimelineWidgetConfig {
     fn default() -> Self {
         Self {
             theme: TimelineTheme::default(),
+            playback_drive: PlaybackDrive::default(),
             track_header_width: 220.0,
             loop_range: None,
             payload_label: None,
@@ -46,10 +58,11 @@ impl Default for TimelineWidgetConfig {
 pub struct TimelineWidgetOutput {
     pub canvas_hovered: bool,
     pub needs_redraw: bool,
+    /// True while playing, including when the host supplies the clock.
     pub needs_tick: bool,
     /// Latest transport traversal or seek, for hosts that sample on playback.
     pub playback_interval: Option<EvalInterval>,
-    /// Traversals and seeks in input order, including multiple events per frame.
+    /// Traversals and seeks produced by the widget in input order. Host steps are excluded.
     pub playback_intervals: dopesheet::PlaybackIntervals,
     pub changes: InputChanges,
     /// Union of all layers projected during this frame.
@@ -70,6 +83,15 @@ pub struct TimelineWidgetOutput {
 }
 
 impl TimelineWidgetOutput {
+    /// Reset frame effects while retaining storage for playback interval overflow.
+    pub fn clear(&mut self) {
+        self.playback_intervals.clear();
+        *self = Self {
+            playback_intervals: core::mem::take(&mut self.playback_intervals),
+            ..Self::default()
+        };
+    }
+
     fn finish_capture(
         &mut self,
         target: &mut TimelineEditor<'_>,
@@ -187,7 +209,21 @@ impl TimelineWidget {
         ws: &mut DopesheetWorkspace,
         config: &TimelineWidgetConfig,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_with_painter(ui, id, ws, config, None)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_into(ui, id, ws, config, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::show`], clearing and reusing the caller's output each frame.
+    pub fn show_into(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        ws: &mut DopesheetWorkspace,
+        config: &TimelineWidgetConfig,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        self.show_with_painter_into(ui, id, ws, config, None, out)
     }
 
     /// Shows a single-view timeline with optional host-drawn clip contents.
@@ -199,7 +235,23 @@ impl TimelineWidget {
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_view(ui, id, TimelineEditor::Workspace(ws), config, painter)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_with_painter_into(ui, id, ws, config, painter, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::show_with_painter`], clearing and reusing the caller's output each frame.
+    pub fn show_with_painter_into(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        ws: &mut DopesheetWorkspace,
+        config: &TimelineWidgetConfig,
+        painter: Option<&mut dyn ClipContentPainter>,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_view(ui, id, ws.editor(), config, painter, out)
     }
 
     /// Shows a controlled pane whose transport is advanced once per frame by the host.
@@ -211,7 +263,22 @@ impl TimelineWidget {
         pane: SessionId,
         config: &TimelineWidgetConfig,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_pane_with_painter(ui, id, host, pane, config, None)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_pane_into(ui, id, host, pane, config, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::show_pane`], clearing and reusing the caller's output each frame.
+    pub fn show_pane_into(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        config: &TimelineWidgetConfig,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        self.show_pane_with_painter_into(ui, id, host, pane, config, None, out)
     }
 
     /// Shows a controlled pane with optional host-drawn clip contents. Call
@@ -225,7 +292,25 @@ impl TimelineWidget {
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
     ) -> PlanResult<TimelineWidgetOutput> {
-        self.show_view(ui, id, host.editor(pane)?, config, painter)
+        let mut out = TimelineWidgetOutput::default();
+        self.show_pane_with_painter_into(ui, id, host, pane, config, painter, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::show_pane_with_painter`], clearing and reusing the caller's output each frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_pane_with_painter_into(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        config: &TimelineWidgetConfig,
+        painter: Option<&mut dyn ClipContentPainter>,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        out.clear();
+        self.show_view(ui, id, host.editor(pane)?, config, painter, out)
     }
 
     fn show_view(
@@ -235,7 +320,8 @@ impl TimelineWidget {
         mut ws: TimelineEditor<'_>,
         config: &TimelineWidgetConfig,
         painter: Option<&mut dyn ClipContentPainter>,
-    ) -> PlanResult<TimelineWidgetOutput> {
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
         let _scope = ui.push_id(id);
         // Toolbar and outliner commands can publish outside the input event loop.
         let stamp = ws.stamp();
@@ -248,14 +334,13 @@ impl TimelineWidget {
             dopesheet::CaptureEffect::Release(button) => Some(button),
             _ => ws.captured_button(),
         };
-        let mut out = TimelineWidgetOutput {
-            needs_redraw: reconcile_modes(&mut ws)?,
-            ..Default::default()
-        };
-        if let TimelineEditor::Workspace(workspace) = &mut ws {
-            advance_playback(ui, workspace, &mut out)?;
+        out.needs_redraw = reconcile_modes(&mut ws)?;
+        if config.playback_drive == PlaybackDrive::Widget
+            && let TimelineEditor::Workspace(workspace) = &mut ws
+        {
+            advance_playback(ui, workspace, out)?;
         }
-        self.toolbar(ui, &mut ws, config, &mut out)?;
+        self.toolbar(ui, &mut ws, config, out)?;
         if config.track_header_width > 0.0 {
             let current = &ws.session().track_filter;
             self.filter_scratch
@@ -264,18 +349,12 @@ impl TimelineWidget {
             self.filter_scratch.animated_only = current.animated_only;
             self.filter_scratch.selected_only = current.selected_only;
             if filter_bar(ui, &mut self.filter_scratch) {
-                self.input.cancel(&mut ws, &mut out)?;
+                self.input.cancel(&mut ws, out)?;
                 out.needs_redraw |= ws.set_track_filter(self.filter_scratch.clone())?;
             }
         }
-        self.show_canvas(
-            ui,
-            &mut ws,
-            ui.content_region_avail(),
-            config,
-            painter,
-            &mut out,
-        )?;
+        self.show_canvas(ui, &mut ws, ui.content_region_avail(), config, painter, out)?;
+        let transport = ws.playback();
         let after = ws.session().revisions();
         let new = ws.session().viewport;
         out.changes.or_assign(InputChanges {
@@ -286,24 +365,23 @@ impl TimelineWidget {
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: before.visibility != after.visibility,
             playhead_changed: before.playhead != after.playhead,
-            playback_changed: playback.state != ws.playback().state
-                || playback.loop_mode != ws.playback().loop_mode,
+            playback_changed: playback.state() != transport.state()
+                || playback.speed().to_bits() != transport.speed().to_bits()
+                || playback.loop_mode() != transport.loop_mode(),
             preview_changed: preview != ws.doc().active_preview_stamp(),
             overlay_changed: before.overlay != after.overlay,
         });
         out.finish_capture(&mut ws, start_button);
-        out.needs_tick = ws.session().playback.state == PlayState::Playing;
-        Ok(out)
+        out.needs_tick = transport.is_playing();
+        Ok(())
     }
 
     /// Releases input capture and cancels a live edit when the host hides the widget.
     pub fn cancel_input(&mut self, ws: &mut DopesheetWorkspace) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
-        self.input.cancel(
-            &mut TimelineEditor::Workspace(ws),
-            &mut TimelineWidgetOutput::default(),
-        )
+        self.input
+            .cancel(&mut ws.editor(), &mut TimelineWidgetOutput::default())
     }
 
     /// Releases input capture and cancels a live edit in a controlled pane.
@@ -332,7 +410,7 @@ impl TimelineWidget {
             !ws.edit_capabilities()
                 .contains(dopesheet::EditCapabilities::TRANSPORT),
         );
-        let playing = ws.session().playback.state == PlayState::Playing;
+        let playing = ws.playback().is_playing();
         toolbar.item(60.0);
         if toggle(
             ui,
@@ -351,7 +429,7 @@ impl TimelineWidget {
         }
         tooltip(ui, "Stop and rewind to the first item");
         toolbar.item(50.0);
-        let range = ws.session().playback.loop_mode.range();
+        let range = ws.playback().loop_mode().range();
         if toggle(ui, "Loop", range.is_some(), 50.0, "Loop playback") {
             ws.toggle_loop(config.loop_range);
             out.needs_redraw = true;
@@ -362,7 +440,7 @@ impl TimelineWidget {
         format_playhead_readout(
             ws.doc().timebase(),
             mode,
-            ws.playback().playhead,
+            ws.playback().playhead(),
             &mut readout,
         );
         // Hosts can supply proportional digits. Reserve equal columns at the widest digit.
@@ -744,13 +822,7 @@ impl TimelineWidget {
                 painter,
             );
             if headers > 0.0 {
-                track_headers(
-                    ui,
-                    Canvas { origin, ..canvas },
-                    headers,
-                    ws,
-                    ws.header_rows(),
-                );
+                track_headers(ui, Canvas { origin, ..canvas }, headers, ws);
             }
             if let Some(divider) = divider {
                 use dear_imgui_rs::MouseCursor;

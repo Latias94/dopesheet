@@ -9,13 +9,19 @@
 //! ```no_run
 //! use dopesheet::view::Viewport2D;
 //! use dopesheet::{DocId, DopesheetWorkspace};
-//! use dopesheet_imgui::TimelineWidget;
+//! use dopesheet_imgui::{PlaybackDrive, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
 //!
+//! # fn example(ui: &dear_imgui_rs::Ui, dt_secs: f64) -> dopesheet::nle::PlanResult<()> {
 //! let mut workspace = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
 //! let mut widget = TimelineWidget::new();
-//! // Inside your Dear ImGui frame:
-//! // let output = widget.show(ui, &mut workspace)?;
-//! # let _ = (&mut workspace, &mut widget);
+//! let mut out = TimelineWidgetOutput::default();
+//! let config = TimelineWidgetConfig { playback_drive: PlaybackDrive::Host, ..Default::default() };
+//!
+//! // Each frame, process the host traversal before any seeks in out.playback_intervals.
+//! let traversal = workspace.step_playback(dt_secs)?;
+//! widget.show_into(ui, "timeline", &mut workspace, &config, &mut out)?;
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]
@@ -44,7 +50,7 @@ pub use draw::{
 pub use history_panel::TimelineHistoryPanel;
 pub use inspector::{TimelineInspector, apply_clip_field_edit, apply_key_field_edit};
 pub use theme::TimelineTheme;
-pub use widget::{TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
+pub use widget::{PlaybackDrive, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
 
 #[cfg(test)]
 mod tests;

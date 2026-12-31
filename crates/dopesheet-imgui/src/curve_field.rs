@@ -10,7 +10,6 @@ use dopesheet::{DocId, DopesheetWorkspace, TrackId};
 
 use crate::draw::Canvas;
 use crate::{TimelineTheme, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
-use dopesheet::TimelineEditor;
 
 const START: Tick = Tick::ZERO;
 const END: Tick = Tick(FLICKS_PER_SECOND);
@@ -189,7 +188,7 @@ impl CurveField {
             };
             self.editor.show_canvas(
                 ui,
-                &mut TimelineEditor::Workspace(&mut self.ws),
+                &mut self.ws.editor(),
                 config.editor_size,
                 &theme,
                 None,

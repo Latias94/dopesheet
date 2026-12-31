@@ -27,13 +27,7 @@ pub(crate) enum SiblingPlacement {
     After,
 }
 
-pub(crate) fn track_headers(
-    ui: &Ui,
-    panel: Canvas<'_, '_>,
-    width: f32,
-    ws: &TimelineEditor<'_>,
-    rows: &[VisibleTrackRow],
-) {
+pub(crate) fn track_headers(ui: &Ui, panel: Canvas<'_, '_>, width: f32, ws: &TimelineEditor<'_>) {
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
     let height = viewport.canvas_px.1;
@@ -66,9 +60,11 @@ pub(crate) fn track_headers(
             panel
                 .draw
                 .push_clip_rect(panel.point([0.0, top]), panel.point([width, bottom]), true);
-        for &row in rows {
+        let snapshot = ws.snapshot();
+        for (index, &row) in snapshot.visible_rows.iter().enumerate() {
             if let Some(entry) = ws.doc().track(row.track_id) {
                 let layout = RowLayout::new(width, row);
+                panel.row_background(snapshot, index, width);
                 paint_row(ui, panel, width, row, layout, entry);
             }
         }
@@ -331,13 +327,6 @@ fn paint_row(
     } = layout;
     let theme = panel.theme;
     let props = entry.properties();
-    panel.fill([0.0, top], [width, bottom], theme.row_color(row), 0.0);
-    panel.line(
-        [0.0, bottom],
-        [width, bottom],
-        alpha(theme.border, 0.55),
-        1.0,
-    );
     let _row_clip =
         panel
             .draw
