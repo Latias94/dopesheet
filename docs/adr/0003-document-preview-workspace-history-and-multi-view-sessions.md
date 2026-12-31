@@ -50,6 +50,13 @@ The facade's `PublicationLog` retains ordered before/after stamps and `ChangeSet
 
 `PaneLinkPolicy` links time window, playhead, selection, collapse, filter, graph Y and preview following independently. `EditCapabilities` gates selection, transport, keys, tangents, clips, markers, hierarchy, track properties, history and clipboard operations at the interaction boundary.
 
+### v0.6.0 Evolution: Host-Controlled Commits, External Undo, and Decoupled Clocks
+
+- `handle_input` is uniformly controlled across `TimelineSession`, `MultiViewHost`, `DopesheetWorkspace`, and `TimelineEditor`; `dispatch_input` routes through orthogonal `CommitPolicy` (`Immediate`, `External`) and `HistoryPolicy` (`Internal`, `External`) policies.
+- All persistent write sources (pointer-release `PreparedEdit`, NLE `EditPlan`, breakdown commits, frozen clipboard pastes with unique `proposal_id`, shortcuts, outliner commands, and field edits) flow through a single `PendingTransaction` gate (`pending_transaction` / `accept_pending` / `reject_pending` or synchronous `dispatch_input_with_gate`), preserving the `<64 KiB` sparse 100k-key commit budget and validating `LeaseId` on reject so peer leases are never clobbered.
+- Under `HistoryPolicy::External`, accepted publications return an opaque, move-only `TimelineUndoRecord` (`try_replay` / `check_replay` / `coalesce`) that hosts embed into a unified engine Undo stack and replay via `MultiViewHost::replay_undo` / `try_replay_undo`, broadcasting `ApplyReceipt`s incrementally through `PublicationLog` with full `SelectionRemap` and zero full-snapshot rebuilds.
+- `ClockBinding` (`Shared`, `Independent`, `Group(ClockGroupId)`, `External`) decouples playback clock ownership from `PaneLinkPolicy`, while encapsulated `PlaybackController` maintains monotonic `TransportRevisions` (`seek`, `state`, `loop_range`, `reset`) and `SeekCause` so normal `step_playback` / `step_playback_into` never bumps `seek` revisions.
+
 ## Consequences & Trade-offs
 - **Gains**: Zero split-brain ownership between editor previews and host Undo, bit-identical preview reads across all views and 3D runtime, lossless scale-through-zero gestures, and mathematically sound branched Undo/Redo.
 - **Costs**: `PreviewWorkspace` allocates scratch buffers proportional to the *currently edited* tracks/items on first warmup (0 B steady-state thereafter).

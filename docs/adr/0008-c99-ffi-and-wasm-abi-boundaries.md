@@ -68,6 +68,12 @@ Buffer 36 (`crossfade_envelopes`) supplements buffers 23 and 24 in the same reco
 
 `compile_curve_plan` takes four `u32` values per request (track index, generation, slot, blend), one weight per request and the output slot count. Blend codes 0 and 1 select override and additive writes in request order. `WasmCurvePlan::evaluate` reuses the player's scratch and accepts a signed floor tick and unsigned fractional limb as JavaScript `BigInt` values with `f64` base and output arrays.
 
+### Incremental WASM transfer (Schema 3) and optional slim features
+
+`SCHEMA_VERSION = 3` expands the buffer table to 54 buffers (`0..=53`), separating static geometry (`rows`, `geometry`, `curves`, `ruler`) from dynamic `selection`, `hover`, and `controls` buffers (`m4_spans` 40, `selected_*` 41–46, `summary_selections` 47, `dense_graph_keys` / `dense_graph_key_ids` 48–49, `hover_target` 50, persistent `curve_ranges` 51, `dirty_ranges` 52, `selected_dense_graph_keys` 53). `curve_data` word 3 packs `SegmentEndpoints` (bits `0..16`) and `SegmentOriginFlags` (bits `16..24`) at zero additional bytes per segment.
+
+`dirty_ranges` emits 4-word patch records `[buffer_id, first_changed_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, allowing same-length single-track edits to copy only the modified sub-range while pure hover touches only interaction buffers and pure playback emits no buffer patches. All discrete JS `Number` inputs (including `set_dense_curve_output`) are validated as finite non-negative integers via `f64`. `dopesheet-wasm` exposes default-on `nle`, `binary`, and `demo` features so curve-only web hosts can compile with `--no-default-features`, and `dopesheet-ffi` preserves `DS_ABI_VERSION = 1` symbols while unifying compiled batches and plans on `EvalPolicy::playback()`.
+
 ## Consequences
 
 - The C ABI can evolve through explicit versioning without exposing Rust layouts or the allocator to hosts.
