@@ -3,7 +3,7 @@ use crate::id::ClipId;
 use crate::model::{ClipTimeWarp, TimelineDoc};
 
 use super::draft::{Draft, expand_members, owner_of};
-use super::geometry::MotionKind;
+use super::geometry::{MotionKind, slip_rate};
 use super::{
     ConstraintBlocker, EditFeasibility, LinkEditPolicy, NleEditOptions, PlanOutcome, PlanResult,
 };
@@ -125,9 +125,11 @@ pub fn slip_feasibility_with_options(
     Ok(slip(doc, clip, edit_options)?.feasibility())
 }
 
-/// Adds `delta` source ticks to `source_in` while keeping the timeline placement and phase.
-/// When `edit_options.link_policy == LinkEditPolicy::FollowLinks`, linked linear-rate peers
-/// slip in lockstep using their speed ratio relative to the primary clip.
+/// Slips the clip by `delta` timeline ticks while keeping its timeline placement and phase.
+/// For each participating clip, timeline `delta` is converted to `source_in` ticks using its
+/// effective linear speed (`Linear(speed)` -> `round(delta * speed)`; `Linear(0.0)` uses `1.0`).
+/// A standalone curve-warped clip applies `delta` 1:1; linked slip (`FollowLinks`) across
+/// multiple clips requires linear time-warps on every member.
 pub fn plan_slip(doc: &TimelineDoc, clip: ClipId, delta: i64) -> PlanResult<PlanOutcome> {
     plan_slip_with_options(doc, clip, delta, NleEditOptions::default())
 }
@@ -161,43 +163,37 @@ pub fn plan_slip_with_options(
     slip(doc, clip, edit_options)?.plan(delta)
 }
 
-fn slip(doc: &TimelineDoc, clip: ClipId, edit_options: NleEditOptions) -> PlanResult<Draft<'_>> {
-    let members = expand_members(doc, [clip], edit_options.link_policy)?;
-    let mut edit = Draft::new(doc, edit_options);
-    if members.len() <= 1 {
-        let owner = owner_of(doc, clip)?;
-        edit.put(owner, edit.clip(clip)?.clone(), MotionKind::Slip)?;
-        return Ok(edit);
-    }
-    let primary_speed = match edit.clip(clip)?.time_warp {
-        ClipTimeWarp::Linear(speed) => Some(speed),
-        ClipTimeWarp::Curve(_) => {
-            edit.block(ConstraintBlocker::WarpBoundsExceeded(clip));
-            None
-        }
-    };
-    for id in members {
-        let owner = owner_of(doc, id)?;
-        let member = edit.clip(id)?.clone();
-        if id == clip {
-            edit.put(owner, member, MotionKind::Slip)?;
-            continue;
-        }
-        let kind = match (primary_speed, member.time_warp) {
-            (Some(p), ClipTimeWarp::Linear(s))
-                if s.to_bits() == p.to_bits() || (s == 0.0 && p == 0.0) =>
-            {
-                MotionKind::Slip
-            }
-            (Some(p), ClipTimeWarp::Linear(s)) if p != 0.0 && (s / p).is_finite() => {
-                MotionKind::SlipScaled((s / p).to_bits())
-            }
-            (Some(_), _) => {
+fn slip_motion_kind(
+    edit: &mut Draft<'_>,
+    id: ClipId,
+    time_warp: ClipTimeWarp,
+    allow_curve: bool,
+) -> MotionKind {
+    match time_warp {
+        ClipTimeWarp::Linear(_) => match slip_rate(time_warp) {
+            Some(rate) if rate.to_bits() == 1.0_f64.to_bits() => MotionKind::Slip,
+            Some(rate) => MotionKind::SlipScaled(rate.to_bits()),
+            None => {
                 edit.block(ConstraintBlocker::WarpBoundsExceeded(id));
                 MotionKind::Fixed
             }
-            (None, _) => MotionKind::Fixed,
-        };
+        },
+        ClipTimeWarp::Curve(_) if allow_curve => MotionKind::Slip,
+        ClipTimeWarp::Curve(_) => {
+            edit.block(ConstraintBlocker::WarpBoundsExceeded(id));
+            MotionKind::Fixed
+        }
+    }
+}
+
+fn slip(doc: &TimelineDoc, clip: ClipId, edit_options: NleEditOptions) -> PlanResult<Draft<'_>> {
+    let members = expand_members(doc, [clip], edit_options.link_policy)?;
+    let mut edit = Draft::new(doc, edit_options);
+    let allow_curve = members.len() <= 1;
+    for id in members {
+        let owner = owner_of(doc, id)?;
+        let member = edit.clip(id)?.clone();
+        let kind = slip_motion_kind(&mut edit, id, member.time_warp, allow_curve);
         edit.put(owner, member, kind)?;
     }
     Ok(edit)
