@@ -2675,7 +2675,7 @@ fn schema5_resize_preserves_y_axis_mode_and_studio_panel_bridges() {
         "resize must preserve GroupedByUnit"
     );
 
-    // Outliner inline rename validates DocumentStamp token and commits cleanly with Undo.
+    // Outliner inline rename validates DocumentStamp token, clears state on failure, and commits cleanly with Undo.
     studio.rebuild_snapshot().unwrap();
     let outliner = studio.outliner_json();
     let token = extract_json_str(&outliner, "stamp_token").unwrap();
@@ -2685,6 +2685,19 @@ fn schema5_resize_preserves_y_axis_mode_and_studio_panel_bridges() {
             .unwrap()
     );
     assert!(studio.commit_rename("0:0:0", "Bad").is_err());
+    // Failed commit must clear inline_rename so Tab focus is never trapped!
+    assert!(
+        studio.outliner_json().contains("\"active\":false"),
+        "failed commit_rename must clear inline_rename state"
+    );
+    assert_eq!(studio.focus_tab(false, false, false), 4);
+    studio.set_focus_region(3.0).unwrap();
+
+    assert!(
+        studio
+            .begin_rename(track.index().into(), track.generation().into())
+            .unwrap()
+    );
     assert!(studio.commit_rename(&token, "Renamed \"Track\"").unwrap());
     assert_eq!(
         studio
@@ -2696,9 +2709,20 @@ fn schema5_resize_preserves_y_axis_mode_and_studio_panel_bridges() {
             .name,
         "Renamed \"Track\""
     );
-    // Re-serialize ensures proper JSON escaping of embedded quotes!
+    // Select the renamed track and verify exact JSON escaping of embedded quotes!
+    studio
+        .select_track(
+            track.index().into(),
+            track.generation().into(),
+            false,
+            false,
+        )
+        .unwrap();
     let insp = studio.inspector_json();
-    assert!(insp.contains("\"Renamed \\\"Track\\\"\"") || studio.outliner_json().starts_with('{'));
+    assert!(
+        insp.contains("\"name\":\"Renamed \\\"Track\\\"\""),
+        "inspector_json must contain exact escaped renamed track name: {insp}"
+    );
 
     // History panel & validated jump_history reject stale tokens.
     let hist = studio.history_json(Some(32.0));
@@ -2737,10 +2761,726 @@ fn schema5_resize_preserves_y_axis_mode_and_studio_panel_bridges() {
     studio.close_context_menu();
 }
 
+#[cfg(feature = "demo")]
+#[test]
+fn host_managed_compound_edit_survives_update_snapshot_and_cancels_on_transitions() {
+    let mut studio = WasmStudio::new_studio_demo(1200.0, 820.0);
+    studio.rebuild_snapshot().unwrap();
+
+    // Pos.X is already selected in the demo and belongs to the Vec3 channel group.
+    let pos_x = studio.modifier_track.unwrap();
+    let orig_val = studio.workspace.doc().curve_track(pos_x).unwrap().values()[1];
+    let insp = studio.inspector_json();
+    let stamp = extract_json_str(&insp, "stamp_token").unwrap();
+    let group_index = extract_json_u32(&insp, "group_index").unwrap();
+    let group_gen = extract_json_u32(&insp, "group_gen").unwrap();
+
+    // 1. Cross-frame begin -> update -> update_snapshot -> commit creates 1 Undo entry.
+    assert!(
+        studio
+            .begin_compound_edit(&stamp, f64::from(group_index), f64::from(group_gen))
+            .unwrap()
+    );
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"compound_edit_active\":true")
+    );
+    assert!(
+        studio
+            .update_compound_edit(&[1.42, 0.52, -0.1], 1.0)
+            .unwrap()
+    );
+    // Live preview survives update_snapshot without cancelling or losing the preview lease!
+    studio.update_snapshot().unwrap();
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"compound_edit_active\":true")
+    );
+    assert!(studio.workspace.doc().active_preview_stamp().is_some());
+    assert!(studio.commit_compound_edit().unwrap());
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"compound_edit_active\":false")
+    );
+    assert!((studio.workspace.doc().curve_track(pos_x).unwrap().values()[1] - 1.42).abs() < 1e-9);
+    assert_eq!(studio.workspace.history().current_position(), 1);
+    assert!(studio.undo().unwrap());
+    assert!(
+        (studio.workspace.doc().curve_track(pos_x).unwrap().values()[1] - orig_val).abs() < 1e-9
+    );
+    assert!(!studio.workspace.can_undo());
+
+    // 2. cancel_interaction cancels active compound edit cleanly.
+    let stamp2 = extract_json_str(&studio.inspector_json(), "stamp_token").unwrap();
+    assert!(
+        studio
+            .begin_compound_edit(&stamp2, f64::from(group_index), f64::from(group_gen))
+            .unwrap()
+    );
+    assert!(
+        studio
+            .update_compound_edit(&[0.99, 0.52, -0.1], 1.0)
+            .unwrap()
+    );
+    assert!(studio.cancel_interaction().unwrap());
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"compound_edit_active\":false")
+    );
+    assert!(studio.workspace.doc().active_preview_stamp().is_none());
+
+    // 3. Switching sequence (drill_into_clip) cancels active compound edit before switching.
+    let stamp3 = extract_json_str(&studio.inspector_json(), "stamp_token").unwrap();
+    assert!(
+        studio
+            .begin_compound_edit(&stamp3, f64::from(group_index), f64::from(group_gen))
+            .unwrap()
+    );
+    studio.set_view_mode(0.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+    let subseq_clip = studio.workspace.snapshot().clips[1];
+    assert!(
+        studio
+            .drill_into_clip(
+                subseq_clip.track_id.index().into(),
+                subseq_clip.track_id.generation().into(),
+                subseq_clip.clip_id.index().into(),
+                subseq_clip.clip_id.generation().into(),
+            )
+            .unwrap()
+    );
+    // Child doc loop range uses child bounds (0..4.5s), NOT parent demo_loop (0.85..8.75s)!
+    studio.set_loop_enabled(true).unwrap();
+    let child_loop = studio.workspace.session().loop_selection().unwrap();
+    assert_eq!(child_loop.start(), Tick::ZERO);
+    assert_eq!(child_loop.duration(), seconds(4.5));
+    assert!(studio.pop_subsequence().unwrap());
+
+    // 4. execute_command and undo cancel active compound edit cleanly.
+    let stamp4 = extract_json_str(&studio.inspector_json(), "stamp_token").unwrap();
+    assert!(
+        studio
+            .begin_compound_edit(&stamp4, f64::from(group_index), f64::from(group_gen))
+            .unwrap()
+    );
+    assert!(studio.execute_command(0.0).unwrap()); // SelectAll
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"compound_edit_active\":false")
+    );
+}
+
+#[cfg(all(feature = "demo", feature = "nle"))]
+#[test]
+fn edit_capabilities_and_stamps_gate_all_panel_mutations() {
+    use dopesheet::model::{ChannelGroup, TrackKind};
+
+    let mut studio = WasmStudio::new_studio_demo(1200.0, 820.0);
+    studio.set_view_mode(0.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Locate all track & entity handles from the demo document.
+    let doc = studio.workspace.doc();
+    let pos_x = studio.modifier_track.unwrap();
+    let pos_x_key = doc.curve_track(pos_x).unwrap().dense_to_key()[1];
+    let vec3_gid = doc
+        .channel_groups_for_track(pos_x)
+        .next()
+        .map(|(id, _)| id)
+        .unwrap();
+    let (euler_gid, euler_track) = doc
+        .channel_groups()
+        .find_map(|(id, g)| match *g {
+            ChannelGroup::Euler { tracks, .. } => Some((id, tracks[0])),
+            _ => None,
+        })
+        .unwrap();
+    let quat_track = doc
+        .tracks()
+        .find_map(|(id, e)| matches!(e.kind(), TrackKind::Quat(_)).then_some(id))
+        .unwrap();
+    let (disc_track, disc_key) = doc
+        .tracks()
+        .find_map(|(id, e)| match e.kind() {
+            TrackKind::Discrete(d) => Some((id, d.dense_to_key()[0])),
+            _ => None,
+        })
+        .unwrap();
+    let (marker_track, marker_id) = doc
+        .tracks()
+        .find_map(|(id, e)| match e.kind() {
+            TrackKind::Marker(m) => Some((id, m.markers()[0])),
+            _ => None,
+        })
+        .unwrap();
+    let non_warp_clip = doc
+        .tracks()
+        .find_map(|(_, e)| match e.kind() {
+            TrackKind::Clip(c) => c.clips().first().copied(),
+            _ => None,
+        })
+        .unwrap();
+
+    // Make one valid edit so history has a position to jump back to.
+    let init_stamp = extract_json_str(&studio.outliner_json(), "stamp_token").unwrap();
+    assert!(
+        studio
+            .toggle_ruler_pinned(
+                &init_stamp,
+                marker_track.index().into(),
+                marker_track.generation().into(),
+            )
+            .unwrap()
+    );
+    let hist_pos_before = studio.workspace.history().current_position();
+    assert_eq!(hist_pos_before, 1);
+
+    // Verify quat inspector exposes has_cubic_hermite_opposite_hemisphere:true before align.
+    studio
+        .select_track(
+            quat_track.index().into(),
+            quat_track.generation().into(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"has_cubic_hermite_opposite_hemisphere\":true")
+    );
+
+    // Verify stale stamp token & non-Euler selection rejections (with full capabilities).
+    let good_stamp = extract_json_str(&studio.outliner_json(), "stamp_token").unwrap();
+    studio
+        .select_track(
+            pos_x.index().into(),
+            pos_x.generation().into(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        studio.euler_filter(&good_stamp, None, None, true).is_err(),
+        "euler_filter must reject non-Euler selection instead of falling back"
+    );
+    assert!(
+        studio
+            .toggle_ruler_pinned(
+                "0:0:0",
+                marker_track.index().into(),
+                marker_track.generation().into()
+            )
+            .is_err()
+    );
+    assert!(
+        studio
+            .align_quat_hemispheres(
+                "0:0:0",
+                quat_track.index().into(),
+                quat_track.generation().into()
+            )
+            .is_err()
+    );
+    assert!(
+        studio
+            .euler_filter(
+                "0:0:0",
+                Some(euler_gid.index().into()),
+                Some(euler_gid.generation().into()),
+                true,
+            )
+            .is_err()
+    );
+    assert!(studio.set_key_type("0:0:0", 1.0).is_err());
+    assert!(studio.tangent_op("0:0:0", 0.0, 0.0, 0.0).is_err());
+    assert!(
+        studio
+            .enable_clip_warp_curve(
+                "0:0:0",
+                non_warp_clip.index().into(),
+                non_warp_clip.generation().into()
+            )
+            .is_err()
+    );
+
+    // Verify stale selection_token rejection on set_discrete_payload and set_marker_properties.
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .keys
+        .push((disc_track, disc_key));
+    let disc_insp = studio.inspector_json();
+    let disc_sel_token = extract_json_str(&disc_insp, "selection_token").unwrap();
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .keys
+        .push((pos_x, pos_x_key));
+    assert!(
+        studio
+            .set_discrete_payload(
+                &good_stamp,
+                &disc_sel_token,
+                disc_track.index().into(),
+                disc_track.generation().into(),
+                "2",
+            )
+            .is_err()
+    );
+
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .markers
+        .push(marker_id);
+    let marker_insp = studio.inspector_json();
+    let marker_sel_token = extract_json_str(&marker_insp, "selection_token").unwrap();
+    studio.workspace.session_mut().selection.clear();
+    assert!(
+        studio
+            .set_marker_properties(
+                &good_stamp,
+                &marker_sel_token,
+                marker_id.index().into(),
+                marker_id.generation().into(),
+                "",
+                5.0,
+            )
+            .is_err()
+    );
+
+    // Now restrict EditCapabilities to SELECTION only and verify ALL 14 panel mutations fail
+    // without modifying document stamp, history position, or preview lease!
+    studio
+        .set_edit_capabilities(EditCapabilities::SELECTION.bits().into())
+        .unwrap();
+    let stamp_before = studio.workspace.stamp();
+    let stamp_str = extract_json_str(&studio.outliner_json(), "stamp_token").unwrap();
+    let jump_str = extract_json_str(&studio.history_json(Some(32.0)), "jump_stamp_token").unwrap();
+
+    // 1. commit_rename
+    assert!(
+        studio
+            .begin_rename(pos_x.index().into(), pos_x.generation().into())
+            .unwrap()
+    );
+    assert!(studio.commit_rename(&stamp_str, "BlockedName").is_err());
+
+    // 2. toggle_ruler_pinned
+    assert!(
+        studio
+            .toggle_ruler_pinned(
+                &stamp_str,
+                marker_track.index().into(),
+                marker_track.generation().into(),
+            )
+            .is_err()
+    );
+
+    // 3. finish_flag_paint
+    assert!(
+        studio
+            .begin_flag_paint(pos_x.index().into(), pos_x.generation().into(), 0.0, true)
+            .unwrap()
+    );
+    assert!(studio.finish_flag_paint().is_err());
+
+    // 4. finish_reparent_drop
+    studio
+        .begin_reparent_drag(quat_track.index().into(), quat_track.generation().into())
+        .unwrap();
+    assert!(
+        studio
+            .finish_reparent_drop(
+                &stamp_str,
+                marker_track.index().into(),
+                marker_track.generation().into(),
+                0.0,
+            )
+            .is_err()
+    );
+
+    // 5. apply_inspector_compound & 6. begin_compound_edit
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .keys
+        .push((pos_x, pos_x_key));
+    assert!(
+        studio
+            .apply_inspector_compound(
+                &stamp_str,
+                vec3_gid.index().into(),
+                vec3_gid.generation().into(),
+                &[1.5, 0.5, 0.0],
+                1.0,
+            )
+            .is_err()
+    );
+    assert!(
+        studio
+            .begin_compound_edit(
+                &stamp_str,
+                vec3_gid.index().into(),
+                vec3_gid.generation().into(),
+            )
+            .is_err()
+    );
+
+    // 7. align_quat_hemispheres
+    assert!(
+        studio
+            .align_quat_hemispheres(
+                &stamp_str,
+                quat_track.index().into(),
+                quat_track.generation().into(),
+            )
+            .is_err()
+    );
+
+    // 8. euler_filter
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .tracks
+        .push(euler_track);
+    assert!(
+        studio
+            .euler_filter(
+                &stamp_str,
+                Some(euler_gid.index().into()),
+                Some(euler_gid.generation().into()),
+                true,
+            )
+            .is_err()
+    );
+
+    // 9. set_key_type & 10. tangent_op
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .keys
+        .push((pos_x, pos_x_key));
+    assert!(studio.set_key_type(&stamp_str, 3.0).is_err());
+    assert!(studio.tangent_op(&stamp_str, 2.0, 0.0, 0.0).is_err());
+
+    // 11. enable_clip_warp_curve
+    assert!(
+        studio
+            .enable_clip_warp_curve(
+                &stamp_str,
+                non_warp_clip.index().into(),
+                non_warp_clip.generation().into(),
+            )
+            .is_err()
+    );
+
+    // 12. set_discrete_payload
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .keys
+        .push((disc_track, disc_key));
+    let cur_disc_sel = extract_json_str(&studio.inspector_json(), "selection_token").unwrap();
+    assert!(
+        studio
+            .set_discrete_payload(
+                &stamp_str,
+                &cur_disc_sel,
+                disc_track.index().into(),
+                disc_track.generation().into(),
+                "2",
+            )
+            .is_err()
+    );
+
+    // 13. set_marker_properties
+    studio.workspace.session_mut().selection.clear();
+    studio
+        .workspace
+        .session_mut()
+        .selection
+        .markers
+        .push(marker_id);
+    let cur_marker_sel = extract_json_str(&studio.inspector_json(), "selection_token").unwrap();
+    assert!(
+        studio
+            .set_marker_properties(
+                &stamp_str,
+                &cur_marker_sel,
+                marker_id.index().into(),
+                marker_id.generation().into(),
+                "",
+                6.0,
+            )
+            .is_err()
+    );
+
+    // 14. jump_history
+    assert!(studio.jump_history(&jump_str, 0.0).is_err());
+
+    // Document stamp, history, and preview MUST all remain untouched!
+    assert_eq!(studio.workspace.stamp(), stamp_before);
+    assert_eq!(
+        studio.workspace.history().current_position(),
+        hist_pos_before
+    );
+    assert!(studio.workspace.doc().active_preview_stamp().is_none());
+    assert!(!studio.workspace.active_compound_edit());
+
+    // Re-enable capabilities and verify align_quat_hemispheres clears CubicHermite warning!
+    studio
+        .set_edit_capabilities(EditCapabilities::full().bits().into())
+        .unwrap();
+    studio
+        .select_track(
+            quat_track.index().into(),
+            quat_track.generation().into(),
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        studio
+            .align_quat_hemispheres(
+                &stamp_str,
+                quat_track.index().into(),
+                quat_track.generation().into(),
+            )
+            .unwrap()
+    );
+    assert!(
+        studio
+            .inspector_json()
+            .contains("\"has_cubic_hermite_opposite_hemisphere\":false")
+    );
+}
+
+#[cfg(feature = "nle")]
+#[test]
+fn context_menu_ripple_delete_targets_right_clicked_clip_not_selection() {
+    use dopesheet::model::{Clip, ClipPlacementPolicy, ClipTrack};
+    use dopesheet::{FrameRate, TickRange};
+
+    let mut doc = TimelineDoc::new(DocId(901));
+    let clip_track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let clip_a = doc
+        .add_clip(
+            clip_track,
+            Clip::new(
+                TickRange::try_new(seconds(0.0), seconds(2.0)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let clip_b = doc
+        .add_clip(
+            clip_track,
+            Clip::new(
+                TickRange::try_new(seconds(3.0), seconds(2.0)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let clip_c = doc
+        .add_clip(
+            clip_track,
+            Clip::new(
+                TickRange::try_new(seconds(6.0), seconds(2.0)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(3),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio.set_view_mode(0.0).unwrap();
+    studio.fit_all().unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Select Clip A, then open context menu on Clip B.
+    studio.workspace.session_mut().selection.clear();
+    studio.workspace.session_mut().selection.clips.push(clip_a);
+    let vis_b = studio
+        .workspace
+        .snapshot()
+        .clips
+        .iter()
+        .copied()
+        .find(|c| c.clip_id == clip_b)
+        .unwrap();
+    let menu_json = studio
+        .context_menu_json(
+            vis_b.x0.midpoint(vis_b.x1),
+            vis_b.row_y + vis_b.height * 0.5,
+        )
+        .unwrap();
+    let stamp = extract_json_str(&menu_json, "stamp_token").unwrap();
+    let ripple_id = studio
+        .context_menu_actions
+        .iter()
+        .position(|a| *a == StudioContextAction::RippleDeleteSelection)
+        .expect("RippleDeleteSelection entry must exist on clip context menu");
+
+    let res = studio
+        .execute_context_action(&stamp, ripple_id as f64, 0.0)
+        .unwrap();
+    assert!(res.contains("\"kind\":\"edit\""), "unexpected res: {res}");
+    // ONLY Clip B was deleted; Clip A remains intact and Clip C rippled earlier!
+    assert!(studio.workspace.doc().clip(clip_a).is_some());
+    assert!(studio.workspace.doc().clip(clip_b).is_none());
+    assert!(studio.workspace.doc().clip(clip_c).unwrap().start < seconds(6.0));
+    assert_eq!(studio.workspace.history().current_position(), 1);
+
+    // Single-step Undo restores Clip B and Clip C's original start!
+    assert!(studio.undo().unwrap());
+    assert!(studio.workspace.doc().clip(clip_a).is_some());
+    assert!(studio.workspace.doc().clip(clip_b).is_some());
+    assert_eq!(
+        studio.workspace.doc().clip(clip_c).unwrap().start,
+        seconds(6.0)
+    );
+}
+
+#[test]
+fn offscreen_ruler_pinned_marker_edit_in_same_frame_as_visible_track_repacks_ruler_markers() {
+    use dopesheet::TickRange;
+    use dopesheet::model::{Marker, MarkerTrack, TrackFlags, TrackProperties};
+    use dopesheet::transaction::{EditDelta, EditOp};
+
+    let mut doc = TimelineDoc::new(DocId(902));
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(seconds(1.0), 0.5, KeyTangent::default()))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(seconds(3.0), 0.8, KeyTangent::default()))
+        .unwrap();
+    let visible_curve = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    doc.set_track_properties(
+        visible_curve,
+        TrackProperties {
+            name: "VisibleCurve".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let pinned_track = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.set_track_properties(
+        pinned_track,
+        TrackProperties {
+            name: "HiddenCues".into(),
+            flags: TrackFlags::RULER_PINNED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut marker = Marker::new(
+        TickRange::try_new(seconds(0.5), seconds(1.5)).unwrap(),
+        PayloadId(10),
+        "OldCue".into(),
+    );
+    marker.color_token = 1;
+    let marker_id = doc.add_marker(pinned_track, marker).unwrap();
+
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio.set_view_mode(0.0).unwrap();
+    studio.fit_all().unwrap();
+    // Filter Outliner so only `VisibleCurve` is in `visible_rows`, leaving `HiddenCues` off-screen!
+    studio
+        .set_filter_chips(0.0, false, -1.0, "VisibleCurve", None, None)
+        .unwrap();
+    studio.rebuild_snapshot().unwrap();
+    assert_eq!(studio.workspace.snapshot().visible_rows.len(), 1);
+    assert_eq!(studio.workspace.snapshot().ruler_markers.len(), 1);
+    let mut retained = studio.buffers.clone_all();
+
+    // Edit BOTH the visible curve track AND the off-screen RULER_PINNED marker track in one frame!
+    let mut updated_marker = studio.workspace.doc().marker(marker_id).unwrap().clone();
+    updated_marker.range = TickRange::try_new(seconds(1.2), seconds(2.0)).unwrap();
+    updated_marker.label = "UpdatedCue".into();
+    updated_marker.color_token = 4;
+    let mut delta = EditDelta::new(
+        studio.workspace.doc(),
+        vec![
+            EditOp::UpdateCurveKey {
+                track: visible_curve,
+                id: k0,
+                key: CurveKey::new(seconds(1.25), 0.9, KeyTangent::default()),
+            },
+            EditOp::ReplaceMarker {
+                track: pinned_track,
+                id: marker_id,
+                marker: updated_marker,
+            },
+        ],
+    );
+    delta.dirty_tracks = vec![visible_curve, pinned_track];
+    studio
+        .workspace
+        .apply_edit(&delta, "Edit curve + offscreen pinned marker")
+        .unwrap();
+
+    studio.update_snapshot().unwrap();
+    retained.apply_patches_from(&studio.buffers);
+    let patched = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    patched.assert_payload_bit_eq(&studio.buffers);
+    assert_eq!(studio.buffers.ruler_marker_labels, b"UpdatedCue");
+    assert_eq!(studio.buffers.ruler_markers[7], 4);
+}
+
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let start = json.find(&needle)? + needle.len();
     let rest = &json[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_owned())
+}
+
+#[cfg(feature = "demo")]
+fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<u32>().ok()
 }

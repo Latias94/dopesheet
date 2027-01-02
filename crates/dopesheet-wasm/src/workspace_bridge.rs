@@ -10,19 +10,19 @@ use dopesheet::interaction::{
 };
 use dopesheet::model::TimelineDoc;
 use dopesheet::nle::PlanResult;
+use dopesheet::studio::CompoundInspectorSnapshot;
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::time::{TickRange, TickReal};
-use dopesheet::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack, PreparedEdit};
+use dopesheet::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack};
 use dopesheet::view::{
     RowLayoutConfig, RowMetrics, TimelineViewSnapshot, TrackFilter, ViewMode, Viewport2D,
     VisibleTrackRow,
 };
 use dopesheet::{
-    BoundsScope, CaptureEffect, CommitKind, CommitSummary, DenseCurveOutput, FrameOutcome,
-    HistoryJumpStamp, KeyMap, LayerRevisions, MultiViewHost, OutlinerCommand, RangeBarConfig,
-    RangeBarGeometry, Result, RowHeightPolicy, ScrollAlignment, SequenceInputOutcome,
-    SequenceWorkspace, SnapshotUpdate, TimeBounds, TimeRangeDrag, TransportRevisions,
-    ValueRangeDrag,
+    BoundsScope, CaptureEffect, CommitSummary, DenseCurveOutput, FrameOutcome, HistoryJumpStamp,
+    KeyMap, LayerRevisions, MultiViewHost, OutlinerCommand, RangeBarConfig, RangeBarGeometry,
+    Result, RowHeightPolicy, ScrollAlignment, SequenceInputOutcome, SequenceWorkspace,
+    SnapshotUpdate, TimeBounds, TimeRangeDrag, TransportRevisions, ValueRangeDrag,
 };
 
 #[derive(Debug)]
@@ -75,6 +75,7 @@ impl ActiveWorkspace {
         self.host().doc()
     }
 
+    #[cfg(test)]
     pub(super) fn doc_mut(&mut self) -> &mut TimelineDoc {
         self.host_mut().doc_mut()
     }
@@ -112,7 +113,8 @@ impl ActiveWorkspace {
         stamp: HistoryJumpStamp,
         position: usize,
     ) -> Result<Option<ApplyReceipt>> {
-        self.host_mut().jump_history_stamped(stamp, position)
+        let (host, pane) = self.parts_mut();
+        host.jump_history_stamped_from(pane, stamp, position)
     }
 
     pub(super) fn session(&self) -> &TimelineSession {
@@ -217,7 +219,8 @@ impl ActiveWorkspace {
         delta: &EditDelta,
         label: &str,
     ) -> Result<Option<ApplyReceipt>> {
-        self.host_mut().apply_edit(delta, label)
+        let (host, pane) = self.parts_mut();
+        host.apply_edit_from(Some(pane), delta, label)
     }
 
     pub(super) fn apply_outcome(
@@ -225,16 +228,59 @@ impl ActiveWorkspace {
         outcome: EditOutcome,
         label: &str,
     ) -> Result<Option<ApplyReceipt>> {
-        self.host_mut().apply_outcome(outcome, label)
+        let (host, pane) = self.parts_mut();
+        host.apply_outcome_from(Some(pane), outcome, label)
     }
 
-    pub(super) fn apply_prepared(
+    pub(super) fn active_compound_edit(&self) -> bool {
+        self.host().active_compound_edit().is_some()
+    }
+
+    pub(super) fn begin_compound_edit(
         &mut self,
-        prepared: PreparedEdit,
-        label: &str,
-    ) -> Result<Option<ApplyReceipt>> {
+        snapshot: &CompoundInspectorSnapshot,
+    ) -> Result<()> {
         let (host, pane) = self.parts_mut();
-        host.apply_prepared_from(Some(pane), prepared, CommitKind::Edited, label)
+        host.begin_compound_edit(pane, snapshot)
+    }
+
+    pub(super) fn update_compound_edit(&mut self, values: &[f64], dirty_mask: u8) -> Result<bool> {
+        let (host, pane) = self.parts_mut();
+        host.update_compound_edit(pane, values, dirty_mask)
+    }
+
+    pub(super) fn commit_compound_edit(&mut self, label: &str) -> Result<Option<ApplyReceipt>> {
+        let (host, pane) = self.parts_mut();
+        host.commit_compound_edit(pane, label)
+    }
+
+    pub(super) fn cancel_compound_edit(&mut self) -> Result<bool> {
+        self.host_mut().cancel_compound_edit()
+    }
+
+    pub(super) fn with_session_and_doc<R>(
+        &mut self,
+        f: impl FnOnce(&mut TimelineSession, &TimelineDoc) -> R,
+    ) -> R {
+        struct Restore<'a> {
+            ws: &'a mut ActiveWorkspace,
+            session: Option<TimelineSession>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(session) = self.session.take() {
+                    *self.ws.session_mut() = session;
+                }
+            }
+        }
+        let dummy = TimelineSession::new(self.session().id(), self.session().viewport);
+        let session = core::mem::replace(self.session_mut(), dummy);
+        let mut guard = Restore {
+            ws: self,
+            session: Some(session),
+        };
+        let session_ref = guard.session.as_mut().expect("active session");
+        f(session_ref, guard.ws.doc())
     }
 
     pub(super) fn dispatch_input(

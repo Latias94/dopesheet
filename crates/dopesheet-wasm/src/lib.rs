@@ -64,11 +64,12 @@ use buffers::SnapshotBuffers;
 use dopesheet::interaction::PointerButton;
 use dopesheet::model::TimelineDoc;
 use dopesheet::studio::{
-    CompoundEditSession, ContextMenuModel, InlineRenameState, OutlinerController,
-    StudioContextAction, StudioFocusRing,
+    ContextMenuModel, InlineRenameState, OutlinerController, StudioContextAction, StudioFocusRing,
 };
 use dopesheet::view::Viewport2D;
-use dopesheet::{CaptureEffect, CoreError, SequenceWorkspace, TickRange, TrackId, UpdatedLayers};
+use dopesheet::{
+    CaptureEffect, CoreError, DocId, SequenceWorkspace, TickRange, TrackId, UpdatedLayers,
+};
 use metrics::DocumentMetrics;
 pub use playback::WasmCurvePlan;
 pub use projection::SnapshotStats;
@@ -99,12 +100,11 @@ pub struct WasmStudio {
     active_button: Option<PointerButton>,
     last_capture: CaptureEffect,
     modifier_track: Option<TrackId>,
-    demo_loop: Option<TickRange>,
+    demo_loop: Option<(DocId, TickRange)>,
     outliner: OutlinerController,
     inline_rename: InlineRenameState,
     context_menu: ContextMenuModel,
     context_menu_actions: Vec<StudioContextAction>,
-    compound_edit: Option<CompoundEditSession>,
     viewport_bars: StudioViewportBars,
     focus_ring: StudioFocusRing,
 }
@@ -153,7 +153,6 @@ impl WasmStudio {
             inline_rename: InlineRenameState::new(),
             context_menu: ContextMenuModel::new(),
             context_menu_actions: Vec::new(),
-            compound_edit: None,
             viewport_bars: StudioViewportBars::new(),
             focus_ring: StudioFocusRing::new(has_breadcrumb),
         }
@@ -165,9 +164,7 @@ impl WasmStudio {
         self.context_menu_actions.clear();
         let _ = self.outliner.cancel_flag_paint();
         let _ = self.outliner.cancel_reparent_drag();
-        if let Some(session) = self.compound_edit.take() {
-            let _ = session.cancel(self.workspace.doc_mut());
-        }
+        let _ = self.workspace.cancel_compound_edit();
         let _ = self.viewport_bars.pointer_up_time_bar();
         let _ = self.viewport_bars.pointer_up_value_bar();
         self.focus_ring

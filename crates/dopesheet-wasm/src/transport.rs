@@ -230,8 +230,10 @@ impl WasmStudio {
                 studio.workspace.set_loop_enabled(true);
                 return Ok(());
             }
+            let active_doc = studio.workspace.doc().doc_id();
             let range = studio
                 .demo_loop
+                .and_then(|(doc_id, range)| (doc_id == active_doc).then_some(range))
                 .or_else(|| {
                     let (min, max) = studio.metrics.bounds?;
                     let duration = max.checked_sub(min)?;

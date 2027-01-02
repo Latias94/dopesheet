@@ -108,6 +108,7 @@ impl WasmStudio {
     /// Cancels capture and any document-owned preview, for example after `pointercancel`.
     pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            let compound_cancelled = studio.workspace.cancel_compound_edit().map_err(js_error)?;
             let pane = studio.workspace.active_pane();
             let outcome = studio
                 .workspace
@@ -120,7 +121,7 @@ impl WasmStudio {
                     },
                 )
                 .map_err(js_error)?;
-            Ok(outcome.needs_redraw)
+            Ok(outcome.needs_redraw || compound_cancelled)
         })
     }
 
@@ -232,6 +233,7 @@ impl WasmStudio {
                 11 => TimelineCommand::ToggleRetimeCage,
                 _ => return Err(js_error("invalid command code")),
             };
+            let _ = studio.workspace.cancel_compound_edit();
             let seq_outcome = studio
                 .workspace
                 .execute_command(command)
@@ -293,6 +295,33 @@ impl WasmStudio {
     }
 
     fn dispatch(&mut self, input: TimelineInput) -> Result<InputOutcome, JsValue> {
+        if matches!(
+            input,
+            TimelineInput::KeyDown {
+                key: TimelineKey::Escape,
+                ..
+            }
+        ) && self.workspace.active_compound_edit()
+        {
+            let _ = self.workspace.cancel_compound_edit().map_err(js_error)?;
+            let pane = self.workspace.active_pane();
+            let mut outcome = self
+                .workspace
+                .host_mut()
+                .dispatch_input(pane, input)
+                .map_err(js_error)?;
+            outcome.consumed = true;
+            outcome.needs_redraw = true;
+            return Ok(outcome);
+        }
+        if matches!(
+            input,
+            TimelineInput::PointerDown { .. }
+                | TimelineInput::PointerDoubleClick { .. }
+                | TimelineInput::KeyDown { .. }
+        ) {
+            let _ = self.workspace.cancel_compound_edit();
+        }
         let previous = self.workspace.session().viewport;
         let active_doc = self.workspace.sequences().active_doc_id();
         let result = self

@@ -230,6 +230,26 @@ impl SnapshotBuffers {
         {
             return false;
         }
+        // Verify `ruler_markers` + `ruler_marker_labels` haven't changed (including from an
+        // off-screen or filtered `RULER_PINNED` marker track absent from `visible_rows` / `damage`).
+        for (existing, rm) in self
+            .ruler_markers
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .zip(&snapshot.ruler_markers)
+        {
+            let expected = ruler_marker_words(rm, existing[8], existing[9]);
+            if *existing != expected {
+                return false;
+            }
+            let offset = existing[8] as usize;
+            let len = existing[9] as usize;
+            let label = snapshot.text_pool.slice(rm.label_range).unwrap_or("");
+            if self.ruler_marker_labels.get(offset..offset + len) != Some(label.as_bytes()) {
+                return false;
+            }
+        }
         for &item in damage {
             let ProjectionDamage::Track(track) = item else {
                 continue;
