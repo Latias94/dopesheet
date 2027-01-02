@@ -2,7 +2,7 @@ use super::{
     WasmStudio,
     abi::{checked_u8, checked_u16, js_error},
 };
-use dopesheet::interaction::{EditToolMode, PlayheadFollowMode, RetimePivotMode};
+use dopesheet::interaction::{AutoKeyMode, EditToolMode, PlayheadFollowMode, RetimePivotMode};
 use dopesheet::studio::TimelinePalette;
 use dopesheet::{EditCapabilities, KeyMap, Tick};
 use wasm_bindgen::prelude::*;
@@ -102,25 +102,70 @@ impl WasmStudio {
         }
     }
 
-    /// Retime cage pivot mode: `0` = `OppositeEdge`, `1` = `SelectionCenter`, `2` = `Playhead`.
-    pub fn set_retime_pivot_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+    /// Auto-Key recording mode: `0` = Off, `1` = `ReplaceOnly`, `2` = `InsertOrReplace`.
+    pub fn set_auto_key_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let mode = match checked_u8(mode)? {
+                0 => AutoKeyMode::Off,
+                1 => AutoKeyMode::ReplaceOnly,
+                2 => AutoKeyMode::InsertOrReplace,
+                _ => return Err(js_error("invalid auto key mode")),
+            };
+            studio.workspace.set_auto_key_mode(mode).map_err(js_error)
+        })
+    }
+
+    /// Returns Auto-Key mode: `0` = Off, `1` = `ReplaceOnly`, `2` = `InsertOrReplace`.
+    pub fn auto_key_mode(&self) -> u8 {
+        match self.workspace.auto_key_mode().unwrap_or(AutoKeyMode::Off) {
+            AutoKeyMode::ReplaceOnly => 1,
+            AutoKeyMode::InsertOrReplace => 2,
+            AutoKeyMode::Off | _ => 0,
+        }
+    }
+
+    /// Retime cage pivot mode:
+    /// `0` = `OppositeEdge`, `1` = `SelectionCenter`, `2` = `Playhead`, `3` = `Custom(tick)`.
+    pub fn set_retime_pivot_mode(
+        &mut self,
+        mode: f64,
+        custom_tick: Option<i64>,
+    ) -> Result<(), JsValue> {
         self.mutate(|studio| {
             let mode = match checked_u8(mode)? {
                 0 => RetimePivotMode::OppositeEdge,
                 1 => RetimePivotMode::SelectionCenter,
                 2 => RetimePivotMode::Playhead,
+                3 => RetimePivotMode::Custom(Tick(custom_tick.unwrap_or(0))),
                 _ => return Err(js_error("invalid retime pivot mode")),
             };
-            studio.workspace.session_mut().retime_pivot_mode = mode;
-            Ok(())
+            studio
+                .workspace
+                .set_retime_pivot_mode(mode)
+                .map_err(js_error)
         })
     }
 
+    /// Returns Retime cage pivot mode: `0` = `OppositeEdge`, `1` = `SelectionCenter`,
+    /// `2` = `Playhead`, `3` = `Custom`.
     pub fn retime_pivot_mode(&self) -> u8 {
-        match self.workspace.session().retime_pivot_mode {
+        match self
+            .workspace
+            .retime_pivot_mode()
+            .unwrap_or(RetimePivotMode::OppositeEdge)
+        {
             RetimePivotMode::SelectionCenter => 1,
             RetimePivotMode::Playhead => 2,
+            RetimePivotMode::Custom(_) => 3,
             _ => 0,
+        }
+    }
+
+    /// Returns the custom pivot tick when `retime_pivot_mode() == 3`, otherwise `None`.
+    pub fn retime_pivot_custom_tick(&self) -> Option<i64> {
+        match self.workspace.retime_pivot_mode().ok()? {
+            RetimePivotMode::Custom(tick) => Some(tick.0),
+            _ => None,
         }
     }
 

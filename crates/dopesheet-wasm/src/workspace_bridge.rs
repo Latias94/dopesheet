@@ -5,14 +5,15 @@
 
 use dopesheet::id::{ClipId, DocId, DocumentStamp, SessionId, TrackId};
 use dopesheet::interaction::{
-    CurveSculptMode, EditCapabilities, GestureCancellation, InputOutcome, KeyClipboard,
-    PointerButton, TimelineCommand, TimelineInput, TimelineSession,
+    AutoKeyMode, CurveSculptMode, EditCapabilities, GestureCancellation, InputOutcome,
+    KeyClipboard, PointerButton, RetimePivotMode, TimeExtendSide, TimelineCommand, TimelineInput,
+    TimelineSession,
 };
 use dopesheet::model::TimelineDoc;
 use dopesheet::nle::PlanResult;
 use dopesheet::studio::CompoundInspectorSnapshot;
 use dopesheet::time::ruler::RulerMode;
-use dopesheet::time::{TickRange, TickReal};
+use dopesheet::time::{Tick, TickRange, TickReal};
 use dopesheet::transaction::{ApplyReceipt, EditDelta, EditOutcome, HistoryStack};
 use dopesheet::view::{
     RowLayoutConfig, RowMetrics, TimelineViewSnapshot, TrackFilter, ViewMode, Viewport2D,
@@ -384,6 +385,66 @@ impl ActiveWorkspace {
     pub(super) fn set_ruler_mode(&mut self, mode: RulerMode) -> Result<bool> {
         let (host, pane) = self.parts_mut();
         host.set_ruler_mode(pane, mode)
+    }
+
+    pub(super) fn set_secondary_ruler_mode(&mut self, mode: Option<RulerMode>) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.set_secondary_ruler_mode(pane, mode)
+    }
+
+    pub(super) fn toggle_pin_row(&mut self, track: TrackId) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.toggle_pin_row(pane, track)
+    }
+
+    pub(super) fn clear_pinned_rows(&mut self) -> Result<()> {
+        let pane = self.active_pane();
+        self.sequences.clear_pinned_rows(pane)
+    }
+
+    pub(super) fn is_row_pinned(&self, track: TrackId) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.is_row_pinned(pane, track)
+    }
+
+    pub(super) fn auto_key_mode(&self) -> Result<AutoKeyMode> {
+        let pane = self.active_pane();
+        self.sequences.auto_key_mode(pane)
+    }
+
+    pub(super) fn set_auto_key_mode(&mut self, mode: AutoKeyMode) -> Result<()> {
+        let pane = self.active_pane();
+        self.sequences.set_auto_key_mode(pane, mode)
+    }
+
+    pub(super) fn retime_pivot_mode(&self) -> Result<RetimePivotMode> {
+        let pane = self.active_pane();
+        self.sequences.retime_pivot_mode(pane)
+    }
+
+    pub(super) fn set_retime_pivot_mode(&mut self, mode: RetimePivotMode) -> Result<()> {
+        let pane = self.active_pane();
+        self.sequences.set_retime_pivot_mode(pane, mode)
+    }
+
+    pub(super) fn begin_time_extend(&mut self, side: TimeExtendSide, pivot: Tick) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.begin_time_extend(pane, side, pivot)
+    }
+
+    pub(super) fn update_time_extend(&mut self, delta_ticks: i64) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.update_time_extend(pane, delta_ticks)
+    }
+
+    pub(super) fn commit_time_extend(&mut self) -> Result<Option<ApplyReceipt>> {
+        let pane = self.active_pane();
+        self.sequences.commit_time_extend(pane)
+    }
+
+    pub(super) fn cancel_time_extend(&mut self) -> Result<bool> {
+        let pane = self.active_pane();
+        self.sequences.cancel_time_extend(pane)
     }
 
     pub(super) fn frame_all(&mut self) -> Result<bool> {

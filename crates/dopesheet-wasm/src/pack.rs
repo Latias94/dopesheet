@@ -55,6 +55,7 @@ impl SnapshotBuffers {
                 | (u32::from(row.has_modifiers) << 8)
                 | (u32::from(row.curve_pinned) << 9)
                 | (u32::from(row.ruler_pinned) << 10)
+                | (u32::from(row.row_pinned) << 11)
                 | (channel_role_code(row.channel_role) << 12);
             let (match_start, match_end) = row.name_match.unwrap_or((u32::MAX, u32::MAX));
             self.row_indices.push(row.row_index);
@@ -880,6 +881,20 @@ impl SnapshotBuffers {
             let [offset, len] = push_label(&mut self.ruler_labels, label.as_str());
             self.ruler_data.extend([lo, hi, tier, offset, len]);
         }
+        for tick in &snapshot.secondary_ruler_ticks {
+            self.secondary_ruler_ticks
+                .extend([tick.x_px, tick.line_strength, tick.label_alpha]);
+            let [lo, hi] = tick_words(tick.tick);
+            let tier = match tick.tier {
+                TickTier::Small => 0,
+                TickTier::Medium => 1,
+                TickTier::Big => 2,
+            };
+            format_grid_label(timebase, tick.label, &mut label);
+            let [offset, len] = push_label(&mut self.secondary_ruler_labels, label.as_str());
+            self.secondary_ruler_data
+                .extend([lo, hi, tier, offset, len]);
+        }
     }
 
     fn pack_overlay(
@@ -1439,6 +1454,17 @@ fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 11]) {
             kind_code = 13;
             aux = sculpt_mode_code(mode);
             floats[2] = factor as f32;
+        }
+        DragFeedbackKind::WorkRange { start, end } => {
+            kind_code = 14;
+            tick0 = start;
+            tick1 = end;
+        }
+        DragFeedbackKind::TimeExtend { pivot, side, delta } => {
+            kind_code = 15;
+            flags = u32::from(side == dopesheet::TimeExtendSide::Right);
+            tick0 = pivot;
+            tick1 = delta;
         }
         _ => {}
     }

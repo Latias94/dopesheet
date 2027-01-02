@@ -38,6 +38,29 @@ impl WasmStudio {
     pub fn scroll_tracks(&mut self, delta: f32) -> Result<bool, JsValue> {
         self.mutate(|studio| studio.workspace.scroll_tracks(delta).map_err(js_error))
     }
+
+    /// Toggles sticky top-row pinning for a track row. Returns `true` if now pinned.
+    pub fn toggle_pin_row(&mut self, track_idx: f64, track_gen: f64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let track = track_id(track_idx, track_gen)?;
+            studio.workspace.toggle_pin_row(track).map_err(js_error)
+        })
+    }
+
+    /// Clears all sticky top-row pins. Returns `true` if any row was unpinned.
+    pub fn clear_pinned_rows(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let had = !studio.workspace.session().pinned_rows.is_empty();
+            studio.workspace.clear_pinned_rows().map_err(js_error)?;
+            Ok(had)
+        })
+    }
+
+    /// Returns `true` when the given track is pinned in the sticky top band.
+    pub fn is_row_pinned(&self, track_idx: f64, track_gen: f64) -> Result<bool, JsValue> {
+        let track = track_id(track_idx, track_gen)?;
+        self.workspace.is_row_pinned(track).map_err(js_error)
+    }
 }
 
 impl WasmStudio {

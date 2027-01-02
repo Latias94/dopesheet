@@ -18,8 +18,8 @@ const ghostDash = [5, 4];
 const solid = [];
 const HOVER_NONE = 0xffffffff;
 
-// Single declarative Schema 5 buffer registry (exact IDs 0..=87, 88 buffers).
-const SCHEMA5_REGISTRY = [
+// Single declarative Schema 6 buffer registry (exact IDs 0..=90, 91 buffers).
+const SCHEMA6_REGISTRY = [
   [0, "rows", Float32Array],
   [1, "row_data", Uint32Array],
   [2, "track_names", Uint8Array],
@@ -108,12 +108,16 @@ const SCHEMA5_REGISTRY = [
   [85, "overlay_ranges", Float32Array],
   [86, "clip_warp_points", Float32Array],
   [87, "clip_warp_point_data", Uint32Array],
+  [88, "secondary_ruler_ticks", Float32Array],
+  [89, "secondary_ruler_data", Uint32Array],
+  [90, "secondary_ruler_labels", Uint8Array],
 ];
 
 const buffers = {};
 const bufferList = [];
 const trackColorMap = new Map();
 const rowDimMap = new Map();
+const pinnedTrackSet = new Set();
 const curveSegmentFlagsMap = new Map();
 
 let studio;
@@ -154,21 +158,109 @@ let inspectorRenderedTick = null;
 const REGION_NAMES = ["toolbar", "breadcrumb", "outliner", "canvas", "inspector"];
 let activeStudioRegion = "canvas";
 
-// Outliner filter chip & inline rename & M/S/L drag-paint state (P2-14 unified pointer owner)
+// Outliner filter chip & inline rename state
 let chipKindMask = 0;
 let chipModifiersOnly = false;
 let chipLockedFilter = -1; // -1=Any, 1=Locked, 0=Unlocked
-let outlinerPaint = null;
 let suppressOutlinerClick = false;
 let renameState = null; // { trackIdx, trackGen, stampToken }
 
-// Active live compound RGBA edit session & sculpt session
-let activeCompoundDrag = null; // { groupIdx, groupGen, values, pointerId, target }
-let sculptActive = false;
+// Unified single-owner panel drag controller governing ALL panel drags
+// (`compoundSlider`, `colorPicker`, `sculptSlider`, `timeBar`, `valueBar`, `flagPaint`).
+// Starting any new drag cleanly settles any prior drag, binds pointer capture + lifecycle
+// listeners uniformly, and intercepts `Escape` / `window.blur` without leaking to canvas.
+const ActivePanelDrag = (() => {
+  let current = null;
+  let boundTarget = null;
+  let boundListeners = null;
 
-// Active range bar drag pointers
-let timeBarPointer = null;
-let valueBarPointer = null;
+  function releaseCapture(drag) {
+    if (drag?.target && drag.pointerId !== null && drag.target.hasPointerCapture?.(drag.pointerId)) {
+      try { drag.target.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+    }
+  }
+
+  function unbindListeners() {
+    if (boundTarget && boundListeners) {
+      for (const [type, fn] of boundListeners) {
+        boundTarget.removeEventListener(type, fn);
+      }
+    }
+    boundTarget = null;
+    boundListeners = null;
+  }
+
+  function settle(mode) {
+    if (!current) return false;
+    const drag = current;
+    current = null;
+    unbindListeners();
+    releaseCapture(drag);
+    try {
+      if (mode === "commit") drag.onCommit?.();
+      else drag.onCancel?.();
+    } finally {
+      drag.onCleanup?.();
+    }
+    return true;
+  }
+
+  return {
+    get active() { return current; },
+    isActive() { return current !== null; },
+    isKind(kind) { return current?.kind === kind; },
+    matches(kind, target = null, pointerId = null) {
+      if (!current || current.kind !== kind) return false;
+      if (target !== null && current.target !== target) return false;
+      if (pointerId !== null && current.pointerId !== pointerId) return false;
+      return true;
+    },
+    settlePrior(mode = "auto") {
+      if (!current) return false;
+      const resolved = mode === "auto"
+        ? (current.kind === "colorPicker" ? "commit" : "cancel")
+        : mode;
+      return settle(resolved);
+    },
+    begin(descriptor, priorMode = "auto") {
+      if (current) this.settlePrior(priorMode);
+      current = descriptor;
+      const { target, pointerId } = descriptor;
+      if (target && pointerId !== null) {
+        try { target.setPointerCapture(pointerId); } catch { /* ignore */ }
+        const onPointerUp = (ev) => {
+          if (current !== descriptor || ev.pointerId !== pointerId) return;
+          ev.stopPropagation();
+          settle("commit");
+        };
+        const onCancelEvent = (ev) => {
+          if (current !== descriptor || (ev.pointerId !== undefined && ev.pointerId !== pointerId)) return;
+          settle("cancel");
+        };
+        boundTarget = target;
+        boundListeners = [
+          ["pointerup", onPointerUp],
+          ["pointercancel", onCancelEvent],
+          ["lostpointercapture", onCancelEvent],
+        ];
+        for (const [type, fn] of boundListeners) {
+          target.addEventListener(type, fn);
+        }
+      }
+      return descriptor;
+    },
+    commit() { return settle("commit"); },
+    cancel() { return settle("cancel"); },
+    handleEscape(event) {
+      if (!current) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      settle("cancel");
+      return true;
+    },
+  };
+})();
 
 function applyTheme(presetCode) {
   palette = JSON.parse(studio.palette_json(presetCode));
@@ -205,16 +297,16 @@ function applyTheme(presetCode) {
 }
 
 function prepareBuffers() {
-  if (studio.schema_version() !== 5) {
-    throw new Error(`Dopesheet Studio requires snapshot schema 5 (got ${studio.schema_version()}).`);
+  if (studio.schema_version() !== 6) {
+    throw new Error(`Dopesheet Studio requires snapshot schema 6 (got ${studio.schema_version()}).`);
   }
-  if (studio.buffer_count() !== 88 || SCHEMA5_REGISTRY.length !== 88) {
-    throw new Error(`Schema 5 requires exactly 88 buffers (got ${studio.buffer_count()}).`);
+  if (studio.buffer_count() !== 91 || SCHEMA6_REGISTRY.length !== 91) {
+    throw new Error(`Schema 6 requires exactly 91 buffers (got ${studio.buffer_count()}).`);
   }
-  for (const [id, expectedName, ArrayType] of SCHEMA5_REGISTRY) {
+  for (const [id, expectedName, ArrayType] of SCHEMA6_REGISTRY) {
     const actualName = studio.buffer_name(id);
     if (actualName !== expectedName || buffers[expectedName]) {
-      throw new Error(`Schema 5 registry mismatch at buffer ${id}: expected ${expectedName}, got ${actualName}`);
+      throw new Error(`Schema 6 registry mismatch at buffer ${id}: expected ${expectedName}, got ${actualName}`);
     }
     const entry = {
       data: new ArrayType(0),
@@ -316,6 +408,7 @@ function resolveSeriesColor(trackIdx, seriesKind) {
 function rebuildTrackColors() {
   trackColorMap.clear();
   rowDimMap.clear();
+  pinnedTrackSet.clear();
   if (!palette || !buffers.row_data) return;
   const { row_data: info } = buffers;
   for (let m = 0; m < info.length; m += info.stride) {
@@ -324,6 +417,7 @@ function rebuildTrackColors() {
     const flags = info.data[m + 4];
     trackColorMap.set(idx, resolveRowColor(idx, kind, flags));
     rowDimMap.set(idx, Boolean(flags & ((1 << 6) | (1 << 7))));
+    if (flags & (1 << 11)) pinnedTrackSet.add(idx);
   }
 }
 
@@ -374,18 +468,26 @@ function clipRect(x, y, w, h) {
   context.clip();
 }
 
-function drawRows(top, bottom) {
+function drawRowsPass(wantPinned) {
   const { rows, row_data: info, row_indices } = buffers;
-  context.save();
-  clipRect(0, top, width, bottom - top);
   for (let i = 0, m = 0; i < rows.length; i += rows.stride, m += info.stride) {
+    const flags = info.data[m + 4];
+    const isPinned = (flags & (1 << 11)) !== 0;
+    if (isPinned !== wantPinned) continue;
     const y = rows.data[i];
     const h = rows.data[i + 1];
     const kind = info.data[m + 3];
-    const flags = info.data[m + 4];
     const r = i / rows.stride;
-    context.fillStyle = kind === 0 ? palette.group_row : row_indices.data[r] % 2 ? palette.alternate_row : palette.row;
+    context.fillStyle = isPinned
+      ? palette.group_row
+      : kind === 0 ? palette.group_row : row_indices.data[r] % 2 ? palette.alternate_row : palette.row;
     context.fillRect(0, y, width, h);
+    if (isPinned) {
+      context.globalAlpha = 0.08;
+      context.fillStyle = palette.selection;
+      context.fillRect(0, y, width, h);
+      context.globalAlpha = 1;
+    }
     if (flags & ((1 << 6) | (1 << 7))) {
       context.globalAlpha = 0.28;
       context.fillStyle = palette.canvas;
@@ -397,7 +499,22 @@ function drawRows(top, bottom) {
     context.fillRect(0, y + h - 1, width, 1);
     context.globalAlpha = 1;
   }
-  context.restore();
+}
+
+function drawRows(top, bottom, pinnedH = 0) {
+  const scrollTop = Math.min(bottom, top + Math.max(0, pinnedH));
+  if (bottom > scrollTop) {
+    context.save();
+    clipRect(0, scrollTop, width, bottom - scrollTop);
+    drawRowsPass(false);
+    context.restore();
+  }
+  if (scrollTop > top) {
+    context.save();
+    clipRect(0, top, width, scrollTop - top);
+    drawRowsPass(true);
+    context.restore();
+  }
 }
 
 function drawRulerMarkers(rulerHeight) {
@@ -435,10 +552,14 @@ function drawRulerMarkers(rulerHeight) {
   context.restore();
 }
 
-function drawRuler(top) {
-  const { ruler_ticks: ticks, ruler_data: info, ruler_labels: labels } = buffers;
+function drawRuler(primaryTop, secondaryHeight = 0) {
+  const {
+    ruler_ticks: ticks, ruler_data: info, ruler_labels: labels,
+    secondary_ruler_ticks: secTicks, secondary_ruler_data: secInfo, secondary_ruler_labels: secLabels,
+  } = buffers;
+  const effTop = primaryTop + secondaryHeight;
   context.fillStyle = palette.header;
-  context.fillRect(0, 0, width, top);
+  context.fillRect(0, 0, width, primaryTop);
   context.font = `10.5px ${mono}`;
   context.textBaseline = "middle";
   context.lineWidth = 1;
@@ -450,25 +571,64 @@ function drawRuler(top) {
     const alpha = ticks.data[i + 2];
     context.globalAlpha = strength * (tier === 2 ? 0.42 : tier === 1 ? 0.22 : 0.12);
     context.strokeStyle = tier === 2 ? palette.grid : palette.grid_minor;
-    strokeLine(x, top, x, height);
+    strokeLine(x, effTop, x, height);
     context.globalAlpha = strength;
     context.strokeStyle = tier === 2 ? palette.grid : palette.grid_minor;
-    strokeLine(x, top - (tier === 2 ? 10 : tier === 1 ? 7 : 4), x, top);
+    strokeLine(x, primaryTop - (tier === 2 ? 10 : tier === 1 ? 7 : 4), x, primaryTop);
     if (alpha > 0.15 && info.data[m + 4] && x + 4 >= labelRight) {
       const text = label(labels, info.data[m + 3], info.data[m + 4]);
       const textWidth = context.measureText(text).width;
       if (x + 4 + textWidth <= width) {
         context.globalAlpha = alpha;
         context.fillStyle = tier === 2 ? palette.text : palette.muted_text;
-        context.fillText(text, x + 4, top - 11);
+        context.fillText(text, x + 4, primaryTop - 11);
         labelRight = x + 4 + textWidth + 8;
       }
     }
   }
   context.globalAlpha = 1;
-  drawRulerMarkers(top);
+  drawRulerMarkers(primaryTop);
   context.fillStyle = palette.border;
-  context.fillRect(0, top - 1, width, 1);
+  context.fillRect(0, primaryTop - 1, width, 1);
+
+  // Dual-ruler secondary strip (Schema 6 buffers 88..=90)
+  if (secondaryHeight > 0) {
+    context.save();
+    clipRect(0, primaryTop, width, secondaryHeight);
+    context.fillStyle = palette.row;
+    context.fillRect(0, primaryTop, width, secondaryHeight);
+    context.fillStyle = palette.header;
+    context.globalAlpha = 0.55;
+    context.fillRect(0, primaryTop, width, secondaryHeight);
+    context.globalAlpha = 1;
+    context.font = `9.5px ${mono}`;
+    context.textBaseline = "middle";
+    context.lineWidth = 1;
+    let secLabelRight = 0;
+    for (let i = 0, m = 0; i < secTicks.length; i += secTicks.stride, m += secInfo.stride) {
+      const x = Math.floor(secTicks.data[i]) + 0.5;
+      const tier = secInfo.data[m + 2];
+      const strength = secTicks.data[i + 1];
+      const alpha = secTicks.data[i + 2];
+      context.globalAlpha = strength * 0.85;
+      context.strokeStyle = tier === 2 ? palette.grid : palette.grid_minor;
+      strokeLine(x, effTop - (tier === 2 ? 7 : tier === 1 ? 5 : 3), x, effTop);
+      if (alpha > 0.15 && secInfo.data[m + 4] && x + 4 >= secLabelRight) {
+        const text = label(secLabels, secInfo.data[m + 3], secInfo.data[m + 4]);
+        const textWidth = context.measureText(text).width;
+        if (x + 4 + textWidth <= width) {
+          context.globalAlpha = alpha * 0.92;
+          context.fillStyle = tier === 2 ? palette.muted_text : palette.muted_text;
+          context.fillText(text, x + 4, primaryTop + secondaryHeight * 0.48);
+          secLabelRight = x + 4 + textWidth + 8;
+        }
+      }
+    }
+    context.globalAlpha = 1;
+    context.fillStyle = palette.border;
+    context.fillRect(0, effTop - 1, width, 1);
+    context.restore();
+  }
 }
 
 function drawKey(x, y, size, interpolation, color, flags, alpha = 1) {
@@ -514,10 +674,15 @@ function drawKey(x, y, size, interpolation, color, flags, alpha = 1) {
   context.globalAlpha = prevAlpha;
 }
 
-function drawColorStrips() {
-  const { color_strips: strips, color_strip_data: sdata, color_stops: stops } = buffers;
+function drawColorStrips(wantPinned = null) {
+  const { color_strips: strips, color_strip_data: sdata, color_stops: stops, row_data: rowInfo } = buffers;
   if (!strips.length) return;
   for (let i = 0, m = 0; i < strips.length; i += strips.stride, m += sdata.stride) {
+    if (wantPinned !== null) {
+      const rowIdx = sdata.data[m + 2];
+      const rm = rowIdx * rowInfo.stride;
+      if (rm < rowInfo.length && Boolean(rowInfo.data[rm + 4] & (1 << 11)) !== wantPinned) continue;
+    }
     const x0 = strips.data[i];
     const x1 = strips.data[i + 1];
     const y = strips.data[i + 2] + 4;
@@ -556,20 +721,21 @@ function drawColorStrips() {
   }
 }
 
-function drawDiscreteBands() {
+function drawDiscreteBands(wantPinned = null) {
   const { discrete_bands: bands, discrete_band_data: bdata, discrete_labels: labels } = buffers;
   if (!bands.length) return;
   context.save();
   context.font = `600 10.5px ${sans}`;
   context.textBaseline = "middle";
   for (let i = 0, m = 0; i < bands.length; i += bands.stride, m += bdata.stride) {
+    const trackIdx = bdata.data[m];
+    if (wantPinned !== null && pinnedTrackSet.has(trackIdx) !== wantPinned) continue;
     const x0 = bands.data[i];
     const x1 = bands.data[i + 1];
     const y = bands.data[i + 2] + 4;
     const h = Math.max(4, bands.data[i + 3] - 8);
     const span = x1 - x0;
     if (span <= 0.5) continue;
-    const trackIdx = bdata.data[m];
     const dimmed = isTrackDimmed(trackIdx);
     const color = resolveDiscreteColor(bdata.data[m + 6]);
     const text = label(labels, bdata.data[m + 9], bdata.data[m + 10]);
@@ -598,11 +764,12 @@ function drawDiscreteBands() {
   context.restore();
 }
 
-function drawClipWarpPoints() {
+function drawClipWarpPoints(wantPinned = null) {
   const { clip_warp_points: pts, clip_warp_point_data: pdata, clips, clip_data: cdata } = buffers;
   if (!pts.length) return;
   const clipBounds = new Map();
   for (let i = 0, m = 0; i < clips.length; i += clips.stride, m += cdata.stride) {
+    if (wantPinned !== null && pinnedTrackSet.has(cdata.data[m]) !== wantPinned) continue;
     clipBounds.set(`${cdata.data[m + 2]}:${cdata.data[m + 3]}`, {
       y: clips.data[i + 2] + 6,
       h: Math.max(4, clips.data[i + 3] - 12),
@@ -649,11 +816,12 @@ function drawClipWarpPoints() {
   context.restore();
 }
 
-function drawHoldSpans() {
+function drawHoldSpans(wantPinned = null) {
   const { hold_spans: holds, hold_span_data: data } = buffers;
   if (!holds.length) return;
   context.lineWidth = 2;
   for (let i = 0, m = 0; i < holds.length; i += holds.stride, m += data.stride) {
+    if (wantPinned !== null && pinnedTrackSet.has(data.data[m]) !== wantPinned) continue;
     const x0 = holds.data[i];
     const x1 = holds.data[i + 1];
     const y = holds.data[i + 2];
@@ -669,15 +837,15 @@ function drawHoldSpans() {
   context.globalAlpha = 1;
 }
 
-function drawSheet(top, bottom) {
-  const { density_spans: density, summary_keys: summaries, summary_data: summaryInfo, keys_xy: keys, key_ids: ids } = buffers;
-  context.save();
-  clipRect(0, top, width, bottom - top);
-  drawColorStrips();
-  drawDiscreteBands();
-  drawHoldSpans();
+function drawSheetPass(wantPinned) {
+  const { density_spans: density, density_data: densityInfo, summary_keys: summaries, summary_data: summaryInfo, keys_xy: keys, key_ids: ids } = buffers;
+  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackSet.has(trackIdx) === wantPinned;
+  drawColorStrips(wantPinned);
+  drawDiscreteBands(wantPinned);
+  drawHoldSpans(wantPinned);
   context.fillStyle = palette.loop_active;
-  for (let i = 0; i < density.length; i += density.stride) {
+  for (let i = 0, m = 0; i < density.length; i += density.stride, m += densityInfo.stride) {
+    if (!matchTrack(densityInfo.data[m])) continue;
     const x0 = density.data[i];
     const x1 = density.data[i + 1];
     const y = density.data[i + 2];
@@ -688,6 +856,7 @@ function drawSheet(top, bottom) {
   }
   context.globalAlpha = 1;
   for (let i = 0, m = 0; i < summaries.length; i += summaries.stride, m += summaryInfo.stride) {
+    if (!matchTrack(summaryInfo.data[m])) continue;
     const collapsed = (summaryInfo.data[m + 5] & 1) !== 0;
     const x = summaries.data[i];
     const y = summaries.data[i + 1];
@@ -695,14 +864,51 @@ function drawSheet(top, bottom) {
   }
   for (let i = 0, m = 0; i < keys.length; i += keys.stride, m += ids.stride) {
     const trackIdx = ids.data[m];
+    if (!matchTrack(trackIdx)) continue;
     const flags = ids.data[m + 7];
     const alpha = isTrackDimmed(trackIdx) ? 0.35 : 1;
     drawKey(keys.data[i], keys.data[i + 1], 5.0, ids.data[m + 6], trackColor(trackIdx), flags, alpha);
   }
-  drawClips();
-  drawClipWarpPoints();
-  drawMarkers();
+  drawClips(wantPinned);
+  drawClipWarpPoints(wantPinned);
+  drawMarkers(wantPinned);
+}
+
+function drawStickyPinnedDivider(y) {
+  context.save();
+  const grad = context.createLinearGradient(0, y, 0, y + 6);
+  grad.addColorStop(0, "rgba(0, 0, 0, 0.34)");
+  grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+  context.fillStyle = grad;
+  context.fillRect(0, y, width, 6);
+  context.fillStyle = palette.selection;
+  context.globalAlpha = 0.65;
+  context.fillRect(0, y - 1, width, 1.5);
   context.restore();
+}
+
+function drawSheet(top, bottom, pinnedH = 0) {
+  const scrollTop = Math.min(bottom, top + Math.max(0, pinnedH));
+  if (pinnedH <= 0) {
+    context.save();
+    clipRect(0, top, width, bottom - top);
+    drawSheetPass(null);
+    context.restore();
+    return;
+  }
+  if (bottom > scrollTop) {
+    context.save();
+    clipRect(0, scrollTop, width, bottom - scrollTop);
+    drawSheetPass(false);
+    context.restore();
+  }
+  if (scrollTop > top) {
+    context.save();
+    clipRect(0, top, width, scrollTop - top);
+    drawSheetPass(true);
+    context.restore();
+    drawStickyPinnedDivider(scrollTop);
+  }
 }
 
 function q64(data, i) {
@@ -751,20 +957,21 @@ function drawFadeWedge(x0, x1, y, h, isOut, curveKind, exponent) {
   context.globalAlpha = 1;
 }
 
-function drawClips() {
+function drawClips(wantPinned = null) {
   const {
     clips, clip_data: info, clip_labels: labels,
     clip_fades: fadesBuf, clip_fade_data: fadeFlagsBuf,
     media_segments: media, media_segment_data: mediaInfo,
   } = buffers;
   for (let idx = 0, i = 0, m = 0; i < clips.length; idx++, i += clips.stride, m += info.stride) {
+    const trackIdx = info.data[m];
+    if (wantPinned !== null && pinnedTrackSet.has(trackIdx) !== wantPinned) continue;
     const x0 = clips.data[i];
     const x1 = clips.data[i + 1];
     const y = clips.data[i + 2] + 3;
     const h = clips.data[i + 3] - 6;
     const span = x1 - x0;
     if (span < 1 || h <= 0) continue;
-    const trackIdx = info.data[m];
     const clip = info.data[m + 2];
     const accent = palette.curve_colors[(clip + 1) % palette.curve_colors.length];
     const dimmed = isTrackDimmed(trackIdx);
@@ -858,6 +1065,7 @@ function drawClips() {
 
   const { crossfades: fades, crossfade_data: fadeInfo } = buffers;
   for (let i = 0, m = 0; i < fades.length; i += fades.stride, m += fadeInfo.stride) {
+    if (wantPinned !== null && pinnedTrackSet.has(fadeInfo.data[m]) !== wantPinned) continue;
     const x0 = fades.data[i];
     const x1 = fades.data[i + 1];
     const y = fades.data[i + 2] + 3;
@@ -899,13 +1107,14 @@ function drawFadeHandle(x, y, highlighted) {
   context.stroke();
 }
 
-function drawMarkers() {
+function drawMarkers(wantPinned = null) {
   const { markers, marker_data: info, marker_labels: labels, rows, row_data: rowInfo } = buffers;
   const rowOffsets = new Map();
   for (let i = 0, r = 0; i < rows.length; i += rows.stride, r += rowInfo.stride) {
     rowOffsets.set(rowInfo.data[r], i);
   }
   for (let i = 0, m = 0; i < markers.length; i += markers.stride, m += info.stride) {
+    if (wantPinned !== null && pinnedTrackSet.has(info.data[m]) !== wantPinned) continue;
     const row = rowOffsets.get(info.data[m]);
     if (row === undefined) continue;
     const rowTop = rows.data[row];
@@ -1270,61 +1479,69 @@ function highlightRecords(selected, hoverSlot, draw) {
   if (hovered >= 0) draw(hovered, 2);
 }
 
-function drawInteraction(top) {
-  const bottom = studio.dopesheet_bottom_px();
-  const graph = studio.graph_top_px();
-  if (bottom !== undefined) {
-    context.save();
-    clipRect(0, top, width, bottom - top);
-    const {
-      rows, keys_xy: keys, key_ids: ids, summary_keys: summaries, summary_selections: selected,
-      clips, clip_fades: fadesBuf, clip_fade_data: fadeFlagsBuf, markers, hover_target: hover,
-    } = buffers;
-    highlightRecords(buffers.selected_rows, 0, (index, flags) => {
-      const i = index * rows.stride;
-      context.fillStyle = flags & 1 ? palette.selection_fill : palette.hover_row;
-      context.globalAlpha = flags & 1 ? 1 : 0.45;
-      context.fillRect(0, rows.data[i], width, rows.data[i + 1]);
-      context.globalAlpha = 1;
-    });
-    for (let i = 0; i < selected.length; i += selected.stride) {
-      const idx = selected.data[i];
-      const j = idx * summaries.stride;
-      const selBits = selected.data[i + 1];
-      if (selBits & 1) {
-        drawKey(summaries.data[j], summaries.data[j + 1], 4.4, 1, palette.selection, 1);
-      } else if (selBits & 2) {
-        const sx = summaries.data[j];
-        const sy = summaries.data[j + 1];
-        context.save();
-        context.strokeStyle = palette.selection;
-        context.lineWidth = 1.6;
-        context.beginPath();
-        context.moveTo(sx, sy - 4.8);
-        context.lineTo(sx + 4.8, sy);
-        context.lineTo(sx, sy + 4.8);
-        context.lineTo(sx - 4.8, sy);
-        context.closePath();
-        context.stroke();
-        context.restore();
-      }
-    }
-    highlightRecords(buffers.selected_dopesheet_keys, 1, (index, flags) => {
-      const i = index * keys.stride;
-      const m = index * ids.stride;
-      drawKey(keys.data[i], keys.data[i + 1], 6.4, ids.data[m + 6], trackColor(ids.data[m]), flags | ids.data[m + 7]);
-    });
-    context.lineWidth = 1.6;
-    highlightRecords(buffers.selected_clips, 4, (index, flags) => {
-      const i = index * clips.stride;
-      const p = clips.data;
-      context.strokeStyle = flags & 2 && !(flags & 1) ? palette.hover_accent : palette.selection;
+function drawDopesheetInteractionPass(wantPinned) {
+  const {
+    rows, row_data: rowInfo, keys_xy: keys, key_ids: ids, summary_keys: summaries, summary_data: summaryInfo,
+    summary_selections: selected, clips, clip_data: clipInfo, clip_fades: fadesBuf, clip_fade_data: fadeFlagsBuf,
+    markers, marker_data: markerInfo, hover_target: hover,
+  } = buffers;
+  const matchRow = (rowIdx) => {
+    if (wantPinned === null) return true;
+    const rm = rowIdx * rowInfo.stride;
+    return rm < rowInfo.length && Boolean(rowInfo.data[rm + 4] & (1 << 11)) === wantPinned;
+  };
+  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackSet.has(trackIdx) === wantPinned;
+
+  highlightRecords(buffers.selected_rows, 0, (index, flags) => {
+    if (!matchRow(index)) return;
+    const i = index * rows.stride;
+    context.fillStyle = flags & 1 ? palette.selection_fill : palette.hover_row;
+    context.globalAlpha = flags & 1 ? 1 : 0.45;
+    context.fillRect(0, rows.data[i], width, rows.data[i + 1]);
+    context.globalAlpha = 1;
+  });
+  for (let i = 0; i < selected.length; i += selected.stride) {
+    const idx = selected.data[i];
+    if (!matchTrack(summaryInfo.data[idx * summaryInfo.stride])) continue;
+    const j = idx * summaries.stride;
+    const selBits = selected.data[i + 1];
+    if (selBits & 1) {
+      drawKey(summaries.data[j], summaries.data[j + 1], 4.4, 1, palette.selection, 1);
+    } else if (selBits & 2) {
+      const sx = summaries.data[j];
+      const sy = summaries.data[j + 1];
+      context.save();
+      context.strokeStyle = palette.selection;
+      context.lineWidth = 1.6;
       context.beginPath();
-      context.roundRect(p[i], p[i + 2] + 3, p[i + 1] - p[i], p[i + 3] - 6, 4);
+      context.moveTo(sx, sy - 4.8);
+      context.lineTo(sx + 4.8, sy);
+      context.lineTo(sx, sy + 4.8);
+      context.lineTo(sx - 4.8, sy);
+      context.closePath();
       context.stroke();
-    });
-    if (hover.length >= 13 && hover.data[0] === 7 && hover.data[10] !== HOVER_NONE) {
-      const clipIdx = hover.data[10];
+      context.restore();
+    }
+  }
+  highlightRecords(buffers.selected_dopesheet_keys, 1, (index, flags) => {
+    const i = index * keys.stride;
+    const m = index * ids.stride;
+    if (!matchTrack(ids.data[m])) return;
+    drawKey(keys.data[i], keys.data[i + 1], 6.4, ids.data[m + 6], trackColor(ids.data[m]), flags | ids.data[m + 7]);
+  });
+  context.lineWidth = 1.6;
+  highlightRecords(buffers.selected_clips, 4, (index, flags) => {
+    if (!matchTrack(clipInfo.data[index * clipInfo.stride])) return;
+    const i = index * clips.stride;
+    const p = clips.data;
+    context.strokeStyle = flags & 2 && !(flags & 1) ? palette.hover_accent : palette.selection;
+    context.beginPath();
+    context.roundRect(p[i], p[i + 2] + 3, p[i + 1] - p[i], p[i + 3] - 6, 4);
+    context.stroke();
+  });
+  if (hover.length >= 13 && hover.data[0] === 7 && hover.data[10] !== HOVER_NONE) {
+    const clipIdx = hover.data[10];
+    if (matchTrack(clipInfo.data[clipIdx * clipInfo.stride])) {
       const outgoing = hover.data[5] === 1;
       const ci = clipIdx * clips.stride;
       const fi = clipIdx * fadesBuf.stride;
@@ -1335,33 +1552,62 @@ function drawInteraction(top) {
         drawFadeHandle(hx, clips.data[ci + 2] + 6, true);
       }
     }
-    highlightRecords(buffers.selected_markers, 5, (index, flags) => {
-      const i = index * markers.stride;
-      const p = markers.data;
-      const row = buffers.marker_data.data[index * buffers.marker_data.stride];
-      context.strokeStyle = flags & 2 && !(flags & 1) ? palette.hover_accent : palette.selection;
-      for (let j = 0; j < rows.length; j += rows.stride) {
-        if (buffers.row_data.data[j / rows.stride * buffers.row_data.stride] !== row) continue;
-        const y = rows.data[j] + rows.data[j + 1] / 2;
-        context.strokeRect(p[i] - 5, y - 9, p[i + 1] - p[i] + 10, 18);
-        break;
-      }
-    });
-    // Schema 5 MarkerEdge trim grip highlight (hover_target kind 10)
-    if (hover.length >= 13 && hover.data[0] === 10 && hover.data[11] !== HOVER_NONE) {
-      const mIdx = hover.data[11];
+  }
+  highlightRecords(buffers.selected_markers, 5, (index, flags) => {
+    const i = index * markers.stride;
+    const p = markers.data;
+    const row = markerInfo.data[index * markerInfo.stride];
+    if (!matchTrack(row)) return;
+    context.strokeStyle = flags & 2 && !(flags & 1) ? palette.hover_accent : palette.selection;
+    for (let j = 0; j < rows.length; j += rows.stride) {
+      if (rowInfo.data[j / rows.stride * rowInfo.stride] !== row) continue;
+      const y = rows.data[j] + rows.data[j + 1] / 2;
+      context.strokeRect(p[i] - 5, y - 9, p[i + 1] - p[i] + 10, 18);
+      break;
+    }
+  });
+  // MarkerEdge trim grip highlight (hover_target kind 10)
+  if (hover.length >= 13 && hover.data[0] === 10 && hover.data[11] !== HOVER_NONE) {
+    const mIdx = hover.data[11];
+    const rowTrack = markerInfo.data[mIdx * markerInfo.stride];
+    if (matchTrack(rowTrack)) {
       const isEnd = hover.data[5] === 1;
       const mx = markers.data[mIdx * markers.stride + (isEnd ? 1 : 0)];
-      const rowTrack = buffers.marker_data.data[mIdx * buffers.marker_data.stride];
       for (let j = 0; j < rows.length; j += rows.stride) {
-        if (buffers.row_data.data[j / rows.stride * buffers.row_data.stride] !== rowTrack) continue;
+        if (rowInfo.data[j / rows.stride * rowInfo.stride] !== rowTrack) continue;
         const cy = rows.data[j] + rows.data[j + 1] / 2;
         context.fillStyle = palette.hover_accent;
         context.fillRect(mx - 2, cy - 9, 4, 18);
         break;
       }
     }
-    context.restore();
+  }
+}
+
+function drawInteraction(top, pinnedH = 0) {
+  const bottom = studio.dopesheet_bottom_px();
+  const graph = studio.graph_top_px();
+  if (bottom !== undefined) {
+    const scrollTop = Math.min(bottom, top + Math.max(0, pinnedH));
+    if (pinnedH <= 0) {
+      context.save();
+      clipRect(0, top, width, bottom - top);
+      drawDopesheetInteractionPass(null);
+      context.restore();
+    } else {
+      if (bottom > scrollTop) {
+        context.save();
+        clipRect(0, scrollTop, width, bottom - scrollTop);
+        drawDopesheetInteractionPass(false);
+        context.restore();
+      }
+      if (scrollTop > top) {
+        context.save();
+        clipRect(0, top, width, scrollTop - top);
+        drawDopesheetInteractionPass(true);
+        context.restore();
+      }
+    }
   }
   if (graph !== undefined) {
     context.save();
@@ -1413,26 +1659,45 @@ function drawCagePane(data, offset, paneTop, paneBottom) {
   context.restore();
 }
 
-function drawLoopRibbon() {
+function drawLoopRibbon(primaryTop) {
   const { loop_selection: loopSel, work_range: work, hover_target: hover } = buffers;
-  const top = studio.ruler_height_px();
+  const hoverKind = hover.length >= 13 ? hover.data[0] : 0;
+
+  // Interactive WorkRange bar & draggable handles (hover codes 13 = WorkRangeEdge, 14 = WorkRangeBody)
   if (work.length >= 2) {
-    const wx0 = Math.max(0, work.data[0]);
-    const wx1 = Math.min(width, work.data[1]);
+    const rawLeft = work.data[0];
+    const rawRight = work.data[1];
+    const wx0 = Math.max(0, rawLeft);
+    const wx1 = Math.min(width, rawRight);
     if (wx1 > wx0) {
+      const workBodyHot = hoverKind === 14;
+      const workLeftHot = hoverKind === 13 && hover.data[5] === 0;
+      const workRightHot = hoverKind === 13 && hover.data[5] === 1;
       context.save();
       context.fillStyle = palette.work_range;
-      context.fillRect(wx0, 0, wx1 - wx0, top);
+      context.fillRect(wx0, 0, wx1 - wx0, primaryTop);
+      // Top interactive WorkRange ribbon bar
+      context.fillStyle = workBodyHot ? palette.hover_accent : palette.selection;
+      context.globalAlpha = workBodyHot ? 0.34 : 0.18;
+      context.fillRect(wx0, 0, wx1 - wx0, 8);
+      context.globalAlpha = workBodyHot ? 0.95 : 0.6;
+      context.fillRect(wx0, 6, wx1 - wx0, 2);
+      for (const [x, hot] of [[rawLeft, workLeftHot], [rawRight, workRightHot]]) {
+        if (x < -4 || x > width + 4) continue;
+        context.globalAlpha = hot ? 1 : 0.85;
+        context.fillStyle = hot ? palette.hover_accent : palette.selection;
+        context.fillRect(x - 2.5, 0, 5, 8);
+      }
       context.restore();
     }
   }
+
   if (loopSel.length < 3) return;
   const left = loopSel.data[0];
   const right = loopSel.data[1];
   const enabled = loopSel.data[2] >= 0.5;
   const span = right - left;
   if (span <= 0) return;
-  const hoverKind = hover.length >= 13 ? hover.data[0] : 0;
   const bodyHot = hoverKind === 9;
   const leftHot = hoverKind === 8 && hover.data[5] === 0;
   const rightHot = hoverKind === 8 && hover.data[5] === 1;
@@ -1632,6 +1897,12 @@ function formatDragFeedback() {
       text = `Sculpt ${sculptNames[aux] ?? ""} ${(v0 * 100).toFixed(0)}%`;
       break;
     }
+    case 14:
+      text = `Work ${formatTickSeconds(t0)} – ${formatTickSeconds(t1)}`;
+      break;
+    case 15:
+      text = `Time Extend (${flags & 1 ? "Right" : "Left"}) Δt ${formatTickSeconds(t1, true)} @ ${formatTickSeconds(t0)}`;
+      break;
     default:
       return null;
   }
@@ -1663,7 +1934,7 @@ function drawDragFeedbackPill() {
   context.restore();
 }
 
-function drawOverlays(rulerHeight) {
+function drawOverlays(primaryTop, effTop) {
   const {
     marquee_rect: marquee, snap_guides: guides, value_snap_guide: vguide,
     retime_cage: cage, hover_time: hoverTime,
@@ -1671,10 +1942,10 @@ function drawOverlays(rulerHeight) {
   const sheetBottom = studio.dopesheet_bottom_px();
   const graphTop = studio.graph_top_px();
 
-  drawOverlayRanges(rulerHeight);
-  drawLoopRibbon();
+  drawOverlayRanges(effTop);
+  drawLoopRibbon(primaryTop);
   drawGhostCurves(graphTop);
-  drawRippleGhosts(rulerHeight, sheetBottom);
+  drawRippleGhosts(effTop, sheetBottom);
 
   if (hoverTime.length >= 1) {
     const hx = Math.floor(hoverTime.data[0]) + 0.5;
@@ -1683,18 +1954,18 @@ function drawOverlays(rulerHeight) {
       context.strokeStyle = palette.muted_text;
       context.globalAlpha = 0.34;
       context.lineWidth = 1;
-      strokeLine(hx, rulerHeight, hx, height);
+      strokeLine(hx, effTop, hx, height);
       context.globalAlpha = 0.7;
-      strokeLine(hx, rulerHeight - 6, hx, rulerHeight);
+      strokeLine(hx, primaryTop - 6, hx, effTop);
       context.restore();
     }
   }
 
   drawRazorGuide();
-  drawGhostKeys(rulerHeight, sheetBottom, graphTop);
+  drawGhostKeys(effTop, sheetBottom, graphTop);
 
   if (cage.length) {
-    drawCagePane(cage.data, 6, rulerHeight, sheetBottom);
+    drawCagePane(cage.data, 6, effTop, sheetBottom);
     drawCagePane(cage.data, 3, graphTop, height);
   }
   if (marquee.length) {
@@ -1709,7 +1980,7 @@ function drawOverlays(rulerHeight) {
     context.strokeStyle = palette.snap;
     context.lineWidth = 1;
     context.setLineDash(guideDash);
-    for (let i = 0; i < guides.length; i++) strokeLine(guides.data[i], rulerHeight, guides.data[i], height);
+    for (let i = 0; i < guides.length; i++) strokeLine(guides.data[i], effTop, guides.data[i], height);
     context.setLineDash(solid);
   }
   if (vguide.length >= 3 && graphTop !== undefined) {
@@ -1739,14 +2010,14 @@ function drawOverlays(rulerHeight) {
   if (x >= 0 && x <= width) {
     context.strokeStyle = palette.playhead;
     context.lineWidth = 1.25;
-    strokeLine(Math.floor(x) + 0.5, rulerHeight - 8, Math.floor(x) + 0.5, height);
+    strokeLine(Math.floor(x) + 0.5, primaryTop - 8, Math.floor(x) + 0.5, height);
     context.fillStyle = palette.playhead;
     context.beginPath();
-    context.moveTo(x - 5.5, rulerHeight - 13);
-    context.lineTo(x + 5.5, rulerHeight - 13);
-    context.lineTo(x + 5.5, rulerHeight - 7);
-    context.lineTo(x, rulerHeight - 1);
-    context.lineTo(x - 5.5, rulerHeight - 7);
+    context.moveTo(x - 5.5, primaryTop - 13);
+    context.lineTo(x + 5.5, primaryTop - 13);
+    context.lineTo(x + 5.5, primaryTop - 7);
+    context.lineTo(x, primaryTop - 1);
+    context.lineTo(x - 5.5, primaryTop - 7);
     context.closePath();
     context.fill();
   }
@@ -1755,15 +2026,18 @@ function drawOverlays(rulerHeight) {
 }
 
 function drawStatic() {
-  const rulerHeight = studio.ruler_height_px();
+  const primaryTop = studio.ruler_height_px();
+  const secondaryH = studio.secondary_ruler_height_px();
+  const effTop = primaryTop + secondaryH;
+  const pinnedH = studio.pinned_rows_height_px();
   const sheetBottom = studio.dopesheet_bottom_px();
   const graphTop = studio.graph_top_px();
   context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
   context.fillStyle = palette.canvas;
   context.fillRect(0, 0, width, height);
-  if (sheetBottom !== undefined) drawRows(rulerHeight, sheetBottom);
-  drawRuler(rulerHeight);
-  if (sheetBottom !== undefined) drawSheet(rulerHeight, sheetBottom);
+  if (sheetBottom !== undefined) drawRows(effTop, sheetBottom, pinnedH);
+  drawRuler(primaryTop, secondaryH);
+  if (sheetBottom !== undefined) drawSheet(effTop, sheetBottom, pinnedH);
   if (graphTop !== undefined) drawGraph(graphTop);
   staticContext.drawImage(canvas, 0, 0);
 }
@@ -1826,9 +2100,9 @@ function renderSnapshot() {
       context.drawImage(interactionChanged ? staticCanvas : interactionCanvas, 0, 0);
       context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
     }
-    if (interactionChanged) drawInteraction(studio.ruler_height_px());
+    if (interactionChanged) drawInteraction(studio.effective_ruler_height_px(), stats.pinned_rows_height_px);
     if (interactionChanged || overlayDirty || playhead !== lastPlayheadRev) {
-      drawOverlays(studio.ruler_height_px());
+      drawOverlays(studio.ruler_height_px(), studio.effective_ruler_height_px());
     }
     if (staticChanged || fresh) updateRangeBars();
     lastInteractionRev = interaction;
@@ -1838,7 +2112,7 @@ function renderSnapshot() {
     const seekChanged = lastSeekRev !== undefined && seekRev !== lastSeekRev;
     const fallbackNeedsRefresh = inspectorUsesFallbackTick && (seekChanged || pausedJustNow);
     lastSeekRev = seekRev;
-    updateToolbar(stats, fresh || dirty);
+    updateToolbar(stats, fresh || dirty || staticChanged);
     const panelsSig = `${instance}:${content}:${selection}:${stats.can_undo}:${stats.can_redo}`;
     if (fresh || panelsSig !== lastPanelsSignature || fallbackNeedsRefresh) {
       lastPanelsSignature = panelsSig;
@@ -1882,6 +2156,12 @@ function makeTrackRow() {
   mod.textContent = "fx";
   mod.title = "Active curve modifiers";
   mod.hidden = true;
+  const rowPin = document.createElement("button");
+  rowPin.type = "button";
+  rowPin.className = "row-pin-btn";
+  rowPin.textContent = "⊤";
+  rowPin.title = "Pin track row to top";
+  rowPin.setAttribute("aria-pressed", "false");
   const pin = document.createElement("button");
   pin.type = "button";
   pin.className = "pin-btn";
@@ -1899,7 +2179,7 @@ function makeTrackRow() {
     btn.setAttribute("aria-pressed", "false");
     flags.append(btn);
   }
-  row.append(accent, chevron, icon, name, mod, pin, flags);
+  row.append(accent, chevron, icon, name, mod, rowPin, pin, flags);
   tracks.append(row);
   return row;
 }
@@ -1923,10 +2203,16 @@ function renderHighlightedName(container, nameBytes, matchStart, matchEnd) {
 
 function updateTracks(count) {
   const { rows, row_data: info, track_names: names } = buffers;
-  const top = studio.ruler_height_px();
+  const top = studio.effective_ruler_height_px();
+  const pinnedH = studio.pinned_rows_height_px();
   const bottom = studio.dopesheet_bottom_px() ?? height;
   tracks.style.maxHeight = `${Math.max(120, bottom - top)}px`;
   element("empty-tracks").hidden = count !== 0;
+  const divider = element("pinned-rows-divider");
+  if (divider) {
+    divider.hidden = pinnedH <= 0;
+    if (pinnedH > 0) divider.style.top = `${pinnedH}px`;
+  }
   let selected = 0;
   for (let row = 0; row < count; row++) {
     const node = tracks.children[row] ?? makeTrackRow();
@@ -1945,16 +2231,22 @@ function updateTracks(count) {
     const hasModifiers = (flags & (1 << 8)) !== 0;
     const curvePinned = (flags & (1 << 9)) !== 0;
     const rulerPinned = (flags & (1 << 10)) !== 0;
+    const rowPinned = (flags & (1 << 11)) !== 0;
     const nameOffset = info.data[m + 6];
     const nameLen = info.data[m + 7];
     const matchStart = info.data[m + 8];
     const matchEnd = info.data[m + 9];
     const nameBytes = names.data.subarray(nameOffset, nameOffset + nameLen);
     const nameText = decoder.decode(nameBytes);
+    const relTop = rows.data[i] - top;
 
     node.hidden = false;
-    node.style.top = `${rows.data[i] - top}px`;
+    node.style.top = `${relTop}px`;
     node.style.height = `${rows.data[i + 1]}px`;
+    // Clip scrollable unpinned rows cleanly below the sticky pinned band.
+    node.style.clipPath = !rowPinned && pinnedH > 0 && relTop < pinnedH
+      ? `inset(${Math.max(0, pinnedH - relTop)}px 0 0 0)`
+      : "";
     node.style.setProperty("--depth", Math.min(8, info.data[m + 2]));
     node.style.setProperty("--track-color", trackColor(index));
     node.dataset.track = index;
@@ -1962,6 +2254,7 @@ function updateTracks(count) {
     node.dataset.kind = kind;
     node.dataset.odd = Boolean(buffers.row_indices.data[row] % 2);
     node.dataset.dimmed = String(inheritedMuted || soloDimmed);
+    node.dataset.pinned = String(rowPinned);
 
     const isSelected = selected < buffers.selected_rows.length && buffers.selected_rows.data[selected] === row;
     node.setAttribute("aria-selected", String(isSelected));
@@ -1979,7 +2272,11 @@ function updateTracks(count) {
 
     node.children[4].hidden = !hasModifiers;
 
-    const pinBtn = node.children[5];
+    const rowPinBtn = node.children[5];
+    rowPinBtn.setAttribute("aria-pressed", String(rowPinned));
+    rowPinBtn.title = rowPinned ? "Unpin track row from top" : "Pin track row to top";
+
+    const pinBtn = node.children[6];
     if (kind === 1 || kind === 2) {
       pinBtn.hidden = false;
       pinBtn.dataset.pinKind = "curve";
@@ -1996,7 +2293,7 @@ function updateTracks(count) {
       pinBtn.hidden = true;
     }
 
-    const flagBtns = node.children[6].children;
+    const flagBtns = node.children[7].children;
     flagBtns[0].setAttribute("aria-pressed", String(muted));
     flagBtns[1].setAttribute("aria-pressed", String(solo));
     flagBtns[2].setAttribute("aria-pressed", String(locked));
@@ -2081,6 +2378,12 @@ function updateToolbar(stats, refresh) {
   element("isolation-mode").value = String(tb.curve_isolation);
   element("y-axis-mode").value = String(tb.y_axis_mode);
   element("ripple-preview").value = String(tb.ripple_preview_mode);
+  element("ruler-mode").value = String(tb.ruler_mode);
+  element("secondary-ruler-mode").value = String(tb.secondary_ruler_mode);
+  const autoKeyEl = element("auto-key-mode");
+  autoKeyEl.value = String(tb.auto_key_mode);
+  autoKeyEl.dataset.active = String(tb.auto_key_mode !== 0);
+  element("retime-pivot-mode").value = String(tb.retime_pivot_mode);
   element("ghost-toggle").disabled = !tb.has_ghost_curves;
   element("ghost-toggle").setAttribute("aria-pressed", String(tb.has_ghost_curves && tb.ghost_curves_visible));
   element("ghost-clear").disabled = !tb.has_ghost_curves;
@@ -2103,40 +2406,8 @@ function updateToolbar(stats, refresh) {
   m4.textContent = `${integers.format(buffers.m4_points.length / buffers.m4_points.stride)} M4 pts`;
 }
 
-function cancelActiveCompoundDrag() {
-  if (!activeCompoundDrag) return;
-  const drag = activeCompoundDrag;
-  activeCompoundDrag = null;
-  if (drag.target && drag.pointerId !== null && drag.target.hasPointerCapture?.(drag.pointerId)) {
-    try { drag.target.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
-  }
-  try {
-    mutate(() => studio.cancel_compound_edit());
-  } catch (error) {
-    status(error);
-  }
-  lastPanelsSignature = "";
-  requestRender();
-}
-
-function endFlagPaint(cancel, immediateClickClear = false) {
-  if (!outlinerPaint) return;
-  const pid = outlinerPaint.pointerId;
-  outlinerPaint = null;
-  if (tracks.hasPointerCapture(pid)) {
-    try { tracks.releasePointerCapture(pid); } catch { /* ignore */ }
-  }
-  perform(() => cancel ? studio.cancel_flag_paint() : studio.finish_flag_paint());
-  if (immediateClickClear) {
-    suppressOutlinerClick = false;
-  } else {
-    setTimeout(() => { suppressOutlinerClick = false; }, 0);
-  }
-}
-
 function cancelTransientPanelDrags() {
-  cancelActiveCompoundDrag();
-  endFlagPaint(true, true);
+  ActivePanelDrag.cancel();
 }
 
 function makeInspRow(labelText, valueText) {
@@ -2200,7 +2471,9 @@ function hexToRgbFloats(hex) {
 
 function renderInspector() {
   const container = element("inspector-body");
-  if (activeCompoundDrag) return; // Don't rebuild DOM sliders mid-drag!
+  if (ActivePanelDrag.isKind("compoundSlider") || ActivePanelDrag.isKind("colorPicker")) {
+    return; // Don't rebuild DOM sliders mid-drag!
+  }
   const data = JSON.parse(studio.inspector_json());
   lastInspectorStampToken = data.stamp_token;
   inspectorUsesFallbackTick = Boolean(data.compound?.uses_fallback_tick);
@@ -2223,6 +2496,20 @@ function renderInspector() {
     card.append(hdr);
 
     const vals = [...cmp.authored_values];
+    const freshStampToken = () => {
+      try {
+        const fresh = JSON.parse(studio.inspector_json());
+        lastInspectorStampToken = fresh.stamp_token;
+        return fresh.stamp_token;
+      } catch {
+        return data.stamp_token;
+      }
+    };
+    const refreshAfterCompound = () => {
+      lastPanelsSignature = "";
+      requestRender();
+    };
+
     if (cmp.is_color_rgba && vals.length === 4) {
       const swatchRow = document.createElement("div");
       swatchRow.className = "color-swatch-row";
@@ -2233,38 +2520,51 @@ function renderInspector() {
       hexLabel.className = "insp-val";
       hexLabel.textContent = picker.value.toUpperCase();
       picker.addEventListener("input", () => {
-        if (!activeCompoundDrag && inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
-          renderInspector();
-          return;
-        }
-        const [r, g, b] = hexToRgbFloats(picker.value);
-        vals[0] = r; vals[1] = g; vals[2] = b;
-        hexLabel.textContent = picker.value.toUpperCase();
-        if (!activeCompoundDrag) {
+        if (!ActivePanelDrag.matches("colorPicker", picker)) {
+          if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
+          if (inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
+            renderInspector();
+            return;
+          }
           let began = false;
+          const stamp = freshStampToken();
           if (perform(() => {
-            began = studio.begin_compound_edit(data.stamp_token, cmp.group_index, cmp.group_gen) === true;
+            began = studio.begin_compound_edit(stamp, cmp.group_index, cmp.group_gen) === true;
           }) && began) {
-            activeCompoundDrag = {
-              groupIdx: cmp.group_index, groupGen: cmp.group_gen, values: vals, pointerId: null, target: picker,
-            };
+            ActivePanelDrag.begin({
+              kind: "colorPicker",
+              target: picker,
+              pointerId: null,
+              onCommit: () => {
+                perform(() => studio.commit_compound_edit());
+                refreshAfterCompound();
+              },
+              onCancel: () => {
+                perform(() => studio.cancel_compound_edit());
+                refreshAfterCompound();
+              },
+            });
           } else {
             return;
           }
         }
+        const [r, g, b] = hexToRgbFloats(picker.value);
+        vals[0] = r; vals[1] = g; vals[2] = b;
+        hexLabel.textContent = picker.value.toUpperCase();
         if (!perform(() => studio.update_compound_edit(new Float64Array(vals), 0b0111))) {
-          cancelActiveCompoundDrag();
+          ActivePanelDrag.cancel();
         }
       });
       picker.addEventListener("change", () => {
-        if (activeCompoundDrag) {
-          activeCompoundDrag = null;
-          perform(() => studio.commit_compound_edit());
+        if (ActivePanelDrag.matches("colorPicker", picker)) {
+          ActivePanelDrag.commit();
         } else {
+          if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
           const [r, g, b] = hexToRgbFloats(picker.value);
           vals[0] = r; vals[1] = g; vals[2] = b;
+          const stamp = freshStampToken();
           perform(() => studio.apply_inspector_compound(
-            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), 0b0111,
+            stamp, cmp.group_index, cmp.group_gen, new Float64Array(vals), 0b0111,
           ));
         }
       });
@@ -2289,70 +2589,64 @@ function renderInspector() {
       const maskBit = 1 << i;
       let lastAppliedValue = vals[i];
       slider.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || activeCompoundDrag) return;
+        if (ev.button !== 0) return;
+        if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
         if (inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
           renderInspector();
           return;
         }
         let began = false;
+        const stamp = freshStampToken();
         if (perform(() => {
-          began = studio.begin_compound_edit(data.stamp_token, cmp.group_index, cmp.group_gen) === true;
+          began = studio.begin_compound_edit(stamp, cmp.group_index, cmp.group_gen) === true;
         }) && began) {
-          activeCompoundDrag = {
-            groupIdx: cmp.group_index,
-            groupGen: cmp.group_gen,
-            values: vals,
-            pointerId: ev.pointerId,
+          ActivePanelDrag.begin({
+            kind: "compoundSlider",
             target: slider,
-          };
-          try { slider.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+            pointerId: ev.pointerId,
+            onCommit: () => {
+              lastAppliedValue = vals[i];
+              perform(() => studio.commit_compound_edit());
+              refreshAfterCompound();
+            },
+            onCancel: () => {
+              perform(() => studio.cancel_compound_edit());
+              refreshAfterCompound();
+            },
+          });
         }
       });
       slider.addEventListener("input", () => {
         const nextVal = Number(slider.value);
         vals[i] = nextVal;
         out.textContent = nextVal.toFixed(2);
-        if (activeCompoundDrag) {
+        if (ActivePanelDrag.matches("compoundSlider", slider)) {
           if (!perform(() => studio.update_compound_edit(new Float64Array(vals), maskBit))) {
-            cancelActiveCompoundDrag();
+            ActivePanelDrag.cancel();
           }
         } else if (nextVal !== lastAppliedValue) {
+          if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
           lastAppliedValue = nextVal;
+          const stamp = freshStampToken();
           perform(() => studio.apply_inspector_compound(
-            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
+            stamp, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
           ));
         }
       });
-      const finishPointerDrag = (ev) => {
-        if (!activeCompoundDrag || activeCompoundDrag.target !== slider) return;
-        const pid = activeCompoundDrag.pointerId;
-        activeCompoundDrag = null;
-        if (pid !== null && slider.hasPointerCapture?.(pid)) {
-          try { slider.releasePointerCapture(pid); } catch { /* ignore */ }
-        }
-        lastAppliedValue = vals[i];
-        perform(() => studio.commit_compound_edit());
-        if (ev) ev.stopPropagation();
-      };
-      slider.addEventListener("pointerup", finishPointerDrag);
-      slider.addEventListener("pointercancel", () => {
-        if (activeCompoundDrag?.target === slider) cancelActiveCompoundDrag();
-      });
-      slider.addEventListener("lostpointercapture", () => {
-        if (activeCompoundDrag?.target === slider) cancelActiveCompoundDrag();
-      });
       slider.addEventListener("change", () => {
-        if (activeCompoundDrag?.target === slider) {
-          finishPointerDrag();
+        if (ActivePanelDrag.matches("compoundSlider", slider)) {
+          ActivePanelDrag.commit();
           return;
         }
         const nextVal = Number(slider.value);
         if (nextVal !== lastAppliedValue) {
+          if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
           vals[i] = nextVal;
           out.textContent = nextVal.toFixed(2);
           lastAppliedValue = nextVal;
+          const stamp = freshStampToken();
           perform(() => studio.apply_inspector_compound(
-            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
+            stamp, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
           ));
         }
       });
@@ -2525,7 +2819,7 @@ function renderInspector() {
   }
   container.append(selCard);
 
-  // 3. Discrete Enum / Bool card
+  // 3. Discrete Enum / Bool card (S5 P2-10: disable on 0 keys, show "— Mixed —" placeholder on mixed values)
   if (data.discrete) {
     const disc = data.discrete;
     const dCard = document.createElement("section");
@@ -2535,22 +2829,36 @@ function renderInspector() {
     dCard.append(dh);
     if (disc.entries.length) {
       const selEl = document.createElement("select");
+      const hasDiscreteKeys = sel.kind === "keys" && sel.is_discrete && sel.count > 0;
+      const payloadState = hasDiscreteKeys ? sel.discrete_payload?.state : "empty";
+      if (!hasDiscreteKeys || payloadState === "mixed") {
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.disabled = true;
+        placeholder.selected = true;
+        placeholder.textContent = payloadState === "mixed" ? "— Mixed —" : "— Select a key —";
+        selEl.append(placeholder);
+      }
       for (const e of disc.entries) {
         const opt = document.createElement("option");
         opt.value = e.payload;
         opt.textContent = e.label;
         selEl.append(opt);
       }
-      if (sel.kind === "keys" && sel.discrete_payload?.state === "uniform") {
+      if (hasDiscreteKeys && payloadState === "uniform") {
         selEl.value = sel.discrete_payload.value;
       }
-      selEl.addEventListener("change", () => perform(() => studio.set_discrete_payload(
-        data.stamp_token,
-        data.selection_token,
-        disc.track_index,
-        disc.track_gen,
-        selEl.value,
-      )));
+      selEl.disabled = !hasDiscreteKeys || sel.editable_count === 0;
+      selEl.addEventListener("change", () => {
+        if (!selEl.value) return;
+        perform(() => studio.set_discrete_payload(
+          data.stamp_token,
+          data.selection_token,
+          disc.track_index,
+          disc.track_gen,
+          selEl.value,
+        ));
+      });
       dCard.append(selEl);
     }
     container.append(dCard);
@@ -2645,6 +2953,21 @@ function buildMenuDom(entries, container) {
       sub.className = "ctx-submenu-list";
       buildMenuDom(item.entries, sub);
       wrap.append(trig, sub);
+      const positionSubmenu = () => {
+        sub.classList.remove("flip-left", "flip-up");
+        const wrapRect = wrap.getBoundingClientRect();
+        const subRect = sub.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (wrapRect.right + subRect.width > vw - 6 && wrapRect.left > vw - wrapRect.right) {
+          sub.classList.add("flip-left");
+        }
+        if (wrapRect.top + subRect.height > vh - 6 && wrapRect.bottom > vh - wrapRect.top) {
+          sub.classList.add("flip-up");
+        }
+      };
+      wrap.addEventListener("mouseenter", positionSubmenu);
+      wrap.addEventListener("focusin", positionSubmenu);
       container.append(wrap);
     } else if (item.type === "action") {
       const btn = document.createElement("button");
@@ -3037,24 +3360,11 @@ function bindCanvas() {
     if (event.code === "Escape") {
       if (menuOpen) {
         event.preventDefault();
+        event.stopPropagation();
         closeContextMenu();
         return;
       }
-      if (activeCompoundDrag) {
-        event.preventDefault();
-        cancelActiveCompoundDrag();
-        return;
-      }
-      if (outlinerPaint) {
-        event.preventDefault();
-        endFlagPaint(true, true);
-        return;
-      }
-      if (sculptActive) {
-        event.preventDefault();
-        sculptActive = false;
-        perform(() => studio.cancel_curve_sculpt());
-        element("sculpt-slider").value = "0";
+      if (ActivePanelDrag.handleEscape(event)) {
         return;
       }
     }
@@ -3110,54 +3420,79 @@ function bindRangeBars() {
   const tBar = element("time-bar");
   tBar.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
     const rect = tBar.getBoundingClientRect();
-    timeBarPointer = e.pointerId;
-    tBar.setPointerCapture(e.pointerId);
-    perform(() => studio.time_bar_pointer_down(rect.width, 24, 6, e.clientX - rect.left));
+    let started = false;
+    if (perform(() => { started = studio.time_bar_pointer_down(rect.width, 24, 6, e.clientX - rect.left) === true; }) && started) {
+      ActivePanelDrag.begin({
+        kind: "timeBar",
+        target: tBar,
+        pointerId: e.pointerId,
+        onCommit: () => {
+          studio.time_bar_pointer_up();
+          updateRangeBars();
+        },
+        onCancel: () => {
+          perform(() => studio.time_bar_cancel());
+          updateRangeBars();
+        },
+      });
+    }
   });
   tBar.addEventListener("pointermove", (e) => {
-    if (timeBarPointer !== e.pointerId) return;
+    if (!ActivePanelDrag.matches("timeBar", tBar, e.pointerId)) return;
     const rect = tBar.getBoundingClientRect();
     perform(() => studio.time_bar_pointer_move(e.clientX - rect.left));
   });
-  const endTime = (e) => {
-    if (timeBarPointer !== e.pointerId) return;
-    timeBarPointer = null;
-    studio.time_bar_pointer_up();
-  };
-  tBar.addEventListener("pointerup", endTime);
-  tBar.addEventListener("pointercancel", () => {
-    if (timeBarPointer === null) return;
-    timeBarPointer = null;
-    perform(() => studio.time_bar_cancel());
+  tBar.addEventListener("dblclick", () => {
+    ActivePanelDrag.cancel();
+    perform(() => studio.time_bar_double_click());
   });
-  tBar.addEventListener("dblclick", () => perform(() => studio.time_bar_double_click()));
 
   const vBar = element("value-bar");
   vBar.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
     const rect = vBar.getBoundingClientRect();
-    valueBarPointer = e.pointerId;
-    vBar.setPointerCapture(e.pointerId);
+    let started = false;
     // Bottom-up pixel coordinate
-    perform(() => studio.value_bar_pointer_down(rect.height, 24, 6, rect.bottom - e.clientY));
+    if (perform(() => { started = studio.value_bar_pointer_down(rect.height, 24, 6, rect.bottom - e.clientY) === true; }) && started) {
+      ActivePanelDrag.begin({
+        kind: "valueBar",
+        target: vBar,
+        pointerId: e.pointerId,
+        onCommit: () => {
+          studio.value_bar_pointer_up();
+          updateRangeBars();
+        },
+        onCancel: () => {
+          perform(() => studio.value_bar_cancel());
+          updateRangeBars();
+        },
+      });
+    }
   });
   vBar.addEventListener("pointermove", (e) => {
-    if (valueBarPointer !== e.pointerId) return;
+    if (!ActivePanelDrag.matches("valueBar", vBar, e.pointerId)) return;
     const rect = vBar.getBoundingClientRect();
     perform(() => studio.value_bar_pointer_move(rect.bottom - e.clientY));
   });
-  vBar.addEventListener("pointerup", (e) => {
-    if (valueBarPointer !== e.pointerId) return;
-    valueBarPointer = null;
-    studio.value_bar_pointer_up();
+  vBar.addEventListener("dblclick", () => {
+    ActivePanelDrag.cancel();
+    perform(() => studio.value_bar_double_click());
   });
-  vBar.addEventListener("pointercancel", () => {
-    if (valueBarPointer === null) return;
-    valueBarPointer = null;
-    perform(() => studio.value_bar_cancel());
-  });
-  vBar.addEventListener("dblclick", () => perform(() => studio.value_bar_double_click()));
+}
+
+function syncFilterChipsDom() {
+  for (const c of element("filter-chips").querySelectorAll("[data-kind]")) {
+    const b = Number(c.dataset.kind);
+    c.setAttribute("aria-pressed", String(b === 0 ? chipKindMask === 0 : (chipKindMask & b) !== 0));
+  }
+  element("chip-modifiers").setAttribute("aria-pressed", String(chipModifiersOnly));
+  const lockChip = element("chip-locked");
+  lockChip.textContent = chipLockedFilter === 1 ? "Locked" : chipLockedFilter === 0 ? "Unlocked" : "Lock:Any";
+  lockChip.dataset.locked = String(chipLockedFilter);
+  lockChip.setAttribute("aria-pressed", String(chipLockedFilter !== -1));
 }
 
 function syncTimebase() {
@@ -3212,35 +3547,90 @@ function bindControls() {
   element("quat-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(3, Number(e.target.value))));
   element("isolation-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(4, Number(e.target.value))));
   element("ruler-mode").addEventListener("change", (e) => perform(() => studio.set_ruler_mode(Number(e.target.value))));
+  element("secondary-ruler-mode").addEventListener("change", (e) => perform(() => studio.set_secondary_ruler_mode(Number(e.target.value))));
+  element("auto-key-mode").addEventListener("change", (e) => perform(() => studio.set_auto_key_mode(Number(e.target.value))));
+  element("retime-pivot-mode").addEventListener("change", (e) => {
+    const mode = Number(e.target.value);
+    const customTick = mode === 3 ? studio.playhead_tick() : undefined;
+    perform(() => studio.set_retime_pivot_mode(mode, customTick));
+  });
   element("modifiers").addEventListener("change", (e) => perform(() => studio.set_modifier_mode(Number(e.target.value))));
 
   for (const btn of element("view-modes").querySelectorAll("button")) {
     btn.addEventListener("click", () => perform(() => studio.apply_toolbar_action(12, Number(btn.dataset.mode))));
   }
 
-  // Interactive Curve Sculpt slider (Begin -> Live -> Commit / Cancel)
+  // Interactive Curve Sculpt slider (Begin -> Live -> Commit / Cancel, pointer + keyboard via ActivePanelDrag)
   const sculptSlider = element("sculpt-slider");
-  sculptSlider.addEventListener("pointerdown", () => {
+  const beginSculptDrag = (pointerId, keyboard = false) => {
+    if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
     const mode = Number(element("sculpt-mode").value);
-    if (perform(() => { sculptActive = studio.begin_curve_sculpt(mode); })) {
-      sculptSlider.value = "0";
+    let started = false;
+    if (perform(() => { started = studio.begin_curve_sculpt(mode) === true; }) && started) {
+      if (!keyboard) sculptSlider.value = "0";
+      ActivePanelDrag.begin({
+        kind: "sculptSlider",
+        target: sculptSlider,
+        pointerId,
+        meta: { keyboard },
+        onCommit: () => {
+          perform(() => studio.commit_curve_sculpt());
+          sculptSlider.value = "0";
+        },
+        onCancel: () => {
+          perform(() => studio.cancel_curve_sculpt());
+          sculptSlider.value = "0";
+        },
+      });
+      return true;
+    }
+    return false;
+  };
+  sculptSlider.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    beginSculptDrag(ev.pointerId, false);
+  });
+  sculptSlider.addEventListener("keydown", (ev) => {
+    if (ev.code === "Escape") {
+      if (ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
+        ActivePanelDrag.handleEscape(ev);
+      }
+      return;
+    }
+    if (ev.code === "Enter") {
+      if (ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ActivePanelDrag.commit();
+      }
+      return;
+    }
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(ev.code)) {
+      ev.stopPropagation();
+      if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
+        beginSculptDrag(null, true);
+      }
     }
   });
   sculptSlider.addEventListener("input", () => {
-    if (!sculptActive) return;
+    if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) return;
     const mode = Number(element("sculpt-mode").value);
     const raw = Number(sculptSlider.value);
     const factor = mode === 2 ? 1 + raw : mode === 0 || mode === 3 ? (raw + 1) * 0.5 : raw;
-    perform(() => studio.update_curve_sculpt(factor));
+    if (!perform(() => studio.update_curve_sculpt(factor))) {
+      ActivePanelDrag.cancel();
+    }
   });
-  const endSculpt = () => {
-    if (!sculptActive) return;
-    sculptActive = false;
-    perform(() => studio.commit_curve_sculpt());
-    sculptSlider.value = "0";
-  };
-  sculptSlider.addEventListener("pointerup", endSculpt);
-  sculptSlider.addEventListener("change", endSculpt);
+  sculptSlider.addEventListener("blur", () => {
+    if (ActivePanelDrag.matches("sculptSlider", sculptSlider) && ActivePanelDrag.active?.meta?.keyboard) {
+      ActivePanelDrag.commit();
+    }
+  });
+  sculptSlider.addEventListener("change", () => {
+    if (ActivePanelDrag.matches("sculptSlider", sculptSlider) && !ActivePanelDrag.active?.meta?.keyboard) {
+      ActivePanelDrag.commit();
+    }
+  });
 
   // Right Drawer tabs (Inspector / History)
   for (const tab of document.querySelectorAll(".drawer-tab")) {
@@ -3261,32 +3651,29 @@ function bindControls() {
     chip.addEventListener("click", () => {
       const bit = Number(chip.dataset.kind);
       chipKindMask = bit === 0 ? 0 : (chipKindMask ^ bit);
-      for (const c of element("filter-chips").querySelectorAll("[data-kind]")) {
-        const b = Number(c.dataset.kind);
-        c.setAttribute("aria-pressed", String(b === 0 ? chipKindMask === 0 : (chipKindMask & b) !== 0));
-      }
+      syncFilterChipsDom();
       applyOutlinerFilters();
     });
   }
-  element("chip-modifiers").addEventListener("click", (e) => {
+  element("chip-modifiers").addEventListener("click", () => {
     chipModifiersOnly = !chipModifiersOnly;
-    e.currentTarget.setAttribute("aria-pressed", String(chipModifiersOnly));
+    syncFilterChipsDom();
     applyOutlinerFilters();
   });
-  element("chip-locked").addEventListener("click", (e) => {
+  element("chip-locked").addEventListener("click", () => {
     chipLockedFilter = chipLockedFilter === -1 ? 1 : chipLockedFilter === 1 ? 0 : -1;
-    e.currentTarget.textContent = chipLockedFilter === 1 ? "Locked" : chipLockedFilter === 0 ? "Unlocked" : "Lock:Any";
-    e.currentTarget.setAttribute("aria-pressed", String(chipLockedFilter !== -1));
+    syncFilterChipsDom();
     applyOutlinerFilters();
   });
 
-  // Outliner unified pointer owner for M/S/L Drag-Paint (suppresses synthetic post-drag click — P2-14!)
+  // Outliner unified pointer owner for M/S/L Drag-Paint via ActivePanelDrag (suppresses synthetic post-drag click — P2-14!)
   tracks.addEventListener("pointerdown", (event) => {
     const flagBtn = event.target.closest(".flag-btn");
-    if (!flagBtn || event.button !== 0 || outlinerPaint !== null) return;
+    if (!flagBtn || event.button !== 0 || ActivePanelDrag.isKind("flagPaint")) return;
     const row = flagBtn.closest(".track-row");
     if (!row) return;
     event.preventDefault();
+    if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
     const index = Number(row.dataset.track);
     const gen = Number(row.dataset.generation);
     const flag = Number(flagBtn.dataset.flag);
@@ -3296,11 +3683,23 @@ function bindControls() {
       return;
     }
     suppressOutlinerClick = true;
-    outlinerPaint = { pointerId: event.pointerId, flag };
-    try { tracks.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    ActivePanelDrag.begin({
+      kind: "flagPaint",
+      target: tracks,
+      pointerId: event.pointerId,
+      meta: { flag },
+      onCommit: () => {
+        perform(() => studio.finish_flag_paint());
+        setTimeout(() => { suppressOutlinerClick = false; }, 0);
+      },
+      onCancel: () => {
+        perform(() => studio.cancel_flag_paint());
+        suppressOutlinerClick = false;
+      },
+    });
   });
   tracks.addEventListener("pointermove", (event) => {
-    if (!outlinerPaint || outlinerPaint.pointerId !== event.pointerId) return;
+    if (!ActivePanelDrag.matches("flagPaint", tracks, event.pointerId)) return;
     const hit = document.elementFromPoint(event.clientX, event.clientY);
     const row = hit?.closest?.(".track-row");
     if (!row) return;
@@ -3308,18 +3707,9 @@ function bindControls() {
     const gen = Number(row.dataset.generation);
     perform(() => studio.paint_visit_track(index, gen));
   });
-  tracks.addEventListener("pointerup", (e) => {
-    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(false);
-  });
-  tracks.addEventListener("pointercancel", (e) => {
-    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(true, true);
-  });
-  tracks.addEventListener("lostpointercapture", (e) => {
-    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(true, true);
-  });
 
   tracks.addEventListener("dblclick", (event) => {
-    if (event.target.closest(".flag-btn, .pin-btn, .track-chevron, .rename-input")) return;
+    if (event.target.closest(".flag-btn, .pin-btn, .row-pin-btn, .track-chevron, .rename-input")) return;
     const row = event.target.closest(".track-row");
     if (!row) return;
     startInlineRename(Number(row.dataset.track), Number(row.dataset.generation));
@@ -3344,6 +3734,10 @@ function bindControls() {
     const gen = Number(row.dataset.generation);
     if (event.target.closest(".track-chevron")) {
       perform(() => studio.toggle_collapsed(index, gen));
+      return;
+    }
+    if (event.target.closest(".row-pin-btn")) {
+      perform(() => studio.toggle_pin_row(index, gen));
       return;
     }
     const pinBtn = event.target.closest(".pin-btn");
@@ -3393,6 +3787,7 @@ function bindControls() {
         chipKindMask = 0;
         chipModifiersOnly = false;
         chipLockedFilter = -1;
+        syncFilterChipsDom();
       });
     } catch (error) {
       if (request === importRequest) status(error);

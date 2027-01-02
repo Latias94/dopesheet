@@ -149,8 +149,67 @@ impl WasmStudio {
         })
     }
 
+    /// Returns primary ruler mode: `0` = Seconds, `1` = Frames, `2` = SMPTE, `3` = Musical.
+    pub fn ruler_mode(&self) -> u8 {
+        encode_primary_ruler_mode(self.workspace.session().viewport.ruler_mode)
+    }
+
+    /// Sets optional secondary ruler strip mode:
+    /// `0` = None, `1` = Frames, `2` = Timecode (SMPTE), `3` = Seconds, `4` = Beats (Musical).
+    pub fn set_secondary_ruler_mode(&mut self, mode: f64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let mode = match checked_u8(mode)? {
+                0 => None,
+                1 => Some(RulerMode::Frames),
+                2 => Some(RulerMode::Smpte {
+                    drop_frame: studio
+                        .workspace
+                        .doc()
+                        .timebase()
+                        .frame_rate
+                        .to_smpte(0, true)
+                        .is_ok(),
+                }),
+                3 => Some(RulerMode::Seconds),
+                4 => Some(RulerMode::Musical),
+                _ => {
+                    return Err(js_error(CoreError::NonFiniteOrOutOfDomain(
+                        "secondary ruler mode",
+                    )));
+                }
+            };
+            studio
+                .workspace
+                .set_secondary_ruler_mode(mode)
+                .map_err(js_error)
+        })
+    }
+
+    /// Returns secondary ruler mode: `0` = None, `1` = Frames, `2` = Timecode, `3` = Seconds, `4` = Beats.
+    pub fn secondary_ruler_mode(&self) -> u8 {
+        encode_secondary_ruler_mode(self.workspace.session().viewport.secondary_ruler_mode)
+    }
+
     pub fn ruler_height_px(&self) -> f32 {
         self.workspace.session().viewport.layout.ruler_height_px
+    }
+
+    pub fn secondary_ruler_height_px(&self) -> f32 {
+        self.workspace
+            .session()
+            .viewport
+            .secondary_ruler_height_px()
+    }
+
+    pub fn effective_ruler_height_px(&self) -> f32 {
+        self.workspace
+            .session()
+            .viewport
+            .effective_ruler_height_px()
+    }
+
+    pub fn pinned_rows_height_px(&self) -> f32 {
+        self.workspace.snapshot().pinned_rows_height_px
     }
 
     pub fn dopesheet_bottom_px(&self) -> Option<f32> {
@@ -227,8 +286,38 @@ pub(super) fn fit_values(
     Ok(viewport)
 }
 
+pub(super) const fn encode_primary_ruler_mode(mode: RulerMode) -> u8 {
+    match mode {
+        RulerMode::Seconds => 0,
+        RulerMode::Frames => 1,
+        RulerMode::Smpte { .. } => 2,
+        RulerMode::Musical => 3,
+    }
+}
+
+pub(super) const fn encode_secondary_ruler_mode(mode: Option<RulerMode>) -> u8 {
+    match mode {
+        None => 0,
+        Some(RulerMode::Frames) => 1,
+        Some(RulerMode::Smpte { .. }) => 2,
+        Some(RulerMode::Seconds) => 3,
+        Some(RulerMode::Musical) => 4,
+    }
+}
+
+fn is_value_bar_interactive(studio: &WasmStudio) -> bool {
+    let session = studio.workspace.session();
+    if session.viewport.pane_y_ranges().graph.is_none() {
+        return false;
+    }
+    studio
+        .viewport_bars
+        .controller
+        .value_bar_interactive(session, studio.workspace.doc())
+}
+
 pub(super) fn split_mode(viewport: Viewport2D) -> ViewMode {
-    let body_height = (viewport.canvas_px.1 - viewport.layout.ruler_height_px).max(1.0);
+    let body_height = (viewport.canvas_px.1 - viewport.effective_ruler_height_px()).max(1.0);
     ViewMode::Split {
         split_ratio: (viewport.layout.row_height_px * 7.5 / body_height).clamp(0.25, 0.68),
         y_mode: current_y_axis_mode(viewport.mode),
@@ -334,10 +423,7 @@ impl WasmStudio {
         };
         let session = self.workspace.session();
         let doc = self.workspace.doc();
-        let interactive = self
-            .viewport_bars
-            .controller
-            .value_bar_interactive(session, doc);
+        let interactive = is_value_bar_interactive(self);
         let geom = if let Some((drag, _)) = self.viewport_bars.value_drag {
             let vp = &session.viewport;
             ValueRangeBar::project(drag.domain(), [vp.value_min, vp.value_max], cfg)
@@ -463,11 +549,7 @@ impl WasmStudio {
         pointer_px: f32,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            if !studio
-                .viewport_bars
-                .controller
-                .value_bar_interactive(studio.workspace.session(), studio.workspace.doc())
-            {
+            if !is_value_bar_interactive(studio) {
                 studio.viewport_bars.value_drag = None;
                 return Ok(false);
             }
@@ -511,15 +593,7 @@ impl WasmStudio {
 
     pub fn value_bar_pointer_move(&mut self, pointer_px: f32) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            if matches!(
-                studio.workspace.session().viewport.mode,
-                ViewMode::GraphEditor {
-                    y_mode: YAxisMode::Normalized
-                } | ViewMode::Split {
-                    y_mode: YAxisMode::Normalized,
-                    ..
-                }
-            ) {
+            if !is_value_bar_interactive(studio) {
                 studio.viewport_bars.value_drag = None;
                 return Ok(false);
             }
@@ -556,11 +630,7 @@ impl WasmStudio {
     pub fn value_bar_double_click(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
             studio.viewport_bars.value_drag = None;
-            if !studio
-                .viewport_bars
-                .controller
-                .value_bar_interactive(studio.workspace.session(), studio.workspace.doc())
-            {
+            if !is_value_bar_interactive(studio) {
                 return Ok(false);
             }
             let fitted = fit_values(studio.workspace.doc(), studio.workspace.session().viewport)

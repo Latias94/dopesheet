@@ -77,6 +77,9 @@ impl WasmStudio {
         let mut viewport = fit_values(&doc, candidate.viewport).map_err(js_error)?;
 
         viewport.ruler_mode = viewport.ruler_mode.resolve_for_timebase(doc.timebase());
+        viewport.secondary_ruler_mode = viewport
+            .secondary_ruler_mode
+            .map(|mode| mode.resolve_for_timebase(doc.timebase()));
         let modifier_track = doc.tracks().find_map(|(id, track)| {
             (track.properties().name == "Pos.X" && matches!(track.kind(), TrackKind::Curve(_)))
                 .then_some(id)
