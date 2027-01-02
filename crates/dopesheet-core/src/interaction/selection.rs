@@ -361,6 +361,9 @@ impl MarqueeId for (TrackId, KeyId) {
 pub(super) struct Marquee {
     pub baseline: SelectionSet,
     pub origin: Point,
+    origin_tick: crate::time::TickReal,
+    origin_scroll_y_px: f32,
+    origin_in_sheet: bool,
     pub row: Option<TrackId>,
     pub moved: bool,
     pub intent: SelectionIntent,
@@ -372,10 +375,13 @@ pub(super) struct Marquee {
 }
 
 impl Marquee {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         geometry: Geometry<'_>,
         selection: &SelectionSet,
         origin: Point,
+        origin_tick: crate::time::TickReal,
+        origin_scroll_y_px: f32,
         row: Option<TrackId>,
         intent: SelectionIntent,
         include_locked: bool,
@@ -393,10 +399,18 @@ impl Marquee {
                 markers += index.markers().len();
             }
         }
+        let origin_in_sheet = geometry
+            .viewport
+            .pane_y_ranges()
+            .dopesheet
+            .is_some_and(|pane| super::geometry::in_pane(origin.1, pane));
         Self {
             targets,
             baseline: selection.clone(),
             origin,
+            origin_tick,
+            origin_scroll_y_px,
+            origin_in_sheet,
             row,
             moved: false,
             intent,
@@ -431,16 +445,25 @@ impl Marquee {
         pointer: Point,
         threshold_px: f32,
     ) -> (SelectionRectPx, bool) {
-        let rect = selection_rect(self.origin, pointer);
+        let origin_y = if self.origin_in_sheet {
+            self.origin.1 - (geometry.viewport.scroll_y_px - self.origin_scroll_y_px)
+        } else {
+            self.origin.1
+        };
+        let live_origin = (
+            geometry.viewport.tick_to_x_f64(self.origin_tick) as f32,
+            origin_y,
+        );
+        let rect = selection_rect(live_origin, pointer);
         let threshold = threshold_px.max(0.0);
         self.moved |=
-            libm::hypotf(pointer.0 - self.origin.0, pointer.1 - self.origin.1) >= threshold;
+            libm::hypotf(pointer.0 - live_origin.0, pointer.1 - live_origin.1) >= threshold;
         if !self.moved {
             return (rect, false);
         }
 
         self.hits.clear();
-        self.collect_hits(geometry, rect);
+        self.collect_hits(geometry, live_origin, pointer, rect);
         let candidate = &mut self.candidate;
         if self.intent == SelectionIntent::Replace {
             candidate.clone_from(&self.hits);
@@ -461,19 +484,62 @@ impl Marquee {
         (rect, changed)
     }
 
-    fn collect_hits(&mut self, geometry: Geometry<'_>, rect: SelectionRectPx) {
-        let eff_min_x = rect.min_x.max(0.0);
-        let eff_max_x = rect.max_x.min(geometry.viewport.canvas_px.0);
+    fn collect_hits(
+        &mut self,
+        geometry: Geometry<'_>,
+        live_origin: Point,
+        pointer: Point,
+        rect: SelectionRectPx,
+    ) {
+        let width_px = geometry.viewport.canvas_px.0;
+        let panned = live_origin.0 < 0.0 || live_origin.0 > width_px;
+        let (eff_min_x, eff_max_x) = if panned {
+            let clamped_ptr = pointer.0.clamp(0.0, width_px);
+            (
+                live_origin.0.min(clamped_ptr),
+                live_origin.0.max(clamped_ptr),
+            )
+        } else {
+            (rect.min_x.max(0.0), rect.max_x.min(width_px))
+        };
         if eff_min_x > eff_max_x {
             return;
         }
         let Ok(time_axis) = geometry.viewport.time_axis() else {
             return;
         };
-        let intersects = |range| {
-            time_axis
-                .range_x(range)
-                .is_some_and(|(x0, x1)| x0 <= eff_max_x && x1 >= eff_min_x)
+        let (min, max, exact_real) = if panned {
+            let ptr_tick = geometry
+                .viewport
+                .x_to_tick_real(f64::from(pointer.0.clamp(0.0, width_px)))
+                .unwrap_or(self.origin_tick);
+            let lo_real = self.origin_tick.min(ptr_tick);
+            let hi_real = self.origin_tick.max(ptr_tick);
+            let lo = lo_real.floor_tick();
+            let hi = hi_real.ceil_tick().unwrap_or(crate::time::Tick::MAX);
+            (lo, hi, Some((lo_real, hi_real)))
+        } else {
+            let (lo, hi) = tick_bounds(
+                geometry.viewport,
+                f64::from(eff_min_x),
+                f64::from(eff_max_x),
+            );
+            (lo, hi, None)
+        };
+        let intersects = |range: crate::time::TickRange| {
+            if let Some((lo_real, hi_real)) = exact_real {
+                let start = crate::time::TickReal::from_tick(range.start());
+                if range.is_empty() {
+                    (lo_real..=hi_real).contains(&start)
+                } else {
+                    let end = crate::time::TickReal::from_tick(range.end());
+                    start < hi_real && end > lo_real
+                }
+            } else {
+                time_axis
+                    .range_x(range)
+                    .is_some_and(|(x0, x1)| x0 <= eff_max_x && x1 >= eff_min_x)
+            }
         };
         let geometry = geometry.with_resolved_axis();
         let panes = geometry.viewport.pane_y_ranges();
@@ -483,11 +549,6 @@ impl Marquee {
                 .as_ref()
                 .map(|r| r.expanded.for_pane(geometry.viewport, pane))
         });
-        let (min, max) = tick_bounds(
-            geometry.viewport,
-            f64::from(eff_min_x),
-            f64::from(eff_max_x),
-        );
         let y_inside = |y: f64| (f64::from(rect.min_y)..=f64::from(rect.max_y)).contains(&y);
         for (row, (track, entry)) in geometry.rows().enumerate() {
             if !self.include_locked && !editable(geometry.doc, track) {
@@ -515,11 +576,13 @@ impl Marquee {
                             (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
                         },
                     );
-                    if key.id != EPHEMERAL_KEY
-                        && time_axis.contains(key.tick.into())
-                        && (row_key || graph_key)
-                        && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
-                    {
+                    let in_x = if let Some((lo_real, hi_real)) = exact_real {
+                        (lo_real..=hi_real).contains(&crate::time::TickReal::from_tick(key.tick))
+                    } else {
+                        time_axis.contains(key.tick.into())
+                            && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
+                    };
+                    if key.id != EPHEMERAL_KEY && (row_key || graph_key) && in_x {
                         self.hits.keys.push((track, key.id));
                     }
                 }

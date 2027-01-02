@@ -3,9 +3,9 @@ use super::ClipAction;
 use super::{
     Caps, CoreError, CurveAction, EditPolicy, EditToolMode, FrameKeyBehavior, Gesture,
     GestureCancellation, GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers,
-    PendingKind, PointerButton, ReadView, Result, RetimePivotMode, RippleOptions, SelectionIntent,
-    SelectionSet, ShiftClickBehavior, SnapConfig, SoftSelectionConfig, TickRange, TimelineDoc,
-    TimelineSession, TrackFilter, TrackId, Vec,
+    PendingKind, PlayheadFollowMode, PointerButton, ReadView, Result, RetimePivotMode,
+    RippleOptions, SelectionIntent, SelectionSet, ShiftClickBehavior, SnapConfig,
+    SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession, TrackFilter, TrackId, Vec,
 };
 
 impl TimelineSession {
@@ -205,6 +205,8 @@ pub struct SessionPreferences {
     pub tool_mode: EditToolMode,
     #[cfg_attr(feature = "serde", serde(default))]
     pub retime_pivot_mode: RetimePivotMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub follow_mode: PlayheadFollowMode,
     pub follow_active_preview: bool,
     pub row_height_overrides: Vec<(TrackId, f32)>,
     pub track_filter: TrackFilter,
@@ -237,6 +239,7 @@ impl TimelineSession {
             retime_cage_enabled: self.retime_cage_enabled,
             tool_mode: self.tool_mode,
             retime_pivot_mode: self.retime_pivot_mode,
+            follow_mode: self.follow_mode,
             follow_active_preview: self.follow_active_preview,
             row_height_overrides: self.row_height_overrides.clone(),
             track_filter: self.track_filter.clone(),
@@ -265,6 +268,7 @@ impl TimelineSession {
             retime_cage_enabled,
             tool_mode,
             retime_pivot_mode,
+            follow_mode,
             follow_active_preview,
             row_height_overrides,
             track_filter,
@@ -287,6 +291,7 @@ impl TimelineSession {
         self.retime_cage_enabled = retime_cage_enabled;
         self.tool_mode = tool_mode;
         self.retime_pivot_mode = retime_pivot_mode;
+        self.follow_mode = follow_mode;
         self.follow_active_preview = follow_active_preview;
         self.profile = profile.map_policy(|p| self.snap_overrides.install(p));
         self.key_map = key_map;

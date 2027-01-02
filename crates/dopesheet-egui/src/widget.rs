@@ -436,12 +436,20 @@ impl TimelineWidget {
             if new_frame
                 && self.config.playback_drive == PlaybackDrive::Widget
                 && matches!(target, TimelineEditor::Workspace(_))
-                && target.playback().is_playing()
             {
                 let dt = ui.input(|input| f64::from(input.stable_dt.max(0.0)));
-                let ticks =
-                    TickReal::try_from_f64(dt * target.doc().timebase().ticks_per_second as f64)?;
-                out.accept(target.dispatch_input(TimelineInput::TickDt(ticks))?);
+                if target.playback().is_playing() {
+                    let ticks = TickReal::try_from_f64(
+                        dt * target.doc().timebase().ticks_per_second as f64,
+                    )?;
+                    out.accept(target.dispatch_input(TimelineInput::TickDt(ticks))?);
+                }
+                if let TimelineEditor::Workspace(ws) = target
+                    && (ws.session().view_repaint_hint().needs_tick() || ws.playback().is_playing())
+                {
+                    let view_out = ws.advance_view(dt)?;
+                    out.accept(view_out);
+                }
             }
             if target.pending_transaction().is_some() {
                 ui.disable();
@@ -456,7 +464,7 @@ impl TimelineWidget {
             out.needs_redraw |= pending != self.last_pending;
             out.pending_transaction = pending;
             self.last_pending = pending;
-            out.needs_tick = target.playback().is_playing();
+            out.needs_tick = target.session().repaint_hint().needs_tick();
             if out.needs_tick || out.needs_redraw {
                 ui.ctx().request_repaint();
             }

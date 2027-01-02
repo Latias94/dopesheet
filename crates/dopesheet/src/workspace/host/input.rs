@@ -2,9 +2,9 @@ use super::{
     ApplyReceipt, CaptureEffect, CommitKind, ConstraintBlocker, CoreError, DocumentStamp,
     EditCapabilities, EditPolicy, GestureCancellation, GestureKind, InputChanges, InputOutcome,
     LeaseEvent, LeaseId, MISSING_PANE, MultiViewHost, OutlinerCommand, PaneLinkPolicy,
-    PendingAction, PlanError, PlanResult, PlayState, PlaybackController, PointerButton, ReadView,
-    Result, SessionId, TimelineCommand, TimelineDoc, TimelineInput, TimelinePaneView,
-    ViewRevisions, Viewport2D, delta_from_commit_proposal, plan_move_sibling, plan_move_track,
+    PendingAction, PlanError, PlanResult, PlaybackController, PointerButton, ReadView, Result,
+    SessionId, TimelineCommand, TimelineDoc, TimelineInput, TimelinePaneView, ViewRevisions,
+    Viewport2D, delta_from_commit_proposal, plan_move_sibling, plan_move_track,
     plan_toggle_track_flag,
 };
 use super::{CommitDecision, PendingTransaction, PublishedTransaction, transactions::Payload};
@@ -22,7 +22,8 @@ struct InputState {
 
 impl InputState {
     fn finish(self, host: &mut MultiViewHost, id: SessionId, out: &mut InputOutcome) {
-        let session = &host.panes[&id].session;
+        let pane = &host.panes[&id];
+        let session = &pane.session;
         let after = session.revisions();
         let before = self.revisions;
         let playback = *session.playback();
@@ -49,6 +50,13 @@ impl InputState {
             overlay_changed: before.overlay != after.overlay,
         });
         out.captured_button = session.captured_button();
+        let mut repaint_hint = session.view_repaint_hint();
+        if pane.clock != crate::ClockBinding::External
+            && playback.state() == super::PlayState::Playing
+            && playback.speed() != 0.0
+        {
+            repaint_hint = repaint_hint.merge(crate::RepaintHint::Continuous);
+        }
         // A controlled release can be finalized again when its proposal is applied.
         let pending = host.take_pending_capture_release(id);
         let effect = if pending == CaptureEffect::NoChange {
@@ -60,7 +68,8 @@ impl InputState {
             out.capture = effect;
         }
         out.needs_redraw |= !out.changes.is_empty() || out.capture != CaptureEffect::NoChange;
-        out.needs_tick = playback.state() == PlayState::Playing;
+        out.repaint_hint = repaint_hint;
+        out.needs_tick = repaint_hint.needs_tick();
     }
 }
 
@@ -172,7 +181,7 @@ impl MultiViewHost {
         })
     }
 
-    pub(super) fn prepare_input(
+    pub(in crate::workspace) fn prepare_input(
         &mut self,
         id: SessionId,
     ) -> Result<(&mut TimelineDoc, &mut TimelinePaneView)> {
@@ -214,12 +223,17 @@ impl MultiViewHost {
         } else {
             pane.session.handle_input(doc, input)
         };
+        let anim_x = pane.session.is_viewport_x_animating();
+        let anim_y = pane.session.is_viewport_y_animating();
         if preview != doc.active_preview_stamp() {
             self.observe_preview();
         }
         self.mirror_shared_playback(id);
         self.reconcile_external_doc_edit()?;
         let mut outcome = result?;
+        if outcome.consumed && (anim_x || anim_y) {
+            self.interrupt_linked_peer_animations(id, anim_x, anim_y);
+        }
         before.finish(self, id, &mut outcome);
         if outcome.changes.viewport_changed
             || outcome.changes.selection_changed
@@ -832,8 +846,13 @@ impl MultiViewHost {
         let before = self.before_input(id)?;
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane.session.execute_command(doc, cmd);
+        let anim_x = pane.session.is_viewport_x_animating();
+        let anim_y = pane.session.is_viewport_y_animating();
         self.observe_preview();
         let mut out = result?;
+        if out.consumed && (anim_x || anim_y) {
+            self.interrupt_linked_peer_animations(id, anim_x, anim_y);
+        }
         self.freeze_paste(&mut out)?;
         self.mirror_shared_playback(id);
         self.sync_links(id)?;

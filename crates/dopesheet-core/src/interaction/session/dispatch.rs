@@ -6,10 +6,15 @@ use super::{
 };
 
 impl TimelineSession {
-    /// A repeated release sample would erase the direction of the last movement.
+    /// A repeated release sample would erase the direction of the last movement, unless the
+    /// viewport shifted (e.g. via a linked pane) since the last drag sample.
     pub fn needs_release_sample(&self, pointer: (f32, f32), modifiers: super::Modifiers) -> bool {
         finite_point(pointer)
-            && (Some(pointer) != self.last_pointer || modifiers != self.last_modifiers)
+            && (Some(pointer) != self.last_pointer
+                || modifiers != self.last_modifiers
+                || self
+                    .last_drag_viewport
+                    .is_some_and(|vp| vp != self.viewport))
     }
 
     /// Handles input in controlled mode. The host publishes proposals and plans through
@@ -138,8 +143,9 @@ impl TimelineSession {
                 delta_y,
                 pointer_px,
                 modifiers,
+                granularity,
             } if self.gesture.is_none() && self.contains(pointer_px) => {
-                self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers)?;
+                self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers, granularity)?;
                 self.update_hover(doc, pointer_px, &mut outcome);
                 outcome.consumed = true;
                 outcome.needs_redraw = true;
@@ -154,7 +160,8 @@ impl TimelineSession {
         }
         self.refresh_cage(doc);
         before.finish(self, doc, &mut outcome);
-        outcome.needs_tick = self.playback.state() == PlayState::Playing;
+        outcome.repaint_hint = self.repaint_hint();
+        outcome.needs_tick = outcome.repaint_hint.needs_tick();
         Ok(outcome)
     }
 
@@ -206,7 +213,8 @@ impl TimelineSession {
                 let receipt = self.commit_gesture(doc, history, &mut out)?;
                 out.consumed = true;
                 out.needs_redraw = true;
-                out.needs_tick = self.playback.state() == PlayState::Playing;
+                out.repaint_hint = self.repaint_hint();
+                out.needs_tick = out.repaint_hint.needs_tick();
                 if let Some(id) = lease {
                     out.lease_event = Some(if receipt.is_some() {
                         LeaseEvent::ProposedCommit(id)
@@ -232,6 +240,8 @@ impl TimelineSession {
             }
             self.refresh_cage(doc);
             before.finish(self, doc, &mut out);
+            out.repaint_hint = self.repaint_hint();
+            out.needs_tick = out.repaint_hint.needs_tick();
             return Ok((out, None));
         }
         let mut outcome = self.handle_input(doc, input)?;

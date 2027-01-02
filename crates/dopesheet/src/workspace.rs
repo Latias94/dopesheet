@@ -4,7 +4,7 @@ mod controls;
 mod host;
 mod intervals;
 pub use host::{
-    CommitDecision, CommitPolicy, HistoryPolicy, MultiViewHost, PendingTransaction,
+    CommitDecision, CommitPolicy, FrameOutcome, HistoryPolicy, MultiViewHost, PendingTransaction,
     PublishedTransaction, SnapshotUpdate, TimelinePaneView,
 };
 pub use intervals::{ClockBinding, ClockGroupId, PanePlaybackInterval, PlaybackIntervals};
@@ -292,7 +292,28 @@ impl DopesheetWorkspace {
         self.editor().toggle_loop(default_range);
     }
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
-        self.parts_mut().0.step_playback(dt_secs)
+        let (host, id) = self.parts_mut();
+        host.mirror_shared_playback(id);
+        host.step_playback(dt_secs)
+    }
+
+    /// Advances playback and clockless view motion (`EdgeAutoPan`, `ViewportAnimator`,
+    /// `PlayheadFollowMode`) by `dt_secs` wall-clock seconds.
+    pub fn advance_frame(&mut self, dt_secs: f64) -> PlanResult<FrameOutcome> {
+        let (host, id) = self.parts_mut();
+        host.mirror_shared_playback(id);
+        host.advance_frame(dt_secs)
+    }
+
+    /// Advances only clockless wall-clock UI view motion (`EdgeAutoPan`, `ViewportAnimator`,
+    /// `PlayheadFollowMode`) without stepping playback clocks.
+    pub fn advance_view(&mut self, dt_secs: f64) -> PlanResult<InputOutcome> {
+        let (host, id) = self.parts_mut();
+        host.reconcile_external_doc_edit()?;
+        let (doc, pane) = host.prepare_input(id)?;
+        let out = pane.session_mut().advance_view(doc, dt_secs)?;
+        host.mirror_shared_playback(id);
+        Ok(out)
     }
 
     pub fn edit_policy(&self) -> EditPolicy {
@@ -960,7 +981,28 @@ impl TimelineEditor<'_> {
     }
 
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<EvalInterval> {
-        self.parts_mut().0.step_playback(dt_secs)
+        let (host, id) = self.parts_mut();
+        host.mirror_shared_playback(id);
+        host.step_playback(dt_secs)
+    }
+
+    /// Advances playback and clockless view motion (`EdgeAutoPan`, `ViewportAnimator`,
+    /// `PlayheadFollowMode`) by `dt_secs` wall-clock seconds.
+    pub fn advance_frame(&mut self, dt_secs: f64) -> PlanResult<FrameOutcome> {
+        let (host, id) = self.parts_mut();
+        host.mirror_shared_playback(id);
+        host.advance_frame(dt_secs)
+    }
+
+    /// Advances only clockless wall-clock UI view motion (`EdgeAutoPan`, `ViewportAnimator`,
+    /// `PlayheadFollowMode`) without stepping playback clocks.
+    pub fn advance_view(&mut self, dt_secs: f64) -> PlanResult<InputOutcome> {
+        let (host, id) = self.parts_mut();
+        host.reconcile_external_doc_edit()?;
+        let (doc, pane) = host.prepare_input(id)?;
+        let out = pane.session_mut().advance_view(doc, dt_secs)?;
+        host.mirror_shared_playback(id);
+        Ok(out)
     }
 
     pub fn edit_policy(&self) -> EditPolicy {

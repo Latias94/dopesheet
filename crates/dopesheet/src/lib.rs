@@ -214,9 +214,9 @@ pub use publication::{PaneLinkPolicy, PendingPaneChanges, PublicationChanges, Pu
 
 #[cfg(feature = "edit")]
 pub use workspace::{
-    ClockBinding, ClockGroupId, CommitDecision, CommitPolicy, DopesheetWorkspace, HistoryPolicy,
-    MultiViewHost, OutlinerCommand, PanePlaybackInterval, PendingTransaction, PlaybackIntervals,
-    PublishedTransaction, SnapshotUpdate, TimelineEditor, TimelinePaneView,
+    ClockBinding, ClockGroupId, CommitDecision, CommitPolicy, DopesheetWorkspace, FrameOutcome,
+    HistoryPolicy, MultiViewHost, OutlinerCommand, PanePlaybackInterval, PendingTransaction,
+    PlaybackIntervals, PublishedTransaction, SnapshotUpdate, TimelineEditor, TimelinePaneView,
 };
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use super::{
     InteractionProfile, LeaseEvent, Modifiers, PendingAction, PendingKind, PlanResult, Point,
     ReadView, Result, SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions,
     SnapScope, TickReal, TimelineDoc, TimelineSession, TrackVisibility, finish_breakdown, hint,
-    in_pane, peer_preview, rounded_delta, shifted_time, vec,
+    in_pane, peer_preview, rounded_delta, vec, world_drag_x,
 };
 
 impl TimelineSession {
@@ -30,21 +30,58 @@ impl TimelineSession {
             return Ok(());
         }
         self.try_refresh_rows(doc)?;
-        let mut profile = self.profile;
-        if let Some(previous) = prior {
-            profile.snap_policy.drag_direction = pointer.0.total_cmp(&previous.0);
-        }
-        let config = profile.drag_config(self.snap_config, modifiers);
         match self.gesture {
             Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
-            Some(Gesture::Scrub) => {
-                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
-            }
             Some(Gesture::Pan) => {
                 if let Some(prior) = prior {
+                    self.viewport_animator.interrupt();
+                    self.suspend_follow_if_playing();
                     self.viewport.pan_x(prior.0 - pointer.0)?;
                     self.pan_vertical(doc, pointer.1, prior.1 - pointer.1)?;
                 }
+            }
+            None => {
+                self.update_hover(doc, pointer, outcome);
+                return Ok(());
+            }
+            _ => {
+                let drag_dir = if let Some(previous) = prior {
+                    let dir = pointer.0.total_cmp(&previous.0);
+                    if dir != core::cmp::Ordering::Equal {
+                        self.last_drag_direction = dir;
+                    }
+                    self.last_drag_direction
+                } else {
+                    self.last_drag_direction
+                };
+                self.apply_drag_sample(doc, pointer, modifiers, drag_dir, outcome)?;
+            }
+        }
+        outcome.consumed = true;
+        outcome.needs_redraw = true;
+        outcome.cursor = self
+            .gesture
+            .as_ref()
+            .map_or(CursorHint::Default, Gesture::cursor);
+        self.cursor = outcome.cursor;
+        self.hover_time = None;
+        Ok(())
+    }
+
+    pub(super) fn apply_drag_sample(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        drag_direction: core::cmp::Ordering,
+        outcome: &mut InputOutcome,
+    ) -> PlanResult<()> {
+        let mut profile = self.profile;
+        profile.snap_policy.drag_direction = drag_direction;
+        let config = profile.drag_config(self.snap_config, modifiers);
+        match self.gesture {
+            Some(Gesture::Scrub) => {
+                outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
             }
             Some(Gesture::Marquee(_)) => self.move_marquee(doc, pointer),
             Some(Gesture::Curve(_)) => {
@@ -60,19 +97,9 @@ impl TimelineSession {
             Some(Gesture::Clip { .. }) => {
                 self.move_clip(doc, pointer, modifiers, profile, config, outcome)?;
             }
-            None => {
-                self.update_hover(doc, pointer, outcome);
-                return Ok(());
-            }
+            _ => return Ok(()),
         }
-        outcome.consumed = true;
-        outcome.needs_redraw = true;
-        outcome.cursor = self
-            .gesture
-            .as_ref()
-            .map_or(CursorHint::Default, Gesture::cursor);
-        self.cursor = outcome.cursor;
-        self.hover_time = None;
+        self.last_drag_viewport = Some(self.viewport);
         Ok(())
     }
 
@@ -159,6 +186,8 @@ impl TimelineSession {
             };
             let saved_selection = pending.saved_selection.take();
             let origin = pending.origin;
+            let origin_tick = pending.origin_tick;
+            let begin_viewport = pending.begin_viewport;
             let fail = |session: &mut Self, err: crate::nle::PlanError| {
                 if let Some((old, version)) = saved_selection {
                     session.selection.value = old;
@@ -183,13 +212,30 @@ impl TimelineSession {
                     keys,
                     ..
                 } => {
-                    self.activate_duplicate_drag(doc, origin, focus, anchor, value, keys);
+                    self.activate_duplicate_drag(
+                        doc,
+                        origin,
+                        origin_tick,
+                        begin_viewport,
+                        focus,
+                        anchor,
+                        value,
+                        keys,
+                    );
                 }
                 PendingKind::Marker {
                     track,
                     marker,
                     edge,
-                } => match self.activate_marker_drag(doc, track, marker, edge, origin) {
+                } => match self.activate_marker_drag(
+                    doc,
+                    track,
+                    marker,
+                    edge,
+                    origin,
+                    origin_tick,
+                    begin_viewport,
+                ) {
                     Ok(lease) => outcome.lease_event = Some(LeaseEvent::Begun(lease)),
                     Err(error) => return fail(self, error.into()),
                 },
@@ -202,9 +248,17 @@ impl TimelineSession {
                     tool_mode,
                     ..
                 } => {
-                    if let Err(error) =
-                        self.begin_clip_drag(doc, track, clip, edge, origin, modifiers, tool_mode)
-                    {
+                    if let Err(error) = self.begin_clip_drag(
+                        doc,
+                        track,
+                        clip,
+                        edge,
+                        origin,
+                        origin_tick,
+                        begin_viewport,
+                        modifiers,
+                        tool_mode,
+                    ) {
                         return fail(self, error);
                     }
                     if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
@@ -212,7 +266,14 @@ impl TimelineSession {
                     }
                 }
                 PendingKind::Marquee { row, intent } => {
-                    self.activate_marquee(doc, origin, row, intent);
+                    self.activate_marquee(
+                        doc,
+                        origin,
+                        origin_tick,
+                        begin_viewport.scroll_y_px,
+                        row,
+                        intent,
+                    );
                 }
             }
         }
@@ -259,6 +320,7 @@ impl TimelineSession {
         self.value_guide = None;
         self.guide = drag.update(
             doc,
+            &self.viewport,
             pointer,
             &mut self.snap,
             &config,
@@ -303,6 +365,7 @@ impl TimelineSession {
         self.value_guide = None;
         self.guide = drag.update(
             doc,
+            &self.viewport,
             pointer,
             &mut self.snap,
             &config,
@@ -346,11 +409,17 @@ impl TimelineSession {
             unreachable!("dispatched marker gesture")
         };
 
-        let pointer = profile.drag_point(drag.origin, pointer, modifiers);
-        let dx = f64::from(pointer.0) - f64::from(drag.origin.0);
+        let drag_x = world_drag_x(
+            &drag.begin_viewport,
+            &self.viewport,
+            drag.origin.0,
+            drag.origin_tick,
+            pointer.0,
+            profile.drag_scale(modifiers),
+        )?;
         let anchor = TickReal::from_tick(drag.anchor);
-        let candidate = shifted_time(&self.viewport, anchor, dx);
-        let delta = if dx == 0.0 {
+        let candidate = drag_x.shift(anchor);
+        let delta = if drag_x.is_zero() {
             self.snap.release_time();
             self.guide = None;
             0
@@ -399,19 +468,31 @@ impl TimelineSession {
         config: SnapConfig,
         outcome: &mut InputOutcome,
     ) -> Result<()> {
-        let Some(Gesture::Clip { drag, origin, .. }) = &mut self.gesture else {
+        let Some(Gesture::Clip {
+            drag,
+            origin,
+            origin_tick,
+            begin_viewport,
+            ..
+        }) = &mut self.gesture
+        else {
             unreachable!("dispatched clip gesture")
         };
 
-        let pointer = profile.drag_point(*origin, pointer, modifiers);
-        let dx = f64::from(pointer.0) - f64::from(origin.0);
+        let drag_x = world_drag_x(
+            begin_viewport,
+            &self.viewport,
+            origin.0,
+            *origin_tick,
+            pointer.0,
+            profile.drag_scale(modifiers),
+        )?;
         let rows = self.rows.borrow();
         let visibility = rows.query(&self.viewport, false);
         let policy = profile.policy(&config, &self.snap_overrides);
-        let source =
-            |anchor: crate::Tick| (anchor, shifted_time(&self.viewport, anchor.into(), dx));
+        let source = |anchor: crate::Tick| (anchor, drag_x.shift(anchor.into()));
         let mut anchors = [source(drag.anchor); 2];
-        let count = if dx == 0.0 {
+        let count = if drag_x.is_zero() {
             0
         } else if let Some(second) = drag.second_anchor {
             anchors[1] = source(second);
@@ -455,7 +536,7 @@ impl TimelineSession {
         let guide = best.map(|(guide, _)| guide);
         let previous_delta = drag.delta;
         let used = drag.update(
-            rounded_delta(shifted_time(&self.viewport, anchor, dx), anchor),
+            rounded_delta(drag_x.shift(anchor), anchor),
             best.map(|(_, delta)| delta),
         )?;
         if let Some(lease) = drag.lease
@@ -749,6 +830,8 @@ impl TimelineSession {
         self.value_guide = None;
         self.selection_rect = None;
         self.last_pointer = None;
+        self.last_drag_direction = core::cmp::Ordering::Equal;
+        self.last_drag_viewport = None;
         self.hover_time = None;
         self.cursor = CursorHint::Default;
         self.snap.reset();

@@ -4,6 +4,7 @@
 mod clip_gesture;
 mod curve_gesture;
 mod geometry;
+mod motion;
 
 pub mod hit;
 pub mod input;
@@ -21,11 +22,12 @@ pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, MarkerEdge};
 pub use input::{
     ActiveDragFeedback, ArrowStepMode, CaptureEffect, ClipboardCommand, CursorHint,
-    DragFeedbackKind, DragModifier, EditCapabilities, EditPolicy, EditToolMode, FrameKeyBehavior,
-    GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,
-    InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction, PlayheadHitMode,
-    PointerButton, RetimePivotMode, ShiftClickBehavior, SnapTrackScope, TimelineCommand,
-    TimelineInput, TimelineKey,
+    DragFeedbackKind, DragModifier, EdgeAutoPanConfig, EditCapabilities, EditPolicy, EditToolMode,
+    FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,
+    InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction,
+    PlayheadFollowMode, PlayheadHitMode, PointerButton, RepaintHint, RetimePivotMode,
+    ShiftClickBehavior, SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
+    WheelGranularity,
 };
 pub use keymap::{KeyBinding, KeyMap, ModifierMask};
 pub use ops::*;

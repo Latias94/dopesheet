@@ -61,7 +61,8 @@ impl TimelineSession {
         }
         self.refresh_cage(doc);
         before.finish(self, doc, &mut out);
-        out.needs_tick = self.playback.state() == PlayState::Playing;
+        out.repaint_hint = self.repaint_hint();
+        out.needs_tick = out.repaint_hint.needs_tick();
         Ok(out)
     }
 
@@ -182,6 +183,8 @@ impl TimelineSession {
             #[cfg(not(feature = "nle"))]
             SplitAtPlayhead => return Ok(()),
             ZoomIn | ZoomOut => {
+                self.viewport_animator.interrupt_x();
+                self.suspend_follow_if_playing();
                 let axis = self.viewport.time_axis()?;
                 let anchor = if axis.contains(self.playback.playhead()) {
                     axis.visible_x(self.playback.playhead())
@@ -227,21 +230,24 @@ impl TimelineSession {
                 });
             }
             FrameAll => {
-                self.frame_all(doc)?;
+                self.animate_frame_all(doc)?;
             }
             FrameSelection => {
-                self.frame_selection(doc)?;
+                self.animate_frame_selection(doc)?;
             }
             FrameVisible => {
-                self.frame_visible(doc)?;
+                self.animate_frame_visible(doc)?;
             }
             FrameSelectionOrAll => {
                 let bounds = self.time_bounds(doc, BoundsScope::Selection)?;
-                let bounds = match bounds {
-                    Some(_) => bounds,
-                    None => self.row_bounds(doc, TrackVisibilityScope::AllTracks)?,
+                let (bounds, val_scope) = match bounds {
+                    Some(_) => (bounds, FrameValueScope::Selection),
+                    None => (
+                        self.row_bounds(doc, TrackVisibilityScope::AllTracks)?,
+                        FrameValueScope::AllTracks,
+                    ),
                 };
-                self.frame_bounds(doc, bounds)?;
+                self.frame_bounds_with_mode(doc, bounds, val_scope, true)?;
             }
             DeleteSelection => {
                 if !self
@@ -369,7 +375,12 @@ impl TimelineSession {
                 outcome.playback_interval =
                     Some(self.playback.seek_with_cause(target, SeekCause::MarkerJump));
             }
-            TogglePlayback => self.playback.toggle(),
+            TogglePlayback => {
+                self.playback.toggle();
+                if self.playback.state() == PlayState::Playing {
+                    self.resume_follow();
+                }
+            }
             ToggleLoop => self.set_loop_enabled(!self.loop_enabled()),
             StepBackward | StepForward => {
                 outcome.playback_interval = Some(self.step_arrow(doc, cmd == StepForward, 1)?);
@@ -577,22 +588,74 @@ impl TimelineSession {
         }
         Ok((!delta.forward_ops.is_empty()).then(|| timeline_plan(delta)))
     }
-    /// Frames non-hidden content, including collapsed and filtered-out rows.
+    /// Frames non-hidden content synchronously (0 ms), including collapsed and filtered-out rows.
+    /// In raw Graph/Split modes, also fits the vertical value axis with 12% padding.
     pub fn frame_all(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.row_bounds(doc, TrackVisibilityScope::AllTracks)?)
+        self.frame_bounds_with_mode(
+            doc,
+            self.row_bounds(doc, TrackVisibilityScope::AllTracks)?,
+            FrameValueScope::AllTracks,
+            false,
+        )
     }
 
-    /// Frames selected content independently of collapse and temporary filters.
+    /// Frames selected content synchronously (0 ms), independent of collapse and temporary filters.
     pub fn frame_selection(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.time_bounds(doc, BoundsScope::Selection)?)
+        self.frame_bounds_with_mode(
+            doc,
+            self.time_bounds(doc, BoundsScope::Selection)?,
+            FrameValueScope::Selection,
+            false,
+        )
     }
 
-    /// Frames matching rows in the current tree, including rows scrolled off screen.
+    /// Frames matching rows in the current tree synchronously (0 ms), including scrolled-off rows.
     pub fn frame_visible(&mut self, doc: &TimelineDoc) -> Result<bool> {
-        self.frame_bounds(doc, self.time_bounds(doc, BoundsScope::Filtered)?)
+        self.frame_bounds_with_mode(
+            doc,
+            self.time_bounds(doc, BoundsScope::Filtered)?,
+            FrameValueScope::Filtered,
+            false,
+        )
     }
 
-    fn frame_bounds(&mut self, doc: &TimelineDoc, bounds: Option<TimeBounds>) -> Result<bool> {
+    /// Smoothly animates framing of all non-hidden content (0 ms when `reduced_motion` is true).
+    pub fn animate_frame_all(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds_with_mode(
+            doc,
+            self.row_bounds(doc, TrackVisibilityScope::AllTracks)?,
+            FrameValueScope::AllTracks,
+            true,
+        )
+    }
+
+    /// Smoothly animates framing of selected content (0 ms when `reduced_motion` is true).
+    pub fn animate_frame_selection(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds_with_mode(
+            doc,
+            self.time_bounds(doc, BoundsScope::Selection)?,
+            FrameValueScope::Selection,
+            true,
+        )
+    }
+
+    /// Smoothly animates framing of matching filtered rows (0 ms when `reduced_motion` is true).
+    pub fn animate_frame_visible(&mut self, doc: &TimelineDoc) -> Result<bool> {
+        self.frame_bounds_with_mode(
+            doc,
+            self.time_bounds(doc, BoundsScope::Filtered)?,
+            FrameValueScope::Filtered,
+            true,
+        )
+    }
+
+    fn frame_bounds_with_mode(
+        &mut self,
+        doc: &TimelineDoc,
+        bounds: Option<TimeBounds>,
+        val_scope: FrameValueScope,
+        animate: bool,
+    ) -> Result<bool> {
         self.check_document(doc)?;
         if self.has_active_mutation() {
             return Err(CoreError::EditRejected(
@@ -604,9 +667,223 @@ impl TimelineSession {
         };
         let mut framed = self.viewport;
         framed.frame_ticks(min.floor_tick(), max.floor_tick(), true)?;
-        let changed = core::mem::replace(&mut self.viewport, framed) != framed;
+        let target_val = self.graph_value_bounds_padded(doc, val_scope, TimeBounds { min, max });
+        if let Some((vmin, vmax)) = target_val {
+            framed.value_min = vmin;
+            framed.value_max = vmax;
+            framed.validate()?;
+        }
+        if animate {
+            self.suspend_follow_if_playing();
+        }
+        let changed = if animate && !self.profile.reduced_motion {
+            let mut started = self.viewport_animator.set_target_x(
+                &mut self.viewport,
+                framed.time_min,
+                framed.time_spanned,
+                None,
+                super::super::motion::FRAME_TAU_SECS,
+                self.profile.reduced_motion,
+            )?;
+            if let Some((vmin, vmax)) = target_val {
+                started |= self.viewport_animator.set_target_y(
+                    &mut self.viewport,
+                    vmin,
+                    vmax,
+                    None,
+                    super::super::motion::FRAME_TAU_SECS,
+                    self.profile.reduced_motion,
+                )?;
+            }
+            started
+        } else {
+            self.viewport_animator.interrupt_x();
+            if target_val.is_some() {
+                self.viewport_animator.interrupt_y();
+            }
+            core::mem::replace(&mut self.viewport, framed) != framed
+        };
         self.refresh_cage(doc);
         Ok(changed)
+    }
+
+    fn graph_value_bounds_padded(
+        &self,
+        doc: &TimelineDoc,
+        scope: FrameValueScope,
+        time_bounds: TimeBounds,
+    ) -> Option<(f64, f64)> {
+        self.viewport.pane_y_ranges().graph?;
+        let y_mode = match self.viewport.mode {
+            crate::view::ViewMode::DopeSheet => return None,
+            crate::view::ViewMode::GraphEditor { y_mode }
+            | crate::view::ViewMode::Split { y_mode, .. } => y_mode,
+        };
+        if y_mode == crate::view::YAxisMode::Normalized {
+            return None;
+        }
+        let rows = self.indexed_rows(doc).ok()?;
+        let query = rows.query(&self.viewport, false);
+        if y_mode == crate::view::YAxisMode::GroupedByUnit {
+            // Check unit homogeneity across the exact framed scope rather than only expanded rows.
+            let mut first_unit = None;
+            let mut mixed = false;
+            let mut check_track = |track: super::TrackId| {
+                if let Some(entry) = doc.track(track)
+                    && matches!(entry.kind(), TrackKind::Curve(_))
+                {
+                    let unit = entry.properties().unit;
+                    if let Some(first) = first_unit {
+                        if first != unit {
+                            mixed = true;
+                        }
+                    } else {
+                        first_unit = Some(unit);
+                    }
+                }
+            };
+            match scope {
+                FrameValueScope::AllTracks => {
+                    for t in query.tracks(TrackVisibilityScope::AllTracks, false) {
+                        check_track(t);
+                    }
+                }
+                FrameValueScope::Filtered => {
+                    for t in query.tracks(TrackVisibilityScope::FilteredTree, false) {
+                        check_track(t);
+                    }
+                }
+                FrameValueScope::Selection => {
+                    let visible = |t| query.is_visible(t, TrackVisibilityScope::AllTracks);
+                    for &t in &self.selection.tracks {
+                        if visible(t) {
+                            check_track(t);
+                        }
+                    }
+                    for &(t, _) in &self.selection.keys {
+                        if visible(t) {
+                            check_track(t);
+                        }
+                    }
+                }
+            }
+            if mixed {
+                return None;
+            }
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut visit_val = |v: f64| {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        };
+        let mut visit_whole_track = |track: super::TrackId| {
+            let Ok(curve) = doc.curve_track(track) else {
+                return;
+            };
+            let min_t = time_bounds.min;
+            let max_t = time_bounds.max;
+            if let Ok(authored) =
+                doc.query_curve_range_bounds_cached(track, super::ReadView::Committed, min_t, max_t)
+                && let Ok([t_lo, t_hi]) = crate::view::curve_normalization_bounds(
+                    doc,
+                    track,
+                    super::ReadView::Committed,
+                    min_t,
+                    max_t,
+                    authored,
+                )
+            {
+                visit_val(t_lo);
+                visit_val(t_hi);
+            } else {
+                for &v in curve.values() {
+                    visit_val(v);
+                }
+                for &(_, pre) in curve.pre_values().entries() {
+                    visit_val(pre);
+                }
+            }
+        };
+        match scope {
+            FrameValueScope::AllTracks | FrameValueScope::Filtered => {
+                let vis = if scope == FrameValueScope::AllTracks {
+                    TrackVisibilityScope::AllTracks
+                } else {
+                    TrackVisibilityScope::FilteredTree
+                };
+                for track in query.tracks(vis, false) {
+                    visit_whole_track(track);
+                }
+            }
+            FrameValueScope::Selection => {
+                let visible = |track| query.is_visible(track, TrackVisibilityScope::AllTracks);
+                for &track in &self.selection.tracks {
+                    if visible(track) {
+                        visit_whole_track(track);
+                    }
+                }
+                for &(track, key_id) in &self.selection.keys {
+                    if visible(track)
+                        && let Ok(curve) = doc.curve_track(track)
+                        && let Some(k) = curve.key(key_id)
+                    {
+                        let has_mods = !curve.modifiers().is_empty();
+                        if has_mods {
+                            let tr = TickReal::from_tick(k.tick);
+                            if let Ok(authored) = doc.query_curve_range_bounds_cached(
+                                track,
+                                super::ReadView::Committed,
+                                tr,
+                                tr,
+                            ) && let Ok([t_lo, t_hi]) = crate::view::curve_normalization_bounds(
+                                doc,
+                                track,
+                                super::ReadView::Committed,
+                                tr,
+                                tr,
+                                authored,
+                            ) {
+                                visit_val(t_lo);
+                                visit_val(t_hi);
+                                continue;
+                            }
+                        }
+                        visit_val(k.value);
+                        if let Some(pre) = k.pre_value {
+                            visit_val(pre);
+                        }
+                    }
+                }
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return None;
+        }
+        let span = hi - lo;
+        let (mut vmin, mut vmax) = if span > 0.0 && span.is_finite() {
+            let pad = span * 0.12;
+            (lo - pad, hi + pad)
+        } else {
+            let pad = if lo - 1.0 < lo && hi + 1.0 > hi {
+                1.0
+            } else {
+                lo.abs().max(hi.abs()) * 0.12
+            };
+            (lo - pad, hi + pad)
+        };
+        if !vmin.is_finite() || !vmax.is_finite() || !(vmax - vmin).is_finite() {
+            vmin = lo.next_down();
+            vmax = hi.next_up();
+        }
+        if vmax <= vmin {
+            vmin = lo.next_down();
+            vmax = hi.next_up();
+        }
+        (vmin.is_finite() && vmax.is_finite() && vmax > vmin && (vmax - vmin).is_finite())
+            .then_some((vmin, vmax))
     }
 
     fn row_bounds(
@@ -735,6 +1012,13 @@ impl TimelineSession {
         delta.dirty_tracks = affected;
         Some(timeline_plan(delta))
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FrameValueScope {
+    AllTracks,
+    Filtered,
+    Selection,
 }
 
 pub(super) fn timeline_plan(mut delta: EditDelta) -> EditPlan {

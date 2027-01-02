@@ -368,8 +368,22 @@ fn keymap_exact_chords_presets_and_frame_behavior() {
         modifiers,
     };
     view.handle_input(&mut doc, f(plain)).unwrap();
+    for _ in 0..120 {
+        if !view.is_viewport_animating() {
+            break;
+        }
+        view.advance_view(&mut doc, 0.05).unwrap();
+    }
+    assert!(!view.is_viewport_animating());
     let small = view.viewport.time_spanned;
     view.handle_input(&mut doc, f(shift)).unwrap();
+    for _ in 0..120 {
+        if !view.is_viewport_animating() {
+            break;
+        }
+        view.advance_view(&mut doc, 0.05).unwrap();
+    }
+    assert!(!view.is_viewport_animating());
     assert!(view.viewport.time_spanned > small);
     view.key_map.bind(K::KeyF, Mask::NONE, Cmd::ClearSelection);
     view.handle_input(&mut doc, f(plain)).unwrap();

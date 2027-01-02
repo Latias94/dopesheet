@@ -72,6 +72,7 @@ fn zoom_scroll_and_pan_are_distinct_even_with_fractional_value_spans() {
             alt,
             ..Default::default()
         },
+        granularity: crate::WheelGranularity::Pixel,
     };
     let scroll = view
         .handle_input(&mut doc, wheel(0., 20., false, false))
@@ -97,10 +98,11 @@ fn zoom_scroll_and_pan_are_distinct_even_with_fractional_value_spans() {
             .changes;
         assert!(pan.viewport_changed && !pan.zoom_changed && !pan.scroll_changed);
     }
-    let mut combined = view
+    let frame_out = view
         .execute_command(&mut doc, TimelineCommand::FrameAll)
-        .unwrap()
-        .changes;
+        .unwrap();
+    assert!(frame_out.needs_tick);
+    let mut combined = view.advance_view(&mut doc, 0.5).unwrap().changes;
     assert!(combined.zoom_changed);
     combined.or_assign(scroll);
     assert!(combined.scroll_changed && combined.zoom_changed);
@@ -424,7 +426,7 @@ fn deleting_mixed_targets_reports_marker_identity_and_restore_categories() {
 
 #[test]
 fn pixel_deltas_round_identically_for_picking_panning_and_dragging() {
-    use crate::interaction::geometry::{rounded_delta, shifted_time};
+    use crate::interaction::geometry::{rounded_delta, shifted_time_ticks};
     let mut doc = setup(718);
     let (track, _) = add_curve(&mut doc, None, [key(930, 0.)]);
     let lane = clip_track(&mut doc);
@@ -434,7 +436,10 @@ fn pixel_deltas_round_identically_for_picking_panning_and_dragging() {
     let mut vp = view.viewport;
     let expected = TickReal::try_from_f64(46.5).unwrap();
     assert_eq!(vp.x_to_tick_real(4.).unwrap(), expected);
-    assert_eq!(shifted_time(&vp, TickReal::ZERO, 4.), expected);
+    assert_eq!(
+        shifted_time_ticks(TickReal::ZERO, vp.time_axis().unwrap().delta_ticks_f64(4.)),
+        expected
+    );
     vp.pan_x(4.).unwrap();
     assert_eq!(vp.time_min, expected);
     assert_eq!(rounded_delta(expected, TickReal::ZERO), 47);
@@ -484,6 +489,7 @@ fn large_offset_graph_pan_does_not_signal_zoom() {
                 alt,
                 ..Default::default()
             },
+            granularity: crate::WheelGranularity::Pixel,
         };
         let changes = view.handle_input(&mut doc, wheel).unwrap().changes;
         assert!(changes.viewport_changed);

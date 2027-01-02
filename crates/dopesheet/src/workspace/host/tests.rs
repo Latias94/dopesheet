@@ -426,3 +426,309 @@ fn reviewer_can_publish_markers_but_cannot_edit_keys_clips_or_history() {
     assert!(host.editor(pane).unwrap().undo().is_err());
     assert_eq!(host.history().undo_len(), 1);
 }
+
+#[test]
+fn edge_pan_paused_reverse_external() {
+    let mut doc = TimelineDoc::new(DocId(8310));
+    let mut curve = CurveTrack::default();
+    let _k = curve
+        .insert_key(CurveKey::new(
+            Tick(100),
+            1.0,
+            crate::curve::KeyTangent::default(),
+        ))
+        .unwrap();
+    let _track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let vp = Viewport2D {
+        time_spanned: 400.0,
+        canvas_px: (400.0, 280.0),
+        ..Default::default()
+    };
+    let profile = InteractionProfile {
+        drag_threshold_px: 0.0,
+        ..Default::default()
+    };
+    let paused = host.create_pane_with_profile(vp, profile).unwrap();
+    let reversed = host.create_pane_with_profile(vp, profile).unwrap();
+    let external = host.create_pane_with_profile(vp, profile).unwrap();
+
+    host.set_clock_binding(reversed, crate::ClockBinding::Independent)
+        .unwrap();
+    host.set_speed(reversed, -1.0).unwrap();
+    host.seek(reversed, TickReal::from_tick(Tick(300))).unwrap();
+    host.play(reversed).unwrap();
+
+    host.set_clock_binding(external, crate::ClockBinding::External)
+        .unwrap();
+    host.set_edit_capabilities(
+        external,
+        EditCapabilities::SELECTION | EditCapabilities::KEY_EDIT,
+    )
+    .unwrap();
+
+    // Begin marquee drags near the right edge on all three panes simultaneously (paused, reverse, External).
+    for id in [paused, reversed, external] {
+        host.dispatch_input(
+            id,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (200.0, 120.0),
+                modifiers: crate::Modifiers::default(),
+            },
+        )
+        .unwrap();
+        let out = host
+            .dispatch_input(
+                id,
+                TimelineInput::PointerMove {
+                    pointer_px: (395.0, 120.0),
+                    modifiers: crate::Modifiers::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(out.repaint_hint, crate::RepaintHint::Continuous);
+        assert!(out.needs_tick);
+    }
+
+    let mut intervals = Vec::new();
+    let frame = host.advance_frame_into(0.1, &mut intervals).unwrap();
+    assert!(frame.needs_redraw);
+    assert!(frame.needs_tick);
+    assert_eq!(frame.repaint_hint, crate::RepaintHint::Continuous);
+    // External pane contributed no playback interval, while paused + reversed did.
+    assert_eq!(intervals.len(), 2);
+    // Reversed pane moved playhead backward.
+    assert!(host.pane_playback(reversed).unwrap().playhead() < TickReal::from_tick(Tick(300)));
+    // ALL THREE panes (paused, reverse, External without TRANSPORT) auto-panned right!
+    for id in [paused, reversed, external] {
+        assert!(
+            host.pane(id).unwrap().session().viewport.time_min > TickReal::ZERO,
+            "pane {id:?} failed to edge auto-pan"
+        );
+    }
+}
+
+#[test]
+fn shared_clock_two_animating_panes() {
+    let mut doc = TimelineDoc::new(DocId(8311));
+    let mut curve = CurveTrack::default();
+    curve
+        .insert_key(CurveKey::new(
+            Tick(20),
+            0.0,
+            crate::curve::KeyTangent::default(),
+        ))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(
+            Tick(220),
+            1.0,
+            crate::curve::KeyTangent::default(),
+        ))
+        .unwrap();
+    doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let vp = Viewport2D {
+        time_spanned: 400.0,
+        canvas_px: (400.0, 280.0),
+        ..Default::default()
+    };
+    let p1 = host.create_pane(vp).unwrap();
+    let p2 = host.create_pane(vp).unwrap();
+
+    // Shared clock plays at 1x while BOTH panes trigger independent FrameAll animations.
+    host.play(p1).unwrap();
+    host.execute_command(p1, TimelineCommand::FrameAll).unwrap();
+    host.execute_command(p2, TimelineCommand::FrameAll).unwrap();
+    assert!(host.pane(p1).unwrap().session().is_viewport_animating());
+    assert!(host.pane(p2).unwrap().session().is_viewport_animating());
+
+    let mut intervals = Vec::with_capacity(4);
+    let dt = 0.05;
+    let frame = host.advance_frame_into(dt, &mut intervals).unwrap();
+    assert!(frame.needs_redraw && frame.needs_tick);
+    // Shared clock stepped ONCE (exact 0.05s = 35_280_000 flicks, NOT double-stepped!).
+    let expected_ticks = TickReal::try_from_f64(dt * crate::FLICKS_PER_SECOND as f64).unwrap();
+    assert_eq!(host.playback().playhead(), expected_ticks);
+    assert_eq!(host.pane_playback(p1).unwrap().playhead(), expected_ticks);
+    assert_eq!(host.pane_playback(p2).unwrap().playhead(), expected_ticks);
+    // Both panes stepped their animations independently.
+    assert!(host.pane(p1).unwrap().session().viewport.time_spanned < 400.0);
+    assert!(host.pane(p2).unwrap().session().viewport.time_spanned < 400.0);
+
+    // Link TIME_WINDOW: when p1 animates and propagates to p2, p2's conflicting animator is interrupted!
+    host.pause(p1).unwrap();
+    let group = LinkGroupId::from_raw(1, 1);
+    host.set_pane_link(p1, Some(group), PaneLinkPolicy::TIME_WINDOW)
+        .unwrap();
+    host.set_pane_link(p2, Some(group), PaneLinkPolicy::TIME_WINDOW)
+        .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::Wheel {
+            delta_x: 0.0,
+            delta_y: 40.0,
+            pointer_px: (100.0, 40.0),
+            modifiers: crate::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            granularity: crate::WheelGranularity::Line,
+        },
+    )
+    .unwrap();
+    // Give p2 an opposing target right after p1: newest user input on p2 immediately interrupts p1!
+    host.dispatch_input(
+        p2,
+        TimelineInput::Wheel {
+            delta_x: 0.0,
+            delta_y: -40.0,
+            pointer_px: (300.0, 40.0),
+            modifiers: crate::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            granularity: crate::WheelGranularity::Line,
+        },
+    )
+    .unwrap();
+    assert!(!host.pane(p1).unwrap().session().is_viewport_x_animating());
+    assert!(host.pane(p2).unwrap().session().is_viewport_x_animating());
+
+    host.advance_frame_into(0.016, &mut intervals).unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().viewport.time_spanned,
+        host.pane(p2).unwrap().session().viewport.time_spanned
+    );
+
+    // Settle p2 and verify Idle repaint hint (0% idle CPU).
+    for _ in 0..120 {
+        let f = host.advance_frame_into(0.016, &mut intervals).unwrap();
+        if !f.needs_tick {
+            assert_eq!(f.repaint_hint, crate::RepaintHint::Idle);
+            break;
+        }
+    }
+    assert!(!host.pane(p2).unwrap().session().is_viewport_animating());
+    assert_eq!(
+        host.advance_frame_into(0.016, &mut intervals)
+            .unwrap()
+            .repaint_hint,
+        crate::RepaintHint::Idle
+    );
+}
+
+#[test]
+fn advance_frame_preserves_cross_pane_capture_release_scrub_and_zero_alloc_sync() {
+    let (mut host, p1, track, key) = fixture();
+    let vp = host.pane(p1).unwrap().session().viewport;
+    let p2 = host.create_pane(vp).unwrap();
+    let group = LinkGroupId::from_raw(9, 1);
+    host.set_pane_link(
+        p1,
+        Some(group),
+        PaneLinkPolicy::TIME_WINDOW | PaneLinkPolicy::SELECTION,
+    )
+    .unwrap();
+    host.set_pane_link(
+        p2,
+        Some(group),
+        PaneLinkPolicy::TIME_WINDOW | PaneLinkPolicy::SELECTION,
+    )
+    .unwrap();
+
+    // 1. Cross-pane publication cancels p1's drag and queues Release; advance_frame_into must NOT swallow it!
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (50.0, 40.0),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (70.0, 40.0),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    rename(&mut host, track, "cross-pane-cancel");
+    let mut intervals = Vec::with_capacity(4);
+    host.advance_frame_into(0.016, &mut intervals).unwrap();
+    assert_eq!(
+        host.take_pending_capture_release(p1),
+        CaptureEffect::Release(PointerButton::Primary)
+    );
+    assert_eq!(
+        host.take_pending_capture_release(p1),
+        CaptureEffect::NoChange
+    );
+
+    // 2. Paused ruler Scrub edge auto-pan records synthetic interval AND mirrors seek revision to shared peer!
+    let seek_rev_before = host.transport_revisions(p2).unwrap().seek;
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (200.0, 10.0),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (396.0, 10.0),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    let frame = host.advance_frame_into(0.1, &mut intervals).unwrap();
+    assert!(frame.playback_interval.delta != TickReal::ZERO);
+    assert!(
+        intervals
+            .iter()
+            .any(|e| e.session_id == p1 && e.interval.delta != TickReal::ZERO)
+    );
+    assert!(host.transport_revisions(p2).unwrap().seek > seek_rev_before);
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (396.0, 10.0),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+
+    // 3. Shared-clock follow suspension automatically clears across peer pause->play with ZERO idle frames!
+    host.pane_mut(p1).unwrap().session_mut().follow_mode = crate::PlayheadFollowMode::Continuous;
+    host.play(p1).unwrap();
+    host.pane_mut(p1)
+        .unwrap()
+        .session_mut()
+        .suspend_follow_if_playing();
+    assert!(host.pane(p1).unwrap().session().is_follow_suspended());
+    host.pause(p2).unwrap();
+    host.play(p2).unwrap();
+    assert!(!host.pane(p1).unwrap().session().is_follow_suspended());
+    host.pause(p2).unwrap();
+
+    // 4. Warmed advance_frame() allocates 0 B on the Rust heap!
+    let _ = host.advance_frame(0.016).unwrap();
+    let _ = host
+        .pane_mut(p1)
+        .unwrap()
+        .session_mut()
+        .selection
+        .select_key(track, key, crate::interaction::SelectionIntent::Replace);
+    host.sync_links(p1).unwrap();
+    let alloc = allocation_counter::measure(|| {
+        let _ = host.advance_frame(0.016).unwrap();
+    });
+    assert_eq!(alloc.bytes_total, 0);
+}

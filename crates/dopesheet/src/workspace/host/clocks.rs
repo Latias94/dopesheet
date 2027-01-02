@@ -1,10 +1,20 @@
 use super::{
-    EvalInterval, MISSING_PANE, MultiViewHost, PlaybackController, Result, SessionId, TickReal, Vec,
+    CoreError, EvalInterval, MISSING_PANE, MultiViewHost, PaneLinkPolicy, PlanResult, PlayState,
+    PlaybackController, Result, SessionId, TickReal, Vec,
 };
 use crate::{
-    BoundsScope, ClockBinding, PanePlaybackInterval, SeekCause, TickRange, TimeBounds,
+    BoundsScope, ClockBinding, PanePlaybackInterval, RepaintHint, SeekCause, TickRange, TimeBounds,
     TransportRevisions,
 };
+
+/// Result of advancing playback clocks and clockless view motion across all panes by one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameOutcome {
+    pub playback_interval: EvalInterval,
+    pub needs_redraw: bool,
+    pub repaint_hint: RepaintHint,
+    pub needs_tick: bool,
+}
 
 #[derive(Debug)]
 pub(super) struct GroupClock {
@@ -176,6 +186,108 @@ impl MultiViewHost {
         out.clear();
         self.step_clocks(dt_secs, |entry| out.push(entry))
     }
+
+    /// Advances playback clocks once (filling `out` in session order) and advances clockless
+    /// wall-clock UI view motion (`EdgeAutoPan`, `ViewportAnimator`, `PlayheadFollowMode`) on
+    /// every pane (including `External`, paused, and reversed panes). Linked `TIME_WINDOW` /
+    /// `GRAPH_Y` changes propagate to peer panes and interrupt only conflicting axis animations.
+    pub fn advance_frame_into(
+        &mut self,
+        dt_secs: f64,
+        out: &mut Vec<PanePlaybackInterval>,
+    ) -> PlanResult<FrameOutcome> {
+        if !dt_secs.is_finite() || dt_secs < 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("advance_frame dt_secs").into());
+        }
+        self.reconcile_external_doc_edit()?;
+        let mut playback_interval = self.step_playback_into(dt_secs, out)?;
+        let mut needs_redraw = out
+            .iter()
+            .any(|entry| entry.interval.delta != TickReal::ZERO);
+
+        let mut ids = core::mem::take(&mut self.pane_id_scratch);
+        ids.clear();
+        ids.extend(self.panes.keys().copied());
+        let mut pushed_tw = core::mem::take(&mut self.pushed_time_window_scratch);
+        pushed_tw.clear();
+
+        let result: PlanResult<()> = (|| {
+            for &id in &ids {
+                let allow_follow = !pushed_tw.contains(&id);
+                let outcome = {
+                    let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
+                    pane.session
+                        .advance_view_for_host(&mut self.doc, dt_secs, allow_follow)?
+                };
+                if self.expected_preview != self.doc.active_preview_stamp() {
+                    self.observe_preview();
+                }
+                if let Some(interval) = outcome.playback_interval {
+                    // Always mirror synthetic Scrub seeks (even same-tick) so TransportRevisions::seek stays in sync.
+                    self.mirror_shared_playback(id);
+                    if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.last_interval = Some(interval);
+                    }
+                    out.push(PanePlaybackInterval {
+                        session_id: id,
+                        interval,
+                    });
+                    if playback_interval.delta == TickReal::ZERO {
+                        playback_interval = interval;
+                    }
+                    needs_redraw = true;
+                } else if outcome.changes.playhead_changed {
+                    self.mirror_shared_playback(id);
+                }
+                if outcome.changes.viewport_changed
+                    || outcome.changes.selection_changed
+                    || outcome.changes.playhead_changed
+                    || outcome.playback_interval.is_some()
+                {
+                    self.sync_known_fields_tracking(
+                        id,
+                        PaneLinkPolicy::TIME_WINDOW
+                            | PaneLinkPolicy::GRAPH_Y
+                            | PaneLinkPolicy::SELECTION
+                            | PaneLinkPolicy::PLAYHEAD,
+                        Some(&mut pushed_tw),
+                    );
+                }
+                needs_redraw |= outcome.needs_redraw;
+            }
+            Ok(())
+        })();
+
+        self.pane_id_scratch = ids;
+        self.pushed_time_window_scratch = pushed_tw;
+        result?;
+
+        let mut repaint_hint = RepaintHint::Idle;
+        for pane in self.panes.values() {
+            repaint_hint = repaint_hint.merge(pane.session.view_repaint_hint());
+            if pane.clock != ClockBinding::External
+                && pane.session.playback().state() == PlayState::Playing
+                && pane.session.playback().speed() != 0.0
+            {
+                repaint_hint = repaint_hint.merge(RepaintHint::Continuous);
+            }
+        }
+        Ok(FrameOutcome {
+            playback_interval,
+            needs_redraw,
+            repaint_hint,
+            needs_tick: repaint_hint.needs_tick(),
+        })
+    }
+
+    /// Zero-allocation steady-state wrapper around [`Self::advance_frame_into`] when per-pane
+    /// intervals are not needed.
+    pub fn advance_frame(&mut self, dt_secs: f64) -> PlanResult<FrameOutcome> {
+        let mut intervals = core::mem::take(&mut self.interval_scratch);
+        let result = self.advance_frame_into(dt_secs, &mut intervals);
+        self.interval_scratch = intervals;
+        result
+    }
     fn step_clocks(
         &mut self,
         dt_secs: f64,
@@ -276,7 +388,10 @@ impl MultiViewHost {
 
     /// Starts playback on the clock bound to `id`.
     pub fn play(&mut self, id: SessionId) -> Result<()> {
-        self.transport(id, |session| session.playback_mut().play())
+        self.transport(id, |session| {
+            session.playback_mut().play();
+            session.resume_follow();
+        })
     }
 
     /// Pauses playback on the clock bound to `id`.
@@ -286,7 +401,12 @@ impl MultiViewHost {
 
     /// Toggles playback on the clock bound to `id`.
     pub fn toggle_playback(&mut self, id: SessionId) -> Result<()> {
-        self.transport(id, |session| session.playback_mut().toggle())
+        self.transport(id, |session| {
+            session.playback_mut().toggle();
+            if session.playback().state() == PlayState::Playing {
+                session.resume_follow();
+            }
+        })
     }
 
     /// Sets the playback speed multiplier on the clock bound to `id`.

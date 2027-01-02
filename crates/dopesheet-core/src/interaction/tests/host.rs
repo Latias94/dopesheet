@@ -36,6 +36,7 @@ fn wheel(modifiers: Modifiers) -> TimelineInput {
         delta_y: 10.,
         pointer_px: (100., 40.),
         modifiers,
+        granularity: crate::WheelGranularity::Pixel,
     }
 }
 
@@ -541,12 +542,26 @@ fn framing_is_atomic_and_disambiguates_unchanged_selection_from_no_selection() {
         view.frame_key_behavior = policy;
         view.handle_input(&mut doc, press(TimelineKey::KeyF, modifier))
             .unwrap();
+        for _ in 0..120 {
+            if !view.is_viewport_animating() {
+                break;
+            }
+            view.advance_view(&mut doc, 0.05).unwrap();
+        }
+        assert!(!view.is_viewport_animating());
         assert_eq!(view.viewport.time_spanned, expected);
     }
     view.selection.clear();
     view.frame_visible(&doc).unwrap();
     view.handle_input(&mut doc, press(TimelineKey::KeyF, false))
         .unwrap();
+    for _ in 0..120 {
+        if !view.is_viewport_animating() {
+            break;
+        }
+        view.advance_view(&mut doc, 0.05).unwrap();
+    }
+    assert!(!view.is_viewport_animating());
     assert_eq!(view.viewport.time_spanned, 250.);
     add_curve(&mut doc, None, [key(i64::MAX, 0.)]);
     assert!(view.frame_all(&doc).unwrap());

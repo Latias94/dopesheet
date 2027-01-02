@@ -11,6 +11,8 @@ pub(super) struct MarkerDrag {
     pub lease: LeaseId,
     pub edge: Option<MarkerEdge>,
     pub origin: Point,
+    pub origin_tick: crate::time::TickReal,
+    pub begin_viewport: crate::view::Viewport2D,
     pub anchor: Tick,
     pub primary_duration: Tick,
     pub markers: Vec<MarkerId>,
@@ -106,6 +108,7 @@ impl TimelineSession {
         {
             return Ok(());
         }
+        let origin_tick = self.viewport.x_to_tick_real(f64::from(origin.0))?;
         if self.profile.drag_threshold_px > 0.0 {
             self.gesture = Some(Gesture::Pending(super::PendingDrag {
                 stamp: doc.publication_stamp(),
@@ -115,6 +118,8 @@ impl TimelineSession {
                 saved_selection: Some(saved_selection),
                 capabilities: self.capabilities,
                 origin,
+                origin_tick,
+                begin_viewport: self.viewport,
                 kind: super::PendingKind::Marker {
                     track,
                     marker,
@@ -123,10 +128,11 @@ impl TimelineSession {
             }));
             return Ok(());
         }
-        self.activate_marker_drag(doc, track, marker, edge, origin)
+        self.activate_marker_drag(doc, track, marker, edge, origin, origin_tick, self.viewport)
             .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn activate_marker_drag(
         &mut self,
         doc: &mut TimelineDoc,
@@ -134,6 +140,8 @@ impl TimelineSession {
         marker: MarkerId,
         edge: Option<MarkerEdge>,
         origin: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
     ) -> Result<LeaseId> {
         if !self.capabilities.contains(Caps::MARKER_EDIT) || !editable(doc, track) {
             return Err(CoreError::EditRejected("marker not editable"));
@@ -175,6 +183,8 @@ impl TimelineSession {
             lease,
             edge,
             origin,
+            origin_tick,
+            begin_viewport,
             anchor,
             primary_duration: range.duration(),
             markers,

@@ -305,10 +305,14 @@ pub(crate) fn advance_playback(
     ws: &mut DopesheetWorkspace,
     out: &mut TimelineWidgetOutput,
 ) -> PlanResult<()> {
+    let dt = f64::from(ui.io().delta_time().max(0.0));
     if ws.playback().is_playing() {
-        let elapsed =
-            f64::from(ui.io().delta_time().max(0.0)) * ws.doc().timebase().ticks_per_second as f64;
+        let elapsed = dt * ws.doc().timebase().ticks_per_second as f64;
         out.accept(&ws.handle_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
+    }
+    if ws.session().view_repaint_hint().needs_tick() || ws.playback().is_playing() {
+        let view_out = ws.advance_view(dt)?;
+        out.accept(&view_out);
     }
     Ok(())
 }

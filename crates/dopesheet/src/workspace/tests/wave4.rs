@@ -494,6 +494,7 @@ fn row_scaling_and_scroll_report_the_projected_anchor() {
             delta_y: -1.,
             pointer_px: (50., 80.),
             modifiers: Modifiers::default(),
+            granularity: crate::WheelGranularity::Pixel,
         })
         .unwrap();
     assert!(out.changes.scroll_changed && !out.changes.zoom_changed);
@@ -506,6 +507,7 @@ fn row_scaling_and_scroll_report_the_projected_anchor() {
                 ctrl: true,
                 ..Default::default()
             },
+            granularity: crate::WheelGranularity::Pixel,
         })
         .unwrap();
     assert!(out.changes.zoom_changed && !out.changes.scroll_changed);
@@ -531,6 +533,7 @@ fn graph_pan_with_one_ulp_of_span_drift_is_not_zoom() {
             delta_y: -84.,
             pointer_px: (90., 90.),
             modifiers: Modifiers::default(),
+            granularity: crate::WheelGranularity::Pixel,
         })
         .unwrap();
     let vp = ws.session().viewport;
@@ -563,6 +566,7 @@ fn graph_pan_at_large_offsets_preserves_host_zoom_state() {
                     alt,
                     ..Default::default()
                 },
+                granularity: crate::WheelGranularity::Pixel,
             })
             .unwrap();
         assert!(out.changes.viewport_changed);

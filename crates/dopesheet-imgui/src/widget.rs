@@ -382,7 +382,7 @@ impl TimelineWidget {
         });
         out.finish_capture(&mut ws, start_button);
         out.pending_transaction = ws.pending_transaction().is_some();
-        out.needs_tick = transport.is_playing();
+        out.needs_tick = ws.session().repaint_hint().needs_tick();
         Ok(())
     }
 

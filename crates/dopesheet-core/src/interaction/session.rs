@@ -31,15 +31,17 @@ use super::curve_gesture::{
     CurveAction, CurveDrag, CurveStart, DuplicateKeysDrag, PreparedCurveDrag,
 };
 use super::geometry::{
-    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
+    Geometry, Point, editable, in_pane, rounded_delta, selection_rect, world_drag_x,
 };
 use super::hit::{CageHandle, HitRadii, HitTarget, HitTest};
 use super::input::{
-    CursorHint, InputOutcome, LeaseEvent, Modifiers, PointerButton, TimelineInput, TimelineKey,
+    CursorHint, InputOutcome, LeaseEvent, Modifiers, PlayheadFollowMode, PointerButton,
+    RepaintHint, TimelineInput, TimelineKey, WheelGranularity,
 };
 use super::input::{
     EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, ShiftClickBehavior,
 };
+use super::motion::ViewportAnimator;
 use super::playback::{PlayState, PlaybackController};
 use super::selection::{Marquee, SelectionIntent, SelectionScope, SelectionSet};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
@@ -104,6 +106,11 @@ pub struct TimelineSession {
     pub retime_cage_enabled: bool,
     pub tool_mode: EditToolMode,
     pub retime_pivot_mode: RetimePivotMode,
+    pub follow_mode: PlayheadFollowMode,
+    follow_suspended_at_state_rev: Option<u64>,
+    viewport_animator: ViewportAnimator,
+    last_drag_direction: core::cmp::Ordering,
+    last_drag_viewport: Option<Viewport2D>,
     pub follow_active_preview: bool,
     pub shift_click_behavior: ShiftClickBehavior,
     pub frame_key_behavior: FrameKeyBehavior,
@@ -189,6 +196,8 @@ pub(super) struct PendingDrag {
     pub saved_selection: Option<(SelectionSet, u64)>,
     pub capabilities: Caps,
     pub origin: Point,
+    pub origin_tick: TickReal,
+    pub begin_viewport: Viewport2D,
     pub kind: PendingKind,
 }
 
@@ -210,6 +219,8 @@ enum Gesture {
     Clip {
         drag: ClipDrag,
         origin: Point,
+        origin_tick: TickReal,
+        begin_viewport: Viewport2D,
         cursor: CursorHint,
     },
 }
@@ -258,6 +269,11 @@ impl TimelineSession {
             retime_cage_enabled: false,
             tool_mode: EditToolMode::default(),
             retime_pivot_mode: RetimePivotMode::default(),
+            follow_mode: PlayheadFollowMode::default(),
+            follow_suspended_at_state_rev: None,
+            viewport_animator: ViewportAnimator::default(),
+            last_drag_direction: core::cmp::Ordering::Equal,
+            last_drag_viewport: None,
             follow_active_preview: false,
             shift_click_behavior: ShiftClickBehavior::default(),
             frame_key_behavior: FrameKeyBehavior::default(),
@@ -313,6 +329,336 @@ impl TimelineSession {
     /// True when the session has frozen an active preview/overlay gesture awaiting host approval.
     pub const fn is_awaiting_commit(&self) -> bool {
         self.awaiting_commit
+    }
+
+    /// Immediately stops any in-flight smooth viewport transition (wheel zoom, frame, page follow).
+    pub fn interrupt_viewport_animation(&mut self) {
+        self.viewport_animator.interrupt();
+    }
+
+    /// Stops only an in-flight horizontal (time) viewport animation, preserving Y animations.
+    pub fn interrupt_viewport_x(&mut self) {
+        self.viewport_animator.interrupt_x();
+    }
+
+    /// Stops only an in-flight vertical (value) viewport animation, preserving X animations.
+    pub fn interrupt_viewport_y(&mut self) {
+        self.viewport_animator.interrupt_y();
+    }
+
+    /// True while a smooth horizontal (time) viewport transition is actively stepping.
+    pub fn is_viewport_x_animating(&self) -> bool {
+        self.viewport_animator.x_active(self.viewport)
+    }
+
+    /// True while a smooth vertical (value) viewport transition is actively stepping.
+    pub fn is_viewport_y_animating(&self) -> bool {
+        self.viewport_animator.y_active(self.viewport)
+    }
+
+    /// True while any smooth viewport transition is actively stepping toward a target.
+    pub fn is_viewport_animating(&self) -> bool {
+        self.viewport_animator.is_active_for(self.viewport)
+    }
+
+    /// True when `PlayheadFollowMode` was temporarily yielded by manual pan/zoom/frame during the
+    /// current playback run. Automatically resets whenever playback transitions (pause/play) even
+    /// across `Shared`/`Group` peer clocks and idle periods.
+    pub const fn is_follow_suspended(&self) -> bool {
+        matches!(self.playback.state(), PlayState::Playing)
+            && matches!(self.follow_suspended_at_state_rev, Some(rev) if rev == self.playback.revisions().state)
+    }
+
+    /// Temporarily yields `PlayheadFollowMode` for the current playback run if currently playing.
+    pub fn suspend_follow_if_playing(&mut self) {
+        if self.playback.state() == PlayState::Playing {
+            self.follow_suspended_at_state_rev = Some(self.playback.revisions().state);
+        }
+    }
+
+    /// Re-enables `PlayheadFollowMode` after a manual pan/zoom/frame suspension.
+    pub fn resume_follow(&mut self) {
+        self.follow_suspended_at_state_rev = None;
+    }
+
+    pub(super) fn is_edge_auto_pan_active(&self) -> bool {
+        if self.awaiting_commit {
+            return false;
+        }
+        let Some(pointer) = self.last_pointer else {
+            return false;
+        };
+        let eligible = match &self.gesture {
+            Some(Gesture::Curve(drag)) => match drag.action {
+                CurveAction::Cage {
+                    handle: CageHandle::Top | CageHandle::Bottom,
+                    ..
+                } => false,
+                CurveAction::Move { .. }
+                    if self.profile.shift_axis_lock
+                        && self.last_modifiers.shift
+                        && self
+                            .viewport
+                            .pane_y_ranges()
+                            .graph
+                            .is_some_and(|pane| in_pane(drag.origin.1, pane))
+                        && (pointer.1 - drag.origin.1).abs()
+                            > (pointer.0 - drag.origin.0).abs() =>
+                {
+                    false
+                }
+                _ => true,
+            },
+            Some(Gesture::DuplicateKeys(drag)) => {
+                !(self.profile.shift_axis_lock
+                    && self.last_modifiers.shift
+                    && self
+                        .viewport
+                        .pane_y_ranges()
+                        .graph
+                        .is_some_and(|pane| in_pane(drag.origin.1, pane))
+                    && (pointer.1 - drag.origin.1).abs() > (pointer.0 - drag.origin.0).abs())
+            }
+            Some(Gesture::Marker(_) | Gesture::Marquee(_) | Gesture::Scrub) => true,
+            #[cfg(feature = "nle")]
+            Some(Gesture::Clip { .. }) => true,
+            _ => false,
+        };
+        if !eligible {
+            return false;
+        }
+        let vx = super::motion::edge_auto_pan_velocity_x(
+            self.profile.edge_auto_pan,
+            &self.viewport,
+            pointer,
+        );
+        vx != 0.0 && super::motion::remaining_pan_room_px(&self.viewport, vx > 0.0) > 0.0
+    }
+
+    /// View-only repaint hint (viewport animations and edge auto-pan, excluding playback clocks).
+    pub fn view_repaint_hint(&self) -> RepaintHint {
+        if self.is_viewport_animating() || self.is_edge_auto_pan_active() {
+            RepaintHint::Continuous
+        } else {
+            RepaintHint::Idle
+        }
+    }
+
+    /// Single scheduling source telling host event loops whether another frame is needed.
+    pub fn repaint_hint(&self) -> RepaintHint {
+        if (self.playback.state() == PlayState::Playing && self.playback.speed() != 0.0)
+            || self.is_viewport_animating()
+            || self.is_edge_auto_pan_active()
+        {
+            RepaintHint::Continuous
+        } else {
+            RepaintHint::Idle
+        }
+    }
+
+    /// Advances clockless wall-clock UI view motion (`EdgeAutoPan` -> `ViewportAnimator` ->
+    /// `PlayheadFollowMode`) by `dt_secs` seconds without advancing playback clocks.
+    /// Operates independently of `playback.speed()`, reverse playback, pause state, and
+    /// `EditCapabilities::TRANSPORT`.
+    pub fn advance_view(
+        &mut self,
+        doc: &mut TimelineDoc,
+        dt_secs: f64,
+    ) -> PlanResult<InputOutcome> {
+        self.advance_view_internal(doc, dt_secs, true, false)
+    }
+
+    /// Host-internal variant allowing multi-pane hosts to suppress redundant peer `PlayheadFollow`
+    /// after a linked `TIME_WINDOW` push and preserve queued cross-pane `CaptureEffect::Release`.
+    #[doc(hidden)]
+    pub fn advance_view_for_host(
+        &mut self,
+        doc: &mut TimelineDoc,
+        dt_secs: f64,
+        allow_follow: bool,
+    ) -> PlanResult<InputOutcome> {
+        self.advance_view_internal(doc, dt_secs, allow_follow, true)
+    }
+
+    fn advance_view_internal(
+        &mut self,
+        doc: &mut TimelineDoc,
+        dt_secs: f64,
+        allow_follow: bool,
+        preserve_capture_release: bool,
+    ) -> PlanResult<InputOutcome> {
+        if !dt_secs.is_finite() || dt_secs < 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("advance_view dt_secs").into());
+        }
+        let before = BeforeInput::capture(self, doc);
+        let before_vp = self.viewport;
+        let pre_existing_release = self.pending_capture_release.take();
+        let mut outcome = InputOutcome {
+            lease_event: self.sync_document(doc)?,
+            ..InputOutcome::default()
+        };
+        let queued_release = if preserve_capture_release {
+            self.pending_capture_release.take().or(pre_existing_release)
+        } else {
+            if self.pending_capture_release.is_none() {
+                self.pending_capture_release = pre_existing_release;
+            }
+            None
+        };
+
+        // 1. Edge auto-panning (or linked-viewport resampling) during active drags.
+        let mut resampled_drag = false;
+        if dt_secs > 0.0
+            && self.is_edge_auto_pan_active()
+            && let Some(pointer) = self.last_pointer
+        {
+            let dx = super::motion::edge_auto_pan_dx(
+                self.profile.edge_auto_pan,
+                &self.viewport,
+                pointer,
+                dt_secs,
+            );
+            if dx != 0.0 {
+                let prev_viewport = self.viewport;
+                self.viewport_animator.interrupt_x();
+                if self.viewport.pan_x(dx).is_ok() {
+                    let drag_dir = if self.last_drag_direction != core::cmp::Ordering::Equal {
+                        self.last_drag_direction
+                    } else if dx > 0.0 {
+                        core::cmp::Ordering::Greater
+                    } else {
+                        core::cmp::Ordering::Less
+                    };
+                    self.try_refresh_rows(doc)?;
+                    if let Err(err) = self.apply_drag_sample(
+                        doc,
+                        pointer,
+                        self.last_modifiers,
+                        drag_dir,
+                        &mut outcome,
+                    ) {
+                        self.viewport = prev_viewport;
+                        if preserve_capture_release {
+                            self.pending_capture_release = queued_release;
+                        }
+                        return Err(err);
+                    }
+                    resampled_drag = true;
+                }
+            }
+        }
+        if !resampled_drag
+            && !self.awaiting_commit
+            && self
+                .last_drag_viewport
+                .is_some_and(|vp| vp != self.viewport)
+            && let Some(pointer) = self.last_pointer
+            && self.gesture.is_some()
+        {
+            self.try_refresh_rows(doc)?;
+            if let Err(err) = self.apply_drag_sample(
+                doc,
+                pointer,
+                self.last_modifiers,
+                self.last_drag_direction,
+                &mut outcome,
+            ) {
+                if preserve_capture_release {
+                    self.pending_capture_release = queued_release;
+                }
+                return Err(err);
+            }
+        }
+
+        // 2. Independent per-axis exponential viewport animator step.
+        self.viewport_animator
+            .step(&mut self.viewport, dt_secs, self.profile.reduced_motion)?;
+
+        // 3. Playhead follow (only affects horizontal X axis; never interrupts independent Y anims).
+        if allow_follow
+            && self.follow_mode != PlayheadFollowMode::Off
+            && !self.is_follow_suspended()
+            && self.playback.state() == PlayState::Playing
+            && self.gesture.is_none()
+            && self.viewport.validate().is_ok()
+        {
+            let playhead = self.playback.playhead();
+            match self.follow_mode {
+                PlayheadFollowMode::Off => {}
+                PlayheadFollowMode::Continuous => {
+                    self.viewport_animator.interrupt_x();
+                    let raw_min = super::motion::offset_tick_real(
+                        playhead,
+                        -self.viewport.time_spanned * 0.5,
+                    );
+                    if let Ok(target_min) =
+                        super::motion::clamp_time_min_for_span(raw_min, self.viewport.time_spanned)
+                    {
+                        let candidate = Viewport2D {
+                            time_min: target_min,
+                            ..self.viewport
+                        };
+                        if candidate.validate().is_ok() {
+                            self.viewport = candidate;
+                        }
+                    }
+                }
+                PlayheadFollowMode::Page => {
+                    let target_vp = self.viewport_animator.target_viewport(self.viewport);
+                    if let Ok(target_max) = target_vp.time_max()
+                        && (playhead < target_vp.time_min || playhead > target_max)
+                    {
+                        let leading_frac = if self.playback.speed() < 0.0 {
+                            0.85
+                        } else {
+                            0.15
+                        };
+                        let raw_min = super::motion::offset_tick_real(
+                            playhead,
+                            -target_vp.time_spanned * leading_frac,
+                        );
+                        if self
+                            .viewport_animator
+                            .set_target_x(
+                                &mut self.viewport,
+                                raw_min,
+                                target_vp.time_spanned,
+                                None,
+                                super::motion::FRAME_TAU_SECS,
+                                self.profile.reduced_motion,
+                            )
+                            .is_ok()
+                            && !self.profile.reduced_motion
+                            && dt_secs > 0.0
+                        {
+                            let _ = self
+                                .viewport_animator
+                                .step(&mut self.viewport, dt_secs, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.gesture.is_some() {
+            outcome.cursor = self.cursor;
+        } else if self.viewport != before_vp {
+            if let Some(pointer) = self.last_pointer {
+                self.update_hover(doc, pointer, &mut outcome);
+            } else {
+                self.clear_hover();
+            }
+        }
+
+        self.refresh_cage(doc);
+        before.finish(self, doc, &mut outcome);
+        if preserve_capture_release {
+            self.pending_capture_release = queued_release;
+            outcome.capture = CaptureEffect::NoChange;
+        }
+        outcome.repaint_hint = self.repaint_hint();
+        outcome.needs_tick = outcome.repaint_hint.needs_tick();
+        Ok(outcome)
     }
 
     /// Freezes the current active gesture for external host approval, releasing pointer capture

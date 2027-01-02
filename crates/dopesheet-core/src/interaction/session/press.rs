@@ -23,9 +23,12 @@ impl TimelineSession {
             return Ok(());
         }
         self.viewport.validate()?;
+        self.viewport_animator.interrupt();
         self.snap.reset();
         self.last_pointer = Some(pointer);
         self.last_modifiers = modifiers;
+        self.last_drag_direction = core::cmp::Ordering::Equal;
+        self.last_drag_viewport = None;
         outcome.consumed = true;
         outcome.needs_redraw = true;
         if button == PointerButton::Middle {
@@ -185,6 +188,8 @@ impl TimelineSession {
                                 } else {
                                     CursorHint::Grabbing
                                 };
+                                let origin_tick =
+                                    self.viewport.x_to_tick_real(f64::from(pointer.0))?;
                                 self.gesture = Some(Gesture::Pending(PendingDrag {
                                     stamp: doc.publication_stamp(),
                                     view: self.read_view(),
@@ -193,6 +198,8 @@ impl TimelineSession {
                                     saved_selection: Some(saved.clone()),
                                     capabilities: self.capabilities,
                                     origin: pointer,
+                                    origin_tick,
+                                    begin_viewport: self.viewport,
                                     kind: PendingKind::Clip {
                                         track,
                                         clip,
@@ -205,8 +212,18 @@ impl TimelineSession {
                                 }));
                                 Ok(())
                             } else {
+                                let origin_tick =
+                                    self.viewport.x_to_tick_real(f64::from(pointer.0))?;
                                 self.begin_clip_drag(
-                                    doc, track, clip, edge, pointer, modifiers, tool_mode,
+                                    doc,
+                                    track,
+                                    clip,
+                                    edge,
+                                    pointer,
+                                    origin_tick,
+                                    self.viewport,
+                                    modifiers,
+                                    tool_mode,
                                 )
                             }
                         }
@@ -285,6 +302,7 @@ impl TimelineSession {
                 self.select_key_column(doc, keys.tick);
                 return Ok(());
             }
+            let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
             self.gesture = Some(Gesture::Pending(PendingDrag {
                 stamp: doc.publication_stamp(),
                 view: self.read_view(),
@@ -293,6 +311,8 @@ impl TimelineSession {
                 saved_selection: None,
                 capabilities: self.capabilities,
                 origin: pointer,
+                origin_tick,
+                begin_viewport: self.viewport,
                 kind: PendingKind::DuplicateKeys {
                     focus: track,
                     anchor: keys.tick,
@@ -432,6 +452,7 @@ impl TimelineSession {
         if keys.is_empty() {
             return Ok(());
         }
+        let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
         let pending = PendingDrag {
             stamp: doc.publication_stamp(),
             view: self.read_view(),
@@ -440,6 +461,8 @@ impl TimelineSession {
             saved_selection: Some(saved_selection),
             capabilities: self.capabilities,
             origin: pointer,
+            origin_tick,
+            begin_viewport: self.viewport,
             kind: PendingKind::Curve {
                 focus,
                 action,
@@ -460,6 +483,8 @@ impl TimelineSession {
     ) -> Result<LeaseId> {
         let PendingDrag {
             origin: pointer,
+            origin_tick,
+            begin_viewport,
             kind:
                 PendingKind::Curve {
                     focus,
@@ -472,8 +497,10 @@ impl TimelineSession {
             unreachable!("expected curve pending drag")
         };
         let prepared = PreparedCurveDrag::new(
-            CurveStart {
+            &CurveStart {
                 origin: pointer,
+                origin_tick,
+                begin_viewport,
                 geometry: self.geometry(doc),
                 focus,
             },
@@ -488,10 +515,13 @@ impl TimelineSession {
         Ok(lease)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn activate_duplicate_drag(
         &mut self,
         doc: &TimelineDoc,
         origin: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
         focus: TrackId,
         anchor: super::Tick,
         value: Option<f64>,
@@ -501,8 +531,10 @@ impl TimelineSession {
             return;
         }
         let drag = DuplicateKeysDrag::begin(
-            CurveStart {
+            &CurveStart {
                 origin,
+                origin_tick,
+                begin_viewport,
                 geometry: self.geometry(doc),
                 focus,
             },
@@ -644,6 +676,10 @@ impl TimelineSession {
         modifiers: Modifiers,
     ) {
         let intent = self.intent(modifiers);
+        let origin_tick = self
+            .viewport
+            .x_to_tick_real(f64::from(pointer.0))
+            .unwrap_or(self.viewport.time_min);
         if self.profile.drag_threshold_px > 0.0 {
             self.gesture = Some(Gesture::Pending(PendingDrag {
                 stamp: doc.publication_stamp(),
@@ -653,17 +689,28 @@ impl TimelineSession {
                 saved_selection: None,
                 capabilities: self.capabilities,
                 origin: pointer,
+                origin_tick,
+                begin_viewport: self.viewport,
                 kind: PendingKind::Marquee { row, intent },
             }));
             return;
         }
-        self.activate_marquee(doc, pointer, row, intent);
+        self.activate_marquee(
+            doc,
+            pointer,
+            origin_tick,
+            self.viewport.scroll_y_px,
+            row,
+            intent,
+        );
     }
 
     pub(super) fn activate_marquee(
         &mut self,
         doc: &TimelineDoc,
         pointer: Point,
+        origin_tick: crate::time::TickReal,
+        origin_scroll_y_px: f32,
         row: Option<TrackId>,
         intent: SelectionIntent,
     ) {
@@ -673,6 +720,8 @@ impl TimelineSession {
             self.geometry(doc),
             &self.selection,
             pointer,
+            origin_tick,
+            origin_scroll_y_px,
             row,
             intent,
             self.edit_policy() == EditPolicy::ReadOnly,
@@ -691,6 +740,8 @@ impl TimelineSession {
         clip: ClipId,
         edge: Option<ClipEdge>,
         pointer: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
         _modifiers: Modifiers,
         tool_mode: EditToolMode,
     ) -> PlanResult<()> {
@@ -786,6 +837,8 @@ impl TimelineSession {
         self.gesture = Some(Gesture::Clip {
             drag,
             origin: pointer,
+            origin_tick,
+            begin_viewport,
             cursor,
         });
         Ok(())

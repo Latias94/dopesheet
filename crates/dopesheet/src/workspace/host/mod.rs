@@ -36,6 +36,7 @@ use alloc::{
 const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
 
 mod clocks;
+pub use clocks::FrameOutcome;
 mod transactions;
 pub use transactions::{
     CommitDecision, CommitPolicy, HistoryPolicy, PendingTransaction, PublishedTransaction,
@@ -69,6 +70,10 @@ pub struct MultiViewHost {
     clipboard: Option<KeyClipboard>,
     last_commit: Option<CommitSummary>,
     panes: BTreeMap<SessionId, TimelinePaneView>,
+    pane_id_scratch: Vec<SessionId>,
+    pushed_time_window_scratch: Vec<SessionId>,
+    interval_scratch: Vec<crate::PanePlaybackInterval>,
+    selection_scratch: crate::interaction::SelectionSet,
     pub playback: PlaybackController,
     publications: PublicationLog,
     link_rev: u64,
@@ -108,6 +113,10 @@ impl MultiViewHost {
             expected_preview: None,
             clipboard: None,
             panes: BTreeMap::new(),
+            pane_id_scratch: Vec::new(),
+            pushed_time_window_scratch: Vec::new(),
+            interval_scratch: Vec::new(),
+            selection_scratch: crate::interaction::SelectionSet::default(),
             publications: PublicationLog::default(),
             link_rev: 0,
             playback: PlaybackController::default(),

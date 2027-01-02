@@ -65,6 +65,83 @@ pub enum TimelineKey {
     Backspace,
 }
 
+/// Granularity of a pointer scroll/wheel event.
+/// `Pixel` (trackpad / continuous gesture) applies in 0 ms; `Line` and `Page` (notched mouse
+/// wheel) drive smooth zoom via the viewport animator unless `reduced_motion` is enabled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum WheelGranularity {
+    #[default]
+    Pixel,
+    Line,
+    Page,
+}
+
+/// Playhead follow behavior during playback.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PlayheadFollowMode {
+    #[default]
+    Off,
+    /// Pages the viewport when the playhead exits the visible window.
+    Page,
+    /// Keeps the playhead centered continuously while playing.
+    Continuous,
+}
+
+/// Edge auto-panning parameters for drags near the left/right canvas margins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EdgeAutoPanConfig {
+    pub enabled: bool,
+    pub margin_px: f32,
+    pub max_speed_px_per_sec: f32,
+}
+
+impl Default for EdgeAutoPanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            margin_px: 32.0,
+            max_speed_px_per_sec: 480.0,
+        }
+    }
+}
+
+/// Single scheduling source telling host event loops whether another frame is required.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RepaintHint {
+    #[default]
+    Idle,
+    Continuous,
+    AfterMs(u32),
+}
+
+impl RepaintHint {
+    #[inline]
+    pub const fn needs_tick(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Continuous, _) | (_, Self::Continuous) => Self::Continuous,
+            (Self::AfterMs(a), Self::AfterMs(b)) => {
+                if a <= b {
+                    Self::AfterMs(a)
+                } else {
+                    Self::AfterMs(b)
+                }
+            }
+            (Self::AfterMs(a), Self::Idle) | (Self::Idle, Self::AfterMs(a)) => Self::AfterMs(a),
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+}
+
 /// Positions and wheel deltas use logical pixels in the viewport's canvas coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TimelineInput {
@@ -92,6 +169,7 @@ pub enum TimelineInput {
         delta_y: f32,
         pointer_px: (f32, f32),
         modifiers: Modifiers,
+        granularity: WheelGranularity,
     },
     KeyDown {
         key: TimelineKey,
@@ -246,6 +324,7 @@ pub struct InputOutcome {
     pub consumed: bool,
     pub needs_redraw: bool,
     pub needs_tick: bool,
+    pub repaint_hint: RepaintHint,
     pub cursor: CursorHint,
     pub lease_event: Option<LeaseEvent>,
     /// Host-issued identity of a frozen clipboard request. Zero means none.
@@ -705,6 +784,10 @@ pub struct InteractionProfile<P = SnapPolicy<'static>> {
     pub invert_snap: DragModifier,
     pub fine_drag: DragModifier,
     pub fine_drag_scale: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reduced_motion: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub edge_auto_pan: EdgeAutoPanConfig,
 }
 
 impl Default for InteractionProfile {
@@ -724,6 +807,8 @@ impl Default for InteractionProfile {
             invert_snap: DragModifier::Ctrl,
             fine_drag: DragModifier::None,
             fine_drag_scale: 0.1,
+            reduced_motion: false,
+            edge_auto_pan: EdgeAutoPanConfig::default(),
         }
     }
 }
@@ -803,19 +888,12 @@ impl From<SnapTrackScope> for super::TrackVisibilityScope<'_> {
     }
 }
 impl InteractionProfile {
-    pub(super) fn drag_point(
-        self,
-        origin: (f32, f32),
-        pointer: (f32, f32),
-        modifiers: Modifiers,
-    ) -> (f32, f32) {
+    #[inline]
+    pub(super) fn drag_scale(self, modifiers: Modifiers) -> f64 {
         if self.fine_drag.active(modifiers) && self.fine_drag_scale.is_finite() {
-            (
-                origin.0 + (pointer.0 - origin.0) * self.fine_drag_scale,
-                origin.1 + (pointer.1 - origin.1) * self.fine_drag_scale,
-            )
+            f64::from(self.fine_drag_scale)
         } else {
-            pointer
+            1.0
         }
     }
 }
@@ -837,6 +915,8 @@ impl<P> InteractionProfile<P> {
             invert_snap: self.invert_snap,
             fine_drag: self.fine_drag,
             fine_drag_scale: self.fine_drag_scale,
+            reduced_motion: self.reduced_motion,
+            edge_auto_pan: self.edge_auto_pan,
         }
     }
 }

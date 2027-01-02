@@ -381,13 +381,11 @@ pub(super) fn round_tick(position: TickReal) -> Tick {
     position.round_tick().unwrap_or(Tick::MAX)
 }
 
-/// Moves a fixed-point anchor by a pixel delta. An offset wider than Q64.64 can
-/// still reach a representable timestamp when the starting point is on the other side of zero.
-pub(super) fn shifted_time(viewport: &Viewport2D, anchor: TickReal, dx: f64) -> TickReal {
-    let Ok(axis) = viewport.time_axis() else {
+/// Moves a fixed-point anchor by a tick delta (in `f64`), saturating cleanly at Q64.64 limits.
+pub(super) fn shifted_time_ticks(anchor: TickReal, ticks: f64) -> TickReal {
+    if !ticks.is_finite() || ticks == 0.0 {
         return anchor;
-    };
-    let ticks = axis.delta_ticks_f64(dx);
+    }
     if let Ok(offset) = TickReal::try_from_f64(ticks) {
         TickReal(anchor.0.saturating_add(offset.0))
     } else if let Ok(half) = TickReal::try_from_f64(ticks * 0.5) {
@@ -397,6 +395,99 @@ pub(super) fn shifted_time(viewport: &Viewport2D, anchor: TickReal, dx: f64) -> 
     } else {
         TickReal(i128::MAX)
     }
+}
+
+/// Wide-precision horizontal world drag displacement preserving exact `Q64.64` low bits
+/// when unscaled (`scale == 1.0`) even across extreme multi-decade tick spans.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WorldDragX {
+    exact_q64: Option<(bool, u128)>,
+    pub approx_ticks: f64,
+}
+
+impl WorldDragX {
+    pub const ZERO: Self = Self {
+        exact_q64: Some((false, 0)),
+        approx_ticks: 0.0,
+    };
+
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        match self.exact_q64 {
+            Some((_, 0)) => true,
+            Some(_) => false,
+            None => self.approx_ticks == 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn shift(self, anchor: TickReal) -> TickReal {
+        if let Some((neg, mag)) = self.exact_q64 {
+            let max_i128 = i128::MAX as u128;
+            if neg {
+                let first = i128::try_from(mag.min(max_i128)).unwrap_or(i128::MAX);
+                let step = anchor.0.saturating_sub(first);
+                if mag > max_i128 {
+                    let rem = i128::try_from(mag - max_i128).unwrap_or(i128::MAX);
+                    TickReal(step.saturating_sub(rem))
+                } else {
+                    TickReal(step)
+                }
+            } else {
+                let first = i128::try_from(mag.min(max_i128)).unwrap_or(i128::MAX);
+                let step = anchor.0.saturating_add(first);
+                if mag > max_i128 {
+                    let rem = i128::try_from(mag - max_i128).unwrap_or(i128::MAX);
+                    TickReal(step.saturating_add(rem))
+                } else {
+                    TickReal(step)
+                }
+            }
+        } else {
+            shifted_time_ticks(anchor, self.approx_ticks)
+        }
+    }
+}
+
+/// Computes world-anchored horizontal drag displacement.
+/// Exact zero-drift when viewport has not panned; full `Q64.64` precision across wide spans.
+pub(super) fn world_drag_x(
+    begin_viewport: &Viewport2D,
+    current_viewport: &Viewport2D,
+    origin_x: f32,
+    origin_tick: TickReal,
+    pointer_x: f32,
+    scale: f64,
+) -> crate::error::Result<WorldDragX> {
+    let axis = current_viewport.time_axis()?;
+    if current_viewport.time_min == begin_viewport.time_min
+        && current_viewport.time_spanned.to_bits() == begin_viewport.time_spanned.to_bits()
+        && current_viewport.canvas_px.0.to_bits() == begin_viewport.canvas_px.0.to_bits()
+    {
+        let dx_px = (f64::from(pointer_x) - f64::from(origin_x)) * scale;
+        if dx_px == 0.0 {
+            return Ok(WorldDragX::ZERO);
+        }
+        return Ok(WorldDragX {
+            exact_q64: None,
+            approx_ticks: axis.delta_ticks_f64(dx_px),
+        });
+    }
+    if scale.to_bits() == 1.0_f64.to_bits()
+        && let Ok(current_tick) = axis.x_to_tick_real(f64::from(pointer_x))
+    {
+        let (neg, mag) = current_tick.diff_signed_u128(origin_tick);
+        let approx = (mag as f64) / ((1u128 << TickReal::FRAC_BITS) as f64);
+        return Ok(WorldDragX {
+            exact_q64: Some((neg, mag)),
+            approx_ticks: if neg { -approx } else { approx },
+        });
+    }
+    let raw_ticks = axis.delta_ticks_f64(f64::from(pointer_x)) - origin_tick.diff_f64(axis.min);
+    Ok(WorldDragX {
+        exact_q64: None,
+        approx_ticks: raw_ticks * scale,
+    })
 }
 
 pub(super) fn key_tick(

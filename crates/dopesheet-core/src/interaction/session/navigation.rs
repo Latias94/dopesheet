@@ -1,6 +1,6 @@
 use super::{
     CoreError, Modifiers, Point, Result, TimelineDoc, TimelineInput, TimelineSession, TrackFilter,
-    TrackId, TrackKind, Viewport2D, finite_point, in_pane,
+    TrackId, TrackKind, Viewport2D, WheelGranularity, finite_point, in_pane,
 };
 use crate::view::{RowLayoutConfig, ScrollAlignment};
 
@@ -207,6 +207,7 @@ impl TimelineSession {
         delta: Point,
         pointer: Point,
         modifiers: Modifiers,
+        granularity: WheelGranularity,
     ) -> Result<()> {
         if !finite_point(delta) {
             return Err(CoreError::NonFiniteOrOutOfDomain("wheel delta"));
@@ -218,8 +219,31 @@ impl TimelineSession {
             )
         };
         if modifiers.toggle() {
-            self.viewport
-                .zoom_x_at(pointer.0, zoom(), 1.0, i64::MAX as f64)?;
+            let factor = zoom();
+            self.suspend_follow_if_playing();
+            if granularity == WheelGranularity::Pixel || self.profile.reduced_motion {
+                self.viewport_animator.interrupt_x();
+                self.viewport
+                    .zoom_x_at(pointer.0, factor, 1.0, i64::MAX as f64)?;
+            } else {
+                let dest = self.viewport_animator.target_viewport(self.viewport);
+                let new_span = (dest.time_spanned / factor).clamp(1.0, i64::MAX as f64);
+                if new_span.to_bits() != dest.time_spanned.to_bits() {
+                    let anchor_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+                    let width = f64::from(self.viewport.canvas_px.0);
+                    let frac = (f64::from(pointer.0) / width).clamp(0.0, 1.0);
+                    let raw_min =
+                        super::super::motion::offset_tick_real(anchor_tick, -(frac * new_span));
+                    self.viewport_animator.set_target_x(
+                        &mut self.viewport,
+                        raw_min,
+                        new_span,
+                        Some((pointer.0, anchor_tick)),
+                        super::super::motion::ZOOM_TAU_SECS,
+                        self.profile.reduced_motion,
+                    )?;
+                }
+            }
         } else if modifiers.alt
             && let Some((top, bottom)) = self
                 .viewport
@@ -227,8 +251,30 @@ impl TimelineSession {
                 .graph
                 .filter(|&pane| in_pane(pointer.1, pane))
         {
-            self.viewport
-                .zoom_y_at(pointer.1, zoom(), top, bottom - top, 1.0e-9, 1.0e100)?;
+            let factor = zoom();
+            if granularity == WheelGranularity::Pixel || self.profile.reduced_motion {
+                self.viewport_animator.interrupt_y();
+                self.viewport
+                    .zoom_y_at(pointer.1, factor, top, bottom - top, 1.0e-9, 1.0e100)?;
+            } else {
+                let dest = self.viewport_animator.target_viewport(self.viewport);
+                let h = f64::from(bottom - top);
+                let anchor_val =
+                    self.viewport
+                        .y_to_value_f64(f64::from(pointer.1), f64::from(top), h);
+                let new_vspan = ((dest.value_max - dest.value_min) / factor).clamp(1.0e-9, 1.0e100);
+                let frac_from_bottom = (f64::from(bottom - pointer.1) / h).clamp(0.0, 1.0);
+                let target_vmin = anchor_val - frac_from_bottom * new_vspan;
+                let target_vmax = target_vmin + new_vspan;
+                self.viewport_animator.set_target_y(
+                    &mut self.viewport,
+                    target_vmin,
+                    target_vmax,
+                    Some((pointer.1, anchor_val, (top, bottom))),
+                    super::super::motion::ZOOM_TAU_SECS,
+                    self.profile.reduced_motion,
+                )?;
+            }
         } else {
             let scale = self.profile.wheel_pan_px_per_line;
             let delta = (delta.0 * scale, delta.1 * scale);
@@ -238,21 +284,44 @@ impl TimelineSession {
                 delta.0
             };
             if horizontal != 0.0 {
+                self.viewport_animator.interrupt_x();
+                self.suspend_follow_if_playing();
                 self.viewport.pan_x(horizontal)?;
             }
             if !modifiers.shift {
+                if delta.1 != 0.0
+                    && self
+                        .viewport
+                        .pane_y_ranges()
+                        .graph
+                        .is_some_and(|pane| in_pane(pointer.1, pane))
+                {
+                    self.viewport_animator.interrupt_y();
+                }
                 self.pan_vertical(doc, pointer.1, delta.1)?;
             }
         }
         Ok(())
     }
 
-    /// Convert logical scroll pixels (positive right/down) to the core wheel convention.
+    /// Convert logical scroll pixels (positive right/down) to the core wheel convention
+    /// using [`WheelGranularity::Pixel`] (0 ms response, suited for trackpads).
     pub fn wheel_input(
         &self,
         pointer_px: Point,
         delta: Point,
         modifiers: Modifiers,
+    ) -> TimelineInput {
+        self.wheel_input_with_granularity(pointer_px, delta, modifiers, WheelGranularity::Pixel)
+    }
+
+    /// Convert logical scroll deltas to the core wheel convention with an explicit granularity.
+    pub fn wheel_input_with_granularity(
+        &self,
+        pointer_px: Point,
+        delta: Point,
+        modifiers: Modifiers,
+        granularity: WheelGranularity,
     ) -> TimelineInput {
         let zoom = modifiers.toggle()
             || (modifiers.alt
@@ -266,6 +335,7 @@ impl TimelineSession {
             delta_x: delta.0,
             delta_y: if zoom { -delta.1 } else { delta.1 },
             modifiers,
+            granularity,
         }
     }
 }

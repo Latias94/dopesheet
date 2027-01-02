@@ -11,7 +11,7 @@ use crate::time::{Tick, TickReal};
 use crate::view::{GhostKeySource, RetimeCageBounds, SnapGuide, TangentSide, Viewport2D};
 
 use super::geometry::{
-    Geometry, Pane, Point, ValueAxis, editable, in_pane, rounded_delta, shifted_time,
+    Geometry, Pane, Point, ValueAxis, WorldDragX, editable, in_pane, rounded_delta, world_drag_x,
 };
 use super::hit::{CageHandle, HandleSide};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
@@ -42,6 +42,8 @@ pub(super) enum CurveAction {
 #[derive(Clone, Copy)]
 pub(super) struct CurveStart<'a> {
     pub origin: Point,
+    pub origin_tick: TickReal,
+    pub begin_viewport: Viewport2D,
     pub geometry: Geometry<'a>,
     pub focus: TrackId,
 }
@@ -53,6 +55,8 @@ pub(super) struct CurveDrag {
     pub track_extremum_locks: Vec<(TrackId, f64, f64)>,
     pub action: CurveAction,
     pub(super) origin: Point,
+    origin_tick: TickReal,
+    origin_raw_val: Option<f64>,
     viewport: Viewport2D,
     graph: Option<Pane>,
     display_span: f64,
@@ -258,6 +262,8 @@ impl CurveDrag {
             lease,
             action: prepared.action,
             origin: prepared.origin,
+            origin_tick: prepared.origin_tick,
+            origin_raw_val: prepared.origin_raw_val,
             viewport: prepared.viewport,
             graph: prepared.graph,
             display_span: prepared.display_span,
@@ -277,6 +283,7 @@ impl CurveDrag {
     pub fn update(
         &mut self,
         doc: &mut TimelineDoc,
+        current_viewport: &Viewport2D,
         pointer: Point,
         snap: &mut SnapEngine,
         config: &SnapConfig,
@@ -287,39 +294,62 @@ impl CurveDrag {
         visibility: &VisibilityQuery<'_>,
     ) -> Result<Option<SnapGuide>> {
         let policy = profile.policy(config, overrides);
-        let mut pointer = profile.drag_point(self.origin, pointer, modifiers);
+        let scale = profile.drag_scale(modifiers);
+        let mut drag_x = world_drag_x(
+            &self.viewport,
+            current_viewport,
+            self.origin.0,
+            self.origin_tick,
+            pointer.0,
+            scale,
+        )?;
+        let mut dy = self.graph.map_or(0.0, |(top, bottom)| {
+            if let Some(origin_val) = self.origin_raw_val
+                && (current_viewport.value_min.to_bits() != self.viewport.value_min.to_bits()
+                    || current_viewport.value_max.to_bits() != self.viewport.value_max.to_bits())
+            {
+                let (cur_top, cur_bottom) = current_viewport
+                    .pane_y_ranges()
+                    .graph
+                    .unwrap_or((top, bottom));
+                let cur_val = current_viewport.y_to_value_f64(
+                    f64::from(pointer.1),
+                    f64::from(cur_top),
+                    f64::from(cur_bottom - cur_top),
+                );
+                (cur_val - origin_val) * scale
+            } else {
+                let dy_px = (f64::from(self.origin.1) - f64::from(pointer.1)) * scale;
+                (dy_px / (f64::from(bottom) - f64::from(top))) * self.display_span
+            }
+        });
         if self.graph.is_some()
             && profile.shift_axis_lock
             && modifiers.shift
             && matches!(self.action, CurveAction::Move { .. })
         {
+            // Decide axis lock strictly from real screen displacement so EdgeAutoPan cannot flip a
+            // vertical drag into a horizontal drag.
             if (pointer.0 - self.origin.0).abs() >= (pointer.1 - self.origin.1).abs() {
-                pointer.1 = self.origin.1;
+                dy = 0.0;
             } else {
-                pointer.0 = self.origin.0;
+                drag_x = WorldDragX::ZERO;
             }
         }
-        let dx = f64::from(pointer.0) - f64::from(self.origin.0);
-        let dy = self.graph.map_or(0.0, |(top, bottom)| {
-            let span = self.display_span;
-            ((f64::from(self.origin.1) - f64::from(pointer.1))
-                / (f64::from(bottom) - f64::from(top)))
-                * span
-        });
         let mut guide = None;
         let translate_time =
             |anchor: Tick, snap: &mut SnapEngine, guide: &mut Option<SnapGuide>| {
-                if dx == 0.0 {
+                if drag_x.is_zero() {
                     snap.release_time();
                     return 0;
                 }
-                let candidate = shifted_time(&self.viewport, anchor.into(), dx);
+                let candidate = drag_x.shift(anchor.into());
                 let result = snap.snap_time_with_policy_and_filter(
                     config,
                     candidate,
                     SnapContext {
                         doc,
-                        viewport: &self.viewport,
+                        viewport: current_viewport,
                         read_view: ReadView::Committed,
                         playhead,
                         exclusions: SnapExclusions {
@@ -346,7 +376,7 @@ impl CurveDrag {
             snap.release_value();
         }
         let transform = match self.action {
-            _ if dx == 0.0 && dy == 0.0 => {
+            _ if drag_x.is_zero() && dy == 0.0 => {
                 snap.reset();
                 Transform::Identity
             }
@@ -387,7 +417,7 @@ impl CurveDrag {
                 snap.release_value();
                 Transform::Tangent {
                     side,
-                    dt: self.viewport.time_axis()?.delta_ticks_f64(dx),
+                    dt: drag_x.approx_ticks,
                     dv: dy,
                     break_tangent: modifiers.alt,
                 }
@@ -556,6 +586,8 @@ impl Transform {
 pub(super) struct PreparedCurveDrag {
     pub(super) action: CurveAction,
     pub(super) origin: Point,
+    origin_tick: TickReal,
+    origin_raw_val: Option<f64>,
     viewport: Viewport2D,
     graph: Option<Pane>,
     display_span: f64,
@@ -570,7 +602,7 @@ pub(super) struct PreparedCurveDrag {
 
 impl PreparedCurveDrag {
     pub fn new(
-        start: CurveStart<'_>,
+        start: &CurveStart<'_>,
         action: CurveAction,
         mut keys: Vec<(TrackId, KeyId)>,
         soft_selection: SoftSelectionConfig,
@@ -578,17 +610,27 @@ impl PreparedCurveDrag {
     ) -> Result<Self> {
         let CurveStart {
             origin,
+            origin_tick,
+            begin_viewport,
             geometry,
             focus,
-            ..
-        } = start;
+        } = *start;
         keys.sort_unstable();
         keys.dedup();
-        let viewport = *geometry.viewport;
+        let viewport = begin_viewport;
         let graph = viewport
             .pane_y_ranges()
             .graph
             .filter(|&pane| in_pane(origin.1, pane));
+        let origin_raw_val = graph.and_then(|(top, bottom)| {
+            (!geometry.normalized()).then(|| {
+                viewport.y_to_value_f64(
+                    f64::from(origin.1),
+                    f64::from(top),
+                    f64::from(bottom - top),
+                )
+            })
+        });
         let axis = |id| graph.map_or(ValueAxis::Raw, |_| geometry.axis(id, None));
         let focus_axis = axis(focus);
         let (min, max) = geometry.display_bounds();
@@ -819,6 +861,8 @@ impl PreparedCurveDrag {
         Ok(Self {
             action,
             origin,
+            origin_tick,
+            origin_raw_val,
             viewport,
             graph,
             display_span,
@@ -1072,6 +1116,8 @@ fn edit_tangent(
 #[derive(Debug)]
 pub(super) struct DuplicateKeysDrag {
     pub origin: Point,
+    origin_tick: TickReal,
+    origin_raw_val: Option<f64>,
     viewport: Viewport2D,
     graph: Option<Pane>,
     display_span: f64,
@@ -1089,22 +1135,33 @@ pub(super) struct DuplicateKeysDrag {
 
 impl DuplicateKeysDrag {
     pub fn begin(
-        start: CurveStart<'_>,
+        start: &CurveStart<'_>,
         anchor: Tick,
         value: Option<f64>,
         keys: Vec<(TrackId, KeyId)>,
     ) -> Self {
         let CurveStart {
             origin,
+            origin_tick,
+            begin_viewport,
             geometry,
             focus,
-        } = start;
-        let viewport = *geometry.viewport;
+        } = *start;
+        let viewport = begin_viewport;
         let geometry = geometry.with_resolved_axis();
         let graph = viewport
             .pane_y_ranges()
             .graph
             .filter(|&pane| in_pane(origin.1, pane));
+        let origin_raw_val = graph.and_then(|(top, bottom)| {
+            (!geometry.normalized()).then(|| {
+                viewport.y_to_value_f64(
+                    f64::from(origin.1),
+                    f64::from(top),
+                    f64::from(bottom - top),
+                )
+            })
+        });
         let focus_axis = graph.map_or(ValueAxis::Raw, |_| geometry.axis(focus, None));
         let (min, max) = geometry.display_bounds();
         let display_span = max - min;
@@ -1143,6 +1200,8 @@ impl DuplicateKeysDrag {
         let current_ghosts = begin_sources.clone();
         Self {
             origin,
+            origin_tick,
+            origin_raw_val,
             viewport,
             graph,
             display_span,
@@ -1189,6 +1248,7 @@ impl DuplicateKeysDrag {
     pub fn update(
         &mut self,
         doc: &TimelineDoc,
+        current_viewport: &Viewport2D,
         pointer: Point,
         snap: &mut SnapEngine,
         config: &SnapConfig,
@@ -1199,32 +1259,54 @@ impl DuplicateKeysDrag {
         visibility: &VisibilityQuery<'_>,
     ) -> Result<Option<SnapGuide>> {
         let policy = profile.policy(config, overrides);
-        let mut pointer = profile.drag_point(self.origin, pointer, modifiers);
+        let scale = profile.drag_scale(modifiers);
+        let mut drag_x = world_drag_x(
+            &self.viewport,
+            current_viewport,
+            self.origin.0,
+            self.origin_tick,
+            pointer.0,
+            scale,
+        )?;
+        let mut dy = self.graph.map_or(0.0, |(top, bottom)| {
+            if let Some(origin_val) = self.origin_raw_val
+                && (current_viewport.value_min.to_bits() != self.viewport.value_min.to_bits()
+                    || current_viewport.value_max.to_bits() != self.viewport.value_max.to_bits())
+            {
+                let (cur_top, cur_bottom) = current_viewport
+                    .pane_y_ranges()
+                    .graph
+                    .unwrap_or((top, bottom));
+                let cur_val = current_viewport.y_to_value_f64(
+                    f64::from(pointer.1),
+                    f64::from(cur_top),
+                    f64::from(cur_bottom - cur_top),
+                );
+                (cur_val - origin_val) * scale
+            } else {
+                let dy_px = (f64::from(self.origin.1) - f64::from(pointer.1)) * scale;
+                (dy_px / (f64::from(bottom) - f64::from(top))) * self.display_span
+            }
+        });
         if self.graph.is_some() && profile.shift_axis_lock && modifiers.shift {
             if (pointer.0 - self.origin.0).abs() >= (pointer.1 - self.origin.1).abs() {
-                pointer.1 = self.origin.1;
+                dy = 0.0;
             } else {
-                pointer.0 = self.origin.0;
+                drag_x = WorldDragX::ZERO;
             }
         }
-        let dx = f64::from(pointer.0) - f64::from(self.origin.0);
-        let dy = self.graph.map_or(0.0, |(top, bottom)| {
-            ((f64::from(self.origin.1) - f64::from(pointer.1))
-                / (f64::from(bottom) - f64::from(top)))
-                * self.display_span
-        });
         let mut guide = None;
-        let ticks = if dx == 0.0 {
+        let ticks = if drag_x.is_zero() {
             snap.release_time();
             0
         } else {
-            let candidate = shifted_time(&self.viewport, self.anchor.into(), dx);
+            let candidate = drag_x.shift(self.anchor.into());
             let result = snap.snap_time_with_policy_and_filter(
                 config,
                 candidate,
                 SnapContext {
                     doc,
-                    viewport: &self.viewport,
+                    viewport: current_viewport,
                     read_view: ReadView::Committed,
                     playhead,
                     exclusions: SnapExclusions {

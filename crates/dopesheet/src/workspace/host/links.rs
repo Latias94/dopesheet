@@ -84,8 +84,59 @@ impl MultiViewHost {
         Ok(())
     }
 
+    /// Interrupts conflicting X and/or Y viewport animations on linked peer panes so the
+    /// initiating pane's newest user input always takes precedence regardless of `SessionId` order.
+    pub(super) fn interrupt_linked_peer_animations(
+        &mut self,
+        origin: SessionId,
+        interrupt_x: bool,
+        interrupt_y: bool,
+    ) {
+        use PaneLinkPolicy as Link;
+        if !interrupt_x && !interrupt_y {
+            return;
+        }
+        let Some((group, policy)) = self.panes.get(&origin).and_then(|pane| pane.links) else {
+            return;
+        };
+        let mut mask = Link::empty();
+        if interrupt_x && policy.contains(Link::TIME_WINDOW) {
+            mask |= Link::TIME_WINDOW;
+        }
+        if interrupt_y && policy.contains(Link::GRAPH_Y) {
+            mask |= Link::GRAPH_Y;
+        }
+        if mask == Link::empty() {
+            return;
+        }
+        for (&id, pane) in &mut self.panes {
+            let Some((target, accept)) = pane.links else {
+                continue;
+            };
+            if id == origin || target != group {
+                continue;
+            }
+            let link = mask & accept;
+            if link.contains(Link::TIME_WINDOW) {
+                pane.session.interrupt_viewport_x();
+            }
+            if link.contains(Link::GRAPH_Y) {
+                pane.session.interrupt_viewport_y();
+            }
+        }
+    }
+
     // Publication has already committed. Propagation among existing panes cannot fail.
     pub(super) fn sync_known_fields(&mut self, origin: SessionId, fields: PaneLinkPolicy) {
+        self.sync_known_fields_tracking(origin, fields, None);
+    }
+
+    pub(super) fn sync_known_fields_tracking(
+        &mut self,
+        origin: SessionId,
+        fields: PaneLinkPolicy,
+        mut pushed_time_window: Option<&mut alloc::vec::Vec<SessionId>>,
+    ) {
         use PaneLinkPolicy as Link;
         let source = &self.panes[&origin];
         let Some((group, policy)) = source.links else {
@@ -100,9 +151,12 @@ impl MultiViewHost {
         let viewport = session.viewport;
         let playhead = session.playback().playhead();
         let follow = session.follow_active_preview;
-        let selected = changed
-            .contains(Link::SELECTION)
-            .then(|| session.selection.clone());
+        let source_follow_suspended = session.is_follow_suspended();
+        let has_selected = changed.contains(Link::SELECTION);
+        let mut selected_scratch = core::mem::take(&mut self.selection_scratch);
+        if has_selected {
+            selected_scratch.clone_from(&session.selection);
+        }
         let collapsed = changed
             .contains(Link::COLLAPSE)
             .then(|| session.collapsed_tracks.clone());
@@ -134,6 +188,18 @@ impl MultiViewHost {
             }
             let axes = link & (Link::TIME_WINDOW | Link::GRAPH_Y);
             if axes != Link::empty() && candidate.validate_for_projection().is_ok() {
+                if axes.contains(Link::TIME_WINDOW) {
+                    session.interrupt_viewport_x();
+                    if source_follow_suspended {
+                        session.suspend_follow_if_playing();
+                    }
+                    if let Some(pushed) = pushed_time_window.as_deref_mut() {
+                        pushed.push(id);
+                    }
+                }
+                if axes.contains(Link::GRAPH_Y) {
+                    session.interrupt_viewport_y();
+                }
                 if session.viewport != candidate {
                     session.viewport = candidate;
                     session.clear_hover();
@@ -158,15 +224,15 @@ impl MultiViewHost {
                 session.follow_active_preview = follow;
             }
             let mut rows_changed = false;
-            if let Some(selection) = &selected
+            if has_selected
                 && link.contains(Link::SELECTION)
                 && session
                     .edit_capabilities()
                     .contains(EditCapabilities::SELECTION)
             {
                 accepted |= Link::SELECTION;
-                if *session.selection != *selection {
-                    session.selection.clone_from(selection);
+                if *session.selection != selected_scratch {
+                    session.selection.clone_from(&selected_scratch);
                     rows_changed = session.track_filter.selected_only;
                 }
             }
@@ -211,6 +277,7 @@ impl MultiViewHost {
                 }
             }
         }
+        self.selection_scratch = selected_scratch;
         if let Some(source) = self.panes.get_mut(&origin) {
             source.last_link = Some(stamp);
             source.link_state = baseline;
