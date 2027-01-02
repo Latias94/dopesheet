@@ -204,6 +204,9 @@ pub mod parallel;
 pub mod format;
 
 #[cfg(feature = "edit")]
+pub mod studio;
+
+#[cfg(feature = "edit")]
 pub mod workspace;
 
 #[cfg(feature = "edit")]
