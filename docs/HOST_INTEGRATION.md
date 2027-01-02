@@ -13,7 +13,7 @@ Select the smallest profile matching your host so you never pay compile-time or 
 | **Game runtime player (`no_std + alloc`)** | `dopesheet-core = { version = "0.7", default-features = false, features = ["eval", "binary"] }` | `time`, `id`, `model`, `curve`, `eval`, `sample_motion_path_2d`, `.dsbin` v2 Tags `1..=7` & v1 | Authoring, rulers, M4, NLE, `std` |
 | **Curve & DopeSheet editor + headless `studio` (`no_std + alloc`)** | `dopesheet = { version = "0.7", default-features = false, features = ["edit", "binary"] }` | `DopesheetWorkspace`, `MultiViewHost`, `SequenceWorkspace`, `dopesheet::studio` controllers, `InteractionSnapshot`, M4 `Envelope`, `.dsbin` v2 | NLE solver, clip drag gestures, `LiveReflow`, `std` |
 | **Full desktop/engine studio** | `dopesheet = { version = "0.7", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }` | Everything including 7-tool NLE solvers, live TimeWarp validation, OTIO, glTF 2.0, Rayon shards | — |
-| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.7", default-features = false }` | Schema 5 bridge (`serde`-free), curve/dopesheet authoring, range bars | `nle`, `binary`, `demo` |
+| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.7", default-features = false }` | Schema 6 bridge (`serde`-free), curve/dopesheet authoring, range bars | `nle`, `binary`, `demo` |
 
 > **Archive portability guarantee**: Disabling `nle` only omits NLE planning, clip drag gestures, and `LiveReflow`. `ClipTrack`, `ClipFades`, `TransitionEnvelope`, `sample_clips`, clip projection, and `.dsbin` v2 Tags `1..=7` remain 100% lossless across all profiles.
 
@@ -287,13 +287,12 @@ Fine-grained GPU sub-buffer patching via `update.damage`:
 
 ### Browser WASM (`dopesheet-wasm`)
 
-> Note: The buffer indices below reflect the current Schema 5 bridge (`schema_version() === 5`, `buffer_count() === 88`, `0..=87`); verify `studio.schema_version()` and `studio.buffer_count()` at runtime against your JS registry when upgrading across schema revisions.
-
-1. Verify `studio.schema_version() === 5` and `studio.buffer_count() === 88` at boot against your JS typed-array registry (`0..=87`).
+1. Verify `studio.schema_version() === 6` and `studio.buffer_count() === 91` at boot against your JS typed-array registry (`0..=90`).
 2. Call `studio.update_snapshot()` and read `studio.dirty_ranges_len()` + `studio.copy_dirty_ranges_into(patchBuf)`.
 3. Apply 4-word patch records `[bufferId, firstElem, patchLen, newTotalLen]` with `studio.copy_range_into(bufferId, firstElem, patchLen, dstSubarray)`.
-   - **Buffers `68..=87`** (20 new Schema 5 buffers): `ripple_ghosts` (`68..=69`), `ghost_curves` (`70..=71`), `razor_guide` (`72..=73`), `color_strips/stops` (`74..=76`), `discrete_bands/labels` (`77..=79`), `quat_discontinuities` (`80..=81`), `ruler_markers` (`82..=83`), `curve_flags` (`84`), `overlay_ranges` (`85`), `clip_warp_points` (`86..=87`).
-   - `row_data` uses a 10-word stride (words `8..=9` carry UTF-8 byte `name_match` `(start_u32, end_u32)` without `u16` truncation); `curve_data` word 3 byte 3 packs `QuatComponent` role; `hover_target` adds kind `10 = MarkerEdge`, `11 = RazorCut`, and `12 = ClipWarpKey`; `drag_feedback_data` preserves full 64-bit ticks as dual words.
+   - **Buffers `68..=87`**: `ripple_ghosts` (`68..=69`), `ghost_curves` (`70..=71`), `razor_guide` (`72..=73`), `color_strips/stops` (`74..=76`), `discrete_bands/labels` (`77..=79`), `quat_discontinuities` (`80..=81`), `ruler_markers` (`82..=83`), `curve_flags` (`84`), `overlay_ranges` (`85`), `clip_warp_points` (`86..=87`).
+   - **Buffers `88..=90`** (Schema 6): `secondary_ruler_ticks` (`88`), `secondary_ruler_data` (`89`), `secondary_ruler_labels` (`90`), plus `row_pinned` in `row_data` word `4` bit `11` (`1 << 11`) and `pinned_rows_height_px()` / `secondary_ruler_height_px()` / `effective_ruler_height_px()`.
+   - `row_data` uses a 10-word stride (words `8..=9` carry UTF-8 byte `name_match` `(start_u32, end_u32)` without `u16` truncation); `curve_data` word 3 byte 3 packs `QuatComponent` role; `hover_target` includes `10 = MarkerEdge`, `11 = RazorCut`, `12 = ClipWarpKey`, `13 = WorkRangeEdge`, and `14 = WorkRangeBody`; `drag_feedback_data` preserves full 64-bit ticks as dual words (including `14 = WorkRange` and `15 = TimeExtend`).
    - Pure playback produces `dirty_ranges_len() === 0`; pure hover / Razor hover touches only interaction buffers; `GhostCurveBank` toggles touch only overlay buffers (`70..=71`); `CurveIsolationMode::Off <-> DimUnpinned` patches `curve_flags` (`84`) only.
 4. **Safe Low-Frequency Panel Bridge (`--no-default-features` stays `serde`-free)**: All 64-bit IDs and ticks in panel JSON payloads are encoded as decimal strings (never lossy JS `Number`). Every panel mutation (`jump_history`, `commit_rename`, `finish_reparent_drop`, `apply_inspector_compound`, `execute_context_action`) validates its `DocumentStamp` / `HistoryJumpStamp` token before mutating.
 

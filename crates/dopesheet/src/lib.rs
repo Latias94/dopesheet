@@ -22,7 +22,7 @@
 //! See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md)
 //! for complete game-engine Undo, multi-host [`SequenceWorkspace`] drill-in,
 //! [`studio::CompoundEditSession`], headless [`studio`] controllers, retained GPU rendering,
-//! playback clocks, WASM Schema 5 (`0..=87`), and C99 integration playbooks.
+//! playback clocks, WASM Schema 6 (`0..=90`), and C99 integration playbooks.
 //!
 //! # Host approval and undo
 //!
