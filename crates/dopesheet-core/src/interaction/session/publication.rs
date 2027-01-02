@@ -14,13 +14,17 @@ impl TimelineSession {
             .as_ref()
             .and_then(Gesture::lease)
             .is_some_and(|lease| doc.validate_lease(lease).is_err());
-        let stale_loop = match &self.gesture {
+        let stale_loop = match self.gesture.as_ref() {
             Some(Gesture::LoopRange(drag)) => {
                 self.playback.revisions().loop_range != drag.begin_loop_rev
             }
+            Some(Gesture::WorkRange(drag)) => self.work_range != Some(drag.begin_range),
             Some(Gesture::Pending(pending)) => match pending.kind {
                 super::PendingKind::LoopRange { begin_loop_rev, .. } => {
                     self.playback.revisions().loop_range != begin_loop_rev
+                }
+                super::PendingKind::WorkRange { begin_range, .. } => {
+                    self.work_range != Some(begin_range)
                 }
                 _ => false,
             },
@@ -130,10 +134,8 @@ impl TimelineSession {
         let button = self.captured_button();
         let gesture = self.active_gesture();
         if gesture.is_none() {
-            self.awaiting_commit = false;
             return Ok(GestureCancellation::default());
         }
-        self.awaiting_commit = false;
         let mut selection_changed = false;
         let event = if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
             doc.cancel_lease(lease)?;
@@ -141,7 +143,8 @@ impl TimelineSession {
         } else {
             None
         };
-        if let Some(Gesture::Marquee(mut marquee)) = self.gesture.take() {
+        let ended = self.end_gesture(button);
+        if let Some(Gesture::Marquee(mut marquee)) = ended {
             if prune {
                 marquee.baseline.prune_stale(doc);
             }
@@ -153,15 +156,10 @@ impl TimelineSession {
                 true
             });
         }
-        self.hovered = None;
-        self.clear_drag_overlays();
         if prune {
             self.refresh_cage(doc);
         }
         let capture = CaptureEffect::from_transition(button, self.captured_button());
-        if let CaptureEffect::Release(button) = capture {
-            self.pending_capture_release = Some(button);
-        }
         Ok(GestureCancellation {
             capture,
             gesture,

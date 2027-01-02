@@ -34,9 +34,9 @@ impl TimelineSession {
             }
         }
         let before = BeforeInput::capture(self, doc);
-        let was_active = self.gesture.is_some();
+        let was_active = self.gesture.is_present();
         let lease_event = self.sync_document(doc)?;
-        let cancelled = was_active && self.gesture.is_none();
+        let cancelled = was_active && self.gesture.is_idle();
         let rows_before = self.row_versions();
         let mut outcome = InputOutcome {
             lease_event,
@@ -45,10 +45,11 @@ impl TimelineSession {
         };
         match input {
             TimelineInput::WindowBlur => {
-                if !self.awaiting_commit && outcome.lease_event.is_none() {
+                let frozen = self.gesture.is_frozen();
+                if !frozen && outcome.lease_event.is_none() {
                     outcome.lease_event = self.cancel_if_active(doc)?;
                 }
-                let active_cancelled = was_active && !self.awaiting_commit;
+                let active_cancelled = was_active && !frozen;
                 outcome.consumed = active_cancelled;
                 outcome.needs_redraw |= active_cancelled
                     || self.hovered.is_some()
@@ -69,9 +70,9 @@ impl TimelineSession {
                 button,
                 pointer_px,
                 modifiers,
-            } if self.gesture.is_none() && !cancelled => {
+            } if self.gesture.is_idle() && !cancelled => {
                 self.pointer_down(doc, button, pointer_px, modifiers, &mut outcome)?;
-                if self.gesture.is_some() {
+                if self.gesture.is_present() {
                     if outcome.consumed {
                         self.cursor = outcome.cursor;
                     }
@@ -83,8 +84,7 @@ impl TimelineSession {
                 button: PointerButton::Primary,
                 pointer_px,
                 ..
-            } if self.gesture.is_none()
-                && !self.awaiting_commit
+            } if self.gesture.is_idle()
                 && !cancelled
                 && finite_point(pointer_px)
                 && self.contains(pointer_px) =>
@@ -152,7 +152,7 @@ impl TimelineSession {
                 pointer_px,
                 modifiers,
                 granularity,
-            } if self.gesture.is_none() && self.contains(pointer_px) => {
+            } if self.gesture.is_idle() && self.contains(pointer_px) => {
                 self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers, granularity)?;
                 self.update_hover(doc, pointer_px, &mut outcome);
                 outcome.consumed = true;
@@ -196,9 +196,9 @@ impl TimelineSession {
             pointer_px,
             modifiers,
         } = input
-            && !self.awaiting_commit
+            && !self.gesture.is_frozen()
             && matches!(
-                self.gesture,
+                self.gesture.as_ref(),
                 Some(Gesture::Curve(_) | Gesture::Marker(_) | Gesture::Pending(_))
             )
         {
@@ -208,16 +208,19 @@ impl TimelineSession {
                 lease_event: self.sync_document(doc)?,
                 ..Default::default()
             };
-            if self.gesture.is_some() {
+            if self.gesture.is_present() {
                 if self.needs_release_sample(pointer_px, modifiers)
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut out)
                 {
                     self.cancel_if_active(doc)?;
                     return Err(err);
                 }
-                let lease = matches!(self.gesture, Some(Gesture::Curve(_) | Gesture::Marker(_)))
-                    .then(|| self.gesture.as_ref().and_then(Gesture::lease))
-                    .flatten();
+                let lease = matches!(
+                    self.gesture.as_ref(),
+                    Some(Gesture::Curve(_) | Gesture::Marker(_))
+                )
+                .then(|| self.gesture.as_ref().and_then(Gesture::lease))
+                .flatten();
                 let receipt = self.commit_gesture(doc, history, &mut out)?;
                 out.consumed = true;
                 out.needs_redraw = true;
@@ -273,11 +276,14 @@ impl TimelineSession {
         history: &mut HistoryStack,
         outcome: &mut InputOutcome,
     ) -> PlanResult<Option<ApplyReceipt>> {
-        let commit = match &self.gesture {
+        let commit = match self.gesture.as_ref() {
             Some(Gesture::Curve(drag)) => Some((drag.lease, drag.action.commit_intent())),
             Some(Gesture::Marker(drag)) => Some((drag.lease, drag.intent())),
             Some(Gesture::CurveSculpt { lease, .. }) => {
                 Some((*lease, (CommitKind::Edited, "Curve sculpt")))
+            }
+            Some(Gesture::TimeExtend(drag)) => {
+                Some((drag.lease, (CommitKind::Retimed, "Time extend")))
             }
             _ => None,
         };
@@ -298,9 +304,7 @@ impl TimelineSession {
             let Some(applied) = publish? else {
                 return Ok(None);
             };
-            self.gesture = None;
-            self.hovered = None;
-            self.clear_drag_overlays();
+            self.end_gesture(None);
             outcome.cursor = super::CursorHint::Default;
             return Ok(Some(
                 self.record_commit(doc, history, outcome, applied, kind, label)?,

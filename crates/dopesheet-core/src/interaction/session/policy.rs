@@ -27,7 +27,7 @@ impl TimelineSession {
         if self.capabilities != capabilities
             && (self.has_active_mutation()
                 || (matches!(
-                    self.gesture,
+                    self.gesture.as_ref(),
                     Some(
                         Gesture::Marquee(_)
                             | Gesture::Pending(super::PendingDrag {
@@ -37,12 +37,13 @@ impl TimelineSession {
                     )
                 ) && !capabilities.contains(Caps::SELECTION))
                 || (matches!(
-                    self.gesture,
+                    self.gesture.as_ref(),
                     Some(
                         Gesture::Scrub
                             | Gesture::LoopRange(_)
+                            | Gesture::WorkRange(_)
                             | Gesture::Pending(super::PendingDrag {
-                                kind: PendingKind::LoopRange { .. },
+                                kind: PendingKind::LoopRange { .. } | PendingKind::WorkRange { .. },
                                 ..
                             })
                     )
@@ -58,9 +59,15 @@ impl TimelineSession {
         self.playback.loop_selection()
     }
     pub(super) fn effective_loop_selection(&self) -> Option<TickRange> {
-        match &self.gesture {
+        match self.gesture.as_ref() {
             Some(Gesture::LoopRange(drag)) => Some(drag.current_range),
             _ => self.playback.loop_selection(),
+        }
+    }
+    pub(super) fn effective_work_range(&self) -> Option<TickRange> {
+        match self.gesture.as_ref() {
+            Some(Gesture::WorkRange(drag)) => Some(drag.current_range),
+            _ => self.work_range,
         }
     }
     pub(super) fn effective_loop_range(&self) -> Option<TickRange> {
@@ -127,6 +134,7 @@ impl TimelineSession {
                 PendingKind::Marquee { .. } => GestureKind::Marquee,
                 PendingKind::ClipFade { .. } => GestureKind::ClipFade,
                 PendingKind::LoopRange { .. } => GestureKind::LoopRange,
+                PendingKind::WorkRange { .. } => GestureKind::WorkRange,
             },
             Gesture::Curve(drag) => match drag.action {
                 CurveAction::Move { .. } => GestureKind::MoveKeys,
@@ -136,6 +144,8 @@ impl TimelineSession {
             Gesture::DuplicateKeys(_) => GestureKind::DuplicateKeys,
             Gesture::ClipFade(_) => GestureKind::ClipFade,
             Gesture::LoopRange(_) => GestureKind::LoopRange,
+            Gesture::WorkRange(_) => GestureKind::WorkRange,
+            Gesture::TimeExtend(_) => GestureKind::TimeExtend,
             #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => match drag.action {
                 ClipAction::Move(_) => GestureKind::MoveClips,
@@ -150,14 +160,17 @@ impl TimelineSession {
 
     pub fn has_active_mutation(&self) -> bool {
         !matches!(
-            self.gesture,
+            self.gesture.as_ref(),
             None | Some(
                 Gesture::Pan
                     | Gesture::Scrub
                     | Gesture::LoopRange(_)
+                    | Gesture::WorkRange(_)
                     | Gesture::Marquee(_)
                     | Gesture::Pending(super::PendingDrag {
-                        kind: PendingKind::Marquee { .. } | PendingKind::LoopRange { .. },
+                        kind: PendingKind::Marquee { .. }
+                            | PendingKind::LoopRange { .. }
+                            | PendingKind::WorkRange { .. },
                         ..
                     })
             )
@@ -165,13 +178,15 @@ impl TimelineSession {
     }
 
     pub fn captured_button(&self) -> Option<PointerButton> {
-        if self.awaiting_commit {
-            return None;
-        }
-        match self.gesture {
-            Some(Gesture::Pan) => Some(PointerButton::Middle),
-            None | Some(Gesture::Breakdown { .. } | Gesture::CurveSculpt { .. }) => None,
-            _ => Some(PointerButton::Primary),
+        match &self.gesture {
+            super::GestureLifecycle::Idle | super::GestureLifecycle::Frozen(_) => None,
+            super::GestureLifecycle::Active(g) => match g {
+                Gesture::Pan => Some(PointerButton::Middle),
+                Gesture::Breakdown { .. }
+                | Gesture::CurveSculpt { .. }
+                | Gesture::TimeExtend(_) => None,
+                _ => Some(PointerButton::Primary),
+            },
         }
     }
 

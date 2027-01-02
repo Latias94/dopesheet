@@ -49,7 +49,7 @@ impl TimelineSession {
         {
             out.lease_event = self.cancel_if_active(doc)?;
         }
-        if self.gesture.is_none() {
+        if self.gesture.is_idle() {
             let rows = self.row_versions();
             self.command(doc, cmd, &mut out)?;
             if self.track_filter.selected_only
@@ -280,49 +280,173 @@ impl TimelineSession {
                     return Ok(());
                 }
                 let at = self.playback.playhead().floor_tick();
-                let target_track = self
+                let is_keyed_editable = |t: super::TrackId| {
+                    editable(doc, t)
+                        && doc.track(t).is_some_and(|e| {
+                            matches!(
+                                e.kind(),
+                                TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
+                            )
+                        })
+                };
+                let mut targets = Vec::new();
+                for t in self
                     .selection
                     .tracks
                     .iter()
                     .copied()
                     .chain(self.selection.keys.iter().map(|&(t, _)| t))
-                    .find(|&t| doc.curve_track(t).is_ok() && editable(doc, t))
-                    .or_else(|| {
-                        self.geometry(doc).rows().find_map(|(t, entry)| {
+                {
+                    if is_keyed_editable(t) && !targets.contains(&t) {
+                        targets.push(t);
+                    }
+                }
+                if targets.is_empty()
+                    && let Some(fallback) = self
+                        .geometry(doc)
+                        .rows()
+                        .find_map(|(t, entry)| {
                             (matches!(entry.kind(), TrackKind::Curve(_)) && editable(doc, t))
                                 .then_some(t)
                         })
-                    });
-                let Some(track) = target_track else {
-                    return Ok(());
-                };
-                let curve = doc.curve_track(track)?;
-                if curve.times().binary_search(&at).is_ok() {
+                        .or_else(|| {
+                            self.geometry(doc).rows().find_map(|(t, entry)| {
+                                (matches!(
+                                    entry.kind(),
+                                    TrackKind::Quat(_) | TrackKind::Discrete(_)
+                                ) && editable(doc, t))
+                                .then_some(t)
+                            })
+                        })
+                {
+                    targets.push(fallback);
+                }
+                if targets.is_empty() {
                     return Ok(());
                 }
-                let val = crate::eval::curve_eval::evaluate_authored_curve_at(
-                    doc,
-                    track,
-                    TickReal::from_tick(at),
-                )?;
-                let mut delta = EditDelta::new(
-                    doc,
-                    alloc::vec![EditOp::InsertCurveKey {
-                        track,
-                        key: crate::model::CurveKey::new(
-                            at,
-                            val,
-                            crate::curve::KeyTangent::default(),
-                        ),
-                    }],
-                );
-                delta.dirty_tracks.push(track);
+                let mut ops = Vec::with_capacity(targets.len());
+                let mut dirty_tracks = Vec::with_capacity(targets.len());
+                let time = TickReal::from_tick(at);
+                for track in targets {
+                    let Some(entry) = doc.track(track) else {
+                        continue;
+                    };
+                    match entry.kind() {
+                        TrackKind::Curve(curve) => {
+                            if curve.times().binary_search(&at).is_ok() {
+                                continue;
+                            }
+                            let val = crate::eval::curve_eval::evaluate_authored_curve_at(
+                                doc, track, time,
+                            )?;
+                            ops.push(EditOp::InsertCurveKey {
+                                track,
+                                key: crate::model::CurveKey::new(
+                                    at,
+                                    val,
+                                    crate::curve::KeyTangent::default(),
+                                ),
+                            });
+                            dirty_tracks.push(track);
+                        }
+                        TrackKind::Quat(quat) => {
+                            if quat.times().binary_search(&at).is_ok() {
+                                continue;
+                            }
+                            let q = crate::eval::evaluate_quat_at(doc, track, time, None)?;
+                            ops.push(EditOp::InsertQuatKey {
+                                track,
+                                tick: at,
+                                quat: q,
+                                interp: crate::curve::QuatInterp::Slerp,
+                            });
+                            dirty_tracks.push(track);
+                        }
+                        TrackKind::Discrete(discrete) => {
+                            if discrete.times().binary_search(&at).is_ok() {
+                                continue;
+                            }
+                            let pos = discrete.times().partition_point(|&t| t <= at);
+                            let payload = if pos > 0 {
+                                discrete.payloads()[pos - 1]
+                            } else {
+                                crate::id::PayloadId(0)
+                            };
+                            ops.push(EditOp::InsertDiscreteKey {
+                                track,
+                                tick: at,
+                                payload,
+                            });
+                            dirty_tracks.push(track);
+                        }
+                        _ => {}
+                    }
+                }
+                if ops.is_empty() {
+                    return Ok(());
+                }
+                let mut delta = EditDelta::new(doc, ops);
+                delta.dirty_tracks = dirty_tracks;
                 outcome.pending_action = Some(PendingAction::Timeline {
                     plan: timeline_plan(delta),
                     required_capabilities: Caps::KEY_EDIT,
                     kind: CommitKind::Inserted,
                     label: "Insert key",
                 });
+            }
+            TimelineCommand::TimeExtend(spec) => {
+                if !self.capabilities.contains(Caps::KEY_EDIT) || spec.delta == Tick::ZERO {
+                    return Ok(());
+                }
+                let in_side = |tick: Tick| match spec.side {
+                    super::TimeExtendSide::Left => tick < spec.pivot,
+                    super::TimeExtendSide::Right => tick > spec.pivot,
+                };
+                let mut selected = SelectionSet::default();
+                for (track, entry) in self.geometry(doc).rows() {
+                    if !editable(doc, track) {
+                        continue;
+                    }
+                    match entry.kind() {
+                        TrackKind::Curve(c) => {
+                            selected.keys.extend(
+                                c.times()
+                                    .iter()
+                                    .zip(c.dense_to_key())
+                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
+                            );
+                        }
+                        TrackKind::Quat(q) => {
+                            selected.keys.extend(
+                                q.times()
+                                    .iter()
+                                    .zip(q.dense_to_key())
+                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
+                            );
+                        }
+                        TrackKind::Discrete(d) => {
+                            selected.keys.extend(
+                                d.times()
+                                    .iter()
+                                    .zip(d.dense_to_key())
+                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if selected.keys.is_empty() {
+                    return Ok(());
+                }
+                let delta = ops::nudge_keys(doc, &selected, spec.delta)?;
+                if !delta.forward_ops.is_empty() {
+                    outcome.pending_action = Some(PendingAction::Timeline {
+                        plan: timeline_plan(delta),
+                        required_capabilities: Caps::KEY_EDIT,
+                        kind: CommitKind::Retimed,
+                        label: "Time extend",
+                    });
+                }
             }
             AddMarkerAtPlayhead => {
                 if !self.capabilities.contains(Caps::MARKER_EDIT) {
@@ -885,21 +1009,31 @@ impl TimelineSession {
         }
         let rows = self.indexed_rows(doc).ok()?;
         let query = rows.query(&self.viewport, false);
+        let quat_mode = self.viewport.quat_graph_mode;
+        let quat_unit = match quat_mode {
+            crate::view::QuatGraphMode::ComponentsXyzw => crate::model::UnitTag::Unitless,
+            crate::view::QuatGraphMode::AngularVelocityDeg => crate::model::UnitTag::Degrees,
+            crate::view::QuatGraphMode::AngularVelocityRad => crate::model::UnitTag::Radians,
+        };
         if y_mode == crate::view::YAxisMode::GroupedByUnit {
             // Check unit homogeneity across the exact framed scope rather than only expanded rows.
             let mut first_unit = None;
             let mut mixed = false;
             let mut check_track = |track: super::TrackId| {
-                if let Some(entry) = doc.track(track)
-                    && matches!(entry.kind(), TrackKind::Curve(_))
-                {
-                    let unit = entry.properties().unit;
-                    if let Some(first) = first_unit {
-                        if first != unit {
-                            mixed = true;
+                if let Some(entry) = doc.track(track) {
+                    let unit = match entry.kind() {
+                        TrackKind::Curve(_) => Some(entry.properties().unit),
+                        TrackKind::Quat(_) => Some(quat_unit),
+                        _ => None,
+                    };
+                    if let Some(unit) = unit {
+                        if let Some(first) = first_unit {
+                            if first != unit {
+                                mixed = true;
+                            }
+                        } else {
+                            first_unit = Some(unit);
                         }
-                    } else {
-                        first_unit = Some(unit);
                     }
                 }
             };
@@ -941,31 +1075,46 @@ impl TimelineSession {
             }
         };
         let mut visit_whole_track = |track: super::TrackId| {
-            let Ok(curve) = doc.curve_track(track) else {
-                return;
-            };
             let min_t = time_bounds.min;
             let max_t = time_bounds.max;
-            if let Ok(authored) =
-                doc.query_curve_range_bounds_cached(track, super::ReadView::Committed, min_t, max_t)
-                && let Ok([t_lo, t_hi]) = crate::view::curve_normalization_bounds(
+            if let Ok(curve) = doc.curve_track(track) {
+                if let Ok(authored) = doc.query_curve_range_bounds_cached(
+                    track,
+                    super::ReadView::Committed,
+                    min_t,
+                    max_t,
+                ) && let Ok([t_lo, t_hi]) = crate::view::curve_normalization_bounds(
                     doc,
                     track,
                     super::ReadView::Committed,
                     min_t,
                     max_t,
                     authored,
+                ) {
+                    visit_val(t_lo);
+                    visit_val(t_hi);
+                } else {
+                    for &v in curve.values() {
+                        visit_val(v);
+                    }
+                    for &(_, pre) in curve.pre_values().entries() {
+                        visit_val(pre);
+                    }
+                }
+            } else if doc
+                .track(track)
+                .is_some_and(|e| matches!(e.kind(), TrackKind::Quat(_)))
+                && let Ok([q_lo, q_hi]) = crate::interaction::geometry::quat_graph_range_bounds(
+                    doc,
+                    track,
+                    super::ReadView::Committed,
+                    quat_mode,
+                    min_t,
+                    max_t,
                 )
             {
-                visit_val(t_lo);
-                visit_val(t_hi);
-            } else {
-                for &v in curve.values() {
-                    visit_val(v);
-                }
-                for &(_, pre) in curve.pre_values().entries() {
-                    visit_val(pre);
-                }
+                visit_val(q_lo);
+                visit_val(q_hi);
             }
         };
         match scope {
@@ -986,9 +1135,12 @@ impl TimelineSession {
                         visit_whole_track(track);
                     }
                 }
+                let mut cursor = crate::eval::EvalCursor::new();
                 for &(track, key_id) in &self.selection.keys {
-                    if visible(track)
-                        && let Ok(curve) = doc.curve_track(track)
+                    if !visible(track) {
+                        continue;
+                    }
+                    if let Ok(curve) = doc.curve_track(track)
                         && let Some(k) = curve.key(key_id)
                     {
                         let has_mods = !curve.modifiers().is_empty();
@@ -1015,6 +1167,22 @@ impl TimelineSession {
                         visit_val(k.value);
                         if let Some(pre) = k.pre_value {
                             visit_val(pre);
+                        }
+                    } else if let Ok(qt) = doc.resolve_quat_track(track, super::ReadView::Committed)
+                        && let Some(dense_idx) = qt.dense_index(key_id)
+                        && let Ok((vals, count)) =
+                            crate::interaction::geometry::quat_graph_key_values(
+                                doc,
+                                qt,
+                                track,
+                                super::ReadView::Committed,
+                                quat_mode,
+                                dense_idx,
+                                &mut cursor,
+                            )
+                    {
+                        for &v in &vals[..count] {
+                            visit_val(v);
                         }
                     }
                 }

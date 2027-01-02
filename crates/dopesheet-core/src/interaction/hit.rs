@@ -2,13 +2,20 @@
 
 use crate::curve::{Interpolation, monotone_span_handles};
 use crate::error::{CoreError, Result};
+use crate::eval::EvalCursor;
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
 use crate::model::preview::{ReadView, ResolvedCurveTrack};
-use crate::model::{TimelineDoc, TrackKind};
-use crate::time::{Tick, TickRange};
-use crate::view::{RetimeCageBounds, ViewOverlayInput, Viewport2D};
+use crate::model::{ClipTimeWarp, TimelineDoc, TrackFlags, TrackKind};
+use crate::time::{Tick, TickRange, TickReal};
+use crate::view::{QuatGraphMode, RetimeCageBounds, ViewOverlayInput, Viewport2D};
 
-use super::geometry::{Geometry, KeyPoint, Pane, Point, in_pane, project_y, tick_bounds};
+use super::geometry::{
+    Geometry, KeyPoint, Pane, Point, ValueAxis, in_pane, project_y, quat_graph_key_values,
+    quat_graph_normalization_bounds, tick_bounds,
+};
+use super::spatial::{
+    EDGE_MARGIN_PX, GraphSpatialIndex, SpatialCacheKey, SpatialKeyEntry, SpatialSegmentEntry,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -138,6 +145,14 @@ pub enum HitTarget {
         clip: ClipId,
         side: crate::nle::FadeSide,
     },
+    /// Authored `TimeWarp` curve knot rendered on top of a clip when `show_clip_warp_overlay` is enabled.
+    ClipWarpKey {
+        track: TrackId,
+        clip: ClipId,
+        warp_track: TrackId,
+        key: KeyId,
+        tick: Tick,
+    },
     ClipEdge {
         track: TrackId,
         clip: ClipId,
@@ -195,6 +210,8 @@ pub struct HitTest<'a> {
     pub(super) rows: Option<&'a core::cell::RefCell<crate::view::PaneRows>>,
     grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
     sorted: Option<alloc::vec::Vec<(TrackId, KeyId)>>,
+    pub(super) spatial: Option<&'a core::cell::RefCell<GraphSpatialIndex>>,
+    pub(super) spatial_cache_key: Option<SpatialCacheKey>,
     pub playhead_hit_mode: super::PlayheadHitMode,
 }
 
@@ -228,11 +245,22 @@ impl<'a> HitTest<'a> {
             rows: None,
             grouped,
             sorted,
+            spatial: None,
+            spatial_cache_key: None,
             playhead_hit_mode: super::PlayheadHitMode::default(),
         }
     }
 
     pub fn hit_test(&self, pointer_px: Point) -> HitTarget {
+        self.hit_test_impl(pointer_px, true)
+    }
+
+    /// Reference brute-force hit-test bypassing [`GraphSpatialIndex`], for parity verification.
+    pub fn hit_test_brute_force(&self, pointer_px: Point) -> HitTarget {
+        self.hit_test_impl(pointer_px, false)
+    }
+
+    fn hit_test_impl(&self, pointer_px: Point, use_spatial: bool) -> HitTarget {
         let (x, y) = pointer_px;
         if self.viewport.validate().is_err()
             || !(0.0..self.viewport.canvas_px.0).contains(&x)
@@ -240,14 +268,17 @@ impl<'a> HitTest<'a> {
         {
             return HitTarget::Empty;
         }
+        let effective_ruler_h = self.viewport.effective_ruler_height_px();
         if y < self.viewport.layout.loop_bar_height_px()
-            && let Some(loop_hit) = self.ruler_loop_hit(pointer_px)
+            && let Some(ribbon_hit) = self
+                .ruler_loop_hit(pointer_px)
+                .or_else(|| self.ruler_work_range_hit(pointer_px))
         {
-            return loop_hit;
+            return ribbon_hit;
         }
         let playhead_x = self.viewport.tick_to_x_f64(self.overlay.playhead);
         if (self.playhead_hit_mode == super::PlayheadHitMode::GlobalPriority
-            || y < self.viewport.layout.ruler_height_px)
+            || y < effective_ruler_h)
             && within((f64::from(x) - playhead_x).abs(), self.radii.playhead_px)
         {
             return HitTarget::Playhead;
@@ -267,16 +298,20 @@ impl<'a> HitTest<'a> {
         if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
             return self
                 .graph_tangent(pointer_px, pane, keys)
-                .or_else(|| self.graph_key(pointer_px, pane))
-                .or_else(|| self.graph_curve_segment(pointer_px, pane))
+                .or_else(|| self.graph_key(pointer_px, pane, use_spatial))
+                .or_else(|| self.graph_curve_segment(pointer_px, pane, use_spatial))
                 .unwrap_or(HitTarget::Empty);
         }
         if let Some(pane) = panes.dopesheet.filter(|&pane| in_pane(y, pane)) {
             return self.row_hit(pointer_px, pane);
         }
-        if y < self.viewport.layout.ruler_height_px {
-            if let Some(loop_hit) = self.ruler_loop_hit(pointer_px) {
-                return loop_hit;
+        if y < effective_ruler_h {
+            if let Some(ribbon_hit) = self
+                .ruler_loop_hit(pointer_px)
+                .or_else(|| self.ruler_work_range_hit(pointer_px))
+                .or_else(|| self.ruler_pinned_marker_hit(pointer_px))
+            {
+                return ribbon_hit;
             }
             HitTarget::Ruler
         } else {
@@ -290,9 +325,31 @@ impl<'a> HitTest<'a> {
             .loop_selection
             .or(self.overlay.loop_range)
             .filter(|r| !r.is_empty())?;
+        self.ruler_range_ribbon_hit((x, y), range, |edge| {
+            edge.map_or(HitTarget::LoopRangeBody, |edge| HitTarget::LoopRangeEdge {
+                edge,
+            })
+        })
+    }
+
+    fn ruler_work_range_hit(&self, (x, y): Point) -> Option<HitTarget> {
+        let range = self.overlay.work_range.filter(|r| !r.is_empty())?;
+        self.ruler_range_ribbon_hit((x, y), range, |edge| {
+            edge.map_or(HitTarget::WorkRangeBody, |edge| HitTarget::WorkRangeEdge {
+                edge,
+            })
+        })
+    }
+
+    fn ruler_range_ribbon_hit(
+        &self,
+        (x, y): Point,
+        range: TickRange,
+        build: impl FnOnce(Option<LoopEdge>) -> HitTarget,
+    ) -> Option<HitTarget> {
         let loop_h = self.viewport.layout.loop_bar_height_px();
-        // Loop range handles and body occupy the top ribbon of the ruler so the lower
-        // two-thirds remain an unobstructed playhead scrub lane.
+        // Loop and work range handles and bodies occupy the top ribbon of the ruler so the lower
+        // band remains an unobstructed playhead scrub lane.
         if loop_h <= 0.0 || y >= loop_h {
             return None;
         }
@@ -306,23 +363,136 @@ impl<'a> HitTest<'a> {
         let hit_start = within(start_dist, effective_edge as f32);
         let hit_end = within(end_dist, effective_edge as f32);
         match (hit_start, hit_end) {
-            (true, true) => Some(HitTarget::LoopRangeEdge {
-                edge: if start_dist <= end_dist {
-                    LoopEdge::Start
-                } else {
-                    LoopEdge::End
-                },
-            }),
-            (true, false) => Some(HitTarget::LoopRangeEdge {
-                edge: LoopEdge::Start,
-            }),
-            (false, true) => Some(HitTarget::LoopRangeEdge {
-                edge: LoopEdge::End,
-            }),
-            (false, false) => (left..=right)
-                .contains(&x)
-                .then_some(HitTarget::LoopRangeBody),
+            (true, true) => Some(build(Some(if start_dist <= end_dist {
+                LoopEdge::Start
+            } else {
+                LoopEdge::End
+            }))),
+            (true, false) => Some(build(Some(LoopEdge::Start))),
+            (false, true) => Some(build(Some(LoopEdge::End))),
+            (false, false) => (left..=right).contains(&x).then(|| build(None)),
         }
+    }
+
+    fn is_track_effectively_hidden(&self, track: TrackId) -> bool {
+        if let Some(cache) = self.rows {
+            return cache
+                .borrow()
+                .topology
+                .get(track)
+                .is_none_or(|node| node.effective_hidden);
+        }
+        core::iter::once(track)
+            .chain(self.doc.ancestors_of(track))
+            .any(|id| {
+                self.doc
+                    .track(id)
+                    .is_none_or(|e| e.properties().flags.contains(TrackFlags::HIDDEN))
+            })
+    }
+
+    /// Hit-tests `TrackFlags::RULER_PINNED` marker tracks inside the dedicated ruler section
+    /// ribbon `[loop_h, loop_h + section_h)`, matching `view::summary::project_ruler_markers`.
+    fn ruler_pinned_marker_hit(&self, (x, y): Point) -> Option<HitTarget> {
+        let loop_h = self.viewport.layout.loop_bar_height_px();
+        let ruler_h = self.viewport.layout.ruler_height_px;
+        if y < loop_h || y >= ruler_h {
+            return None;
+        }
+        let mut has_pinned = false;
+        let check_pinned = |track: TrackId| -> bool {
+            !self.is_track_effectively_hidden(track)
+                && self.doc.track(track).is_some_and(|e| {
+                    matches!(e.kind(), TrackKind::Marker(_))
+                        && e.properties().flags.contains(TrackFlags::RULER_PINNED)
+                })
+        };
+        if let Some(cache) = self.rows {
+            let rows = cache.borrow();
+            for node in rows.topology.nodes() {
+                if !node.effective_hidden
+                    && self.doc.track(node.track).is_some_and(|e| {
+                        matches!(e.kind(), TrackKind::Marker(_))
+                            && e.properties().flags.contains(TrackFlags::RULER_PINNED)
+                    })
+                {
+                    has_pinned = true;
+                    break;
+                }
+            }
+        } else {
+            for row in crate::view::TrackVisibility::default().rows(self.doc) {
+                if check_pinned(row.id) {
+                    has_pinned = true;
+                    break;
+                }
+            }
+        }
+        let section_h = self
+            .viewport
+            .layout
+            .section_bar_height_px(has_pinned)
+            .min((ruler_h - loop_h).max(0.0));
+        if section_h <= 0.0 || y >= loop_h + section_h {
+            return None;
+        }
+        let xf = f64::from(x);
+        let mut best_point: Option<(f64, HitTarget)> = None;
+        let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
+        let mut best_protected: Option<(f64, f64, HitTarget)> = None;
+        let mut best_body: Option<(f64, HitTarget)> = None;
+
+        let mut visit_track = |track: TrackId| {
+            let Ok(markers) = self.doc.resolve_marker_track(track, self.view) else {
+                return;
+            };
+            self.accumulate_marker_hits(
+                track,
+                markers,
+                xf,
+                0.0,
+                &mut best_point,
+                &mut best_edge,
+                &mut best_protected,
+                &mut best_body,
+            );
+        };
+
+        if let Some(cache) = self.rows {
+            let rows = cache.borrow();
+            for node in rows.topology.nodes() {
+                if !node.effective_hidden
+                    && self.doc.track(node.track).is_some_and(|e| {
+                        matches!(e.kind(), TrackKind::Marker(_))
+                            && e.properties().flags.contains(TrackFlags::RULER_PINNED)
+                    })
+                {
+                    visit_track(node.track);
+                }
+            }
+        } else {
+            for row in crate::view::TrackVisibility::default().rows(self.doc) {
+                if check_pinned(row.id) {
+                    visit_track(row.id);
+                }
+            }
+        }
+
+        if let Some((_, target)) = best_point {
+            return Some(target);
+        }
+        if let Some((e_left, e_right, target)) = best_edge.map(|(_, _, l, r, t)| (l, r, t)) {
+            if let Some((b_left, b_right, b_target)) = best_protected {
+                let overlaps = e_left < b_right && b_left < e_right;
+                if !overlaps {
+                    return Some(b_target);
+                }
+            }
+            return Some(target);
+        }
+        best_protected
+            .map(|(_, _, t)| t)
+            .or_else(|| best_body.map(|(_, t)| t))
     }
 
     /// Visits the primary key first, followed by every companion in the stack.
@@ -359,9 +529,13 @@ impl<'a> HitTest<'a> {
     }
 
     fn companions(&self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
-        let geometry = self.geometry();
+        let geometry = self.geometry().with_resolved_axis();
         let graph = hit.pixel.1.and(self.viewport.pane_y_ranges().graph);
-        let axis = graph.map(|_| {
+        let is_quat = self
+            .doc
+            .track(track)
+            .is_some_and(|e| matches!(e.kind(), TrackKind::Quat(_)));
+        let curve_axis = graph.filter(|_| !is_quat).map(|_| {
             geometry.axis(
                 track,
                 self.overlay
@@ -369,11 +543,17 @@ impl<'a> HitTest<'a> {
                     .or(self.overlay.extremum_lock),
             )
         });
+        let quat_axes = graph
+            .filter(|_| is_quat)
+            .map(|_| self.quat_series_axes(geometry, track));
         let (min, max) = tick_bounds(
             self.viewport,
             hit.pixel.0 as f64 - 0.5,
             hit.pixel.0 as f64 + 0.5,
         );
+        let doc = self.doc;
+        let view = self.view;
+        let quat_mode = self.viewport.quat_graph_mode;
         self.doc
             .track(track)
             .into_iter()
@@ -386,13 +566,75 @@ impl<'a> HitTest<'a> {
                 keys.within(min, max)
             })
             .filter_map(move |key| {
+                if key.id == hit.primary {
+                    return None;
+                }
                 let x = pixel(geometry.x(key.tick));
-                let y = graph
-                    .zip(axis)
-                    .zip(key.value)
-                    .map(|((pane, axis), value)| pixel(geometry.y(value, axis, pane)));
-                (key.id != hit.primary && x == hit.pixel.0 && y == hit.pixel.1).then_some(key.id)
+                if x != hit.pixel.0 {
+                    return None;
+                }
+                if let Some(pane) = graph {
+                    if let Some(axes) = quat_axes {
+                        let Ok(qt) = doc.resolve_quat_track(track, view) else {
+                            return None;
+                        };
+                        let dense_idx = qt.dense_index(key.id)?;
+                        let mut cursor = EvalCursor::new();
+                        let Ok((vals, count)) = quat_graph_key_values(
+                            doc,
+                            qt,
+                            track,
+                            view,
+                            quat_mode,
+                            dense_idx,
+                            &mut cursor,
+                        ) else {
+                            return None;
+                        };
+                        let matched = (0..count).any(|s| {
+                            Some(pixel(geometry.y(vals[s], axes[s], pane))) == hit.pixel.1
+                        });
+                        return matched.then_some(key.id);
+                    }
+                    let y = curve_axis
+                        .zip(key.value)
+                        .map(|(axis, value)| pixel(geometry.y(value, axis, pane)));
+                    (y == hit.pixel.1).then_some(key.id)
+                } else {
+                    hit.pixel.1.is_none().then_some(key.id)
+                }
             })
+    }
+
+    fn quat_series_axes(&self, geometry: Geometry<'a>, track: TrackId) -> [ValueAxis; 4] {
+        if !geometry.normalized() {
+            return [ValueAxis::Raw; 4];
+        }
+        if let Some((min, max)) = self
+            .overlay
+            .track_extremum_lock(track)
+            .or(self.overlay.extremum_lock)
+        {
+            return [ValueAxis::Normalized { min, max }; 4];
+        }
+        let min_t = self.viewport.time_min;
+        let Ok(max_t) = self.viewport.time_max() else {
+            return [ValueAxis::Raw; 4];
+        };
+        let mode = self.viewport.quat_graph_mode;
+        let count = match mode {
+            QuatGraphMode::ComponentsXyzw => 4,
+            QuatGraphMode::AngularVelocityDeg | QuatGraphMode::AngularVelocityRad => 1,
+        };
+        let mut axes = [ValueAxis::Raw; 4];
+        for (s, slot) in axes.iter_mut().enumerate().take(count) {
+            if let Ok([min, max]) =
+                quat_graph_normalization_bounds(self.doc, track, self.view, mode, min_t, max_t, s)
+            {
+                *slot = ValueAxis::Normalized { min, max };
+            }
+        }
+        axes
     }
 
     fn key_target(&self, track: TrackId, key: KeyPoint, x: f64, y: Option<f64>) -> HitTarget {
@@ -501,15 +743,102 @@ impl<'a> HitTest<'a> {
         let handle_y = top + (row_h * 0.18).min(5.0);
         let in_fade_zone = y >= top && y <= fade_zone_max_y;
         let mut best_fade: Option<(f64, bool, f64, f64, HitTarget)> = None;
+        let mut best_warp: Option<(f64, HitTarget)> = None;
         let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
         let mut body = None;
         // Track the containing clip's span if the pointer lies in its protected central 50%.
         let mut protected_body: Option<(f64, f64, HitTarget)> = None;
-        let mut consider = |clip, range: TickRange, fades: Option<crate::model::ClipFades>| {
+        let vis_window = self.viewport.time_axis().ok();
+        let mut consider = |clip,
+                            range: TickRange,
+                            fades: Option<crate::model::ClipFades>,
+                            warp: Option<(TrackId, Tick, Tick, Tick)>| {
             let (left, right) = (geometry.x(range.start()), geometry.x(range.end()));
             let width = (right - left).max(0.0);
             let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
             let contains = (left..right).contains(&x);
+            if self.overlay.show_clip_warp_overlay
+                && let Some((warp_track, clip_start, clip_duration, warp_phase_offset)) = warp
+                && let Some(window) = vis_window
+                && let Ok(resolved) = self.doc.resolve_curve_track(warp_track, self.view)
+            {
+                let samples = resolved.samples();
+                let times = samples.times();
+                let values = samples.values();
+                let phase = i128::from(warp_phase_offset.0);
+                let clip_end_curve = phase + i128::from(clip_duration.0);
+                let first_in_clip = times.partition_point(|&t| i128::from(t.0) < phase);
+                let end_in_clip = times.partition_point(|&t| i128::from(t.0) <= clip_end_curve);
+                if first_in_clip < end_in_clip {
+                    let (mut val_min, mut val_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for &v in &values[first_in_clip..end_in_clip] {
+                        val_min = val_min.min(v);
+                        val_max = val_max.max(v);
+                    }
+                    let span_v = val_max - val_min;
+                    let vis_min = window.min.max(TickReal::from_tick(range.start()));
+                    let vis_max = window.max.min(TickReal::from_tick(range.end()));
+                    let clip_times = &times[first_in_clip..end_in_clip];
+                    let vis_first = first_in_clip
+                        + clip_times.partition_point(|&t| {
+                            let tl = i128::from(clip_start.0) + (i128::from(t.0) - phase);
+                            match i64::try_from(tl) {
+                                Ok(v) => TickReal::from_tick(Tick(v)) < vis_min,
+                                Err(_) => tl < 0,
+                            }
+                        });
+                    let vis_end = first_in_clip
+                        + clip_times.partition_point(|&t| {
+                            let tl = i128::from(clip_start.0) + (i128::from(t.0) - phase);
+                            match i64::try_from(tl) {
+                                Ok(v) => TickReal::from_tick(Tick(v)) <= vis_max,
+                                Err(_) => tl < 0,
+                            }
+                        });
+                    if vis_first < vis_end {
+                        const MAX_CLIP_WARP_POINTS: usize = 512;
+                        let visible_count = vis_end - vis_first;
+                        let stride = visible_count.div_ceil(MAX_CLIP_WARP_POINTS).max(1);
+                        let key_id_at = |i: usize| match resolved {
+                            ResolvedCurveTrack::Committed(c) => c.dense_to_key()[i],
+                            ResolvedCurveTrack::Preview(p) => p.projected().dense_to_key()[i],
+                        };
+                        let mut i = vis_first;
+                        while i < vis_end {
+                            let tl_i128 =
+                                i128::from(clip_start.0) + (i128::from(times[i].0) - phase);
+                            if let Ok(tl_tick) = i64::try_from(tl_i128) {
+                                let tl_real = TickReal::from_tick(Tick(tl_tick));
+                                if tl_real >= vis_min && tl_real <= vis_max {
+                                    let kx = geometry.x(Tick(tl_tick));
+                                    if (kx - x).abs() <= f64::from(self.radii.key_px) {
+                                        let y_norm = if span_v > 0.0 && span_v.is_finite() {
+                                            ((values[i] - val_min) / span_v).clamp(0.0, 1.0)
+                                        } else {
+                                            0.5
+                                        };
+                                        let ky = clip_warp_point_canvas_y(top, bottom, y_norm);
+                                        let dist = libm::hypot(kx - x, ky - y);
+                                        keep_nearest(
+                                            &mut best_warp,
+                                            dist,
+                                            self.radii.key_px,
+                                            HitTarget::ClipWarpKey {
+                                                track,
+                                                clip,
+                                                warp_track,
+                                                key: key_id_at(i),
+                                                tick: times[i],
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            i += stride;
+                        }
+                    }
+                }
+            }
             if in_fade_zone
                 && width >= 24.0
                 && let Some(fades) = fades
@@ -640,7 +969,18 @@ impl<'a> HitTest<'a> {
                 .filter(|&(t, c, _)| t == track && c == clip)
                 .map(|(_, _, f)| f)
                 .or_else(|| resolved.map(|c| c.fades));
-            consider(clip, range, fades);
+            let warp = resolved.and_then(|c| {
+                let ClipTimeWarp::Curve(wt) = c.time_warp else {
+                    return None;
+                };
+                Some((
+                    wt.track_id(),
+                    range.start(),
+                    range.duration(),
+                    c.warp_phase_offset,
+                ))
+            });
+            consider(clip, range, fades, warp);
         }
         if moved {
             for placement in reflow.iter().filter(|placement| {
@@ -656,9 +996,26 @@ impl<'a> HitTest<'a> {
                     .iter()
                     .find(|clip| clip.id == placement.clip_id)
                 {
-                    consider(placement.clip_id, placement.range, Some(clip.fades));
+                    let warp = match clip.time_warp {
+                        ClipTimeWarp::Curve(wt) => Some((
+                            wt.track_id(),
+                            placement.range.start(),
+                            placement.range.duration(),
+                            clip.warp_phase_offset,
+                        )),
+                        ClipTimeWarp::Linear(_) => None,
+                    };
+                    consider(placement.clip_id, placement.range, Some(clip.fades), warp);
                 }
             }
+        }
+        if let Some((w_dist, warp_target)) = best_warp {
+            if let Some((f_dist, _, _, _, fade_target)) = best_fade
+                && f_dist < w_dist
+            {
+                return Some(fade_target);
+            }
+            return Some(warp_target);
         }
         if let Some((_, _, f_left, f_right, fade_target)) = best_fade {
             if let Some((b_left, b_right, b_target)) = protected_body {
@@ -692,10 +1049,49 @@ impl<'a> HitTest<'a> {
     ) -> Option<HitTarget> {
         let mut nearest = None;
         let mut point_hit = None;
-        let geometry = self.geometry();
-        let reflow = self.overlay.live_reflow_markers;
         let mut edge_hit: Option<(f64, bool, f64, f64, HitTarget)> = None;
         let mut protected_body: Option<(f64, f64, HitTarget)> = None;
+        self.accumulate_marker_hits(
+            track,
+            markers,
+            x,
+            dy,
+            &mut point_hit,
+            &mut edge_hit,
+            &mut protected_body,
+            &mut nearest,
+        );
+        if let Some((_, target)) = point_hit {
+            return Some(target);
+        }
+        if let Some((e_left, e_right, target)) = edge_hit.map(|(_, _, l, r, t)| (l, r, t)) {
+            if let Some((b_left, b_right, b_target)) = protected_body {
+                let overlaps = e_left < b_right && b_left < e_right;
+                if !overlaps {
+                    return Some(b_target);
+                }
+            }
+            return Some(target);
+        }
+        protected_body
+            .map(|(_, _, t)| t)
+            .or_else(|| nearest.map(|(_, target)| target))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_marker_hits(
+        &self,
+        track: TrackId,
+        markers: &crate::model::MarkerTrack,
+        x: f64,
+        dy: f64,
+        point_hit: &mut Option<(f64, HitTarget)>,
+        edge_hit: &mut Option<(f64, bool, f64, f64, HitTarget)>,
+        protected_body: &mut Option<(f64, f64, HitTarget)>,
+        nearest: &mut Option<(f64, HitTarget)>,
+    ) {
+        let geometry = self.geometry();
+        let reflow = self.overlay.live_reflow_markers;
         let radius = f64::from(self.radii.marker_px.max(self.radii.clip_edge_px).max(0.0));
         let (min, _) = tick_bounds(self.viewport, x - radius, x + radius);
         let first = if reflow.is_empty() {
@@ -724,7 +1120,7 @@ impl<'a> HitTest<'a> {
                 let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
                 let contains = (left..right).contains(&x);
                 if contains && x >= left + effective_edge && x <= right - effective_edge {
-                    protected_body = Some((left, right, HitTarget::Marker { track, marker: id }));
+                    *protected_body = Some((left, right, HitTarget::Marker { track, marker: id }));
                 }
                 for (edge, at) in [(MarkerEdge::Start, left), (MarkerEdge::End, right)] {
                     let dist = (at - x).abs();
@@ -734,7 +1130,7 @@ impl<'a> HitTest<'a> {
                             marker: id,
                             edge,
                         };
-                        let replace = match edge_hit {
+                        let replace = match *edge_hit {
                             None => true,
                             Some((best_dist, best_contains, _, _, _)) => {
                                 match dist.total_cmp(&best_dist) {
@@ -745,7 +1141,7 @@ impl<'a> HitTest<'a> {
                             }
                         };
                         if replace {
-                            edge_hit = Some((dist, contains, left, right, target));
+                            *edge_hit = Some((dist, contains, left, right, target));
                         }
                     }
                 }
@@ -753,25 +1149,10 @@ impl<'a> HitTest<'a> {
             let distance = libm::hypot(x - x.clamp(left, right), dy);
             let target = HitTarget::Marker { track, marker: id };
             if range.is_empty() {
-                keep_nearest(&mut point_hit, distance, self.radii.marker_px, target);
+                keep_nearest(point_hit, distance, self.radii.marker_px, target);
             }
-            keep_nearest(&mut nearest, distance, self.radii.marker_px, target);
+            keep_nearest(nearest, distance, self.radii.marker_px, target);
         }
-        if let Some((_, target)) = point_hit {
-            return Some(target);
-        }
-        if let Some((e_left, e_right, target)) = edge_hit.map(|(_, _, l, r, t)| (l, r, t)) {
-            if let Some((b_left, b_right, b_target)) = protected_body {
-                let overlaps = e_left < b_right && b_left < e_right;
-                if !overlaps {
-                    return Some(b_target);
-                }
-            }
-            return Some(target);
-        }
-        protected_body
-            .map(|(_, _, t)| t)
-            .or_else(|| nearest.map(|(_, target)| target))
     }
 
     #[inline]
@@ -781,7 +1162,281 @@ impl<'a> HitTest<'a> {
             || self.overlay.pinned_curves.contains(&track)
     }
 
-    fn graph_curve_segment(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+    fn ensure_spatial_index(&self, pane: Pane) -> bool {
+        let Some(cell) = self.spatial else {
+            return false;
+        };
+        if !self.overlay.track_extremum_locks.is_empty()
+            || f64::from(self.radii.key_px) > EDGE_MARGIN_PX
+        {
+            return false;
+        }
+        let Ok(mut idx) = cell.try_borrow_mut() else {
+            return false;
+        };
+        if let Some(ref key) = self.spatial_cache_key
+            && idx.is_current(key)
+        {
+            return true;
+        }
+        self.populate_spatial_index(&mut idx, pane);
+        idx.set_cache_key(self.spatial_cache_key.as_ref());
+        true
+    }
+
+    pub(crate) fn populate_spatial_index(&self, idx: &mut GraphSpatialIndex, pane: Pane) {
+        idx.begin_build(self.viewport.canvas_px.0, pane.0, pane.1);
+        let Ok(window) = self.viewport.time_axis() else {
+            idx.finish_build();
+            return;
+        };
+        let geometry = self.geometry().with_resolved_axis();
+        let (min_key, max_key) = tick_bounds(
+            self.viewport,
+            -EDGE_MARGIN_PX,
+            f64::from(self.viewport.canvas_px.0) + EDGE_MARGIN_PX,
+        );
+        let mut cursor = EvalCursor::new();
+        let quat_mode = self.viewport.quat_graph_mode;
+        for (track, entry) in geometry.rows() {
+            if !self.is_curve_interactive(track) {
+                continue;
+            }
+            match entry.kind() {
+                TrackKind::Curve(committed) => {
+                    let axis = geometry.axis(
+                        track,
+                        self.overlay
+                            .track_extremum_lock(track)
+                            .or(self.overlay.extremum_lock),
+                    );
+                    for key in geometry.graph_keys(track, entry).within(min_key, max_key) {
+                        let Some(value) = key.value else { continue };
+                        let px = geometry.x(key.tick);
+                        let py = geometry.y(value, axis, pane);
+                        if (f64::from(pane.0)..=f64::from(pane.1)).contains(&py) {
+                            idx.push_key(SpatialKeyEntry {
+                                track,
+                                key: key.id,
+                                tick: key.tick,
+                                x_px: px,
+                                y_px: py,
+                                order: 0,
+                            });
+                        }
+                    }
+                    if committed.modifiers().is_empty()
+                        && matches!(
+                            self.doc.resolve_curve_track(track, self.view),
+                            Ok(ResolvedCurveTrack::Committed(_))
+                        )
+                    {
+                        let samples = committed.samples();
+                        let times = samples.times();
+                        if times.len() >= 2 {
+                            let first_vis = times
+                                .partition_point(|&t| TickReal::from_tick(t) < window.min)
+                                .saturating_sub(1);
+                            let end_vis = times
+                                .partition_point(|&t| TickReal::from_tick(t) < window.max)
+                                .min(times.len().saturating_sub(1));
+                            let vis_spans = end_vis.saturating_sub(first_vis);
+                            if vis_spans as f64 <= window.width_px * crate::view::DENSE_SPANS_PER_PX
+                            {
+                                let tangents = samples.tangents();
+                                let values = samples.values();
+                                for left_idx in first_vis..end_vis {
+                                    if tangents[left_idx].interpolation
+                                        != Interpolation::CubicBezier
+                                    {
+                                        continue;
+                                    }
+                                    let right_idx = left_idx + 1;
+                                    let dt = times[right_idx].diff_i128(times[left_idx]) as f64;
+                                    if dt <= 0.0 {
+                                        continue;
+                                    }
+                                    let v0 = values[left_idx];
+                                    let v1 = samples
+                                        .right_in_value(right_idx)
+                                        .unwrap_or(values[right_idx]);
+                                    let ((_, out_dv), (_, in_dv)) = monotone_span_handles(
+                                        dt,
+                                        &tangents[left_idx],
+                                        &tangents[right_idx],
+                                    );
+                                    let mut lo_v = v0.min(v1);
+                                    let mut hi_v = v0.max(v1);
+                                    for c in [v0 + out_dv, v1 + in_dv] {
+                                        if c.is_finite() {
+                                            lo_v = lo_v.min(c);
+                                            hi_v = hi_v.max(c);
+                                        }
+                                    }
+                                    let y_a = geometry.y(lo_v, axis, pane);
+                                    let y_b = geometry.y(hi_v, axis, pane);
+                                    let min_y = y_a.min(y_b);
+                                    let max_y = y_a.max(y_b);
+                                    if max_y < f64::from(pane.0) - EDGE_MARGIN_PX
+                                        || min_y > f64::from(pane.1) + EDGE_MARGIN_PX
+                                    {
+                                        continue;
+                                    }
+                                    let min_x = geometry.x(times[left_idx]);
+                                    let max_x = geometry.x(times[right_idx]);
+                                    idx.push_segment(SpatialSegmentEntry {
+                                        track,
+                                        left_idx: left_idx as u32,
+                                        right_idx: right_idx as u32,
+                                        min_x_px: min_x as f32,
+                                        max_x_px: max_x as f32,
+                                        min_y_px: min_y as f32,
+                                        max_y_px: max_y as f32,
+                                        order: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                TrackKind::Quat(_) => {
+                    let Ok(qt) = self.doc.resolve_quat_track(track, self.view) else {
+                        continue;
+                    };
+                    let times = qt.times();
+                    let ids = qt.dense_to_key();
+                    let start = times.partition_point(|&t| t < min_key);
+                    let end = times.partition_point(|&t| t <= max_key);
+                    if start >= end {
+                        continue;
+                    }
+                    let axes = self.quat_series_axes(geometry, track);
+                    for i in start..end {
+                        let Ok((vals, count)) = quat_graph_key_values(
+                            self.doc,
+                            qt,
+                            track,
+                            self.view,
+                            quat_mode,
+                            i,
+                            &mut cursor,
+                        ) else {
+                            continue;
+                        };
+                        let tick = times[i];
+                        let px = geometry.x(tick);
+                        for s in 0..count {
+                            let py = geometry.y(vals[s], axes[s], pane);
+                            if (f64::from(pane.0)..=f64::from(pane.1)).contains(&py) {
+                                idx.push_key(SpatialKeyEntry {
+                                    track,
+                                    key: ids[i],
+                                    tick,
+                                    x_px: px,
+                                    y_px: py,
+                                    order: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        idx.finish_build();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_curve_segment_hit(
+        &self,
+        geometry: Geometry<'a>,
+        track: TrackId,
+        committed: &crate::model::CurveTrack,
+        left_idx: usize,
+        right_idx: usize,
+        tick: Tick,
+        xf: f64,
+        yf: f64,
+        pane: Pane,
+        px_per_tick: f64,
+        pane_height: f64,
+        disp_span: f64,
+        stamp: crate::PublicationStamp,
+    ) -> Option<(f64, HitTarget)> {
+        let samples = committed.samples();
+        let times = samples.times();
+        if right_idx >= times.len() || tick <= times[left_idx] || tick >= times[right_idx] {
+            return None;
+        }
+        let tangents = samples.tangents();
+        if tangents[left_idx].interpolation != Interpolation::CubicBezier {
+            return None;
+        }
+        let lx = geometry.x(times[left_idx]);
+        let rx = geometry.x(times[right_idx]);
+        if !(xf > lx && xf < rx) {
+            return None;
+        }
+        let right_in = samples
+            .right_in_value(right_idx)
+            .unwrap_or(samples.values()[right_idx]);
+        let split = crate::curve::insert_breakdown_span(
+            times[left_idx],
+            samples.values()[left_idx],
+            &tangents[left_idx],
+            times[right_idx],
+            right_in,
+            &tangents[right_idx],
+            tick,
+        )?;
+        let axis = geometry.axis(
+            track,
+            self.overlay
+                .track_extremum_lock(track)
+                .or(self.overlay.extremum_lock),
+        );
+        let curve_y = project_y(axis.display(split.value), geometry.display_bounds(), pane);
+        if !curve_y.is_finite() || !(f64::from(pane.0)..=f64::from(pane.1)).contains(&curve_y) {
+            return None;
+        }
+        let left_key = committed.dense_to_key()[left_idx];
+        let right_key = committed.dense_to_key()[right_idx];
+        let slope_px = if split.out_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
+            let dv_dt = split.out_handle.1 / split.out_handle.0;
+            let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
+            (dy_disp / disp_span) * pane_height / px_per_tick
+        } else if split.in_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
+            let dv_dt = split.in_handle.1 / split.in_handle.0;
+            let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
+            (dy_disp / disp_span) * pane_height / px_per_tick
+        } else {
+            0.0
+        };
+        let norm = if slope_px.is_finite() {
+            libm::hypot(1.0, slope_px)
+        } else {
+            1.0
+        };
+        let dist = (curve_y - yf).abs() / norm;
+        within(dist, self.radii.key_px).then_some((
+            dist,
+            HitTarget::CurveSegment {
+                track,
+                left_key,
+                right_key,
+                tick,
+                value: split.value,
+                stamp,
+            },
+        ))
+    }
+
+    fn graph_curve_segment(
+        &self,
+        (x, y): Point,
+        pane: Pane,
+        use_spatial: bool,
+    ) -> Option<HitTarget> {
         let time_real = self.viewport.x_to_tick_real(f64::from(x)).ok()?;
         let tick = super::geometry::round_tick(time_real);
         let geometry = self.geometry().with_resolved_axis();
@@ -793,6 +1448,37 @@ impl<'a> HitTest<'a> {
         let pane_height = f64::from(pane.1 - pane.0);
         let (disp_min, disp_max) = geometry.display_bounds();
         let disp_span = disp_max - disp_min;
+        if use_spatial && self.ensure_spatial_index(pane) {
+            let mut closest: Option<(f64, u32, HitTarget)> = None;
+            let mut idx = self.spatial.expect("spatial checked").borrow_mut();
+            idx.query_segments_in_radius(x, y, radius, |entry| {
+                let Ok(committed) = self.doc.curve_track(entry.track) else {
+                    return;
+                };
+                if let Some((dist, target)) = self.eval_curve_segment_hit(
+                    geometry,
+                    entry.track,
+                    committed,
+                    entry.left_idx as usize,
+                    entry.right_idx as usize,
+                    tick,
+                    xf,
+                    yf,
+                    pane,
+                    px_per_tick,
+                    pane_height,
+                    disp_span,
+                    stamp,
+                ) && closest.as_ref().is_none_or(|&(best_d, best_o, _)| {
+                    dist.total_cmp(&best_d)
+                        .then_with(|| entry.order.cmp(&best_o))
+                        .is_lt()
+                }) {
+                    closest = Some((dist, entry.order, target));
+                }
+            });
+            return closest.map(|(_, _, target)| target);
+        }
         let mut closest = None;
         for (track, entry) in geometry.rows().filter(|&(track, entry)| {
             matches!(entry.kind(), TrackKind::Curve(_)) && self.is_curve_interactive(track)
@@ -817,10 +1503,10 @@ impl<'a> HitTest<'a> {
             }
             // Match view/graph.rs::span_indices and DENSE_SPANS_PER_PX identically.
             let first_vis = times
-                .partition_point(|&t| crate::time::TickReal::from_tick(t) < window.min)
+                .partition_point(|&t| TickReal::from_tick(t) < window.min)
                 .saturating_sub(1);
             let end_vis = times
-                .partition_point(|&t| crate::time::TickReal::from_tick(t) < window.max)
+                .partition_point(|&t| TickReal::from_tick(t) < window.max)
                 .min(times.len().saturating_sub(1));
             let vis_spans = end_vis.saturating_sub(first_vis);
             if vis_spans as f64 > window.width_px * crate::view::DENSE_SPANS_PER_PX {
@@ -830,110 +1516,137 @@ impl<'a> HitTest<'a> {
             if next == 0 || next >= times.len() {
                 continue;
             }
-            let left_idx = next - 1;
-            let right_idx = next;
-            if tick <= times[left_idx] || tick >= times[right_idx] {
-                continue;
-            }
-            let tangents = samples.tangents();
-            if tangents[left_idx].interpolation != Interpolation::CubicBezier {
-                continue;
-            }
-            let right_in = samples
-                .right_in_value(right_idx)
-                .unwrap_or(samples.values()[right_idx]);
-            let Some(split) = crate::curve::insert_breakdown_span(
-                times[left_idx],
-                samples.values()[left_idx],
-                &tangents[left_idx],
-                times[right_idx],
-                right_in,
-                &tangents[right_idx],
-                tick,
-            ) else {
-                continue;
-            };
-            let axis = geometry.axis(
+            if let Some((dist, target)) = self.eval_curve_segment_hit(
+                geometry,
                 track,
-                self.overlay
-                    .track_extremum_lock(track)
-                    .or(self.overlay.extremum_lock),
-            );
-            let curve_y = project_y(axis.display(split.value), geometry.display_bounds(), pane);
-            if !curve_y.is_finite() || !(f64::from(pane.0)..=f64::from(pane.1)).contains(&curve_y) {
-                continue;
-            }
-            let left_key = committed.dense_to_key()[left_idx];
-            let right_key = committed.dense_to_key()[right_idx];
-            // Convert vertical pixel delta to approximate perpendicular distance using local slope.
-            let slope_px =
-                if split.out_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
-                    let dv_dt = split.out_handle.1 / split.out_handle.0;
-                    let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
-                    (dy_disp / disp_span) * pane_height / px_per_tick
-                } else if split.in_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
-                    let dv_dt = split.in_handle.1 / split.in_handle.0;
-                    let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
-                    (dy_disp / disp_span) * pane_height / px_per_tick
-                } else {
-                    0.0
-                };
-            let norm = if slope_px.is_finite() {
-                libm::hypot(1.0, slope_px)
-            } else {
-                1.0
-            };
-            let dist = (curve_y - yf).abs() / norm;
-            // Require pointer X to be clearly inside the span on screen as well.
-            let lx = geometry.x(times[left_idx]);
-            let rx = geometry.x(times[right_idx]);
-            if xf > lx && xf < rx {
-                keep_nearest(
-                    &mut closest,
-                    dist,
-                    radius,
-                    HitTarget::CurveSegment {
-                        track,
-                        left_key,
-                        right_key,
-                        tick,
-                        value: split.value,
-                        stamp,
-                    },
-                );
+                committed,
+                next - 1,
+                next,
+                tick,
+                xf,
+                yf,
+                pane,
+                px_per_tick,
+                pane_height,
+                disp_span,
+                stamp,
+            ) {
+                keep_nearest(&mut closest, dist, radius, target);
             }
         }
         closest.map(|(_, target)| target)
     }
 
-    fn graph_key(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
-        let geometry = self.geometry().with_resolved_axis();
-        let (x, y) = (f64::from(x), f64::from(y));
-        let radius = f64::from(self.radii.key_px);
-        let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
-        let mut closest = None;
-        for (track, entry) in geometry.rows().filter(|&(track, entry)| {
-            matches!(entry.kind(), TrackKind::Curve(_)) && self.is_curve_interactive(track)
-        }) {
-            let axis = geometry.axis(
-                track,
-                self.overlay
-                    .track_extremum_lock(track)
-                    .or(self.overlay.extremum_lock),
-            );
-            for key in geometry.graph_keys(track, entry).within(min, max) {
-                let Some(value) = key.value else { continue };
-                let point = (geometry.x(key.tick), geometry.y(value, axis, pane));
-                if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&point.1) {
-                    continue;
+    fn graph_key(&self, (x, y): Point, pane: Pane, use_spatial: bool) -> Option<HitTarget> {
+        let (xf, yf) = (f64::from(x), f64::from(y));
+        if use_spatial && self.ensure_spatial_index(pane) {
+            let mut closest: Option<(f64, u32, SpatialKeyEntry)> = None;
+            let idx = self.spatial.expect("spatial checked").borrow();
+            idx.query_keys_in_radius(x, y, self.radii.key_px, |entry| {
+                let dist = libm::hypot(entry.x_px - xf, entry.y_px - yf);
+                if within(dist, self.radii.key_px)
+                    && closest.as_ref().is_none_or(|&(best_d, best_o, _)| {
+                        dist.total_cmp(&best_d)
+                            .then_with(|| entry.order.cmp(&best_o))
+                            .is_lt()
+                    })
+                {
+                    closest = Some((dist, entry.order, *entry));
                 }
-                let distance = libm::hypot(point.0 - x, point.1 - y);
-                keep_nearest(
-                    &mut closest,
-                    distance,
-                    self.radii.key_px,
-                    (track, key, point),
-                );
+            });
+            return closest.map(|(_, _, e)| {
+                self.key_target(
+                    e.track,
+                    KeyPoint {
+                        id: e.key,
+                        tick: e.tick,
+                        value: None,
+                    },
+                    e.x_px,
+                    Some(e.y_px),
+                )
+            });
+        }
+        let geometry = self.geometry().with_resolved_axis();
+        let radius = f64::from(self.radii.key_px);
+        let (min, max) = tick_bounds(self.viewport, xf - radius, xf + radius);
+        let mut closest = None;
+        let mut cursor = EvalCursor::new();
+        let quat_mode = self.viewport.quat_graph_mode;
+        for (track, entry) in geometry.rows().filter(|&(track, entry)| {
+            matches!(entry.kind(), TrackKind::Curve(_) | TrackKind::Quat(_))
+                && self.is_curve_interactive(track)
+        }) {
+            match entry.kind() {
+                TrackKind::Curve(_) => {
+                    let axis = geometry.axis(
+                        track,
+                        self.overlay
+                            .track_extremum_lock(track)
+                            .or(self.overlay.extremum_lock),
+                    );
+                    for key in geometry.graph_keys(track, entry).within(min, max) {
+                        let Some(value) = key.value else { continue };
+                        let point = (geometry.x(key.tick), geometry.y(value, axis, pane));
+                        if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&point.1) {
+                            continue;
+                        }
+                        let distance = libm::hypot(point.0 - xf, point.1 - yf);
+                        keep_nearest(
+                            &mut closest,
+                            distance,
+                            self.radii.key_px,
+                            (track, key, point),
+                        );
+                    }
+                }
+                TrackKind::Quat(_) => {
+                    let Ok(qt) = self.doc.resolve_quat_track(track, self.view) else {
+                        continue;
+                    };
+                    let times = qt.times();
+                    let ids = qt.dense_to_key();
+                    let start = times.partition_point(|&t| t < min);
+                    let end = times.partition_point(|&t| t <= max);
+                    if start >= end {
+                        continue;
+                    }
+                    let axes = self.quat_series_axes(geometry, track);
+                    for i in start..end {
+                        let Ok((vals, count)) = quat_graph_key_values(
+                            self.doc,
+                            qt,
+                            track,
+                            self.view,
+                            quat_mode,
+                            i,
+                            &mut cursor,
+                        ) else {
+                            continue;
+                        };
+                        let tick = times[i];
+                        let px = geometry.x(tick);
+                        let key = KeyPoint {
+                            id: ids[i],
+                            tick,
+                            value: None,
+                        };
+                        for s in 0..count {
+                            let py = geometry.y(vals[s], axes[s], pane);
+                            if !(f64::from(pane.0)..=f64::from(pane.1)).contains(&py) {
+                                continue;
+                            }
+                            let distance = libm::hypot(px - xf, py - yf);
+                            keep_nearest(
+                                &mut closest,
+                                distance,
+                                self.radii.key_px,
+                                (track, key, (px, py)),
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         closest.map(|(_, (track, key, (x, y)))| self.key_target(track, key, x, Some(y)))
@@ -1126,4 +1839,15 @@ fn in_radius(distance_squared: f64, radius: f32) -> bool {
 
 fn pixel(value: f64) -> i64 {
     libm::round(value) as i64
+}
+
+/// Shared vertical mapping for `VisibleClipWarpPoint::y_norm` inside a clip's row bounds,
+/// matching the UI renderers (`inner_top = top + 5.0`, `inner_bottom = bottom - 5.0`).
+#[inline]
+pub(crate) fn clip_warp_point_canvas_y(row_top: f64, row_bottom: f64, y_norm: f64) -> f64 {
+    let inset = 5.0_f64.min((row_bottom - row_top).max(0.0) * 0.25);
+    let inner_top = row_top + inset;
+    let inner_bottom = row_bottom - inset;
+    let inner_h = (inner_bottom - inner_top).max(1.0);
+    inner_bottom - y_norm.clamp(0.0, 1.0) * inner_h
 }

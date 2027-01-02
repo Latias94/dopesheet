@@ -92,7 +92,7 @@ impl TimelineSession {
                     min = min.min(axis.display(lo));
                     max = max.max(axis.display(hi));
                 }
-                let pivot_tick = if let Some(super::Gesture::Curve(drag)) = &self.gesture
+                let pivot_tick = if let Some(super::Gesture::Curve(drag)) = self.gesture.as_ref()
                     && let super::CurveAction::Cage { bounds, .. } = drag.action
                 {
                     bounds.pivot_tick

@@ -3,7 +3,7 @@
 #[cfg(feature = "nle")]
 mod clip_gesture;
 mod curve_gesture;
-mod geometry;
+pub(crate) mod geometry;
 mod motion;
 
 pub mod hit;
@@ -16,6 +16,7 @@ pub mod selection;
 pub mod session;
 pub mod snap;
 pub mod soft_select;
+pub mod spatial;
 pub mod subsequence;
 pub mod visibility;
 
@@ -47,6 +48,7 @@ pub use snap::{
     SnapScope, SnapTargetId, SnapTieBreak,
 };
 pub use soft_select::{FalloffCurve, SoftSelectionConfig, SoftSelectionScope};
+pub use spatial::GraphSpatialIndex;
 pub use subsequence::{
     BreadcrumbItem, DEFAULT_MAX_NAV_DEPTH, SubSequenceFrame, SubSequenceNavStack,
 };

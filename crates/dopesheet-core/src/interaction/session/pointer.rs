@@ -16,14 +16,14 @@ impl TimelineSession {
         modifiers: Modifiers,
         outcome: &mut InputOutcome,
     ) -> PlanResult<()> {
-        if self.awaiting_commit {
+        if self.gesture.is_frozen() {
             // Frozen awaiting host commit approval: never mutate the staged preview lease.
             self.last_pointer = Some(pointer);
             self.last_modifiers = modifiers;
             return Ok(());
         }
         let prior = self.last_pointer;
-        if matches!(self.gesture, Some(Gesture::Pending(_)))
+        if matches!(self.gesture.as_ref(), Some(Gesture::Pending(_)))
             && !self.move_pending(doc, pointer, outcome)?
         {
             self.last_pointer = Some(pointer);
@@ -31,8 +31,13 @@ impl TimelineSession {
             return Ok(());
         }
         self.try_refresh_rows(doc)?;
-        match self.gesture {
-            Some(Gesture::Breakdown { .. } | Gesture::CurveSculpt { .. } | Gesture::Pending(_)) => {
+        match self.gesture.as_ref() {
+            Some(
+                Gesture::Breakdown { .. }
+                | Gesture::CurveSculpt { .. }
+                | Gesture::TimeExtend(_)
+                | Gesture::Pending(_),
+            ) => {
                 self.last_pointer = Some(pointer);
                 self.last_modifiers = modifiers;
                 return Ok(());
@@ -88,7 +93,7 @@ impl TimelineSession {
         let mut profile = self.profile;
         profile.snap_policy.drag_direction = drag_direction;
         let config = profile.drag_config(self.snap_config, modifiers);
-        match self.gesture {
+        match self.gesture.as_ref() {
             Some(Gesture::Scrub) => {
                 outcome.playback_interval = Some(self.scrub(doc, pointer, profile, config)?);
             }
@@ -107,6 +112,9 @@ impl TimelineSession {
             }
             Some(Gesture::LoopRange(_)) => {
                 self.move_loop_range(doc, pointer, modifiers, profile, config)?;
+            }
+            Some(Gesture::WorkRange(_)) => {
+                self.move_work_range(doc, pointer, modifiers, profile, config)?;
             }
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { .. }) => {
@@ -136,6 +144,7 @@ impl TimelineSession {
                 self.loop_selection() == Some(*begin_range)
                     && self.playback.revisions().loop_range == *begin_loop_rev
             }
+            PendingKind::WorkRange { begin_range, .. } => self.work_range == Some(*begin_range),
             #[cfg(feature = "nle")]
             PendingKind::Clip { clip, .. } => doc.clip(*clip).is_some(),
             PendingKind::Marquee { .. } => true,
@@ -185,7 +194,7 @@ impl TimelineSession {
         pointer: Point,
         outcome: &mut InputOutcome,
     ) -> PlanResult<bool> {
-        if let Some(Gesture::Pending(pending)) = &self.gesture {
+        if let Some(Gesture::Pending(pending)) = self.gesture.as_ref() {
             if !self.pending_valid(doc, pending) {
                 self.cancel_if_active(doc)?;
                 return Ok(false);
@@ -217,11 +226,7 @@ impl TimelineSession {
                     session.selection.value = old;
                     session.selection.version = version;
                 }
-                if let Some(button) = capture {
-                    session.pending_capture_release = Some(button);
-                }
-                session.clear_drag_overlays();
-                session.cursor = CursorHint::Default;
+                session.end_gesture(capture);
                 Err(err)
             };
             match pending.kind {
@@ -327,6 +332,15 @@ impl TimelineSession {
                         begin_viewport,
                     );
                 }
+                PendingKind::WorkRange { edge, begin_range } => {
+                    self.activate_work_range_drag(
+                        edge,
+                        begin_range,
+                        origin,
+                        origin_tick,
+                        begin_viewport,
+                    );
+                }
             }
         }
         Ok(true)
@@ -336,7 +350,7 @@ impl TimelineSession {
     fn move_marquee(&mut self, doc: &TimelineDoc, pointer: Point) {
         let view = self.read_view();
         let threshold = self.profile.drag_threshold_px;
-        let Some(Gesture::Marquee(marquee)) = &mut self.gesture else {
+        let Some(Gesture::Marquee(marquee)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched marquee gesture")
         };
 
@@ -366,7 +380,7 @@ impl TimelineSession {
         profile: InteractionProfile,
         config: SnapConfig,
     ) -> Result<()> {
-        let Some(Gesture::DuplicateKeys(drag)) = &mut self.gesture else {
+        let Some(Gesture::DuplicateKeys(drag)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched duplicate keys gesture")
         };
         self.guide = None;
@@ -410,7 +424,7 @@ impl TimelineSession {
         config: SnapConfig,
         outcome: &mut InputOutcome,
     ) -> Result<()> {
-        let Some(Gesture::Curve(drag)) = &mut self.gesture else {
+        let Some(Gesture::Curve(drag)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched curve gesture")
         };
 
@@ -458,7 +472,7 @@ impl TimelineSession {
         config: SnapConfig,
         outcome: &mut InputOutcome,
     ) -> Result<()> {
-        let Some(Gesture::Marker(drag)) = &mut self.gesture else {
+        let Some(Gesture::Marker(drag)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched marker gesture")
         };
 
@@ -520,7 +534,7 @@ impl TimelineSession {
         config: SnapConfig,
         outcome: &mut InputOutcome,
     ) -> Result<()> {
-        let Some(Gesture::ClipFade(drag)) = &mut self.gesture else {
+        let Some(Gesture::ClipFade(drag)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched clip fade gesture")
         };
         let drag_x = world_drag_x(
@@ -689,39 +703,119 @@ impl TimelineSession {
         profile: InteractionProfile,
         config: SnapConfig,
     ) -> Result<()> {
-        let Some(Gesture::LoopRange(drag)) = &mut self.gesture else {
+        let Some(Gesture::LoopRange(drag)) = self.gesture.as_mut_active() else {
             unreachable!("dispatched loop range gesture")
         };
         if self.playback.revisions().loop_range != drag.begin_loop_rev {
-            self.gesture = None;
-            self.clear_drag_overlays();
-            self.pending_capture_release = Some(super::PointerButton::Primary);
+            self.end_gesture(Some(super::PointerButton::Primary));
             return Ok(());
         }
+        let edge = drag.edge;
+        let begin_range = drag.begin_range;
+        let origin = drag.origin;
+        let origin_tick = drag.origin_tick;
+        let begin_viewport = drag.begin_viewport;
+        let next_range = self.compute_range_drag_update(
+            doc,
+            edge,
+            begin_range,
+            origin,
+            origin_tick,
+            begin_viewport,
+            pointer,
+            modifiers,
+            profile,
+            config,
+        )?;
+        if let Some(next_range) = next_range
+            && let Some(Gesture::LoopRange(drag)) = self.gesture.as_mut_active()
+        {
+            drag.current_range = next_range;
+            drag.changed = next_range != drag.begin_range;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn move_work_range(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<()> {
+        let Some(Gesture::WorkRange(drag)) = self.gesture.as_mut_active() else {
+            unreachable!("dispatched work range gesture")
+        };
+        if self.work_range != Some(drag.begin_range) {
+            self.end_gesture(Some(super::PointerButton::Primary));
+            return Ok(());
+        }
+        let edge = drag.edge;
+        let begin_range = drag.begin_range;
+        let origin = drag.origin;
+        let origin_tick = drag.origin_tick;
+        let begin_viewport = drag.begin_viewport;
+        let next_range = self.compute_range_drag_update(
+            doc,
+            edge,
+            begin_range,
+            origin,
+            origin_tick,
+            begin_viewport,
+            pointer,
+            modifiers,
+            profile,
+            config,
+        )?;
+        if let Some(next_range) = next_range
+            && let Some(Gesture::WorkRange(drag)) = self.gesture.as_mut_active()
+        {
+            drag.current_range = next_range;
+            drag.changed = next_range != drag.begin_range;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_range_drag_update(
+        &mut self,
+        doc: &TimelineDoc,
+        edge: Option<super::LoopEdge>,
+        begin_range: crate::TickRange,
+        origin: Point,
+        origin_tick: TickReal,
+        begin_viewport: crate::view::Viewport2D,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<Option<crate::TickRange>> {
         let drag_x = world_drag_x(
-            &drag.begin_viewport,
+            &begin_viewport,
             &self.viewport,
-            drag.origin.0,
-            drag.origin_tick,
+            origin.0,
+            origin_tick,
             pointer.0,
             profile.drag_scale(modifiers),
         )?;
-        let orig_start = i128::from(drag.begin_range.start().0);
-        let orig_end = i128::from(drag.begin_range.end().0);
-        let orig_dur = i128::from(drag.begin_range.duration().0);
-        let (anchor_tick, min_target, max_target) = match drag.edge {
+        let orig_start = i128::from(begin_range.start().0);
+        let orig_end = i128::from(begin_range.end().0);
+        let orig_dur = i128::from(begin_range.duration().0);
+        let (anchor_tick, min_target, max_target) = match edge {
             None => (
-                drag.begin_range.start(),
+                begin_range.start(),
                 i128::from(i64::MIN),
                 i128::from(i64::MAX) - orig_dur,
             ),
             Some(super::LoopEdge::Start) => (
-                drag.begin_range.start(),
+                begin_range.start(),
                 (orig_end - i128::from(i64::MAX)).max(i128::from(i64::MIN)),
                 orig_end - 1,
             ),
             Some(super::LoopEdge::End) => (
-                drag.begin_range.end(),
+                begin_range.end(),
                 orig_start + 1,
                 (orig_start + i128::from(i64::MAX)).min(i128::from(i64::MAX)),
             ),
@@ -767,7 +861,7 @@ impl TimelineSession {
             self.snap.release_time();
             self.guide = None;
         }
-        let (new_start, new_end) = match drag.edge {
+        let (new_start, new_end) = match edge {
             None => (clamped_target, clamped_target + orig_dur),
             Some(super::LoopEdge::Start) => (clamped_target, orig_end),
             Some(super::LoopEdge::End) => (orig_start, clamped_target),
@@ -775,10 +869,9 @@ impl TimelineSession {
         if let (Ok(s), Ok(d)) = (i64::try_from(new_start), i64::try_from(new_end - new_start))
             && let Ok(next_range) = crate::TickRange::try_new(crate::Tick(s), crate::Tick(d))
         {
-            drag.current_range = next_range;
-            drag.changed = next_range != drag.begin_range;
+            return Ok(Some(next_range));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(feature = "nle")]
@@ -798,7 +891,7 @@ impl TimelineSession {
             origin_tick,
             begin_viewport,
             ..
-        }) = &mut self.gesture
+        }) = self.gesture.as_mut_active()
         else {
             unreachable!("dispatched clip gesture")
         };
@@ -942,6 +1035,22 @@ impl TimelineSession {
                 is_end: edge == super::LoopEdge::End,
             }),
             HitTarget::LoopRangeBody => Some(Hover::LoopRangeBody),
+            HitTarget::WorkRangeEdge { edge } => Some(Hover::WorkRangeEdge {
+                is_end: edge == super::LoopEdge::End,
+            }),
+            HitTarget::WorkRangeBody => Some(Hover::WorkRangeBody),
+            HitTarget::ClipWarpKey {
+                track: track_id,
+                clip: clip_id,
+                warp_track: warp_track_id,
+                key: key_id,
+                ..
+            } => Some(Hover::ClipWarpKey {
+                track_id,
+                clip_id,
+                warp_track_id,
+                key_id,
+            }),
             HitTarget::ClipEdge {
                 track: track_id,
                 clip: clip_id,
@@ -989,9 +1098,8 @@ impl TimelineSession {
                     let (track_id, clip_id) = match hit {
                         HitTarget::ClipBody { track, clip }
                         | HitTarget::ClipEdge { track, clip, .. }
-                        | HitTarget::ClipFadeHandle { track, clip, .. } => {
-                            (Some(track), Some(clip))
-                        }
+                        | HitTarget::ClipFadeHandle { track, clip, .. }
+                        | HitTarget::ClipWarpKey { track, clip, .. } => (Some(track), Some(clip)),
                         HitTarget::TrackRow { track } => (Some(track), None),
                         _ => (None, None),
                     };
@@ -1083,25 +1191,33 @@ impl TimelineSession {
         self.cursor = next_cursor;
     }
 
-    pub(super) fn finish(
+    pub(in crate::interaction) fn finish(
         &mut self,
         doc: &mut TimelineDoc,
         outcome: &mut InputOutcome,
     ) -> PlanResult<()> {
         let capture = self.captured_button();
-        let Some(gesture) = self.gesture.take() else {
-            self.awaiting_commit = false;
+        let Some(gesture) = self.end_gesture(None) else {
             return Ok(());
         };
-        self.awaiting_commit = false;
-        self.clear_drag_overlays();
-        match gesture {
-            Gesture::Marker(drag) => {
-                if drag.delta == 0 {
-                    doc.cancel_lease(drag.lease)?;
-                    outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
-                } else {
-                    let (kind, label) = drag.intent();
+        let result: PlanResult<()> = (|| {
+            match gesture {
+                Gesture::Marker(drag) => {
+                    if drag.delta == 0 {
+                        doc.cancel_lease(drag.lease)?;
+                        outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
+                    } else {
+                        let (kind, label) = drag.intent();
+                        outcome.pending_action = Some(PendingAction::Curve {
+                            proposal: doc.commit_lease(drag.lease)?,
+                            kind,
+                            label,
+                        });
+                        outcome.lease_event = Some(LeaseEvent::ProposedCommit(drag.lease));
+                    }
+                }
+                Gesture::Curve(drag) if drag.changed() => {
+                    let (kind, label) = drag.action.commit_intent();
                     outcome.pending_action = Some(PendingAction::Curve {
                         proposal: doc.commit_lease(drag.lease)?,
                         kind,
@@ -1109,199 +1225,202 @@ impl TimelineSession {
                     });
                     outcome.lease_event = Some(LeaseEvent::ProposedCommit(drag.lease));
                 }
-            }
-            Gesture::Curve(drag) if drag.changed() => {
-                let (kind, label) = drag.action.commit_intent();
-                outcome.pending_action = Some(PendingAction::Curve {
-                    proposal: doc.commit_lease(drag.lease)?,
-                    kind,
-                    label,
-                });
-                outcome.lease_event = Some(LeaseEvent::ProposedCommit(drag.lease));
-            }
-            Gesture::Curve(drag) => {
-                doc.cancel_lease(drag.lease)?;
-                outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
-            }
-            Gesture::Breakdown { lease, changed, .. } => {
-                outcome.pending_action =
-                    finish_breakdown(doc, lease, changed)?.map(|proposal| PendingAction::Curve {
-                        proposal,
-                        kind: CommitKind::Breakdown,
-                        label: "Breakdown tween",
-                    });
-                outcome.lease_event = Some(if changed {
-                    LeaseEvent::ProposedCommit(lease)
-                } else {
-                    LeaseEvent::Cancelled(lease)
-                });
-            }
-            Gesture::CurveSculpt { lease, changed, .. } => {
-                outcome.pending_action =
-                    finish_breakdown(doc, lease, changed)?.map(|proposal| PendingAction::Curve {
-                        proposal,
-                        kind: CommitKind::Edited,
-                        label: "Curve sculpt",
-                    });
-                outcome.lease_event = Some(if changed {
-                    LeaseEvent::ProposedCommit(lease)
-                } else {
-                    LeaseEvent::Cancelled(lease)
-                });
-            }
-            #[cfg(feature = "nle")]
-            Gesture::Clip { drag, .. } => {
-                if let Some(lease) = drag.lease {
-                    doc.cancel_lease(lease)?;
-                    outcome.lease_event = Some(if drag.delta != 0 {
-                        LeaseEvent::ProposedCommit(lease)
-                    } else {
-                        LeaseEvent::Cancelled(lease)
-                    });
+                Gesture::Curve(drag) => {
+                    doc.cancel_lease(drag.lease)?;
+                    outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
                 }
-                let (kind, label) = match drag.action {
-                    ClipAction::Move(_) => (CommitKind::Moved, "Move clips"),
-                    ClipAction::Trim(..) => (CommitKind::Trimmed, "Trim clip"),
-                    ClipAction::Roll { .. } => (CommitKind::Rolled, "Roll edit"),
-                    ClipAction::Slip(_) => (CommitKind::Edited, "Slip clip"),
-                    ClipAction::Slide(_) => (CommitKind::Moved, "Slide clip"),
-                    ClipAction::Ripple { .. } => (CommitKind::Rippled, "Ripple edit"),
-                };
-                outcome.pending_action = drag.finish(doc)?.map(|plan| PendingAction::Timeline {
-                    plan,
-                    kind,
-                    label,
-                    required_capabilities: super::Caps::CLIP_EDIT,
-                });
-            }
-            Gesture::ClipFade(drag) => {
-                let lease = drag.lease;
-                let planned = (|| -> Result<Option<crate::transaction::EditDelta>> {
-                    drag.begin_stamp.validate(doc.publication_stamp())?;
-                    if !self.capabilities.contains(super::Caps::CLIP_EDIT)
-                        || !super::editable(doc, drag.track)
-                    {
-                        return Err(crate::CoreError::EditRejected("clip fade not editable"));
-                    }
-                    if doc.clip_owner(drag.clip) != Some(drag.track) {
-                        return Err(crate::CoreError::InvalidHandle("clip"));
-                    }
-                    if !drag.changed {
-                        return Ok(None);
-                    }
-                    let mut delta = crate::transaction::EditDelta::new(
-                        doc,
-                        alloc::vec![crate::transaction::EditOp::SetClipFades {
-                            clip: drag.clip,
-                            fades: drag.current_fades,
-                        }],
-                    );
-                    delta.dirty_tracks.push(drag.track);
-                    Ok(Some(delta))
-                })();
-                if let Some(lease) = lease {
-                    doc.cancel_lease(lease)?;
-                }
-                let delta = match planned {
-                    Ok(delta) => delta,
-                    Err(err) => {
-                        if let Some(button) = capture {
-                            self.pending_capture_release = Some(button);
-                        }
-                        self.hovered = None;
-                        self.cursor = CursorHint::Default;
-                        return Err(err.into());
-                    }
-                };
-                if let Some(lease) = lease {
-                    outcome.lease_event = Some(if delta.is_some() {
-                        LeaseEvent::ProposedCommit(lease)
-                    } else {
-                        LeaseEvent::Cancelled(lease)
-                    });
-                }
-                if let Some(delta) = delta {
-                    outcome.pending_action = Some(PendingAction::Timeline {
-                        plan: super::command::timeline_plan(delta),
-                        kind: CommitKind::Edited,
-                        label: "Edit clip fade",
-                        required_capabilities: super::Caps::CLIP_EDIT,
-                    });
-                }
-            }
-            Gesture::LoopRange(drag) => {
-                if drag.changed
-                    && self.capabilities.contains(super::Caps::TRANSPORT)
-                    && self.playback.revisions().loop_range == drag.begin_loop_rev
-                {
-                    self.playback.set_loop_selection(Some(drag.current_range));
-                }
-            }
-            Gesture::DuplicateKeys(drag) => {
-                let delta = match drag.finish(doc, self.key_collision_policy) {
-                    Ok(delta) => delta,
-                    Err(err) => {
-                        if let Some(button) = capture {
-                            self.pending_capture_release = Some(button);
-                        }
-                        self.hovered = None;
-                        self.cursor = CursorHint::Default;
-                        return Err(err.into());
-                    }
-                };
-                if let Some(delta) = delta {
-                    outcome.pending_action = Some(PendingAction::Timeline {
-                        plan: super::command::timeline_plan(delta),
-                        kind: CommitKind::Inserted,
-                        label: "Duplicate keys",
-                        required_capabilities: super::Caps::KEY_EDIT,
-                    });
-                }
-            }
-            Gesture::Pending(pending) => {
-                if self.pending_valid(doc, &pending) {
-                    match pending.kind {
-                        PendingKind::DuplicateKeys { column_tick, .. } => {
-                            // Alt+Click below drag threshold strictly selects the full column of keys.
-                            self.select_key_column(doc, column_tick);
-                        }
-                        PendingKind::Marquee { row, intent } => {
-                            if let Some(track) = row {
-                                self.choose(
-                                    SelectionSet {
-                                        tracks: vec![track],
-                                        ..SelectionSet::default()
-                                    },
-                                    intent,
-                                );
-                            } else if intent == SelectionIntent::Replace {
-                                self.selection.update(SelectionSet::clear);
+                Gesture::Breakdown { lease, changed, .. } => {
+                    outcome.pending_action =
+                        finish_breakdown(doc, lease, changed)?.map(|proposal| {
+                            PendingAction::Curve {
+                                proposal,
+                                kind: CommitKind::Breakdown,
+                                label: "Breakdown tween",
                             }
+                        });
+                    outcome.lease_event = Some(if changed {
+                        LeaseEvent::ProposedCommit(lease)
+                    } else {
+                        LeaseEvent::Cancelled(lease)
+                    });
+                }
+                Gesture::CurveSculpt { lease, changed, .. } => {
+                    outcome.pending_action =
+                        finish_breakdown(doc, lease, changed)?.map(|proposal| {
+                            PendingAction::Curve {
+                                proposal,
+                                kind: CommitKind::Edited,
+                                label: "Curve sculpt",
+                            }
+                        });
+                    outcome.lease_event = Some(if changed {
+                        LeaseEvent::ProposedCommit(lease)
+                    } else {
+                        LeaseEvent::Cancelled(lease)
+                    });
+                }
+                Gesture::TimeExtend(drag) => {
+                    outcome.pending_action =
+                        finish_breakdown(doc, drag.lease, drag.changed)?.map(|proposal| {
+                            PendingAction::Curve {
+                                proposal,
+                                kind: CommitKind::Retimed,
+                                label: "Time extend",
+                            }
+                        });
+                    outcome.lease_event = Some(if drag.changed {
+                        LeaseEvent::ProposedCommit(drag.lease)
+                    } else {
+                        LeaseEvent::Cancelled(drag.lease)
+                    });
+                }
+                #[cfg(feature = "nle")]
+                Gesture::Clip { drag, .. } => {
+                    if let Some(lease) = drag.lease {
+                        doc.cancel_lease(lease)?;
+                        outcome.lease_event = Some(if drag.delta != 0 {
+                            LeaseEvent::ProposedCommit(lease)
+                        } else {
+                            LeaseEvent::Cancelled(lease)
+                        });
+                    }
+                    let (kind, label) = match drag.action {
+                        ClipAction::Move(_) => (CommitKind::Moved, "Move clips"),
+                        ClipAction::Trim(..) => (CommitKind::Trimmed, "Trim clip"),
+                        ClipAction::Roll { .. } => (CommitKind::Rolled, "Roll edit"),
+                        ClipAction::Slip(_) => (CommitKind::Edited, "Slip clip"),
+                        ClipAction::Slide(_) => (CommitKind::Moved, "Slide clip"),
+                        ClipAction::Ripple { .. } => (CommitKind::Rippled, "Ripple edit"),
+                    };
+                    outcome.pending_action =
+                        drag.finish(doc)?.map(|plan| PendingAction::Timeline {
+                            plan,
+                            kind,
+                            label,
+                            required_capabilities: super::Caps::CLIP_EDIT,
+                        });
+                }
+                Gesture::ClipFade(drag) => {
+                    let lease = drag.lease;
+                    let planned = (|| -> Result<Option<crate::transaction::EditDelta>> {
+                        drag.begin_stamp.validate(doc.publication_stamp())?;
+                        if !self.capabilities.contains(super::Caps::CLIP_EDIT)
+                            || !super::editable(doc, drag.track)
+                        {
+                            return Err(crate::CoreError::EditRejected("clip fade not editable"));
                         }
-                        _ => {}
+                        if doc.clip_owner(drag.clip) != Some(drag.track) {
+                            return Err(crate::CoreError::InvalidHandle("clip"));
+                        }
+                        if !drag.changed {
+                            return Ok(None);
+                        }
+                        let mut delta = crate::transaction::EditDelta::new(
+                            doc,
+                            alloc::vec![crate::transaction::EditOp::SetClipFades {
+                                clip: drag.clip,
+                                fades: drag.current_fades,
+                            }],
+                        );
+                        delta.dirty_tracks.push(drag.track);
+                        Ok(Some(delta))
+                    })();
+                    if let Some(lease) = lease {
+                        doc.cancel_lease(lease)?;
+                    }
+                    let delta = planned?;
+                    if let Some(lease) = lease {
+                        outcome.lease_event = Some(if delta.is_some() {
+                            LeaseEvent::ProposedCommit(lease)
+                        } else {
+                            LeaseEvent::Cancelled(lease)
+                        });
+                    }
+                    if let Some(delta) = delta {
+                        outcome.pending_action = Some(PendingAction::Timeline {
+                            plan: super::command::timeline_plan(delta),
+                            kind: CommitKind::Edited,
+                            label: "Edit clip fade",
+                            required_capabilities: super::Caps::CLIP_EDIT,
+                        });
                     }
                 }
-            }
-            Gesture::Marquee(marquee) if !marquee.moved => {
-                if let Some(track) = marquee.row {
-                    self.choose(
-                        SelectionSet {
-                            tracks: vec![track],
-                            ..SelectionSet::default()
-                        },
-                        marquee.intent,
-                    );
-                } else if marquee.intent == SelectionIntent::Replace {
-                    self.selection.update(SelectionSet::clear);
+                Gesture::LoopRange(drag) => {
+                    if drag.changed
+                        && self.capabilities.contains(super::Caps::TRANSPORT)
+                        && self.playback.revisions().loop_range == drag.begin_loop_rev
+                    {
+                        self.playback.set_loop_selection(Some(drag.current_range));
+                    }
                 }
+                Gesture::WorkRange(drag) => {
+                    if drag.changed
+                        && self.capabilities.contains(super::Caps::TRANSPORT)
+                        && self.work_range == Some(drag.begin_range)
+                    {
+                        self.work_range = Some(drag.current_range);
+                    }
+                }
+                Gesture::DuplicateKeys(drag) => {
+                    if let Some(delta) = drag.finish(doc, self.key_collision_policy)? {
+                        outcome.pending_action = Some(PendingAction::Timeline {
+                            plan: super::command::timeline_plan(delta),
+                            kind: CommitKind::Inserted,
+                            label: "Duplicate keys",
+                            required_capabilities: super::Caps::KEY_EDIT,
+                        });
+                    }
+                }
+                Gesture::Pending(pending) => {
+                    if self.pending_valid(doc, &pending) {
+                        match pending.kind {
+                            PendingKind::DuplicateKeys { column_tick, .. } => {
+                                // Alt+Click below drag threshold strictly selects the full column of keys.
+                                self.select_key_column(doc, column_tick);
+                            }
+                            PendingKind::Marquee { row, intent } => {
+                                if let Some(track) = row {
+                                    self.choose(
+                                        SelectionSet {
+                                            tracks: vec![track],
+                                            ..SelectionSet::default()
+                                        },
+                                        intent,
+                                    );
+                                } else if intent == SelectionIntent::Replace {
+                                    self.selection.update(SelectionSet::clear);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Gesture::Marquee(marquee) if !marquee.moved => {
+                    if let Some(track) = marquee.row {
+                        self.choose(
+                            SelectionSet {
+                                tracks: vec![track],
+                                ..SelectionSet::default()
+                            },
+                            marquee.intent,
+                        );
+                    } else if marquee.intent == SelectionIntent::Replace {
+                        self.selection.update(SelectionSet::clear);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            Ok(())
+        })();
+        if let Err(err) = result {
+            if let Some(button) = capture {
+                self.pending_capture_release = Some(button);
+            }
+            return Err(err);
         }
         outcome.consumed = true;
         outcome.needs_redraw = true;
         outcome.cursor = CursorHint::Default;
-        self.hovered = None;
-        self.cursor = CursorHint::Default;
         Ok(())
     }
 

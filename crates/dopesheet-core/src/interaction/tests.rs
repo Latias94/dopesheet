@@ -22,6 +22,7 @@ mod pane;
 mod playback_snap;
 mod projection;
 mod sessions;
+mod wave2b;
 mod wave3_motion;
 mod wave4_fades_loop_holds;
 mod wave6;
