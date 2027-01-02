@@ -2946,12 +2946,14 @@ fn project_overlays(
                         .get(track)
                         .is_some_and(|node| !node.effective_locked)
                 {
-                    if let Some(slot) = sticky.pinned_slot_for_index(i) {
-                        let (top, bottom) = sticky.pinned_screen_bounds(slot);
-                        pinned_span = Some(match pinned_span {
-                            Some((lo, hi)) => (lo.min(top), hi.max(bottom)),
-                            None => (top, bottom),
-                        });
+                    if sticky.is_pinned_index(i) {
+                        if let Some(slot) = sticky.visible_pinned_slot_for_index(i) {
+                            let (top, bottom) = sticky.pinned_screen_bounds(slot);
+                            pinned_span = Some(match pinned_span {
+                                Some((lo, hi)) => (lo.min(top), hi.max(bottom)),
+                                None => (top, bottom),
+                            });
+                        }
                     } else {
                         let (top, bottom) = sticky.scrollable_screen_bounds(row_axis, i);
                         scroll_span = Some(match scroll_span {
@@ -2961,23 +2963,13 @@ fn project_overlays(
                     }
                 }
             }
-            let scroll_top = sticky.scrollable_pane_top_px();
-            let clipped_pinned = pinned_span.and_then(|(top, bottom)| {
-                let lo = top.max(sticky.pane_top_px());
-                let hi = bottom.min(scroll_top);
-                (lo < hi).then_some((lo, hi))
-            });
-            let clipped_scroll = scroll_span.and_then(|(top, bottom)| {
-                let lo = top.max(scroll_top);
-                let hi = bottom.min(sticky.pane_bottom_px());
-                (lo < hi).then_some((lo, hi))
-            });
-            let (lo, hi) = match (clipped_pinned, clipped_scroll) {
-                (Some((a0, a1)), Some((b0, b1))) => (a0.min(b0), a1.max(b1)),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return None,
-            };
+            let (lo, hi) = super::StickyRowLayout::combine_cage_spans(
+                pinned_span,
+                scroll_span,
+                sticky.pane_top_px(),
+                sticky.scrollable_pane_top_px(),
+                sticky.pane_bottom_px(),
+            )?;
             Some((finite_pixel(lo), finite_pixel(hi)))
         });
         VisibleRetimeCage {

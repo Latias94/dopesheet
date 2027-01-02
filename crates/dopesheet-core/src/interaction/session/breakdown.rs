@@ -355,6 +355,38 @@ impl TimelineSession {
         let mut discretes: alloc::vec::Vec<(TrackId, alloc::vec::Vec<super::KeyId>)> =
             alloc::vec::Vec::new();
         let mut curve_tracks = alloc::vec::Vec::new();
+        let mut min_overflow = i128::from(i64::MIN);
+        let mut max_overflow = i128::from(i64::MAX);
+        let mut min_order = i128::from(i64::MIN);
+        let mut max_order = i128::from(i64::MAX);
+        let mut tighten_bounds = |times: &[Tick]| match side {
+            super::TimeExtendSide::Right => {
+                let split = times.partition_point(|&t| t <= pivot);
+                if split < times.len() {
+                    let first_moving = i128::from(times[split].0);
+                    let last_moving = i128::from(times[times.len() - 1].0);
+                    min_overflow = min_overflow.max(i128::from(i64::MIN) - first_moving);
+                    max_overflow = max_overflow.min(i128::from(i64::MAX) - last_moving);
+                    if split > 0 {
+                        let last_fixed = i128::from(times[split - 1].0);
+                        min_order = min_order.max(last_fixed + 1 - first_moving);
+                    }
+                }
+            }
+            super::TimeExtendSide::Left => {
+                let split = times.partition_point(|&t| t < pivot);
+                if split > 0 {
+                    let first_moving = i128::from(times[0].0);
+                    let last_moving = i128::from(times[split - 1].0);
+                    min_overflow = min_overflow.max(i128::from(i64::MIN) - first_moving);
+                    max_overflow = max_overflow.min(i128::from(i64::MAX) - last_moving);
+                    if split < times.len() {
+                        let first_fixed = i128::from(times[split].0);
+                        max_order = max_order.min(first_fixed - 1 - last_moving);
+                    }
+                }
+            }
+        };
         let in_side = |tick: Tick| match side {
             super::TimeExtendSide::Left => tick < pivot,
             super::TimeExtendSide::Right => tick > pivot,
@@ -372,6 +404,7 @@ impl TimelineSession {
                         .filter_map(|(&t, &id)| in_side(t).then_some(id))
                         .collect();
                     if !ids.is_empty() {
+                        tighten_bounds(c.times());
                         curve_tracks.push(track);
                         curves.push((track, ids));
                     }
@@ -384,6 +417,7 @@ impl TimelineSession {
                         .filter_map(|(&t, &id)| in_side(t).then_some(id))
                         .collect();
                     if !ids.is_empty() {
+                        tighten_bounds(q.times());
                         quats.push((track, ids));
                     }
                 }
@@ -395,6 +429,7 @@ impl TimelineSession {
                         .filter_map(|(&t, &id)| in_side(t).then_some(id))
                         .collect();
                     if !ids.is_empty() {
+                        tighten_bounds(d.times());
                         discretes.push((track, ids));
                     }
                 }
@@ -404,6 +439,7 @@ impl TimelineSession {
         if curves.is_empty() && quats.is_empty() && discretes.is_empty() {
             return Ok(false);
         }
+        let clamp_i64 = |v: i128| v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         let lease = doc.begin_multi_key_lease(
             self.id,
             &curves,
@@ -420,6 +456,10 @@ impl TimelineSession {
                 lease,
                 side,
                 pivot,
+                min_overflow_delta: clamp_i64(min_overflow),
+                max_overflow_delta: clamp_i64(max_overflow),
+                min_order_delta: clamp_i64(min_order),
+                max_order_delta: clamp_i64(max_order),
                 delta_ticks: 0,
                 changed: false,
                 curve_tracks,
@@ -435,14 +475,38 @@ impl TimelineSession {
             return Err(CoreError::EditRejected("gesture awaiting commit"));
         }
         self.require_editable()?;
+        let (lease, min_overflow, max_overflow, min_order, max_order, prev_delta, prev_changed) = {
+            let Some(Gesture::TimeExtend(drag)) = self.gesture.as_ref() else {
+                return Err(CoreError::EditRejected("no active time extend"));
+            };
+            (
+                drag.lease,
+                drag.min_overflow_delta,
+                drag.max_overflow_delta,
+                drag.min_order_delta,
+                drag.max_order_delta,
+                drag.delta_ticks,
+                drag.changed,
+            )
+        };
+        // Validate lease before the no-op fast path so externally invalidated leases are never masked.
+        if let Err(error) = doc.validate_lease(lease) {
+            return self.breakdown_error(doc, error);
+        }
+        if delta_ticks < min_overflow || delta_ticks > max_overflow {
+            return Err(CoreError::ArithmeticOverflow);
+        }
+        if delta_ticks < min_order || delta_ticks > max_order {
+            return Err(CoreError::EditRejected(
+                "authoring edit contains coincident keys",
+            ));
+        }
+        if prev_delta == delta_ticks {
+            return Ok(prev_changed);
+        }
         let Some(Gesture::TimeExtend(drag)) = self.gesture.as_mut_active() else {
             return Err(CoreError::EditRejected("no active time extend"));
         };
-        if drag.delta_ticks == delta_ticks {
-            return Ok(drag.changed);
-        }
-        let lease = drag.lease;
-        let prev_delta = drag.delta_ticks;
         let offset = Tick(delta_ticks);
         let res = doc.update_multi_key_lease(
             lease,

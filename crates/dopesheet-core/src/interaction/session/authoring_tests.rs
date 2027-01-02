@@ -1169,3 +1169,333 @@ fn p1_10_p1_11_alt_ignore_links_roll_clip_body_ripple_tracks_and_plan_clip_commi
     mdoc.add_track(None, TrackKind::Group).unwrap();
     assert!(mview.plan_clip_commit(&mdoc).is_err());
 }
+
+#[test]
+fn w5a_live_time_extend_order_clamping_stale_lease_and_zero_alloc() {
+    use crate::curve::QuatInterp;
+    use crate::id::PayloadId;
+    use crate::interaction::TimeExtendSide;
+    use crate::model::{DiscreteTrack, QuatTrack};
+
+    let mut doc = TimelineDoc::new(crate::DocId(760));
+    let mut curve = CurveTrack::default();
+    curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(100), 10.0, KeyTangent::default()))
+        .unwrap();
+    let ct = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let mut quat = QuatTrack::default();
+    quat.insert_key(Tick(40), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    quat.insert_key(Tick(60), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    let qt = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+
+    let mut disc = DiscreteTrack::default();
+    disc.insert_key(Tick(45), PayloadId(1)).unwrap();
+    disc.insert_key(Tick(55), PayloadId(2)).unwrap();
+    let dt = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+
+    let mut view = session();
+    assert!(
+        view.begin_time_extend(&mut doc, TimeExtendSide::Right, Tick(50))
+            .unwrap()
+    );
+    // Strict order-preserving lower bound across all 3 tracks is controlled by `disc`:
+    // last_fixed(45) + 1 - first_moving(55) = -9!
+    assert!(view.update_time_extend(&mut doc, -9).unwrap());
+    // -10 collides on `disc` (55 - 10 == 45) -> must reject BEFORE mutating preview lease, at 0 B!
+    let allocs = allocation_counter::measure(|| {
+        let err = view.update_time_extend(&mut doc, -10).unwrap_err();
+        assert!(matches!(err, CoreError::EditRejected(_)));
+        let ovf = view.update_time_extend(&mut doc, i64::MAX).unwrap_err();
+        assert_eq!(ovf, CoreError::ArithmeticOverflow);
+        // Valid update back to -5 also allocates 0 B!
+        assert!(view.update_time_extend(&mut doc, -5).unwrap());
+    });
+    assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+
+    // Preview must reflect -5 (never corrupted by the rejected -10 call).
+    let lease = doc.active_preview_stamp().unwrap().0;
+    assert_eq!(
+        doc.resolve_discrete_track(dt, crate::model::preview::ReadView::Preview(lease))
+            .unwrap()
+            .times(),
+        &[Tick(45), Tick(50)]
+    );
+    let _ = (ct, qt);
+
+    // Externally cancelling the lease must NOT be masked by the delta == prev_delta fast path!
+    doc.cancel_lease(lease).unwrap();
+    let stale_err = view.update_time_extend(&mut doc, -5).unwrap_err();
+    assert!(matches!(stale_err, CoreError::InvalidLease { .. }));
+    assert_eq!(view.active_gesture(), None);
+}
+
+#[test]
+fn w5a_plan_insert_keys_at_tick_uses_authored_value_excluding_wave_modifier() {
+    use crate::curve::{CurveModifier, Interpolation, WaveBlend, WaveShape};
+    use crate::transaction::apply_delta;
+
+    let mut doc = TimelineDoc::new(crate::DocId(761));
+    let mut curve = CurveTrack::default();
+    let lin = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..KeyTangent::default()
+    };
+    curve.insert_key(CurveKey::new(Tick(0), 10.0, lin)).unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(100), 10.0, lin))
+        .unwrap();
+    curve
+        .add_modifier(CurveModifier::Wave {
+            shape: WaveShape::Sine,
+            blend: WaveBlend::Additive,
+            amplitude: 50.0,
+            period_ticks: 200.0,
+            phase: 0.0,
+            offset: 0.0,
+            range: None,
+        })
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    // At tick 50, authored value is 10.0, whereas evaluated value with Wave is 10 + 50 = 60.0!
+    let eval_with_wave =
+        crate::eval::evaluate_curve_at(&doc, track, Tick(50).into(), None).unwrap();
+    assert!((eval_with_wave - 60.0).abs() < 1e-6);
+
+    let delta =
+        crate::interaction::ops::plan_insert_keys_at_tick(&doc, &[track], Tick(50)).unwrap();
+    apply_delta(&mut doc, &delta).unwrap();
+    let inserted = doc.curve_track(track).unwrap();
+    let idx = inserted.times().binary_search(&Tick(50)).unwrap();
+    assert!(
+        (inserted.values()[idx] - 10.0).abs() < 1e-9,
+        "plan_insert_keys_at_tick must sample authored value (10.0), not modifier-baked value ({})",
+        inserted.values()[idx]
+    );
+}
+
+#[cfg(feature = "nle")]
+#[test]
+fn w5a_clip_warp_key_snaps_in_timeline_coordinates() {
+    use crate::curve::Interpolation;
+    use crate::id::{PayloadId, ScalarCurveRef};
+    use crate::model::{Clip, ClipTimeWarp, ClipTrack};
+    use crate::time::FrameRate;
+
+    let mut doc = TimelineDoc::new(crate::DocId(762));
+    let mut warp_curve = CurveTrack::default();
+    let lin = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..KeyTangent::default()
+    };
+    warp_curve
+        .insert_key(CurveKey::new(Tick(20), 0.0, lin))
+        .unwrap();
+    let mid_key = warp_curve
+        .insert_key(CurveKey::new(Tick(40), 20.0, lin))
+        .unwrap();
+    warp_curve
+        .insert_key(CurveKey::new(Tick(120), 100.0, lin))
+        .unwrap();
+    let warp_track = doc.add_track(None, TrackKind::Curve(warp_curve)).unwrap();
+    let mut props = doc.track(warp_track).unwrap().properties().clone();
+    props.flags.set(crate::model::TrackFlags::HIDDEN, true);
+    doc.set_track_properties(warp_track, props).unwrap();
+
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    // Clip starts at timeline 100, duration 100, warp_phase_offset = 20:
+    // local warp key at 40 renders at timeline tick 100 + (40 - 20) = 120!
+    let mut clip = Clip::new(
+        TickRange::try_new(Tick(100), Tick(100)).unwrap(),
+        Tick::ZERO,
+        FrameRate::FPS_24,
+        PayloadId(1),
+    )
+    .unwrap();
+    clip.warp_phase_offset = Tick(20);
+    clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp_track));
+    doc.add_clip(clip_track, clip).unwrap();
+
+    let mut view = session();
+    view.profile.drag_threshold_px = 0.0;
+    view.show_clip_warp_overlay = true;
+    view.snap_config.enabled_time = true;
+    view.snap_config.snap_frame_grid = false;
+    view.snap_config.snap_musical_grid = false;
+    view.snap_config.snap_playhead = true;
+    view.snap_config.time_radius_px = 10.0;
+    view.playback_mut().seek(Tick(150).into());
+
+    // Locate the exact rendered ClipWarpKey pixel at timeline tick 120.
+    let top = f64::from(view.viewport.effective_ruler_height_px());
+    let bottom = top + f64::from(view.viewport.layout.row_height_px);
+    let y_norm = 20.0 / 100.0;
+    let ky = crate::interaction::hit::clip_warp_point_canvas_y(top, bottom, y_norm) as f32;
+    let hit = view.hit_test(&doc, (120.0, ky));
+    assert!(matches!(
+        hit,
+        crate::interaction::HitTarget::ClipWarpKey { key, .. } if key == mid_key
+    ));
+
+    // Drag to x = 146 (within 10px of playhead at 150) -> must snap to timeline 150!
+    let mut history = HistoryStack::default();
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (120.0, ky),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: (146.0, ky),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(view.overlay_input().snap_guides[0].tick, Tick(150));
+    view.handle_input_uncontrolled(
+        &mut doc,
+        &mut history,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (146.0, ky),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    // Delta = 150 - 120 = +30 -> local warp key moves 40 -> 70 (timeline 100 + 70 - 20 = 150)!
+    assert_eq!(
+        doc.curve_track(warp_track)
+            .unwrap()
+            .key(mid_key)
+            .unwrap()
+            .tick,
+        Tick(70)
+    );
+}
+
+#[test]
+fn w5a_razor_double_click_noop_window_blur_clears_razor_preview_and_cancel_unfreezes() {
+    use crate::curve::Interpolation;
+    use crate::view::{ViewMode, YAxisMode};
+
+    // 1. Double-clicking a Graph Bézier segment in Razor mode must be a clean no-op!
+    let mut doc = TimelineDoc::new(crate::DocId(763));
+    let mut curve = CurveTrack::default();
+    let bez = KeyTangent {
+        interpolation: Interpolation::CubicBezier,
+        out_dt: 30.0,
+        out_dv: 0.0,
+        in_dt: -30.0,
+        in_dv: 0.0,
+        ..KeyTangent::default()
+    };
+    curve.insert_key(CurveKey::new(Tick(20), 0.5, bez)).unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(180), 0.5, bez))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let mut view = session();
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.value_min = 0.0;
+    view.viewport.value_max = 1.0;
+    let pane = view.viewport.pane_y_ranges().graph.unwrap();
+    let mid_y = f32::midpoint(pane.0, pane.1);
+    assert!(matches!(
+        view.hit_test(&doc, (100.0, mid_y)),
+        crate::interaction::HitTarget::CurveSegment { track: t, .. } if t == track
+    ));
+
+    view.tool_mode = EditToolMode::Razor;
+    let razor_dbl = view
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDoubleClick {
+                button: PointerButton::Primary,
+                pointer_px: (100.0, mid_y),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert!(!razor_dbl.consumed);
+    assert!(razor_dbl.pending_action.is_none());
+
+    // 2. WindowBlur clears idle razor_preview while preserving Frozen gestures;
+    //    explicit TimelineCommand::Cancel cancels Frozen gestures on standalone sessions!
+    #[cfg(feature = "nle")]
+    {
+        use crate::id::PayloadId;
+        use crate::model::{Clip, ClipTrack};
+        use crate::time::FrameRate;
+
+        let mut cdoc = TimelineDoc::new(crate::DocId(764));
+        let ct = cdoc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        cdoc.add_clip(
+            ct,
+            Clip::new(
+                TickRange::try_new(Tick(40), Tick(100)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rview = session();
+        rview.tool_mode = EditToolMode::Razor;
+        rview
+            .handle_input(
+                &mut cdoc,
+                TimelineInput::PointerMove {
+                    pointer_px: (90.0, 40.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        assert!(rview.razor_preview().is_some());
+        let blur = rview
+            .handle_input(&mut cdoc, TimelineInput::WindowBlur)
+            .unwrap();
+        assert!(blur.needs_redraw);
+        assert!(rview.razor_preview().is_none());
+    }
+
+    // Frozen gesture survives WindowBlur, but explicit TimelineCommand::Cancel cancels it!
+    view.tool_mode = EditToolMode::Select;
+    view.begin_breakdown_scrub(&mut doc, &[track], Tick(100), None)
+        .unwrap();
+    assert!(view.gesture.freeze());
+    assert!(view.is_awaiting_commit());
+
+    let blur = view
+        .handle_input(&mut doc, TimelineInput::WindowBlur)
+        .unwrap();
+    assert!(!blur.consumed);
+    assert!(view.is_awaiting_commit());
+    assert!(doc.active_preview_stamp().is_some());
+
+    let cancel = view
+        .execute_command(&mut doc, TimelineCommand::Cancel)
+        .unwrap();
+    assert!(cancel.consumed);
+    assert!(!view.is_awaiting_commit());
+    assert_eq!(view.active_gesture(), None);
+    assert!(doc.active_preview_stamp().is_none());
+}

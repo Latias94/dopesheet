@@ -1391,3 +1391,352 @@ fn sticky_pinned_row_hit_test_matches_projected_top_coords_under_scroll() {
         "expected sticky pinned key hit, got {hit:?}"
     );
 }
+
+#[test]
+fn w5a_ruler_pinned_multi_lane_hit_ssot_and_zero_alloc() {
+    let mut doc = setup(1051);
+    let mt = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.set_track_properties(
+        mt,
+        TrackProperties {
+            name: alloc::string::String::from("Sections"),
+            flags: TrackFlags::RULER_PINNED,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+    // Two overlapping markers: m0 gets lane 0, m1 gets lane 1.
+    let m0 = doc
+        .add_marker(
+            mt,
+            Marker::new(
+                range(20, 180),
+                PayloadId(1),
+                alloc::string::String::from("Act 1"),
+            ),
+        )
+        .unwrap();
+    let m1 = doc
+        .add_marker(
+            mt,
+            Marker::new(
+                range(60, 160),
+                PayloadId(2),
+                alloc::string::String::from("Scene 1B"),
+            ),
+        )
+        .unwrap();
+
+    let mut view = session(1);
+    let mut snap = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        ReadView::Committed,
+        &view.viewport,
+        &view.overlay_input(),
+        &mut snap,
+    )
+    .unwrap();
+    assert_eq!(snap.ruler_markers.len(), 2);
+    let lane_m0 = snap
+        .ruler_markers
+        .iter()
+        .find(|m| m.marker_id == m0)
+        .unwrap()
+        .lane;
+    let lane_m1 = snap
+        .ruler_markers
+        .iter()
+        .find(|m| m.marker_id == m1)
+        .unwrap()
+        .lane;
+    assert_eq!((lane_m0, lane_m1), (0, 1));
+
+    let loop_h = f64::from(view.viewport.layout.loop_bar_height_px());
+    let ruler_h = f64::from(view.viewport.layout.ruler_height_px);
+    let section_h = f64::from(view.viewport.layout.section_bar_height_px(true))
+        .min((ruler_h - loop_h).max(0.0));
+    let (y0_a, y1_a) =
+        crate::view::summary::ruler_marker_lane_band(0, 2, loop_h, loop_h + section_h);
+    let (y0_b, y1_b) =
+        crate::view::summary::ruler_marker_lane_band(1, 2, loop_h, loop_h + section_h);
+    let mid_lane0 = f64::midpoint(y0_a, y1_a) as f32;
+    let mid_lane1 = f64::midpoint(y0_b, y1_b) as f32;
+
+    // Warm up session scratch buffer, then verify lane-specific hits at 0 B heap allocation!
+    assert_eq!(
+        view.hit_test(&doc, (110.0, mid_lane0)),
+        HitTarget::Marker {
+            track: mt,
+            marker: m0,
+        }
+    );
+    assert_eq!(
+        view.hit_test(&doc, (110.0, mid_lane1)),
+        HitTarget::Marker {
+            track: mt,
+            marker: m1,
+        }
+    );
+    let allocs = allocation_counter::measure(|| {
+        assert_eq!(
+            view.hit_test(&doc, (110.0, mid_lane0)),
+            HitTarget::Marker {
+                track: mt,
+                marker: m0,
+            }
+        );
+        assert_eq!(
+            view.hit_test(&doc, (110.0, mid_lane1)),
+            HitTarget::Marker {
+                track: mt,
+                marker: m1,
+            }
+        );
+        assert_eq!(
+            view.hit_test(&doc, (60.0, mid_lane1)),
+            HitTarget::MarkerEdge {
+                track: mt,
+                marker: m1,
+                edge: MarkerEdge::Start,
+            }
+        );
+        // At x = 60 in lane 0, m0's body is hit (NOT m1's Start edge in lane 1!).
+        assert_eq!(
+            view.hit_test(&doc, (60.0, mid_lane0)),
+            HitTarget::Marker {
+                track: mt,
+                marker: m0,
+            }
+        );
+    });
+    assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+    let _ = &mut view;
+}
+
+#[test]
+fn w5a_work_range_edge_priority_over_overlapping_loop_range_body() {
+    let doc = setup(1052);
+    let mut view = session(1);
+    view.set_loop_range(Some(range(20, 200)));
+    view.set_work_range(Some(range(60, 140)));
+
+    let ribbon_y = view.viewport.layout.loop_bar_height_px() * 0.5;
+    assert_eq!(
+        view.hit_test(&doc, (20.0, ribbon_y)),
+        HitTarget::LoopRangeEdge {
+            edge: LoopEdge::Start,
+        }
+    );
+    assert_eq!(
+        view.hit_test(&doc, (60.0, ribbon_y)),
+        HitTarget::WorkRangeEdge {
+            edge: LoopEdge::Start,
+        }
+    );
+    assert_eq!(
+        view.hit_test(&doc, (140.0, ribbon_y)),
+        HitTarget::WorkRangeEdge {
+            edge: LoopEdge::End,
+        }
+    );
+    assert_eq!(
+        view.hit_test(&doc, (100.0, ribbon_y)),
+        HitTarget::LoopRangeBody
+    );
+}
+
+#[test]
+fn w5a_graph_spatial_index_parity_on_steep_bezier_and_huge_coordinates() {
+    // 1. Steep Bézier span: pointer far away vertically must NOT produce a phantom tangent-line hit
+    //    in either hit_test or hit_test_brute_force.
+    let mut doc = setup(1053);
+    let mut steep = CurveTrack::default();
+    steep
+        .insert_key(CurveKey::new(
+            Tick(100),
+            0.0,
+            KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                out_dt: 1.0,
+                out_dv: 0.4,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+    steep
+        .insert_key(CurveKey::new(
+            Tick(104),
+            0.4,
+            KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                in_dt: -1.0,
+                in_dv: -0.4,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+    doc.add_track(None, TrackKind::Curve(steep)).unwrap();
+
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.value_min = -10.0;
+    view.viewport.value_max = 10.0;
+    view.viewport.canvas_px = (200.0, 400.0);
+
+    let pane = view.viewport.pane_y_ranges().graph.unwrap();
+    // Curve sits near y = midpoint (~214); probe far below at y = 380!
+    let far_y = pane.1 - 15.0;
+    let spatial = view.hit_test(&doc, (102.0, far_y));
+    let brute = view.hit_test_brute_force(&doc, (102.0, far_y));
+    assert_eq!(spatial, HitTarget::Empty);
+    assert_eq!(brute, HitTarget::Empty);
+
+    // 2. Huge off-screen coordinate curve & overflowing control point (v0 + out_dv -> +inf)
+    //    crossing the viewport must NOT be dropped by f32 AABB overflow!
+    let mut big_doc = setup(1054);
+    let mut big_curve = CurveTrack::default();
+    big_curve
+        .insert_key(CurveKey::new(
+            Tick(-1_000_000_000),
+            0.0,
+            KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                out_dt: 500_000_000.0,
+                out_dv: 1e308,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+    big_curve
+        .insert_key(CurveKey::new(
+            Tick(1_000_000_000),
+            0.0,
+            KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                in_dt: -500_000_000.0,
+                in_dv: -1e308,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+    let big_track = big_doc
+        .add_track(None, TrackKind::Curve(big_curve))
+        .unwrap();
+
+    let mut big_view = session(2);
+    big_view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    big_view.viewport.time_min = TickReal::from_tick(Tick(-100));
+    big_view.viewport.time_spanned = 200.0;
+    big_view.viewport.value_min = -1.0;
+    big_view.viewport.value_max = 1.0;
+    big_view.viewport.canvas_px = (200.0, 200.0);
+
+    // At tick 0 (x = 100), antisymmetric cubic evaluates to 0.0 -> pane center!
+    let bp = big_view.viewport.pane_y_ranges().graph.unwrap();
+    let mid_y = f32::midpoint(bp.0, bp.1);
+    let h_spatial = big_view.hit_test(&big_doc, (100.0, mid_y));
+    let h_brute = big_view.hit_test_brute_force(&big_doc, (100.0, mid_y));
+    assert!(
+        matches!(h_spatial, HitTarget::CurveSegment { track, .. } if track == big_track),
+        "expected CurveSegment hit on huge-coord span, got {h_spatial:?}"
+    );
+    assert_eq!(h_spatial, h_brute);
+}
+
+#[test]
+fn w5a_quat_graph_bounds_capture_slerp_interior_peak_and_short_velocity_burst() {
+    use crate::curve::QuatInterp;
+    use crate::interaction::geometry::{quat_graph_normalization_bounds, quat_graph_range_bounds};
+    use crate::model::QuatTrack;
+    use crate::view::QuatGraphMode;
+
+    let mut doc = setup(1055);
+    let sec = doc.timebase().ticks_per_second;
+
+    // 1. Slerp from +60° Z to -60° Z (dot = +0.5 > 0) passes through identity [0, 0, 0, 1.0]
+    //    at midpoint! Both endpoints have w = cos(30°) ≈ 0.8660, while interior peak has w = 1.0.
+    let s = core::f64::consts::FRAC_1_SQRT_2;
+    let w30 = libm::sqrt(3.0) * 0.5;
+    let mut qt = QuatTrack::default();
+    qt.insert_key(Tick(0), [0.0, 0.0, 0.5, w30], QuatInterp::Slerp)
+        .unwrap();
+    qt.insert_key(Tick(sec), [0.0, 0.0, -0.5, w30], QuatInterp::Slerp)
+        .unwrap();
+    let q_track = doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+
+    let [w_lo, w_hi] = quat_graph_normalization_bounds(
+        &doc,
+        q_track,
+        ReadView::Committed,
+        QuatGraphMode::ComponentsXyzw,
+        TickReal::ZERO,
+        TickReal::from_tick(Tick(sec)),
+        3, // W component
+    )
+    .unwrap();
+    assert!(
+        w_hi > 0.999,
+        "expected Slerp interior W peak ~1.0, got [{w_lo}, {w_hi}]"
+    );
+    let [_, all_hi] = quat_graph_range_bounds(
+        &doc,
+        q_track,
+        ReadView::Committed,
+        QuatGraphMode::ComponentsXyzw,
+        TickReal::ZERO,
+        TickReal::from_tick(Tick(sec)),
+    )
+    .unwrap();
+    assert!(all_hi > 0.999);
+
+    // 2. Long 10s timeline with a tiny 0.02s 90° Slerp burst (~4500 deg/s) between 3.00s and 3.02s.
+    //    Coarse 33-step uniform sampling (dt = 0.3125s) previously missed the entire burst!
+    let mut burst_qt = QuatTrack::default();
+    let id_q = [0.0, 0.0, 0.0, 1.0];
+    let rot90 = [0.0, 0.0, s, s];
+    burst_qt
+        .insert_key(Tick(0), id_q, QuatInterp::Slerp)
+        .unwrap();
+    burst_qt
+        .insert_key(Tick(3 * sec), id_q, QuatInterp::Slerp)
+        .unwrap();
+    burst_qt
+        .insert_key(Tick(3 * sec + sec / 50), rot90, QuatInterp::Slerp)
+        .unwrap();
+    burst_qt
+        .insert_key(Tick(10 * sec), rot90, QuatInterp::Slerp)
+        .unwrap();
+    let burst_track = doc.add_track(None, TrackKind::Quat(burst_qt)).unwrap();
+
+    let [vel_lo, vel_hi] = quat_graph_normalization_bounds(
+        &doc,
+        burst_track,
+        ReadView::Committed,
+        QuatGraphMode::AngularVelocityDeg,
+        TickReal::ZERO,
+        TickReal::from_tick(Tick(10 * sec)),
+        0,
+    )
+    .unwrap();
+    assert!(
+        vel_hi > 4400.0,
+        "expected 4500 deg/s burst in velocity normalization bounds, got [{vel_lo}, {vel_hi}]"
+    );
+    let [_, range_hi] = quat_graph_range_bounds(
+        &doc,
+        burst_track,
+        ReadView::Committed,
+        QuatGraphMode::AngularVelocityDeg,
+        TickReal::ZERO,
+        TickReal::from_tick(Tick(10 * sec)),
+    )
+    .unwrap();
+    assert!(range_hi > 4400.0);
+}

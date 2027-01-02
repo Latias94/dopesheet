@@ -2001,6 +2001,75 @@ fn project_clip_warp_points(
     Ok(())
 }
 
+pub(crate) const MAX_RULER_MARKER_LANES: usize = 4;
+
+/// Compact ruler-pinned marker layout item shared by `project_ruler_markers` and
+/// `interaction::hit::HitTest::ruler_pinned_marker_hit`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RulerMarkerLayout {
+    pub track_id: TrackId,
+    pub marker_id: crate::id::MarkerId,
+    pub range: TickRange,
+    pub x0: f32,
+    pub x1: f32,
+    pub lane: u8,
+}
+
+/// Shared greedy 4-lane assignment for `RULER_PINNED` markers, guaranteeing identical ordering
+/// and lane indices across projection and hit-testing. Returns active lane count (`0..=4`).
+pub(crate) fn assign_ruler_marker_lanes<T>(
+    items: &mut [T],
+    key: impl Fn(&T) -> (Tick, Tick, TrackId, crate::id::MarkerId),
+    x_span: impl Fn(&T) -> (f32, f32),
+    mut set_lane: impl FnMut(&mut T, u8),
+) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    items.sort_unstable_by_key(&key);
+    let mut lane_ends = [f32::NEG_INFINITY; MAX_RULER_MARKER_LANES];
+    let mut max_lane = 0usize;
+    for item in items.iter_mut() {
+        let (x0, x1) = x_span(item);
+        let mut chosen = None;
+        for (l, &end_x) in lane_ends.iter().enumerate() {
+            if end_x <= x0 {
+                chosen = Some(l);
+                break;
+            }
+        }
+        let lane = chosen.unwrap_or_else(|| {
+            let mut best = 0;
+            for l in 1..MAX_RULER_MARKER_LANES {
+                if lane_ends[l] < lane_ends[best] {
+                    best = l;
+                }
+            }
+            best
+        });
+        set_lane(item, lane as u8);
+        max_lane = max_lane.max(lane);
+        lane_ends[lane] = x1.max(x0 + 1.0);
+    }
+    max_lane + 1
+}
+
+/// Shared vertical band `(y0, y1)` for a ruler-pinned marker lane inside `[ribbon_top, ribbon_bottom)`.
+#[inline]
+pub(crate) fn ruler_marker_lane_band(
+    lane: u8,
+    total_lanes: usize,
+    ribbon_top: f64,
+    ribbon_bottom: f64,
+) -> (f64, f64) {
+    let ribbon_h = (ribbon_bottom - ribbon_top).max(0.0);
+    let lanes = total_lanes.max(1) as f64;
+    let lane_h = (ribbon_h / lanes).max(2.0);
+    let y0 = ribbon_top + f64::from(lane) * lane_h;
+    let y1 = (y0 + lane_h).min(ribbon_bottom);
+    (y0, y1)
+}
+
 pub(super) fn project_ruler_markers(
     doc: &TimelineDoc,
     input: ProjectionInput<'_>,
@@ -2071,35 +2140,12 @@ pub(super) fn project_ruler_markers(
             }
         }
     }
-    snapshot.ruler_markers.sort_unstable_by(|a, b| {
-        a.range
-            .start()
-            .cmp(&b.range.start())
-            .then_with(|| a.range.end().cmp(&b.range.end()))
-            .then_with(|| a.track_id.cmp(&b.track_id))
-            .then_with(|| a.marker_id.cmp(&b.marker_id))
-    });
-    let mut lane_ends = [f32::NEG_INFINITY; 4];
-    for marker in &mut snapshot.ruler_markers {
-        let mut chosen = None;
-        for (l, &end_x) in lane_ends.iter().enumerate() {
-            if end_x <= marker.x0 {
-                chosen = Some(l);
-                break;
-            }
-        }
-        let lane = chosen.unwrap_or_else(|| {
-            let mut best = 0;
-            for l in 1..4 {
-                if lane_ends[l] < lane_ends[best] {
-                    best = l;
-                }
-            }
-            best
-        });
-        marker.lane = lane as u8;
-        lane_ends[lane] = marker.x1.max(marker.x0 + 1.0);
-    }
+    assign_ruler_marker_lanes(
+        &mut snapshot.ruler_markers,
+        |m| (m.range.start(), m.range.end(), m.track_id, m.marker_id),
+        |m| (m.x0, m.x1),
+        |m, lane| m.lane = lane,
+    );
     Ok(())
 }
 

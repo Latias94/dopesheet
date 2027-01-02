@@ -363,7 +363,8 @@ impl TimelineSession {
                 ..TrackVisibility::default()
             }
             .with_curve_isolation(&self.pinned_curves, self.curve_isolation),
-        );
+        )
+        .with_pinned_rows(&self.pinned_rows, Some(&self.sticky_rows));
         self.selection.update(|set| {
             let (rect, changed) = marquee.update(geometry, set, pointer, threshold);
             self.selection_rect = Some(rect);

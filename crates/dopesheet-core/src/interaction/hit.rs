@@ -209,6 +209,8 @@ pub struct HitTest<'a> {
     pub radii: HitRadii,
     pub(super) rows: Option<&'a core::cell::RefCell<crate::view::PaneRows>>,
     pub(super) sticky: Option<&'a core::cell::RefCell<crate::view::StickyRowLayout>>,
+    pub(super) ruler_markers:
+        Option<&'a core::cell::RefCell<alloc::vec::Vec<crate::view::summary::RulerMarkerLayout>>>,
     grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
     sorted: Option<alloc::vec::Vec<(TrackId, KeyId)>>,
     pub(super) spatial: Option<&'a core::cell::RefCell<GraphSpatialIndex>>,
@@ -245,6 +247,7 @@ impl<'a> HitTest<'a> {
             radii: HitRadii::default(),
             rows: None,
             sticky: None,
+            ruler_markers: None,
             grouped,
             sorted,
             spatial: None,
@@ -272,9 +275,7 @@ impl<'a> HitTest<'a> {
         }
         let effective_ruler_h = self.viewport.effective_ruler_height_px();
         if y < self.viewport.layout.loop_bar_height_px()
-            && let Some(ribbon_hit) = self
-                .ruler_loop_hit(pointer_px)
-                .or_else(|| self.ruler_work_range_hit(pointer_px))
+            && let Some(ribbon_hit) = self.ruler_range_hit(pointer_px)
         {
             return ribbon_hit;
         }
@@ -309,8 +310,7 @@ impl<'a> HitTest<'a> {
         }
         if y < effective_ruler_h {
             if let Some(ribbon_hit) = self
-                .ruler_loop_hit(pointer_px)
-                .or_else(|| self.ruler_work_range_hit(pointer_px))
+                .ruler_range_hit(pointer_px)
                 .or_else(|| self.ruler_pinned_marker_hit(pointer_px))
             {
                 return ribbon_hit;
@@ -319,6 +319,20 @@ impl<'a> HitTest<'a> {
         } else {
             HitTarget::Empty
         }
+    }
+
+    /// Prioritizes edges over bodies across overlapping Loop & Work ranges:
+    /// `LoopRangeEdge` -> `WorkRangeEdge` -> `LoopRangeBody` -> `WorkRangeBody`.
+    fn ruler_range_hit(&self, pointer_px: Point) -> Option<HitTarget> {
+        let loop_hit = self.ruler_loop_hit(pointer_px);
+        if matches!(loop_hit, Some(HitTarget::LoopRangeEdge { .. })) {
+            return loop_hit;
+        }
+        let work_hit = self.ruler_work_range_hit(pointer_px);
+        if matches!(work_hit, Some(HitTarget::WorkRangeEdge { .. })) {
+            return work_hit;
+        }
+        loop_hit.or(work_hit)
     }
 
     fn ruler_loop_hit(&self, (x, y): Point) -> Option<HitTarget> {
@@ -394,14 +408,16 @@ impl<'a> HitTest<'a> {
     }
 
     /// Hit-tests `TrackFlags::RULER_PINNED` marker tracks inside the dedicated ruler section
-    /// ribbon `[loop_h, loop_h + section_h)`, matching `view::summary::project_ruler_markers`.
+    /// ribbon `[loop_h, loop_h + section_h)`, matching `view::summary::project_ruler_markers`
+    /// lane assignment and vertical band layout bit-for-bit.
     fn ruler_pinned_marker_hit(&self, (x, y): Point) -> Option<HitTarget> {
         let loop_h = self.viewport.layout.loop_bar_height_px();
         let ruler_h = self.viewport.layout.ruler_height_px;
         if y < loop_h || y >= ruler_h {
             return None;
         }
-        let mut has_pinned = false;
+        let window = self.viewport.time_axis().ok()?;
+        let reflow = self.overlay.live_reflow_markers;
         let check_pinned = |track: TrackId| -> bool {
             !self.is_track_effectively_hidden(track)
                 && self.doc.track(track).is_some_and(|e| {
@@ -409,55 +425,67 @@ impl<'a> HitTest<'a> {
                         && e.properties().flags.contains(TrackFlags::RULER_PINNED)
                 })
         };
-        if let Some(cache) = self.rows {
-            let rows = cache.borrow();
-            for node in rows.topology.nodes() {
-                if !node.effective_hidden
-                    && self.doc.track(node.track).is_some_and(|e| {
-                        matches!(e.kind(), TrackKind::Marker(_))
-                            && e.properties().flags.contains(TrackFlags::RULER_PINNED)
-                    })
-                {
-                    has_pinned = true;
-                    break;
-                }
-            }
-        } else {
-            for row in crate::view::TrackVisibility::default().rows(self.doc) {
-                if check_pinned(row.id) {
-                    has_pinned = true;
-                    break;
-                }
-            }
-        }
-        let section_h = self
-            .viewport
-            .layout
-            .section_bar_height_px(has_pinned)
-            .min((ruler_h - loop_h).max(0.0));
-        if section_h <= 0.0 || y >= loop_h + section_h {
-            return None;
-        }
-        let xf = f64::from(x);
-        let mut best_point: Option<(f64, HitTarget)> = None;
-        let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
-        let mut best_protected: Option<(f64, f64, HitTarget)> = None;
-        let mut best_body: Option<(f64, HitTarget)> = None;
 
-        let mut visit_track = |track: TrackId| {
+        let mut local_scratch = alloc::vec::Vec::new();
+        let mut borrowed_scratch = self.ruler_markers.and_then(|c| c.try_borrow_mut().ok());
+        let items: &mut alloc::vec::Vec<crate::view::summary::RulerMarkerLayout> =
+            if let Some(guard) = borrowed_scratch.as_deref_mut() {
+                guard.clear();
+                guard
+            } else {
+                &mut local_scratch
+            };
+
+        let mut has_pinned = false;
+        let mut collect_track = |track: TrackId| {
+            has_pinned = true;
             let Ok(markers) = self.doc.resolve_marker_track(track, self.view) else {
                 return;
             };
-            self.accumulate_marker_hits(
-                track,
-                markers,
-                xf,
-                0.0,
-                &mut best_point,
-                &mut best_edge,
-                &mut best_protected,
-                &mut best_body,
-            );
+            if reflow.is_empty() {
+                let min_tick = window.min.floor_tick();
+                let first = markers.max_end().partition_point(|&end| end < min_tick);
+                for &id in &markers.markers()[first..] {
+                    let Some(marker) = self.doc.resolve_marker(id, self.view) else {
+                        continue;
+                    };
+                    if TickReal::from_tick(marker.range.start()) > window.max {
+                        break;
+                    }
+                    let Some((x0, x1)) = window.range_x(marker.range) else {
+                        continue;
+                    };
+                    items.push(crate::view::summary::RulerMarkerLayout {
+                        track_id: track,
+                        marker_id: marker.id,
+                        range: marker.range,
+                        x0,
+                        x1,
+                        lane: 0,
+                    });
+                }
+            } else {
+                for &id in markers.markers() {
+                    let Some(marker) = self.doc.resolve_marker(id, self.view) else {
+                        continue;
+                    };
+                    let range = reflow
+                        .iter()
+                        .find_map(|&(mid, r)| (mid == id).then_some(r))
+                        .unwrap_or(marker.range);
+                    let Some((x0, x1)) = window.range_x(range) else {
+                        continue;
+                    };
+                    items.push(crate::view::summary::RulerMarkerLayout {
+                        track_id: track,
+                        marker_id: marker.id,
+                        range,
+                        x0,
+                        x1,
+                        lane: 0,
+                    });
+                }
+            }
         };
 
         if let Some(cache) = self.rows {
@@ -469,15 +497,63 @@ impl<'a> HitTest<'a> {
                             && e.properties().flags.contains(TrackFlags::RULER_PINNED)
                     })
                 {
-                    visit_track(node.track);
+                    collect_track(node.track);
                 }
             }
         } else {
             for row in crate::view::TrackVisibility::default().rows(self.doc) {
                 if check_pinned(row.id) {
-                    visit_track(row.id);
+                    collect_track(row.id);
                 }
             }
+        }
+
+        let section_h = self
+            .viewport
+            .layout
+            .section_bar_height_px(has_pinned)
+            .min((ruler_h - loop_h).max(0.0));
+        if section_h <= 0.0 || y >= loop_h + section_h || items.is_empty() {
+            return None;
+        }
+        let total_lanes = crate::view::summary::assign_ruler_marker_lanes(
+            items,
+            |m| (m.range.start(), m.range.end(), m.track_id, m.marker_id),
+            |m| (m.x0, m.x1),
+            |m, lane| m.lane = lane,
+        );
+        let ribbon_top = f64::from(loop_h);
+        let ribbon_bottom = f64::from(loop_h + section_h);
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        let geometry = self.geometry();
+        let mut best_point: Option<(f64, HitTarget)> = None;
+        let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
+        let mut best_protected: Option<(f64, f64, HitTarget)> = None;
+        let mut best_body: Option<(f64, HitTarget)> = None;
+
+        for rm in items.iter() {
+            let (y0, y1) = crate::view::summary::ruler_marker_lane_band(
+                rm.lane,
+                total_lanes,
+                ribbon_top,
+                ribbon_bottom,
+            );
+            if yf < y0 || yf >= y1 {
+                continue;
+            }
+            self.consider_marker_hit(
+                geometry,
+                rm.track_id,
+                rm.marker_id,
+                rm.range,
+                xf,
+                0.0,
+                &mut best_point,
+                &mut best_edge,
+                &mut best_protected,
+                &mut best_body,
+            );
         }
 
         if let Some((_, target)) = best_point {
@@ -666,8 +742,9 @@ impl<'a> HitTest<'a> {
             } else {
                 let total = rows.expanded.rows().len();
                 let mut local_sticky = None;
-                let sticky = if let Some(cell) = self.sticky {
-                    let mut guard = cell.borrow_mut();
+                let sticky = if let Some(cell) = self.sticky
+                    && let Ok(mut guard) = cell.try_borrow_mut()
+                {
                     guard.prepare_indexed(&rows.expanded, axis, self.overlay.pinned_rows);
                     drop(guard);
                     Some(cell.borrow())
@@ -695,7 +772,8 @@ impl<'a> HitTest<'a> {
         } else {
             geometry
                 .sheet_rows(pane)
-                .find(|&(_, _, (top, bottom))| (top..bottom).contains(&y))
+                .find(|&(_, _, b)| y >= b.clip_top && y < b.clip_bottom)
+                .map(|(id, entry, b)| (id, entry, (b.top, b.bottom)))
         };
         let Some((track, entry, (top, bottom))) = hit else {
             return HitTarget::Empty;
@@ -1141,51 +1219,80 @@ impl<'a> HitTest<'a> {
                 .find_map(|&(marker, range)| (marker == id).then_some(range))
                 .unwrap_or(marker.range);
             let left = geometry.x(range.start());
-            let right = geometry.x(range.end());
             if left > x + radius {
                 if reflow.is_empty() {
                     break;
                 }
                 continue;
             }
-            if !range.is_empty() && dy.abs() <= f64::from(self.radii.marker_px) {
-                let width = (right - left).max(0.0);
-                let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
-                let contains = (left..right).contains(&x);
-                if contains && x >= left + effective_edge && x <= right - effective_edge {
-                    *protected_body = Some((left, right, HitTarget::Marker { track, marker: id }));
-                }
-                for (edge, at) in [(MarkerEdge::Start, left), (MarkerEdge::End, right)] {
-                    let dist = (at - x).abs();
-                    if within(dist, effective_edge as f32) {
-                        let target = HitTarget::MarkerEdge {
-                            track,
-                            marker: id,
-                            edge,
-                        };
-                        let replace = match *edge_hit {
-                            None => true,
-                            Some((best_dist, best_contains, _, _, _)) => {
-                                match dist.total_cmp(&best_dist) {
-                                    core::cmp::Ordering::Less => true,
-                                    core::cmp::Ordering::Equal => contains && !best_contains,
-                                    core::cmp::Ordering::Greater => false,
-                                }
+            self.consider_marker_hit(
+                geometry,
+                track,
+                id,
+                range,
+                x,
+                dy,
+                point_hit,
+                edge_hit,
+                protected_body,
+                nearest,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consider_marker_hit(
+        &self,
+        geometry: Geometry<'a>,
+        track: TrackId,
+        id: MarkerId,
+        range: TickRange,
+        x: f64,
+        dy: f64,
+        point_hit: &mut Option<(f64, HitTarget)>,
+        edge_hit: &mut Option<(f64, bool, f64, f64, HitTarget)>,
+        protected_body: &mut Option<(f64, f64, HitTarget)>,
+        nearest: &mut Option<(f64, HitTarget)>,
+    ) {
+        let left = geometry.x(range.start());
+        let right = geometry.x(range.end());
+        if !range.is_empty() && dy.abs() <= f64::from(self.radii.marker_px) {
+            let width = (right - left).max(0.0);
+            let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
+            let contains = (left..right).contains(&x);
+            if contains && x >= left + effective_edge && x <= right - effective_edge {
+                *protected_body = Some((left, right, HitTarget::Marker { track, marker: id }));
+            }
+            for (edge, at) in [(MarkerEdge::Start, left), (MarkerEdge::End, right)] {
+                let dist = (at - x).abs();
+                if within(dist, effective_edge as f32) {
+                    let target = HitTarget::MarkerEdge {
+                        track,
+                        marker: id,
+                        edge,
+                    };
+                    let replace = match *edge_hit {
+                        None => true,
+                        Some((best_dist, best_contains, _, _, _)) => {
+                            match dist.total_cmp(&best_dist) {
+                                core::cmp::Ordering::Less => true,
+                                core::cmp::Ordering::Equal => contains && !best_contains,
+                                core::cmp::Ordering::Greater => false,
                             }
-                        };
-                        if replace {
-                            *edge_hit = Some((dist, contains, left, right, target));
                         }
+                    };
+                    if replace {
+                        *edge_hit = Some((dist, contains, left, right, target));
                     }
                 }
             }
-            let distance = libm::hypot(x - x.clamp(left, right), dy);
-            let target = HitTarget::Marker { track, marker: id };
-            if range.is_empty() {
-                keep_nearest(point_hit, distance, self.radii.marker_px, target);
-            }
-            keep_nearest(nearest, distance, self.radii.marker_px, target);
         }
+        let distance = libm::hypot(x - x.clamp(left, right), dy);
+        let target = HitTarget::Marker { track, marker: id };
+        if range.is_empty() {
+            keep_nearest(point_hit, distance, self.radii.marker_px, target);
+        }
+        keep_nearest(nearest, distance, self.radii.marker_px, target);
     }
 
     #[inline]
@@ -1277,7 +1384,11 @@ impl<'a> HitTest<'a> {
                             if vis_spans as f64 <= window.width_px * crate::view::DENSE_SPANS_PER_PX
                             {
                                 let tangents = samples.tangents();
-                                let values = samples.values();
+                                let x_lo_bound = -EDGE_MARGIN_PX;
+                                let x_hi_bound =
+                                    f64::from(self.viewport.canvas_px.0) + EDGE_MARGIN_PX;
+                                let y_lo_bound = f64::from(pane.0) - EDGE_MARGIN_PX;
+                                let y_hi_bound = f64::from(pane.1) + EDGE_MARGIN_PX;
                                 for left_idx in first_vis..end_vis {
                                     if tangents[left_idx].interpolation
                                         != Interpolation::CubicBezier
@@ -1285,46 +1396,39 @@ impl<'a> HitTest<'a> {
                                         continue;
                                     }
                                     let right_idx = left_idx + 1;
-                                    let dt = times[right_idx].diff_i128(times[left_idx]) as f64;
-                                    if dt <= 0.0 {
+                                    let Some((min_y, max_y)) = curve_span_y_hull(
+                                        geometry, samples, left_idx, right_idx, axis, pane,
+                                    ) else {
                                         continue;
-                                    }
-                                    let v0 = values[left_idx];
-                                    let v1 = samples
-                                        .right_in_value(right_idx)
-                                        .unwrap_or(values[right_idx]);
-                                    let ((_, out_dv), (_, in_dv)) = monotone_span_handles(
-                                        dt,
-                                        &tangents[left_idx],
-                                        &tangents[right_idx],
-                                    );
-                                    let mut lo_v = v0.min(v1);
-                                    let mut hi_v = v0.max(v1);
-                                    for c in [v0 + out_dv, v1 + in_dv] {
-                                        if c.is_finite() {
-                                            lo_v = lo_v.min(c);
-                                            hi_v = hi_v.max(c);
-                                        }
-                                    }
-                                    let y_a = geometry.y(lo_v, axis, pane);
-                                    let y_b = geometry.y(hi_v, axis, pane);
-                                    let min_y = y_a.min(y_b);
-                                    let max_y = y_a.max(y_b);
-                                    if max_y < f64::from(pane.0) - EDGE_MARGIN_PX
-                                        || min_y > f64::from(pane.1) + EDGE_MARGIN_PX
-                                    {
+                                    };
+                                    if max_y < y_lo_bound || min_y > y_hi_bound {
                                         continue;
                                     }
                                     let min_x = geometry.x(times[left_idx]);
                                     let max_x = geometry.x(times[right_idx]);
+                                    if min_x.is_nan()
+                                        || max_x.is_nan()
+                                        || max_x < x_lo_bound
+                                        || min_x > x_hi_bound
+                                    {
+                                        continue;
+                                    }
                                     idx.push_segment(SpatialSegmentEntry {
                                         track,
                                         left_idx: left_idx as u32,
                                         right_idx: right_idx as u32,
-                                        min_x_px: min_x as f32,
-                                        max_x_px: max_x as f32,
-                                        min_y_px: min_y as f32,
-                                        max_y_px: max_y as f32,
+                                        min_x_px: f64_to_f32_down(
+                                            min_x.clamp(x_lo_bound, x_hi_bound),
+                                        ),
+                                        max_x_px: f64_to_f32_up(
+                                            max_x.clamp(x_lo_bound, x_hi_bound),
+                                        ),
+                                        min_y_px: f64_to_f32_down(
+                                            min_y.clamp(y_lo_bound, y_hi_bound),
+                                        ),
+                                        max_y_px: f64_to_f32_up(
+                                            max_y.clamp(y_lo_bound, y_hi_bound),
+                                        ),
                                         order: 0,
                                     });
                                 }
@@ -1410,6 +1514,18 @@ impl<'a> HitTest<'a> {
         if !(xf > lx && xf < rx) {
             return None;
         }
+        let axis = geometry.axis(
+            track,
+            self.overlay
+                .track_extremum_lock(track)
+                .or(self.overlay.extremum_lock),
+        );
+        let (span_min_y, span_max_y) =
+            curve_span_y_hull(geometry, samples, left_idx, right_idx, axis, pane)?;
+        let radius = f64::from(self.radii.key_px);
+        if yf < span_min_y - radius || yf > span_max_y + radius {
+            return None;
+        }
         let right_in = samples
             .right_in_value(right_idx)
             .unwrap_or(samples.values()[right_idx]);
@@ -1422,12 +1538,6 @@ impl<'a> HitTest<'a> {
             &tangents[right_idx],
             tick,
         )?;
-        let axis = geometry.axis(
-            track,
-            self.overlay
-                .track_extremum_lock(track)
-                .or(self.overlay.extremum_lock),
-        );
         let curve_y = project_y(axis.display(split.value), geometry.display_bounds(), pane);
         if !curve_y.is_finite() || !(f64::from(pane.0)..=f64::from(pane.1)).contains(&curve_y) {
             return None;
@@ -1796,41 +1906,55 @@ impl<'a> HitTest<'a> {
     ) -> Option<CageHandle> {
         let geometry = self.geometry();
         let panes = self.viewport.pane_y_ranges();
-        let (top, bottom, vertical) =
-            if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
-                let bounds = if geometry.normalized() {
-                    geometry.display_bounds()
-                } else {
-                    self.overlay
-                        .extremum_lock
-                        .unwrap_or_else(|| geometry.display_bounds())
-                };
-                (
-                    project_y(cage.max_val?, bounds, pane),
-                    project_y(cage.min_val?, bounds, pane),
-                    true,
-                )
+        let (top, bottom, vertical) = if let Some(pane) =
+            panes.graph.filter(|&pane| in_pane(y, pane))
+        {
+            let bounds = if geometry.normalized() {
+                geometry.display_bounds()
             } else {
-                let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
-                let (top, bottom) = geometry
-                    .sheet_rows(pane)
-                    .filter(|(track, _, _)| {
-                        super::geometry::editable(self.doc, *track)
-                            && !for_track(keys, *track).is_empty()
-                    })
-                    .fold(None::<(f64, f64)>, |acc, (_, _, (row_top, row_bottom))| {
-                        Some(match acc {
-                            Some((min_t, max_b)) => (min_t.min(row_top), max_b.max(row_bottom)),
-                            None => (row_top, row_bottom),
-                        })
-                    })?;
-                let top = top.max(f64::from(pane.0));
-                let bottom = bottom.min(f64::from(pane.1));
-                if top >= bottom {
-                    return None;
-                }
-                (top, bottom, false)
+                self.overlay
+                    .extremum_lock
+                    .unwrap_or_else(|| geometry.display_bounds())
             };
+            (
+                project_y(cage.max_val?, bounds, pane),
+                project_y(cage.min_val?, bounds, pane),
+                true,
+            )
+        } else {
+            let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
+            let pane_top = f64::from(pane.0);
+            let pane_bottom = f64::from(pane.1).max(pane_top);
+            let mut scroll_top = pane_top;
+            let mut pinned_span: Option<(f64, f64)> = None;
+            let mut scroll_span: Option<(f64, f64)> = None;
+            for (track, _, b) in geometry.sheet_rows(pane) {
+                if b.pinned {
+                    scroll_top = scroll_top.max(b.clip_bottom);
+                }
+                if !super::geometry::editable(self.doc, track) || for_track(keys, track).is_empty()
+                {
+                    continue;
+                }
+                let target = if b.pinned {
+                    &mut pinned_span
+                } else {
+                    &mut scroll_span
+                };
+                *target = Some(match *target {
+                    Some((lo, hi)) => (lo.min(b.top), hi.max(b.bottom)),
+                    None => (b.top, b.bottom),
+                });
+            }
+            let (top, bottom) = crate::view::StickyRowLayout::combine_cage_spans(
+                pinned_span,
+                scroll_span,
+                pane_top,
+                scroll_top,
+                pane_bottom,
+            )?;
+            (top, bottom, false)
+        };
         let (x, y) = (f64::from(x), f64::from(y));
         let (left, right) = (geometry.x(cage.min_tick), geometry.x(cage.max_tick));
         let radius = f64::from(self.radii.cage_handle_px);
@@ -1858,6 +1982,63 @@ impl<'a> HitTest<'a> {
             ((left..=right).contains(&x) && (top..=bottom).contains(&y)).then_some(CageHandle::Move)
         })
     }
+}
+
+fn curve_span_y_hull(
+    geometry: Geometry<'_>,
+    samples: crate::model::CurveSamples<'_>,
+    left_idx: usize,
+    right_idx: usize,
+    axis: ValueAxis,
+    pane: Pane,
+) -> Option<(f64, f64)> {
+    let times = samples.times();
+    let dt = times[right_idx].diff_i128(times[left_idx]) as f64;
+    if dt <= 0.0 {
+        return None;
+    }
+    let values = samples.values();
+    let tangents = samples.tangents();
+    let v0 = values[left_idx];
+    let v1 = samples
+        .right_in_value(right_idx)
+        .unwrap_or(values[right_idx]);
+    let ((_, out_dv), (_, in_dv)) =
+        monotone_span_handles(dt, &tangents[left_idx], &tangents[right_idx]);
+    let mut lo_v = v0.min(v1);
+    let mut hi_v = v0.max(v1);
+    for (base, dv) in [(v0, out_dv), (v1, in_dv)] {
+        let sum = base + dv;
+        let c = if sum.is_finite() {
+            sum
+        } else if sum.is_nan() {
+            base
+        } else if sum.is_sign_negative() {
+            -f64::MAX
+        } else {
+            f64::MAX
+        };
+        lo_v = lo_v.min(c);
+        hi_v = hi_v.max(c);
+    }
+    let y_a = geometry.y(lo_v, axis, pane);
+    let y_b = geometry.y(hi_v, axis, pane);
+    if y_a.is_nan() || y_b.is_nan() {
+        return None;
+    }
+    Some((y_a.min(y_b), y_a.max(y_b)))
+}
+
+#[inline]
+fn f64_to_f32_down(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) > v { f.next_down() } else { f }
+}
+
+#[inline]
+fn f64_to_f32_up(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) < v { f.next_up() } else { f }
 }
 
 fn keep_nearest<T>(result: &mut Option<(f64, T)>, distance: f64, radius: f32, target: T) {
