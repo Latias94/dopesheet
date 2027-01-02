@@ -1,7 +1,10 @@
 //! Toolkit-agnostic studio color palette (SSOT for `egui`, `imgui`, and `web-playground`).
 
+use alloc::string::String;
+use core::fmt::Write as _;
+
 use crate::curve::TangentMode;
-use crate::model::ChannelRole;
+use crate::model::{ChannelRole, KeyframeType};
 use crate::view::{VisibleTrackKind, VisibleTrackRow};
 
 /// Non-premultiplied 8-bit sRGBA color token usable in `no_std + alloc` hosts.
@@ -69,7 +72,8 @@ impl Rgba8 {
 }
 
 /// Semantic studio color palette separating playhead, selection, tangent modes, channel axes,
-/// and state badges across all desktop and Web frontends.
+/// keyframe semantic types, quaternion curves, NLE tools, and state badges across all desktop
+/// and Web frontends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimelinePalette {
@@ -127,6 +131,29 @@ pub struct TimelinePalette {
     pub axis_z: Rgba8,
     pub axis_w: Rgba8,
     pub curve_colors: [Rgba8; 8],
+
+    // v0.8 semantic tokens: keyframe types, infinity/ghosts, NLE razor/media walls,
+    // quaternion graph series, subsequence curtains, search highlights, discrete & marker palettes
+    pub key_breakdown: Rgba8,
+    pub key_extreme: Rgba8,
+    pub key_jitter: Rgba8,
+    pub key_moving_hold: Rgba8,
+    pub extrapolated_dash: Rgba8,
+    pub ghost_curve: Rgba8,
+    pub razor_line: Rgba8,
+    pub razor_blocked: Rgba8,
+    pub quat_x: Rgba8,
+    pub quat_y: Rgba8,
+    pub quat_z: Rgba8,
+    pub quat_w: Rgba8,
+    pub quat_velocity: Rgba8,
+    pub quat_seam_info: Rgba8,
+    pub quat_seam_warn: Rgba8,
+    pub subseq_curtain: Rgba8,
+    pub clip_media_wall: Rgba8,
+    pub search_highlight: Rgba8,
+    pub discrete_palette: [Rgba8; 8],
+    pub marker_palette: [Rgba8; 8],
 }
 
 impl Default for TimelinePalette {
@@ -197,6 +224,45 @@ impl TimelinePalette {
                 Rgba8::rgb(0xB4_D678),
                 Rgba8::rgb(0xE6_A2D8),
             ],
+
+            key_breakdown: Rgba8::rgb(0x4C_D2E0),
+            key_extreme: Rgba8::rgb(0xF2_7488),
+            key_jitter: Rgba8::rgb(0x74_D680),
+            key_moving_hold: Rgba8::rgb(0xB6_A6E8),
+            extrapolated_dash: Rgba8::rgba(164, 178, 202, 122),
+            ghost_curve: Rgba8::rgba(196, 208, 228, 138),
+            razor_line: Rgba8::rgb(0xFF_B454),
+            razor_blocked: Rgba8::rgb(0xF2_5C66),
+            quat_x: Rgba8::rgb(0xEB_6E78),
+            quat_y: Rgba8::rgb(0x6D_D18B),
+            quat_z: Rgba8::rgb(0x64_A8F8),
+            quat_w: Rgba8::rgb(0xE8_B862),
+            quat_velocity: Rgba8::rgb(0xD6_98FF),
+            quat_seam_info: Rgba8::rgb(0x66_C8E8),
+            quat_seam_warn: Rgba8::rgb(0xFF_8F52),
+            subseq_curtain: Rgba8::rgba(10, 12, 16, 136),
+            clip_media_wall: Rgba8::rgba(242, 100, 100, 196),
+            search_highlight: Rgba8::rgba(255, 206, 84, 96),
+            discrete_palette: [
+                Rgba8::rgb(0x5B_8CE2),
+                Rgba8::rgb(0x4B_B89C),
+                Rgba8::rgb(0xD9_8A4E),
+                Rgba8::rgb(0xA7_76D8),
+                Rgba8::rgb(0xD9_6B78),
+                Rgba8::rgb(0x62_B4D8),
+                Rgba8::rgb(0x9A_B85C),
+                Rgba8::rgb(0xD4_7CB4),
+            ],
+            marker_palette: [
+                Rgba8::rgb(0xDE_9CF1),
+                Rgba8::rgb(0x5C_B8FF),
+                Rgba8::rgb(0x58_D6A6),
+                Rgba8::rgb(0xF6_C365),
+                Rgba8::rgb(0xF4_7E7E),
+                Rgba8::rgb(0x70_D4E8),
+                Rgba8::rgb(0xB8_DC70),
+                Rgba8::rgb(0xF2_9E6D),
+            ],
         }
     }
 
@@ -260,6 +326,45 @@ impl TimelinePalette {
                 Rgba8::rgb(0x00_6A8E),
                 Rgba8::rgb(0x4A_7818),
                 Rgba8::rgb(0x8D_2C7A),
+            ],
+
+            key_breakdown: Rgba8::rgb(0x00_788E),
+            key_extreme: Rgba8::rgb(0xBE_2444),
+            key_jitter: Rgba8::rgb(0x22_7C38),
+            key_moving_hold: Rgba8::rgb(0x63_48A8),
+            extrapolated_dash: Rgba8::rgba(70, 88, 112, 122),
+            ghost_curve: Rgba8::rgba(56, 72, 96, 128),
+            razor_line: Rgba8::rgb(0xB8_5200),
+            razor_blocked: Rgba8::rgb(0xC8_2333),
+            quat_x: Rgba8::rgb(0xC8_2838),
+            quat_y: Rgba8::rgb(0x1C_7E3A),
+            quat_z: Rgba8::rgb(0x16_5EC4),
+            quat_w: Rgba8::rgb(0x9E_6200),
+            quat_velocity: Rgba8::rgb(0x76_2E9E),
+            quat_seam_info: Rgba8::rgb(0x00_6D8C),
+            quat_seam_warn: Rgba8::rgb(0xC4_4200),
+            subseq_curtain: Rgba8::rgba(36, 48, 66, 68),
+            clip_media_wall: Rgba8::rgba(200, 35, 51, 196),
+            search_highlight: Rgba8::rgba(240, 176, 20, 116),
+            discrete_palette: [
+                Rgba8::rgb(0x2B_60B2),
+                Rgba8::rgb(0x14_7A62),
+                Rgba8::rgb(0xB2_5C1A),
+                Rgba8::rgb(0x6B_3E9E),
+                Rgba8::rgb(0xB6_3044),
+                Rgba8::rgb(0x10_6F94),
+                Rgba8::rgb(0x52_7E1C),
+                Rgba8::rgb(0x9C_327A),
+            ],
+            marker_palette: [
+                Rgba8::rgb(0x87_348D),
+                Rgba8::rgb(0x14_62B8),
+                Rgba8::rgb(0x0E_7C58),
+                Rgba8::rgb(0xA4_6400),
+                Rgba8::rgb(0xBE_2C38),
+                Rgba8::rgb(0x00_6E88),
+                Rgba8::rgb(0x4E_7B16),
+                Rgba8::rgb(0xB8_4D18),
             ],
         }
     }
@@ -325,6 +430,45 @@ impl TimelinePalette {
                 Rgba8::rgb(0xB8_FF70),
                 Rgba8::rgb(0xFF_A8F0),
             ],
+
+            key_breakdown: Rgba8::rgb(0x4C_F4FF),
+            key_extreme: Rgba8::rgb(0xFF_6C8E),
+            key_jitter: Rgba8::rgb(0x78_FF88),
+            key_moving_hold: Rgba8::rgb(0xD0_B4FF),
+            extrapolated_dash: Rgba8::rgba(220, 232, 248, 152),
+            ghost_curve: Rgba8::rgba(235, 242, 255, 168),
+            razor_line: Rgba8::rgb(0xFF_CC4C),
+            razor_blocked: Rgba8::rgb(0xFF_5262),
+            quat_x: Rgba8::rgb(0xFF_6E7A),
+            quat_y: Rgba8::rgb(0x62_FF96),
+            quat_z: Rgba8::rgb(0x6E_BCFF),
+            quat_w: Rgba8::rgb(0xFF_D666),
+            quat_velocity: Rgba8::rgb(0xEA_B0FF),
+            quat_seam_info: Rgba8::rgb(0x66_F0FF),
+            quat_seam_warn: Rgba8::rgb(0xFF_9844),
+            subseq_curtain: Rgba8::rgba(0, 0, 0, 176),
+            clip_media_wall: Rgba8::rgb(0xFF_5C6C),
+            search_highlight: Rgba8::rgba(255, 232, 72, 128),
+            discrete_palette: [
+                Rgba8::rgb(0x74_B8FF),
+                Rgba8::rgb(0x52_FFC5),
+                Rgba8::rgb(0xFF_B866),
+                Rgba8::rgb(0xD3_B4FF),
+                Rgba8::rgb(0xFF_7A8A),
+                Rgba8::rgb(0x7A_F0FF),
+                Rgba8::rgb(0xB8_FF70),
+                Rgba8::rgb(0xFF_9AE2),
+            ],
+            marker_palette: [
+                Rgba8::rgb(0xF8_A9FF),
+                Rgba8::rgb(0x70_C8FF),
+                Rgba8::rgb(0x64_FFBA),
+                Rgba8::rgb(0xFF_DC6B),
+                Rgba8::rgb(0xFF_7A80),
+                Rgba8::rgb(0x72_F4FF),
+                Rgba8::rgb(0xC6_FF74),
+                Rgba8::rgb(0xFF_A870),
+            ],
         }
     }
 
@@ -349,6 +493,60 @@ impl TimelinePalette {
         }
     }
 
+    /// Semantic fill override for non-default keyframe classifications.
+    /// Returns `None` for standard [`KeyframeType::Keyframe`] so callers keep the track or selection accent.
+    #[inline]
+    pub const fn keyframe_type_color(&self, kt: KeyframeType) -> Option<Rgba8> {
+        match kt {
+            KeyframeType::Keyframe => None,
+            KeyframeType::Breakdown => Some(self.key_breakdown),
+            KeyframeType::Extreme => Some(self.key_extreme),
+            KeyframeType::Jitter => Some(self.key_jitter),
+            KeyframeType::MovingHold => Some(self.key_moving_hold),
+        }
+    }
+
+    /// Resolves a discrete payload color token (`0x8000_0000 | RRGGBB` = direct RGB24;
+    /// otherwise deterministic index into [`Self::discrete_palette`]).
+    #[inline]
+    pub const fn discrete_color(&self, token: u32) -> Rgba8 {
+        if (token & 0x8000_0000) != 0 {
+            return Rgba8::rgb(token & 0x00FF_FFFF);
+        }
+        self.discrete_palette[(token as usize) % self.discrete_palette.len()]
+    }
+
+    /// Resolves a marker color token (`0` = default [`Self::marker`], `0x8000_0000 | RRGGBB` =
+    /// direct RGB24, `1..=8` = curated [`Self::marker_palette`] cycle).
+    #[inline]
+    pub const fn marker_palette_color(&self, token: u32) -> Rgba8 {
+        if token == 0 {
+            return self.marker;
+        }
+        if (token & 0x8000_0000) != 0 {
+            return Rgba8::rgb(token & 0x00FF_FFFF);
+        }
+        self.marker_palette[((token - 1) as usize) % self.marker_palette.len()]
+    }
+
+    /// Alias for [`Self::marker_palette_color`] matching ADR-0009 / Pillar 3.5 naming.
+    #[inline]
+    pub const fn marker_color(&self, token: u32) -> Rgba8 {
+        self.marker_palette_color(token)
+    }
+
+    /// Resolves a quaternion Graph Editor series color (`0..=3` = X/Y/Z/W, otherwise velocity).
+    #[inline]
+    pub const fn quat_component_color(&self, comp: u8) -> Rgba8 {
+        match comp {
+            0 => self.quat_x,
+            1 => self.quat_y,
+            2 => self.quat_z,
+            3 => self.quat_w,
+            _ => self.quat_velocity,
+        }
+    }
+
     /// Resolves a track's semantic accent color using `ChannelRole` first, then `VisibleTrackKind`,
     /// then an 8-color deterministic cycle by track slot index.
     #[inline]
@@ -368,4 +566,135 @@ impl TimelinePalette {
             }
         }
     }
+
+    /// Zero-dependency JSON serializer matching `dopesheet-wasm`'s `palette_json` contract
+    /// (safe for `no_std + alloc` and `dopesheet-wasm --no-default-features`).
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(2400);
+        out.push('{');
+        let fields: [(&str, Rgba8); 62] = [
+            ("canvas", self.canvas),
+            ("header", self.header),
+            ("row", self.row),
+            ("alternate_row", self.alternate_row),
+            ("group_row", self.group_row),
+            ("selected_row", self.selected_row),
+            ("hover_row", self.hover_row),
+            ("border", self.border),
+            ("grid", self.grid),
+            ("grid_minor", self.grid_minor),
+            ("text", self.text),
+            ("muted_text", self.muted_text),
+            ("playhead", self.playhead),
+            ("selection", self.selection),
+            ("selection_fill", self.selection_fill),
+            ("hover_accent", self.hover_accent),
+            ("snap", self.snap),
+            ("value_snap", self.value_snap),
+            ("retime", self.retime),
+            ("marquee_fill", self.marquee_fill),
+            ("marquee_stroke", self.marquee_stroke),
+            ("constraint_wall", self.constraint_wall),
+            ("loop_active", self.loop_active),
+            ("loop_inactive", self.loop_inactive),
+            ("work_range", self.work_range),
+            ("hold_span", self.hold_span),
+            ("ghost_key", self.ghost_key),
+            ("mute_active", self.mute_active),
+            ("solo_active", self.solo_active),
+            ("lock_active", self.lock_active),
+            ("modifier", self.modifier),
+            ("clip", self.clip),
+            ("clip_fade", self.clip_fade),
+            ("crossfade", self.crossfade),
+            ("marker", self.marker),
+            ("tangent_auto_clamped", self.tangent_auto_clamped),
+            ("tangent_auto", self.tangent_auto),
+            ("tangent_vector", self.tangent_vector),
+            ("tangent_aligned", self.tangent_aligned),
+            ("tangent_free", self.tangent_free),
+            ("axis_x", self.axis_x),
+            ("axis_y", self.axis_y),
+            ("axis_z", self.axis_z),
+            ("axis_w", self.axis_w),
+            ("key_breakdown", self.key_breakdown),
+            ("key_extreme", self.key_extreme),
+            ("key_jitter", self.key_jitter),
+            ("key_moving_hold", self.key_moving_hold),
+            ("extrapolated_dash", self.extrapolated_dash),
+            ("ghost_curve", self.ghost_curve),
+            ("razor_line", self.razor_line),
+            ("razor_blocked", self.razor_blocked),
+            ("quat_x", self.quat_x),
+            ("quat_y", self.quat_y),
+            ("quat_z", self.quat_z),
+            ("quat_w", self.quat_w),
+            ("quat_velocity", self.quat_velocity),
+            ("quat_seam_info", self.quat_seam_info),
+            ("quat_seam_warn", self.quat_seam_warn),
+            ("subseq_curtain", self.subseq_curtain),
+            ("clip_media_wall", self.clip_media_wall),
+            ("search_highlight", self.search_highlight),
+        ];
+        for (name, color) in fields {
+            let _ = write!(out, "\"{name}\":");
+            push_css_color(&mut out, color);
+            out.push(',');
+        }
+        push_css_array(
+            &mut out,
+            "axis_colors",
+            &[self.axis_x, self.axis_y, self.axis_z, self.axis_w],
+        );
+        out.push(',');
+        push_css_array(
+            &mut out,
+            "tangent_colors",
+            &[
+                self.tangent_auto_clamped,
+                self.tangent_auto,
+                self.tangent_vector,
+                self.tangent_aligned,
+                self.tangent_free,
+            ],
+        );
+        out.push(',');
+        push_css_array(&mut out, "curve_colors", &self.curve_colors);
+        out.push(',');
+        push_css_array(
+            &mut out,
+            "quat_colors",
+            &[self.quat_x, self.quat_y, self.quat_z, self.quat_w],
+        );
+        out.push(',');
+        push_css_array(&mut out, "discrete_palette", &self.discrete_palette);
+        out.push(',');
+        push_css_array(&mut out, "marker_palette", &self.marker_palette);
+        out.push('}');
+        out
+    }
+}
+
+fn push_css_color(out: &mut String, color: Rgba8) {
+    if color.a == 255 {
+        let _ = write!(out, "\"#{:02x}{:02x}{:02x}\"", color.r, color.g, color.b);
+    } else {
+        let alpha = f32::from(color.a) / 255.0;
+        let _ = write!(
+            out,
+            "\"rgba({},{},{},{:.3})\"",
+            color.r, color.g, color.b, alpha
+        );
+    }
+}
+
+fn push_css_array(out: &mut String, key: &str, colors: &[Rgba8]) {
+    let _ = write!(out, "\"{key}\":[");
+    for (i, &color) in colors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_css_color(out, color);
+    }
+    out.push(']');
 }

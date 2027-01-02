@@ -1,23 +1,31 @@
 //! Headless multi-selection-aware Context Menu model covering Keys, Tangents, Curve Segments,
-//! Clips, Clip Fades, Markers, Summary Keys, Track Rows, and Empty Canvas.
+//! Clips, Clip Fades, Markers, Summary Keys, Track Rows, and Empty Canvas, plus declarative
+//! [`MenuEntry`] trees and unified v0.8 action execution.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::curve::{
-    BakeOptions, Extrapolation, Interpolation, SimplifyOptions, SmoothOptions, TangentMode,
-    plan_bake_curve, plan_simplify_curve, plan_smooth_curve,
+    BakeOptions, BakeStep, Extrapolation, Interpolation, SimplifyOptions, SmoothFilter,
+    SmoothOptions, TangentMode, plan_bake_curve, plan_simplify_curve, plan_smooth_curve,
 };
 use crate::error::{CoreError, Result};
 use crate::id::{ClipId, DocumentStamp, KeyId, MarkerId, TrackId};
 use crate::interaction::{
-    CurveSettings, HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid,
-    SelectionSet, TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys,
-    plan_mirror_keys, plan_paste_keys, plan_quantize_keys, plan_set_curve_settings,
-    plan_set_key_tangents,
+    CurveSettings, EditCapabilities as Caps, EulerFilterOptions, HitTarget, KeyClipboard,
+    MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet, TimeWarpConvertPolicy,
+    TimelineSession, TrackMapping, plan_align_quat_hemispheres, plan_break_tangents,
+    plan_breakdown_tween, plan_copy_keys, plan_enable_clip_time_warp_curve, plan_euler_filter,
+    plan_flatten_tangents, plan_insert_speed_ramp_point, plan_mirror_keys, plan_paste_keys,
+    plan_quantize_keys, plan_set_curve_settings, plan_set_key_tangents, plan_set_key_types,
+    plan_set_tangent_weighted, plan_set_track_ruler_pinned, plan_unify_tangents,
 };
-use crate::model::{ClipFades, TimelineDoc, TrackKind, preview::KeyCollisionPolicy};
+use crate::model::{
+    ChannelGroup, ClipFades, ClipTimeWarp, KeyframeType, TimelineDoc, TrackFlags, TrackKind,
+    preview::KeyCollisionPolicy,
+};
 use crate::time::Tick;
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
+use crate::view::CurveIsolationMode;
 
 /// Semantic context menu classification locked at right-click time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,10 +62,37 @@ pub struct LockedContextTarget {
 pub enum StudioContextAction {
     SetInterpolation(Interpolation),
     SetTangentMode(TangentMode),
+    SetKeyframeType(KeyframeType),
+    BreakTangents,
+    UnifyTangents,
+    FlattenTangents,
+    SetTangentWeighted {
+        weighted: bool,
+        mirrored: bool,
+    },
+    EulerFilter {
+        coupled: bool,
+    },
     SetExtrapolation {
         pre: Option<Extrapolation>,
         post: Option<Extrapolation>,
     },
+    CaptureGhostCurves,
+    ToggleGhostCurves,
+    RestoreGhostCurve(TrackId),
+    ClearGhostCurves,
+    TogglePinCurve(TrackId),
+    SetCurveIsolation(CurveIsolationMode),
+    AlignQuatHemispheres(TrackId),
+    EnableClipTimeWarpCurve,
+    InsertSpeedRampPoint {
+        smooth: bool,
+    },
+    RippleDeleteSelection,
+    InsertGapAtPlayhead,
+    ToggleRulerPinned(TrackId),
+    DrillIntoSubSequence(ClipId),
+    RenameTrack(TrackId),
     CopyKeys,
     PasteKeys,
     DeleteTarget,
@@ -74,7 +109,24 @@ pub enum StudioContextAction {
     SplitClipAtClick,
 }
 
-/// Output of planning a context menu action (either a document delta, clipboard copy, or no-op).
+/// Declarative, toolkit-agnostic context menu item tree rendered identically across frontends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuEntry {
+    Action {
+        action: StudioContextAction,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        enabled: bool,
+        checked: bool,
+    },
+    Separator,
+    Submenu {
+        label: &'static str,
+        entries: Vec<MenuEntry>,
+    },
+}
+
+/// Output of planning a pure document context menu action (backwards-compatible with `plan_action`).
 #[derive(Debug)]
 pub enum ContextActionPlan {
     NoChange,
@@ -85,7 +137,21 @@ pub enum ContextActionPlan {
     },
 }
 
-/// Stateful headless context menu controller shared by `egui` and `imgui`.
+/// Full output of executing a studio context menu action against both document and session state.
+#[derive(Debug)]
+pub enum ContextExecutionPlan {
+    NoChange,
+    SessionOnly,
+    Copied(KeyClipboard),
+    Edit {
+        delta: EditDelta,
+        label: &'static str,
+    },
+    BeginRename(TrackId),
+    DrillIntoClip(ClipId),
+}
+
+/// Stateful headless context menu controller shared by `egui`, `imgui`, and `web-playground`.
 #[derive(Debug, Default)]
 pub struct ContextMenuModel {
     locked: Option<LockedContextTarget>,
@@ -247,7 +313,761 @@ impl ContextMenuModel {
         Ok(self.locked.as_ref().expect("just set"))
     }
 
+    /// Builds a declarative [`MenuEntry`] tree tailored to `kind`, the locked target,
+    /// `session.edit_capabilities()`, and live session state (ghosts, curve pins, isolation).
+    pub fn build_menu_entries(
+        &self,
+        doc: &TimelineDoc,
+        session: &TimelineSession,
+        kind: ContextKind,
+    ) -> Vec<MenuEntry> {
+        let caps = session.edit_capabilities();
+        let locked = self.locked.as_ref();
+        let target_track = locked.and_then(|t| t.track);
+        let track_editable = target_track.is_some_and(|t| doc.ensure_track_editable(t).is_ok());
+        let can_edit_keys = caps.contains(Caps::KEY_EDIT) && track_editable;
+        let can_edit_tangents = caps.contains(Caps::TANGENT_EDIT) && track_editable;
+        let can_edit_clips = caps.contains(Caps::CLIP_EDIT) && track_editable;
+        let can_edit_markers = caps.contains(Caps::MARKER_EDIT) && track_editable;
+        let can_edit_props = caps.contains(Caps::TRACK_PROPERTIES) && track_editable;
+        let can_clipboard = caps.contains(Caps::CLIPBOARD);
+
+        let has_euler = target_track.is_some_and(|t| find_euler_group(doc, t).is_some());
+        let has_ghosts = !session.ghost_curves().is_empty();
+
+        let mut entries = Vec::new();
+        match kind {
+            ContextKind::Key | ContextKind::TangentHandle => {
+                let primary_curve_key = locked
+                    .and_then(|l| l.track.zip(l.primary_key))
+                    .and_then(|(t, k)| doc.curve_track(t).ok().and_then(|c| c.key(k)));
+                let primary_kt =
+                    locked
+                        .and_then(|l| l.track.zip(l.primary_key))
+                        .and_then(|(t, k)| match doc.track(t)?.kind() {
+                            TrackKind::Curve(c) => Some(c.key_type(k)),
+                            TrackKind::Quat(q) => Some(q.key_type(k)),
+                            TrackKind::Discrete(d) => Some(d.key_type(k)),
+                            _ => None,
+                        });
+
+                if primary_curve_key.is_some() {
+                    let cur_interp = primary_curve_key.map(|k| k.tangent.interpolation);
+                    let cur_mode = primary_curve_key.map(|k| k.tangent.tangent_mode);
+                    let cur_flags = primary_curve_key.map(|k| k.tangent.flags);
+                    let weighted =
+                        cur_flags.is_some_and(|f| f.contains(crate::curve::TangentFlags::WEIGHTED));
+                    let mirrored = cur_flags
+                        .is_some_and(|f| f.contains(crate::curve::TangentFlags::MIRRORED_WEIGHT));
+
+                    entries.push(MenuEntry::Submenu {
+                        label: "Interpolation",
+                        entries: vec![
+                            action_item(
+                                StudioContextAction::SetInterpolation(Interpolation::Constant),
+                                "Constant",
+                                None,
+                                can_edit_tangents,
+                                cur_interp == Some(Interpolation::Constant),
+                            ),
+                            action_item(
+                                StudioContextAction::SetInterpolation(Interpolation::Linear),
+                                "Linear",
+                                None,
+                                can_edit_tangents,
+                                cur_interp == Some(Interpolation::Linear),
+                            ),
+                            action_item(
+                                StudioContextAction::SetInterpolation(Interpolation::CubicBezier),
+                                "Cubic Bezier",
+                                None,
+                                can_edit_tangents,
+                                cur_interp == Some(Interpolation::CubicBezier),
+                            ),
+                        ],
+                    });
+                    entries.push(MenuEntry::Submenu {
+                        label: "Tangent Mode",
+                        entries: vec![
+                            action_item(
+                                StudioContextAction::SetTangentMode(TangentMode::AutoClamped),
+                                "Auto Clamped",
+                                None,
+                                can_edit_tangents,
+                                cur_mode == Some(TangentMode::AutoClamped),
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentMode(TangentMode::Auto),
+                                "Auto",
+                                None,
+                                can_edit_tangents,
+                                cur_mode == Some(TangentMode::Auto),
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentMode(TangentMode::Vector),
+                                "Vector",
+                                None,
+                                can_edit_tangents,
+                                cur_mode == Some(TangentMode::Vector),
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentMode(TangentMode::Aligned),
+                                "Aligned",
+                                None,
+                                can_edit_tangents,
+                                cur_mode == Some(TangentMode::Aligned),
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentMode(TangentMode::Free),
+                                "Free",
+                                None,
+                                can_edit_tangents,
+                                cur_mode == Some(TangentMode::Free),
+                            ),
+                        ],
+                    });
+                    entries.push(MenuEntry::Submenu {
+                        label: "Tangent Handles",
+                        entries: vec![
+                            action_item(
+                                StudioContextAction::BreakTangents,
+                                "Break Tangents",
+                                None,
+                                can_edit_tangents,
+                                false,
+                            ),
+                            action_item(
+                                StudioContextAction::UnifyTangents,
+                                "Unify Tangents",
+                                None,
+                                can_edit_tangents,
+                                false,
+                            ),
+                            action_item(
+                                StudioContextAction::FlattenTangents,
+                                "Flatten Tangents",
+                                None,
+                                can_edit_tangents,
+                                false,
+                            ),
+                            MenuEntry::Separator,
+                            action_item(
+                                StudioContextAction::SetTangentWeighted {
+                                    weighted: false,
+                                    mirrored: false,
+                                },
+                                "Non-Weighted",
+                                None,
+                                can_edit_tangents,
+                                !weighted,
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentWeighted {
+                                    weighted: true,
+                                    mirrored: false,
+                                },
+                                "Weighted",
+                                None,
+                                can_edit_tangents,
+                                weighted && !mirrored,
+                            ),
+                            action_item(
+                                StudioContextAction::SetTangentWeighted {
+                                    weighted: true,
+                                    mirrored: true,
+                                },
+                                "Weighted + Mirrored",
+                                None,
+                                can_edit_tangents,
+                                weighted && mirrored,
+                            ),
+                        ],
+                    });
+                }
+
+                entries.push(MenuEntry::Submenu {
+                    label: "Keyframe Type",
+                    entries: vec![
+                        action_item(
+                            StudioContextAction::SetKeyframeType(KeyframeType::Keyframe),
+                            "Keyframe",
+                            None,
+                            can_edit_keys,
+                            primary_kt == Some(KeyframeType::Keyframe),
+                        ),
+                        action_item(
+                            StudioContextAction::SetKeyframeType(KeyframeType::Breakdown),
+                            "Breakdown",
+                            None,
+                            can_edit_keys,
+                            primary_kt == Some(KeyframeType::Breakdown),
+                        ),
+                        action_item(
+                            StudioContextAction::SetKeyframeType(KeyframeType::Extreme),
+                            "Extreme",
+                            None,
+                            can_edit_keys,
+                            primary_kt == Some(KeyframeType::Extreme),
+                        ),
+                        action_item(
+                            StudioContextAction::SetKeyframeType(KeyframeType::Jitter),
+                            "Jitter",
+                            None,
+                            can_edit_keys,
+                            primary_kt == Some(KeyframeType::Jitter),
+                        ),
+                        action_item(
+                            StudioContextAction::SetKeyframeType(KeyframeType::MovingHold),
+                            "Moving Hold",
+                            None,
+                            can_edit_keys,
+                            primary_kt == Some(KeyframeType::MovingHold),
+                        ),
+                    ],
+                });
+
+                entries.push(MenuEntry::Separator);
+                entries.push(action_item(
+                    StudioContextAction::CopyKeys,
+                    "Copy Keys",
+                    Some("Ctrl+C"),
+                    can_clipboard,
+                    false,
+                ));
+                entries.push(action_item(
+                    StudioContextAction::PasteKeys,
+                    "Paste Keys",
+                    Some("Ctrl+V"),
+                    can_clipboard && can_edit_keys,
+                    false,
+                ));
+                let playhead = session.playback().playhead().floor_tick();
+                entries.push(MenuEntry::Submenu {
+                    label: "Transform Keys",
+                    entries: vec![
+                        action_item(
+                            StudioContextAction::MirrorKeys(MirrorAxis::Time(playhead)),
+                            "Mirror Across Playhead",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                        action_item(
+                            StudioContextAction::MirrorKeys(MirrorAxis::Value(0.0)),
+                            "Mirror Across Value 0",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                        action_item(
+                            StudioContextAction::Breakdown { factor: 0.5 },
+                            "Breakdown Tween (50%)",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                        action_item(
+                            StudioContextAction::QuantizeKeys(QuantizeGrid::FrameRate(
+                                doc.timebase().frame_rate,
+                            )),
+                            "Quantize to Frames",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                    ],
+                });
+                if has_euler {
+                    entries.push(MenuEntry::Submenu {
+                        label: "Euler Filter",
+                        entries: vec![
+                            action_item(
+                                StudioContextAction::EulerFilter { coupled: false },
+                                "Unwrap Per-Axis (±360°)",
+                                None,
+                                can_edit_keys,
+                                false,
+                            ),
+                            action_item(
+                                StudioContextAction::EulerFilter { coupled: true },
+                                "Coupled Alternate-Branch Filter",
+                                None,
+                                can_edit_keys,
+                                false,
+                            ),
+                        ],
+                    });
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(action_item(
+                    StudioContextAction::DeleteTarget,
+                    "Delete Keys",
+                    Some("Del"),
+                    can_edit_keys,
+                    false,
+                ));
+            }
+            ContextKind::CurveSegment => {
+                let curve = target_track.and_then(|t| doc.curve_track(t).ok());
+                let cur_pre = curve.map(|c| c.pre_extrapolation);
+                let cur_post = curve.map(|c| c.post_extrapolation);
+                entries.push(extrapolation_submenu(
+                    "Pre-Infinity",
+                    true,
+                    cur_pre,
+                    can_edit_keys,
+                ));
+                entries.push(extrapolation_submenu(
+                    "Post-Infinity",
+                    false,
+                    cur_post,
+                    can_edit_keys,
+                ));
+                entries.push(MenuEntry::Submenu {
+                    label: "Curve Processing",
+                    entries: vec![
+                        action_item(
+                            StudioContextAction::SimplifyTrack(SimplifyOptions::default()),
+                            "Simplify Curve",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                        action_item(
+                            StudioContextAction::SmoothTrack(SmoothOptions {
+                                filter: SmoothFilter::MovingAverage { window_radius: 1 },
+                                pin_endpoints: true,
+                            }),
+                            "Smooth Curve",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                        action_item(
+                            StudioContextAction::BakeTrack(BakeOptions::new(BakeStep::FrameRate(
+                                doc.timebase().frame_rate,
+                            ))),
+                            "Bake to Frames",
+                            None,
+                            can_edit_keys,
+                            false,
+                        ),
+                    ],
+                });
+                if has_euler {
+                    entries.push(action_item(
+                        StudioContextAction::EulerFilter { coupled: true },
+                        "Euler Discontinuity Filter",
+                        None,
+                        can_edit_keys,
+                        false,
+                    ));
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(ghost_submenu(target_track, session, can_edit_keys));
+                if let Some(track) = target_track {
+                    entries.push(curve_isolation_submenu(
+                        track,
+                        session.pinned_curves.contains(&track),
+                        session.curve_isolation,
+                    ));
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(action_item(
+                    StudioContextAction::PasteKeys,
+                    "Paste Keys Here",
+                    Some("Ctrl+V"),
+                    can_clipboard && can_edit_keys,
+                    false,
+                ));
+            }
+            ContextKind::Clip | ContextKind::ClipFade => {
+                let clip_id = locked.and_then(|l| l.clip);
+                let clip = clip_id.and_then(|id| doc.clip(id));
+                let has_curve_warp =
+                    clip.is_some_and(|c| matches!(c.time_warp, ClipTimeWarp::Curve(_)));
+
+                #[cfg(feature = "nle")]
+                {
+                    entries.push(action_item(
+                        StudioContextAction::SplitClipAtClick,
+                        "Split Clip Here",
+                        Some("C"),
+                        can_edit_clips,
+                        false,
+                    ));
+                    entries.push(action_item(
+                        StudioContextAction::RippleDeleteSelection,
+                        "Ripple Delete",
+                        Some("Shift+Del"),
+                        can_edit_clips,
+                        false,
+                    ));
+                    entries.push(action_item(
+                        StudioContextAction::InsertGapAtPlayhead,
+                        "Insert Gap at Playhead",
+                        None,
+                        caps.contains(Caps::CLIP_EDIT),
+                        false,
+                    ));
+                    entries.push(MenuEntry::Separator);
+                }
+
+                if has_curve_warp {
+                    entries.push(MenuEntry::Submenu {
+                        label: "TimeWarp",
+                        entries: vec![
+                            action_item(
+                                StudioContextAction::InsertSpeedRampPoint { smooth: true },
+                                "Insert Smooth Speed Ramp Point",
+                                None,
+                                can_edit_clips,
+                                false,
+                            ),
+                            action_item(
+                                StudioContextAction::InsertSpeedRampPoint { smooth: false },
+                                "Insert Linear Speed Ramp Point",
+                                None,
+                                can_edit_clips,
+                                false,
+                            ),
+                        ],
+                    });
+                } else {
+                    entries.push(action_item(
+                        StudioContextAction::EnableClipTimeWarpCurve,
+                        "Enable TimeWarp Curve",
+                        None,
+                        can_edit_clips,
+                        false,
+                    ));
+                }
+
+                entries.push(action_item(
+                    StudioContextAction::ResetClipFades,
+                    "Reset Clip Fades",
+                    None,
+                    can_edit_clips,
+                    false,
+                ));
+                if let Some(cid) = clip_id {
+                    entries.push(action_item(
+                        StudioContextAction::DrillIntoSubSequence(cid),
+                        "Drill Into Sub-Sequence",
+                        Some("Enter"),
+                        true,
+                        false,
+                    ));
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(action_item(
+                    StudioContextAction::DeleteTarget,
+                    "Delete Clip",
+                    Some("Del"),
+                    can_edit_clips,
+                    false,
+                ));
+            }
+            ContextKind::Marker => {
+                if let Some(track) = target_track {
+                    let pinned = doc
+                        .track(track)
+                        .is_some_and(|e| e.properties().flags.contains(TrackFlags::RULER_PINNED));
+                    entries.push(action_item(
+                        StudioContextAction::ToggleRulerPinned(track),
+                        "Pin Marker Track to Ruler",
+                        None,
+                        can_edit_props,
+                        pinned,
+                    ));
+                    entries.push(MenuEntry::Separator);
+                }
+                entries.push(action_item(
+                    StudioContextAction::DeleteTarget,
+                    "Delete Marker",
+                    Some("Del"),
+                    can_edit_markers,
+                    false,
+                ));
+            }
+            ContextKind::SummaryKey => {
+                entries.push(action_item(
+                    StudioContextAction::CopyKeys,
+                    "Copy Keys",
+                    Some("Ctrl+C"),
+                    can_clipboard,
+                    false,
+                ));
+                entries.push(action_item(
+                    StudioContextAction::PasteKeys,
+                    "Paste Keys",
+                    Some("Ctrl+V"),
+                    can_clipboard && can_edit_keys,
+                    false,
+                ));
+                entries.push(MenuEntry::Separator);
+                entries.push(action_item(
+                    StudioContextAction::DeleteTarget,
+                    "Delete Keys",
+                    Some("Del"),
+                    can_edit_keys,
+                    false,
+                ));
+            }
+            ContextKind::TrackRow => {
+                if let Some(track) = target_track {
+                    entries.push(action_item(
+                        StudioContextAction::RenameTrack(track),
+                        "Rename Track",
+                        Some("F2"),
+                        can_edit_props,
+                        false,
+                    ));
+                    if let Some(entry) = doc.track(track) {
+                        match entry.kind() {
+                            TrackKind::Curve(_) => {
+                                entries.push(MenuEntry::Separator);
+                                entries.push(curve_isolation_submenu(
+                                    track,
+                                    session.pinned_curves.contains(&track),
+                                    session.curve_isolation,
+                                ));
+                                entries.push(ghost_submenu(Some(track), session, can_edit_keys));
+                                if has_euler {
+                                    entries.push(action_item(
+                                        StudioContextAction::EulerFilter { coupled: true },
+                                        "Euler Discontinuity Filter",
+                                        None,
+                                        can_edit_keys,
+                                        false,
+                                    ));
+                                }
+                            }
+                            TrackKind::Quat(_) => {
+                                entries.push(MenuEntry::Separator);
+                                entries.push(action_item(
+                                    StudioContextAction::AlignQuatHemispheres(track),
+                                    "Align Quaternion Hemispheres",
+                                    None,
+                                    can_edit_keys,
+                                    false,
+                                ));
+                            }
+                            TrackKind::Marker(_) => {
+                                let pinned =
+                                    entry.properties().flags.contains(TrackFlags::RULER_PINNED);
+                                entries.push(MenuEntry::Separator);
+                                entries.push(action_item(
+                                    StudioContextAction::ToggleRulerPinned(track),
+                                    "Pin Marker Track to Ruler",
+                                    None,
+                                    can_edit_props,
+                                    pinned,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ContextKind::Empty => {
+                entries.push(action_item(
+                    StudioContextAction::PasteKeys,
+                    "Paste Keys Here",
+                    Some("Ctrl+V"),
+                    can_clipboard && caps.contains(Caps::KEY_EDIT),
+                    false,
+                ));
+                if has_ghosts {
+                    entries.push(ghost_submenu(None, session, caps.contains(Caps::KEY_EDIT)));
+                }
+                #[cfg(feature = "nle")]
+                {
+                    entries.push(MenuEntry::Separator);
+                    entries.push(action_item(
+                        StudioContextAction::InsertGapAtPlayhead,
+                        "Insert Gap at Playhead",
+                        None,
+                        caps.contains(Caps::CLIP_EDIT),
+                        false,
+                    ));
+                }
+            }
+        }
+        entries
+    }
+
+    /// Executes `action` against both the locked document target and `session`, supporting
+    /// session-only toggles (ghost curves, curve pinning/isolation), UI intents (`BeginRename`,
+    /// `DrillIntoClip`), clipboard copy, and atomic document `EditDelta`s.
+    pub fn execute_action(
+        &self,
+        doc: &TimelineDoc,
+        session: &mut TimelineSession,
+        clipboard: Option<&KeyClipboard>,
+        action: StudioContextAction,
+    ) -> Result<ContextExecutionPlan> {
+        let target = self
+            .locked
+            .as_ref()
+            .ok_or(CoreError::EditRejected("no locked context target"))?;
+
+        match action {
+            StudioContextAction::CaptureGhostCurves => {
+                let tracks = collect_ghost_capture_tracks(doc, session, target.track);
+                if tracks.is_empty() {
+                    return Ok(ContextExecutionPlan::NoChange);
+                }
+                session.capture_ghost_curves(doc, &tracks)?;
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::ToggleGhostCurves => {
+                session.toggle_ghost_curves();
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::ClearGhostCurves => {
+                session.clear_ghost_curves();
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::RestoreGhostCurve(track) => {
+                doc.validate_stamp(target.stamp)?;
+                let Some(delta) = session.restore_ghost_curve_plan(doc, track)? else {
+                    return Ok(ContextExecutionPlan::NoChange);
+                };
+                if delta.forward_ops.is_empty() {
+                    return Ok(ContextExecutionPlan::NoChange);
+                }
+                return Ok(ContextExecutionPlan::Edit {
+                    delta,
+                    label: "Restore ghost curve",
+                });
+            }
+            StudioContextAction::TogglePinCurve(track) => {
+                session.toggle_pin_curve(track);
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::SetCurveIsolation(mode) => {
+                session.set_curve_isolation(mode);
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::RenameTrack(track) => {
+                doc.validate_stamp(target.stamp)?;
+                doc.ensure_track_editable(track)?;
+                return Ok(ContextExecutionPlan::BeginRename(track));
+            }
+            StudioContextAction::DrillIntoSubSequence(clip) => {
+                doc.validate_stamp(target.stamp)?;
+                doc.clip(clip).ok_or(CoreError::InvalidHandle("clip"))?;
+                return Ok(ContextExecutionPlan::DrillIntoClip(clip));
+            }
+            StudioContextAction::RippleDeleteSelection => {
+                doc.validate_stamp(target.stamp)?;
+                #[cfg(feature = "nle")]
+                {
+                    let clips = if target.target_clips.is_empty() {
+                        session.selection.clips.as_slice()
+                    } else {
+                        target.target_clips.as_slice()
+                    };
+                    if clips.is_empty() {
+                        return Ok(ContextExecutionPlan::NoChange);
+                    }
+                    let mut tracks = session.ripple_tracks.clone();
+                    for &cid in clips {
+                        if let Some(owner) = doc.clip_owner(cid) {
+                            tracks.push(owner);
+                        }
+                    }
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    return match crate::nle::plan_ripple_delete_clips(
+                        doc,
+                        clips,
+                        &tracks,
+                        session.ripple_options,
+                        session.profile.nle_options,
+                    ) {
+                        Ok(crate::nle::PlanOutcome::Changed(plan)) => {
+                            Ok(ContextExecutionPlan::Edit {
+                                delta: plan.delta,
+                                label: "Ripple delete selection",
+                            })
+                        }
+                        Ok(crate::nle::PlanOutcome::NoChange) => Ok(ContextExecutionPlan::NoChange),
+                        Err(crate::nle::PlanError::Core(err)) => Err(err),
+                        Err(crate::nle::PlanError::Blocked(_)) => Err(CoreError::EditRejected(
+                            "ripple delete blocked by clip constraints",
+                        )),
+                    };
+                }
+                #[cfg(not(feature = "nle"))]
+                {
+                    return Err(CoreError::EditRejected("NLE feature disabled"));
+                }
+            }
+            StudioContextAction::InsertGapAtPlayhead => {
+                doc.validate_stamp(target.stamp)?;
+                #[cfg(feature = "nle")]
+                {
+                    let at = session.playback().playhead().floor_tick();
+                    let duration = Tick(doc.timebase().ticks_per_second.max(1));
+                    let mut tracks = if session.ripple_tracks.is_empty() {
+                        doc.tracks()
+                            .filter_map(|(t, entry)| {
+                                (matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                                    && doc.ensure_track_editable(t).is_ok())
+                                .then_some(t)
+                            })
+                            .collect()
+                    } else {
+                        session.ripple_tracks.clone()
+                    };
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    if tracks.is_empty() {
+                        return Ok(ContextExecutionPlan::NoChange);
+                    }
+                    return match crate::nle::plan_insert_gap(
+                        doc,
+                        &tracks,
+                        at,
+                        duration,
+                        session.ripple_options,
+                        session.profile.nle_options,
+                    ) {
+                        Ok(crate::nle::PlanOutcome::Changed(plan)) => {
+                            Ok(ContextExecutionPlan::Edit {
+                                delta: plan.delta,
+                                label: "Insert gap",
+                            })
+                        }
+                        Ok(crate::nle::PlanOutcome::NoChange) => Ok(ContextExecutionPlan::NoChange),
+                        Err(crate::nle::PlanError::Core(err)) => Err(err),
+                        Err(crate::nle::PlanError::Blocked(_)) => Err(CoreError::EditRejected(
+                            "insert gap blocked by clip constraints",
+                        )),
+                    };
+                }
+                #[cfg(not(feature = "nle"))]
+                {
+                    return Err(CoreError::EditRejected("NLE feature disabled"));
+                }
+            }
+            _ => {}
+        }
+
+        match self.plan_action(doc, clipboard, action)? {
+            ContextActionPlan::NoChange => Ok(ContextExecutionPlan::NoChange),
+            ContextActionPlan::Copied(clip) => Ok(ContextExecutionPlan::Copied(clip)),
+            ContextActionPlan::Edit { delta, label } => {
+                Ok(ContextExecutionPlan::Edit { delta, label })
+            }
+        }
+    }
+
     /// Plans `action` against the locked right-click target after verifying the document stamp.
+    /// Session-only and UI-intent actions return `ContextActionPlan::NoChange` here; use
+    /// [`Self::execute_action`] to handle them.
     pub fn plan_action(
         &self,
         doc: &TimelineDoc,
@@ -270,6 +1090,14 @@ impl ContextMenuModel {
             EditOutcome::Changed(delta) => ContextActionPlan::Edit { delta, label },
         };
 
+        let delta_plan = |delta: EditDelta, label: &'static str| {
+            if delta.forward_ops.is_empty() {
+                ContextActionPlan::NoChange
+            } else {
+                ContextActionPlan::Edit { delta, label }
+            }
+        };
+
         match action {
             StudioContextAction::SetInterpolation(interp) => {
                 let res = plan_set_key_tangents(doc, &key_selection(), Some(interp), None, true)?;
@@ -278,6 +1106,48 @@ impl ContextMenuModel {
             StudioContextAction::SetTangentMode(mode) => {
                 let res = plan_set_key_tangents(doc, &key_selection(), None, Some(mode), true)?;
                 Ok(outcome(res, "Set tangent mode"))
+            }
+            StudioContextAction::SetKeyframeType(kt) => {
+                if target.target_keys.is_empty() {
+                    return Ok(ContextActionPlan::NoChange);
+                }
+                let delta = plan_set_key_types(doc, &target.target_keys, kt)?;
+                Ok(delta_plan(delta, "Set keyframe type"))
+            }
+            StudioContextAction::BreakTangents => {
+                let delta = plan_break_tangents(doc, &target.target_keys)?;
+                Ok(delta_plan(delta, "Break tangents"))
+            }
+            StudioContextAction::UnifyTangents => {
+                let delta = plan_unify_tangents(doc, &target.target_keys)?;
+                Ok(delta_plan(delta, "Unify tangents"))
+            }
+            StudioContextAction::FlattenTangents => {
+                let delta = plan_flatten_tangents(doc, &target.target_keys)?;
+                Ok(delta_plan(delta, "Flatten tangents"))
+            }
+            StudioContextAction::SetTangentWeighted { weighted, mirrored } => {
+                let delta =
+                    plan_set_tangent_weighted(doc, &target.target_keys, weighted, mirrored)?;
+                Ok(delta_plan(delta, "Set tangent weighting"))
+            }
+            StudioContextAction::EulerFilter { coupled } => {
+                let track = target
+                    .track
+                    .ok_or(CoreError::EditRejected("context target has no track"))?;
+                let (tracks, order, unit) = find_euler_group(doc, track).ok_or(
+                    CoreError::EditRejected("track is not part of an Euler group"),
+                )?;
+                let delta = plan_euler_filter(
+                    doc,
+                    tracks,
+                    EulerFilterOptions {
+                        unit,
+                        try_coupled_branch_flip: coupled,
+                        rotation_order: Some(order),
+                    },
+                )?;
+                Ok(delta_plan(delta, "Euler discontinuity filter"))
             }
             StudioContextAction::SetExtrapolation { pre, post } => {
                 let track = target
@@ -294,6 +1164,34 @@ impl ContextMenuModel {
                     plan_set_curve_settings(doc, track, settings)?,
                     "Set extrapolation",
                 ))
+            }
+            StudioContextAction::AlignQuatHemispheres(track) => {
+                let delta = plan_align_quat_hemispheres(doc, track)?;
+                Ok(delta_plan(delta, "Align quaternion hemispheres"))
+            }
+            StudioContextAction::EnableClipTimeWarpCurve => {
+                let clip = target
+                    .clip
+                    .ok_or(CoreError::EditRejected("context target is not a clip"))?;
+                let delta = plan_enable_clip_time_warp_curve(
+                    doc,
+                    clip,
+                    TimeWarpConvertPolicy::Approximate,
+                )?;
+                Ok(delta_plan(delta, "Enable TimeWarp curve"))
+            }
+            StudioContextAction::InsertSpeedRampPoint { smooth } => {
+                let clip = target
+                    .clip
+                    .ok_or(CoreError::EditRejected("context target is not a clip"))?;
+                let delta = plan_insert_speed_ramp_point(doc, clip, target.tick, smooth)?;
+                Ok(delta_plan(delta, "Insert speed ramp point"))
+            }
+            StudioContextAction::ToggleRulerPinned(track) => {
+                let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+                let currently_pinned = entry.properties().flags.contains(TrackFlags::RULER_PINNED);
+                let delta = plan_set_track_ruler_pinned(doc, track, !currently_pinned)?;
+                Ok(delta_plan(delta, "Toggle ruler pin"))
             }
             StudioContextAction::CopyKeys => {
                 if target.target_keys.is_empty() {
@@ -499,6 +1397,210 @@ impl ContextMenuModel {
                     }
                 }
             }
+            // Session-only / UI-intent / NLE-session actions require `execute_action`.
+            StudioContextAction::CaptureGhostCurves
+            | StudioContextAction::ToggleGhostCurves
+            | StudioContextAction::RestoreGhostCurve(_)
+            | StudioContextAction::ClearGhostCurves
+            | StudioContextAction::TogglePinCurve(_)
+            | StudioContextAction::SetCurveIsolation(_)
+            | StudioContextAction::RippleDeleteSelection
+            | StudioContextAction::InsertGapAtPlayhead
+            | StudioContextAction::DrillIntoSubSequence(_)
+            | StudioContextAction::RenameTrack(_) => Ok(ContextActionPlan::NoChange),
         }
     }
+}
+
+fn action_item(
+    action: StudioContextAction,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    enabled: bool,
+    checked: bool,
+) -> MenuEntry {
+    MenuEntry::Action {
+        action,
+        label,
+        shortcut,
+        enabled,
+        checked,
+    }
+}
+
+fn extrapolation_submenu(
+    label: &'static str,
+    is_pre: bool,
+    current: Option<Extrapolation>,
+    enabled: bool,
+) -> MenuEntry {
+    let make = |mode: Extrapolation, name: &'static str| {
+        let action = if is_pre {
+            StudioContextAction::SetExtrapolation {
+                pre: Some(mode),
+                post: None,
+            }
+        } else {
+            StudioContextAction::SetExtrapolation {
+                pre: None,
+                post: Some(mode),
+            }
+        };
+        action_item(action, name, None, enabled, current == Some(mode))
+    };
+    MenuEntry::Submenu {
+        label,
+        entries: vec![
+            make(Extrapolation::Hold, "Hold"),
+            make(Extrapolation::Linear, "Linear"),
+            make(Extrapolation::Cycle, "Cycle"),
+            make(Extrapolation::CycleWithOffset, "Cycle with Offset"),
+            make(Extrapolation::PingPong, "Ping-Pong"),
+        ],
+    }
+}
+
+fn ghost_submenu(
+    track: Option<TrackId>,
+    session: &TimelineSession,
+    can_edit_keys: bool,
+) -> MenuEntry {
+    let has_ghosts = !session.ghost_curves().is_empty();
+    let ghosts_visible = session.ghost_curves_visible;
+    let has_track_ghost =
+        track.is_some_and(|t| session.ghost_curves().iter().any(|g| g.track_id == t));
+    let mut items = vec![
+        action_item(
+            StudioContextAction::CaptureGhostCurves,
+            "Capture Ghost Curves",
+            None,
+            true,
+            false,
+        ),
+        action_item(
+            StudioContextAction::ToggleGhostCurves,
+            "Show Ghost Curves",
+            None,
+            has_ghosts,
+            has_ghosts && ghosts_visible,
+        ),
+    ];
+    if let Some(t) = track {
+        items.push(action_item(
+            StudioContextAction::RestoreGhostCurve(t),
+            "Restore Curve from Ghost",
+            None,
+            has_track_ghost && can_edit_keys,
+            false,
+        ));
+    }
+    items.push(action_item(
+        StudioContextAction::ClearGhostCurves,
+        "Clear Ghost Curves",
+        None,
+        has_ghosts,
+        false,
+    ));
+    MenuEntry::Submenu {
+        label: "Ghost Reference",
+        entries: items,
+    }
+}
+
+fn curve_isolation_submenu(
+    track: TrackId,
+    is_pinned: bool,
+    isolation: CurveIsolationMode,
+) -> MenuEntry {
+    MenuEntry::Submenu {
+        label: "Curve Focus",
+        entries: vec![
+            action_item(
+                StudioContextAction::TogglePinCurve(track),
+                "Pin Curve",
+                None,
+                true,
+                is_pinned,
+            ),
+            MenuEntry::Separator,
+            action_item(
+                StudioContextAction::SetCurveIsolation(CurveIsolationMode::Off),
+                "Isolation: Off",
+                None,
+                true,
+                isolation == CurveIsolationMode::Off,
+            ),
+            action_item(
+                StudioContextAction::SetCurveIsolation(CurveIsolationMode::SoloPinned),
+                "Isolation: Solo Pinned",
+                None,
+                true,
+                isolation == CurveIsolationMode::SoloPinned,
+            ),
+            action_item(
+                StudioContextAction::SetCurveIsolation(CurveIsolationMode::DimUnpinned),
+                "Isolation: Dim Unpinned",
+                None,
+                true,
+                isolation == CurveIsolationMode::DimUnpinned,
+            ),
+        ],
+    }
+}
+
+fn find_euler_group(
+    doc: &TimelineDoc,
+    track: TrackId,
+) -> Option<(
+    [TrackId; 3],
+    crate::curve::EulerOrder,
+    crate::curve::AngleUnit,
+)> {
+    doc.channel_groups_for_track(track).find_map(|(_, group)| {
+        if let ChannelGroup::Euler {
+            tracks,
+            order,
+            unit,
+        } = *group
+        {
+            Some((tracks, order, unit))
+        } else {
+            None
+        }
+    })
+}
+
+fn collect_ghost_capture_tracks(
+    doc: &TimelineDoc,
+    session: &TimelineSession,
+    target_track: Option<TrackId>,
+) -> Vec<TrackId> {
+    let mut tracks = Vec::new();
+    let push_curve = |tracks: &mut Vec<TrackId>, t: TrackId| {
+        if doc.curve_track(t).is_ok() && !tracks.contains(&t) {
+            tracks.push(t);
+        }
+    };
+    if let Some(t) = target_track {
+        push_curve(&mut tracks, t);
+    }
+    for &t in &session.selection.tracks {
+        push_curve(&mut tracks, t);
+    }
+    for &(t, _) in &session.selection.keys {
+        push_curve(&mut tracks, t);
+    }
+    if tracks.is_empty() {
+        for &t in session.pinned_curves.iter() {
+            push_curve(&mut tracks, t);
+        }
+    }
+    if tracks.is_empty() {
+        for (t, entry) in doc.tracks() {
+            if matches!(entry.kind(), TrackKind::Curve(_)) {
+                tracks.push(t);
+            }
+        }
+    }
+    tracks
 }
