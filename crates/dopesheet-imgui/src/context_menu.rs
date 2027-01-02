@@ -1,23 +1,20 @@
 use dear_imgui_rs::Ui;
-use dopesheet::DocumentStamp;
 use dopesheet::curve::{
     BakeOptions, BakeStep, EasingDir, EasingKind, EasingSpec, Extrapolation, Interpolation,
-    SimplifyOptions, SmoothFilter, SmoothOptions, TangentMode, plan_bake_curve,
-    plan_clean_redundant_keys, plan_simplify_curve, plan_smooth_curve,
+    SimplifyOptions, SmoothFilter, SmoothOptions, TangentMode, plan_clean_redundant_keys,
 };
 use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::{
-    ClipboardTrack, HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid,
-    SelectionSet, TimelineSession, TrackMapping, plan_breakdown_tween, plan_copy_keys,
-    plan_duplicate_keys, plan_mirror_keys, plan_quantize_keys, plan_set_key_tangents,
+    ClipboardTrack, EditCapabilities as Caps, HitTarget, KeyClipboard, MirrorAxis, PasteOptions,
+    PasteTimeMode, QuantizeGrid, SelectionSet, TimelineSession, TrackMapping, plan_breakdown_tween,
+    plan_duplicate_keys, plan_quantize_keys,
 };
-use dopesheet::interaction::{CurveSettings, EditCapabilities as Caps, plan_set_curve_settings};
-use dopesheet::model::preview::{KeyCollisionPolicy, ReadView};
+use dopesheet::model::preview::KeyCollisionPolicy;
 use dopesheet::model::{TimelineDoc, TrackKind};
-use dopesheet::transaction::EditOutcome;
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, Tick, TrackId};
-
-use dopesheet::TimelineEditor;
+use dopesheet::studio::{
+    ContextActionPlan, ContextKind, ContextMenuModel, LockedContextTarget, StudioContextAction,
+};
+use dopesheet::{DopesheetWorkspace, KeyId, TimelineEditor, TrackId};
 
 pub(crate) const INTERPOLATIONS: [(&str, Interpolation); 9] = [
     ("Constant", Interpolation::Constant),
@@ -75,102 +72,50 @@ pub enum ContextMenuAction {
     Smooth,
     Bake,
     CleanRedundantKeys,
+    /// Deletes the locked target key(s), clip(s), or marker(s).
+    Delete,
+    /// Clears incoming and outgoing fade envelopes on the locked clip(s).
+    ResetClipFades,
+    /// Splits the locked clip at the right-clicked tick.
+    SplitClipAtHit,
 }
 
-/// Per-widget context menu target.
+/// Per-widget context menu target backed by [`dopesheet::studio::ContextMenuModel`].
 #[derive(Debug, Default)]
 pub struct ContextMenuState {
-    locked: Option<LockedTarget>,
-}
-
-#[derive(Debug)]
-struct LockedTarget {
-    stamp: DocumentStamp,
-    target: HitTarget,
-    tick: Tick,
-    item: MenuItem,
-    keys: SelectionSet,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum MenuItem {
-    Key(TrackId, KeyId),
-    Clip(TrackId, ClipId),
-    Track(TrackId),
-}
-
-impl MenuItem {
-    fn track(self) -> TrackId {
-        match self {
-            Self::Key(track, _) | Self::Clip(track, _) | Self::Track(track) => track,
-        }
-    }
+    model: ContextMenuModel,
 }
 
 impl ContextMenuState {
     /// Hit-tests the canvas point and captures the document head and action scope at that instant.
-    /// Returns `false` when the point has no key, clip, or track row for the menu.
+    /// Returns `false` when the point has no actionable target for the menu.
     pub fn open(
         &mut self,
         doc: &TimelineDoc,
         session: &TimelineSession,
         local_px: (f32, f32),
     ) -> Result<bool> {
-        self.locked = None;
-        let target = session.hit_test_point(doc, local_px)?;
-        let item = match target {
-            HitTarget::Key { track, keys } => MenuItem::Key(track, keys.primary),
-            HitTarget::TangentHandle { track, key, .. } => MenuItem::Key(track, key),
-            HitTarget::ClipBody { track, clip } | HitTarget::ClipEdge { track, clip, .. } => {
-                MenuItem::Clip(track, clip)
-            }
-            HitTarget::TrackRow { track } => MenuItem::Track(track),
-            _ => return Ok(false),
-        };
-        let keys = if let MenuItem::Key(track, key) = item {
-            let selected = &session.selection.keys;
-            if selected.contains(&(track, key)) {
-                selected.clone()
-            } else {
-                vec![(track, key)]
-            }
-        } else {
-            Vec::new()
-        };
-        let tick = match target {
-            HitTarget::Key { keys, .. } => keys.tick,
-            HitTarget::TangentHandle { track, key, .. } => {
-                doc.curve_track(track)?
-                    .key(key)
-                    .ok_or(CoreError::InvalidHandle("key"))?
-                    .tick
-            }
-            _ => session
-                .viewport
-                .x_to_tick_real(f64::from(local_px.0))?
-                .round_tick()
-                .ok_or(CoreError::ArithmeticOverflow)?,
-        };
-        self.locked = Some(LockedTarget {
-            stamp: doc.stamp(),
-            target,
-            tick,
-            item,
-            keys: SelectionSet {
-                keys,
-                ..SelectionSet::default()
-            },
-        });
+        self.model.clear();
+        let locked = self.model.lock_target(doc, session, local_px)?;
+        if locked.kind == ContextKind::Empty {
+            self.model.clear();
+            return Ok(false);
+        }
         Ok(true)
     }
 
     /// Returns the original hit while the menu target is held.
     pub fn target(&self) -> Option<HitTarget> {
-        self.locked.as_ref().map(|locked| locked.target)
+        self.model.locked().map(|locked| locked.hit)
+    }
+
+    /// Returns the studio context target classification while the menu is held.
+    pub fn kind(&self) -> Option<ContextKind> {
+        self.model.locked().map(|locked| locked.kind)
     }
 
     pub(crate) fn close(&mut self) {
-        self.locked = None;
+        self.model.clear();
     }
 
     /// Validates the captured target and dispatches under the workspace commit policy.
@@ -191,22 +136,28 @@ impl ContextMenuState {
         use ContextMenuAction as Action;
 
         let locked = self
-            .locked
-            .as_ref()
+            .model
+            .locked()
             .ok_or(CoreError::EditRejected("no context menu target"))?;
         let doc = view.doc();
-        locked.validate(doc)?;
-        let track = locked.item.track();
+        validate_locked(locked, doc)?;
+        let track = locked
+            .track
+            .ok_or(CoreError::EditRejected("context target has no track"))?;
         let playhead = view.playback().playhead().floor_tick();
         let rate = doc.timebase().frame_rate;
-        let keys = &locked.keys;
+        let key_selection = || SelectionSet {
+            keys: locked.target_keys.clone(),
+            ..SelectionSet::default()
+        };
         let reject = KeyCollisionPolicy::Reject;
-        let (outcome, label) = match action {
+
+        let studio_action = match action {
             Action::Select if !view.edit_capabilities().contains(Caps::SELECTION) => {
                 return Err(CoreError::EditRejected("selection disabled"));
             }
             Action::Select => {
-                let changed = select(&mut view.session_mut().selection, locked.item);
+                let changed = select(&mut view.session_mut().selection, locked);
                 view.sync_links()?;
                 return Ok(changed);
             }
@@ -214,16 +165,14 @@ impl ContextMenuState {
                 if !view.edit_capabilities().contains(Caps::CLIPBOARD) {
                     return Err(CoreError::EditRejected("clipboard disabled"));
                 }
-                locked.validate_keys(doc)?;
-                let clipboard = plan_copy_keys(doc, keys)?;
-                view.set_clipboard(Some(clipboard));
-                return Ok(false);
+                validate_locked_keys(locked, doc)?;
+                Some(StudioContextAction::CopyKeys)
             }
             Action::PasteAtPlayhead | Action::PasteAtHit => {
                 let clipboard = view
                     .clipboard()
                     .ok_or(CoreError::EditRejected("key clipboard is empty"))?;
-                let track_mapping = locked.paste_mapping(doc, clipboard)?;
+                let track_mapping = paste_mapping(locked, doc, clipboard)?;
                 let tick = if action == Action::PasteAtHit {
                     locked.tick
                 } else {
@@ -235,101 +184,117 @@ impl ContextMenuState {
                     ..PasteOptions::default()
                 });
             }
+            Action::Interpolation(interp) => {
+                validate_locked_keys(locked, doc)?;
+                Some(StudioContextAction::SetInterpolation(interp))
+            }
+            Action::TangentMode(mode) => {
+                validate_locked_keys(locked, doc)?;
+                Some(StudioContextAction::SetTangentMode(mode))
+            }
+            Action::PreExtrapolation(mode) => Some(StudioContextAction::SetExtrapolation {
+                pre: Some(mode),
+                post: None,
+            }),
+            Action::PostExtrapolation(mode) => Some(StudioContextAction::SetExtrapolation {
+                pre: None,
+                post: Some(mode),
+            }),
+            Action::MirrorTime => {
+                validate_locked_keys(locked, doc)?;
+                Some(StudioContextAction::MirrorKeys(MirrorAxis::Time(playhead)))
+            }
+            Action::MirrorValue => {
+                validate_locked_keys(locked, doc)?;
+                Some(StudioContextAction::MirrorKeys(MirrorAxis::Value(0.0)))
+            }
+            Action::Simplify => Some(StudioContextAction::SimplifyTrack(
+                SimplifyOptions::default(),
+            )),
+            Action::Smooth => Some(StudioContextAction::SmoothTrack(SmoothOptions {
+                filter: SmoothFilter::MovingAverage { window_radius: 1 },
+                pin_endpoints: true,
+            })),
+            Action::Bake => Some(StudioContextAction::BakeTrack(BakeOptions::new(
+                BakeStep::FrameRate(rate),
+            ))),
+            Action::Delete => Some(StudioContextAction::DeleteTarget),
+            Action::ResetClipFades => Some(StudioContextAction::ResetClipFades),
+            Action::SplitClipAtHit => Some(StudioContextAction::SplitClipAtClick),
+            Action::Duplicate
+            | Action::QuantizeFrames
+            | Action::BreakdownTween
+            | Action::CleanRedundantKeys => None,
+        };
+
+        if let Some(studio_action) = studio_action {
+            let plan = self
+                .model
+                .plan_action(doc, view.clipboard(), studio_action)?;
+            return match plan {
+                ContextActionPlan::NoChange => Ok(false),
+                ContextActionPlan::Copied(clipboard) => {
+                    view.set_clipboard(Some(clipboard));
+                    Ok(false)
+                }
+                ContextActionPlan::Edit { delta, label } => {
+                    Ok(view.apply_edit(&delta, label)?.is_some())
+                }
+            };
+        }
+
+        let (outcome, label) = match action {
             Action::Duplicate => {
-                locked.validate_keys(doc)?;
+                validate_locked_keys(locked, doc)?;
                 let step = rate.frame_to_tick(1, doc.timebase().ticks_per_second)?;
                 (
-                    plan_duplicate_keys(doc, keys, step, reject)?,
+                    plan_duplicate_keys(doc, &key_selection(), step, reject)?,
                     "Duplicate keys",
                 )
             }
-            Action::MirrorTime | Action::MirrorValue => {
-                locked.validate_keys(doc)?;
-                let (axis, label) = if action == Action::MirrorTime {
-                    (MirrorAxis::Time(playhead), "Mirror time")
-                } else {
-                    (MirrorAxis::Value(0.0), "Mirror value")
-                };
-                (plan_mirror_keys(doc, keys, axis)?, label)
-            }
             Action::QuantizeFrames => {
-                locked.validate_keys(doc)?;
+                validate_locked_keys(locked, doc)?;
                 (
-                    plan_quantize_keys(doc, keys, QuantizeGrid::FrameRate(rate), reject)?,
+                    plan_quantize_keys(
+                        doc,
+                        &key_selection(),
+                        QuantizeGrid::FrameRate(rate),
+                        reject,
+                    )?,
                     "Quantize keys to frames",
                 )
             }
-            Action::Interpolation(interp) => {
-                locked.validate_keys(doc)?;
+            Action::BreakdownTween => {
+                let tick = if locked.kind == ContextKind::CurveSegment {
+                    locked.tick
+                } else {
+                    playhead
+                };
                 (
-                    plan_set_key_tangents(doc, keys, Some(interp), None, true)?,
-                    "Set key interpolation",
+                    plan_breakdown_tween(doc, &[track], tick, 0.5, None)?,
+                    "Breakdown tween",
                 )
             }
-            Action::TangentMode(mode) => {
-                locked.validate_keys(doc)?;
-                (
-                    plan_set_key_tangents(doc, keys, None, Some(mode), true)?,
-                    "Set key tangent mode",
-                )
-            }
-            Action::PreExtrapolation(mode) | Action::PostExtrapolation(mode) => (
-                extrapolation(
-                    doc,
-                    track,
-                    mode,
-                    matches!(action, Action::PreExtrapolation(_)),
-                )?,
-                "Set track extrapolation",
-            ),
-            Action::BreakdownTween => (
-                plan_breakdown_tween(doc, &[track], playhead, 0.5, None)?,
-                "Breakdown tween",
-            ),
-            Action::Simplify => (
-                plan_simplify_curve(doc, track, None, &[], SimplifyOptions::default())?,
-                "Simplify curve",
-            ),
-            Action::Smooth => (
-                plan_smooth_curve(
-                    doc,
-                    track,
-                    None,
-                    SmoothOptions {
-                        filter: SmoothFilter::MovingAverage { window_radius: 1 },
-                        pin_endpoints: true,
-                    },
-                )?,
-                "Smooth curve",
-            ),
-            Action::Bake => (
-                plan_bake_curve(
-                    doc,
-                    track,
-                    ReadView::Committed,
-                    BakeOptions::new(BakeStep::FrameRate(rate)),
-                )?,
-                "Bake curve to frames",
-            ),
             Action::CleanRedundantKeys => (
                 plan_clean_redundant_keys(doc, track, None, 1e-6)?,
                 "Clean redundant keys",
             ),
+            _ => unreachable!("handled by studio_action"),
         };
         Ok(view.apply_outcome(outcome, label)?.is_some())
     }
 
     pub(crate) fn show_popup(&mut self, ui: &Ui, view: &mut TimelineEditor<'_>) -> Result<bool> {
         let Some(_popup) = ui.begin_popup("##timeline-context") else {
-            self.locked = None;
+            self.model.clear();
             return Ok(false);
         };
-        let Some(locked) = &self.locked else {
+        let Some(locked) = self.model.locked() else {
             ui.close_current_popup();
             return Ok(false);
         };
         let doc = view.doc();
-        let entry = match locked.validate(doc) {
+        let entry = match validate_locked(locked, doc) {
             Ok(entry) => entry,
             Err(error) => {
                 ui.text_disabled(error.to_string());
@@ -338,11 +303,10 @@ impl ContextMenuState {
         };
         let can_paste = view
             .clipboard()
-            .is_some_and(|clipboard| locked.paste_mapping(doc, clipboard).is_ok());
-        let scalar_keys = !locked.keys.keys.is_empty()
+            .is_some_and(|clipboard| paste_mapping(locked, doc, clipboard).is_ok());
+        let scalar_keys = !locked.target_keys.is_empty()
             && locked
-                .keys
-                .keys
+                .target_keys
                 .iter()
                 .all(|&(track, _)| doc.curve_track(track).is_ok());
         let action = menu(
@@ -357,76 +321,86 @@ impl ContextMenuState {
     }
 }
 
-impl LockedTarget {
-    fn validate<'a>(&self, doc: &'a TimelineDoc) -> Result<&'a dopesheet::model::TrackEntry> {
-        doc.validate_stamp(self.stamp)?;
-        let track = self.item.track();
+fn validate_locked<'a>(
+    locked: &LockedContextTarget,
+    doc: &'a TimelineDoc,
+) -> Result<&'a dopesheet::model::TrackEntry> {
+    doc.validate_stamp(locked.stamp)?;
+    let track = locked
+        .track
+        .ok_or(CoreError::EditRejected("context target has no track"))?;
+    doc.ensure_track_editable(track)?;
+    let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+    if let Some(key) = locked.primary_key {
+        validate_key(entry.kind(), track, key)?;
+    }
+    if let Some(clip) = locked.clip
+        && doc.clip_owner(clip) != Some(track)
+    {
+        return Err(CoreError::InvalidHandle("context menu clip"));
+    }
+    if let Some(marker) = locked.marker
+        && doc.marker_owner(marker) != Some(track)
+    {
+        return Err(CoreError::InvalidHandle("context menu marker"));
+    }
+    Ok(entry)
+}
+
+fn validate_locked_keys(locked: &LockedContextTarget, doc: &TimelineDoc) -> Result<()> {
+    if locked.target_keys.is_empty() {
+        return Err(CoreError::EditRejected("action requires a key target"));
+    }
+    for &(track, key) in &locked.target_keys {
         doc.ensure_track_editable(track)?;
-        let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
-        match self.item {
-            MenuItem::Key(_, key) => validate_key(entry.kind(), track, key)?,
-            MenuItem::Clip(_, clip) => {
-                if doc.clip_owner(clip) != Some(track) {
-                    return Err(CoreError::InvalidHandle("context menu clip"));
-                }
-            }
-            MenuItem::Track(_) => {}
-        }
-        Ok(entry)
+        validate_key(
+            doc.track(track)
+                .ok_or(CoreError::InvalidHandle("track"))?
+                .kind(),
+            track,
+            key,
+        )?;
     }
+    Ok(())
+}
 
-    fn validate_keys(&self, doc: &TimelineDoc) -> Result<()> {
-        if self.keys.keys.is_empty() {
-            return Err(CoreError::EditRejected("action requires a key target"));
-        }
-        for &(track, key) in &self.keys.keys {
-            doc.ensure_track_editable(track)?;
-            validate_key(
-                doc.track(track)
-                    .ok_or(CoreError::InvalidHandle("track"))?
-                    .kind(),
-                track,
-                key,
-            )?;
-        }
-        Ok(())
+fn paste_mapping(
+    locked: &LockedContextTarget,
+    doc: &TimelineDoc,
+    clipboard: &KeyClipboard,
+) -> Result<TrackMapping<'static>> {
+    let target = locked
+        .track
+        .ok_or(CoreError::EditRejected("context target has no track"))?;
+    if let [source] = &clipboard.tracks[..] {
+        validate_paste_track(doc, target, source)?;
+        return Ok(TrackMapping::SingleTargetTrack(target));
     }
-
-    fn paste_mapping(
-        &self,
-        doc: &TimelineDoc,
-        clipboard: &KeyClipboard,
-    ) -> Result<TrackMapping<'static>> {
-        let target = self.item.track();
-        if let [source] = &clipboard.tracks[..] {
-            validate_paste_track(doc, target, source)?;
-            return Ok(TrackMapping::SingleTargetTrack(target));
-        }
-        if clipboard.source_doc_id != doc.doc_id() || !matches!(self.item, MenuItem::Key(..)) {
+    if clipboard.source_doc_id != doc.doc_id()
+        || !matches!(locked.kind, ContextKind::Key | ContextKind::TangentHandle)
+    {
+        return Err(CoreError::EditRejected(
+            "multi-track paste requires the source selection",
+        ));
+    }
+    for source in &clipboard.tracks {
+        let track = match source {
+            ClipboardTrack::Curve { track, .. }
+            | ClipboardTrack::Quat { track, .. }
+            | ClipboardTrack::Discrete { track, .. } => *track,
+        };
+        if !locked
+            .target_keys
+            .iter()
+            .any(|&(selected, _)| selected == track)
+        {
             return Err(CoreError::EditRejected(
                 "multi-track paste requires the source selection",
             ));
         }
-        for source in &clipboard.tracks {
-            let track = match source {
-                ClipboardTrack::Curve { track, .. }
-                | ClipboardTrack::Quat { track, .. }
-                | ClipboardTrack::Discrete { track, .. } => *track,
-            };
-            if !self
-                .keys
-                .keys
-                .iter()
-                .any(|&(selected, _)| selected == track)
-            {
-                return Err(CoreError::EditRejected(
-                    "multi-track paste requires the source selection",
-                ));
-            }
-            validate_paste_track(doc, track, source)?;
-        }
-        Ok(TrackMapping::SameTracks)
+        validate_paste_track(doc, track, source)?;
     }
+    Ok(TrackMapping::SameTracks)
 }
 
 fn validate_key(kind: &TrackKind, track: TrackId, key: KeyId) -> Result<()> {
@@ -458,47 +432,56 @@ fn validate_paste_track(doc: &TimelineDoc, track: TrackId, source: &ClipboardTra
     }
 }
 
-fn extrapolation(
-    doc: &TimelineDoc,
-    track: TrackId,
-    mode: Extrapolation,
-    pre: bool,
-) -> Result<EditOutcome> {
-    let curve = doc.curve_track(track)?;
-    let (before, after) = (curve.pre_extrapolation, curve.post_extrapolation);
-    let (pre_extrapolation, post_extrapolation) = if pre { (mode, after) } else { (before, mode) };
-    plan_set_curve_settings(
-        doc,
-        track,
-        CurveSettings {
-            pre_extrapolation,
-            post_extrapolation,
-            ..CurveSettings::from(curve)
-        },
-    )
-}
-
-fn select(selection: &mut SelectionSet, item: MenuItem) -> bool {
+fn select(selection: &mut SelectionSet, locked: &LockedContextTarget) -> bool {
     use dopesheet::interaction::SelectionIntent::Replace;
-    let selected = match item {
-        MenuItem::Key(track, key) => selection.keys.contains(&(track, key)),
-        MenuItem::Clip(_, clip) => selection.clips.contains(&clip),
-        MenuItem::Track(track) => selection.tracks.contains(&track),
-    };
-    if selected {
-        return false;
-    }
-
-    match item {
-        MenuItem::Key(track, key) => selection.select_key(track, key, Replace),
-        MenuItem::Clip(_, clip) => selection.select_clip(clip, Replace),
-        MenuItem::Track(track) => selection.select_track(track, Replace),
+    match locked.kind {
+        ContextKind::Key | ContextKind::TangentHandle => {
+            if let (Some(track), Some(key)) = (locked.track, locked.primary_key) {
+                if selection.keys.contains(&(track, key)) {
+                    return false;
+                }
+                selection.select_key(track, key, Replace)
+            } else {
+                false
+            }
+        }
+        ContextKind::Clip | ContextKind::ClipFade => {
+            if let Some(clip) = locked.clip {
+                if selection.clips.contains(&clip) {
+                    return false;
+                }
+                selection.select_clip(clip, Replace)
+            } else {
+                false
+            }
+        }
+        ContextKind::Marker => {
+            if let Some(marker) = locked.marker {
+                if selection.markers.contains(&marker) {
+                    return false;
+                }
+                selection.select_marker(marker, Replace)
+            } else {
+                false
+            }
+        }
+        ContextKind::TrackRow | ContextKind::CurveSegment | ContextKind::SummaryKey => {
+            if let Some(track) = locked.track {
+                if selection.tracks.contains(&track) {
+                    return false;
+                }
+                selection.select_track(track, Replace)
+            } else {
+                false
+            }
+        }
+        ContextKind::Empty => false,
     }
 }
 
 fn menu(
     ui: &Ui,
-    locked: &LockedTarget,
+    locked: &LockedContextTarget,
     kind: &TrackKind,
     can_paste: bool,
     scalar_keys: bool,
@@ -506,13 +489,41 @@ fn menu(
 ) -> Option<ContextMenuAction> {
     use ContextMenuAction as Action;
 
-    let select_label = match locked.item {
-        MenuItem::Key(..) => "Select Key",
-        MenuItem::Clip(..) => "Select Clip",
-        MenuItem::Track(_) => "Select Track",
+    let select_label = match locked.kind {
+        ContextKind::Key | ContextKind::TangentHandle => "Select Key",
+        ContextKind::Clip | ContextKind::ClipFade => "Select Clip",
+        ContextKind::Marker => "Select Marker",
+        ContextKind::TrackRow
+        | ContextKind::CurveSegment
+        | ContextKind::SummaryKey
+        | ContextKind::Empty => "Select Track",
     };
     if caps.contains(Caps::SELECTION) && ui.menu_item(select_label) {
         return Some(Action::Select);
+    }
+    if matches!(locked.kind, ContextKind::Clip | ContextKind::ClipFade) {
+        if caps.contains(Caps::CLIP_EDIT) {
+            ui.separator();
+            if ui.menu_item("Split Clip at Hit") {
+                return Some(Action::SplitClipAtHit);
+            }
+            if ui.menu_item("Reset Clip Fades") {
+                return Some(Action::ResetClipFades);
+            }
+            if ui.menu_item("Delete Clip") {
+                return Some(Action::Delete);
+            }
+        }
+        return None;
+    }
+    if locked.kind == ContextKind::Marker {
+        if caps.contains(Caps::MARKER_EDIT) {
+            ui.separator();
+            if ui.menu_item("Delete Marker") {
+                return Some(Action::Delete);
+            }
+        }
+        return None;
     }
     if scalar_keys && caps.contains(Caps::TANGENT_EDIT) {
         ui.separator();
@@ -533,7 +544,7 @@ fn menu(
     }
     if !caps.contains(Caps::KEY_EDIT) {
         return (caps.contains(Caps::CLIPBOARD)
-            && !locked.keys.keys.is_empty()
+            && !locked.target_keys.is_empty()
             && ui.menu_item("Copy"))
         .then_some(Action::Copy);
     }
@@ -568,7 +579,7 @@ fn menu(
         return None;
     }
     ui.separator();
-    let has_keys = !locked.keys.keys.is_empty();
+    let has_keys = !locked.target_keys.is_empty();
     for (label, enabled, action) in [
         (
             "Copy",
@@ -601,6 +612,12 @@ fn menu(
             if ui.menu_item(label) {
                 return Some(action);
             }
+        }
+    }
+    if has_keys {
+        ui.separator();
+        if ui.menu_item("Delete Key") {
+            return Some(Action::Delete);
         }
     }
     None

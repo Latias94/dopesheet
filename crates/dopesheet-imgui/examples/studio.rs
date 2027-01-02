@@ -57,7 +57,7 @@ impl Default for CliOptions {
             screenshot: None,
             context_menu: false,
             mode: ViewMode::Split {
-                split_ratio: 0.48,
+                split_ratio: dopesheet::studio::DEFAULT_SPLIT_RATIO,
                 y_mode: YAxisMode::GroupedByUnit,
             },
             ruler: RulerMode::Seconds,
@@ -86,7 +86,7 @@ fn parse_args() -> CliOptions {
                             y_mode: YAxisMode::GroupedByUnit,
                         },
                         _ => ViewMode::Split {
-                            split_ratio: 0.48,
+                            split_ratio: dopesheet::studio::DEFAULT_SPLIT_RATIO,
                             y_mode: YAxisMode::GroupedByUnit,
                         },
                     };
