@@ -1,14 +1,18 @@
 //! Headless Outliner controller: Shift range selection, atomic release-commit M/S/L Drag-Paint,
-//! and 3-zone reparent drop-target planning reusing `plan_move_track`.
+//! 3-zone reparent drop-target planning reusing `plan_move_track`, inline track rename state,
+//! structured filter chips, and ruler/curve pinning helpers.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::id::{DocumentStamp, TrackId};
-use crate::interaction::{Modifiers, SelectionSet, plan_move_track};
+use crate::interaction::{
+    Modifiers, SelectionSet, TimelineSession, plan_move_track, plan_rename_track,
+    plan_set_track_ruler_pinned,
+};
 use crate::model::{TimelineDoc, TrackFlags, TrackKind};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
-use crate::view::{VisibleTrackKind, VisibleTrackRow};
+use crate::view::{TrackFilter, TrackKindFilter, VisibleTrackKind, VisibleTrackRow};
 
 /// Which Outliner header toggle button is being drag-painted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +39,165 @@ pub enum DropZone {
     Above,
     InsideGroup,
     Below,
+}
+
+/// Headless inline track-rename draft bound to a track and document stamp.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InlineRenameState {
+    pub active_track: Option<TrackId>,
+    pub buffer: String,
+    stamp: Option<DocumentStamp>,
+}
+
+impl InlineRenameState {
+    pub const fn new() -> Self {
+        Self {
+            active_track: None,
+            buffer: String::new(),
+            stamp: None,
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active_track.is_some()
+    }
+
+    pub const fn active_track(&self) -> Option<TrackId> {
+        self.active_track
+    }
+
+    pub fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    /// Starts an inline rename session for `track`, rejecting missing or locked tracks.
+    pub fn begin(&mut self, doc: &TimelineDoc, track: TrackId) -> bool {
+        let Some(entry) = doc.track(track) else {
+            return false;
+        };
+        if doc.ensure_track_editable(track).is_err() {
+            return false;
+        }
+        self.active_track = Some(track);
+        self.buffer.clear();
+        self.buffer.push_str(&entry.properties().name);
+        self.stamp = Some(doc.stamp());
+        true
+    }
+
+    pub fn set_buffer(&mut self, next: impl Into<String>) {
+        self.buffer = next.into();
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        let was_active = self.active_track.take().is_some();
+        self.buffer.clear();
+        self.stamp = None;
+        was_active
+    }
+
+    /// Validates the document stamp and plans a rename delta via [`plan_rename_track`].
+    /// Returns `Ok(None)` when inactive or when the name is unchanged; clears state on success.
+    pub fn commit(&mut self, doc: &TimelineDoc) -> Result<Option<EditDelta>> {
+        let Some(track) = self.active_track else {
+            return Ok(None);
+        };
+        if let Some(stamp) = self.stamp {
+            doc.validate_stamp(stamp)?;
+        }
+        let delta = plan_rename_track(doc, track, self.buffer.clone())?;
+        self.active_track = None;
+        self.buffer.clear();
+        self.stamp = None;
+        if delta.forward_ops.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
+    }
+}
+
+/// Structured Outliner filter-chip model round-tripping cleanly with [`TrackFilter`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FilterChipState {
+    pub name_query: String,
+    pub animated_only: bool,
+    pub selected_only: bool,
+    pub has_modifiers_only: bool,
+    pub locked_filter: Option<bool>,
+    pub kind_mask: TrackKindFilter,
+}
+
+impl FilterChipState {
+    pub fn from_filter(filter: &TrackFilter) -> Self {
+        Self {
+            name_query: filter.name_query.clone(),
+            animated_only: filter.animated_only,
+            selected_only: filter.selected_only,
+            has_modifiers_only: filter.has_modifiers_only,
+            locked_filter: filter.locked_filter,
+            kind_mask: filter.kind_mask,
+        }
+    }
+
+    pub fn to_filter(&self) -> TrackFilter {
+        TrackFilter {
+            name_query: self.name_query.clone(),
+            animated_only: self.animated_only,
+            selected_only: self.selected_only,
+            has_modifiers_only: self.has_modifiers_only,
+            locked_filter: self.locked_filter,
+            kind_mask: self.kind_mask,
+        }
+    }
+
+    /// Toggles a track-kind bit in `kind_mask` (`TrackKindFilter::ALL` clears the mask).
+    pub fn toggle_kind(&mut self, kind: TrackKindFilter) {
+        if kind.is_empty() {
+            self.kind_mask = TrackKindFilter::ALL;
+        } else {
+            self.kind_mask = TrackKindFilter::from_bits(self.kind_mask.bits() ^ kind.bits());
+        }
+    }
+
+    pub fn toggle_modifiers_only(&mut self) {
+        self.has_modifiers_only = !self.has_modifiers_only;
+    }
+
+    pub fn toggle_animated_only(&mut self) {
+        self.animated_only = !self.animated_only;
+    }
+
+    pub fn toggle_selected_only(&mut self) {
+        self.selected_only = !self.selected_only;
+    }
+
+    /// Cycles lock filter: `None` (All) -> `Some(true)` (Locked) -> `Some(false)` (Unlocked) -> `None`.
+    pub fn cycle_locked_filter(&mut self) {
+        self.locked_filter = match self.locked_filter {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+    }
+
+    pub fn clear_all(&mut self) {
+        self.name_query.clear();
+        self.animated_only = false;
+        self.selected_only = false;
+        self.has_modifiers_only = false;
+        self.locked_filter = None;
+        self.kind_mask = TrackKindFilter::ALL;
+    }
+
+    /// Number of active structured filter chips (excluding free-text `name_query`).
+    pub const fn active_chip_count(&self) -> usize {
+        (self.animated_only as usize)
+            + (self.selected_only as usize)
+            + (self.has_modifiers_only as usize)
+            + (self.locked_filter.is_some() as usize)
+            + (self.kind_mask.bits().count_ones() as usize)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +255,29 @@ impl OutlinerController {
                 .parent()
                 .is_none_or(|parent| doc.ensure_track_editable(parent).is_ok()),
         }
+    }
+
+    /// Plans toggling `TrackFlags::RULER_PINNED` on a `TrackKind::Marker` track.
+    pub fn plan_toggle_ruler_pinned(
+        doc: &TimelineDoc,
+        track: TrackId,
+    ) -> Result<Option<EditDelta>> {
+        let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+        if !matches!(entry.kind(), TrackKind::Marker(_)) {
+            return Err(CoreError::TrackKindMismatch { track });
+        }
+        let currently_pinned = entry.properties().flags.contains(TrackFlags::RULER_PINNED);
+        let delta = plan_set_track_ruler_pinned(doc, track, !currently_pinned)?;
+        if delta.forward_ops.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
+    }
+
+    /// Toggles pane-local Graph Editor curve pinning for `track`, returning the new pinned state.
+    pub fn toggle_curve_pin(session: &mut TimelineSession, track: TrackId) -> bool {
+        session.toggle_pin_curve(track)
     }
 
     /// Computes the next track selection for a row click, supporting `Shift` range selection

@@ -1,18 +1,25 @@
-//! Headless Inspector model: `Uniform` / `Mixed` multi-select aggregation, `RulerMode`
-//! timecode formatting/parsing, unified blur-commit / Escape-cancel text edit state, and
-//! atomic multi-select batch transaction planners.
+//! Headless Inspector model: `Uniform` / `Mixed` multi-select aggregation, compound channel-group
+//! / discrete / quaternion inspection, `RulerMode` timecode formatting/parsing, selection-scoped
+//! blur-commit / Escape-cancel text edit state, and atomic multi-select batch transaction planners.
 
 use alloc::{string::String, vec::Vec};
 
-use crate::curve::{Interpolation, TangentMode};
+use crate::curve::{Interpolation, KeyTangent, QuatInterp, TangentFlags, TangentMode, quat_dot};
 use crate::error::{CoreError, Result};
+use crate::eval::evaluate_curve_at;
 use crate::format::{StackLabel, format_ruler_tick};
-use crate::id::{ClipId, KeyId, MarkerId, TrackId};
+use crate::id::{ChannelGroupId, ClipId, KeyId, MarkerId, PayloadId, TrackId};
 use crate::interaction::{SelectionSet, plan_set_key_tangents};
-use crate::model::{ClipFades, FadeEnvelope, TimelineDoc, TrackKind};
+use crate::model::{
+    ChannelGroup, ClipFades, ClipTimeWarp, CurveKey, DiscreteKind, FadeEnvelope, KeyframeType,
+    PayloadMeta, PayloadMetaKey, TimelineDoc, TrackKind,
+};
 use crate::time::ruler::RulerMode;
-use crate::time::{SmpteTimecode, Tick, Timebase};
+use crate::time::{SmpteTimecode, Tick, TickReal, Timebase};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
+
+/// Identifier for an editable inspector field.
+pub type FieldId = u64;
 
 /// Tri-state field aggregation across a multi-object selection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,6 +64,40 @@ pub struct KeyInspectorSnapshot {
     pub value: FieldValue<f64>,
     pub interpolation: FieldValue<Interpolation>,
     pub tangent_mode: FieldValue<TangentMode>,
+    pub key_type: FieldValue<KeyframeType>,
+    pub weighted: FieldValue<bool>,
+    pub mirrored_weight: FieldValue<bool>,
+    pub is_quat: bool,
+    pub quat_interp: FieldValue<QuatInterp>,
+    pub is_discrete: bool,
+    pub discrete_payload: FieldValue<PayloadId>,
+}
+
+/// Aggregated inspector snapshot for a [`ChannelGroup`] (`Vec2`, `Vec3`, `Vec4`, `ColorRgba`, `Euler`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundInspectorSnapshot {
+    pub group_id: ChannelGroupId,
+    pub kind_label: &'static str,
+    pub track_ids: Vec<TrackId>,
+    pub tick: Tick,
+    pub values: Vec<f64>,
+    pub is_color_rgba: bool,
+    pub is_euler: bool,
+}
+
+/// Inspector snapshot for a [`TrackKind::Discrete`] track and its relevant payload metadata entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscreteTrackInspectorSnapshot {
+    pub track_id: TrackId,
+    pub kind: DiscreteKind,
+    pub meta_entries: Vec<(PayloadMetaKey, PayloadMeta)>,
+}
+
+/// Inspector snapshot for a [`TrackKind::Quat`] track summarizing adjacent hemisphere flips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuatTrackInspectorSnapshot {
+    pub track_id: TrackId,
+    pub discontinuity_count: usize,
 }
 
 /// Aggregated inspector snapshot for one or more selected clips.
@@ -68,6 +109,9 @@ pub struct ClipInspectorSnapshot {
     pub duration: FieldValue<Tick>,
     pub fade_in: FieldValue<Tick>,
     pub fade_out: FieldValue<Tick>,
+    pub has_curve_warp: bool,
+    pub source_in: FieldValue<Tick>,
+    pub has_media_bounds: bool,
 }
 
 /// Aggregated inspector snapshot for one or more selected markers.
@@ -77,6 +121,8 @@ pub struct MarkerInspectorSnapshot {
     pub editable_count: usize,
     pub start: FieldValue<Tick>,
     pub duration: FieldValue<Tick>,
+    pub color_token: FieldValue<u32>,
+    pub is_range: bool,
 }
 
 /// High-level homogeneous or mixed selection classification for the Inspector panel.
@@ -101,7 +147,7 @@ pub enum SelectionInspection {
 /// Unified blur-commit / Escape-cancel text draft state machine shared by `egui` and `imgui`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TextEditState {
-    active_field: Option<u64>,
+    active_field: Option<FieldId>,
     draft: String,
     dirty: bool,
 }
@@ -123,7 +169,7 @@ impl TextEditState {
         }
     }
 
-    pub const fn active_field(&self) -> Option<u64> {
+    pub const fn active_field(&self) -> Option<FieldId> {
         self.active_field
     }
 
@@ -143,7 +189,11 @@ impl TextEditState {
     /// Begins editing `field_id` with `initial`. If a different field was previously active
     /// and dirty, returns `Some((previous_field_id, previous_draft))` so the caller can flush
     /// the prior edit before starting the new one.
-    pub fn begin_or_flush(&mut self, field_id: u64, initial: &str) -> Option<(u64, String)> {
+    pub fn begin_or_flush(
+        &mut self,
+        field_id: FieldId,
+        initial: &str,
+    ) -> Option<(FieldId, String)> {
         let flushed = if let Some(prev) = self.active_field
             && prev != field_id
             && self.dirty
@@ -159,7 +209,7 @@ impl TextEditState {
         flushed
     }
 
-    pub fn begin(&mut self, field_id: u64, initial: &str) {
+    pub fn begin(&mut self, field_id: FieldId, initial: &str) {
         self.active_field = Some(field_id);
         self.draft.clear();
         self.draft.push_str(initial);
@@ -174,10 +224,10 @@ impl TextEditState {
     }
 
     /// Evaluates Enter / Escape / focus-loss transitions for `field_id`.
-    /// Callers commit `self.draft()` when `TextEditOutcome::Commit` is returned, then call `finish()`.
+    /// Callers commit `self.draft()` when `TextEditOutcome::Commit` is returned.
     pub fn step(
         &mut self,
-        field_id: u64,
+        field_id: FieldId,
         has_focus: bool,
         enter_pressed: bool,
         escape_pressed: bool,
@@ -200,6 +250,169 @@ impl TextEditState {
             };
         }
         TextEditOutcome::Editing
+    }
+}
+
+/// Deterministic fingerprint of an active selection used by [`ScopedTextEdit`] to prevent
+/// stale inspector drafts from committing onto a newly selected object.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct SelectionKey(pub u64);
+
+impl SelectionKey {
+    /// Computes a deterministic zero-allocation FNV-1a fingerprint over `selection`.
+    pub fn from_selection(selection: &SelectionSet) -> Self {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, selection.tracks.len() as u64);
+        for t in &selection.tracks {
+            let raw = t.raw();
+            mix(
+                &mut h,
+                (u64::from(raw.generation) << 32) | u64::from(raw.index),
+            );
+        }
+        mix(&mut h, selection.keys.len() as u64);
+        for (t, k) in &selection.keys {
+            let tr = t.raw();
+            let kr = k.raw();
+            mix(
+                &mut h,
+                (u64::from(tr.generation) << 32) | u64::from(tr.index),
+            );
+            mix(
+                &mut h,
+                (u64::from(kr.generation) << 32) | u64::from(kr.index),
+            );
+        }
+        mix(&mut h, selection.clips.len() as u64);
+        for c in &selection.clips {
+            let raw = c.raw();
+            mix(
+                &mut h,
+                (u64::from(raw.generation) << 32) | u64::from(raw.index),
+            );
+        }
+        mix(&mut h, selection.markers.len() as u64);
+        for m in &selection.markers {
+            let raw = m.raw();
+            mix(
+                &mut h,
+                (u64::from(raw.generation) << 32) | u64::from(raw.index),
+            );
+        }
+        Self(h)
+    }
+}
+
+/// Wrapper around [`TextEditState`] bound to `(SelectionKey, FieldId)` so switching selection
+/// automatically discards stale text drafts instead of committing them to the wrong target.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScopedTextEdit {
+    scope: Option<(SelectionKey, FieldId)>,
+    inner: TextEditState,
+}
+
+impl ScopedTextEdit {
+    pub const fn new() -> Self {
+        Self {
+            scope: None,
+            inner: TextEditState::new(),
+        }
+    }
+
+    pub const fn active_scope(&self) -> Option<(SelectionKey, FieldId)> {
+        self.scope
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    pub fn draft(&self) -> &str {
+        self.inner.draft()
+    }
+
+    pub fn draft_mut(&mut self) -> &mut String {
+        self.inner.draft_mut()
+    }
+
+    pub const fn inner(&self) -> &TextEditState {
+        &self.inner
+    }
+
+    /// Cancels and clears the active draft if `selection` differs from the bound selection scope.
+    /// Returns `true` if a stale draft was cleared.
+    pub fn sync_selection(&mut self, selection: SelectionKey) -> bool {
+        if let Some((bound, _)) = self.scope
+            && bound != selection
+        {
+            self.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub fn begin(&mut self, selection: SelectionKey, field_id: FieldId, initial: &str) {
+        self.scope = Some((selection, field_id));
+        self.inner.begin(field_id, initial);
+    }
+
+    /// Begins editing `(selection, field_id)`. Only flushes a prior dirty draft if the
+    /// `selection` scope is unchanged; switching selection silently discards stale drafts.
+    pub fn begin_or_flush(
+        &mut self,
+        selection: SelectionKey,
+        field_id: FieldId,
+        initial: &str,
+    ) -> Option<(SelectionKey, FieldId, String)> {
+        if self.sync_selection(selection) {
+            self.begin(selection, field_id, initial);
+            return None;
+        }
+        let flushed = self
+            .inner
+            .begin_or_flush(field_id, initial)
+            .map(|(prev_field, draft)| (selection, prev_field, draft));
+        self.scope = Some((selection, field_id));
+        flushed
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.scope = None;
+        self.inner.cancel()
+    }
+
+    /// Evaluates Enter / Escape / focus-loss transitions for `(selection, field_id)`.
+    /// If the selection changed while a draft was open, cancels immediately and returns
+    /// [`TextEditOutcome::Cancel`].
+    pub fn step(
+        &mut self,
+        selection: SelectionKey,
+        field_id: FieldId,
+        has_focus: bool,
+        enter_pressed: bool,
+        escape_pressed: bool,
+    ) -> TextEditOutcome {
+        if self.sync_selection(selection) {
+            return TextEditOutcome::Cancel;
+        }
+        if self.scope != Some((selection, field_id)) {
+            return TextEditOutcome::Idle;
+        }
+        let outcome = self
+            .inner
+            .step(field_id, has_focus, enter_pressed, escape_pressed);
+        if matches!(
+            outcome,
+            TextEditOutcome::Commit | TextEditOutcome::Cancel | TextEditOutcome::Idle
+        ) && !self.inner.is_active()
+        {
+            self.scope = None;
+        }
+        outcome
     }
 }
 
@@ -266,30 +479,208 @@ impl InspectorModel {
                         out.value.merge(key.value);
                         out.interpolation.merge(key.tangent.interpolation);
                         out.tangent_mode.merge(key.tangent.tangent_mode);
+                        out.key_type.merge(curve.key_type(key_id));
+                        out.weighted
+                            .merge(key.tangent.flags.contains(TangentFlags::WEIGHTED));
+                        out.mirrored_weight
+                            .merge(key.tangent.flags.contains(TangentFlags::MIRRORED_WEIGHT));
                     }
                 }
                 TrackKind::Quat(quat) => {
                     if let Some(idx) = quat.dense_index(key_id) {
                         out.count += 1;
+                        out.is_quat = true;
                         if editable {
                             out.editable_count += 1;
                         }
                         out.tick.merge(quat.times()[idx]);
+                        out.key_type.merge(quat.key_type(key_id));
+                        out.quat_interp.merge(quat.interps()[idx]);
                     }
                 }
                 TrackKind::Discrete(disc) => {
                     if let Some(idx) = disc.dense_index(key_id) {
                         out.count += 1;
+                        out.is_discrete = true;
                         if editable {
                             out.editable_count += 1;
                         }
                         out.tick.merge(disc.times()[idx]);
+                        out.key_type.merge(disc.key_type(key_id));
+                        out.discrete_payload.merge(disc.payloads()[idx]);
                     }
                 }
                 _ => {}
             }
         }
         out
+    }
+
+    /// Inspects a [`ChannelGroup`] when all selected keys or tracks belong to a common group
+    /// (falling back to the primary selected track's first group), evaluating all member channels
+    /// at the selected key's timestamp or `fallback_tick`.
+    pub fn inspect_compound(
+        doc: &TimelineDoc,
+        selection: &SelectionSet,
+        fallback_tick: Tick,
+    ) -> Option<CompoundInspectorSnapshot> {
+        let mut selected_tracks = Vec::new();
+        let mut tick = fallback_tick;
+
+        if !selection.keys.is_empty() {
+            for &(t, k) in &selection.keys {
+                if !selected_tracks.contains(&t) {
+                    selected_tracks.push(t);
+                }
+                if selected_tracks.len() == 1
+                    && let Ok(curve) = doc.curve_track(t)
+                    && let Some(key) = curve.key(k)
+                {
+                    tick = key.tick;
+                }
+            }
+        } else if !selection.tracks.is_empty() {
+            for &t in &selection.tracks {
+                if !selected_tracks.contains(&t) {
+                    selected_tracks.push(t);
+                }
+            }
+        } else {
+            return None;
+        }
+
+        let primary = *selected_tracks.first()?;
+        // Prefer a group containing every selected track; otherwise take the first group containing `primary`.
+        let (group_id, group) = doc
+            .channel_groups_for_track(primary)
+            .find(|(_, g)| selected_tracks.iter().all(|t| g.tracks().contains(t)))
+            .or_else(|| doc.channel_groups_for_track(primary).next())?;
+
+        let (kind_label, is_color_rgba, is_euler) = match group {
+            ChannelGroup::Vec2(_) => ("Vec2", false, false),
+            ChannelGroup::Vec3(_) => ("Vec3", false, false),
+            ChannelGroup::Vec4(_) => ("Vec4", false, false),
+            ChannelGroup::ColorRgba(_) => ("Color RGBA", true, false),
+            ChannelGroup::Euler { .. } => ("Euler", false, true),
+        };
+        let track_ids = group.tracks().to_vec();
+        let mut values = Vec::with_capacity(track_ids.len());
+        let eval_time = TickReal::from_tick(tick);
+        for &tid in &track_ids {
+            let v = evaluate_curve_at(doc, tid, eval_time, None).unwrap_or(0.0);
+            values.push(v);
+        }
+
+        Some(CompoundInspectorSnapshot {
+            group_id,
+            kind_label,
+            track_ids,
+            tick,
+            values,
+            is_color_rgba,
+            is_euler,
+        })
+    }
+
+    /// Plans a single atomic batch delta updating (or inserting) keys at `snap.tick` across all
+    /// editable member tracks of a [`CompoundInspectorSnapshot`].
+    pub fn plan_set_compound_values(
+        doc: &TimelineDoc,
+        snap: &CompoundInspectorSnapshot,
+        values: &[f64],
+    ) -> Result<EditOutcome> {
+        if values.len() != snap.track_ids.len() {
+            return Err(CoreError::EditRejected(
+                "compound value count does not match group arity",
+            ));
+        }
+        let mut ops = Vec::new();
+        let mut dirty = Vec::new();
+        for (&track_id, &val) in snap.track_ids.iter().zip(values.iter()) {
+            if !val.is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
+            }
+            if doc.ensure_track_editable(track_id).is_err() {
+                continue;
+            }
+            let Ok(curve) = doc.curve_track(track_id) else {
+                continue;
+            };
+            if let Ok(dense) = curve.times().binary_search(&snap.tick) {
+                let key_id = curve.dense_to_key()[dense];
+                if let Some(mut key) = curve.key(key_id) {
+                    if key.value.to_bits() == val.to_bits() {
+                        continue;
+                    }
+                    key.value = val;
+                    ops.push(EditOp::UpdateCurveKey {
+                        track: track_id,
+                        id: key_id,
+                        key,
+                    });
+                    dirty.push(track_id);
+                }
+            } else {
+                ops.push(EditOp::InsertCurveKey {
+                    track: track_id,
+                    key: CurveKey::new(snap.tick, val, KeyTangent::default()),
+                });
+                dirty.push(track_id);
+            }
+        }
+        if ops.is_empty() {
+            return Ok(EditOutcome::NoChange);
+        }
+        let mut delta = EditDelta::new(doc, ops);
+        delta.dirty_tracks = dirty;
+        Ok(EditOutcome::Changed(delta))
+    }
+
+    /// Inspects a [`TrackKind::Discrete`] track and collects its track-scoped and global metadata.
+    pub fn inspect_discrete_track(
+        doc: &TimelineDoc,
+        track_id: TrackId,
+    ) -> Option<DiscreteTrackInspectorSnapshot> {
+        let entry = doc.track(track_id)?;
+        let TrackKind::Discrete(disc) = entry.kind() else {
+            return None;
+        };
+        let meta_entries = doc
+            .payload_meta()
+            .entries()
+            .iter()
+            .filter(|(k, _)| {
+                matches!(k, PayloadMetaKey::Global(_))
+                    || matches!(k, PayloadMetaKey::Track(t, _) if *t == track_id)
+            })
+            .cloned()
+            .collect();
+        Some(DiscreteTrackInspectorSnapshot {
+            track_id,
+            kind: disc.kind(),
+            meta_entries,
+        })
+    }
+
+    /// Inspects a [`TrackKind::Quat`] track and counts adjacent opposite-hemisphere seams
+    /// (`dot(q[i-1], q[i]) < 0`).
+    pub fn inspect_quat_track(
+        doc: &TimelineDoc,
+        track_id: TrackId,
+    ) -> Option<QuatTrackInspectorSnapshot> {
+        let entry = doc.track(track_id)?;
+        let TrackKind::Quat(quat) = entry.kind() else {
+            return None;
+        };
+        let qs = quat.quats();
+        let discontinuity_count = qs
+            .windows(2)
+            .filter(|pair| quat_dot(pair[0], pair[1]) < 0.0)
+            .count();
+        Some(QuatTrackInspectorSnapshot {
+            track_id,
+            discontinuity_count,
+        })
     }
 
     pub fn inspect_clips(doc: &TimelineDoc, clips: &[ClipId]) -> ClipInspectorSnapshot {
@@ -310,6 +701,9 @@ impl InspectorModel {
                 .merge(clip.fades.incoming.map_or(Tick::ZERO, |f| f.duration));
             out.fade_out
                 .merge(clip.fades.outgoing.map_or(Tick::ZERO, |f| f.duration));
+            out.has_curve_warp |= matches!(clip.time_warp, ClipTimeWarp::Curve(_));
+            out.source_in.merge(clip.source_in);
+            out.has_media_bounds |= clip.available_range.is_some();
         }
         out
     }
@@ -328,6 +722,8 @@ impl InspectorModel {
             }
             out.start.merge(marker.range.start());
             out.duration.merge(marker.range.duration());
+            out.color_token.merge(marker.color_token);
+            out.is_range |= !marker.range.is_empty();
         }
         out
     }

@@ -1,4 +1,5 @@
-//! Headless studio layout geometry, split ratios, focus arbitration, hover tracking, and key repeat.
+//! Headless studio layout geometry, split ratios, region focus ring, focus arbitration,
+//! hover tracking, and key repeat.
 
 use crate::interaction::TimelineKey;
 use crate::view::HoverTarget;
@@ -120,6 +121,101 @@ impl HeaderRowGeometry {
     }
 }
 
+/// Top-level keyboard focus regions traversed by `Tab` / `Shift+Tab` in the Studio shell.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StudioRegion {
+    Toolbar,
+    Breadcrumb,
+    Outliner,
+    #[default]
+    TimelineCanvas,
+    Inspector,
+}
+
+/// Cyclic keyboard focus ring across studio panels, skipping [`StudioRegion::Breadcrumb`]
+/// automatically when no sub-sequence is nested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudioFocusRing {
+    pub active: StudioRegion,
+    pub has_breadcrumb: bool,
+}
+
+impl Default for StudioFocusRing {
+    fn default() -> Self {
+        Self {
+            active: StudioRegion::TimelineCanvas,
+            has_breadcrumb: false,
+        }
+    }
+}
+
+impl StudioFocusRing {
+    #[inline]
+    pub const fn new(has_breadcrumb: bool) -> Self {
+        Self {
+            active: StudioRegion::TimelineCanvas,
+            has_breadcrumb,
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, region: StudioRegion) {
+        self.active = if !self.has_breadcrumb && region == StudioRegion::Breadcrumb {
+            StudioRegion::Outliner
+        } else {
+            region
+        };
+    }
+
+    #[inline]
+    pub fn set_has_breadcrumb(&mut self, has_breadcrumb: bool) {
+        self.has_breadcrumb = has_breadcrumb;
+        if !has_breadcrumb && self.active == StudioRegion::Breadcrumb {
+            self.active = StudioRegion::Outliner;
+        }
+    }
+
+    /// Advances keyboard focus forward (`Tab`).
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> StudioRegion {
+        self.active = match self.active {
+            StudioRegion::Toolbar => {
+                if self.has_breadcrumb {
+                    StudioRegion::Breadcrumb
+                } else {
+                    StudioRegion::Outliner
+                }
+            }
+            StudioRegion::Breadcrumb => StudioRegion::Outliner,
+            StudioRegion::Outliner => StudioRegion::TimelineCanvas,
+            StudioRegion::TimelineCanvas => StudioRegion::Inspector,
+            StudioRegion::Inspector => StudioRegion::Toolbar,
+        };
+        self.active
+    }
+
+    /// Moves keyboard focus backward (`Shift+Tab`).
+    #[inline]
+    pub fn prev(&mut self) -> StudioRegion {
+        self.active = match self.active {
+            StudioRegion::Toolbar => StudioRegion::Inspector,
+            StudioRegion::Breadcrumb => StudioRegion::Toolbar,
+            StudioRegion::Outliner => {
+                if self.has_breadcrumb {
+                    StudioRegion::Breadcrumb
+                } else {
+                    StudioRegion::Toolbar
+                }
+            }
+            StudioRegion::TimelineCanvas => StudioRegion::Outliner,
+            StudioRegion::Inspector => StudioRegion::TimelineCanvas,
+        };
+        self.active
+    }
+}
+
 /// Zero-allocation tracker for detecting hover target transitions across frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HoverTracker {
@@ -154,7 +250,7 @@ impl HoverTracker {
     }
 }
 
-/// Strict focus arbitration state (`ActiveGesture > ActiveTextInput > OpenPopup > Canvas`).
+/// Strict focus arbitration state (`ActiveGesture > InlineRename > ActiveTextInput > OpenPopup > Canvas`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FocusState {
     pub active_gesture: bool,
@@ -167,6 +263,7 @@ pub struct FocusState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FocusOwner {
     ActiveGesture,
+    InlineRename,
     ActiveTextInput,
     OpenPopup,
     Canvas,
@@ -181,18 +278,35 @@ pub struct FocusDecision {
     pub allow_wheel_zoom: bool,
 }
 
-/// Arbitrates keyboard, shortcut, and wheel routing across canvas, text inputs, and popups.
+/// Arbitrates keyboard, shortcut, and wheel routing across canvas, text inputs, inline rename,
+/// and popups.
 #[derive(Debug)]
 pub struct FocusArbitration;
 
 impl FocusArbitration {
     #[inline]
     pub const fn decide(state: FocusState) -> FocusDecision {
+        Self::decide_with_inline_rename(state, false)
+    }
+
+    #[inline]
+    pub const fn decide_with_inline_rename(
+        state: FocusState,
+        inline_rename: bool,
+    ) -> FocusDecision {
         if state.active_gesture {
             return FocusDecision {
                 owner: FocusOwner::ActiveGesture,
                 route_keyboard_to_canvas: true,
                 allow_shortcuts: true,
+                allow_wheel_zoom: false,
+            };
+        }
+        if inline_rename {
+            return FocusDecision {
+                owner: FocusOwner::InlineRename,
+                route_keyboard_to_canvas: false,
+                allow_shortcuts: false,
                 allow_wheel_zoom: false,
             };
         }
@@ -226,6 +340,21 @@ impl FocusArbitration {
             allow_shortcuts: false,
             allow_wheel_zoom: false,
         }
+    }
+
+    /// Routes `Tab` / `Shift+Tab` across [`StudioFocusRing`] when no gesture, inline rename,
+    /// text input, or popup owns keyboard focus.
+    #[inline]
+    pub fn handle_tab(
+        ring: &mut StudioFocusRing,
+        state: FocusState,
+        inline_rename: bool,
+        shift: bool,
+    ) -> Option<StudioRegion> {
+        if state.active_gesture || inline_rename || state.active_text_input || state.open_popup {
+            return None;
+        }
+        Some(if shift { ring.prev() } else { ring.next() })
     }
 }
 
