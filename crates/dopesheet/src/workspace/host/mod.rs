@@ -125,6 +125,16 @@ impl MultiViewHost {
         }
     }
 
+    /// Clears all host-local transient approval, preview, compound-edit, commit-summary, and
+    /// incremental publication state during document replacement.
+    fn clear_transient_state(&mut self) {
+        self.pending = None;
+        self.expected_preview = None;
+        self.compound_edit = None;
+        self.last_commit = None;
+        self.publications.clear();
+    }
+
     /// Prepare every replacement session before switching documents. Only the old
     /// projection contents are dropped, so the next frame can reuse all allocations.
     pub fn reload_doc(&mut self, mut doc: TimelineDoc) -> Result<()> {
@@ -132,10 +142,7 @@ impl MultiViewHost {
         Self::replace_sessions(&mut self.panes, &mut doc)?;
         self.reset_clocks();
         self.doc = doc;
-        self.expected_preview = None;
-        self.compound_edit = None;
-        self.last_commit = None;
-        self.publications.clear();
+        self.clear_transient_state();
         self.reset_history();
         Ok(())
     }
@@ -259,11 +266,18 @@ impl MultiViewHost {
             return Ok(false);
         }
         if self
+            .pending
+            .as_ref()
+            .is_some_and(|tx| tx.origin() == Some(id))
+        {
+            let _ = self.reject_pending()?;
+        }
+        if self
             .compound_edit
             .as_ref()
             .is_some_and(|(owner, _)| *owner == id)
         {
-            let _ = self.cancel_compound_edit();
+            let _ = self.cancel_compound_edit()?;
         }
         self.cancel_gesture(id)?;
 

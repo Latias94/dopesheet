@@ -72,6 +72,9 @@ impl TimelinePaneView {
         let old = &self.session;
         let mut viewport = old.viewport;
         viewport.ruler_mode = viewport.ruler_mode.resolve_for_timebase(doc.timebase());
+        viewport.secondary_ruler_mode = viewport
+            .secondary_ruler_mode
+            .map(|mode| mode.resolve_for_timebase(doc.timebase()));
         viewport.validate_for_projection()?;
         let mut new = TimelineSession::new(id, viewport);
         *new.playback_mut() = *old.playback();

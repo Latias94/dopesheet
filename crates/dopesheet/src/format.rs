@@ -220,34 +220,71 @@ pub fn format_grid_label<const N: usize>(
     };
 }
 
-/// Formats a numeric axis value with an optional unit suffix.
-pub fn format_value_axis_label<const N: usize>(
-    val: f64,
-    unit: Option<UnitTag>,
-    buf: &mut StackLabel<N>,
-) {
-    buf.clear();
-    let magnitude = val.abs();
-    let _ = if !val.is_finite() {
-        buf.write_str("--")
-    } else if magnitude == 0.0 {
-        buf.write_str("0")
-    } else if !(0.001..100_000.0).contains(&magnitude) {
-        write!(buf, "{val:.2e}")
-    } else {
-        let _ = write!(buf, "{val:.3}");
+fn trim_fractional_zeros<const N: usize>(buf: &mut StackLabel<N>) {
+    if buf.as_str().contains('.') {
         while buf.as_str().ends_with('0') {
             buf.len -= 1;
         }
         if buf.as_str().ends_with('.') {
             buf.len -= 1;
         }
-        Ok(())
-    };
-    if let Some(unit) = unit.filter(|unit| *unit != UnitTag::Unitless) {
-        let _ = buf.write_char(' ');
-        format_unit_suffix(unit, buf);
     }
+}
+
+fn canonicalize_neg_zero<const N: usize>(buf: &mut StackLabel<N>) {
+    let text = buf.as_str();
+    if text == "-0" || text == "-0.0" {
+        buf.clear();
+        let _ = buf.write_str("0");
+    }
+}
+
+fn write_axis_label_with_unit<const N: usize>(
+    formatted: &StackLabel<64>,
+    unit: Option<UnitTag>,
+    buf: &mut StackLabel<N>,
+) {
+    buf.clear();
+    if buf.write_str(formatted.as_str()).is_err() {
+        buf.clear();
+        let _ = buf.write_str("--");
+        return;
+    }
+    if let Some(unit) = unit.filter(|unit| *unit != UnitTag::Unitless) {
+        let mut suffix = StackLabel::<16>::new();
+        if suffix.write_char(' ').is_ok() && write_unit_suffix(unit, &mut suffix).is_ok() {
+            let _ = buf.write_str(suffix.as_str());
+        }
+    }
+}
+
+/// Formats a numeric axis value with an optional unit suffix.
+pub fn format_value_axis_label<const N: usize>(
+    val: f64,
+    unit: Option<UnitTag>,
+    buf: &mut StackLabel<N>,
+) {
+    let mut scratch = StackLabel::<64>::new();
+    let magnitude = val.abs();
+    let status = if !val.is_finite() {
+        scratch.write_str("--")
+    } else if magnitude == 0.0 {
+        scratch.write_str("0")
+    } else if !(0.001..100_000.0).contains(&magnitude) {
+        write!(scratch, "{val:.2e}")
+    } else {
+        let res = write!(scratch, "{val:.3}");
+        if res.is_ok() {
+            trim_fractional_zeros(&mut scratch);
+            canonicalize_neg_zero(&mut scratch);
+        }
+        res
+    };
+    if status.is_err() {
+        scratch.clear();
+        let _ = scratch.write_str("--");
+    }
+    write_axis_label_with_unit(&scratch, unit, buf);
 }
 
 pub use format_value_axis_label as format_axis_value;
@@ -264,29 +301,29 @@ pub fn format_axis_value_with_step<const N: usize>(
         format_axis_value(value, unit, buf);
         return;
     }
-    buf.clear();
+    let mut scratch = StackLabel::<64>::new();
     let exponent = libm::floor(libm::log10(value.abs())) as i32;
     let step_exponent = libm::floor(libm::log10(step) + 1e-10) as i32;
     let decimals = (-step_exponent).max(0);
-    if decimals <= 9 && exponent + decimals <= 12 && exponent < 9 {
+    let status = if decimals <= 9 && exponent + decimals <= 12 && exponent < 9 {
         let decimals = decimals as usize;
-        let _ = write!(buf, "{value:.decimals$}");
-        if decimals > 0 {
-            while buf.as_str().ends_with('0') {
-                buf.len -= 1;
+        let res = write!(scratch, "{value:.decimals$}");
+        if res.is_ok() {
+            if decimals > 0 {
+                trim_fractional_zeros(&mut scratch);
             }
-            if buf.as_str().ends_with('.') {
-                buf.len -= 1;
-            }
+            canonicalize_neg_zero(&mut scratch);
         }
+        res
     } else {
         let precision = (exponent - step_exponent).clamp(0, 16) as usize;
-        let _ = write!(buf, "{value:.precision$e}");
+        write!(scratch, "{value:.precision$e}")
+    };
+    if status.is_err() {
+        scratch.clear();
+        let _ = scratch.write_str("--");
     }
-    if let Some(unit) = unit.filter(|unit| *unit != UnitTag::Unitless) {
-        let _ = buf.write_char(' ');
-        format_unit_suffix(unit, buf);
-    }
+    write_axis_label_with_unit(&scratch, unit, buf);
 }
 
 /// A representative readout used to reserve space before transport moves.
@@ -299,9 +336,8 @@ pub const fn playhead_readout_baseline(mode: RulerMode) -> &'static str {
     }
 }
 
-/// Appends a unit abbreviation to the label.
-pub fn format_unit_suffix<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>) {
-    let _ = match unit {
+fn write_unit_suffix<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>) -> fmt::Result {
+    match unit {
         UnitTag::Unitless => Ok(()),
         UnitTag::Meters => buf.write_str("m"),
         UnitTag::Degrees => buf.write_str("deg"),
@@ -310,7 +346,12 @@ pub fn format_unit_suffix<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>
         UnitTag::Seconds => buf.write_str("s"),
         UnitTag::Pixels => buf.write_str("px"),
         UnitTag::Custom(id) => write!(buf, "#{id}"),
-    };
+    }
+}
+
+/// Appends a unit abbreviation to the label.
+pub fn format_unit_suffix<const N: usize>(unit: UnitTag, buf: &mut StackLabel<N>) {
+    let _ = write_unit_suffix(unit, buf);
 }
 
 #[cfg(test)]
@@ -399,5 +440,52 @@ mod tests {
         assert_eq!(label.as_str(), "é");
         label.clear();
         assert_eq!(label.as_str(), "");
+    }
+
+    #[test]
+    fn axis_label_preserves_integer_zeros_canonicalizes_neg_zero_and_handles_tight_buffers() {
+        let mut wide = StackLabel::<64>::new();
+        let mut tight8 = StackLabel::<8>::new();
+        let mut tight5 = StackLabel::<5>::new();
+        let mut tight6 = StackLabel::<6>::new();
+        let mut tiny4 = StackLabel::<4>::new();
+
+        let alloc = allocation_counter::measure(|| {
+            // S4 P1-7: NEVER strip integer trailing zeros (10000 -> "10000", never "1").
+            format_value_axis_label(10000.0, None, &mut wide);
+            assert_eq!(wide.as_str(), "10000");
+            format_value_axis_label(10000.0, None, &mut tight8);
+            assert_eq!(tight8.as_str(), "10000");
+            format_value_axis_label(10000.0, None, &mut tight5);
+            assert_eq!(tight5.as_str(), "10000");
+            format_value_axis_label(-10000.0, None, &mut wide);
+            assert_eq!(wide.as_str(), "-10000");
+            format_value_axis_label(10000.0, None, &mut tiny4);
+            assert_eq!(tiny4.as_str(), "--");
+            // Tight buffer where number fits but " m" does not: no dangling space!
+            format_value_axis_label(10000.0, Some(UnitTag::Meters), &mut tight6);
+            assert_eq!(tight6.as_str(), "10000");
+
+            // Canonicalize -0 / -0.0 to "0".
+            format_value_axis_label(-0.0, None, &mut wide);
+            assert_eq!(wide.as_str(), "0");
+            format_value_axis_label(-0.0, Some(UnitTag::Meters), &mut wide);
+            assert_eq!(wide.as_str(), "0 m");
+
+            // Step-precision formatter: preserves integer zeros and canonicalizes rounded -0.
+            format_axis_value_with_step(10000.0, 0.001, None, &mut tight5);
+            assert_eq!(tight5.as_str(), "10000");
+            format_axis_value_with_step(10000.0, 1.0, None, &mut tight5);
+            assert_eq!(tight5.as_str(), "10000");
+            format_axis_value_with_step(10000.0, 0.001, None, &mut tiny4);
+            assert_eq!(tiny4.as_str(), "--");
+            format_axis_value_with_step(-0.0001, 0.1, None, &mut wide);
+            assert_eq!(wide.as_str(), "0");
+            format_axis_value_with_step(-0.1, 1.0, None, &mut wide);
+            assert_eq!(wide.as_str(), "0");
+            format_axis_value_with_step(-0.0, 0.1, Some(UnitTag::Degrees), &mut wide);
+            assert_eq!(wide.as_str(), "0 deg");
+        });
+        assert_eq!(alloc.bytes_total, 0);
     }
 }

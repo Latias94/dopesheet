@@ -192,6 +192,26 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.cancel_curve_sculpt(id)
             }
+            pub fn begin_time_extend(
+                &mut self,
+                side: crate::TimeExtendSide,
+                pivot: crate::Tick,
+            ) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.begin_time_extend(id, side, pivot)
+            }
+            pub fn update_time_extend(&mut self, delta_ticks: i64) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.update_time_extend(id, delta_ticks)
+            }
+            pub fn commit_time_extend(&mut self) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.commit_time_extend(id)
+            }
+            pub fn cancel_time_extend(&mut self) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.cancel_time_extend(id)
+            }
             pub fn active_compound_edit(
                 &self,
             ) -> Option<(SessionId, &crate::studio::CompoundEditSession)> {
@@ -250,6 +270,42 @@ macro_rules! pane_controls {
             pub fn set_curve_isolation(&mut self, mode: crate::CurveIsolationMode) {
                 let (host, id) = self.parts_mut();
                 host.set_curve_isolation(id, mode).expect("live pane");
+            }
+            pub fn toggle_pin_row(&mut self, track: TrackId) -> bool {
+                let (host, id) = self.parts_mut();
+                host.toggle_pin_row(id, track).expect("live pane")
+            }
+            pub fn set_pinned_rows(&mut self, tracks: &[TrackId]) {
+                let (host, id) = self.parts_mut();
+                host.set_pinned_rows(id, tracks).expect("live pane");
+            }
+            pub fn clear_pinned_rows(&mut self) {
+                let (host, id) = self.parts_mut();
+                host.clear_pinned_rows(id).expect("live pane");
+            }
+            pub fn is_row_pinned(&self, track: TrackId) -> bool {
+                self.session().is_row_pinned(track)
+            }
+            pub fn auto_key_mode(&self) -> crate::AutoKeyMode {
+                self.session().auto_key_mode
+            }
+            pub fn set_auto_key_mode(&mut self, mode: crate::AutoKeyMode) {
+                let (host, id) = self.parts_mut();
+                host.set_auto_key_mode(id, mode).expect("live pane");
+            }
+            pub fn apply_auto_key(
+                &mut self,
+                changes: &[crate::AutoKeyChange],
+            ) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.apply_auto_key(id, changes)
+            }
+            pub fn retime_pivot_mode(&self) -> crate::RetimePivotMode {
+                self.session().retime_pivot_mode
+            }
+            pub fn set_retime_pivot_mode(&mut self, mode: crate::RetimePivotMode) {
+                let (host, id) = self.parts_mut();
+                host.set_retime_pivot_mode(id, mode).expect("live pane");
             }
             pub fn tool_mode(&self) -> crate::EditToolMode {
                 self.session().tool_mode
@@ -368,6 +424,10 @@ macro_rules! pane_controls {
             pub fn set_ruler_mode(&mut self, mode: RulerMode) -> Result<bool> {
                 let (host, id) = self.parts_mut();
                 host.set_ruler_mode(id, mode)
+            }
+            pub fn set_secondary_ruler_mode(&mut self, mode: Option<RulerMode>) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.set_secondary_ruler_mode(id, mode)
             }
             pub fn set_retime_cage_enabled(&mut self, enabled: bool) -> Result<bool> {
                 let (host, id) = self.parts_mut();

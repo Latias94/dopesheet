@@ -311,11 +311,7 @@ impl DopesheetWorkspace {
     /// `PlayheadFollowMode`) without stepping playback clocks.
     pub fn advance_view(&mut self, dt_secs: f64) -> PlanResult<InputOutcome> {
         let (host, id) = self.parts_mut();
-        host.reconcile_external_doc_edit()?;
-        let (doc, pane) = host.prepare_input(id)?;
-        let out = pane.session_mut().advance_view(doc, dt_secs)?;
-        host.mirror_shared_playback(id);
-        Ok(out)
+        host.advance_view(id, dt_secs)
     }
 
     pub fn edit_policy(&self) -> EditPolicy {
@@ -888,13 +884,16 @@ impl TimelineEditor<'_> {
     }
 
     pub fn play(&mut self) {
-        self.transport(|session| session.playback_mut().play());
+        let (host, id) = self.parts_mut();
+        host.play(id).expect("live editor transport");
     }
     pub fn pause(&mut self) {
-        self.transport(|session| session.playback_mut().pause());
+        let (host, id) = self.parts_mut();
+        host.pause(id).expect("live editor transport");
     }
     pub fn toggle_playback(&mut self) {
-        self.transport(|session| session.playback_mut().toggle());
+        let (host, id) = self.parts_mut();
+        host.toggle_playback(id).expect("live editor transport");
     }
     /// Stop at the work range, active loop, filtered content start or zero.
     pub fn stop(&mut self) -> PlanResult<InputOutcome> {
@@ -902,18 +901,18 @@ impl TimelineEditor<'_> {
         host.stop(id)
     }
     pub fn seek(&mut self, tick: TickReal) -> EvalInterval {
-        let mut interval = EvalInterval {
-            start: self.playback().playhead(),
-            ..Default::default()
-        };
-        self.transport(|session| interval = session.playback_mut().seek(tick));
-        interval
+        let (host, id) = self.parts_mut();
+        host.seek(id, tick).expect("live editor transport")
     }
     pub fn set_loop_enabled(&mut self, enabled: bool) {
-        self.transport(|session| session.set_loop_enabled(enabled));
+        let (host, id) = self.parts_mut();
+        host.set_loop_enabled(id, enabled)
+            .expect("live editor transport");
     }
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
-        self.transport(|session| session.set_loop_range(range));
+        let (host, id) = self.parts_mut();
+        host.set_loop_range(id, range)
+            .expect("live editor transport");
     }
 
     /// Restore this pane's remembered loop or initialize it from the toolbar
@@ -1000,11 +999,7 @@ impl TimelineEditor<'_> {
     /// `PlayheadFollowMode`) without stepping playback clocks.
     pub fn advance_view(&mut self, dt_secs: f64) -> PlanResult<InputOutcome> {
         let (host, id) = self.parts_mut();
-        host.reconcile_external_doc_edit()?;
-        let (doc, pane) = host.prepare_input(id)?;
-        let out = pane.session_mut().advance_view(doc, dt_secs)?;
-        host.mirror_shared_playback(id);
-        Ok(out)
+        host.advance_view(id, dt_secs)
     }
 
     pub fn edit_policy(&self) -> EditPolicy {
@@ -2011,6 +2006,7 @@ mod tests {
         let mut incoming = host.doc().clone();
         let external = lease(&mut incoming, track);
         host.cancel_gesture(a).unwrap();
+        assert!(host.pending_transaction().is_none());
         let old = host.stamp();
         let stale = EditDelta::new(host.doc(), Vec::new());
         host.set_edit_policy(b, EditPolicy::ReadOnly).unwrap();
@@ -2024,6 +2020,7 @@ mod tests {
         transport.play();
         host.set_playback(transport);
         host.reload_doc(incoming).unwrap();
+        assert!(host.pending_transaction().is_none());
         assert_eq!(host.stamp().doc_id, old.doc_id);
         assert_eq!(host.stamp().history_head, old.history_head);
         assert_ne!(host.stamp().instance_id, old.instance_id);
@@ -2049,14 +2046,9 @@ mod tests {
         assert!(host.doc().validate_lease(active).is_err());
         assert!(matches!(
             host.apply_input_outcome(a, &mut proposal),
-            Err(CoreError::InstanceMismatch { .. })
+            Err(CoreError::EditRejected("gesture lease mismatch"))
         ));
-        assert!(
-            host.pending_transaction()
-                .unwrap()
-                .preview_stamp()
-                .is_some()
-        );
+        assert!(host.pending_transaction().is_none());
         assert!(matches!(
             host.apply_edit(&stale, "stale"),
             Err(CoreError::InstanceMismatch { .. })

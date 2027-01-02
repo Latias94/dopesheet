@@ -50,6 +50,9 @@ impl MultiViewHost {
         candidate.ruler_mode = candidate
             .ruler_mode
             .resolve_for_timebase(self.doc.timebase());
+        candidate.secondary_ruler_mode = candidate
+            .secondary_ruler_mode
+            .map(|mode| mode.resolve_for_timebase(self.doc.timebase()));
         session.viewport = candidate;
         if let Err(error) = session.reconcile_viewport(&self.doc) {
             session.viewport = before;
@@ -78,6 +81,16 @@ impl MultiViewHost {
     /// Resolve unsupported drop-frame requests using the document's frame rate.
     pub fn set_ruler_mode(&mut self, id: SessionId, mode: RulerMode) -> Result<bool> {
         self.mutate_viewport(id, |viewport| viewport.ruler_mode = mode)
+    }
+
+    /// Sets or clears the optional secondary ruler band on pane `id`, resolving unsupported
+    /// drop-frame requests against the document's frame rate.
+    pub fn set_secondary_ruler_mode(
+        &mut self,
+        id: SessionId,
+        mode: Option<RulerMode>,
+    ) -> Result<bool> {
+        self.mutate_viewport(id, |viewport| viewport.secondary_ruler_mode = mode)
     }
 
     pub fn set_retime_cage_enabled(&mut self, id: SessionId, enabled: bool) -> Result<bool> {
@@ -181,7 +194,9 @@ impl MultiViewHost {
     pub fn toggle_pin_curve(&mut self, id: SessionId, track: TrackId) -> Result<bool> {
         let (doc, pane) = self.sync_pane(id)?;
         let pinned = pane.session.toggle_pin_curve(track);
-        pane.session.reconcile_viewport(doc)?;
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
         self.sync_links(id)?;
         Ok(pinned)
     }
@@ -189,7 +204,9 @@ impl MultiViewHost {
     pub fn clear_pinned_curves(&mut self, id: SessionId) -> Result<()> {
         let (doc, pane) = self.sync_pane(id)?;
         pane.session.clear_pinned_curves();
-        pane.session.reconcile_viewport(doc)?;
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
         self.sync_links(id)?;
         Ok(())
     }
@@ -201,8 +218,87 @@ impl MultiViewHost {
     ) -> Result<()> {
         let (doc, pane) = self.sync_pane(id)?;
         pane.session.set_curve_isolation(mode);
-        pane.session.reconcile_viewport(doc)?;
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
         self.sync_links(id)?;
+        Ok(())
+    }
+
+    /// Toggles sticky top-row pinning for `track` on pane `id`, safely skipping viewport
+    /// reconciliation if the canvas is not yet initialized.
+    pub fn toggle_pin_row(&mut self, id: SessionId, track: TrackId) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let pinned = pane.session.toggle_pin_row(track);
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
+        self.sync_links(id)?;
+        Ok(pinned)
+    }
+
+    /// Replaces pane `id`'s sticky top-row pin list (deduplicating in order).
+    pub fn set_pinned_rows(&mut self, id: SessionId, tracks: &[TrackId]) -> Result<()> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.set_pinned_rows(tracks);
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
+        self.sync_links(id)?;
+        Ok(())
+    }
+
+    /// Clears all sticky top-row pins on pane `id`.
+    pub fn clear_pinned_rows(&mut self, id: SessionId) -> Result<()> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.clear_pinned_rows();
+        if pane.session.viewport.validate_for_projection().is_ok() {
+            pane.session.reconcile_viewport(doc)?;
+        }
+        self.sync_links(id)?;
+        Ok(())
+    }
+
+    /// Returns `true` when `track` is pinned in pane `id`'s sticky top-row band.
+    pub fn is_row_pinned(&self, id: SessionId, track: TrackId) -> Result<bool> {
+        Ok(self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .is_row_pinned(track))
+    }
+
+    /// Returns pane `id`'s current Auto-Key mode.
+    pub fn auto_key_mode(&self, id: SessionId) -> Result<crate::AutoKeyMode> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.auto_key_mode)
+    }
+
+    /// Updates pane `id`'s Auto-Key mode.
+    pub fn set_auto_key_mode(&mut self, id: SessionId, mode: crate::AutoKeyMode) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .auto_key_mode = mode;
+        Ok(())
+    }
+
+    /// Returns pane `id`'s current Retime Cage pivot mode.
+    pub fn retime_pivot_mode(&self, id: SessionId) -> Result<crate::RetimePivotMode> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.retime_pivot_mode)
+    }
+
+    /// Updates pane `id`'s Retime Cage pivot mode.
+    pub fn set_retime_pivot_mode(
+        &mut self,
+        id: SessionId,
+        mode: crate::RetimePivotMode,
+    ) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .retime_pivot_mode = mode;
         Ok(())
     }
 

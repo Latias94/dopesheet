@@ -237,14 +237,15 @@ impl MultiViewHost {
         let result: PlanResult<()> = (|| {
             for &id in &ids {
                 let allow_follow = !pushed_tw.contains(&id);
-                let outcome = {
+                let step = {
                     let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
                     pane.session
-                        .advance_view_for_host(&mut self.doc, dt_secs, allow_follow)?
+                        .advance_view_for_host(&mut self.doc, dt_secs, allow_follow)
                 };
                 if self.expected_preview != self.doc.active_preview_stamp() {
                     self.observe_preview();
                 }
+                let outcome = step?;
                 if let Some(interval) = outcome.playback_interval {
                     // Always mirror synthetic Scrub seeks (even same-tick) so TransportRevisions::seek stays in sync.
                     self.mirror_shared_playback(id);
@@ -310,6 +311,39 @@ impl MultiViewHost {
         let result = self.advance_frame_into(dt_secs, &mut intervals);
         self.interval_scratch = intervals;
         result
+    }
+
+    /// Advances only clockless wall-clock UI view motion (`EdgeAutoPan`, `ViewportAnimator`,
+    /// `PlayheadFollowMode`) on pane `id` without stepping playback clocks, observing any
+    /// preview lease updates and synchronizing linked peer panes atomically.
+    pub fn advance_view(
+        &mut self,
+        id: SessionId,
+        dt_secs: f64,
+    ) -> PlanResult<crate::interaction::InputOutcome> {
+        if !dt_secs.is_finite() || dt_secs < 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("advance_view dt_secs").into());
+        }
+        self.reconcile_external_doc_edit()?;
+        let (doc, pane) = self.prepare_input(id)?;
+        let result = pane.session_mut().advance_view(doc, dt_secs);
+        self.observe_preview();
+        let out = result?;
+        self.mirror_shared_playback(id);
+        if let Some(interval) = out.playback_interval
+            && let Some(pane) = self.panes.get_mut(&id)
+        {
+            pane.last_interval = Some(interval);
+        }
+        if out.changes.viewport_changed
+            || out.changes.selection_changed
+            || out.changes.visibility_changed
+            || out.changes.playhead_changed
+            || out.playback_interval.is_some()
+        {
+            self.sync_links(id)?;
+        }
+        Ok(out)
     }
     fn step_clocks(
         &mut self,
