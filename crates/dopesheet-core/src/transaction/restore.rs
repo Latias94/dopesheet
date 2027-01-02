@@ -94,13 +94,21 @@ impl StatePatch {
         }
     }
 
-    pub fn from_staged(mut doc: TimelineDoc, changes: Changes, owned: &BTreeSet<TrackId>) -> Self {
+    pub fn from_staged(
+        mut doc: TimelineDoc,
+        changes: Changes,
+        owned: &BTreeSet<TrackId>,
+        dirty: &BTreeSet<TrackId>,
+    ) -> Self {
         let tracks = if changes.track_arena {
             Tracks::Arena((doc.tracks, doc.vacancies.tracks), owned.clone())
         } else {
+            // Only snapshot tracks that were both cloned into staging and actually mutated.
+            // Read-only dependencies (e.g. clip warp curves read during media validation)
+            // must not bloat Undo records or roll back monotonic TrackEntry revisions.
             Tracks::Entries(
                 owned
-                    .iter()
+                    .intersection(dirty)
                     .filter_map(|&id| doc.tracks.remove(id).map(|entry| (id, entry)))
                     .collect(),
             )
@@ -153,7 +161,9 @@ impl StatePatch {
                     let current = doc.tracks.get_mut(*id).expect("validated restore track");
                     let old_solo = current.properties.flags.contains(TrackFlags::SOLO);
                     let new_solo = entry.properties.flags.contains(TrackFlags::SOLO);
+                    let prev_revision = current.revision;
                     mem::swap(entry, current);
+                    current.revision = prev_revision;
                     sync_track_key_high_water(current, entry);
                     match (old_solo, new_solo) {
                         (false, true) => doc.solo_track_count += 1,

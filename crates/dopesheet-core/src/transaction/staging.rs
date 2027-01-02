@@ -1301,7 +1301,7 @@ impl<'a> Staging<'a> {
             return Ok(None);
         }
         Ok(Some((
-            StatePatch::from_staged(self.doc, self.changes, &self.owned),
+            StatePatch::from_staged(self.doc, self.changes, &self.owned, &self.dirty),
             self.dirty,
         )))
     }

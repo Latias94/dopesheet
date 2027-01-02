@@ -97,6 +97,7 @@ impl TimelineSession {
             extremum_lock,
             track_extremum_locks,
             pinned_curves: &self.pinned_curves,
+            pinned_rows: &self.pinned_rows,
             curve_isolation: self.curve_isolation,
             ghost_curves: if self.ghost_curves_visible {
                 &self.ghost_curves

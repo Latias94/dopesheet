@@ -1039,3 +1039,35 @@ fn dsbin_v2_tags_5_6_7_round_trip_and_strict_v1_rejection() {
         );
     }
 }
+
+#[test]
+fn dsbin_v2_roundtrips_50_crossfade_transitions_with_empty_trailing_arenas() {
+    let mut doc = TimelineDoc::new(DocId(92));
+    let track = doc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    // 51 overlapping clips produce 50 crossfade transitions with empty trailing arenas,
+    // exercising exact 32-byte v2 transition wire sizing in `read_arena`.
+    for i in 0..51_i64 {
+        let clip = Clip::new(
+            TickRange::try_new(Tick(i * 50), Tick(75)).unwrap(),
+            Tick::ZERO,
+            FrameRate::FPS_24,
+            PayloadId(i as u64 + 1),
+        )
+        .unwrap();
+        doc.add_clip(track, clip).unwrap();
+    }
+    assert_eq!(doc.clip_track(track).unwrap().clips().len(), 51);
+
+    let bytes = encode_doc(&doc).unwrap();
+    let decoded = decode_doc(&bytes).unwrap();
+    assert_eq!(decoded.clip_track(track).unwrap().clips().len(), 51);
+    let clips = decoded.clip_track(track).unwrap().clips();
+    for pair in clips.windows(2) {
+        assert!(decoded.crossfade(track, pair[0], pair[1]).is_some());
+    }
+}

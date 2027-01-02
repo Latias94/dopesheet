@@ -166,6 +166,7 @@ pub(super) fn project_rows(
                     locked: flags.contains(TrackFlags::LOCKED),
                     has_modifiers,
                     curve_pinned,
+                    row_pinned: false,
                     ruler_pinned,
                     name_match,
                     channel_role,

@@ -383,6 +383,10 @@ pub struct Viewport2D {
     #[cfg_attr(feature = "serde", serde(default))]
     pub quat_graph_mode: QuatGraphMode,
     pub ruler_mode: RulerMode,
+    /// Optional secondary ruler band rendered beneath the primary ruler (e.g. Seconds/SMPTE
+    /// alongside Musical beats). `None` keeps zero height and zero allocation overhead.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub secondary_ruler_mode: Option<RulerMode>,
     pub layout: RowLayoutConfig,
 }
 
@@ -400,6 +404,7 @@ impl Default for Viewport2D {
             extrapolation_visibility: ExtrapolationVisibility::default(),
             quat_graph_mode: QuatGraphMode::default(),
             ruler_mode: RulerMode::Seconds,
+            secondary_ruler_mode: None,
             layout: RowLayoutConfig::default(),
         }
     }
@@ -414,7 +419,30 @@ impl Viewport2D {
 
     pub fn validated_for_doc(mut self, doc: &TimelineDoc) -> Result<Self> {
         self.ruler_mode = self.ruler_mode.resolve_for_timebase(doc.timebase());
+        self.secondary_ruler_mode = self
+            .secondary_ruler_mode
+            .map(|mode| mode.resolve_for_timebase(doc.timebase()));
         self.validate_deserialized()
+    }
+
+    /// Logical height of the optional secondary ruler strip when `secondary_ruler_mode` is `Some`.
+    pub const SECONDARY_RULER_HEIGHT_PX: f32 = 18.0;
+
+    /// Height in logical pixels occupied by the optional secondary ruler strip (`0.0` when disabled).
+    #[inline]
+    pub const fn secondary_ruler_height_px(&self) -> f32 {
+        if self.secondary_ruler_mode.is_some() {
+            Self::SECONDARY_RULER_HEIGHT_PX
+        } else {
+            0.0
+        }
+    }
+
+    /// Total ruler height including the optional secondary ruler strip (`layout.ruler_height_px`
+    /// unchanged when `secondary_ruler_mode` is `None`).
+    #[inline]
+    pub fn effective_ruler_height_px(&self) -> f32 {
+        self.layout.ruler_height_px + self.secondary_ruler_height_px()
     }
 
     /// Minimum valid `ViewMode::Split::split_ratio` preventing degenerate zero-height panes.
@@ -795,10 +823,11 @@ impl Viewport2D {
             || (next_span - prev_span).abs() > 8.0 * f64::EPSILON * endpoint_scale
     }
 
-    /// Computes vertical pixel extents inside the canvas below the ruler.
+    /// Computes vertical pixel extents inside the canvas below the ruler (including any
+    /// enabled secondary ruler strip).
     #[inline]
     pub fn pane_y_ranges(&self) -> PaneYRanges {
-        let top = self.layout.ruler_height_px;
+        let top = self.effective_ruler_height_px();
         let bottom = self.canvas_px.1.max(top);
         match self.mode {
             ViewMode::DopeSheet => PaneYRanges {
@@ -1006,6 +1035,8 @@ pub struct ViewOverlayInput<'a> {
     pub track_filter_selection: Option<&'a SelectionSet>,
     /// Pane-local pinned curve tracks (bypass `selected_only` and govern [`CurveIsolationMode`]).
     pub pinned_curves: &'a [TrackId],
+    /// Pane-local sticky top tracks frozen above the scrollable DopeSheet/Outliner body.
+    pub pinned_rows: &'a [TrackId],
     pub curve_isolation: CurveIsolationMode,
     pub selected_tracks: &'a [TrackId],
     pub selected_keys: &'a [(TrackId, KeyId)],

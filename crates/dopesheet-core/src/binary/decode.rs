@@ -147,7 +147,7 @@ fn read_core<'a>(mut r: Reader<'a>, sections: Option<Sections<'a>>) -> Result<Ti
     let tracks = read_arena(&mut r, ArenaKind::Tracks, read_track)?;
     let root_tracks = read_slot_vec(&mut r, limits.max_tracks)?;
     let clips = read_arena(&mut r, ArenaKind::Clips, |r| read_clip(r, legacy))?;
-    let transitions = read_arena(&mut r, ArenaKind::Transitions, |r| {
+    let transitions = read_arena(&mut r, ArenaKind::Transitions { legacy }, |r| {
         read_transition(r, legacy)
     })?;
     let markers = read_arena(&mut r, ArenaKind::Markers, read_marker)?;
@@ -466,7 +466,7 @@ fn read_discrete_meta_section(
 enum ArenaKind {
     Tracks,
     Clips,
-    Transitions,
+    Transitions { legacy: bool },
     Markers,
     LinkGroups,
     ChannelGroups,
@@ -782,7 +782,7 @@ fn read_arena<K: SlotKey, T>(
     let (max_slots, min_item_wire) = match kind {
         ArenaKind::Tracks => (r.limits.max_tracks, 24),
         ArenaKind::Clips => (r.limits.max_total_clips, 64),
-        ArenaKind::Transitions => (r.limits.max_total_clips, 33),
+        ArenaKind::Transitions { legacy } => (r.limits.max_total_clips, 32 + usize::from(legacy)),
         ArenaKind::Markers => (r.limits.max_total_markers, 40),
         ArenaKind::LinkGroups => (r.limits.max_total_clips, 4),
         ArenaKind::ChannelGroups => (r.limits.max_tracks, 17),
@@ -799,7 +799,7 @@ fn read_arena<K: SlotKey, T>(
     // Clip and transition DTOs expand into larger canonical envelopes before restore.
     let canonical_size = match kind {
         ArenaKind::Clips => size_of::<crate::model::Clip>(),
-        ArenaKind::Transitions => size_of::<crate::model::CrossfadeEdge>(),
+        ArenaKind::Transitions { .. } => size_of::<crate::model::CrossfadeEdge>(),
         _ => size_of::<T>(),
     };
     let restore_overhead = size_of::<Option<(K, Option<T>)>>()

@@ -297,6 +297,15 @@ pub enum DragFeedbackKind {
         start: Tick,
         end: Tick,
     },
+    WorkRange {
+        start: Tick,
+        end: Tick,
+    },
+    TimeExtend {
+        pivot: Tick,
+        side: TimeExtendSide,
+        delta: Tick,
+    },
 }
 
 /// Transition requested of the host's pointer capture for this event.
@@ -545,6 +554,8 @@ pub enum GestureKind {
     Ripple,
     ClipFade,
     LoopRange,
+    WorkRange,
+    TimeExtend,
 }
 
 /// Active direct-manipulation tool mode for timeline editing.
@@ -571,6 +582,47 @@ pub enum RetimePivotMode {
     OppositeEdge,
     SelectionCenter,
     Playhead,
+    Custom(Tick),
+}
+
+/// Recording policy used by [`crate::interaction::plan_auto_key`] and session Auto-Key toggles.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AutoKeyMode {
+    /// Auto-Key disabled; host property changes do not generate key deltas.
+    #[default]
+    Off,
+    /// Only update tracks that already have a key at the target tick.
+    ReplaceOnly,
+    /// Update existing keys at the target tick or insert new keys when values differ.
+    InsertOrReplace,
+}
+
+/// Chooses which side of a pivot participates in a [`TimeExtend`] translation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TimeExtendSide {
+    /// Shift keys strictly before `pivot` (`key.tick < pivot`).
+    Left,
+    /// Shift keys strictly after `pivot` (`key.tick > pivot`).
+    Right,
+}
+
+/// Signed keyframe time-extend specification relative to a stationary `pivot` tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimeExtend {
+    pub pivot: Tick,
+    pub side: TimeExtendSide,
+    pub delta: Tick,
+}
+
+impl TimeExtend {
+    #[inline]
+    pub const fn new(pivot: Tick, side: TimeExtendSide, delta: Tick) -> Self {
+        Self { pivot, side, delta }
+    }
 }
 
 use super::snap::{SnapConfig, SnapPolicy};

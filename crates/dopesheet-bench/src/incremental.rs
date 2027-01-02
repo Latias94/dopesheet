@@ -1074,7 +1074,10 @@ mod tests {
                         | HoverTarget::ClipWarpKey { .. } => {
                             assert!(hi.clip.is_some());
                         }
-                        HoverTarget::LoopRangeEdge { .. } | HoverTarget::LoopRangeBody => {}
+                        HoverTarget::LoopRangeEdge { .. }
+                        | HoverTarget::LoopRangeBody
+                        | HoverTarget::WorkRangeEdge { .. }
+                        | HoverTarget::WorkRangeBody => {}
                         HoverTarget::Marker { .. } | HoverTarget::MarkerEdge { .. } => {
                             assert!(hi.marker.is_some());
                         }

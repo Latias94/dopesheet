@@ -151,6 +151,10 @@ pub enum HitTarget {
         edge: LoopEdge,
     },
     LoopRangeBody,
+    WorkRangeEdge {
+        edge: LoopEdge,
+    },
+    WorkRangeBody,
     MarkerEdge {
         track: TrackId,
         marker: MarkerId,

@@ -88,17 +88,67 @@ pub fn evaluate_quat_at_view(
         return Ok(value);
     }
     let index = find_span(times, time, time, binding, cursor);
+    Ok(sample_quat_span(track, index, time))
+}
+
+#[inline]
+fn sample_quat_span(track: &QuatTrack, index: usize, time: TickReal) -> [f64; 4] {
     if track.interps()[index] == QuatInterp::CubicHermite {
+        let times = track.times();
+        let quats = track.quats();
         let next = index + 1;
-        return Ok(eval_quat_hermite_span(
+        return eval_quat_hermite_span(
             (times[index], quats[index]),
             track.out_tangents()[index],
             (times[next], quats[next]),
             track.in_tangents()[next],
             time,
-        ));
+        );
     }
-    Ok(prepare_track_edge(track, index).sample(time))
+    prepare_track_edge(track, index).sample(time)
+}
+
+#[cfg(feature = "edit")]
+#[inline]
+fn sample_quat_track_direct(track: &QuatTrack, time: TickReal, floor: Tick) -> [f64; 4] {
+    let times = track.times();
+    let quats = track.quats();
+    match times {
+        [] => IDENTITY_QUAT,
+        [_] => quats[0],
+        [first, ..] if floor < *first => quats[0],
+        [.., last] if floor >= *last => quats[times.len() - 1],
+        _ => {
+            let mut seg_idx = EvalCursor::NO_SPAN;
+            let index = find_span_cached(times, floor, &mut seg_idx);
+            sample_quat_span(track, index, time)
+        }
+    }
+}
+
+#[inline]
+fn sample_quat_source(
+    doc: &TimelineDoc,
+    track: TrackId,
+    span: &mut CachedQuatSpan,
+    time: TickReal,
+    floor: Tick,
+    view: super::EvalReadView,
+) -> [f64; 4] {
+    #[cfg(feature = "edit")]
+    if matches!(view, super::EvalReadView::Preview(_)) {
+        // Preview samples never enter the committed span cache.
+        let (_, committed) = quat_entry(doc, track).expect("validated compiled quaternion track");
+        let resolved = doc
+            .resolve_quat_track(track, crate::ReadView::ActivePreview)
+            .expect("validated compiled quaternion track");
+        if !core::ptr::eq(resolved, committed) {
+            return sample_quat_track_direct(resolved, time, floor);
+        }
+    }
+    #[cfg(not(feature = "edit"))]
+    let _ = view;
+    span.sample(doc, track, time, floor)
 }
 
 fn quat_entry(doc: &TimelineDoc, track: TrackId) -> Result<(&TrackEntry, &QuatTrack)> {
@@ -270,8 +320,9 @@ struct QuatWrite {
     solo: bool,
 }
 
-/// Immutable quaternion topology. A preview stamp is validated even though
-/// scalar preview leases contain no quaternion edits.
+/// Immutable quaternion topology shared across concurrent readers.
+/// Committed samples use per-reader span caches; active preview tracks are
+/// resolved directly from the preview lease without polluting committed caches.
 #[derive(Clone, Debug)]
 pub struct CompiledQuatPlan {
     meta: Option<PlanMeta>,
@@ -408,7 +459,8 @@ impl CompiledQuatPlan {
         let tracks = self.tracks.iter().zip(&mut scratch.quat_spans);
         if self.layout == WriteLayout::Direct && params.weights.is_none() && !params.sequence_solo {
             for ((&track, span), write) in tracks.zip(&self.writes) {
-                out[write.slot] = span.sample(doc, track, params.time, floor);
+                out[write.slot] =
+                    sample_quat_source(doc, track, span, params.time, floor, params.view);
             }
             return Ok(());
         }
@@ -418,7 +470,7 @@ impl CompiledQuatPlan {
             scratch.solo |= write.solo && weight != 0.0;
         }
         for ((&track, span), value) in tracks.zip(&mut scratch.rotations) {
-            *value = span.sample(doc, track, params.time, floor);
+            *value = sample_quat_source(doc, track, span, params.time, floor, params.view);
         }
         for write in &self.writes {
             let weight = scratch.weights[write.request];

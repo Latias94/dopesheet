@@ -290,6 +290,8 @@ pub struct VisibleTrackRow {
     pub has_modifiers: bool,
     /// True when this track is pinned in the pane-local Graph Editor curve pin list.
     pub curve_pinned: bool,
+    /// True when this row is frozen in the pane-local sticky top region above the scroll body.
+    pub row_pinned: bool,
     /// True when this marker track carries [`crate::model::TrackFlags::RULER_PINNED`].
     pub ruler_pinned: bool,
     /// UTF-8 byte range `(start, end)` of the active `TrackFilter::name_query` match in the name.
@@ -410,6 +412,10 @@ pub enum HoverTarget {
         is_end: bool,
     },
     LoopRangeBody,
+    WorkRangeEdge {
+        is_end: bool,
+    },
+    WorkRangeBody,
     Marker {
         track_id: TrackId,
         marker_id: MarkerId,
@@ -1340,6 +1346,11 @@ pub struct TimelineViewSnapshot {
     /// Retained UTF-8 inline text pool storing discrete span & ruler-pinned marker labels.
     pub text_pool: super::SnapshotTextPool,
     pub ruler_ticks: Vec<RulerTick>,
+    /// Optional secondary ruler ticks (`Viewport2D::secondary_ruler_mode`); empty when disabled.
+    pub secondary_ruler_ticks: Vec<RulerTick>,
+    /// Total height in logical pixels reserved at the top of the DopeSheet/Outliner for sticky
+    /// `row_pinned` tracks (`0.0` when no rows are pinned).
+    pub pinned_rows_height_px: f32,
     pub visible_rows: Vec<VisibleTrackRow>,
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
     pub summary_keys: Vec<SummaryKeyMarker>,
@@ -3143,7 +3154,10 @@ fn resolve_hovered_indices(
                 }
             }
         }
-        HoverTarget::LoopRangeEdge { .. } | HoverTarget::LoopRangeBody => {}
+        HoverTarget::LoopRangeEdge { .. }
+        | HoverTarget::LoopRangeBody
+        | HoverTarget::WorkRangeEdge { .. }
+        | HoverTarget::WorkRangeBody => {}
         HoverTarget::Marker {
             track_id,
             marker_id,

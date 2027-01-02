@@ -989,3 +989,61 @@ fn wave1_audit_regressions_multi_payload_meta_set_curve_keys_and_dup_key_types()
     );
     assert_eq!(doc.curve_track(tc).unwrap().key(k0).unwrap().value, 0.0);
 }
+
+#[test]
+fn add_clip_with_warp_curve_does_not_snapshot_or_rollback_warp_revision() {
+    let mut doc = TimelineDoc::new(DocId(93));
+    let mut warp = CurveTrack::default();
+    for i in 0..2_000_i64 {
+        warp.insert_key(CurveKey::new(
+            Tick(i * 10),
+            (i * 10) as f64,
+            KeyTangent::default(),
+        ))
+        .unwrap();
+    }
+    let warp_track = doc.add_track(None, TrackKind::Curve(warp)).unwrap();
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let warp_rev_before = doc.track(warp_track).unwrap().revision();
+
+    let mut history = HistoryStack::default();
+    history.reset_to_document(&doc);
+
+    let mut clip = crate::model::Clip::new(
+        TickRange::try_new(Tick(0), Tick(1000)).unwrap(),
+        Tick::ZERO,
+        crate::FrameRate::FPS_24,
+        crate::id::PayloadId(1),
+    )
+    .unwrap();
+    clip.time_warp = crate::model::ClipTimeWarp::Curve(crate::id::ScalarCurveRef(warp_track));
+    let applied = doc
+        .apply_owned(EditDelta::new(
+            &doc,
+            vec![EditOp::AddClip {
+                track: clip_track,
+                clip,
+            }],
+        ))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    // Adding a clip that only reads the warp curve must not touch the warp track revision
+    // or embed the 2k-key warp curve inside the undo record.
+    assert_eq!(doc.track(warp_track).unwrap().revision(), warp_rev_before);
+    history.record(applied, "Add warped clip").unwrap();
+    assert!(
+        history.estimated_bytes() < 32 * 1024,
+        "undo record unexpectedly cloned read-only warp curve ({} B)",
+        history.estimated_bytes()
+    );
+
+    // Even when undoing the clip add, the untouched warp track revision must never decrease.
+    history.undo(&mut doc).unwrap().unwrap();
+    assert!(
+        doc.track(warp_track).unwrap().revision() >= warp_rev_before,
+        "warp track revision moved backwards on undo"
+    );
+}

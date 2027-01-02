@@ -920,3 +920,15 @@ fn muted_solo_ancestor_does_not_silence_other_batch_sources() {
         }
     }
 }
+
+#[test]
+fn ds_track_kind_matches_c_int32_abi() {
+    assert_eq!(
+        core::mem::size_of::<DsTrackKind>(),
+        core::mem::size_of::<i32>()
+    );
+    assert_eq!(
+        core::mem::align_of::<DsTrackKind>(),
+        core::mem::align_of::<i32>()
+    );
+}

@@ -103,6 +103,7 @@ impl TimelineSession {
                             Tick(i64::midpoint(min_tick.0, max_tick.0))
                         }
                         super::RetimePivotMode::Playhead => self.playback.playhead().floor_tick(),
+                        super::RetimePivotMode::Custom(tick) => tick,
                     }
                 };
                 RetimeCageBounds {

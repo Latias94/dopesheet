@@ -1595,6 +1595,13 @@ fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32;
             u32::from(is_end),
         ),
         HoverTarget::LoopRangeBody => (9, dopesheet::TrackId::from_raw(0, 0), [0, 0], 0),
+        HoverTarget::WorkRangeEdge { is_end } => (
+            13,
+            dopesheet::TrackId::from_raw(0, 0),
+            [0, 0],
+            u32::from(is_end),
+        ),
+        HoverTarget::WorkRangeBody => (14, dopesheet::TrackId::from_raw(0, 0), [0, 0], 0),
         HoverTarget::Marker {
             track_id,
             marker_id,

@@ -172,6 +172,7 @@ impl CurveDrag {
                             RetimePivotMode::SelectionCenter | RetimePivotMode::Playhead => {
                                 bounds.pivot_tick
                             }
+                            RetimePivotMode::Custom(tick) => tick,
                         },
                         factor: 1.0,
                     },
@@ -181,6 +182,7 @@ impl CurveDrag {
                             RetimePivotMode::SelectionCenter | RetimePivotMode::Playhead => {
                                 bounds.pivot_tick
                             }
+                            RetimePivotMode::Custom(tick) => tick,
                         },
                         factor: 1.0,
                     },

@@ -116,7 +116,7 @@ impl From<TrackId> for DsTrackId {
 }
 
 /// Stable C tags independent of the declaration order of the core variants.
-#[repr(C)]
+#[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DsTrackKind {
     Group = 0,
@@ -822,7 +822,12 @@ pub unsafe extern "C" fn ds_curve_batch_compile(
         // SAFETY: The caller keeps the checked document live and shared for the call.
         let doc = unsafe { &(*doc).0 };
         compiled.compile_with_policy(doc, &requests, slots, EvalPolicy::playback())?;
-        let scratch = vec![0.0; compiled.output_len()];
+        let out_len = compiled.output_len();
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(out_len)
+            .map_err(|_| Error::new(DS_STATUS_CAPACITY_EXCEEDED, "curve batch output scratch"))?;
+        scratch.resize(out_len, 0.0);
         let batch = Box::new(DsCurveBatch { compiled, scratch });
         // SAFETY: The checked result slot is writable and disjoint from the inputs.
         unsafe { out_batch.write(Box::into_raw(batch)) };

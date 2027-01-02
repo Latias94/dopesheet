@@ -36,11 +36,11 @@ use super::geometry::{
 };
 use super::hit::{CageHandle, HitRadii, HitTarget, HitTest, LoopEdge};
 use super::input::{
-    CursorHint, InputOutcome, LeaseEvent, Modifiers, PlayheadFollowMode, PointerButton,
-    RepaintHint, TimelineInput, TimelineKey, WheelGranularity,
+    AutoKeyMode, EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, ShiftClickBehavior,
 };
 use super::input::{
-    EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, ShiftClickBehavior,
+    CursorHint, InputOutcome, LeaseEvent, Modifiers, PlayheadFollowMode, PointerButton,
+    RepaintHint, TimelineInput, TimelineKey, WheelGranularity,
 };
 use super::motion::ViewportAnimator;
 use super::playback::{PlayState, PlaybackController};
@@ -98,8 +98,12 @@ pub struct TimelineSession {
     pub track_filter: Tracked<TrackFilter>,
     /// Pane-local pinned curve tracks that remain visible in the Graph Editor regardless of selection.
     pub pinned_curves: Tracked<Vec<TrackId>>,
+    /// Pane-local sticky top rows frozen at the top of the DopeSheet and Outliner.
+    pub pinned_rows: Tracked<Vec<TrackId>>,
     /// Graph Editor curve focus/isolation mode for this pane.
     pub curve_isolation: CurveIsolationMode,
+    /// Pane-local Auto-Key recording policy consulted by host property-change hooks.
+    pub auto_key_mode: AutoKeyMode,
     ghost_curves: Tracked<Vec<GhostCurveSnapshot>>,
     /// Toggle visibility of captured session ghost reference curves without clearing them.
     pub ghost_curves_visible: bool,
@@ -483,6 +487,54 @@ impl TimelineSession {
         });
     }
 
+    /// Toggles pane-local sticky top-row pinning for `track` in DopeSheet/Outliner views.
+    pub fn toggle_pin_row(&mut self, track: TrackId) -> bool {
+        let mut now_pinned = false;
+        self.pinned_rows.update(|list| {
+            if let Some(pos) = list.iter().position(|&id| id == track) {
+                list.remove(pos);
+                now_pinned = false;
+            } else {
+                list.push(track);
+                now_pinned = true;
+            }
+            true
+        });
+        now_pinned
+    }
+
+    /// Returns `true` when `track` is pinned in this pane's sticky top-row band.
+    #[inline]
+    pub fn is_row_pinned(&self, track: TrackId) -> bool {
+        self.pinned_rows.contains(&track)
+    }
+
+    /// Replaces this pane's sticky top-row pin list (deduplicating in order).
+    pub fn set_pinned_rows(&mut self, tracks: &[TrackId]) {
+        self.pinned_rows.update(|list| {
+            let mut next = Vec::with_capacity(tracks.len());
+            for &id in tracks {
+                if !next.contains(&id) {
+                    next.push(id);
+                }
+            }
+            if *list == next {
+                return false;
+            }
+            *list = next;
+            true
+        });
+    }
+
+    /// Clears all pane-local sticky top-row pins.
+    pub fn clear_pinned_rows(&mut self) {
+        self.pinned_rows.update(|list| {
+            let had = !list.is_empty();
+            list.clear();
+            had
+        });
+    }
+
     /// Updates this pane's Graph Editor curve isolation mode.
     pub fn set_curve_isolation(&mut self, mode: CurveIsolationMode) {
         self.curve_isolation = mode;
@@ -519,7 +571,9 @@ impl TimelineSession {
             collapsed_tracks: Tracked::default(),
             track_filter: Tracked::default(),
             pinned_curves: Tracked::default(),
+            pinned_rows: Tracked::default(),
             curve_isolation: CurveIsolationMode::default(),
+            auto_key_mode: AutoKeyMode::default(),
             ghost_curves: Tracked::default(),
             ghost_curves_visible: true,
             context_range: None,
@@ -1127,10 +1181,12 @@ fn hint(target: HitTarget) -> CursorHint {
         HitTarget::ClipEdge { .. }
         | HitTarget::ClipFadeHandle { .. }
         | HitTarget::MarkerEdge { .. }
-        | HitTarget::LoopRangeEdge { .. } => CursorHint::ResizeEw,
+        | HitTarget::LoopRangeEdge { .. }
+        | HitTarget::WorkRangeEdge { .. } => CursorHint::ResizeEw,
         HitTarget::RetimeCageHandle(handle) => cage_cursor(handle),
         HitTarget::Playhead
         | HitTarget::LoopRangeBody
+        | HitTarget::WorkRangeBody
         | HitTarget::Key { .. }
         | HitTarget::SummaryKey { .. }
         | HitTarget::TangentHandle { .. }

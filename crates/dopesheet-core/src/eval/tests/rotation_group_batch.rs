@@ -390,3 +390,100 @@ fn warm_compile_switches_layouts_and_evaluates_without_allocating() {
         assert_eq!(evaluate.count_total, 0);
     }
 }
+
+#[cfg(feature = "edit")]
+#[test]
+fn compiled_quat_plan_respects_active_preview_without_polluting_committed_cache() {
+    use crate::SessionId;
+    use crate::eval::EvalReadView;
+    use crate::model::preview::{KeyCollisionPolicy, LocalEditIntent};
+
+    let mut doc = TimelineDoc::new(DocId(411));
+    let track = add_track(
+        &mut doc,
+        None,
+        &[(Tick(0), IDENTITY_QUAT), (Tick(100), X)],
+        QuatInterp::Slerp,
+    );
+    let key1 = doc
+        .resolve_quat_track(track, crate::ReadView::Committed)
+        .unwrap()
+        .dense_to_key()[1];
+
+    let plan = CompiledQuatPlan::compile(&doc, &[request(track, 0)]).unwrap();
+    let mut scratch = PlaybackScratch::new();
+    scratch.prepare(&plan.requirements()).unwrap();
+
+    let assert_quat_close = |a: [f64; 4], b: [f64; 4]| {
+        assert!(
+            quat_dot(a, b).abs() > 1.0 - 1e-12,
+            "quaternions diverged: a={a:?}, b={b:?}"
+        );
+    };
+
+    // Warm committed span cache.
+    let mut committed_out = [IDENTITY_QUAT];
+    plan.evaluate(
+        &doc,
+        PlaybackParams::new(Tick(50).into()),
+        &mut scratch,
+        &mut committed_out,
+    )
+    .unwrap();
+    let expected_committed = evaluate_quat_at(&doc, track, Tick(50).into(), None).unwrap();
+    assert_quat_close(committed_out[0], expected_committed);
+
+    // Begin a live quaternion preview lease shifting key1 from Tick(100) to Tick(60).
+    let lease = doc
+        .begin_multi_key_lease(
+            SessionId(1),
+            &[],
+            &[(track, alloc::vec![key1])],
+            &[],
+            KeyCollisionPolicy::default(),
+            LocalEditIntent::default(),
+        )
+        .unwrap();
+    doc.update_multi_key_lease(lease, |_, k| Ok(k.begin), |_, _, _| Ok(Tick(60)))
+        .unwrap();
+    let (active_lease, preview_seq) = doc.active_preview_stamp().unwrap();
+    assert_eq!(active_lease, lease);
+    let preview_stamp = crate::PreviewStamp {
+        lease: active_lease,
+        preview_seq,
+    };
+
+    // Plan must evaluate preview rotation matching evaluate_quat_at_view(ActivePreview).
+    let mut preview_out = [IDENTITY_QUAT];
+    plan.evaluate(
+        &doc,
+        PlaybackParams::new(Tick(50).into()).with_view(EvalReadView::Preview(preview_stamp)),
+        &mut scratch,
+        &mut preview_out,
+    )
+    .unwrap();
+    let expected_preview = evaluate_quat_at_view(
+        &doc,
+        track,
+        Tick(50).into(),
+        crate::ReadView::ActivePreview,
+        None,
+    )
+    .unwrap();
+    assert_quat_close(preview_out[0], expected_preview);
+    assert!(
+        (preview_out[0][0] - committed_out[0][0]).abs() > 0.1,
+        "preview sample should differ from committed rotation"
+    );
+
+    // Committed evaluation immediately afterward must still return committed rotation (no cache pollution).
+    let mut committed_after = [IDENTITY_QUAT];
+    plan.evaluate(
+        &doc,
+        PlaybackParams::new(Tick(50).into()),
+        &mut scratch,
+        &mut committed_after,
+    )
+    .unwrap();
+    assert_quat_close(committed_after[0], expected_committed);
+}
