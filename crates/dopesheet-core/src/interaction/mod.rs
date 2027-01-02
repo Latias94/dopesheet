@@ -16,6 +16,7 @@ pub mod selection;
 pub mod session;
 pub mod snap;
 pub mod soft_select;
+pub mod subsequence;
 pub mod visibility;
 
 pub use crate::view::ViewRevisions;
@@ -46,6 +47,9 @@ pub use snap::{
     SnapScope, SnapTargetId, SnapTieBreak,
 };
 pub use soft_select::{FalloffCurve, SoftSelectionConfig, SoftSelectionScope};
+pub use subsequence::{
+    BreadcrumbItem, DEFAULT_MAX_NAV_DEPTH, SubSequenceFrame, SubSequenceNavStack,
+};
 pub use visibility::{TrackVisibilityScope, VisibilityQuery};
 
 #[cfg(test)]

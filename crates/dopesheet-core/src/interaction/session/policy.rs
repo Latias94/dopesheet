@@ -140,6 +140,8 @@ impl TimelineSession {
                 ClipAction::Move(_) => GestureKind::MoveClips,
                 ClipAction::Trim(..) => GestureKind::Trim,
                 ClipAction::Roll { .. } => GestureKind::Roll,
+                ClipAction::Slip(_) => GestureKind::Slip,
+                ClipAction::Slide(_) => GestureKind::Slide,
                 ClipAction::Ripple { .. } => GestureKind::Ripple,
             },
         })

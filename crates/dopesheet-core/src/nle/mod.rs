@@ -54,9 +54,22 @@ pub enum CrossfadeEditPolicy {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LinkEditPolicy {
+    #[default]
+    FollowLinks,
+    IgnoreLinks,
+}
+
+/// Alias for [`LinkEditPolicy`].
+pub type LinkPolicy = LinkEditPolicy;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NleEditOptions {
     pub fade_split: FadeSplitPolicy,
     pub crossfade_edit: CrossfadeEditPolicy,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub link_policy: LinkEditPolicy,
 }
 
 impl NleEditOptions {
@@ -64,6 +77,7 @@ impl NleEditOptions {
         Self {
             fade_split: FadeSplitPolicy::PreserveEnvelopePhase,
             crossfade_edit: CrossfadeEditPolicy::PreserveEnvelopePhase,
+            link_policy: LinkEditPolicy::FollowLinks,
         }
     }
 
@@ -71,6 +85,7 @@ impl NleEditOptions {
         Self {
             fade_split: FadeSplitPolicy::RefitToClipBounds,
             crossfade_edit: CrossfadeEditPolicy::RefitOverlap,
+            link_policy: LinkEditPolicy::FollowLinks,
         }
     }
 
@@ -78,7 +93,19 @@ impl NleEditOptions {
         Self {
             fade_split: FadeSplitPolicy::RejectInsideFade,
             crossfade_edit: CrossfadeEditPolicy::RejectInsideTransition,
+            link_policy: LinkEditPolicy::FollowLinks,
         }
+    }
+
+    #[must_use]
+    pub const fn with_link_policy(mut self, link_policy: LinkEditPolicy) -> Self {
+        self.link_policy = link_policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn ignore_links(self) -> Self {
+        self.with_link_policy(LinkEditPolicy::IgnoreLinks)
     }
 }
 
