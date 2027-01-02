@@ -4,7 +4,8 @@ use dear_imgui_rs::{
 };
 use dopesheet::eval::EvalInterval;
 use dopesheet::interaction::{
-    EditToolMode, InputChanges, InputOutcome, PlayheadFollowMode, RepaintHint, TimelineSession,
+    AutoKeyMode, EditToolMode, InputChanges, InputOutcome, PlayheadFollowMode, RepaintHint,
+    RetimePivotMode, TimelineSession,
 };
 use dopesheet::model::TimelineDoc;
 use dopesheet::nle::PlanResult;
@@ -18,7 +19,7 @@ use dopesheet::view::{
     CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, ViewMode, Viewport2D, YAxisMode,
 };
 use dopesheet::{
-    ClipId, DocumentStamp, DopesheetWorkspace, MultiViewHost, SequenceWorkspace, SessionId,
+    ClipId, DocId, DocumentStamp, DopesheetWorkspace, MultiViewHost, SequenceWorkspace, SessionId,
     TimelineEditor, TrackId,
 };
 
@@ -26,7 +27,10 @@ use crate::breadcrumb::BreadcrumbBar;
 use crate::context_menu::ContextMenuState;
 use crate::draw::{Canvas, PayloadLabel};
 use crate::input::{CanvasInput, advance_playback, advance_view_only};
-use crate::outliner::{OutlinerAction, filter_chip_bar, header_input, track_headers};
+use crate::outliner::{
+    OutlinerAction, filter_chip_bar, header_input, inline_rename_overlay, row_clip_band,
+    track_headers,
+};
 use crate::viewport_bars::{TIME_BAR_HEIGHT_PX, VALUE_BAR_WIDTH_PX, ViewportRangeBars};
 use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_readout};
 
@@ -151,6 +155,9 @@ impl TimelineWidgetOutput {
             self.playback_intervals.push(interval);
             self.playback_interval = outcome.playback_interval;
         }
+        if let Some((_, clip_id, _)) = outcome.activated_clip {
+            self.drill_into_clip = Some(clip_id);
+        }
     }
 }
 
@@ -160,6 +167,7 @@ pub struct TimelineWidget {
     input: CanvasInput,
     context_menu: ContextMenuState,
     outliner: OutlinerController,
+    flag_paint_stamp: Option<DocumentStamp>,
     inline_rename: InlineRenameState,
     rename_focus_pending: bool,
     rename_stamp: Option<DocumentStamp>,
@@ -171,6 +179,7 @@ pub struct TimelineWidget {
     resizing: Option<Divider>,
     configured_width: Option<f32>,
     filter_chips: FilterChipState,
+    last_sequence_doc: Option<DocId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,19 +226,25 @@ fn sash(ui: &Ui, id: &str, pos: [f32; 2], size: [f32; 2]) -> (bool, bool) {
 // Reconcile externally supplied modes before playback, readout or input validates the viewport.
 fn reconcile_modes(editor: &mut TimelineEditor<'_>) -> dopesheet::Result<bool> {
     let viewport = editor.session().viewport;
-    let ruler = viewport
-        .ruler_mode
-        .resolve_for_timebase(editor.doc().timebase());
+    let timebase = editor.doc().timebase();
+    let ruler = viewport.ruler_mode.resolve_for_timebase(timebase);
+    let secondary_ruler = viewport
+        .secondary_ruler_mode
+        .map(|mode| mode.resolve_for_timebase(timebase));
     let mut mode = viewport.mode;
     if let ViewMode::Split { split_ratio, .. } = &mut mode {
         *split_ratio = Viewport2D::clamp_split_ratio(*split_ratio);
     }
-    if mode == viewport.mode && ruler == viewport.ruler_mode {
+    if mode == viewport.mode
+        && ruler == viewport.ruler_mode
+        && secondary_ruler == viewport.secondary_ruler_mode
+    {
         return Ok(false);
     }
     editor.mutate_viewport(|view| {
         view.mode = mode;
         view.ruler_mode = ruler;
+        view.secondary_ruler_mode = secondary_ruler;
     })
 }
 
@@ -310,6 +325,17 @@ impl TimelineWidget {
         self.rename_stamp = None;
     }
 
+    fn clear_transient_state(&mut self) {
+        self.resizing = None;
+        self.context_menu.close();
+        self.cancel_inline_rename();
+        self.outliner.cancel_flag_paint();
+        self.flag_paint_stamp = None;
+        self.outliner.cancel_reparent_drag();
+        self.viewport_bars = ViewportRangeBars::new();
+        self.input.clear_transient();
+    }
+
     fn is_track_visible_in_header(ws: &TimelineEditor<'_>, track: TrackId) -> bool {
         let panes = ws.session().viewport.pane_y_ranges();
         let Some((top, bottom)) = panes.dopesheet.or(panes.graph) else {
@@ -318,9 +344,11 @@ impl TimelineWidget {
         if top >= bottom {
             return false;
         }
-        ws.header_rows().iter().any(|row| {
+        let pinned_h = ws.snapshot().pinned_rows_height_px;
+        ws.header_rows().iter().any(|&row| {
+            let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
             row.track_id == track
-                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+                && row.row_y_px.max(band_top) < (row.row_y_px + row.height_px).min(band_bottom)
         })
     }
 
@@ -443,7 +471,9 @@ impl TimelineWidget {
     }
 
     /// Renders a multi-host [`SequenceWorkspace`] with an integrated clickable [`BreadcrumbBar`],
-    /// handling both breadcrumb pop-out and context-menu `"Drill Into Sub-Sequence"` transitions.
+    /// handling breadcrumb pop-out, double-click drill-in on bound `SubSequence` clips, and
+    /// context-menu `"Drill Into Sub-Sequence"` transitions while clearing transient widget state
+    /// whenever active sub-sequence navigation switches documents.
     pub fn show_sequence_with_painter_into(
         &mut self,
         ui: &Ui,
@@ -453,22 +483,38 @@ impl TimelineWidget {
         painter: Option<&mut dyn ClipContentPainter>,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
+        let current_doc = sequence.active_doc_id();
+        if self
+            .last_sequence_doc
+            .is_some_and(|prev| prev != current_doc)
+        {
+            self.clear_transient_state();
+        }
         let nested = sequence.depth() > 0;
         self.focus_ring.set_has_breadcrumb(nested);
-        if nested || sequence.doc_count() > 1 {
-            let _ = BreadcrumbBar.show_sequence(ui, "##seq-breadcrumb", sequence, &config.theme)?;
+        if (nested || sequence.doc_count() > 1)
+            && BreadcrumbBar
+                .show_sequence(ui, "##seq-breadcrumb", sequence, &config.theme)?
+                .is_some()
+        {
+            self.clear_transient_state();
         }
         let Some(pane) = sequence.active_primary_pane() else {
             out.clear();
+            self.last_sequence_doc = Some(sequence.active_doc_id());
             return Ok(());
         };
         let host = sequence.active_host_mut();
         self.show_pane_with_painter_into(ui, id, host, pane, config, painter, out)?;
         if let Some(clip_id) = out.drill_into_clip
             && let Some(track_id) = sequence.active_host().doc().clip_owner(clip_id)
+            && sequence.drill_into_clip(pane, track_id, clip_id).is_ok()
         {
-            let _ = sequence.drill_into_clip(pane, track_id, clip_id);
+            self.clear_transient_state();
+            out.needs_redraw = true;
+            out.changes.document_changed = true;
         }
+        self.last_sequence_doc = Some(sequence.active_doc_id());
         Ok(())
     }
 
@@ -551,6 +597,7 @@ impl TimelineWidget {
         self.context_menu.close();
         self.cancel_inline_rename();
         self.outliner.cancel_flag_paint();
+        self.flag_paint_stamp = None;
         self.outliner.cancel_reparent_drag();
         let mut editor = ws.editor();
         let _ = self.viewport_bars.cancel_all(&mut editor);
@@ -568,6 +615,7 @@ impl TimelineWidget {
         self.context_menu.close();
         self.cancel_inline_rename();
         self.outliner.cancel_flag_paint();
+        self.flag_paint_stamp = None;
         self.outliner.cancel_reparent_drag();
         let mut editor = host.editor(pane)?;
         let _ = self.viewport_bars.cancel_all(&mut editor);
@@ -594,6 +642,21 @@ impl TimelineWidget {
             ToolbarAction::ToggleRetimeCage => {
                 let next = !ws.session().retime_cage_enabled;
                 out.needs_redraw |= ws.set_retime_cage_enabled(next)?;
+            }
+            ToolbarAction::SetSecondaryRulerMode(mode) => {
+                out.needs_redraw |= ws.set_secondary_ruler_mode(mode)?;
+            }
+            ToolbarAction::SetAutoKeyMode(mode) => {
+                if ws.auto_key_mode() != mode {
+                    ws.set_auto_key_mode(mode);
+                    out.needs_redraw = true;
+                }
+            }
+            ToolbarAction::SetRetimePivotMode(mode) => {
+                if ws.retime_pivot_mode() != mode {
+                    ws.set_retime_pivot_mode(mode);
+                    out.needs_redraw = true;
+                }
             }
             other => {
                 let changed = with_session_and_doc_mut(ws, |session, doc| {
@@ -769,6 +832,37 @@ impl TimelineWidget {
                 ) {
                     self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleRetimeCage, out)?;
                 }
+                let next_auto_key = next_auto_key_mode(state.auto_key_mode);
+                if ui.menu_item_enabled_selected_no_shortcut(
+                    match state.auto_key_mode {
+                        AutoKeyMode::Off => "Auto-Key: Off",
+                        AutoKeyMode::ReplaceOnly => "Auto-Key: Replace",
+                        AutoKeyMode::InsertOrReplace | _ => "Auto-Key: Insert/Replace",
+                    },
+                    state.auto_key_mode != AutoKeyMode::Off,
+                    true,
+                ) {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::SetAutoKeyMode(next_auto_key),
+                        out,
+                    )?;
+                }
+                let next_pivot = next_retime_pivot_mode(state.retime_pivot_mode);
+                if ui.menu_item(match state.retime_pivot_mode {
+                    RetimePivotMode::OppositeEdge => "Retime Pivot: Edge",
+                    RetimePivotMode::SelectionCenter => "Retime Pivot: Center",
+                    RetimePivotMode::Playhead => "Retime Pivot: Playhead",
+                    _ => "Retime Pivot: Custom",
+                }) {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::SetRetimePivotMode(next_pivot),
+                        out,
+                    )?;
+                }
                 if ui.menu_item("Fit All") {
                     self.input.cancel(ws, out)?;
                     out.needs_redraw |= ws.frame_all()?;
@@ -926,6 +1020,31 @@ impl TimelineWidget {
             self.dispatch_toolbar_action(ws, config, ToolbarAction::CycleFollowMode, out)?;
         }
 
+        // Auto-Key mode toggle (Off -> InsertOrReplace -> ReplaceOnly -> Off).
+        let (ak_label, ak_hint) = match state.auto_key_mode {
+            AutoKeyMode::Off => ("Auto:Off", "Auto-Key: Off (click for Insert/Replace)"),
+            AutoKeyMode::ReplaceOnly => ("Auto:Rep", "Auto-Key: Replace Existing (click for Off)"),
+            AutoKeyMode::InsertOrReplace | _ => (
+                "Auto:Key",
+                "Auto-Key: Insert or Replace (click for Replace Only)",
+            ),
+        };
+        toolbar.item(66.0);
+        if toggle(
+            ui,
+            ak_label,
+            state.auto_key_mode != AutoKeyMode::Off,
+            66.0,
+            ak_hint,
+        ) {
+            self.dispatch_toolbar_action(
+                ws,
+                config,
+                ToolbarAction::SetAutoKeyMode(next_auto_key_mode(state.auto_key_mode)),
+                out,
+            )?;
+        }
+
         // Retime Cage toggle.
         toolbar.item(56.0);
         let disabled = ui.begin_disabled_with_cond(
@@ -942,6 +1061,37 @@ impl TimelineWidget {
             self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleRetimeCage, out)?;
         }
         drop(disabled);
+
+        // Retime Cage horizontal pivot selector.
+        let pivot_modes = [
+            RetimePivotMode::OppositeEdge,
+            RetimePivotMode::SelectionCenter,
+            RetimePivotMode::Playhead,
+        ];
+        let pivot_labels_std = ["Piv:Edge", "Piv:Ctr", "Piv:Head"];
+        let pivot_labels_custom = ["Piv:Edge", "Piv:Ctr", "Piv:Head", "Piv:Cust"];
+        let (mut pivot_idx, pivot_labels): (usize, &[&str]) = match pivot_modes
+            .iter()
+            .position(|&m| m == state.retime_pivot_mode)
+        {
+            Some(idx) => (idx, &pivot_labels_std),
+            None => (3, &pivot_labels_custom),
+        };
+        if toolbar.combo(
+            78.0,
+            "##retime-pivot",
+            &mut pivot_idx,
+            pivot_labels,
+            "Retime Cage scaling pivot (Opposite Edge / Selection Center / Playhead)",
+        ) && let Some(&next_mode) = pivot_modes.get(pivot_idx)
+        {
+            self.dispatch_toolbar_action(
+                ws,
+                config,
+                ToolbarAction::SetRetimePivotMode(next_mode),
+                out,
+            )?;
+        }
 
         toolbar.item(56.0);
         if ui.button_with_size("Fit All", [56.0, 0.0]) {
@@ -1040,6 +1190,36 @@ impl TimelineWidget {
             "Ruler time units",
         ) {
             out.needs_redraw |= ws.set_ruler_mode(modes[ruler])?;
+        }
+        let sec_modes = [
+            None,
+            Some(RulerMode::Seconds),
+            Some(RulerMode::Frames),
+            Some(RulerMode::Smpte { drop_frame: false }),
+            Some(RulerMode::Musical),
+            Some(RulerMode::Smpte { drop_frame: true }),
+        ];
+        let sec_labels = [
+            "2nd:Off", "2nd:Sec", "2nd:Frm", "2nd:TC", "2nd:Mus", "2nd:DF",
+        ];
+        let sec_count = count + 1;
+        let mut sec_idx = sec_modes[..sec_count]
+            .iter()
+            .position(|&mode| mode == ws.session().viewport.secondary_ruler_mode)
+            .unwrap_or(0);
+        if toolbar.combo(
+            74.0,
+            "##secondary-ruler",
+            &mut sec_idx,
+            &sec_labels[..sec_count],
+            "Optional secondary ruler time units",
+        ) {
+            self.dispatch_toolbar_action(
+                ws,
+                config,
+                ToolbarAction::SetSecondaryRulerMode(sec_modes[sec_idx]),
+                out,
+            )?;
         }
         Ok(())
     }
@@ -1151,7 +1331,7 @@ impl TimelineWidget {
                     }
                 }
                 Divider::Split(offset) => {
-                    let ruler = ws.session().viewport.layout.ruler_height_px;
+                    let ruler = ws.session().viewport.effective_ruler_height_px();
                     if height > ruler {
                         let ratio =
                             Viewport2D::clamp_split_ratio((y - offset - ruler) / (height - ruler));
@@ -1317,6 +1497,7 @@ impl TimelineWidget {
                         headers,
                         ws,
                         &mut self.outliner,
+                        &mut self.flag_paint_stamp,
                         &mut self.inline_rename,
                         &mut self.rename_focus_pending,
                         &mut self.rename_stamp,
@@ -1358,6 +1539,10 @@ impl TimelineWidget {
                 },
                 OutlinerAction::ToggleCurvePin(track) => {
                     let _ = ws.toggle_pin_curve(track);
+                    changed = true;
+                }
+                OutlinerAction::TogglePinRow(track) => {
+                    let _ = ws.toggle_pin_row(track);
                     changed = true;
                 }
                 OutlinerAction::BeginRename(track) => {
@@ -1458,6 +1643,41 @@ impl TimelineWidget {
                 }
             }
         });
+        // Pass 2: render active `##inline-rename` InputText strictly AFTER opaque `track_headers`
+        // so the inline editor is never occluded by header background fills.
+        if ws.pending_transaction().is_none()
+            && headers > 0.0
+            && divider.is_none()
+            && ws.captured_button().is_none()
+            && self.inline_rename.is_active()
+            && let Some(OutlinerAction::Delta { delta, label }) = inline_rename_overlay(
+                ui,
+                origin,
+                headers,
+                ws,
+                &mut self.inline_rename,
+                &mut self.rename_focus_pending,
+                &mut self.rename_stamp,
+            )
+        {
+            let before_rename = ws.stamp();
+            match ws.apply_edit(&delta, label) {
+                Ok(Some(_)) => {
+                    if before_rename != ws.stamp() {
+                        out.committed = ws.last_commit().cloned();
+                    }
+                    out.project(ws)?;
+                    out.needs_redraw = true;
+                }
+                Ok(None) => {
+                    out.needs_redraw = true;
+                }
+                Err(err) => {
+                    self.cancel_inline_rename();
+                    return Err(err.into());
+                }
+            }
+        }
         if headers > 0.0 || time_bar_h > 0.0 {
             // Place item_rect_min at `[origin[0], origin[1] + height]` so `bottom - canvas_px.1 == origin[1]`
             // while reserving `time_bar_h` vertical space below the canvas.
@@ -1465,6 +1685,22 @@ impl TimelineWidget {
             ui.dummy([0.0, time_bar_h]);
         }
         Ok(())
+    }
+}
+
+const fn next_auto_key_mode(mode: AutoKeyMode) -> AutoKeyMode {
+    match mode {
+        AutoKeyMode::Off => AutoKeyMode::InsertOrReplace,
+        AutoKeyMode::InsertOrReplace => AutoKeyMode::ReplaceOnly,
+        AutoKeyMode::ReplaceOnly | _ => AutoKeyMode::Off,
+    }
+}
+
+const fn next_retime_pivot_mode(mode: RetimePivotMode) -> RetimePivotMode {
+    match mode {
+        RetimePivotMode::OppositeEdge => RetimePivotMode::SelectionCenter,
+        RetimePivotMode::SelectionCenter => RetimePivotMode::Playhead,
+        RetimePivotMode::Playhead | _ => RetimePivotMode::OppositeEdge,
     }
 }
 

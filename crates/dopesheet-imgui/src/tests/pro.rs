@@ -23,6 +23,8 @@ use crate::{
 mod audit;
 #[path = "render.rs"]
 mod render;
+#[path = "w4b.rs"]
+mod w4b;
 
 struct Headless {
     context: Context,

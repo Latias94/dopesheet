@@ -1,10 +1,11 @@
 use core::fmt::Write as _;
 
 use dear_imgui_rs::{StyleColor, Ui};
+use dopesheet::EditCapabilities;
 use dopesheet::error::Result;
 use dopesheet::studio::HistoryPanelModel;
 use dopesheet::transaction::HistoryStack;
-use dopesheet::{DopesheetWorkspace, HistoryJumpStamp, MultiViewHost};
+use dopesheet::{DopesheetWorkspace, HistoryJumpStamp, MultiViewHost, SessionId};
 
 use crate::StackLabel;
 
@@ -21,21 +22,68 @@ impl TimelineHistoryPanel {
 
     /// Shows a workspace's history in the current window. Returns whether a jump occurred.
     pub fn show(&self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
-        let _disabled = ui.begin_disabled_with_cond(
-            !ws.edit_capabilities()
-                .contains(dopesheet::EditCapabilities::HISTORY),
-        );
+        let can_jump = ws.pending_transaction().is_none()
+            && ws.edit_capabilities().contains(EditCapabilities::HISTORY);
+        let _disabled = ui.begin_disabled_with_cond(!can_jump);
         let model = HistoryPanelModel::from_history(ws.history(), 0);
         history_rows(ui, id, &model).map_or(Ok(false), |(rendered_stamp, position)| {
+            if !can_jump {
+                return Ok(false);
+            }
             Self::jump_to(ws, rendered_stamp, position)
         })
     }
 
     /// Shows the shared history of a controlled multi-view host.
+    ///
+    /// Interactions are gated by `host.pending_transaction().is_none()` and
+    /// [`EditCapabilities::HISTORY`] (requiring at least one pane with `HISTORY` capability when
+    /// panes exist on `host`).
     pub fn show_host(&self, ui: &Ui, id: &str, host: &mut MultiViewHost) -> Result<bool> {
+        let has_history_cap = host.pane_ids().len() == 0
+            || host.pane_ids().any(|pane_id| {
+                host.pane(pane_id).is_some_and(|pane| {
+                    pane.session()
+                        .edit_capabilities()
+                        .contains(EditCapabilities::HISTORY)
+                })
+            });
+        let can_jump = host.pending_transaction().is_none() && has_history_cap;
+        let _disabled = ui.begin_disabled_with_cond(!can_jump);
         let model = HistoryPanelModel::from_history(host.history(), 0);
         history_rows(ui, id, &model).map_or(Ok(false), |(rendered_stamp, position)| {
+            if !can_jump {
+                return Ok(false);
+            }
             Ok(host
+                .jump_history_stamped(rendered_stamp, position)?
+                .is_some())
+        })
+    }
+
+    /// Shows the shared history of a controlled multi-view host scoped to `pane`'s
+    /// [`EditCapabilities::HISTORY`] and pending-transaction state.
+    pub fn show_pane(
+        &self,
+        ui: &Ui,
+        id: &str,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+    ) -> Result<bool> {
+        let has_history_cap = host.pane(pane).is_some_and(|p| {
+            p.session()
+                .edit_capabilities()
+                .contains(EditCapabilities::HISTORY)
+        });
+        let can_jump = host.pending_transaction().is_none() && has_history_cap;
+        let _disabled = ui.begin_disabled_with_cond(!can_jump);
+        let model = HistoryPanelModel::from_history(host.history(), 0);
+        history_rows(ui, id, &model).map_or(Ok(false), |(rendered_stamp, position)| {
+            if !can_jump {
+                return Ok(false);
+            }
+            Ok(host
+                .editor(pane)?
                 .jump_history_stamped(rendered_stamp, position)?
                 .is_some())
         })

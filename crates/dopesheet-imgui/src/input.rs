@@ -75,6 +75,15 @@ impl CanvasInput {
         self.last_focus_owner.unwrap_or(FocusOwner::None)
     }
 
+    pub(crate) fn clear_transient(&mut self) {
+        self.grabbed = None;
+        self.hovered = false;
+        self.hover_sample = None;
+        self.last_cursor = None;
+        self.keyboard = None;
+        self.last_focus_owner = None;
+    }
+
     pub(crate) fn cancel(
         &mut self,
         ws: &mut TimelineEditor<'_>,
@@ -181,6 +190,9 @@ impl CanvasInput {
                     })?;
                     self.hover_sample = None;
                     self.last_cursor = Some(dbl.cursor);
+                    if let Some((_, clip_id, _)) = dbl.activated_clip {
+                        out.drill_into_clip = Some(clip_id);
+                    }
                     out.accept(&dbl);
                     if dbl.consumed || ws.pending_transaction().is_some() {
                         pressed_here = true;
@@ -241,9 +253,12 @@ impl CanvasInput {
             canvas_focused: owner,
         };
 
-        // Route Tab / Shift+Tab across StudioFocusRing when no gesture/rename/text/popup owns focus.
+        // Route plain Tab / Shift+Tab across StudioFocusRing when no gesture/rename/text/popup
+        // owns focus, ignoring Ctrl+Tab / Alt+Tab / Super+Tab OS & ImGui window switchers.
         let mut tab_consumed = false;
-        if ui.is_key_pressed_with_repeat(Key::Tab, false)
+        let plain_tab = !modifiers.ctrl && !modifiers.alt && !modifiers.command;
+        if plain_tab
+            && ui.is_key_pressed_with_repeat(Key::Tab, false)
             && let Some(next_region) = FocusArbitration::handle_tab(
                 focus_ring,
                 focus_state,
@@ -372,7 +387,9 @@ impl CanvasInput {
             (Key::UpArrow, TimelineKey::Up),
             (Key::DownArrow, TimelineKey::Down),
         ] {
-            if tab_consumed && key == Key::Tab {
+            if key == Key::Tab
+                && (tab_consumed || modifiers.ctrl || modifiers.alt || modifiers.command)
+            {
                 continue;
             }
             let repeat = key_allows_repeat(mapped);
