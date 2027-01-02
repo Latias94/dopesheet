@@ -1,13 +1,18 @@
-//! Ergonomic facade over [`dopesheet_core`], bundling authoring workspaces, formatting
-//! utilities, interchange codecs, and Rayon-backed parallel batch evaluation.
+//! Ergonomic facade over [`dopesheet_core`], bundling authoring workspaces, multi-host
+//! sub-sequence navigation ([`SequenceWorkspace`]), toolkit-agnostic headless studio controllers
+//! ([`studio`]), formatting utilities ([`mod@format`]), interchange codecs, and Rayon-backed parallel
+//! batch evaluation.
 //!
 //! # Features
 //!
 //! - `eval`: Re-exports the slim `no_std + alloc` runtime kernel from [`dopesheet_core`].
-//! - `edit` *(default)*: Enables `DopesheetWorkspace`, `MultiViewHost`, `TimelinePaneView`,
-//!   and stack-allocated label formatting in `format`.
-//! - `nle` *(default)*: Clip planning, gestures and live reflow.
-//! - `binary`: Enables the zero-dependency `.dsbin` v2 binary codec with v1 decoding.
+//! - `edit` *(default)*: Enables [`DopesheetWorkspace`], [`MultiViewHost`],
+//!   [`SequenceWorkspace`], [`TimelinePaneView`], headless `no_std + alloc` [`studio`]
+//!   controllers, and stack-allocated label formatting in [`mod@format`].
+//! - `nle` *(default)*: 7-tool clip planning (`Select`/`Trim`/`Roll`/`Ripple`/`Razor`/`Slip`/
+//!   `Slide`), live `TimeWarp` validation, gestures, and `LiveReflow`.
+//! - `binary`: Enables the zero-dependency `.dsbin` v2 binary codec (Tags `1..=7`, including
+//!   `KEY_TYPES`, `TANGENT_FLAGS`, and `DISCRETE_META`) with lossless v1/legacy decoding.
 //! - `std` *(default)*: Standard-library support.
 //! - `serde`: Validated JSON / serde persistence DTOs.
 //! - `gltf`: Zero-new-dependency glTF 2.0 `CUBICSPLINE` animation import/export (`gltf`).
@@ -15,8 +20,9 @@
 //! - `parallel`: Multi-threaded Rayon sharded batch evaluators (`parallel`).
 //!
 //! See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md)
-//! for complete game-engine Undo, retained GPU rendering, playback clock, WASM Schema 3, and C99
-//! integration playbooks.
+//! for complete game-engine Undo, multi-host [`SequenceWorkspace`] drill-in,
+//! [`studio::CompoundEditSession`], headless [`studio`] controllers, retained GPU rendering,
+//! playback clocks, WASM Schema 5 (`0..=87`), and C99 integration playbooks.
 //!
 //! # Host approval and undo
 //!

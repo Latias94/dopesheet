@@ -1,6 +1,6 @@
-# Dopesheet Host Integration Best Practices (`v0.6.0`)
+# Dopesheet Host Integration Best Practices (`v0.8`)
 
-This guide captures the production patterns for embedding `dopesheet` inside a game engine, custom GPU/SDF curve editor, desktop DCC tool, browser WebAssembly studio, or native C/C++ runtime. Every pattern below maps directly to a zero-allocation, branch-safe contract enforced by the `v0.6.0` test and release-allocation gates.
+This guide captures production patterns for embedding `dopesheet` inside a game engine, custom GPU/SDF curve editor, desktop DCC tool, browser WebAssembly studio, or native C/C++ runtime. Every pattern below maps directly to a zero-allocation, branch-safe contract enforced by the release-allocation gates.
 
 ---
 
@@ -10,18 +10,18 @@ Select the smallest profile matching your host so you never pay compile-time or 
 
 | Host Role | Recommended Cargo Dependency | Included | Excluded |
 |---|---|---|---|
-| **Game runtime player (`no_std + alloc`)** | `dopesheet-core = { version = "0.6", default-features = false, features = ["eval", "binary"] }` | `time`, `id`, `model`, `curve`, `eval`, `.dsbin` v2/v1 | Authoring, rulers, M4, NLE, `std` |
-| **Curve & DopeSheet editor (no clip NLE)** | `dopesheet = { version = "0.6", default-features = false, features = ["edit", "binary", "std"] }` | `DopesheetWorkspace`, `MultiViewHost`, `InteractionSnapshot`, `TimeRangeBar`, M4 `Envelope`, `.dsbin` v2 | 3,240-LOC NLE solver, clip drag gestures, `LiveReflow` (`-12.6%` wasm32 core code section) |
-| **Full desktop/engine studio** | `dopesheet = { version = "0.6", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }` | Everything including NLE solvers, OTIO, glTF 2.0, Rayon shards | — |
-| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.6", default-features = false }` | Schema 3 bridge, curve/dopesheet authoring, `TimeRangeBar` | `nle`, `binary`, `demo` (`-16.3%` / `-547 KB` raw release `.wasm`) |
+| **Game runtime player (`no_std + alloc`)** | `dopesheet-core = { version = "0.6", default-features = false, features = ["eval", "binary"] }` | `time`, `id`, `model`, `curve`, `eval`, `sample_motion_path_2d`, `.dsbin` v2 Tags `1..=7` & v1 | Authoring, rulers, M4, NLE, `std` |
+| **Curve & DopeSheet editor + headless `studio` (`no_std + alloc`)** | `dopesheet = { version = "0.6", default-features = false, features = ["edit", "binary"] }` | `DopesheetWorkspace`, `MultiViewHost`, `SequenceWorkspace`, `dopesheet::studio` controllers, `InteractionSnapshot`, M4 `Envelope`, `.dsbin` v2 | NLE solver, clip drag gestures, `LiveReflow`, `std` |
+| **Full desktop/engine studio** | `dopesheet = { version = "0.6", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }` | Everything including 7-tool NLE solvers, live TimeWarp validation, OTIO, glTF 2.0, Rayon shards | — |
+| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.6", default-features = false }` | Schema 5 bridge (`serde`-free), curve/dopesheet authoring, range bars | `nle`, `binary`, `demo` |
 
-> **Archive portability guarantee**: Disabling `nle` only omits NLE planning, clip drag gestures, and `LiveReflow`. `ClipTrack`, `ClipFades`, `TransitionEnvelope`, `sample_clips`, clip projection, and `.dsbin` v2 encode/decode remain 100% lossless across all profiles.
+> **Archive portability guarantee**: Disabling `nle` only omits NLE planning, clip drag gestures, and `LiveReflow`. `ClipTrack`, `ClipFades`, `TransitionEnvelope`, `sample_clips`, clip projection, and `.dsbin` v2 Tags `1..=7` remain 100% lossless across all profiles.
 
 ---
 
 ## 2. Single-Stack External Undo & Host-Controlled Commits
 
-Mature editors (Unreal Sequencer, Godot `EditorUndoRedoManager`, Blender) never maintain two competing Undo stacks. When your engine already owns a global Undo stack (for example combining **timeline key edits + 3D Gizmo transforms + Inspector property changes** into one compound command), configure both orthogonal policies on `MultiViewHost` or `DopesheetWorkspace`:
+When your engine already owns a global Undo stack (combining timeline key edits + 3D Gizmo transforms + Inspector property changes into one compound command), configure both orthogonal policies on `MultiViewHost` or `DopesheetWorkspace`:
 
 ```rust
 use dopesheet::{
@@ -36,17 +36,13 @@ host.set_history_policy(HistoryPolicy::External);
 
 ### Pattern A — Deferred Approval (`CommitPolicy::External`)
 
-Ideal for ECS schedules (Bevy, custom engines) or multi-pass UI frameworks where input dispatch and command approval happen in separate phases:
-
-1. Route events through `dispatch_input` / `execute_command` / `execute_outliner_command` / `apply_*_field_edit`. Under `CommitPolicy::External`, persistent edits stage a single `PendingTransaction` instead of mutating the committed document.
-2. Inspect `host.pending_transaction()` (zero-copy access to `delta()`, `edit_plan()`, `origin()`, `kind()`, `label()`, `required_capabilities()`, `base_stamp()`).
-3. Run your host validation (e.g., locked ECS entity, schema constraints, collaborative lock):
-   - **Accept**: `let Some(published) = host.accept_pending()? else { ... };` — atomically publishes the sparse `PreparedEdit` (`<64 KiB` even on 100k-key curves), broadcasts `ApplyReceipt` through `PublicationLog` to all panes incrementally, and returns `published.undo: Option<TimelineUndoRecord>`.
-   - **Reject**: `let cancelled = host.reject_pending()?;` — validates the matching `LeaseId` (never cancelling another pane's newer lease), rolls back the live preview across all linked `ActivePreview` observers, clears drag overlays/capture, and leaves the committed document and Redo branch untouched.
+1. Route events through `dispatch_input` / `execute_command` / `execute_outliner_command` / `apply_*_field_edit`. Under `CommitPolicy::External`, persistent edits (including NLE `Move`/`Trim`/`Roll`/`Slip`/`Slide`/`Ripple`, `CurveSculpt`, and `CompoundEditSession`) stage a single non-consuming `PendingTransaction` while keeping live preview frozen.
+2. Inspect `host.pending_transaction()` (`delta()`, `edit_plan()`, `origin()`, `kind()`, `label()`, `required_capabilities()`, `base_stamp()`).
+3. Run host validation:
+   - **Accept**: `let Some(published) = host.accept_pending()? else { ... };` — atomically publishes the sparse `PreparedEdit` (`< 64 KiB` even on 100k-key curves), broadcasts `ApplyReceipt` through `PublicationLog` to all panes incrementally, and returns `published.undo: Option<TimelineUndoRecord>`.
+   - **Reject**: `let cancelled = host.reject_pending()?;` — validates the matching `LeaseId`, rolls back live preview across all linked `ActivePreview` observers, clears overlays/capture, and leaves the committed document and Redo branch untouched.
 
 ### Pattern B — Synchronous Gate (`dispatch_input_with_gate`)
-
-Zero boilerplate when your host can decide synchronously at the event boundary:
 
 ```rust
 use dopesheet::{CommitDecision, TimelineInput};
@@ -68,194 +64,241 @@ if let Some(published) = published {
 
 ### Replaying External Undo / Redo Without Full Projection Rebuilds
 
-Store the opaque, move-only `TimelineUndoRecord` inside your engine's compound Undo entry. Direct publication APIs (`accept_pending`, `dispatch_input_with_gate`, `apply_external_delta`, `replay_undo`) return `PublishedTransaction { undo: Some(record), .. }` directly; when mixing `CommitPolicy::Immediate` with `HistoryPolicy::External` (e.g., via `dispatch_input`, `egui`/`imgui` widgets, or `apply_edit`), drain all records emitted during the frame in exact FIFO publication order via `host.drain_undo_records()` (retaining queue capacity at `0 B` steady state, never dropping multi-commit frames).
-
-When the user triggers Undo or Redo, replay each record back through `try_replay_undo` (which returns your record intact on a recoverable stamp mismatch so history is never lost):
+Direct publication APIs (`accept_pending`, `dispatch_input_with_gate`, `apply_external_delta`, `replay_undo`) return `PublishedTransaction { undo: Some(record), .. }` directly; when mixing `CommitPolicy::Immediate` with `HistoryPolicy::External`, drain all records emitted during the frame in FIFO order via `host.drain_undo_records()`. Replay each record through `try_replay_undo` (which returns your record intact on a recoverable stamp mismatch):
 
 ```rust
 match host.try_replay_undo(record) {
     Ok(replayed) => {
-        // Store the swapped inverse record for Redo (or Undo on Redo).
         let inverse_for_redo = replayed.undo.expect("external history yields inverse");
         engine_redo_stack.push_timeline_record(replayed.summary, inverse_for_redo);
-        // Every pane receives an incremental PublicationLog diff — NO full rebuild!
     }
     Err((err, recovered_record)) => {
-        // Recoverable stamp/order mismatch: keep recovered_record safely.
         engine_undo_stack.restore(recovered_record);
         return Err(err);
     }
 }
 ```
 
-> **Critical Anti-Pattern — Never use `doc_mut()` for Undo/Redo**: Direct writes through `doc_mut()` + `reconcile_external_doc_edit()` are treated as untracked out-of-band mutations that clear `PublicationLog` and force every pane to run a full snapshot rebuild. Always route external edits through `apply_external_delta` and external Undo/Redo through `replay_undo` / `try_replay_undo`.
+> **Never use `doc_mut()` for Undo/Redo**: Untracked writes via `doc_mut()` + `reconcile_external_doc_edit()` clear `PublicationLog` and force every pane to run a full snapshot rebuild. Always use `apply_external_delta` and `replay_undo` / `try_replay_undo`.
 
 ---
 
-## 3. Retained GPU & Custom Renderer Pipeline
+## 3. Multi-Host `SequenceWorkspace` Drill-In (All 4 Policy Combos)
 
-`TimelineViewSnapshot` separates **low-frequency static geometry** from **high-frequency interactive state** so a 10,000-curve GPU editor never re-uploads static vertex buffers on hover, selection, or scrubbing.
+`SequenceWorkspace` owns one complete `MultiViewHost` per registered `DocId` (`slots: BTreeMap<DocId, SequenceSlot>`), eliminating split-brain history, pending commits, or clock state during nested sub-sequence drill-in across all four `CommitPolicy × HistoryPolicy` combinations:
+
+```rust
+use dopesheet::eval::SubSequenceRef;
+use dopesheet::model::{Clip, ClipTrack, TimelineDoc, TrackKind};
+use dopesheet::time::{FrameRate, Tick, TickRange};
+use dopesheet::view::Viewport2D;
+use dopesheet::{
+    CommitPolicy, DocId, HistoryPolicy, MultiViewHost, PayloadId, SequenceWorkspace,
+};
+
+let mut root = TimelineDoc::new(DocId(1));
+let lane = root.add_track(None, TrackKind::Clip(ClipTrack::default()))?;
+let clip_id = root.add_clip(
+    lane,
+    Clip::new(
+        TickRange::try_new(Tick(0), Tick(705_600_000 * 4))?,
+        Tick::ZERO,
+        FrameRate::FPS_24,
+        PayloadId(100),
+    )?,
+)?;
+
+let mut root_host = MultiViewHost::from_doc(root)?;
+root_host.set_commit_policy(CommitPolicy::External);
+root_host.set_history_policy(HistoryPolicy::External);
+
+let mut seq = SequenceWorkspace::from_root_host(root_host, "Master")?;
+let mut child_host = MultiViewHost::new(DocId(2));
+child_host.set_commit_policy(CommitPolicy::External);
+child_host.set_history_policy(HistoryPolicy::External);
+let child_doc_id = seq.register_doc(child_host, "Shot 010")?;
+
+// Bind SubSequenceRef -> child DocId and drill into the clip.
+seq.bind_subsequence(SubSequenceRef::new(DocId(1), PayloadId(100)), child_doc_id);
+seq.drill_into_clip(clip_id)?;
+
+// Child slot has its own independent MultiViewHost, HistoryStack, PendingTransaction,
+// and dimmed parent `context_range` curtain in the Overlay layer.
+// Popping when the child playhead did not move restores exact saved parent `TickReal`
+// (zero rounding drift); moving the child playhead maps back via `ParentTimeMap`.
+let _popped_to = seq.pop_subsequence()?;
+```
+
+- **Host-side Undo routing**: Because each `DocId` has its own `MultiViewHost`, tag your engine's external Undo records with `seq.active_doc_id()` so Undo/Redo routes cleanly to `seq.host_mut(doc_id)` without losing child history when drilling in or popping out.
+- **DAG & cycle protection**: `SubSequenceFrame` carries full generational `InstancePathId` paths (`InstancePathId::new` / `try_child`) and enforces ancestor-only cycle checks and max depth `min(budget.max_depth, 16)`.
+- **Zero-clone evaluation**: `SequenceWorkspace` implements `SubSequenceResolver` directly by borrowing registered hosts (`&self`). Use `seq.missing_references()` to surface broken bindings in UI diagnostics.
+
+---
+
+## 4. Single-Undo Compound Editing (`CompoundEditSession`)
+
+For multi-channel Inspector controls (`ColorRgba` pickers, `Vec2`/`Vec3`/`Vec4`/`Euler` scrubbers), use `dopesheet::studio::CompoundEditSession` so dragging a color wheel shows live multi-pane previews (`0 B` strip updates) and collapses the entire drag into **one** Undo entry under both `Immediate` and `External` policies:
+
+```rust
+use dopesheet::studio::{CompoundCommitPlan, CompoundEditSession, InspectorModel};
+use dopesheet::transaction::apply_delta;
+
+// 1. Inspect a locked (ChannelGroupId, member TrackIds, Tick) snapshot.
+let snapshot = InspectorModel::inspect_compound(doc, group_id, tick)?;
+
+// 2. Begin: opens one multi-key PreviewWorkspace lease over existing keys at `tick`.
+let mut edit = CompoundEditSession::begin(doc, session_id, &snapshot)?;
+
+// 3. Live drag frames: update only touched channels (`dirty_mask`); untouched channels stay raw.
+edit.update(doc, &[0.9, 0.2, 0.1, 1.0], 0b0111)?;
+
+// 4. Release: non-consuming freeze (`PreparedEdit` when updating existing keys, `EditDelta` if inserting).
+match edit.prepare_commit(doc)? {
+    Some(CompoundCommitPlan::Prepared(prepared)) => {
+        // Under CommitPolicy::Immediate: publish_prepared + record 1 Undo entry.
+        // Under CommitPolicy::External: hand `prepared` to host gate; on Reject call `edit.cancel(doc)`.
+        let _applied = doc.publish_prepared(prepared)?;
+    }
+    Some(CompoundCommitPlan::Delta(delta)) => {
+        let _applied = apply_delta(doc, &delta)?;
+    }
+    None => {
+        // No net value change — cancel cleanly without touching Redo.
+        edit.cancel(doc)?;
+    }
+}
+```
+
+---
+
+## 5. Headless `dopesheet::studio` Controllers (`no_std + alloc`)
+
+All Studio interaction state machines live in `dopesheet::studio` so `dopesheet-egui`, `dopesheet-imgui`, `dopesheet-wasm`, and custom engine UIs share identical behavior without duplicating domain logic:
+
+| Controller | Responsibility | Key Entry Points |
+|---|---|---|
+| **`ToolbarState` / `apply_toolbar_action`** | Declarative toolbar toggles for all 7 NLE tools, snapping, `ExtrapolationVisibility`, `QuatGraphMode`, `CurveIsolationMode`, `GhostCurveBank`, clip warp overlay, follow mode, loop, retime cage, and view mode | `ToolbarState::from_session`, `apply_toolbar_action` |
+| **`BreadcrumbBarModel`** | Projects `SubSequenceNavStack` into clickable breadcrumbs and resolves click depth | `BreadcrumbBarModel::from_nav_stack`, `target_depth_for_click`, `is_nested`, `can_pop` |
+| **`ViewportBarsController`** | Stateful horizontal time & vertical value range-bar drag controller with anchored domains and normalized-Y disable detection | `time_bar_geometry`, `value_bar_geometry`, `value_bar_interactive`, `pointer_down_time_bar`, `cancel_all` |
+| **`InlineRenameState`** | `DocumentStamp`-validated Outliner inline track rename draft (`F2`) reusing `plan_rename_track` | `begin`, `set_buffer`, `commit`, `cancel` |
+| **`FilterChipState`** | Round-trips structured Outliner filter chips (`name_query`, `animated_only`, `selected_only`, `has_modifiers_only`, `locked_filter`, `kind_mask`) with `TrackFilter` | `from_filter`, `to_filter`, `toggle_kind`, `cycle_locked_filter` |
+| **`StudioFocusRing`** | Cyclic `Tab` / `Shift+Tab` panel focus traversal (`Toolbar -> [Breadcrumb] -> Outliner -> TimelineCanvas -> Inspector`), skipping `Breadcrumb` when unnested | `StudioFocusRing::new`, `set_has_breadcrumb`, `next`, `prev` |
+| **`ContextMenuModel`** | Right-click target locking (`DocumentStamp`-bound) + declarative `MenuEntry` tree + unified execution across session toggles, clipboard copy, `BeginRename`, `DrillIntoClip`, and document `EditDelta`s | `lock_target`, `build_entries`, `execute_action` |
+
+```rust
+use dopesheet::studio::{
+    ContextExecutionPlan, ContextMenuModel, FilterChipState, InlineRenameState,
+    StudioContextAction, StudioFocusRing, ToolbarAction, ToolbarState, apply_toolbar_action,
+};
+use dopesheet::interaction::EditToolMode;
+
+// 1. Declarative toolbar toggle (automatically clears Razor guide when leaving Razor mode).
+let _changed = apply_toolbar_action(session, doc, ToolbarAction::SetToolMode(EditToolMode::Slip))?;
+let _tb = ToolbarState::from_session(session);
+
+// 2. Outliner inline rename (stamp-validated).
+let mut rename = InlineRenameState::new();
+if rename.begin(doc, track_id) {
+    rename.set_buffer("Camera.FOV");
+    if let Some(delta) = rename.commit(doc)? {
+        host.apply_edit(&delta, "Rename track")?;
+    }
+}
+
+// 3. Context menu target lock + unified execution.
+let mut menu = ContextMenuModel::new();
+menu.lock_target(doc, session, pointer_px)?;
+match menu.execute_action(doc, session, Some(clipboard), StudioContextAction::ToggleGhostCurves)? {
+    ContextExecutionPlan::SessionOnly | ContextExecutionPlan::NoChange => {}
+    ContextExecutionPlan::Edit { delta, label } => {
+        host.apply_edit(&delta, label)?;
+    }
+    ContextExecutionPlan::BeginRename(track) => {
+        rename.begin(doc, track);
+    }
+    ContextExecutionPlan::DrillIntoClip(clip) => {
+        seq.drill_into_clip(clip)?;
+    }
+    ContextExecutionPlan::Copied(copied) => {
+        *clipboard = copied;
+    }
+}
+
+// 4. Region Tab focus ring & structured filter chips.
+let mut focus = StudioFocusRing::new(false);
+let _next = focus.next();
+let mut chips = FilterChipState::from_filter(&session.track_filter);
+chips.toggle_modifiers_only();
+*session.track_filter = chips.to_filter();
+```
+
+---
+
+## 6. Retained GPU & Custom Renderer Pipeline
+
+`TimelineViewSnapshot` separates **low-frequency static geometry** from **high-frequency interactive state** so a 10,000-curve GPU editor never re-uploads static vertex buffers on hover, selection, `Razor` preview, or scrubbing.
 
 ### The 4-Pass Retained Draw Architecture
 
-Call `let update = editor.update_snapshot_detailed()?;` (or `host.update_snapshot_detailed(pane)?`) once per frame and inspect `update.snapshot.layer_revisions`:
+Call `let update = editor.update_snapshot_detailed()?;` once per frame and key GPU buffers on `update.snapshot.layer_revisions`:
 
 | Pass | Cache Key (`LayerRevisions`) | What to Upload / Draw | Typical Frequency |
 |---|---|---|---|
-| **Pass 1 — Static Base** | `(snapshot_id, static_content, storage)` | `ruler_ticks`, `visible_rows`, `dopesheet_keys`, `summary_keys`, `density_spans`, `curve_segments`, `polyline_points`, `m4_strips`/`m4_points`/`m4_spans`, `graph_keys`, `clips`, `crossfades`, `markers` | Only on doc edit, zoom/pan/scroll, or filter/collapse change |
-| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`), O(1) `hovered_indices` (`HoveredIndices`), `selected_*` index lists, `summary_selections`, `dense_graph_keys` (+ `selected_dense_graph_keys`), `tangent_handles` | Hover & selection changes (**0 B**, O(1) lookup, never touches Pass 1!) |
-| **Pass 3 — Transient Overlays** | `(snapshot_id, overlay)` | `loop_range_x_px`, `snap_guides_px`, `selection_rect`, `retime_cage_px`, `ripple_ghosts_px` | Marquee drags, snapping, live cage |
+| **Pass 1 — Static Base** | `(snapshot_id, static_content, storage)` | `ruler_ticks`, `visible_rows`, `dopesheet_keys`, `summary_keys`, `density_spans`, `color_ramp_strips`/`color_ramp_stops`, `discrete_spans` (+ `text_pool`), `curve_segments`, `curve_flags`, `polyline_points`, `m4_strips`/`m4_points`/`m4_spans`, `graph_keys`, `quat_discontinuities`, `clips`, `clip_warp_points`, `crossfades`, `markers`, `ruler_markers` | Only on doc edit, zoom/pan/scroll, or filter/collapse change |
+| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`, incl. `MarkerEdge`), O(1) `hovered_indices`, `razor_guide`, `selected_*` index lists, `summary_selections`, `dense_graph_keys`, `tangent_handles` (`TangentHandleFlags` incl. weighted bit) | Hover, Razor hover & selection (**0 B**, never touches Pass 1!) |
+| **Pass 3 — Transient Overlays** | `(snapshot_id, overlay)` | `loop_range_x_px`, `work_range_x_px`, `context_range_x_px`, `clip_media_bounds_px`, `ghost_curve_segments` / `ghost_polyline_points`, `snap_guides_px`, `selection_rect`, `retime_cage_px`, `ripple_ghosts_px` | Marquee drags, Ghost curve toggles, Slip rails, subsequence curtains (**0 B**, never touches Pass 1!) |
 | **Pass 4 — Playhead** | `(snapshot_id, playhead)` | `playhead_x_px` | 60–240 Hz playback & scrub (**O(1)**, **0 B**) |
 
-For fine-grained GPU sub-buffer patching during single-track live edits, inspect `update.damage`:
-- If `update.full_rebuild` or `ProjectionDamage::StorageRebased` is present, re-upload Pass 1 static buffers.
-- If only `ProjectionDamage::Track(track_id)` is present (same-length edit), look up `snapshot.curve_ranges_for_track(track_id)` (or `snapshot.curve_segments_for_track(track_id)` / `snapshot.m4_spans_for_track(track_id)`) in O(1) and `queue.write_buffer` only that sub-slice.
+Fine-grained GPU sub-buffer patching via `update.damage`:
+- `ProjectionDamage::Styles` only (e.g., `CurveIsolationMode::Off <-> DimUnpinned`): upload `curve_flags` only — zero curve re-tessellation, zero `storage` rebase!
+- `TrackChangeMask::KEY_METADATA` only (`EditOp::SetKeyTypes`): `CurveEnvelopeTree` stays valid and curve segments stay untouched — patch key glyphs in place at `0 B`.
+- `ProjectionDamage::Track(track_id)` (same-length edit): look up `snapshot.curve_ranges_for_track(track_id)` or `snapshot.row_ranges(row_idx)` in O(1) and `queue.write_buffer` only that sub-slice.
 
-### GPU SDF Cubic Bézier Caps (`SegmentEndpoints`)
+### GPU SDF Cubic Bézier Caps (`SegmentEndpoints`) & Direct Column Envelopes (`DenseCurveOutput::Envelope`)
 
-`dopesheet` splits cubic curves at inflection points, monotonic extrema, and viewport boundaries so GPU SDF solvers receive well-conditioned arcs. To avoid double-alpha round-cap dots at internal splits on translucent or sub-pixel curves, read `seg.endpoints()` and `seg.origin()` on every `VisibleCurveSegment` (48 B total, zero extra memory):
-
-```rust
-use dopesheet::{SegmentOriginFlags, VisibleCurveSegment};
-
-if let VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } = seg {
-    // Only draw round caps on true authored endpoints that are neither internal splits nor viewport cuts.
-    let ends = seg.endpoints();
-    let round_start = ends.start.is_authored_cap();
-    let round_end = ends.end.is_authored_cap();
-    let is_extrapolated = seg.origin().contains(SegmentOriginFlags::EXTRAPOLATED);
-    // Feed (p0..p3, round_start, round_end, is_extrapolated) into your GPU SDF instance buffer.
-}
-```
-
-### Direct GPU Column Envelopes (`DenseCurveOutput::Envelope`)
-
-By default (`DenseCurveOutput::Polyline`), dense curves (`> 2 spans/px`) emit octave-locked M4 polylines (`m4_points`) optimized for CPU stroke renderers. For GPU instanced envelope rendering, switch the viewport once:
-
-```rust
-editor.set_dense_curve_output(dopesheet::DenseCurveOutput::Envelope)?;
-```
-
-- Skips `m4_points`, `extremum_span` pyramid searches, and 48-iteration `easing_extremum` bisections completely.
-- Emits pre-merged 16 B `#[repr(C)] VisibleM4Span { x0, x1, min_y, max_y }` slices (`snapshot.m4_spans_for(curve_index)`) aligned directly to integer screen columns — upload straight to a GPU instance buffer with zero renderer-side `floor()` re-bucketing!
-- Combine with `YAxisMode::Raw` / `GroupedByUnit` to get automatic **3-tier Y-axis viewport culling** (O(1) cached track root → envelope subtree skip → pre-projection span hull reject) while keeping `CurveModifier` authored-key and evaluated-curve visibility independent.
+- Read `seg.endpoints()` and `seg.origin()` on every 48 B `VisibleCurveSegment`: draw round caps only when `ends.start.is_authored_cap()` / `ends.end.is_authored_cap()`; style `SegmentOriginFlags::EXTRAPOLATED` with dashed low-alpha stroke and `SegmentOriginFlags::GHOST_REFERENCE` in the Overlay pass.
+- Set `editor.set_dense_curve_output(DenseCurveOutput::Envelope)?` for GPU instanced rendering of pre-merged 16 B `#[repr(C)] VisibleM4Span` slices directly aligned to integer screen columns (`0 B` on 100k keys), paired with 3-tier Y-axis viewport culling.
 
 ---
 
-## 4. Playback Clocks, RAF / Fixed-Step Loops & `TransportRevisions`
+## 7. Playback Clocks, RAF / Fixed-Step Loops & `TransportRevisions`
 
-### Solving the "Seek While Playing" Frame-Jump Bug
-
-In any `requestAnimationFrame` or game-loop host, if the user clicks/drags the ruler to seek while `is_playing() == true`, adding the pre-seek frame `dt` on the next tick causes a visible playhead jump. **Never detect seeks by comparing `playhead` coordinates** (that misses same-position seeks, double-seeks `A -> B -> A` in one frame, and false-triggers on normal playback or X-zoom).
-
-Instead, compare the monotonic `playhead_seek_revision()`:
-
-```rust
-let seek_rev = editor.playhead_seek_revision();
-if seek_rev != self.last_seek_rev {
-    self.last_seek_rev = seek_rev;
-    self.last_frame_instant = now; // Reset dt baseline cleanly!
-    self.audio_engine.flush_and_resync(editor.playback().playhead(), editor.last_seek_cause());
-}
-```
-
-- `TransportRevisions::seek` increments on **every** explicit seek (`Scrub`, `Programmatic`, `FrameStep`, `KeyJump`, `MarkerJump`, `RangeStart`, `RangeEnd`, `Stop` — including seeking to the exact same tick) and **never** increments on `step_playback`, loop wraps, or reverse playback.
-- Inspect `EvalInterval::{is_seek, direction, wrap_count, normalized_destination}` to distinguish explicit seeks, forward/reverse playback, and exact multi-lap loop wraps in audio, physics, and particle event dispatchers.
-
-### Decoupled Multi-Pane Clocks (`ClockBinding`) & Zero-Alloc Stepping
-
-Joining a `PaneLinkPolicy` group (e.g., `SELECTION | TIME_WINDOW`) no longer detaches a pane from the shared clock. Assign clock ownership explicitly via `MultiViewHost::set_clock_binding(pane, binding)`:
-
-- `ClockBinding::Shared` *(default)*: Driven by the host's primary shared clock.
-- `ClockBinding::Independent`: Owns a private clock.
-- `ClockBinding::Group(ClockGroupId)`: Shares one clock across explicit group members.
-- `ClockBinding::External`: Driven solely by external host time (`step_playback` skips it).
-
-Drive transport directly through first-class clock-aware methods on `MultiViewHost` (taking `SessionId`), `DopesheetWorkspace`, and `TimelineEditor` (`play`, `pause`, `toggle_playback`, `seek`, `seek_with_cause`, `set_speed`, `set_loop_enabled`, `set_loop_range`, `step_frame`, plus `MultiViewHost::pane_playback`) — they automatically route to the pane's bound clock, sync group peers, and propagate `PaneLinkPolicy::PLAYHEAD`.
-
-Step all active clocks once per frame without allocating by reusing a `Vec<PanePlaybackInterval>`:
-
-```rust
-// Stored on host struct across frames:
-let mut stepped = Vec::<dopesheet::PanePlaybackInterval>::new();
-
-// Each frame (0 B once warmed):
-let _primary = host.step_playback_into(dt_secs, &mut stepped)?;
-for entry in &stepped {
-    evaluate_pane_audio_and_events(entry.session_id, entry.interval);
-}
-```
-
-When embedding `dopesheet-egui` or `dopesheet-imgui` inside an engine that already advances playback, set `config.playback_drive = PlaybackDrive::Host` and call `widget.show_into(..., &mut output)` (reusing `TimelineWidgetOutput` so `PlaybackIntervals` retains its overflow capacity at `0 B`). Both adapters expose `output.pending_transaction` for `CommitPolicy::External` approval checks.
+- **Solve "Seek While Playing" with `playhead_seek_revision()`**: Never compare `playhead` timestamps to detect seeks (that misses same-tick seeks and double-seeks). Compare the monotonic `editor.playhead_seek_revision()`, which increments on every explicit seek and never increments on `step_playback`, loop wraps, or reverse playback.
+- **Decoupled Multi-Pane Clocks (`ClockBinding`)**: Assign `ClockBinding::{Shared, Independent, Group(ClockGroupId), External}` independently of `PaneLinkPolicy`. Step all clocks at `0 B` via `host.step_playback_into(dt_secs, &mut stepped)?`.
+- **Host-Driven Widget Embedding**: Set `config.playback_drive = PlaybackDrive::Host` and call `widget.show_into(..., &mut output)` (reusing `TimelineWidgetOutput` / `PlaybackIntervals` at `0 B`).
 
 ---
 
-## 5. Skinless Navigation: `TimeBounds`, `work_range`, & `TimeRangeBar`
+## 8. WASM Schema 5 (`0..=87`) & C99 FFI Integration
 
-`TimeRangeBar` (horizontal time) and `ValueRangeBar` (vertical Graph Editor axis) compute exact thumb geometry, handle hit zones, clamped drags, and trough center-jumps without any UI toolkit dependency:
+### Browser WASM (`dopesheet-wasm` Schema 5, 88 Buffers)
 
-```rust
-use dopesheet::{BoundsScope, RangeBarConfig, Tick, TickReal};
-
-// 1. Compute domain once (O(tracks), never scans all keys).
-let window = editor.time_window()?;
-let domain = editor
-    .time_bounds(BoundsScope::Document)?
-    .map_or(window, |c| c.union(window));
-
-// 2. Project thumb and hit regions into your scrollbar track pixels.
-let cfg = RangeBarConfig {
-    track_px: 800.0,
-    min_thumb_px: 24.0,
-    handle_hit_px: 8.0,
-};
-let geom = editor.time_range_bar(domain, cfg)?;
-
-// 3. On pointer down: thumb/handle returns Some(drag) with frozen `domain`;
-//    empty trough returns None, ready for a one-line center-jump.
-if let Some(drag) = editor.begin_time_range_drag(domain, cfg, pointer_x_px)? {
-    // 4. On pointer move, apply clamped window safely (handles Q64.64 rounding & linked TIME_WINDOW).
-    editor.apply_time_range_drag(&drag, next_x_px, TickReal::from_tick(Tick(1)))?;
-} else {
-    editor.jump_time_range_bar(domain, cfg, pointer_x_px)?;
-}
-```
-
-Symmetric `value_window`, `value_range_bar`, `begin_value_range_drag`, `apply_value_range_drag`, and `jump_value_range_bar` drive the vertical Graph Editor range bar. Set `editor.set_work_range(Some(range))` to unify `Stop` target resolution (`work_range.start() -> loop_range.start() -> filtered content start -> 0`) consistently across native and WebAssembly hosts.
-
----
-
-## 6. WASM Schema 3 & C99 FFI Integration
-
-### Browser WASM (`dopesheet-wasm` Schema 3)
-
-1. Check `studio.schema_version() === 3` at startup.
+1. Verify `studio.schema_version() === 5` and `studio.buffer_count() === 88` at boot against your JS typed-array registry (`0..=87`).
 2. Call `studio.update_snapshot()` and read `studio.dirty_ranges_len()` + `studio.copy_dirty_ranges_into(patchBuf)`.
-3. Process 4-word patch records `[bufferId, firstElem, patchLen, newTotalLen]`:
-   - Resize / grow your JS typed array to `newTotalLen`, then call `studio.copy_range_into(bufferId, firstElem, patchLen, dstSubarray)`!
-   - On pure playback, `dirty_ranges_len() === 0` — read `studio.playhead_x_px()` directly.
-   - On pure hover, only `hover` / `controls` buffers appear in `dirty_ranges` — skip redrawing your offscreen static canvas whenever `studio.static_content_revision()` is unchanged, and read the 7 O(1) hovered buffer indices directly from `hover_target[6..13]` (`0xFFFFFFFF` = absent) with zero static-buffer scanning!
-4. Read `SegmentEndpoints` (`bits 0..8` start, `bits 8..16` end) and `SegmentOriginFlags` (`bits 16..24`) directly from `curve_data` word 3.
-5. Use `time_range_bar` / `begin_time_range_drag` / `apply_time_range_drag` / `jump_time_range_bar` (and symmetric `value_range_bar` / `begin_value_range_drag` / `apply_value_range_drag` / `jump_value_range_bar`) for scrollbar widgets.
-6. For slim `--no-default-features` bundles, feature-detect `WasmStudio.new_studio_demo`, `studio.load_dsbin`, and `studio.export_dsbin` before wiring demo or archive buttons.
+3. Apply 4-word patch records `[bufferId, firstElem, patchLen, newTotalLen]` with `studio.copy_range_into(bufferId, firstElem, patchLen, dstSubarray)`.
+   - **Buffers `68..=87`** (20 new Schema 5 buffers): `ripple_ghosts` (`68..=69`), `ghost_curves` (`70..=71`), `razor_guide` (`72..=73`), `color_strips/stops` (`74..=76`), `discrete_bands/labels` (`77..=79`), `quat_discontinuities` (`80..=81`), `ruler_markers` (`82..=83`), `curve_flags` (`84`), `overlay_ranges` (`85`), `clip_warp_points` (`86..=87`).
+   - `row_data` uses a 10-word stride (words `8..=9` carry UTF-8 byte `name_match` `(start_u32, end_u32)` without `u16` truncation); `curve_data` word 3 byte 3 packs `QuatComponent` role; `hover_target` adds kind `10 = MarkerEdge` and `11 = RazorCut`; `drag_feedback_data` preserves full 64-bit ticks as dual words.
+   - Pure playback produces `dirty_ranges_len() === 0`; pure hover / Razor hover touches only interaction buffers; `GhostCurveBank` toggles touch only overlay buffers (`70..=71`); `CurveIsolationMode::Off <-> DimUnpinned` patches `curve_flags` (`84`) only.
+4. **Safe Low-Frequency Panel Bridge (`--no-default-features` stays `serde`-free)**: All 64-bit IDs and ticks in panel JSON payloads are encoded as decimal strings (never lossy JS `Number`). Every panel mutation (`jump_history`, `rename_track`, `finish_reparent_drop`, `inspector_apply`, `execute_context_action`) validates its `DocumentStamp` / `HistoryJumpStamp` token before mutating.
 
 ### Native C/C++ (`dopesheet-ffi`, `DS_ABI_VERSION = 1`)
 
-- Compare `ds_abi_version() == DS_ABI_VERSION` on load.
-- For multi-threaded runtime playback (e.g., animation worker threads), compile immutable `DsCurvePlan` / `DsQuatPlan` / `DsGroupPlan` handles once per document publication and allocate one exclusive `DsPlaybackScratch` per worker thread (`ds_playback_scratch_prepare*`).
-- Both single-threaded batches (`DsCurveBatch` / `DsQuatBatch`) and plans with `DS_EVAL_PLAYBACK` share identical `EvalPolicy::playback()` semantics.
+- Verify `ds_abi_version() == DS_ABI_VERSION` on load (`DsDecodeLimits` ABI is unchanged across `.dsbin` v2 Tags `1..=7`).
+- For multi-threaded runtime playback, compile immutable `DsCurvePlan` / `DsQuatPlan` / `DsGroupPlan` handles once per publication and allocate one exclusive `DsPlaybackScratch` per worker thread (`ds_playback_scratch_prepare*`).
 
 ---
 
-## 7. Zero-Allocation Hot-Path Checklist
+## 9. Zero-Allocation Hot-Path Checklist
 
 | Do (Zero-Allocation Steady State) | Don't (Hidden Allocation or Invalidation Trap) |
 |---|---|
 | Reuse `TimelineViewSnapshot` + `update_snapshot_detailed()` | Rebuild or clone snapshots every frame |
-| Gate Pass 1 VBO rebuilds on `layer_revisions.static_content` | Rebuild static curves when `hover` or `selection` changes |
+| Gate Pass 1 VBO rebuilds on `layer_revisions.static_content` | Rebuild static curves when hover, Razor guide, selection, or Ghost curves change |
+| Patch `curve_flags` alone on `ProjectionDamage::Styles` | Re-tessellate curves when toggling `CurveIsolationMode::DimUnpinned` |
+| Emit `EditOp::SetKeyTypes` for semantic key classification | Rewrite full `CurveKey`s and unnecessarily invalidate `CurveEnvelopeTree` |
 | Use `DenseCurveOutput::Envelope` for GPU dense curves | Re-bucket `m4_points` with `x.floor()` in the renderer |
 | Use `Compiled*Plan` + per-thread `PlaybackScratch` | Call one-shot `evaluate_layers_batch` or `evaluate_subsequence_*` in a 240 Hz loop |
-| Use `CurveProcessingWorkspace` (`*_curve_into`) for live filter sliders | Allocate fresh `Vec<CurveKey>` on every slider drag tick |
-| Use `widget.show_into(..., &mut out)` + `PlaybackIntervals::clear()` | Construct `TimelineWidgetOutput::default()` every frame |
+| Reuse caller `Vec<MotionPathSample>` with `sample_motion_path_2d` | Allocate fresh path vectors every frame |
+| Use `CompoundEditSession` for RGBA / XYZ pickers | Push one Undo step per slider drag tick |
 | Use `replay_undo` / `try_replay_undo` for external Undo/Redo | Mutate `doc_mut()` + `reconcile_external_doc_edit()` for Undo |
 | Compare `playhead_seek_revision()` to reset RAF/audio clocks | Compare `playhead` timestamps to guess whether a seek occurred |
