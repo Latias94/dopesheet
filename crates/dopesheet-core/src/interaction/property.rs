@@ -1,14 +1,17 @@
 //! Inspector edits share validation and transaction planning with direct manipulation.
 use super::{
-    EditCapabilities, SelectionSet, plan_set_key_tangents, plan_update_clip, plan_update_curve_key,
+    EditCapabilities, SelectionSet, plan_set_key_tangents, plan_set_key_types,
+    plan_set_tangent_weighted, plan_update_clip, plan_update_curve_key,
 };
-use crate::curve::{Interpolation, TangentMode};
-use crate::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use crate::curve::{Interpolation, KeyTangent, TangentFlags, TangentMode};
+use crate::model::preview::validate_curve_key;
+use crate::model::{ClipLoopMode, ClipTimeWarp, CurveKey, KeyframeType, TimelineDoc};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
 use crate::{
-    ClipId, CoreError, FadeEnvelope, KeyId, MarkerId, PayloadId, Result, Tick, TickRange, TrackId,
+    ChannelGroupId, ClipId, CoreError, FadeEnvelope, KeyId, MarkerId, PayloadId, Result, Tick,
+    TickRange, TrackId,
 };
-use alloc::{string::String, vec};
+use alloc::{string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KeyFieldEdit {
@@ -21,11 +24,15 @@ pub enum KeyFieldEdit {
     PreValue(Option<f64>),
     Interpolation(Interpolation),
     TangentMode(TangentMode),
+    KeyframeType(KeyframeType),
+    TangentFlags(TangentFlags),
 }
 impl KeyFieldEdit {
     pub const fn required_capability(self) -> EditCapabilities {
         match self {
-            Self::Tick(_) | Self::Value(_) | Self::PreValue(_) => EditCapabilities::KEY_EDIT,
+            Self::Tick(_) | Self::Value(_) | Self::PreValue(_) | Self::KeyframeType(_) => {
+                EditCapabilities::KEY_EDIT
+            }
             _ => EditCapabilities::TANGENT_EDIT,
         }
     }
@@ -90,10 +97,30 @@ pub fn plan_key_field_edit(
 ) -> Result<EditOutcome> {
     use KeyFieldEdit as Field;
     doc.ensure_track_editable(track)?;
+    if let Field::KeyframeType(kind) = edit {
+        let delta = plan_set_key_types(doc, &[(track, id)], kind)?;
+        return Ok(if delta.forward_ops.is_empty() {
+            EditOutcome::NoChange
+        } else {
+            EditOutcome::Changed(delta)
+        });
+    }
     let old = doc
         .curve_track(track)?
         .key(id)
         .ok_or(CoreError::InvalidHandle("curve key"))?;
+    if let Field::TangentFlags(flags) = edit {
+        let probe = old.tangent.with_flags(flags);
+        probe.validate_flags()?;
+        let weighted = flags.contains(TangentFlags::WEIGHTED);
+        let mirrored = flags.contains(TangentFlags::MIRRORED_WEIGHT);
+        let delta = plan_set_tangent_weighted(doc, &[(track, id)], weighted, mirrored)?;
+        return Ok(if delta.forward_ops.is_empty() {
+            EditOutcome::NoChange
+        } else {
+            EditOutcome::Changed(delta)
+        });
+    }
     let mut key = old;
     match edit {
         Field::Tick(v) => key.tick = v,
@@ -105,12 +132,13 @@ pub fn plan_key_field_edit(
         Field::PreValue(v) => key.pre_value = v,
         Field::Interpolation(v) => key.tangent.interpolation = v,
         Field::TangentMode(v) => key.tangent.tangent_mode = v,
+        Field::KeyframeType(_) | Field::TangentFlags(_) => unreachable!(),
     }
     if matches!(edit, Field::Interpolation(_) | Field::TangentMode(_)) {
         if crate::transaction::same_key(old, key) {
             return Ok(EditOutcome::NoChange);
         }
-        crate::model::preview::validate_curve_key(key)?;
+        validate_curve_key(key)?;
         let selection = SelectionSet {
             keys: vec![(track, id)],
             ..Default::default()
@@ -124,6 +152,59 @@ pub fn plan_key_field_edit(
         );
     }
     plan_update_curve_key(doc, track, id, key)
+}
+
+/// Atomically updates or inserts keys across all member tracks of a [`crate::model::ChannelGroup`]
+/// (`Vec2`, `Vec3`, `Vec4`, `ColorRgba`, `Euler`) at `tick` in one [`EditDelta`].
+pub fn plan_set_compound_values(
+    doc: &TimelineDoc,
+    group_id: ChannelGroupId,
+    tick: Tick,
+    values: &[f64],
+) -> Result<EditDelta> {
+    let group = doc
+        .channel_group(group_id)
+        .ok_or(CoreError::InvalidHandle("channel group"))?;
+    let tracks = group.tracks();
+    if values.len() != tracks.len() {
+        return Err(CoreError::EditRejected(
+            "compound value count does not match channel group",
+        ));
+    }
+    for &value in values {
+        if !value.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
+        }
+    }
+    let mut delta = EditDelta::new(doc, Vec::new());
+    for (&track, &value) in tracks.iter().zip(values.iter()) {
+        doc.ensure_track_editable(track)?;
+        let curve = doc.curve_track(track)?;
+        if let Ok(idx) = curve.times().binary_search(&tick) {
+            let id = curve.dense_to_key()[idx];
+            let old = curve.key(id).ok_or(CoreError::InvalidHandle("curve key"))?;
+            if old.value.to_bits() != value.to_bits() {
+                let mut updated = old;
+                updated.value = value;
+                validate_curve_key(updated)?;
+                delta.forward_ops.push(EditOp::UpdateCurveKey {
+                    track,
+                    id,
+                    key: updated,
+                });
+                delta.dirty_tracks.push(track);
+            }
+        } else {
+            let inserted = CurveKey::new(tick, value, KeyTangent::default());
+            validate_curve_key(inserted)?;
+            delta.forward_ops.push(EditOp::InsertCurveKey {
+                track,
+                key: inserted,
+            });
+            delta.dirty_tracks.push(track);
+        }
+    }
+    Ok(delta)
 }
 
 pub fn plan_clip_field_edit(
@@ -209,4 +290,127 @@ pub fn plan_marker_field_edit(
     );
     delta.dirty_tracks.push(track);
     Ok(EditOutcome::Changed(delta))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::id::DocId;
+    use crate::model::{ChannelGroup, CurveTrack, TrackFlags, TrackKind};
+    use crate::transaction::{HistoryStack, apply_delta};
+
+    use super::*;
+
+    #[test]
+    fn compound_values_atomically_update_and_insert_with_single_undo() {
+        let mut doc = TimelineDoc::new(DocId(820));
+        let mut r = CurveTrack::default();
+        r.insert_key(CurveKey::new(Tick(10), 0.25, KeyTangent::default()))
+            .unwrap();
+        let tr = doc.add_track(None, TrackKind::Curve(r)).unwrap();
+        let tg = doc
+            .add_track(None, TrackKind::Curve(CurveTrack::default()))
+            .unwrap();
+        let tb = doc
+            .add_track(None, TrackKind::Curve(CurveTrack::default()))
+            .unwrap();
+        let ta = doc
+            .add_track(None, TrackKind::Curve(CurveTrack::default()))
+            .unwrap();
+        let group_id = doc
+            .add_channel_group(ChannelGroup::ColorRgba([tr, tg, tb, ta]))
+            .unwrap();
+
+        let delta =
+            plan_set_compound_values(&doc, group_id, Tick(10), &[1.0, 0.5, 0.25, 0.8]).unwrap();
+        let mut history = HistoryStack::default();
+        let applied = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        history.record(applied, "Set RGBA").unwrap();
+
+        assert_eq!(doc.curve_track(tr).unwrap().values(), &[1.0]);
+        assert_eq!(doc.curve_track(tg).unwrap().values(), &[0.5]);
+        assert_eq!(doc.curve_track(tb).unwrap().values(), &[0.25]);
+        assert_eq!(doc.curve_track(ta).unwrap().values(), &[0.8]);
+
+        // Length mismatch & non-finite rejected.
+        assert!(matches!(
+            plan_set_compound_values(&doc, group_id, Tick(10), &[1.0, 0.5]),
+            Err(CoreError::EditRejected(_))
+        ));
+        assert!(matches!(
+            plan_set_compound_values(&doc, group_id, Tick(10), &[1.0, f64::NAN, 0.0, 1.0]),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
+
+        // Single undo reverts all 4 channels.
+        history.undo(&mut doc).unwrap().unwrap();
+        assert_eq!(doc.curve_track(tr).unwrap().values(), &[0.25]);
+        assert_eq!(doc.curve_track(tg).unwrap().times(), []);
+
+        // Locked channel rejects the whole compound edit atomically.
+        let mut props = doc.track(tb).unwrap().properties().clone();
+        props.flags.set(TrackFlags::LOCKED, true);
+        doc.set_track_properties(tb, props).unwrap();
+        assert!(matches!(
+            plan_set_compound_values(&doc, group_id, Tick(10), &[1.0, 0.5, 0.25, 0.8]),
+            Err(CoreError::LockedTrack(t)) if t == tb
+        ));
+    }
+
+    #[test]
+    fn key_field_edit_supports_keyframe_type_and_tangent_flags() {
+        let mut doc = TimelineDoc::new(DocId(821));
+        let mut curve = CurveTrack::default();
+        let k0 = curve
+            .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+            .unwrap();
+        let k1 = curve
+            .insert_key(CurveKey::new(
+                Tick(30),
+                10.0,
+                KeyTangent {
+                    in_dt: -5.0,
+                    in_dv: -5.0,
+                    out_dt: 5.0,
+                    out_dv: 5.0,
+                    interpolation: Interpolation::CubicBezier,
+                    tangent_mode: TangentMode::Aligned,
+                    flags: TangentFlags::WEIGHTED,
+                },
+            ))
+            .unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let kt_delta = plan_key_field_edit(
+            &doc,
+            track,
+            k0,
+            KeyFieldEdit::KeyframeType(KeyframeType::Extreme),
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &kt_delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(doc.key_type(track, k0), KeyframeType::Extreme);
+
+        let tf_delta = plan_key_field_edit(
+            &doc,
+            track,
+            k1,
+            KeyFieldEdit::TangentFlags(TangentFlags::empty()),
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &tf_delta)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        let t = doc.curve_track(track).unwrap().key(k1).unwrap().tangent;
+        assert!(!t.is_weighted());
+        assert!((t.in_dt - (-10.0)).abs() < 1e-12);
+        assert!((t.in_dv - (-10.0)).abs() < 1e-12);
+    }
 }

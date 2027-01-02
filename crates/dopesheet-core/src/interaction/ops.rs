@@ -19,7 +19,11 @@ use crate::transaction::{EditDelta, EditOp, EditOutcome};
 
 use super::selection::SelectionSet;
 mod fields;
+#[path = "ops_v08.rs"]
+mod ops_v08;
+pub use super::property::plan_set_compound_values;
 pub use fields::*;
+pub use ops_v08::*;
 
 /// A quaternion key's authored data, separate from its track-local handle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,12 +107,35 @@ pub enum TrackMapping<'a> {
     SingleTargetTrack(TrackId),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PasteOptions<'a> {
     pub time_mode: PasteTimeMode,
     pub value_mode: PasteValueMode,
     pub track_mapping: TrackMapping<'a>,
     pub collision_policy: KeyCollisionPolicy,
+    pub reverse_time: bool,
+    pub mirror_value: bool,
+    pub mirror_pivot: Option<f64>,
+    pub target_tracks: Option<Vec<TrackId>>,
+    pub value_offset: f64,
+    pub value_scale: f64,
+}
+
+impl Default for PasteOptions<'_> {
+    fn default() -> Self {
+        Self {
+            time_mode: PasteTimeMode::default(),
+            value_mode: PasteValueMode::default(),
+            track_mapping: TrackMapping::default(),
+            collision_policy: KeyCollisionPolicy::default(),
+            reverse_time: false,
+            mirror_value: false,
+            mirror_pivot: None,
+            target_tracks: None,
+            value_offset: 0.0,
+            value_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,42 +201,94 @@ pub fn plan_copy_keys(doc: &TimelineDoc, selection: &SelectionSet) -> Result<Key
 /// Plans a paste against committed keys, retaining destination handles at occupied ticks.
 /// Only a live source on the same runtime track can redirect the initiating selection.
 /// Input order breaks ties between pasted keys.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "public signature takes PasteOptions by value for API compatibility"
+)]
 pub fn plan_paste_keys(
     doc: &TimelineDoc,
     clipboard: &KeyClipboard,
     options: PasteOptions<'_>,
 ) -> Result<EditOutcome> {
-    if options.track_mapping == TrackMapping::SameTracks && clipboard.source_doc_id != doc.doc_id()
-    {
+    let uses_same_tracks =
+        options.target_tracks.is_none() && options.track_mapping == TrackMapping::SameTracks;
+    if uses_same_tracks && clipboard.source_doc_id != doc.doc_id() {
         return Err(CoreError::DocumentMismatch {
             expected: doc.doc_id(),
             actual: clipboard.source_doc_id,
         });
     }
-    if options.track_mapping == TrackMapping::SameTracks
-        && clipboard.source_instance != doc.instance_id()
-    {
+    if uses_same_tracks && clipboard.source_instance != doc.instance_id() {
         return Err(CoreError::EditRejected(
             "same-track paste requires the source document instance",
         ));
     }
+    if let Some(ref targets) = options.target_tracks
+        && targets.len() != clipboard.tracks.len()
+    {
+        return Err(CoreError::EditRejected(
+            "target_tracks length must match clipboard track count",
+        ));
+    }
     if let PasteValueMode::Additive(value) = options.value_mode {
         finite(value, "paste value offset")?;
+    }
+    finite(options.value_offset, "paste value offset")?;
+    finite(options.value_scale, "paste value scale")?;
+    if let Some(pivot) = options.mirror_pivot {
+        finite(pivot, "paste mirror pivot")?;
     }
     let offset = match options.time_mode {
         PasteTimeMode::Absolute => 0,
         PasteTimeMode::AtPlayhead(tick) => tick.diff_i128(clipboard.anchor_tick),
         PasteTimeMode::Offset(tick) => i128::from(tick.0),
     };
+    let reverse_bounds = if options.reverse_time {
+        let mut min_tick: Option<Tick> = None;
+        let mut max_tick: Option<Tick> = None;
+        for source in &clipboard.tracks {
+            let (first, last) = match source {
+                ClipboardTrack::Curve { keys, .. } => (
+                    keys.first().map(|(_, k)| k.tick),
+                    keys.last().map(|(_, k)| k.tick),
+                ),
+                ClipboardTrack::Quat { keys, .. } => (
+                    keys.first().map(|(_, k)| k.tick),
+                    keys.last().map(|(_, k)| k.tick),
+                ),
+                ClipboardTrack::Discrete { keys, .. } => (
+                    keys.first().map(|(_, k)| k.tick),
+                    keys.last().map(|(_, k)| k.tick),
+                ),
+            };
+            if let Some(t) = first {
+                min_tick = Some(min_tick.map_or(t, |cur| cur.min(t)));
+            }
+            if let Some(t) = last {
+                max_tick = Some(max_tick.map_or(t, |cur| cur.max(t)));
+            }
+        }
+        min_tick.zip(max_tick)
+    } else {
+        None
+    };
+
     let mut incoming = BTreeMap::<TrackId, Vec<PastedKey>>::new();
-    for source in &clipboard.tracks {
+    for (track_idx, source) in clipboard.tracks.iter().enumerate() {
         let source_id = match source {
             ClipboardTrack::Curve { track, .. }
             | ClipboardTrack::Quat { track, .. }
             | ClipboardTrack::Discrete { track, .. } => *track,
         };
-        let target = resolve_mapping(options.track_mapping, source_id)?;
+        let target = if let Some(ref targets) = options.target_tracks {
+            targets[track_idx]
+        } else {
+            resolve_mapping(options.track_mapping, source_id)?
+        };
         let view = key_track(doc, target)?;
+        if options.target_tracks.is_some() {
+            doc.ensure_track_editable(target)?;
+        }
         validate_collision_policy(view, options.collision_policy)?;
         let output = incoming.entry(target).or_default();
         let same_track = clipboard.source_instance == doc.instance_id()
@@ -227,28 +306,95 @@ pub fn plan_paste_keys(
                 },
                 KeyTrack::Curve(_),
             ) => {
-                let shift = match options.value_mode {
+                let mut effective_anchor = *anchor_value;
+                let mirror_pivot = if options.mirror_value {
+                    Some(if let Some(p) = options.mirror_pivot {
+                        p
+                    } else {
+                        let mut lo = f64::INFINITY;
+                        let mut hi = f64::NEG_INFINITY;
+                        for &(_, k) in keys {
+                            lo = lo.min(k.value);
+                            hi = hi.max(k.value);
+                            if let Some(pv) = k.pre_value {
+                                lo = lo.min(pv);
+                                hi = hi.max(pv);
+                            }
+                        }
+                        if lo.is_finite() && hi.is_finite() {
+                            lo + 0.5 * (hi - lo)
+                        } else {
+                            0.0
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(pivot) = mirror_pivot {
+                    effective_anchor = libm::fma(2.0, pivot, -effective_anchor);
+                }
+                let scale_active = options.value_scale.to_bits() != 1.0_f64.to_bits();
+                if scale_active {
+                    effective_anchor *= options.value_scale;
+                }
+                let mode_shift = match options.value_mode {
                     PasteValueMode::Absolute => 0.0,
                     PasteValueMode::Additive(value) => value,
                     PasteValueMode::RelativeToTrackAtTarget => {
                         let anchor = offset_tick(clipboard.anchor_tick, offset)?;
-                        evaluate_curve_at(doc, target, anchor.into(), None)? - anchor_value
+                        evaluate_curve_at(doc, target, anchor.into(), None)? - effective_anchor
                     }
                 };
+                let shift = mode_shift + options.value_offset;
                 finite(shift, "paste value offset")?;
-                output.extend(keys.iter().map(|&(id, mut key)| {
+
+                let mut previous_orig: Option<CurveKey> = None;
+                for &(id, orig_key) in keys {
+                    let mut key = if options.reverse_time {
+                        let mut reversed = reverse_curve_key(orig_key, previous_orig);
+                        if orig_key.pre_value.is_none()
+                            && reversed.pre_value == Some(reversed.value)
+                        {
+                            reversed.pre_value = None;
+                        }
+                        reversed
+                    } else {
+                        orig_key
+                    };
+                    previous_orig = Some(orig_key);
+
+                    if let Some(pivot) = mirror_pivot {
+                        key.value = libm::fma(2.0, pivot, -key.value);
+                        key.pre_value = key.pre_value.map(|v| libm::fma(2.0, pivot, -v));
+                        key.tangent.in_dv = -key.tangent.in_dv;
+                        key.tangent.out_dv = -key.tangent.out_dv;
+                    }
+                    if scale_active {
+                        key.value *= options.value_scale;
+                        key.pre_value = key.pre_value.map(|v| v * options.value_scale);
+                        key.tangent.in_dv *= options.value_scale;
+                        key.tangent.out_dv *= options.value_scale;
+                    }
                     if shift != 0.0 {
                         key.value += shift;
                         key.pre_value = key.pre_value.map(|value| value + shift);
                     }
-                    pasted(id, KeySample::Curve(key))
-                }));
+                    validate_curve_key(key)?;
+                    output.push(pasted(id, KeySample::Curve(key)));
+                }
             }
             (ClipboardTrack::Quat { keys, .. }, KeyTrack::Quat(_)) => {
-                output.extend(
-                    keys.iter()
-                        .map(|&(id, key)| pasted(id, KeySample::Quat(key))),
-                );
+                let mut previous = keys.last().map(|&(_, k)| k);
+                for &(id, mut key) in keys {
+                    let orig = key;
+                    if options.reverse_time
+                        && let Some(prev) = previous
+                    {
+                        key.reflect(prev);
+                    }
+                    previous = Some(orig);
+                    output.push(pasted(id, KeySample::Quat(key)));
+                }
             }
             (ClipboardTrack::Discrete { keys, .. }, KeyTrack::Discrete(_)) => {
                 output.extend(
@@ -263,7 +409,13 @@ pub fn plan_paste_keys(
     let mut delta = EditDelta::new(doc, Vec::new());
     for (track, mut keys) in incoming {
         for key in &mut keys {
-            key.sample = key.sample.at_tick(offset_tick(key.sample.tick(), offset)?);
+            let new_tick = if let Some((min_t, max_t)) = reverse_bounds {
+                let rev_delta = max_t.diff_i128(key.sample.tick()) + offset;
+                offset_tick(min_t, rev_delta)?
+            } else {
+                offset_tick(key.sample.tick(), offset)?
+            };
+            key.sample = key.sample.at_tick(new_tick);
         }
         keys.sort_by_key(|key| key.sample.tick());
         paste_track(&mut delta, doc, track, &keys, options.collision_policy)?;
@@ -1501,7 +1653,7 @@ mod tests {
             track_mapping: TrackMapping::ExplicitMap(&track_pairs),
             ..PasteOptions::default()
         };
-        let delta = plan_paste_keys(&target, &clipboard, options)
+        let delta = plan_paste_keys(&target, &clipboard, options.clone())
             .unwrap()
             .into_delta()
             .unwrap();
@@ -1646,17 +1798,17 @@ mod tests {
                     &lone,
                     PasteOptions {
                         collision_policy: KeyCollisionPolicy::DualValuedKnot,
-                        ..options
+                        ..options.clone()
                     }
                 ),
                 Err(CoreError::EditRejected(_))
             ));
         }
         assert!(matches!(plan_paste_keys(&target, &clipboard, PasteOptions {
-            track_mapping: TrackMapping::SingleTargetTrack(q_to), ..options
+            track_mapping: TrackMapping::SingleTargetTrack(q_to), ..options.clone()
         }), Err(CoreError::TrackKindMismatch { track }) if track == q_to));
 
-        let delta = plan_paste_keys(&target, &clipboard, options)
+        let delta = plan_paste_keys(&target, &clipboard, options.clone())
             .unwrap()
             .into_delta()
             .unwrap();
@@ -1688,7 +1840,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            plan_paste_keys(&target, &clipboard, options).unwrap(),
+            plan_paste_keys(&target, &clipboard, options.clone()).unwrap(),
             EditOutcome::NoChange
         ));
         assert!(matches!(
@@ -2128,5 +2280,70 @@ mod tests {
             doc.curve_track(track).unwrap().key(id),
             Some(scalar(10, 2.0))
         );
+    }
+
+    #[test]
+    fn paste_options_v08_reverse_mirror_scale_offset_and_target_tracks() {
+        let mut doc = TimelineDoc::new(DocId(810));
+        let mut k0 = scalar(0, 2.0);
+        k0.tangent.out_dt = 2.0;
+        k0.tangent.out_dv = 1.0;
+        let mut k1 = scalar(10, 6.0);
+        k1.tangent.in_dt = -2.0;
+        k1.tangent.in_dv = -3.0;
+        let (src, [a, b]) = add_curve(&mut doc, [k0, k1]);
+        let (dst, []) = add_curve(&mut doc, []);
+        let clipboard = plan_copy_keys(&doc, &selection([(src, a), (src, b)])).unwrap();
+
+        // Reverse time + mirror value (default midpoint = 4.0) + scale 2.0 + offset +1.0 + target_tracks.
+        // Original: (0, 2.0), (10, 6.0)
+        // Reversed ticks: a->10, b->0; offset AtPlayhead(100) -> 110 and 100.
+        // Mirrored around 4.0: a: 2->6, b: 6->2.
+        // Scaled by 2.0: a: 12, b: 4.
+        // Offset +1.0: a: 13 (at 110), b: 5 (at 100).
+        let opts = PasteOptions {
+            time_mode: PasteTimeMode::AtPlayhead(Tick(100)),
+            reverse_time: true,
+            mirror_value: true,
+            mirror_pivot: None,
+            target_tracks: Some(vec![dst]),
+            value_scale: 2.0,
+            value_offset: 1.0,
+            ..PasteOptions::default()
+        };
+        let delta = plan_paste_keys(&doc, &clipboard, opts)
+            .unwrap()
+            .into_delta()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        let out = doc.curve_track(dst).unwrap();
+        assert_eq!(out.times(), &[Tick(100), Tick(110)]);
+        assert_eq!(out.values(), &[5.0, 13.0]);
+
+        // Mismatched target_tracks length rejected.
+        assert!(matches!(
+            plan_paste_keys(
+                &doc,
+                &clipboard,
+                PasteOptions {
+                    target_tracks: Some(vec![dst, src]),
+                    ..PasteOptions::default()
+                }
+            ),
+            Err(CoreError::EditRejected(_))
+        ));
+
+        // Non-finite scale rejected.
+        assert!(matches!(
+            plan_paste_keys(
+                &doc,
+                &clipboard,
+                PasteOptions {
+                    value_scale: f64::INFINITY,
+                    ..PasteOptions::default()
+                }
+            ),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
     }
 }

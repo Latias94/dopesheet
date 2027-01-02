@@ -17,6 +17,7 @@ pub mod curve_eval;
 pub mod events;
 pub mod group_eval;
 pub mod layer_eval;
+pub mod motion_path;
 pub mod rotation_eval;
 pub mod subsequence;
 
@@ -37,6 +38,7 @@ pub use events::{
 };
 pub use group_eval::{CompiledGroupBatch, CompiledGroupPlan, GroupEvalRequest, GroupOutputLayout};
 pub use layer_eval::{LayerBatchPlan, evaluate_layers_batch, evaluate_layers_batch_with_plan};
+pub use motion_path::{MotionPathSample, sample_motion_path_2d};
 pub use rotation_eval::{
     CompiledQuatBatch, CompiledQuatPlan, QuatBlendMode, QuatEvalRequest,
     evaluate_euler_group_to_quat, evaluate_quat_at, evaluate_quat_at_view,
