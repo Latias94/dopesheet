@@ -3,7 +3,9 @@ use dopesheet::interaction::{
     CursorHint, Modifiers, PointerButton, TimelineInput, TimelineKey, WheelGranularity,
 };
 use dopesheet::nle::PlanResult;
-use dopesheet::studio::{FocusArbitration, FocusState, key_allows_repeat};
+use dopesheet::studio::{
+    FocusArbitration, FocusOwner, FocusState, StudioFocusRing, StudioRegion, key_allows_repeat,
+};
 use dopesheet::time::TickReal;
 use dopesheet::view::{ViewRevisions, Viewport2D};
 use dopesheet::{DocumentStamp, DopesheetWorkspace, LeaseId, TimelineEditor};
@@ -31,6 +33,7 @@ pub(crate) struct CanvasInput {
     hover_sample: Option<HoverSample>,
     last_cursor: Option<CursorHint>,
     keyboard: Option<Id>,
+    last_focus_owner: Option<FocusOwner>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +71,10 @@ impl CanvasInput {
         self.grabbed.is_some()
     }
 
+    pub(crate) fn focus_owner(&self) -> FocusOwner {
+        self.last_focus_owner.unwrap_or(FocusOwner::None)
+    }
+
     pub(crate) fn cancel(
         &mut self,
         ws: &mut TimelineEditor<'_>,
@@ -90,11 +97,14 @@ impl CanvasInput {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
         ui: &Ui,
         ws: &mut TimelineEditor<'_>,
         origin: [f32; 2],
+        inline_rename_active: bool,
+        focus_ring: &mut StudioFocusRing,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let canvas_id = ui.get_id("##dopesheet-canvas");
@@ -150,6 +160,7 @@ impl CanvasInput {
             .any(|button| ui.is_mouse_clicked(button));
         if self.grabbed.is_some() || (click && hovered) {
             self.keyboard = Some(canvas_id);
+            focus_ring.set(StudioRegion::TimelineCanvas);
             ui.with_current_state_storage(|mut storage| {
                 storage.set_int(owner_key, canvas_id.raw() as i32);
             });
@@ -221,14 +232,35 @@ impl CanvasInput {
             && ui.with_current_state_storage(|storage| {
                 storage.get_int(owner_key, 0) as u32 == canvas_id.raw()
             });
-        let focus = FocusArbitration::decide(FocusState {
+        let focus_state = FocusState {
             active_gesture: self.has_capture(),
             active_text_input: io.want_text_input()
                 || (!self.has_capture() && ui.is_any_item_active()),
             open_popup: ui.is_popup_open_with_flags("", PopupQueryFlags::ANY_POPUP),
             canvas_hovered: hovered,
             canvas_focused: owner,
-        });
+        };
+        let focus = FocusArbitration::decide_with_inline_rename(focus_state, inline_rename_active);
+        self.last_focus_owner = Some(focus.owner);
+
+        // Route Tab / Shift+Tab across StudioFocusRing when no gesture/rename/text/popup owns focus.
+        if ui.is_key_pressed_with_repeat(Key::Tab, false)
+            && let Some(next_region) = FocusArbitration::handle_tab(
+                focus_ring,
+                focus_state,
+                inline_rename_active,
+                modifiers.shift,
+            )
+        {
+            if next_region == StudioRegion::TimelineCanvas {
+                self.keyboard = Some(canvas_id);
+                ui.with_current_state_storage(|mut storage| {
+                    storage.set_int(owner_key, canvas_id.raw() as i32);
+                });
+            }
+            out.needs_redraw = true;
+        }
+
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
         if focus.allow_wheel_zoom && self.grabbed.is_none() && wheel != (0.0, 0.0) {
             let input = ws.session().wheel_input_with_granularity(
@@ -298,6 +330,8 @@ impl CanvasInput {
             (Key::Escape, TimelineKey::Escape),
             (Key::Delete, TimelineKey::Delete),
             (Key::Backspace, TimelineKey::Backspace),
+            (Key::F2, TimelineKey::F2),
+            (Key::Tab, TimelineKey::Tab),
             (Key::A, TimelineKey::KeyA),
             (Key::C, TimelineKey::KeyC),
             (Key::V, TimelineKey::KeyV),

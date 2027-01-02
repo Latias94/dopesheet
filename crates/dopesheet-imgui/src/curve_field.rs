@@ -2,14 +2,17 @@ use dear_imgui_rs::Ui;
 use dopesheet::curve::{Interpolation, KeyTangent, TangentMode};
 use dopesheet::error::Result;
 use dopesheet::interaction::plan_replace_curve_keys;
-use dopesheet::model::{CurveKey, CurveTrack, TrackKind};
+use dopesheet::model::{CurveKey, CurveTrack, TrackKind, UnitTag};
 use dopesheet::nle::PlanResult;
+use dopesheet::studio::{CurveFieldSpec, format_curve_value};
 use dopesheet::time::{FLICKS_PER_SECOND, Tick};
 use dopesheet::view::{TimelineViewSnapshot, ViewOverlayInput, Viewport2D, build_view_snapshot};
 use dopesheet::{DocId, DopesheetWorkspace, TrackId};
 
 use crate::draw::Canvas;
-use crate::{TimelineTheme, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
+use crate::{
+    StackLabel, TimelineTheme, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput,
+};
 
 const START: Tick = Tick::ZERO;
 const END: Tick = Tick(FLICKS_PER_SECOND);
@@ -51,12 +54,13 @@ impl CurvePreset {
     }
 }
 
-/// Pixel sizes and palette for the inline preview and popup graph.
+/// Pixel sizes, unit metadata, and palette for the inline preview and popup graph.
 #[derive(Clone, Copy, Debug)]
 pub struct CurveFieldConfig {
     pub preview_size: [f32; 2],
     pub editor_size: [f32; 2],
     pub theme: TimelineTheme,
+    pub unit: UnitTag,
 }
 
 impl Default for CurveFieldConfig {
@@ -65,7 +69,16 @@ impl Default for CurveFieldConfig {
             preview_size: [200.0, 62.0],
             editor_size: [396.0, 234.0],
             theme: TimelineTheme::default(),
+            unit: UnitTag::Normalized01,
         }
+    }
+}
+
+impl CurveFieldConfig {
+    /// Returns the headless [`CurveFieldSpec`] for [`Self::unit`].
+    #[inline]
+    pub const fn spec(&self) -> CurveFieldSpec {
+        CurveFieldSpec::for_unit(self.unit)
     }
 }
 
@@ -154,6 +167,14 @@ impl CurveField {
         let _id = ui.push_id(label);
         let head = self.ws.doc().history_head();
         ui.text(label);
+        if let Ok(curve) = self.ws.doc().curve_track(self.track)
+            && let Some(&last_val) = curve.values().last()
+        {
+            let mut val_buf = StackLabel::<48>::new();
+            format_curve_value(last_val, config.unit, &mut val_buf);
+            ui.same_line();
+            ui.text_disabled(val_buf.as_str());
+        }
         let size = config
             .preview_size
             .map(|side| if side.is_finite() { side.max(1.0) } else { 1.0 });
@@ -184,6 +205,7 @@ impl CurveField {
             let theme = TimelineWidgetConfig {
                 theme: config.theme,
                 track_header_width: 0.0,
+                show_range_bars: false,
                 ..TimelineWidgetConfig::default()
             };
             self.editor.show_canvas(

@@ -3,15 +3,17 @@ use dopesheet::DocumentStamp;
 use dopesheet::format::format_unit_suffix as append_unit;
 use dopesheet::interaction::{EditCapabilities as Caps, Modifiers, SelectionSet};
 use dopesheet::model::{TimelineDoc, TrackFlags, UnitTag};
-use dopesheet::studio::{DropZone, OutlinerController, OutlinerFlag};
-use dopesheet::transaction::EditOutcome;
-use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
+use dopesheet::studio::{
+    DropZone, FilterChipState, InlineRenameState, OutlinerController, OutlinerFlag,
+};
+use dopesheet::transaction::{EditDelta, EditOutcome};
+use dopesheet::view::{TrackKindFilter, VisibleTrackKind, VisibleTrackRow};
 use dopesheet::{OutlinerCommand, TimelineEditor, TrackId};
 
 use crate::StackLabel;
 use crate::draw::Canvas;
 use crate::theme::alpha;
-use crate::widget::tooltip;
+use crate::widget::{Toolbar, toggle, tooltip};
 
 const TRACK_PAYLOAD: &str = "dopesheet-track";
 
@@ -28,6 +30,172 @@ pub(crate) enum OutlinerAction {
         outcome: EditOutcome,
         label: &'static str,
     },
+    Delta {
+        delta: EditDelta,
+        label: &'static str,
+    },
+    ToggleCurvePin(TrackId),
+    BeginRename(TrackId),
+}
+
+/// Renders the structured v0.8 Outliner filter bar backed by [`FilterChipState`].
+/// Keeps Search, Anim, and Sel at their canonical leading positions for layout stability.
+pub(crate) fn filter_chip_bar(ui: &Ui, chips: &mut FilterChipState) -> bool {
+    let mut toolbar = Toolbar::new(ui);
+
+    let search_width = toolbar.width.clamp(1.0, 184.0);
+    toolbar.item(search_width);
+    ui.set_next_item_width(search_width);
+    let mut changed = ui
+        .input_text("##track-search", &mut chips.name_query)
+        .hint("Search tracks")
+        .build();
+
+    toolbar.item(43.0);
+    if toggle(
+        ui,
+        "Anim",
+        chips.animated_only,
+        43.0,
+        "Show animated tracks only",
+    ) {
+        chips.toggle_animated_only();
+        changed = true;
+    }
+
+    toolbar.item(37.0);
+    if toggle(
+        ui,
+        "Sel",
+        chips.selected_only,
+        37.0,
+        "Show selected tracks only",
+    ) {
+        chips.toggle_selected_only();
+        changed = true;
+    }
+
+    if toolbar.width >= 560.0 {
+        toolbar.item(38.0);
+        if toggle(
+            ui,
+            "Fx",
+            chips.has_modifiers_only,
+            38.0,
+            "Show tracks with curve modifiers only",
+        ) {
+            chips.toggle_modifiers_only();
+            changed = true;
+        }
+
+        let (lock_label, lock_on, lock_hint) = match chips.locked_filter {
+            None => (
+                "Lock",
+                false,
+                "Filter by lock state: All (click for Locked)",
+            ),
+            Some(true) => (
+                "Locked",
+                true,
+                "Filter: Locked tracks only (click for Unlocked)",
+            ),
+            Some(false) => ("Unlk", true, "Filter: Unlocked tracks only (click for All)"),
+        };
+        toolbar.item(50.0);
+        if toggle(ui, lock_label, lock_on, 50.0, lock_hint) {
+            chips.cycle_locked_filter();
+            changed = true;
+        }
+
+        for (label, width, bit, hint) in [
+            ("Crv", 34.0, TrackKindFilter::CURVE, "Filter: Curve tracks"),
+            (
+                "Qat",
+                34.0,
+                TrackKindFilter::QUAT,
+                "Filter: Quaternion tracks",
+            ),
+            ("Clp", 34.0, TrackKindFilter::CLIP, "Filter: Clip tracks"),
+            (
+                "Dsc",
+                34.0,
+                TrackKindFilter::DISCRETE,
+                "Filter: Discrete tracks",
+            ),
+            (
+                "Mrk",
+                36.0,
+                TrackKindFilter::MARKER,
+                "Filter: Marker tracks",
+            ),
+        ] {
+            let on = !chips.kind_mask.is_empty() && chips.kind_mask.contains(bit);
+            toolbar.item(width);
+            if toggle(ui, label, on, width, hint) {
+                chips.toggle_kind(bit);
+                changed = true;
+            }
+        }
+
+        if chips.active_chip_count() > 0 || !chips.name_query.is_empty() {
+            toolbar.item(30.0);
+            if ui.button_with_size("X", [30.0, 0.0]) {
+                chips.clear_all();
+                changed = true;
+            }
+            tooltip(ui, "Clear all track filters");
+        }
+    } else {
+        toolbar.item(50.0);
+        let active_extra = chips.has_modifiers_only
+            || chips.locked_filter.is_some()
+            || !chips.kind_mask.is_empty();
+        if toggle(ui, "Chips", active_extra, 50.0, "Structured track filters") {
+            ui.open_popup("##filter-chips-popup");
+        }
+        if let Some(_popup) = ui.begin_popup("##filter-chips-popup") {
+            if ui.menu_item_enabled_selected_no_shortcut(
+                "Has Modifiers (Fx)",
+                chips.has_modifiers_only,
+                true,
+            ) {
+                chips.toggle_modifiers_only();
+                changed = true;
+            }
+            let lock_text = match chips.locked_filter {
+                None => "Lock: All",
+                Some(true) => "Lock: Locked Only",
+                Some(false) => "Lock: Unlocked Only",
+            };
+            if ui.menu_item(lock_text) {
+                chips.cycle_locked_filter();
+                changed = true;
+            }
+            ui.separator();
+            for (label, bit) in [
+                ("Curves", TrackKindFilter::CURVE),
+                ("Quaternions", TrackKindFilter::QUAT),
+                ("Clips", TrackKindFilter::CLIP),
+                ("Discrete", TrackKindFilter::DISCRETE),
+                ("Markers", TrackKindFilter::MARKER),
+            ] {
+                let on = !chips.kind_mask.is_empty() && chips.kind_mask.contains(bit);
+                if ui.menu_item_enabled_selected_no_shortcut(label, on, true) {
+                    chips.toggle_kind(bit);
+                    changed = true;
+                }
+            }
+            if chips.active_chip_count() > 0 || !chips.name_query.is_empty() {
+                ui.separator();
+                if ui.menu_item("Clear All Filters") {
+                    chips.clear_all();
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    changed
 }
 
 pub(crate) fn track_headers(
@@ -36,6 +204,7 @@ pub(crate) fn track_headers(
     width: f32,
     ws: &TimelineEditor<'_>,
     controller: &OutlinerController,
+    rename: &InlineRenameState,
 ) {
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
@@ -74,7 +243,17 @@ pub(crate) fn track_headers(
             if let Some(entry) = ws.doc().track(row.track_id) {
                 let layout = RowLayout::new(width, row);
                 panel.row_background(snapshot, index, width);
-                paint_row(ui, panel, width, row, layout, entry, controller);
+                let renaming_this = rename.active_track() == Some(row.track_id);
+                paint_row(
+                    ui,
+                    panel,
+                    width,
+                    row,
+                    layout,
+                    entry,
+                    controller,
+                    renaming_this,
+                );
             }
         }
         if panes.graph.is_some() {
@@ -98,6 +277,8 @@ struct RowLayout {
     content_x: f32,
     name_x: f32,
     flags_start: f32,
+    pin_rect: Option<([f32; 2], [f32; 2])>,
+    name_limit_x: f32,
     buttons: bool,
     group: bool,
 }
@@ -106,18 +287,33 @@ impl RowLayout {
     fn new(width: f32, row: VisibleTrackRow) -> Self {
         let top = row.row_y_px;
         let bottom = top + row.height_px;
+        let center = top.midpoint(bottom);
         let buttons = width >= 144.0 && row.height_px >= 14.0;
         let flags_start = width - if buttons { 76.0 } else { 4.0 };
-        let content_x = (10.0 + row.depth as f32 * 12.0).min((flags_start - 28.0).max(0.0));
+        let supports_pin = matches!(
+            row.kind,
+            VisibleTrackKind::Curve | VisibleTrackKind::Quat | VisibleTrackKind::Marker
+        );
+        let show_pin = buttons && supports_pin && width >= 172.0;
+        let pin_rect = show_pin.then(|| {
+            let x1 = flags_start - 2.0;
+            let x0 = (x1 - 20.0).max(0.0);
+            let half = row.height_px.min(22.0) * 0.5;
+            ([x0, center - half], [x1, center + half])
+        });
+        let name_limit_x = pin_rect.map_or(flags_start, |(min, _)| min[0] - 2.0);
+        let content_x = (10.0 + row.depth as f32 * 12.0).min((name_limit_x - 28.0).max(0.0));
         let group = row.kind == VisibleTrackKind::Group;
         let name_x = if group { content_x + 22.0 } else { content_x };
         Self {
             top,
             bottom,
-            center: top.midpoint(bottom),
+            center,
             content_x,
             name_x,
             flags_start,
+            pin_rect,
+            name_limit_x,
             buttons,
             group,
         }
@@ -130,12 +326,15 @@ impl RowLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn header_input(
     ui: &Ui,
     panel: Canvas<'_, '_>,
     width: f32,
     ws: &TimelineEditor<'_>,
     controller: &mut OutlinerController,
+    rename: &mut InlineRenameState,
+    rename_focus_pending: &mut bool,
 ) -> Option<OutlinerAction> {
     let panes = ws.session().viewport.pane_y_ranges();
     let (top, bottom) = panes.dopesheet.or(panes.graph)?;
@@ -148,6 +347,19 @@ pub(crate) fn header_input(
     let _clip = ui.push_clip_rect(min, max, true);
     let mut action = None;
     let rows = ws.header_rows();
+
+    // F2 begins inline rename for the primary selected track when no rename is active.
+    if !rename.is_active()
+        && ui.is_window_focused()
+        && !ui.io().want_text_input()
+        && ui.is_key_pressed_with_repeat(Key::F2, false)
+        && ws.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+        && let Some(track) = ws.session().selection.primary_track()
+        && rename.begin(ws.doc(), track)
+    {
+        *rename_focus_pending = true;
+    }
+
     for &row in rows {
         let layout = RowLayout::new(width, row);
         let row_top = layout.top.max(top);
@@ -161,6 +373,8 @@ pub(crate) fn header_input(
                 ws,
                 rows,
                 controller,
+                rename,
+                rename_focus_pending,
                 [right, row_top, row_bottom],
             )
             .or(action);
@@ -220,17 +434,58 @@ fn row_input(
     ws: &TimelineEditor<'_>,
     visible_rows: &[VisibleTrackRow],
     controller: &mut OutlinerController,
+    rename: &mut InlineRenameState,
+    rename_focus_pending: &mut bool,
     [right, row_top, row_bottom]: [f32; 3],
 ) -> Option<OutlinerAction> {
     let doc = ws.doc();
     let track = row.track_id;
     let caps = ws.edit_capabilities();
     let editable = caps.contains(Caps::HIERARCHY);
+    let can_rename = caps.contains(Caps::TRACK_PROPERTIES) && !row.effective_locked;
     let entry = doc.track(track)?;
     let name = &entry.properties().name;
     let _slot = ui.push_id(track.index() as i32);
     let _generation = ui.push_id(track.generation() as i32);
     let mut action = None;
+
+    // Active inline rename editor for this row.
+    if rename.active_track() == Some(track) {
+        let input_x0 = layout.name_x + 10.0;
+        let input_x1 = layout.name_limit_x.min(right);
+        let input_w = (input_x1 - input_x0).max(40.0);
+        let input_y = (layout.center - ui.frame_height() * 0.5).clamp(row_top, row_bottom);
+        ui.set_cursor_screen_pos(panel.point([input_x0, input_y]));
+        ui.set_next_item_width(input_w);
+        if *rename_focus_pending {
+            ui.set_keyboard_focus_here();
+            *rename_focus_pending = false;
+        }
+        let enter_pressed = ui
+            .input_text("##inline-rename", &mut rename.buffer)
+            .enter_returns_true(true)
+            .auto_select_all(true)
+            .build();
+        let escaped = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
+        let deactivated = ui.is_item_deactivated();
+        if escaped {
+            rename.cancel();
+        } else if enter_pressed || deactivated {
+            match rename.commit(doc) {
+                Ok(Some(delta)) => {
+                    action = Some(OutlinerAction::Delta {
+                        delta,
+                        label: "Rename track",
+                    });
+                }
+                Ok(None) | Err(_) => {
+                    rename.cancel();
+                }
+            }
+        }
+        return action;
+    }
+
     let button = |id, [x, y]: [f32; 2], [x1, y1]: [f32; 2]| {
         let (y, y1) = (y.max(row_top), y1.min(row_bottom));
         let x1 = x1.min(right);
@@ -254,10 +509,19 @@ fn row_input(
     if let Some(clicked) = button(
         "##select",
         [layout.name_x, row_top],
-        [layout.flags_start, row_bottom],
+        [layout.name_limit_x, row_bottom],
     ) {
-        if clicked && caps.contains(Caps::SELECTION) {
-            let io = ui.io();
+        let io = ui.io();
+        let no_mods = !io.key_shift() && !io.key_ctrl() && !io.key_alt() && !io.key_super();
+        let already_selected = ws.session().selection.tracks.as_slice() == [track];
+        if can_rename
+            && no_mods
+            && already_selected
+            && ui.is_item_hovered()
+            && ui.is_mouse_double_clicked(MouseButton::Left)
+        {
+            action = Some(OutlinerAction::BeginRename(track));
+        } else if clicked && caps.contains(Caps::SELECTION) {
             let modifiers = Modifiers {
                 shift: io.key_shift(),
                 ctrl: io.key_ctrl(),
@@ -297,6 +561,28 @@ fn row_input(
                         flag,
                     }));
                 }
+            }
+            ui.separator();
+            if ui.menu_item_enabled_selected("Rename Track", Some("F2"), false, can_rename) {
+                action = Some(OutlinerAction::BeginRename(track));
+            }
+            if matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Quat)
+                && ui.menu_item_enabled_selected_no_shortcut("Pin Curve", row.curve_pinned, true)
+            {
+                action = Some(OutlinerAction::ToggleCurvePin(track));
+            }
+            if row.kind == VisibleTrackKind::Marker
+                && ui.menu_item_enabled_selected_no_shortcut(
+                    "Pin Marker Track to Ruler",
+                    row.ruler_pinned,
+                    caps.contains(Caps::TRACK_PROPERTIES) && !row.effective_locked,
+                )
+                && let Ok(Some(delta)) = OutlinerController::plan_toggle_ruler_pinned(doc, track)
+            {
+                action = Some(OutlinerAction::Delta {
+                    delta,
+                    label: "Toggle ruler pin",
+                });
             }
         }
         if !name.is_empty() {
@@ -384,6 +670,39 @@ fn row_input(
             }
         }
     }
+
+    // Curve Pin (`P`) or Marker Ruler Pin (`R`) toggle button to the left of M/S/L.
+    if let Some((pmin, pmax)) = layout.pin_rect {
+        let is_marker = row.kind == VisibleTrackKind::Marker;
+        let can_pin =
+            !is_marker || (caps.contains(Caps::TRACK_PROPERTIES) && !row.effective_locked);
+        let _dis = ui.begin_disabled_with_cond(!can_pin);
+        if let Some(clicked) = button("##pin", pmin, pmax) {
+            if clicked && can_pin {
+                if is_marker {
+                    if let Ok(Some(delta)) =
+                        OutlinerController::plan_toggle_ruler_pinned(doc, track)
+                    {
+                        action = Some(OutlinerAction::Delta {
+                            delta,
+                            label: "Toggle ruler pin",
+                        });
+                    }
+                } else {
+                    action = Some(OutlinerAction::ToggleCurvePin(track));
+                }
+            }
+            tooltip(
+                ui,
+                if is_marker {
+                    "Pin marker track to ruler section ribbon"
+                } else {
+                    "Pin curve in Graph Editor (for Solo/Dim isolation)"
+                },
+            );
+        }
+    }
+
     if layout.buttons {
         for (index, (flag, oflag, hint, label)) in TRACK_FLAGS.into_iter().enumerate() {
             let can_edit = flag_editable(ws, row, flag);
@@ -412,6 +731,7 @@ fn preview_reparent(
     probe.finish_reparent_drop(doc, target, zone)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_row(
     ui: &Ui,
     panel: Canvas<'_, '_>,
@@ -420,6 +740,7 @@ fn paint_row(
     layout: RowLayout,
     entry: &dopesheet::model::TrackEntry,
     controller: &OutlinerController,
+    renaming_this: bool,
 ) {
     let RowLayout {
         top,
@@ -427,9 +748,11 @@ fn paint_row(
         center,
         content_x,
         name_x: start,
-        flags_start,
+        pin_rect,
+        name_limit_x,
         buttons,
         group,
+        ..
     } = layout;
     let theme = panel.theme;
     let props = entry.properties();
@@ -467,41 +790,114 @@ fn paint_row(
     append_unit(row.unit, &mut unit);
     let unit_width = ui.calc_text_size(unit.as_str())[0] + 10.0;
     let name_left = start + 13.0;
-    let mut name_right = flags_start - 3.0;
-    if row.unit != UnitTag::Unitless && name_right - name_left > unit_width + 32.0 {
-        panel.fill(
-            [name_right - unit_width, y - 1.0],
-            [name_right, y + text_height + 1.0],
-            theme.header,
-            4.0,
-        );
-        panel.outline(
-            [name_right - unit_width, y - 1.0],
-            [name_right, y + text_height + 1.0],
-            theme.border,
-            4.0,
-        );
-        panel.text([name_right - unit_width + 5.0, y], theme.muted_text, &unit);
-        name_right -= unit_width + 5.0;
+    let mut name_right = name_limit_x - 3.0;
+    if !renaming_this {
+        if row.unit != UnitTag::Unitless && name_right - name_left > unit_width + 32.0 {
+            panel.fill(
+                [name_right - unit_width, y - 1.0],
+                [name_right, y + text_height + 1.0],
+                theme.header,
+                4.0,
+            );
+            panel.outline(
+                [name_right - unit_width, y - 1.0],
+                [name_right, y + text_height + 1.0],
+                theme.border,
+                4.0,
+            );
+            panel.text([name_right - unit_width + 5.0, y], theme.muted_text, &unit);
+            name_right -= unit_width + 5.0;
+        }
+        if row.has_modifiers && name_right - name_left > 26.0 {
+            name_right -= ui.calc_text_size("fx")[0];
+            panel.text([name_right, y], theme.modifier, "fx");
+            name_right -= 4.0;
+        }
+        if name_right > name_left {
+            let _name_clip = panel.draw.push_clip_rect(
+                panel.point([name_left, top]),
+                panel.point([name_right, bottom]),
+                true,
+            );
+            let name = if props.name.is_empty() {
+                if group { "Group" } else { "Track" }
+            } else {
+                &props.name
+            };
+            // Search query UTF-8 substring highlight (`VisibleTrackRow::name_match`).
+            if let Some((m_start, m_end)) = row.name_match {
+                let s = m_start as usize;
+                let e = m_end as usize;
+                if s < e && e <= name.len() && name.is_char_boundary(s) && name.is_char_boundary(e)
+                {
+                    let prefix_w = if s > 0 {
+                        ui.calc_text_size(&name[..s])[0]
+                    } else {
+                        0.0
+                    };
+                    let match_w = ui.calc_text_size(&name[s..e])[0];
+                    panel.fill(
+                        [name_left + prefix_w - 1.0, y],
+                        [name_left + prefix_w + match_w + 1.0, y + text_height],
+                        theme.search_highlight,
+                        2.0,
+                    );
+                }
+            }
+            panel.text([name_left, y], color, name);
+        }
     }
-    if row.has_modifiers && name_right - name_left > 26.0 {
-        name_right -= ui.calc_text_size("fx")[0];
-        panel.text([name_right, y], theme.modifier, "fx");
-        name_right -= 4.0;
-    }
-    if name_right > name_left {
-        let _name_clip = panel.draw.push_clip_rect(
-            panel.point([name_left, top]),
-            panel.point([name_right, bottom]),
-            true,
-        );
-        let name = if props.name.is_empty() {
-            if group { "Group" } else { "Track" }
+
+    // Paint Curve Pin (`P`) or Marker Ruler Pin (`R`) badge.
+    if let Some((min, max)) = pin_rect {
+        let is_marker = row.kind == VisibleTrackKind::Marker;
+        let pinned = if is_marker {
+            row.ruler_pinned
         } else {
-            &props.name
+            row.curve_pinned
         };
-        panel.text([name_left, y], color, name);
+        let label = if is_marker { "R" } else { "P" };
+        let badge_color = if is_marker {
+            theme.marker
+        } else {
+            theme.selection
+        };
+        let [mx, my] = ui.mouse_pos();
+        let [pin_left, pin_top] = panel.point(min);
+        let [pin_right, pin_bottom] = panel.point(max);
+        let [cl, ct] = panel.draw.clip_rect_min();
+        let [cr, cb] = panel.draw.clip_rect_max();
+        let hovered = ui.is_window_hovered()
+            && (pin_left.max(cl)..pin_right.min(cr)).contains(&mx)
+            && (pin_top.max(ct)..pin_bottom.min(cb)).contains(&my);
+        if pinned || hovered {
+            let bg = if hovered {
+                alpha(theme.hover_accent, 0.18)
+            } else {
+                alpha(badge_color, 0.24)
+            };
+            panel.fill(
+                [min[0] + 1.0, min[1] + 1.0],
+                [max[0] - 1.0, max[1] - 1.0],
+                bg,
+                5.0,
+            );
+        }
+        let text_col = if pinned {
+            badge_color
+        } else if hovered {
+            theme.hover_accent
+        } else {
+            alpha(theme.muted_text, 0.72)
+        };
+        let w_btn = max[0] - min[0];
+        panel.text(
+            [min[0] + (w_btn - ui.calc_text_size(label)[0]) * 0.5, y],
+            text_col,
+            label,
+        );
     }
+
     if buttons {
         for (index, (flag, oflag, _, label)) in TRACK_FLAGS.into_iter().enumerate() {
             let (min, max) = layout.flag_rect(index, row.height_px);

@@ -209,22 +209,24 @@ fn right_mouse_menu_edits_the_hit_key_without_replacing_selection() {
     });
     imgui.mouse(point);
     imgui.button(MouseButton::Right, true);
-    let mut mirror_item = [0.0; 2];
+    let mut delete_item = [0.0; 2];
     imgui.frame(|ui| {
         let output = widget.show(ui, "timeline", &mut ws, &config).unwrap();
         assert!(output.canvas_hovered);
         let _id = ui.push_id("timeline");
         assert!(ui.is_popup_open("##timeline-context"));
-        // Eight menu rows and two separators precede Mirror Value.
-        mirror_item = [
+        // Declarative ContextMenuModel::build_menu_entries layout for Curve Key:
+        // 4 submenus (Interpolation, Tangent Mode, Tangent Handles, Keyframe Type),
+        // separator, Copy Keys, Paste Keys, Transform Keys submenu, separator, Delete Keys.
+        delete_item = [
             point[0] + 38.0,
-            point[1] + 18.0 + 8.0 * ui.text_line_height_with_spacing(),
+            point[1] + 22.0 + 7.5 * ui.text_line_height_with_spacing(),
         ];
     });
     assert_eq!(ws.session().selection.keys, [(track, a)]);
     assert_eq!(ws.history().current_position(), 0);
     imgui.button(MouseButton::Right, false);
-    imgui.mouse(mirror_item);
+    imgui.mouse(delete_item);
     imgui.frame(|ui| {
         widget.show(ui, "timeline", &mut ws, &config).unwrap();
     });
@@ -235,7 +237,8 @@ fn right_mouse_menu_edits_the_hit_key_without_replacing_selection() {
         });
     }
     assert_eq!(key(&ws, track, a).value.to_bits(), 1.0_f64.to_bits());
-    assert_eq!(key(&ws, track, b).value.to_bits(), (-2.0_f64).to_bits());
+    assert!(ws.doc().curve_track(track).unwrap().key(b).is_none());
+    assert_eq!(ws.session().selection.keys, [(track, a)]);
     assert_eq!(ws.history().current_position(), 1);
 }
 

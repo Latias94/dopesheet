@@ -1,22 +1,53 @@
-use dear_imgui_rs::{DragFlags, Id, Key, NumericFormat, Ui};
+use dear_imgui_rs::{ColorEditFlags, DragFlags, Id, Key, NumericFormat, Ui};
 use dopesheet::DocumentStamp;
-use dopesheet::curve::Interpolation;
+use dopesheet::curve::{Interpolation, QuatInterp, TangentFlags};
 use dopesheet::error::Result;
-use dopesheet::interaction::EditCapabilities as Caps;
-use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
+use dopesheet::interaction::{
+    EditCapabilities as Caps, EulerFilterOptions, TimeWarpConvertPolicy,
+    plan_align_quat_hemispheres, plan_break_tangents, plan_enable_clip_time_warp_curve,
+    plan_euler_filter, plan_flatten_tangents, plan_insert_speed_ramp_point, plan_set_key_types,
+    plan_set_tangent_weighted, plan_unify_tangents,
+};
+use dopesheet::model::{
+    ChannelGroup, Clip, ClipLoopMode, ClipTimeWarp, CurveKey, DiscreteKind, KeyframeType,
+    PayloadMeta, PayloadMetaKey, TimelineDoc, TrackKind, UnitTag,
+};
 use dopesheet::studio::{
-    ClipInspectorSnapshot, FieldValue, InspectorModel, KeyInspectorSnapshot, SelectionInspection,
-    TextEditOutcome, TextEditState,
+    ClipInspectorSnapshot, CompoundCommitPlan, CompoundEditSession, CompoundInspectorSnapshot,
+    CurveFieldSpec, FieldValue, InspectorModel, KeyInspectorSnapshot, ScopedTextEdit,
+    SelectionInspection, SelectionKey, TextEditOutcome, parse_curve_value,
 };
 use dopesheet::time::Tick;
-use dopesheet::transaction::EditOutcome;
+use dopesheet::transaction::{EditDelta, EditOp, EditOutcome};
 use dopesheet::{
     ClipFieldEdit, ClipId, CoalesceKey, DopesheetWorkspace, KeyFieldEdit, KeyId, MarkerFieldEdit,
-    MarkerId, MultiViewHost, SessionId, TimelineEditor, TrackId,
+    MarkerId, MultiViewHost, PayloadId, SessionId, TimelineEditor, TrackId,
 };
 
-use crate::StackLabel;
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
+use crate::{StackLabel, TimelineTheme};
+
+const KEYFRAME_TYPES: [(&str, KeyframeType); 5] = [
+    ("Keyframe", KeyframeType::Keyframe),
+    ("Breakdown", KeyframeType::Breakdown),
+    ("Extreme", KeyframeType::Extreme),
+    ("Jitter", KeyframeType::Jitter),
+    ("Moving Hold", KeyframeType::MovingHold),
+];
+
+const QUAT_INTERPS: [(&str, QuatInterp); 4] = [
+    ("Constant", QuatInterp::Constant),
+    ("Slerp", QuatInterp::Slerp),
+    ("Squad", QuatInterp::Squad),
+    ("Cubic Hermite", QuatInterp::CubicHermite),
+];
+
+const DISCRETE_KINDS: [(&str, DiscreteKind); 4] = [
+    ("Opaque", DiscreteKind::Opaque),
+    ("Bool", DiscreteKind::Bool),
+    ("Enum", DiscreteKind::Enum),
+    ("String", DiscreteKind::String),
+];
 
 /// Reads the canonical key, replaces one field and submits the change under the workspace commit policy.
 pub fn apply_key_field_edit(
@@ -37,27 +68,88 @@ pub fn apply_clip_field_edit(
     Ok(ws.apply_clip_field_edit(id, edit, None)?.is_some())
 }
 
-/// Shows authored fields for the selected scalar key(s), clip(s), or marker(s),
-/// supporting both single-object rich editing and multi-select `Uniform` / `Mixed` batch editing
-/// backed by [`dopesheet::studio::InspectorModel`] and [`dopesheet::studio::TextEditState`].
+/// Shows authored fields for selected scalar/quat/discrete keys, compound channel groups
+/// (`ColorRgba`, `Vec2`, `Vec3`, `Vec4`, `Euler`), clips, or markers backed by
+/// [`dopesheet::studio::InspectorModel`], [`CompoundEditSession`], and [`ScopedTextEdit`].
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     pending: Option<NumericDraft>,
-    text_edit: TextEditState,
-    text_scope: Option<TextScope>,
+    compound_draft: Option<CompoundDraft>,
+    text_edit: ScopedTextEdit,
+    text_guard: Option<(DocumentStamp, SessionId)>,
+    new_meta_payload: i64,
+    new_meta_label: String,
+    new_meta_color_idx: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TextScope {
-    stamp: DocumentStamp,
+type LabeledDelta = (EditDelta, &'static str);
+type LabeledOutcome = (EditOutcome, &'static str);
+type CompoundCommitRequest = (CompoundInspectorSnapshot, Vec<f64>, u8, &'static str);
+
+#[derive(Clone, Debug)]
+struct CompoundDraft {
     session: SessionId,
-    selection_rev: u64,
-    target_id: u64,
+    base_snap: CompoundInspectorSnapshot,
+    values: Vec<f64>,
+    dirty_mask: u8,
 }
 
 impl TimelineInspector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Commits a compound edit using [`CompoundEditSession`] (`Begin -> Update -> prepare_commit`)
+    /// so all channel edits publish as one atomic Undo entry under any `CommitPolicy` /
+    /// `HistoryPolicy` combination.
+    pub fn commit_compound_edit(
+        view: &mut TimelineEditor<'_>,
+        snap: &CompoundInspectorSnapshot,
+        values: &[f64],
+        dirty_mask: u8,
+        label: &'static str,
+    ) -> Result<bool> {
+        let session_id = view.session().id();
+        let has_active_preview = view.doc().active_preview_stamp().is_some();
+        let delta = if has_active_preview {
+            match InspectorModel::plan_set_compound_values_masked(
+                view.doc(),
+                snap,
+                values,
+                dirty_mask,
+            )? {
+                EditOutcome::Changed(delta) => Some(delta),
+                EditOutcome::NoChange => None,
+            }
+        } else {
+            let doc_mut = match view {
+                TimelineEditor::Workspace(ws) => ws.doc_mut(),
+                TimelineEditor::Pane { host, .. } => host.doc_mut(),
+            };
+            let mut edit_session = CompoundEditSession::begin(doc_mut, session_id, snap)?;
+            let update_res = edit_session.update(doc_mut, values, dirty_mask);
+            let plan_res = match update_res {
+                Ok(_) => edit_session.prepare_commit(doc_mut),
+                Err(err) => Err(err),
+            };
+            let extracted = match plan_res {
+                Ok(Some(CompoundCommitPlan::Prepared(prepared))) => {
+                    Ok(Some(prepared.delta().clone()))
+                }
+                Ok(Some(CompoundCommitPlan::Delta(delta))) => Ok(Some(delta)),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            };
+            // Always release the temporary preview lease so MultiViewHost's `expected_preview`
+            // stays synchronized prior to publishing `delta` under the host commit policy.
+            let _ = edit_session.cancel(doc_mut);
+            extracted?
+        };
+        if let Some(delta) = delta {
+            Ok(view.apply_edit(&delta, label)?.is_some())
+        } else {
+            Ok(false)
+        }
     }
 
     /// Renders the inspector and returns whether a field was published.
@@ -83,6 +175,7 @@ impl TimelineInspector {
         let stamp = doc.stamp();
         let session = view.session().id();
         let ruler_mode = view.session().viewport.ruler_mode;
+        let playhead_tick = view.playback().playhead().floor_tick();
         let identity = format!(
             "{}/{}/{}",
             doc.instance_id().as_u64(),
@@ -90,20 +183,28 @@ impl TimelineInspector {
             stamp.history_head.0
         );
         let _identity = ui.push_id(identity.as_str());
-        let selection_rev = view.session().selection.revision();
         let caps = view.edit_capabilities();
         let cancelled = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
+        let selection = &view.session().selection;
+        let selection_key = SelectionKey::from_selection(selection);
         if cancelled
-            || self.text_scope.is_some_and(|scope| {
-                scope.stamp != stamp
-                    || scope.session != session
-                    || scope.selection_rev != selection_rev
+            || self.text_edit.sync_selection(doc, selection_key)
+            || self.text_guard.is_some_and(|(prev_stamp, prev_session)| {
+                prev_stamp != stamp || prev_session != session
             })
         {
             self.text_edit.cancel();
-            self.text_scope = None;
+            self.text_guard = None;
         }
-        let selection = &view.session().selection;
+        if cancelled
+            || self
+                .compound_draft
+                .as_ref()
+                .is_some_and(|d| d.base_snap.stamp != stamp || d.session != session)
+        {
+            self.compound_draft = None;
+        }
+
         let inspection = InspectorModel::inspect(doc, selection);
 
         let mut fields = NumericFields {
@@ -126,6 +227,14 @@ impl TimelineInspector {
         let mut marker_edit = None;
         let mut label_edit = None;
         let mut batch_edit: Option<(EditOutcome, &'static str)> = None;
+        let mut delta_edit: Option<(EditDelta, &'static str)> = None;
+        let mut compound_commit: Option<(CompoundInspectorSnapshot, Vec<f64>, u8, &'static str)> =
+            None;
+
+        let primary_track_for_extras = selection
+            .primary_key()
+            .map(|(t, _)| t)
+            .or_else(|| selection.primary_track());
 
         match inspection {
             SelectionInspection::Empty => {
@@ -139,7 +248,7 @@ impl TimelineInspector {
                 ui.text_disabled(format!("{editable_count} editable"));
             }
             SelectionInspection::Keys(snap) if snap.count > 1 => {
-                batch_edit = self.draw_multi_keys(
+                let (b, d) = self.draw_multi_keys(
                     ui,
                     doc,
                     &selection.keys,
@@ -148,8 +257,10 @@ impl TimelineInspector {
                     ruler_mode,
                     stamp,
                     session,
-                    selection_rev,
+                    selection_key,
                 );
+                batch_edit = b;
+                delta_edit = d;
             }
             SelectionInspection::Clips(snap) if snap.count > 1 => {
                 batch_edit = self.draw_multi_clips(
@@ -161,13 +272,44 @@ impl TimelineInspector {
                     ruler_mode,
                     stamp,
                     session,
-                    selection_rev,
+                    selection_key,
                 );
             }
             SelectionInspection::Markers(snap) if snap.count > 1 => {
                 ui.text(format!("Markers ({} selected)", snap.count));
                 draw_readonly_tick_field(ui, doc, ruler_mode, "Start", snap.start);
                 draw_readonly_tick_field(ui, doc, ruler_mode, "Duration", snap.duration);
+                if let Some(token) = draw_marker_color_picker(
+                    ui,
+                    snap.color_token.as_uniform().copied().unwrap_or(0),
+                    snap.editable_count > 0 && caps.contains(Caps::MARKER_EDIT | Caps::HISTORY),
+                ) {
+                    let mut ops = Vec::new();
+                    let mut dirty = Vec::new();
+                    for &mid in &selection.markers {
+                        if let Some(track) = doc.marker_owner(mid)
+                            && doc.ensure_track_editable(track).is_ok()
+                            && let Some(m) = doc.marker(mid)
+                            && m.color_token != token
+                        {
+                            let mut next = m.clone();
+                            next.color_token = token;
+                            ops.push(EditOp::ReplaceMarker {
+                                track,
+                                id: mid,
+                                marker: next,
+                            });
+                            if !dirty.contains(&track) {
+                                dirty.push(track);
+                            }
+                        }
+                    }
+                    if !ops.is_empty() {
+                        let mut d = EditDelta::new(doc, ops);
+                        d.dirty_tracks = dirty;
+                        delta_edit = Some((d, "Set marker color"));
+                    }
+                }
             }
             SelectionInspection::Keys(_)
             | SelectionInspection::Clips(_)
@@ -194,32 +336,43 @@ impl TimelineInspector {
 
                 if selection.keys.len() > 1 {
                     let snap = InspectorModel::inspect_keys(doc, &selection.keys);
-                    batch_edit = self
-                        .draw_multi_keys(
-                            ui,
-                            doc,
-                            &selection.keys,
-                            snap,
-                            caps,
-                            ruler_mode,
-                            stamp,
-                            session,
-                            selection_rev,
-                        )
-                        .or(batch_edit);
-                } else {
-                    key_edit = key.and_then(|(track, id, key)| {
-                        let _track_slot = ui.push_id(track.index() as i32);
-                        let _track_generation = ui.push_id(track.generation() as i32);
-                        let _key_slot = ui.push_id(id.index() as i32);
-                        let _key_generation = ui.push_id(id.generation() as i32);
-                        ui.text("Curve Key");
-                        let _disabled =
-                            ui.begin_disabled_with_cond(doc.ensure_track_editable(track).is_err());
-                        fields.target = Some(NumericTarget::Key(track, id));
-                        draw_key_fields(&mut fields, key, caps).map(|edit| (track, id, edit))
-                    });
+                    let (b, d) = self.draw_multi_keys(
+                        ui,
+                        doc,
+                        &selection.keys,
+                        snap,
+                        caps,
+                        ruler_mode,
+                        stamp,
+                        session,
+                        selection_key,
+                    );
+                    batch_edit = b.or(batch_edit);
+                    delta_edit = d.or(delta_edit);
+                } else if let Some((track, id, key)) = key {
+                    let _track_slot = ui.push_id(track.index() as i32);
+                    let _track_generation = ui.push_id(track.generation() as i32);
+                    let _key_slot = ui.push_id(id.index() as i32);
+                    let _key_generation = ui.push_id(id.generation() as i32);
+                    ui.text("Curve Key");
+                    let track_editable = doc.ensure_track_editable(track).is_ok();
+                    let _disabled = ui.begin_disabled_with_cond(!track_editable);
+                    let unit = doc
+                        .track(track)
+                        .map_or(UnitTag::Unitless, |e| e.properties().unit);
+                    let key_type = doc
+                        .curve_track(track)
+                        .map_or(KeyframeType::Keyframe, |c| c.key_type(id));
+                    fields.target = Some(NumericTarget::Key(track, id));
+                    let (ke, handle_delta) =
+                        draw_key_fields(&mut fields, doc, track, id, key, unit, key_type, caps);
+                    key_edit = ke.map(|edit| (track, id, edit));
+                    delta_edit = handle_delta.or(delta_edit);
+                } else if let Some(&(track, id)) = selection.keys.first() {
+                    // Single non-curve key (Quat or Discrete).
+                    delta_edit = draw_non_curve_key_fields(ui, doc, track, id, caps).or(delta_edit);
                 }
+
                 if selection.clips.len() > 1 {
                     let snap = InspectorModel::inspect_clips(doc, &selection.clips);
                     batch_edit = self
@@ -232,22 +385,23 @@ impl TimelineInspector {
                             ruler_mode,
                             stamp,
                             session,
-                            selection_rev,
+                            selection_key,
                         )
                         .or(batch_edit);
-                } else {
-                    clip_edit = clip.and_then(|(track, clip)| {
-                        let _clip = ui.push_id("clip");
-                        let _slot = ui.push_id(clip.id.index() as i32);
-                        let _generation = ui.push_id(clip.id.generation() as i32);
-                        ui.text("Clip");
-                        fields.target = Some(NumericTarget::Clip(clip.id));
-                        fields.editable = caps.contains(Caps::CLIP_EDIT | Caps::HISTORY)
-                            && doc.ensure_track_editable(track).is_ok();
-                        let _disabled = ui.begin_disabled_with_cond(!fields.editable);
-                        draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
-                    });
+                } else if let Some((track, clip)) = clip {
+                    let _clip = ui.push_id("clip");
+                    let _slot = ui.push_id(clip.id.index() as i32);
+                    let _generation = ui.push_id(clip.id.generation() as i32);
+                    ui.text("Clip");
+                    fields.target = Some(NumericTarget::Clip(clip.id));
+                    fields.editable = caps.contains(Caps::CLIP_EDIT | Caps::HISTORY)
+                        && doc.ensure_track_editable(track).is_ok();
+                    let _disabled = ui.begin_disabled_with_cond(!fields.editable);
+                    let (ce, warp_delta) = draw_clip_fields(&mut fields, doc, clip, playhead_tick);
+                    clip_edit = ce.map(|edit| (clip.id, edit));
+                    delta_edit = warp_delta.or(delta_edit);
                 }
+
                 let marker = selection.primary_marker().filter(|_| selection.len() == 1);
                 if let Some(id) = marker
                     && let Some(m) = doc.marker(id)
@@ -265,59 +419,22 @@ impl TimelineInspector {
                         ui.text_disabled("Label editing unavailable (contains NUL bytes)");
                     } else {
                         let label_id = u64::from(ui.get_id("Label").raw());
-                        let scope = TextScope {
+                        let (_, committed) = self.step_text_field(
+                            ui,
+                            doc,
+                            "Label",
+                            label_id,
+                            selection_key,
                             stamp,
                             session,
-                            selection_rev,
-                            target_id: label_id,
-                        };
-                        let active_here = self.text_edit.active_field() == Some(label_id)
-                            && self.text_scope == Some(scope)
-                            && fields.editable
-                            && !cancelled;
-                        let mut text = if active_here {
-                            self.text_edit.draft().to_owned()
-                        } else {
-                            m.label.clone()
-                        };
-                        let confirmed = ui
-                            .input_text("Label", &mut text)
-                            .enter_returns_true(true)
-                            .build();
-                        let has_focus = ui.is_item_active();
-                        let activated = ui.is_item_activated();
-                        let deactivated_after_edit = ui.is_item_deactivated_after_edit();
-                        if fields.editable && !cancelled {
-                            if !active_here && (activated || (has_focus && text != m.label)) {
-                                self.text_edit.begin(label_id, &m.label);
-                                self.text_scope = Some(scope);
-                            }
-                            if self.text_edit.active_field() == Some(label_id) {
-                                if text != self.text_edit.draft() {
-                                    let draft = self.text_edit.draft_mut();
-                                    draft.clear();
-                                    draft.push_str(&text);
-                                }
-                                let outcome = self.text_edit.step(
-                                    label_id,
-                                    has_focus && !deactivated_after_edit,
-                                    confirmed || deactivated_after_edit,
-                                    false,
-                                );
-                                match outcome {
-                                    TextEditOutcome::Commit => {
-                                        let next = self.text_edit.draft().to_owned();
-                                        self.text_scope = None;
-                                        if next != m.label {
-                                            label_edit = Some((id, MarkerFieldEdit::Label(next)));
-                                        }
-                                    }
-                                    TextEditOutcome::Cancel | TextEditOutcome::Idle => {
-                                        self.text_scope = None;
-                                    }
-                                    TextEditOutcome::Editing => {}
-                                }
-                            }
+                            &m.label,
+                            "",
+                            fields.editable && !cancelled,
+                        );
+                        if let Some(next) = committed
+                            && next != m.label
+                        {
+                            label_edit = Some((id, MarkerFieldEdit::Label(next)));
                         }
                     }
                     if let Some(start) = fields.tick("Start (ticks)", m.range.start()) {
@@ -327,9 +444,14 @@ impl TimelineInspector {
                         marker_edit =
                             Some((id, MarkerFieldEdit::Duration(duration), fields.committed));
                     }
+                    if let Some(color_token) =
+                        draw_marker_color_picker(ui, m.color_token, fields.editable)
+                    {
+                        marker_edit = Some((id, MarkerFieldEdit::ColorToken(color_token), None));
+                    }
                 } else if key.is_none()
                     && clip.is_none()
-                    && selection.keys.len() <= 1
+                    && selection.keys.is_empty()
                     && selection.clips.len() <= 1
                 {
                     ui.text_disabled("Select a curve key, clip or marker.");
@@ -337,7 +459,41 @@ impl TimelineInspector {
             }
         }
 
+        // Compound ChannelGroup inspector (ColorRgba / Vec2 / Vec3 / Vec4 / Euler).
+        if let Some(compound_snap) = InspectorModel::inspect_compound(doc, selection, playhead_tick)
+        {
+            ui.separator();
+            let (commit, euler_delta) =
+                self.draw_compound_section(ui, doc, &compound_snap, caps, session, cancelled);
+            compound_commit = commit;
+            delta_edit = euler_delta.or(delta_edit);
+        }
+
+        // Quaternion Track inspector (discontinuity count + ±q Align Hemispheres Fixup).
+        if let Some(tid) = primary_track_for_extras
+            && let Some(quat_snap) = InspectorModel::inspect_quat_track(doc, tid)
+        {
+            ui.separator();
+            delta_edit = draw_quat_track_section(ui, doc, quat_snap, caps).or(delta_edit);
+        }
+
+        // Discrete Track inspector (DiscreteKind + PayloadMetaTable editor).
+        if let Some(tid) = primary_track_for_extras
+            && let Some(disc_snap) = InspectorModel::inspect_discrete_track(doc, tid)
+        {
+            ui.separator();
+            delta_edit = self
+                .draw_discrete_track_section(ui, doc, &disc_snap, caps)
+                .or(delta_edit);
+        }
+
         let mut changed = false;
+        if let Some((snap, values, mask, label)) = compound_commit {
+            changed |= Self::commit_compound_edit(view, &snap, &values, mask, label)?;
+        }
+        if let Some((delta, label)) = delta_edit {
+            changed |= view.apply_edit(&delta, label)?.is_some();
+        }
         if let Some((outcome, label)) = batch_edit {
             changed |= view.apply_outcome(outcome, label)?.is_some();
         }
@@ -365,6 +521,252 @@ impl TimelineInspector {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_compound_section(
+        &mut self,
+        ui: &Ui,
+        doc: &TimelineDoc,
+        snap: &CompoundInspectorSnapshot,
+        caps: Caps,
+        session: SessionId,
+        cancelled: bool,
+    ) -> (Option<CompoundCommitRequest>, Option<LabeledDelta>) {
+        let _scope = ui.push_id("compound_group");
+        let _gid = ui.push_id(snap.group_id.raw().index as i32);
+        let all_editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY)
+            && snap
+                .track_ids
+                .iter()
+                .all(|&tid| doc.ensure_track_editable(tid).is_ok());
+
+        ui.text(format!("Compound ({})", snap.kind_label));
+        let mut commit = None;
+        let mut euler_delta = None;
+
+        let active_draft = self.compound_draft.as_ref().is_some_and(|d| {
+            d.base_snap.group_id == snap.group_id && d.base_snap.tick == snap.tick
+        });
+        let mut working = if active_draft {
+            self.compound_draft.as_ref().unwrap().values.clone()
+        } else {
+            snap.authored_values.clone()
+        };
+        let mut dirty_mask = if active_draft {
+            self.compound_draft.as_ref().unwrap().dirty_mask
+        } else {
+            0u8
+        };
+
+        let mut any_changed_this_frame = false;
+        let mut any_active = false;
+        let mut any_deactivated_after_edit = false;
+
+        let _dis = ui.begin_disabled_with_cond(!all_editable);
+        if snap.is_color_rgba && working.len() == 4 {
+            let mut rgba = [
+                working[0] as f32,
+                working[1] as f32,
+                working[2] as f32,
+                working[3] as f32,
+            ];
+            let flags = ColorEditFlags::HDR | ColorEditFlags::ALPHA_BAR;
+            if ui
+                .color_edit4_config("RGBA", &mut rgba)
+                .flags(flags)
+                .build()
+            {
+                for i in 0..4 {
+                    let v = f64::from(rgba[i]);
+                    if v.is_finite() && working[i].to_bits() != v.to_bits() {
+                        working[i] = v;
+                        dirty_mask |= 1u8 << i;
+                        any_changed_this_frame = true;
+                    }
+                }
+            }
+            any_active |= ui.is_item_active();
+            any_deactivated_after_edit |= ui.is_item_deactivated_after_edit();
+        }
+
+        let channel_labels: &[&str] = if snap.is_color_rgba {
+            &["R", "G", "B", "A"]
+        } else {
+            &["X", "Y", "Z", "W"]
+        };
+        for (idx, &tid) in snap.track_ids.iter().enumerate() {
+            let label = channel_labels.get(idx).copied().unwrap_or("Ch");
+            let unit = doc
+                .track(tid)
+                .map_or(UnitTag::Unitless, |e| e.properties().unit);
+            let spec = CurveFieldSpec::for_unit(unit);
+            let mut val = working[idx];
+            let edited = ui
+                .drag_config(label)
+                .speed(spec.drag_speed as f32)
+                .flags(DragFlags::NO_ROUND_TO_FORMAT)
+                .build(&mut val);
+            if edited && val.is_finite() {
+                working[idx] = val;
+                dirty_mask |= 1u8 << idx;
+                any_changed_this_frame = true;
+            }
+            any_active |= ui.is_item_active();
+            any_deactivated_after_edit |= ui.is_item_deactivated_after_edit();
+        }
+
+        if !cancelled && all_editable {
+            if any_deactivated_after_edit && dirty_mask != 0 {
+                let base_snap = self
+                    .compound_draft
+                    .take()
+                    .map_or_else(|| snap.clone(), |d| d.base_snap);
+                commit = Some((
+                    base_snap,
+                    working,
+                    dirty_mask,
+                    if snap.is_color_rgba {
+                        "Edit color channels"
+                    } else {
+                        "Edit compound channels"
+                    },
+                ));
+            } else if any_active || (any_changed_this_frame && self.compound_draft.is_some()) {
+                if let Some(draft) = self.compound_draft.as_mut() {
+                    draft.values = working;
+                    draft.dirty_mask = dirty_mask;
+                } else {
+                    self.compound_draft = Some(CompoundDraft {
+                        session,
+                        base_snap: snap.clone(),
+                        values: working,
+                        dirty_mask,
+                    });
+                }
+            } else if any_changed_this_frame && dirty_mask != 0 {
+                // Single-click discrete color change (e.g. swatch click without drag hold).
+                self.compound_draft = None;
+                commit = Some((
+                    snap.clone(),
+                    working,
+                    dirty_mask,
+                    if snap.is_color_rgba {
+                        "Edit color channels"
+                    } else {
+                        "Edit compound channels"
+                    },
+                ));
+            }
+        }
+
+        if snap.is_euler
+            && let Some(ChannelGroup::Euler {
+                tracks,
+                order,
+                unit,
+            }) = doc.channel_group(snap.group_id).copied()
+        {
+            if ui.button("Euler Unwrap")
+                && let Ok(delta) = plan_euler_filter(
+                    doc,
+                    tracks,
+                    EulerFilterOptions {
+                        unit,
+                        try_coupled_branch_flip: false,
+                        rotation_order: Some(order),
+                    },
+                )
+                && !delta.forward_ops.is_empty()
+            {
+                euler_delta = Some((delta, "Euler unwrap filter"));
+            }
+            ui.same_line();
+            if ui.button("Euler Coupled")
+                && let Ok(delta) = plan_euler_filter(
+                    doc,
+                    tracks,
+                    EulerFilterOptions {
+                        unit,
+                        try_coupled_branch_flip: true,
+                        rotation_order: Some(order),
+                    },
+                )
+                && !delta.forward_ops.is_empty()
+            {
+                euler_delta = Some((delta, "Euler coupled branch filter"));
+            }
+        }
+
+        (commit, euler_delta)
+    }
+
+    fn draw_discrete_track_section(
+        &mut self,
+        ui: &Ui,
+        doc: &TimelineDoc,
+        snap: &dopesheet::studio::DiscreteTrackInspectorSnapshot,
+        caps: Caps,
+    ) -> Option<(EditDelta, &'static str)> {
+        let _scope = ui.push_id("discrete_track");
+        let editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY)
+            && doc.ensure_track_editable(snap.track_id).is_ok();
+        ui.text("Discrete Track");
+        let _dis = ui.begin_disabled_with_cond(!editable);
+        if let Some(next_kind) = choice(ui, "Kind", snap.kind, &DISCRETE_KINDS, "")
+            && next_kind != snap.kind
+        {
+            let mut delta = EditDelta::new(
+                doc,
+                vec![EditOp::SetDiscreteKind {
+                    track: snap.track_id,
+                    kind: next_kind,
+                }],
+            );
+            delta.dirty_tracks.push(snap.track_id);
+            return Some((delta, "Set discrete kind"));
+        }
+
+        ui.text_disabled(format!("Payload Metadata ({})", snap.meta_entries.len()));
+        for (idx, (key, meta)) in snap.meta_entries.iter().enumerate() {
+            let _row = ui.push_id(idx as i32);
+            let pid = match *key {
+                PayloadMetaKey::Global(p) | PayloadMetaKey::Track(_, p) => p.0,
+            };
+            let scope_tag = match key {
+                PayloadMetaKey::Global(_) => "G",
+                PayloadMetaKey::Track(_, _) => "T",
+            };
+            ui.text(format!("[{scope_tag}] #{pid}: {}", meta.label));
+            ui.same_line();
+            if ui.small_button("Del") {
+                let mut delta = EditDelta::new(doc, vec![EditOp::RemovePayloadMeta { key: *key }]);
+                delta.dirty_tracks.push(snap.track_id);
+                return Some((delta, "Remove payload metadata"));
+            }
+        }
+
+        ui.input_scalar("Meta ID", &mut self.new_meta_payload)
+            .build();
+        ui.input_text("Meta Label", &mut self.new_meta_label)
+            .hint("State name")
+            .build();
+        let mut color_i32 = self.new_meta_color_idx as i32;
+        if ui.input_scalar("Color #", &mut color_i32).build() {
+            self.new_meta_color_idx = color_i32.clamp(0, 7) as u32;
+        }
+        if ui.button("Upsert Metadata") && !self.new_meta_label.trim().is_empty() {
+            let pid = PayloadId(self.new_meta_payload.max(0) as u64);
+            let key = PayloadMetaKey::Track(snap.track_id, pid);
+            let meta = PayloadMeta {
+                label: self.new_meta_label.trim().to_owned(),
+                color_token: self.new_meta_color_idx,
+            };
+            let mut delta = EditDelta::new(doc, vec![EditOp::UpsertPayloadMeta { key, meta }]);
+            delta.dirty_tracks.push(snap.track_id);
+            return Some((delta, "Upsert payload metadata"));
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_multi_keys(
         &mut self,
         ui: &Ui,
@@ -375,39 +777,40 @@ impl TimelineInspector {
         ruler_mode: dopesheet::time::ruler::RulerMode,
         stamp: DocumentStamp,
         session: SessionId,
-        selection_rev: u64,
-    ) -> Option<(EditOutcome, &'static str)> {
+        selection_key: SelectionKey,
+    ) -> (Option<LabeledOutcome>, Option<LabeledDelta>) {
         let _scope = ui.push_id("multi_keys");
         ui.text(format!("Curve Keys ({} selected)", snap.count));
         draw_readonly_tick_field(ui, doc, ruler_mode, "Time", snap.tick);
         let mut planned = None;
+        let mut delta_planned = None;
 
+        let can_key = snap.editable_count > 0 && caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
         if snap.curve_key_count > 0 {
-            let can_key = snap.editable_count > 0 && caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
             let key_dis = ui.begin_disabled_with_cond(!can_key);
             let val_id = u64::from(ui.get_id("BatchValue").raw());
-            let scope = TextScope {
-                stamp,
-                session,
-                selection_rev,
-                target_id: val_id,
-            };
+            let unit = keys
+                .first()
+                .and_then(|&(t, _)| doc.track(t))
+                .map_or(UnitTag::Unitless, |e| e.properties().unit);
             let initial = match snap.value {
                 FieldValue::Uniform(v) => format!("{v:.6}"),
                 FieldValue::Mixed | FieldValue::Empty => String::new(),
             };
             let (_, committed) = self.step_text_field(
                 ui,
+                doc,
                 "Value",
                 val_id,
-                scope,
+                selection_key,
+                stamp,
+                session,
                 &initial,
                 if snap.value.is_mixed() { "Mixed" } else { "" },
                 can_key,
             );
             if let Some(entered) = committed
-                && let Ok(parsed) = entered.trim().parse::<f64>()
-                && parsed.is_finite()
+                && let Ok(parsed) = parse_curve_value(&entered, unit)
                 && let Ok(outcome) = InspectorModel::plan_set_curve_key_value(doc, keys, parsed)
             {
                 planned = Some((outcome, "Set key values"));
@@ -455,8 +858,38 @@ impl TimelineInspector {
                     }
                 }
             }
+            let mut weighted = snap.weighted == FieldValue::Uniform(true);
+            if ui.checkbox("Weighted", &mut weighted)
+                && let Ok(d) = plan_set_tangent_weighted(doc, keys, weighted, false)
+                && !d.forward_ops.is_empty()
+            {
+                delta_planned = Some((d, "Set tangent weighting"));
+            }
         }
-        planned
+
+        // KeyframeType batch selector (applies to Curve, Quat, and Discrete keys).
+        let _kt_dis = ui.begin_disabled_with_cond(!can_key);
+        let kt_preview = match snap.key_type {
+            FieldValue::Uniform(kt) => KEYFRAME_TYPES
+                .iter()
+                .find_map(|&(name, v)| (v == kt).then_some(name))
+                .unwrap_or("Keyframe"),
+            FieldValue::Mixed => "Mixed",
+            FieldValue::Empty => "",
+        };
+        if let Some(_combo) = ui.begin_combo("Key Type", kt_preview) {
+            for &(name, kt) in &KEYFRAME_TYPES {
+                let selected = snap.key_type == FieldValue::Uniform(kt);
+                if ui.selectable_config(name).selected(selected).build()
+                    && let Ok(d) = plan_set_key_types(doc, keys, kt)
+                    && !d.forward_ops.is_empty()
+                {
+                    delta_planned = Some((d, "Set keyframe type"));
+                }
+            }
+        }
+
+        (planned, delta_planned)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -470,7 +903,7 @@ impl TimelineInspector {
         ruler_mode: dopesheet::time::ruler::RulerMode,
         stamp: DocumentStamp,
         session: SessionId,
-        selection_rev: u64,
+        selection_key: SelectionKey,
     ) -> Option<(EditOutcome, &'static str)> {
         let _scope = ui.push_id("multi_clips");
         ui.text(format!("Clips ({} selected)", snap.count));
@@ -487,12 +920,6 @@ impl TimelineInspector {
             ("Fade in", fade_in_id, snap.fade_in, true),
             ("Fade out", fade_out_id, snap.fade_out, false),
         ] {
-            let scope = TextScope {
-                stamp,
-                session,
-                selection_rev,
-                target_id: fid,
-            };
             let mut buf = StackLabel::<64>::new();
             let initial = match field {
                 FieldValue::Uniform(tick) => {
@@ -503,9 +930,12 @@ impl TimelineInspector {
             };
             let (flushed, committed) = self.step_text_field(
                 ui,
+                doc,
                 label,
                 fid,
-                scope,
+                selection_key,
+                stamp,
+                session,
                 initial,
                 if field.is_mixed() { "Mixed" } else { "" },
                 can_edit,
@@ -548,15 +978,19 @@ impl TimelineInspector {
     fn step_text_field(
         &mut self,
         ui: &Ui,
+        doc: &TimelineDoc,
         label: &str,
         field_id: u64,
-        scope: TextScope,
+        selection_key: SelectionKey,
+        stamp: DocumentStamp,
+        session: SessionId,
         initial: &str,
         hint: &str,
         editable: bool,
     ) -> (Option<(u64, String)>, Option<String>) {
-        let active_here =
-            self.text_edit.active_field() == Some(field_id) && self.text_scope == Some(scope);
+        let active_here = self.text_edit.active_scope() == Some((selection_key, field_id))
+            && self.text_edit.active_doc_identity() == Some((doc.instance_id(), doc.doc_id()))
+            && self.text_guard == Some((stamp, session));
         let mut text = if active_here {
             self.text_edit.draft().to_owned()
         } else {
@@ -575,17 +1009,22 @@ impl TimelineInspector {
         }
         let mut flushed = None;
         if !active_here && (activated || (has_focus && text != initial)) {
-            flushed = self.text_edit.begin_or_flush(field_id, initial);
-            self.text_scope = Some(scope);
+            flushed = self
+                .text_edit
+                .begin_or_flush(doc, selection_key, field_id, initial)
+                .map(|(_, prev_field, draft)| (prev_field, draft));
+            self.text_guard = Some((stamp, session));
         }
         let mut committed = None;
-        if self.text_edit.active_field() == Some(field_id) {
+        if self.text_edit.active_scope() == Some((selection_key, field_id)) {
             if text != self.text_edit.draft() {
                 let draft = self.text_edit.draft_mut();
                 draft.clear();
                 draft.push_str(&text);
             }
             match self.text_edit.step(
+                doc,
+                selection_key,
                 field_id,
                 has_focus && !deactivated_after_edit,
                 confirmed || deactivated_after_edit,
@@ -593,16 +1032,164 @@ impl TimelineInspector {
             ) {
                 TextEditOutcome::Commit => {
                     committed = Some(self.text_edit.draft().to_owned());
-                    self.text_scope = None;
+                    self.text_guard = None;
                 }
                 TextEditOutcome::Cancel | TextEditOutcome::Idle => {
-                    self.text_scope = None;
+                    self.text_guard = None;
                 }
                 TextEditOutcome::Editing => {}
             }
         }
         (flushed, committed)
     }
+}
+
+fn draw_quat_track_section(
+    ui: &Ui,
+    doc: &TimelineDoc,
+    snap: dopesheet::studio::QuatTrackInspectorSnapshot,
+    caps: Caps,
+) -> Option<(EditDelta, &'static str)> {
+    let _scope = ui.push_id("quat_track");
+    ui.text("Quaternion Track");
+    if snap.discontinuity_count > 0 {
+        ui.text_colored(
+            [1.0, 0.56, 0.32, 1.0],
+            format!("±q hemisphere flips: {}", snap.discontinuity_count),
+        );
+    } else {
+        ui.text_disabled("Hemispheres aligned (0 flips)");
+    }
+    let editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY)
+        && doc.ensure_track_editable(snap.track_id).is_ok();
+    let _dis = ui.begin_disabled_with_cond(!editable || snap.discontinuity_count == 0);
+    if ui.button("Align Hemispheres (±q Fixup)")
+        && let Ok(delta) = plan_align_quat_hemispheres(doc, snap.track_id)
+        && !delta.forward_ops.is_empty()
+    {
+        return Some((delta, "Align quaternion hemispheres"));
+    }
+    None
+}
+
+fn draw_non_curve_key_fields(
+    ui: &Ui,
+    doc: &TimelineDoc,
+    track: TrackId,
+    id: KeyId,
+    caps: Caps,
+) -> Option<(EditDelta, &'static str)> {
+    let entry = doc.track(track)?;
+    let editable =
+        caps.contains(Caps::KEY_EDIT | Caps::HISTORY) && doc.ensure_track_editable(track).is_ok();
+    let _dis = ui.begin_disabled_with_cond(!editable);
+    match entry.kind() {
+        TrackKind::Quat(quat) => {
+            let idx = quat.dense_index(id)?;
+            let tick = quat.times()[idx];
+            let q = quat.quats()[idx];
+            let interp = quat.interps()[idx];
+            let kt = quat.key_type(id);
+            ui.text("Quaternion Key");
+            ui.text_disabled(format!(
+                "xyzw: ({:.3}, {:.3}, {:.3}, {:.3})",
+                q[0], q[1], q[2], q[3]
+            ));
+            if let Some(next_interp) = choice(ui, "Quat Interp", interp, &QUAT_INTERPS, "")
+                && next_interp != interp
+            {
+                let mut delta = EditDelta::new(
+                    doc,
+                    vec![EditOp::UpdateQuatKey {
+                        track,
+                        id,
+                        tick,
+                        quat: q,
+                        interp: next_interp,
+                    }],
+                );
+                delta.dirty_tracks.push(track);
+                return Some((delta, "Set quat interpolation"));
+            }
+            if let Some(next_kt) = choice(ui, "Key Type", kt, &KEYFRAME_TYPES, "")
+                && next_kt != kt
+                && let Ok(d) = plan_set_key_types(doc, &[(track, id)], next_kt)
+                && !d.forward_ops.is_empty()
+            {
+                return Some((d, "Set keyframe type"));
+            }
+            None
+        }
+        TrackKind::Discrete(disc) => {
+            let idx = disc.dense_index(id)?;
+            let tick = disc.times()[idx];
+            let payload = disc.payloads()[idx];
+            let kt = disc.key_type(id);
+            ui.text("Discrete Key");
+            let mut pid_i64 = payload.0 as i64;
+            if ui.input_scalar("Payload ID", &mut pid_i64).build()
+                && ui.is_item_deactivated_after_edit()
+            {
+                let next_pid = PayloadId(pid_i64.max(0) as u64);
+                if next_pid != payload {
+                    let mut delta = EditDelta::new(
+                        doc,
+                        vec![EditOp::UpdateDiscreteKey {
+                            track,
+                            id,
+                            tick,
+                            payload: next_pid,
+                        }],
+                    );
+                    delta.dirty_tracks.push(track);
+                    return Some((delta, "Set discrete payload"));
+                }
+            }
+            if let Some(next_kt) = choice(ui, "Key Type", kt, &KEYFRAME_TYPES, "")
+                && next_kt != kt
+                && let Ok(d) = plan_set_key_types(doc, &[(track, id)], next_kt)
+                && !d.forward_ops.is_empty()
+            {
+                return Some((d, "Set keyframe type"));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn draw_marker_color_picker(ui: &Ui, current: u32, editable: bool) -> Option<u32> {
+    let _dis = ui.begin_disabled_with_cond(!editable);
+    let palette = TimelineTheme::dark_studio();
+    let mut chosen = None;
+    ui.text("Color");
+    for idx in 0..=8_u32 {
+        if idx > 0 {
+            ui.same_line_with_spacing(0.0, 3.0);
+        }
+        let col = palette.marker_color(idx);
+        let _id = ui.push_id(idx as i32);
+        if ui
+            .color_button_config("##swatch", [col.r, col.g, col.b, 1.0])
+            .size([16.0, 16.0])
+            .build()
+            && idx != current
+        {
+            chosen = Some(idx);
+        }
+    }
+    let cur_col = palette.marker_color(current);
+    let mut rgb = [cur_col.r, cur_col.g, cur_col.b];
+    if ui.color_edit3("Custom RGB", &mut rgb) && ui.is_item_deactivated_after_edit() {
+        let r = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let g = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let direct = 0x8000_0000 | (r << 16) | (g << 8) | b;
+        if direct != current {
+            chosen = Some(direct);
+        }
+    }
+    chosen
 }
 
 fn draw_readonly_tick_field(
@@ -717,21 +1304,29 @@ impl NumericFields<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_key_fields(
     fields: &mut NumericFields<'_>,
+    doc: &TimelineDoc,
+    track: TrackId,
+    id: KeyId,
     key: CurveKey,
+    unit: UnitTag,
+    key_type: KeyframeType,
     caps: Caps,
-) -> Option<KeyFieldEdit> {
+) -> (Option<KeyFieldEdit>, Option<(EditDelta, &'static str)>) {
     use KeyFieldEdit as Edit;
     let ui = fields.ui;
+    let spec = CurveFieldSpec::for_unit(unit);
     fields.editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
     let key_disabled = ui.begin_disabled_with_cond(!fields.editable);
     let mut edit = fields.tick("Tick", key.tick).map(Edit::Tick);
     edit = fields
-        .float("Value", key.value, 0.01)
+        .float("Value", key.value, spec.drag_speed as f32)
         .map(Edit::Value)
         .or(edit);
     drop(key_disabled);
+
     fields.editable = caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY);
     let tangents_disabled = ui.begin_disabled_with_cond(!fields.editable);
     for (label, value, speed, field) in [
@@ -753,11 +1348,12 @@ fn draw_key_fields(
         edit = fields.float(label, value, speed).map(field).or(edit);
     }
     drop(tangents_disabled);
+
     fields.editable = caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
     let key_disabled = ui.begin_disabled_with_cond(!fields.editable);
     if let Some(value) = key.pre_value {
         edit = fields
-            .float("Pre-value", value, 0.01)
+            .float("Pre-value", value, spec.drag_speed as f32)
             .map(|value| Edit::PreValue(Some(value)))
             .or(edit);
     }
@@ -765,8 +1361,14 @@ fn draw_key_fields(
     if ui.checkbox("Separate incoming value", &mut has_pre_value) {
         edit = Some(Edit::PreValue(has_pre_value.then_some(key.value)));
     }
+    edit = choice(ui, "Key Type", key_type, &KEYFRAME_TYPES, "")
+        .filter(|&next| next != key_type)
+        .map(Edit::KeyframeType)
+        .or(edit);
     drop(key_disabled);
-    let _disabled = ui.begin_disabled_with_cond(!caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY));
+
+    let can_tan = caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY);
+    let _disabled = ui.begin_disabled_with_cond(!can_tan);
     let interp = key.tangent.interpolation;
     let custom;
     let fallback = if let Interpolation::Easing(spec) = interp {
@@ -778,19 +1380,68 @@ fn draw_key_fields(
     edit = choice(ui, "Interpolation", interp, &INTERPOLATIONS, fallback)
         .map(Edit::Interpolation)
         .or(edit);
-    choice(ui, "Tangent", key.tangent.tangent_mode, &TANGENT_MODES, "")
+    edit = choice(ui, "Tangent", key.tangent.tangent_mode, &TANGENT_MODES, "")
         .map(Edit::TangentMode)
-        .or(edit)
+        .or(edit);
+
+    let mut weighted = key.tangent.flags.contains(TangentFlags::WEIGHTED);
+    let mut mirrored = key.tangent.flags.contains(TangentFlags::MIRRORED_WEIGHT);
+    if ui.checkbox("Weighted", &mut weighted) {
+        let mut next = key.tangent.flags;
+        next = if weighted {
+            next | TangentFlags::WEIGHTED
+        } else {
+            TangentFlags::empty()
+        };
+        edit = Some(Edit::TangentFlags(next));
+    }
+    if weighted {
+        ui.same_line();
+        if ui.checkbox("Mirrored", &mut mirrored) {
+            let next = if mirrored {
+                TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT
+            } else {
+                TangentFlags::WEIGHTED
+            };
+            edit = Some(Edit::TangentFlags(next));
+        }
+    }
+
+    let mut handle_delta = None;
+    if ui.small_button("Break")
+        && let Ok(d) = plan_break_tangents(doc, &[(track, id)])
+        && !d.forward_ops.is_empty()
+    {
+        handle_delta = Some((d, "Break tangents"));
+    }
+    ui.same_line();
+    if ui.small_button("Unify")
+        && let Ok(d) = plan_unify_tangents(doc, &[(track, id)])
+        && !d.forward_ops.is_empty()
+    {
+        handle_delta = Some((d, "Unify tangents"));
+    }
+    ui.same_line();
+    if ui.small_button("Flatten")
+        && let Ok(d) = plan_flatten_tangents(doc, &[(track, id)])
+        && !d.forward_ops.is_empty()
+    {
+        handle_delta = Some((d, "Flatten tangents"));
+    }
+
+    (edit, handle_delta)
 }
 
 fn draw_clip_fields(
     fields: &mut NumericFields<'_>,
     doc: &TimelineDoc,
     clip: &Clip,
-) -> Option<ClipFieldEdit> {
+    playhead_tick: Tick,
+) -> (Option<ClipFieldEdit>, Option<(EditDelta, &'static str)>) {
     use ClipFieldEdit as Edit;
     let ui = fields.ui;
     let mut edit = None;
+    let mut warp_delta = None;
     for (label, value, field) in [
         ("Start (ticks)", clip.start, Edit::Start as fn(Tick) -> Edit),
         ("Duration", clip.duration, Edit::Duration),
@@ -838,22 +1489,40 @@ fn draw_clip_fields(
     .map(Edit::LoopMode)
     .or(edit);
     match clip.time_warp {
-        ClipTimeWarp::Linear(speed) => fields
-            .float("Speed (x)", speed, 0.01)
-            .map(Edit::LinearSpeed)
-            .or(edit),
+        ClipTimeWarp::Linear(speed) => {
+            edit = fields
+                .float("Speed (x)", speed, 0.01)
+                .map(Edit::LinearSpeed)
+                .or(edit);
+            if ui.button("Enable TimeWarp Curve")
+                && let Ok(delta) = plan_enable_clip_time_warp_curve(
+                    doc,
+                    clip.id,
+                    TimeWarpConvertPolicy::Approximate,
+                )
+                && !delta.forward_ops.is_empty()
+            {
+                warp_delta = Some((delta, "Enable TimeWarp curve"));
+            }
+        }
         ClipTimeWarp::Curve(reference) => {
             let track = reference.track_id();
             let name = doc
                 .track(track)
                 .map_or("", |entry| entry.properties().name.as_str());
             ui.text_wrapped(format!("Warp curve  {name} [{track:?}]"));
+            if ui.button("Insert Ramp Point @ Playhead")
+                && let Ok(delta) = plan_insert_speed_ramp_point(doc, clip.id, playhead_tick, true)
+                && !delta.forward_ops.is_empty()
+            {
+                warp_delta = Some((delta, "Insert speed ramp point"));
+            }
             if ui.button("Convert to Linear (1.0x)") {
                 edit = Some(Edit::ConvertToLinear);
             }
-            edit
         }
     }
+    (edit, warp_delta)
 }
 
 fn choice<T: Copy + PartialEq>(

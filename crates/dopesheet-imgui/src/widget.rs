@@ -3,18 +3,30 @@ use dear_imgui_rs::{
     Ui,
 };
 use dopesheet::eval::EvalInterval;
-use dopesheet::interaction::{InputChanges, InputOutcome, RepaintHint};
+use dopesheet::interaction::{
+    EditToolMode, InputChanges, InputOutcome, PlayheadFollowMode, RepaintHint, TimelineSession,
+};
+use dopesheet::model::TimelineDoc;
 use dopesheet::nle::PlanResult;
-use dopesheet::studio::{DEFAULT_SPLIT_RATIO, OutlinerController, SplitLayout};
+use dopesheet::studio::{
+    DEFAULT_SPLIT_RATIO, FilterChipState, FocusOwner, InlineRenameState, OutlinerController,
+    SplitLayout, StudioFocusRing, StudioRegion, ToolbarAction, ToolbarState, apply_toolbar_action,
+};
 use dopesheet::time::TickRange;
 use dopesheet::time::ruler::RulerMode;
-use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
-use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, TimelineEditor};
+use dopesheet::view::{
+    CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, ViewMode, Viewport2D, YAxisMode,
+};
+use dopesheet::{
+    ClipId, DopesheetWorkspace, MultiViewHost, SequenceWorkspace, SessionId, TimelineEditor,
+};
 
+use crate::breadcrumb::BreadcrumbBar;
 use crate::context_menu::ContextMenuState;
 use crate::draw::{Canvas, PayloadLabel};
 use crate::input::{CanvasInput, advance_playback, advance_view_only};
-use crate::outliner::{OutlinerAction, header_input, track_headers};
+use crate::outliner::{OutlinerAction, filter_chip_bar, header_input, track_headers};
+use crate::viewport_bars::{TIME_BAR_HEIGHT_PX, VALUE_BAR_WIDTH_PX, ViewportRangeBars};
 use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_readout};
 
 /// Chooses who advances a single-view workspace. Multi-view panes always use the host clock.
@@ -38,6 +50,8 @@ pub struct TimelineWidgetConfig {
     pub loop_range: Option<TickRange>,
     /// Resolves host-owned clip or marker payloads to display names.
     pub payload_label: Option<PayloadLabel>,
+    /// Shows the interactive bottom `TimeRangeBar` and right Graph `ValueRangeBar`.
+    pub show_range_bars: bool,
 }
 
 impl Default for TimelineWidgetConfig {
@@ -48,6 +62,7 @@ impl Default for TimelineWidgetConfig {
             track_header_width: SplitLayout::default().header_width_px,
             loop_range: None,
             payload_label: None,
+            show_range_bars: true,
         }
     }
 }
@@ -84,6 +99,10 @@ pub struct TimelineWidgetOutput {
     /// Publication consumed by the last successful projection.
     pub change_cursor: u64,
     pub captured_button: Option<dopesheet::interaction::PointerButton>,
+    /// Set when the user activates "Drill Into Sub-Sequence" from the context menu.
+    pub drill_into_clip: Option<ClipId>,
+    /// Active top-level Studio panel in the `Tab` / `Shift+Tab` focus ring.
+    pub focused_region: StudioRegion,
 }
 
 impl TimelineWidgetOutput {
@@ -140,12 +159,16 @@ pub struct TimelineWidget {
     input: CanvasInput,
     context_menu: ContextMenuState,
     outliner: OutlinerController,
+    inline_rename: InlineRenameState,
+    rename_focus_pending: bool,
+    viewport_bars: ViewportRangeBars,
+    focus_ring: StudioFocusRing,
     split_layout: SplitLayout,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
     resizing: Option<Divider>,
     configured_width: Option<f32>,
-    filter_scratch: dopesheet::view::TrackFilter,
+    filter_chips: FilterChipState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,9 +231,80 @@ fn reconcile_modes(editor: &mut TimelineEditor<'_>) -> dopesheet::Result<bool> {
     })
 }
 
+/// Panic-safe simultaneous `(&mut TimelineSession, &mut TimelineDoc)` bridge used strictly for
+/// [`apply_toolbar_action`] on non-mutating-doc session actions.
+fn with_session_and_doc_mut<R>(
+    ws: &mut TimelineEditor<'_>,
+    f: impl FnOnce(&mut TimelineSession, &mut TimelineDoc) -> R,
+) -> R {
+    struct Restore<'a, 'b> {
+        ws: &'a mut TimelineEditor<'b>,
+        session: Option<TimelineSession>,
+    }
+    impl Drop for Restore<'_, '_> {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take() {
+                *self.ws.session_mut() = session;
+            }
+        }
+    }
+    let dummy = TimelineSession::new(ws.session().id(), ws.session().viewport);
+    let session = core::mem::replace(ws.session_mut(), dummy);
+    let mut guard = Restore {
+        ws,
+        session: Some(session),
+    };
+    let Restore { ws, session } = &mut guard;
+    let doc = match ws {
+        TimelineEditor::Workspace(w) => w.doc_mut(),
+        TimelineEditor::Pane { host, .. } => host.doc_mut(),
+    };
+    f(session.as_mut().expect("session held"), doc)
+}
+
 impl TimelineWidget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current top-level Studio panel in the `Tab` / `Shift+Tab` focus ring.
+    #[inline]
+    pub const fn focus_ring(&self) -> &StudioFocusRing {
+        &self.focus_ring
+    }
+
+    /// Mutable access to the Studio keyboard focus ring (e.g., to enable `has_breadcrumb`).
+    #[inline]
+    pub fn focus_ring_mut(&mut self) -> &mut StudioFocusRing {
+        &mut self.focus_ring
+    }
+
+    /// Active focus owner resolved during the last canvas input update.
+    #[inline]
+    pub fn focus_owner(&self) -> FocusOwner {
+        self.input.focus_owner()
+    }
+
+    /// Access to the inline outliner track-rename state.
+    #[inline]
+    pub const fn inline_rename(&self) -> &InlineRenameState {
+        &self.inline_rename
+    }
+
+    /// Programmatically initiates inline track rename for `track`.
+    pub fn begin_inline_rename(&mut self, doc: &TimelineDoc, track: dopesheet::TrackId) -> bool {
+        if self.inline_rename.begin(doc, track) {
+            self.rename_focus_pending = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Access to the interactive horizontal/vertical viewport range-bar controller.
+    #[inline]
+    pub const fn viewport_bars(&self) -> &ViewportRangeBars {
+        &self.viewport_bars
     }
 
     /// Fills the current window's remaining content. Give each instance a unique `ImGui` `id`.
@@ -325,6 +419,36 @@ impl TimelineWidget {
         self.show_view(ui, id, host.editor(pane)?, config, painter, out)
     }
 
+    /// Renders a multi-host [`SequenceWorkspace`] with an integrated clickable [`BreadcrumbBar`],
+    /// handling both breadcrumb pop-out and context-menu `"Drill Into Sub-Sequence"` transitions.
+    pub fn show_sequence_with_painter_into(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        sequence: &mut SequenceWorkspace,
+        config: &TimelineWidgetConfig,
+        painter: Option<&mut dyn ClipContentPainter>,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        let nested = sequence.depth() > 0;
+        self.focus_ring.set_has_breadcrumb(nested);
+        if nested || sequence.doc_count() > 1 {
+            let _ = BreadcrumbBar.show_sequence(ui, "##seq-breadcrumb", sequence, &config.theme)?;
+        }
+        let Some(pane) = sequence.active_primary_pane() else {
+            out.clear();
+            return Ok(());
+        };
+        let host = sequence.active_host_mut();
+        self.show_pane_with_painter_into(ui, id, host, pane, config, painter, out)?;
+        if let Some(clip_id) = out.drill_into_clip
+            && let Some(track_id) = sequence.active_host().doc().clip_owner(clip_id)
+        {
+            let _ = sequence.drill_into_clip(pane, track_id, clip_id);
+        }
+        Ok(())
+    }
+
     fn show_view(
         &mut self,
         ui: &Ui,
@@ -360,14 +484,15 @@ impl TimelineWidget {
         let disabled = ui.begin_disabled_with_cond(ws.pending_transaction().is_some());
         if config.track_header_width > 0.0 {
             let current = &ws.session().track_filter;
-            self.filter_scratch
-                .name_query
-                .clone_from(&current.name_query);
-            self.filter_scratch.animated_only = current.animated_only;
-            self.filter_scratch.selected_only = current.selected_only;
-            if filter_bar(ui, &mut self.filter_scratch) {
+            self.filter_chips.name_query.clone_from(&current.name_query);
+            self.filter_chips.animated_only = current.animated_only;
+            self.filter_chips.selected_only = current.selected_only;
+            self.filter_chips.has_modifiers_only = current.has_modifiers_only;
+            self.filter_chips.locked_filter = current.locked_filter;
+            self.filter_chips.kind_mask = current.kind_mask;
+            if filter_chip_bar(ui, &mut self.filter_chips) {
                 self.input.cancel(&mut ws, out)?;
-                out.needs_redraw |= ws.set_track_filter(self.filter_scratch.clone())?;
+                out.needs_redraw |= ws.set_track_filter(self.filter_chips.to_filter())?;
             }
         }
         drop(disabled);
@@ -393,6 +518,7 @@ impl TimelineWidget {
         out.pending_transaction = ws.pending_transaction().is_some();
         out.repaint_hint = ws.session().repaint_hint();
         out.needs_tick = out.repaint_hint.needs_tick();
+        out.focused_region = self.focus_ring.active;
         Ok(())
     }
 
@@ -400,10 +526,14 @@ impl TimelineWidget {
     pub fn cancel_input(&mut self, ws: &mut DopesheetWorkspace) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
+        self.inline_rename.cancel();
+        self.rename_focus_pending = false;
         self.outliner.cancel_flag_paint();
         self.outliner.cancel_reparent_drag();
+        let mut editor = ws.editor();
+        let _ = self.viewport_bars.cancel_all(&mut editor);
         self.input
-            .cancel(&mut ws.editor(), &mut TimelineWidgetOutput::default())
+            .cancel(&mut editor, &mut TimelineWidgetOutput::default())
     }
 
     /// Releases input capture and cancels a live edit in a controlled pane.
@@ -414,12 +544,47 @@ impl TimelineWidget {
     ) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
+        self.inline_rename.cancel();
+        self.rename_focus_pending = false;
         self.outliner.cancel_flag_paint();
         self.outliner.cancel_reparent_drag();
-        self.input.cancel(
-            &mut host.editor(pane)?,
-            &mut TimelineWidgetOutput::default(),
-        )
+        let mut editor = host.editor(pane)?;
+        let _ = self.viewport_bars.cancel_all(&mut editor);
+        self.input
+            .cancel(&mut editor, &mut TimelineWidgetOutput::default())
+    }
+
+    fn dispatch_toolbar_action(
+        &mut self,
+        ws: &mut TimelineEditor<'_>,
+        config: &TimelineWidgetConfig,
+        action: ToolbarAction,
+        out: &mut TimelineWidgetOutput,
+    ) -> PlanResult<()> {
+        match action {
+            ToolbarAction::ToggleLoop => {
+                ws.toggle_loop(config.loop_range);
+                out.needs_redraw = true;
+            }
+            ToolbarAction::SetViewMode(mode) => {
+                self.input.cancel(ws, out)?;
+                out.needs_redraw |= ws.set_view_mode(mode)?;
+            }
+            ToolbarAction::ToggleRetimeCage => {
+                let next = !ws.session().retime_cage_enabled;
+                out.needs_redraw |= ws.set_retime_cage_enabled(next)?;
+            }
+            other => {
+                let changed = with_session_and_doc_mut(ws, |session, doc| {
+                    apply_toolbar_action(session, doc, other)
+                })?;
+                if changed {
+                    ws.sync_links()?;
+                    out.needs_redraw = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn toolbar(
@@ -429,36 +594,36 @@ impl TimelineWidget {
         config: &TimelineWidgetConfig,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
+        let state = ToolbarState::from_session(ws.session());
         let mut toolbar = Toolbar::new(ui);
         let transport = ui.begin_disabled_with_cond(
             !ws.edit_capabilities()
                 .contains(dopesheet::EditCapabilities::TRANSPORT),
         );
         let playing = ws.playback().is_playing();
-        toolbar.item(60.0);
+        toolbar.item(56.0);
         if toggle(
             ui,
             if playing { "Pause" } else { "Play" },
             playing,
-            60.0,
+            56.0,
             "Play / Pause (Space)",
         ) {
             ws.toggle_playback();
             out.needs_redraw = true;
         }
-        toolbar.item(52.0);
-        if ui.button_with_size("Stop", [52.0, 0.0]) {
+        toolbar.item(46.0);
+        if ui.button_with_size("Stop", [46.0, 0.0]) {
             self.input.cancel(ws, out)?;
             out.accept(&ws.stop()?);
         }
         tooltip(ui, "Stop and rewind to the first item");
-        toolbar.item(50.0);
-        let range = ws.playback().loop_mode().range();
-        if toggle(ui, "Loop", range.is_some(), 50.0, "Loop playback") {
-            ws.toggle_loop(config.loop_range);
-            out.needs_redraw = true;
+        toolbar.item(46.0);
+        if toggle(ui, "Loop", state.loop_enabled, 46.0, "Loop playback") {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleLoop, out)?;
         }
         drop(transport);
+
         let mut readout = StackLabel::<64>::new();
         let mode = ws.session().viewport.ruler_mode;
         format_playhead_readout(
@@ -512,40 +677,253 @@ impl TimelineWidget {
                 );
             }
         });
-        toolbar.item(50.0);
+
+        toolbar.item(46.0);
         history_button(ui, ws, true, out)?;
-        toolbar.item(50.0);
+        toolbar.item(46.0);
         history_button(ui, ws, false, out)?;
-        self.view_controls(&mut toolbar, ws, out)?;
-        let snap = &mut ws.session_mut().snap_config;
-        for (label, enabled) in [
-            ("Time Snap", &mut snap.enabled_time),
-            ("Value Snap", &mut snap.enabled_value),
-        ] {
-            toolbar.item(84.0);
-            if toggle(ui, label, *enabled, 84.0, label) {
-                *enabled = !*enabled;
-                out.needs_redraw = true;
+
+        self.view_controls(&mut toolbar, ws, config, out)?;
+
+        // On narrow panes (< 560px), tuck secondary v0.8 toggles into a compact popup so the
+        // timeline canvas keeps generous vertical space.
+        if toolbar.width < 560.0 {
+            toolbar.item(48.0);
+            if ui.button_with_size("More", [48.0, 0.0]) {
+                ui.open_popup("##toolbar-more");
             }
+            tooltip(ui, "Additional NLE & Graph Editor tools");
+            if let Some(_popup) = ui.begin_popup("##toolbar-more") {
+                if ui.menu_item_enabled_selected_no_shortcut("Snap", state.snap_enabled, true) {
+                    self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleSnap, out)?;
+                }
+                if ui.menu_item("Cycle Infinity Extrapolation") {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::CycleExtrapolation,
+                        out,
+                    )?;
+                }
+                if ui.menu_item("Cycle Curve Isolation") {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::CycleCurveIsolation,
+                        out,
+                    )?;
+                }
+                if ui.menu_item("Capture Ghost Curves") {
+                    self.dispatch_toolbar_action(ws, config, ToolbarAction::CaptureGhosts, out)?;
+                }
+                if state.has_ghost_curves
+                    && ui.menu_item_enabled_selected_no_shortcut(
+                        "Show Ghost Curves",
+                        state.ghost_curves_visible,
+                        true,
+                    )
+                {
+                    self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleGhosts, out)?;
+                }
+                if ui.menu_item_enabled_selected_no_shortcut(
+                    "Clip Warp Overlay",
+                    state.show_clip_warp_overlay,
+                    true,
+                ) {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::ToggleClipWarpOverlay,
+                        out,
+                    )?;
+                }
+                if ui.menu_item("Cycle Playhead Follow") {
+                    self.dispatch_toolbar_action(ws, config, ToolbarAction::CycleFollowMode, out)?;
+                }
+                if ui.menu_item_enabled_selected_no_shortcut(
+                    "Retime Cage",
+                    state.retime_cage_enabled,
+                    ws.edit_capabilities()
+                        .contains(dopesheet::EditCapabilities::KEY_EDIT),
+                ) {
+                    self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleRetimeCage, out)?;
+                }
+                if ui.menu_item("Fit All") {
+                    self.input.cancel(ws, out)?;
+                    out.needs_redraw |= ws.frame_all()?;
+                }
+            }
+            return Ok(());
         }
+
+        // v0.8 NLE Tool switcher (Select / Trim / Roll / Ripple / Razor / Slip / Slide).
+        let tools = [
+            EditToolMode::Select,
+            EditToolMode::Trim,
+            EditToolMode::Roll,
+            EditToolMode::Ripple,
+            EditToolMode::Razor,
+            EditToolMode::Slip,
+            EditToolMode::Slide,
+        ];
+        let tool_labels = ["Select", "Trim", "Roll", "Ripple", "Razor", "Slip", "Slide"];
+        let mut tool_idx = tools
+            .iter()
+            .position(|&m| m == state.tool_mode)
+            .unwrap_or(0);
+        if toolbar.combo(72.0, "##tool", &mut tool_idx, &tool_labels, "NLE edit tool") {
+            self.dispatch_toolbar_action(
+                ws,
+                config,
+                ToolbarAction::SetToolMode(tools[tool_idx]),
+                out,
+            )?;
+        }
+
+        // Snap toggle (via ToolbarAction::ToggleSnap).
+        toolbar.item(46.0);
+        if toggle(
+            ui,
+            "Snap",
+            state.snap_enabled,
+            46.0,
+            "Toggle time and value snapping",
+        ) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleSnap, out)?;
+        }
+
+        // Infinity extrapolation visibility cycle.
+        let extrap_label = match state.extrapolation_visibility {
+            ExtrapolationVisibility::Always => "Inf:All",
+            ExtrapolationVisibility::NonHoldOnly => "Inf:NonH",
+            ExtrapolationVisibility::Hidden | _ => "Inf:Off",
+        };
+        toolbar.item(66.0);
+        if toggle(
+            ui,
+            extrap_label,
+            state.extrapolation_visibility != ExtrapolationVisibility::Hidden,
+            66.0,
+            "Cycle pre/post-infinity curve visibility",
+        ) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::CycleExtrapolation, out)?;
+        }
+
+        // Quaternion Graph mode selector.
+        let quat_modes = [
+            QuatGraphMode::ComponentsXyzw,
+            QuatGraphMode::AngularVelocityDeg,
+            QuatGraphMode::AngularVelocityRad,
+        ];
+        let quat_labels = ["Q:XYZW", "Q:deg/s", "Q:rad/s"];
+        let mut quat_idx = quat_modes
+            .iter()
+            .position(|&m| m == state.quat_graph_mode)
+            .unwrap_or(0);
+        if toolbar.combo(
+            78.0,
+            "##quat-mode",
+            &mut quat_idx,
+            &quat_labels,
+            "Quaternion Graph Editor display mode",
+        ) {
+            self.dispatch_toolbar_action(
+                ws,
+                config,
+                ToolbarAction::SetQuatGraphMode(quat_modes[quat_idx]),
+                out,
+            )?;
+        }
+
+        // Curve Pin Isolation cycle.
+        let iso_label = match state.curve_isolation {
+            CurveIsolationMode::Off => "Iso:Off",
+            CurveIsolationMode::SoloPinned => "Iso:Solo",
+            CurveIsolationMode::DimUnpinned | _ => "Iso:Dim",
+        };
+        toolbar.item(64.0);
+        if toggle(
+            ui,
+            iso_label,
+            state.curve_isolation != CurveIsolationMode::Off,
+            64.0,
+            "Cycle pinned curve isolation (Off / Solo Pinned / Dim Unpinned)",
+        ) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::CycleCurveIsolation, out)?;
+        }
+
+        // Ghost Reference Curves (Capture / Show / Clear).
+        toolbar.item(54.0);
+        if ui.button_with_size("Ghost+", [54.0, 0.0]) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::CaptureGhosts, out)?;
+        }
+        tooltip(ui, "Capture ghost reference curves");
+        if state.has_ghost_curves {
+            toolbar.item(52.0);
+            if toggle(
+                ui,
+                "Ghost",
+                state.ghost_curves_visible,
+                52.0,
+                "Toggle ghost reference curve visibility",
+            ) {
+                self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleGhosts, out)?;
+            }
+            toolbar.item(26.0);
+            if ui.button_with_size("Gx", [26.0, 0.0]) {
+                self.dispatch_toolbar_action(ws, config, ToolbarAction::ClearGhosts, out)?;
+            }
+            tooltip(ui, "Clear ghost reference curves");
+        }
+
+        // On-clip TimeWarp overlay toggle.
+        toolbar.item(48.0);
+        if toggle(
+            ui,
+            "Warp",
+            state.show_clip_warp_overlay,
+            48.0,
+            "Show on-clip TimeWarp speed-ramp overlay",
+        ) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleClipWarpOverlay, out)?;
+        }
+
+        // Playhead Follow mode cycle.
+        let follow_label = match state.follow_mode {
+            PlayheadFollowMode::Off => "Flw:Off",
+            PlayheadFollowMode::Page => "Flw:Pg",
+            PlayheadFollowMode::Continuous | _ => "Flw:Cnt",
+        };
         toolbar.item(60.0);
+        if toggle(
+            ui,
+            follow_label,
+            state.follow_mode != PlayheadFollowMode::Off,
+            60.0,
+            "Cycle playhead follow mode (Off / Page / Continuous)",
+        ) {
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::CycleFollowMode, out)?;
+        }
+
+        // Retime Cage toggle.
+        toolbar.item(56.0);
         let disabled = ui.begin_disabled_with_cond(
             !ws.edit_capabilities()
                 .contains(dopesheet::EditCapabilities::KEY_EDIT),
         );
-        let cage = ws.session().retime_cage_enabled;
         if toggle(
             ui,
             "Retime",
-            cage,
-            60.0,
+            state.retime_cage_enabled,
+            56.0,
             "Show the retime cage for selected keys",
         ) {
-            out.needs_redraw |= ws.set_retime_cage_enabled(!cage)?;
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::ToggleRetimeCage, out)?;
         }
         drop(disabled);
-        toolbar.item(66.0);
-        if ui.button_with_size("Fit All", [66.0, 0.0]) {
+
+        toolbar.item(56.0);
+        if ui.button_with_size("Fit All", [56.0, 0.0]) {
             self.input.cancel(ws, out)?;
             out.needs_redraw |= ws.frame_all()?;
         }
@@ -560,6 +938,7 @@ impl TimelineWidget {
         &mut self,
         toolbar: &mut Toolbar<'_>,
         ws: &mut TimelineEditor<'_>,
+        config: &TimelineWidgetConfig,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let mut view = match ws.session().viewport.mode {
@@ -578,7 +957,7 @@ impl TimelineWidget {
             _ => 0,
         };
         let view_changed = toolbar.combo(
-            68.0,
+            64.0,
             "##view",
             &mut view,
             &["Dope", "Graph", "Split"],
@@ -590,20 +969,19 @@ impl TimelineWidget {
             _ => 0,
         };
         let axis_changed = toolbar.combo(
-            65.0,
+            62.0,
             "##axis",
             &mut axis,
             &["Raw", "Norm", "Unit"],
             "Graph Y-axis scaling",
         );
         if view_changed || axis_changed {
-            self.input.cancel(ws, out)?;
             self.y_mode = [
                 YAxisMode::Raw,
                 YAxisMode::Normalized,
                 YAxisMode::GroupedByUnit,
             ][axis];
-            out.needs_redraw |= ws.set_view_mode(match view {
+            let next_mode = match view {
                 1 => ViewMode::GraphEditor {
                     y_mode: self.y_mode,
                 },
@@ -612,7 +990,8 @@ impl TimelineWidget {
                     y_mode: self.y_mode,
                 },
                 _ => ViewMode::DopeSheet,
-            })?;
+            };
+            self.dispatch_toolbar_action(ws, config, ToolbarAction::SetViewMode(next_mode), out)?;
         }
         let modes = [
             RulerMode::Seconds,
@@ -633,7 +1012,7 @@ impl TimelineWidget {
             .position(|&mode| mode == ws.session().viewport.ruler_mode)
             .unwrap_or_default();
         if toolbar.combo(
-            89.0,
+            84.0,
             "##ruler",
             &mut ruler,
             &labels[..count],
@@ -653,16 +1032,38 @@ impl TimelineWidget {
         painter: Option<&mut dyn ClipContentPainter>,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
-        let [width, height] = size.map(|side| if side.is_finite() { side.max(1.0) } else { 1.0 });
+        let [total_w, total_h] =
+            size.map(|side| if side.is_finite() { side.max(1.0) } else { 1.0 });
         let header_enabled = config.track_header_width > 0.0;
         if self.configured_width != Some(config.track_header_width) {
             self.configured_width = Some(config.track_header_width);
             self.split_layout.header_width_px = config.track_header_width.max(0.0);
         }
-        let (mut headers, sash_x) = resolve_split_layout(self.split_layout, width, header_enabled);
+        let has_graph_pane = matches!(
+            ws.session().viewport.mode,
+            ViewMode::GraphEditor { .. } | ViewMode::Split { .. }
+        );
+        let time_bar_h = if config.show_range_bars && total_h > TIME_BAR_HEIGHT_PX + 60.0 {
+            TIME_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
+        let height = (total_h - time_bar_h).max(1.0);
+        let (mut headers, sash_x) =
+            resolve_split_layout(self.split_layout, total_w, header_enabled);
+        let value_bar_w = if config.show_range_bars
+            && has_graph_pane
+            && (total_w - headers) > VALUE_BAR_WIDTH_PX + 80.0
+        {
+            VALUE_BAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        let width = (total_w - value_bar_w).max(headers + 1.0).min(total_w);
+
         let origin = ui.cursor_screen_pos();
         let viewport = &mut ws.session_mut().viewport;
-        viewport.canvas_px = (width - headers, height);
+        viewport.canvas_px = ((width - headers).max(1.0), height);
         viewport.layout.header_width_px = headers;
         let split_top = split_sash_top(viewport);
         let [mx, my] = ui.mouse_pos();
@@ -672,11 +1073,16 @@ impl TimelineWidget {
             || !ui.is_window_focused()
             || !ui.is_mouse_pos_valid()
             || ws.captured_button().is_some()
+            || self.viewport_bars.is_dragging()
         {
             self.resizing = None;
         }
         let mut hovered = None;
-        if !blocked && ws.captured_button().is_none() && ui.drag_drop_payload().is_none() {
+        if !blocked
+            && ws.captured_button().is_none()
+            && !self.viewport_bars.is_dragging()
+            && ui.drag_drop_payload().is_none()
+        {
             // Header sash sits strictly inside the Header's trailing edge (never steals canvas px).
             if headers > 0.0 && sash_x.1 > sash_x.0 {
                 let (over, active) = sash(
@@ -698,7 +1104,7 @@ impl TimelineWidget {
                     ui,
                     "##split-sash",
                     [origin[0] + headers, origin[1] + top - half],
-                    [width - headers, half * 2.0],
+                    [(width - headers).max(1.0), half * 2.0],
                 );
                 if over || active {
                     hovered = Some(Divider::Split(y - top));
@@ -716,7 +1122,7 @@ impl TimelineWidget {
                 Divider::Header(offset) => {
                     let mut candidate = self.split_layout;
                     candidate.header_width_px = (x - offset).max(4.0);
-                    let (next, _) = resolve_split_layout(candidate, width, header_enabled);
+                    let (next, _) = resolve_split_layout(candidate, total_w, header_enabled);
                     if next.to_bits() != headers.to_bits() {
                         headers = next;
                         self.split_layout.header_width_px = next;
@@ -743,10 +1149,11 @@ impl TimelineWidget {
             self.resizing = None;
         }
         let canvas_origin = [origin[0] + headers, origin[1]];
+        let canvas_w = (width - headers).max(1.0);
         let viewport = &mut ws.session_mut().viewport;
-        viewport.canvas_px = (width - headers, height);
+        viewport.canvas_px = (canvas_w, height);
         viewport.layout.header_width_px = headers;
-        // Canvas starts at exact `headers` (`canvas_x == (header_w, total)` from SplitLayout).
+        // Canvas starts at exact `headers` (`canvas_x == (header_w, width)` from SplitLayout).
         let left = headers.min(width);
         let buttons = InvisibleButtonOptions::new()
             .mouse_buttons(InvisibleButtonMouseButtons::LEFT | InvisibleButtonMouseButtons::MIDDLE);
@@ -773,8 +1180,16 @@ impl TimelineWidget {
         } else {
             canvas_item("##dopesheet-canvas", 0.0, height)
         };
-        out.canvas_hovered = divider.is_none() && canvas_hovered;
-        self.input.update(ui, ws, canvas_origin, out)?;
+        out.canvas_hovered =
+            divider.is_none() && !self.viewport_bars.is_dragging() && canvas_hovered;
+        self.input.update(
+            ui,
+            ws,
+            canvas_origin,
+            self.inline_rename.is_active(),
+            &mut self.focus_ring,
+            out,
+        )?;
         let blocked = ws.pending_transaction().is_some();
         if !blocked
             && out.canvas_hovered
@@ -805,6 +1220,41 @@ impl TimelineWidget {
                 out.changes.viewport_changed |= changed;
             }
         }
+        // Interactive TimeRangeBar (bottom) and ValueRangeBar (right of Graph pane).
+        let mut bar_changed = false;
+        if time_bar_h > 0.0 && ws.captured_button().is_none() && self.resizing.is_none() {
+            bar_changed |= self.viewport_bars.show_time_bar(
+                ui,
+                "##time-range-bar",
+                ws,
+                [canvas_origin[0], origin[1] + height],
+                [canvas_w, time_bar_h],
+                &config.theme,
+            )?;
+        }
+        if value_bar_w > 0.0
+            && ws.captured_button().is_none()
+            && self.resizing.is_none()
+            && let Some((g_top, g_bottom)) = ws
+                .session()
+                .viewport
+                .pane_y_ranges()
+                .graph
+                .filter(|(t, b)| b - t >= 12.0)
+        {
+            bar_changed |= self.viewport_bars.show_value_bar(
+                ui,
+                "##value-range-bar",
+                ws,
+                [origin[0] + width, origin[1] + g_top],
+                [value_bar_w, g_bottom - g_top],
+                &config.theme,
+            )?;
+        }
+        if bar_changed {
+            out.needs_redraw = true;
+        }
+
         out.project(ws)?;
         let row_action =
             if !blocked && headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
@@ -819,6 +1269,8 @@ impl TimelineWidget {
                         headers,
                         ws,
                         &mut self.outliner,
+                        &mut self.inline_rename,
+                        &mut self.rename_focus_pending,
                     )
                 })
             } else {
@@ -834,6 +1286,7 @@ impl TimelineWidget {
                     out.accept(&outcome);
                 }
                 OutlinerAction::Selection(next) => {
+                    self.focus_ring.set(StudioRegion::Outliner);
                     if *ws.session().selection != next {
                         *ws.session_mut().selection = next;
                         ws.sync_links()?;
@@ -846,10 +1299,35 @@ impl TimelineWidget {
                         changed = true;
                     }
                 }
+                OutlinerAction::Delta { delta, label } => {
+                    if ws.apply_edit(&delta, label)?.is_some() {
+                        changed = true;
+                    }
+                }
+                OutlinerAction::ToggleCurvePin(track) => {
+                    let _ = ws.toggle_pin_curve(track);
+                    changed = true;
+                }
+                OutlinerAction::BeginRename(track) => {
+                    if self.inline_rename.begin(ws.doc(), track) {
+                        self.rename_focus_pending = true;
+                        changed = true;
+                    }
+                }
             }
         }
         if ws.pending_transaction().is_none() {
-            changed |= self.context_menu.show_popup(ui, ws)?;
+            let popup = self.context_menu.show_popup(ui, ws)?;
+            changed |= popup.changed;
+            if let Some(track) = popup.begin_rename
+                && self.inline_rename.begin(ws.doc(), track)
+            {
+                self.rename_focus_pending = true;
+                changed = true;
+            }
+            if let Some(clip_id) = popup.drill_into_clip {
+                out.drill_into_clip = Some(clip_id);
+            }
         }
         if stamp != ws.stamp() {
             out.committed = ws.last_commit().cloned();
@@ -878,7 +1356,34 @@ impl TimelineWidget {
                 canvas.drag_feedback_hud(ui, viewport, ws.doc(), feedback);
             }
             if headers > 0.0 {
-                track_headers(ui, Canvas { origin, ..canvas }, headers, ws, &self.outliner);
+                track_headers(
+                    ui,
+                    Canvas { origin, ..canvas },
+                    headers,
+                    ws,
+                    &self.outliner,
+                    &self.inline_rename,
+                );
+                if time_bar_h > 0.0 {
+                    // Fill bottom-left corner beneath the outliner to align flush with TimeRangeBar.
+                    let corner = Canvas { origin, ..canvas };
+                    corner.fill(
+                        [0.0, height],
+                        [headers, height + time_bar_h],
+                        config.theme.header,
+                        0.0,
+                    );
+                    corner.line([0.0, height], [headers, height], config.theme.border, 1.0);
+                }
+            }
+            if value_bar_w > 0.0 && time_bar_h > 0.0 {
+                let corner = Canvas { origin, ..canvas };
+                corner.fill(
+                    [width, height],
+                    [total_w, height + time_bar_h],
+                    config.theme.header,
+                    0.0,
+                );
             }
             if let Some(divider) = divider {
                 use dear_imgui_rs::MouseCursor;
@@ -890,15 +1395,17 @@ impl TimelineWidget {
                     Divider::Split(_) => {
                         ui.set_mouse_cursor(Some(MouseCursor::ResizeNS));
                         if let Some((top, _)) = viewport.pane_y_ranges().graph {
-                            canvas.line([0.0, top], [width - headers, top], config.theme.snap, 1.0);
+                            canvas.line([0.0, top], [canvas_w, top], config.theme.snap, 1.0);
                         }
                     }
                 }
             }
         });
-        if headers > 0.0 {
+        if headers > 0.0 || time_bar_h > 0.0 {
+            // Place item_rect_min at `[origin[0], origin[1] + height]` so `bottom - canvas_px.1 == origin[1]`
+            // while reserving `time_bar_h` vertical space below the canvas.
             ui.set_cursor_screen_pos([origin[0], origin[1] + height]);
-            ui.dummy([0.0, 0.0]);
+            ui.dummy([0.0, time_bar_h]);
         }
         Ok(())
     }
@@ -918,7 +1425,7 @@ fn history_button(
     let clicked = {
         let _disabled =
             ui.begin_disabled_with_cond(label.is_none() || ws.pending_transaction().is_some());
-        let clicked = ui.button_with_size(button, [50.0, 0.0]);
+        let clicked = ui.button_with_size(button, [46.0, 0.0]);
         tooltip(
             ui,
             label.unwrap_or(if undo {
@@ -941,42 +1448,7 @@ fn history_button(
     Ok(())
 }
 
-fn filter_bar(ui: &Ui, filter: &mut dopesheet::view::TrackFilter) -> bool {
-    let mut toolbar = Toolbar::new(ui);
-
-    let search_width = toolbar.width.clamp(1.0, 184.0);
-    toolbar.item(search_width);
-    ui.set_next_item_width(search_width);
-    let mut changed = ui
-        .input_text("##track-search", &mut filter.name_query)
-        .hint("Search tracks")
-        .build();
-    toolbar.item(43.0);
-    if toggle(
-        ui,
-        "Anim",
-        filter.animated_only,
-        43.0,
-        "Show animated tracks",
-    ) {
-        filter.animated_only = !filter.animated_only;
-        changed = true;
-    }
-    toolbar.item(37.0);
-    if toggle(
-        ui,
-        "Sel",
-        filter.selected_only,
-        37.0,
-        "Show selected tracks",
-    ) {
-        filter.selected_only = !filter.selected_only;
-        changed = true;
-    }
-    changed
-}
-
-fn toggle(ui: &Ui, label: &str, on: bool, width: f32, hint: &str) -> bool {
+pub(crate) fn toggle(ui: &Ui, label: &str, on: bool, width: f32, hint: &str) -> bool {
     let _active = on.then(|| ui.push_style_color(StyleColor::Button, [0.19, 0.31, 0.40, 1.0]));
     let clicked = ui.button_with_size(label, [width, 0.0]);
     tooltip(ui, hint);
@@ -991,15 +1463,15 @@ pub(crate) fn tooltip(ui: &Ui, text: &str) {
     }
 }
 
-struct Toolbar<'a> {
-    ui: &'a Ui,
-    start: f32,
-    used: f32,
-    width: f32,
+pub(crate) struct Toolbar<'a> {
+    pub ui: &'a Ui,
+    pub start: f32,
+    pub used: f32,
+    pub width: f32,
 }
 
 impl<'a> Toolbar<'a> {
-    fn new(ui: &'a Ui) -> Self {
+    pub(crate) fn new(ui: &'a Ui) -> Self {
         Self {
             ui,
             start: ui.cursor_pos()[0],
@@ -1008,7 +1480,7 @@ impl<'a> Toolbar<'a> {
         }
     }
 
-    fn item(&mut self, width: f32) {
+    pub(crate) fn item(&mut self, width: f32) {
         let spacing = 6.0;
         if self.used > 0.0 && self.used + spacing + width <= self.width {
             self.ui
@@ -1019,7 +1491,7 @@ impl<'a> Toolbar<'a> {
         }
     }
 
-    fn combo(
+    pub(crate) fn combo(
         &mut self,
         width: f32,
         id: &str,
