@@ -14,7 +14,7 @@ use crate::curve::{
     euler_to_quat, normalize_quat, quat_dot,
 };
 use crate::error::{CoreError, Result};
-use crate::eval::{evaluate_curve_at, evaluate_quat_at};
+use crate::eval::evaluate_quat_at;
 use crate::id::{ClipId, KeyId, PayloadId, ScalarCurveRef, TrackId};
 use crate::model::doc::edit::same_modifiers;
 use crate::model::preview::{TangentRecalc, validate_curve_key};
@@ -1718,9 +1718,10 @@ fn stage_discrete_value_at_tick(
 }
 
 /// Inserts (or updates if a key already exists at `tick`) keys across `tracks` (`Curve`, `Quat`,
-/// and `Discrete`) by sampling each track's current evaluated value at `tick`.
+/// and `Discrete`) by sampling each track's current authored/evaluated value at `tick`.
 ///
-/// - `Curve`: evaluates [`evaluate_curve_at`] and recalculates automatic tangents.
+/// - `Curve`: samples the authored base curve (excluding active modifiers so modifiers are never
+///   double-baked into authored keys) and recalculates automatic tangents.
 /// - `Quat`: evaluates [`evaluate_quat_at`].
 /// - `Discrete`: captures the active/previous payload at or before `tick`, or `PayloadId(0)`.
 pub fn plan_insert_keys_at_tick(
@@ -1742,7 +1743,8 @@ pub fn plan_insert_keys_at_tick(
     for track in unique_tracks {
         match key_track(doc, track)? {
             KeyTrack::Curve(_) => {
-                let value = evaluate_curve_at(doc, track, tick.into(), None)?;
+                let value =
+                    crate::eval::curve_eval::evaluate_authored_curve_at(doc, track, tick.into())?;
                 stage_curve_value_at_tick(
                     doc,
                     &mut delta,

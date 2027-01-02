@@ -13,6 +13,16 @@ use core::cell::RefCell;
 pub(super) type Point = (f32, f32);
 pub(super) type Pane = (f32, f32);
 
+/// Unclipped and region-clipped canvas-local vertical bounds for one `DopeSheet` row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SheetRowBounds {
+    pub top: f64,
+    pub bottom: f64,
+    pub clip_top: f64,
+    pub clip_bottom: f64,
+    pub pinned: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Geometry<'a> {
     pub doc: &'a TimelineDoc,
@@ -104,23 +114,59 @@ impl<'a> Geometry<'a> {
         self.viewport.tick_to_x_f64(tick.into())
     }
 
+    /// Returns the canvas-local Y boundary where the scrollable row body begins
+    /// (`pane.0 + pinned_rows_height_px`, clamped to `pane.1`).
+    pub fn sticky_band_bottom(self, pane: Pane) -> f64 {
+        let pane_top = f64::from(pane.0);
+        if self.pinned_rows.is_empty() {
+            return pane_top;
+        }
+        let cached = self.visibility.cache.map(RefCell::borrow);
+        let axis = RowAxis::for_pane(self.viewport, pane);
+        if let (Some(rows), Some(cell)) = (&cached, self.sticky)
+            && let Ok(mut guard) = cell.try_borrow_mut()
+        {
+            guard.prepare_indexed(&rows.expanded, rows.expanded.bind(axis), self.pinned_rows);
+            return guard.scrollable_pane_top_px();
+        }
+        let mut layout = StickyRowLayout::default();
+        if let Some(rows) = &cached {
+            layout.prepare_indexed(&rows.expanded, rows.expanded.bind(axis), self.pinned_rows);
+        } else {
+            layout.prepare_streamed(
+                axis,
+                self.pinned_rows,
+                self.visibility.rows(self.doc).enumerate().map(|(i, row)| {
+                    (
+                        i,
+                        row.id,
+                        row.depth,
+                        row.height(&self.viewport.layout, self.visibility.raw.overrides),
+                    )
+                }),
+            );
+        }
+        layout.scrollable_pane_top_px()
+    }
+
     pub fn sheet_rows(
         self,
         pane: Pane,
-    ) -> impl Iterator<Item = (TrackId, &'a TrackEntry, (f64, f64))> + 'a {
+    ) -> impl Iterator<Item = (TrackId, &'a TrackEntry, SheetRowBounds)> + 'a {
         let cached = self.visibility.cache.map(RefCell::borrow);
         let axis = RowAxis::for_pane(self.viewport, pane);
+        let pane_top = f64::from(pane.0);
+        let pane_bottom = f64::from(pane.1).max(pane_top);
         let has_pins = !self.pinned_rows.is_empty();
         // Prepare StickyRowLayout when pinned rows are active: reuse session's RefCell at 0 B
-        // when cached, otherwise fall back to a local StickyRowLayout for standalone callers.
+        // when cached and unborrowed, otherwise fall back to a local StickyRowLayout.
         let mut owned_sticky = None::<StickyRowLayout>;
         let borrowed_sticky = if has_pins {
-            if let (Some(rows), Some(cell)) = (&cached, self.sticky) {
-                cell.borrow_mut().prepare_indexed(
-                    &rows.expanded,
-                    rows.expanded.bind(axis),
-                    self.pinned_rows,
-                );
+            if let (Some(rows), Some(cell)) = (&cached, self.sticky)
+                && let Ok(mut guard) = cell.try_borrow_mut()
+            {
+                guard.prepare_indexed(&rows.expanded, rows.expanded.bind(axis), self.pinned_rows);
+                drop(guard);
                 Some(cell.borrow())
             } else {
                 let mut layout = StickyRowLayout::default();
@@ -166,8 +212,21 @@ impl<'a> Geometry<'a> {
                 if let Some(sticky) = sticky_ref
                     && !sticky.is_empty()
                 {
-                    if let Some(slot) = sticky.pinned_slot_for_index(i) {
-                        return Some((row.id, row.entry, sticky.pinned_screen_bounds(slot)));
+                    let scroll_top = sticky.scrollable_pane_top_px();
+                    if sticky.is_pinned_index(i) {
+                        let slot = sticky.visible_pinned_slot_for_index(i)?;
+                        let (top, bottom) = sticky.pinned_screen_bounds(slot);
+                        return Some((
+                            row.id,
+                            row.entry,
+                            SheetRowBounds {
+                                top,
+                                bottom,
+                                clip_top: top.max(pane_top),
+                                clip_bottom: bottom.min(scroll_top),
+                                pinned: true,
+                            },
+                        ));
                     }
                     let (top, bottom) = if let Some(rows) = &cached {
                         sticky.scrollable_screen_bounds(rows.expanded.bind(axis), i)
@@ -175,22 +234,38 @@ impl<'a> Geometry<'a> {
                         let removed = sticky.removed_height_before(i);
                         let c_top = (orig_start - removed).max(0.0);
                         let c_bottom = (extent - removed).max(c_top);
-                        let origin = sticky.scrollable_pane_top_px();
+                        let origin = scroll_top;
                         let scroll_y = axis.scroll_y_px();
                         (origin + c_top - scroll_y, origin + c_bottom - scroll_y)
                     };
-                    let scroll_top = sticky.scrollable_pane_top_px();
-                    if bottom <= scroll_top {
-                        return None;
-                    }
-                    return Some((row.id, row.entry, (top.max(scroll_top), bottom)));
+                    return Some((
+                        row.id,
+                        row.entry,
+                        SheetRowBounds {
+                            top,
+                            bottom,
+                            clip_top: top.max(scroll_top),
+                            clip_bottom: bottom.min(pane_bottom),
+                            pinned: false,
+                        },
+                    ));
                 }
-                let bounds = if let Some(rows) = &cached {
+                let (top, bottom) = if let Some(rows) = &cached {
                     rows.expanded.bind(axis).screen_bounds(i)
                 } else {
                     axis.screen_interval((orig_start, extent))
                 };
-                Some((row.id, row.entry, bounds))
+                Some((
+                    row.id,
+                    row.entry,
+                    SheetRowBounds {
+                        top,
+                        bottom,
+                        clip_top: top.max(pane_top),
+                        clip_bottom: bottom.min(pane_bottom),
+                        pinned: false,
+                    },
+                ))
             })
     }
     pub fn normalized(self) -> bool {
@@ -848,8 +923,11 @@ pub(crate) fn quat_component_normalization_bounds(
     comp: u8,
 ) -> crate::error::Result<[f64; 2]> {
     let c = usize::from(comp.min(3));
-    let first = crate::eval::evaluate_quat_at_view(doc, track_id, min, read_view, None)?[c];
-    let last = crate::eval::evaluate_quat_at_view(doc, track_id, max, read_view, None)?[c];
+    let mut cursor = crate::eval::EvalCursor::new();
+    let first =
+        crate::eval::evaluate_quat_at_view(doc, track_id, min, read_view, Some(&mut cursor))?[c];
+    let last =
+        crate::eval::evaluate_quat_at_view(doc, track_id, max, read_view, Some(&mut cursor))?[c];
     let mut lo = first.min(last);
     let mut hi = first.max(last);
     let track = doc.resolve_quat_track(track_id, read_view)?;
@@ -860,6 +938,36 @@ pub(crate) fn quat_component_normalization_bounds(
         let v = track.quats()[i][c];
         lo = lo.min(v);
         hi = hi.max(v);
+    }
+    if times.len() >= 2 && min < max {
+        let span_start = start.saturating_sub(1);
+        let span_end = end.min(times.len() - 1);
+        let span_count = span_end.saturating_sub(span_start);
+        let stride = span_count.div_ceil(256).max(1);
+        let mut i = span_start;
+        while i < span_end {
+            if track.interps()[i] != crate::curve::QuatInterp::Constant {
+                let t_a = TickReal::from_tick(times[i]).max(min);
+                let t_b = TickReal::from_tick(times[i + 1]).min(max);
+                if t_a < t_b {
+                    let mid = TickReal(t_a.0.midpoint(t_b.0));
+                    let q1 = TickReal(t_a.0.midpoint(mid.0));
+                    let q3 = TickReal(mid.0.midpoint(t_b.0));
+                    for sample_t in [q1, mid, q3] {
+                        let v = crate::eval::evaluate_quat_at_view(
+                            doc,
+                            track_id,
+                            sample_t,
+                            read_view,
+                            Some(&mut cursor),
+                        )?[c];
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            i += stride;
+        }
     }
     Ok([lo, hi])
 }
@@ -873,17 +981,15 @@ pub(crate) fn quat_velocity_normalization_bounds(
     degrees: bool,
 ) -> crate::error::Result<[f64; 2]> {
     let track = doc.resolve_quat_track(track_id, read_view)?;
+    let times = track.times();
+    if times.len() < 2 {
+        return Ok([0.0, 0.0]);
+    }
     let ticks_per_sec = doc.timebase().ticks_per_second as f64;
     let mut cursor = crate::eval::EvalCursor::new();
     let mut lo = 0.0_f64;
     let mut hi = 0.0_f64;
-    let steps = 32usize;
-    let extent = max.0.abs_diff(min.0);
-    let whole = extent / steps as u128;
-    let rem = extent % steps as u128;
-    for step in 0..=steps {
-        let offset = whole * step as u128 + rem * step as u128 / steps as u128;
-        let t = TickReal(min.0.wrapping_add(offset as i128));
+    for t in [min, max] {
         let v = quat_angular_speed_at(
             doc,
             track,
@@ -897,6 +1003,77 @@ pub(crate) fn quat_velocity_normalization_bounds(
         )?;
         lo = lo.min(v);
         hi = hi.max(v);
+    }
+    let start = times.partition_point(|&t| TickReal::from_tick(t) < min);
+    let end = times.partition_point(|&t| TickReal::from_tick(t) <= max);
+    let span_start = start.saturating_sub(1);
+    let span_end = end.min(times.len() - 1);
+    let span_count = span_end.saturating_sub(span_start);
+    let smooth_stride = span_count.div_ceil(256).max(1);
+    for i in span_start..span_end {
+        let t_a = TickReal::from_tick(times[i]).max(min);
+        let t_b = TickReal::from_tick(times[i + 1]).min(max);
+        if t_a > t_b {
+            continue;
+        }
+        match track.interps()[i] {
+            crate::curve::QuatInterp::Constant => {}
+            crate::curve::QuatInterp::Slerp => {
+                // Slerp angular velocity is constant over the span; O(1) per span catches even
+                // ultra-short high-speed bursts inside long viewports.
+                let mid = TickReal(t_a.0.midpoint(t_b.0));
+                let v = quat_angular_speed_at(
+                    doc,
+                    track,
+                    track_id,
+                    read_view,
+                    mid,
+                    ticks_per_sec,
+                    degrees,
+                    Some(i),
+                    &mut cursor,
+                )?;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            crate::curve::QuatInterp::CubicHermite | crate::curve::QuatInterp::Squad => {
+                let mid = TickReal(t_a.0.midpoint(t_b.0));
+                let sample_all = (i - span_start).is_multiple_of(smooth_stride);
+                if sample_all && t_a < t_b {
+                    let q1 = TickReal(t_a.0.midpoint(mid.0));
+                    let q3 = TickReal(mid.0.midpoint(t_b.0));
+                    for sample_t in [t_a, q1, mid, q3, t_b] {
+                        let v = quat_angular_speed_at(
+                            doc,
+                            track,
+                            track_id,
+                            read_view,
+                            sample_t,
+                            ticks_per_sec,
+                            degrees,
+                            Some(i),
+                            &mut cursor,
+                        )?;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                } else {
+                    let v = quat_angular_speed_at(
+                        doc,
+                        track,
+                        track_id,
+                        read_view,
+                        mid,
+                        ticks_per_sec,
+                        degrees,
+                        Some(i),
+                        &mut cursor,
+                    )?;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
     }
     Ok([lo, hi])
 }

@@ -49,6 +49,7 @@ pub struct StickyRowLayout {
     visible_pinned_count: usize,
     pinned_order: Vec<PinnedRowSlot>,
     pinned_sorted: Vec<SortedPinnedRow>,
+    pub(crate) session_key: Option<(u64, u64, u64, u64, u64)>,
 }
 
 impl StickyRowLayout {
@@ -62,6 +63,7 @@ impl StickyRowLayout {
         self.visible_pinned_count = 0;
         self.pinned_order.clear();
         self.pinned_sorted.clear();
+        self.session_key = None;
     }
 
     fn reset_frame(&mut self, pane_top: f64, pane_bottom: f64, scroll_y: f64) {
@@ -73,6 +75,7 @@ impl StickyRowLayout {
         self.visible_pinned_count = 0;
         self.pinned_order.clear();
         self.pinned_sorted.clear();
+        self.session_key = None;
     }
 
     fn finalize_sorted(&mut self) {
@@ -260,6 +263,18 @@ impl StickyRowLayout {
             .find(|slot| slot.expanded_index == expanded_index)
     }
 
+    /// Looks up the visible sticky slot for `expanded_index` (inside `[pane_top, pane_bottom)`).
+    #[inline]
+    pub fn visible_pinned_slot_for_index(&self, expanded_index: usize) -> Option<PinnedRowSlot> {
+        if !self.is_pinned_index(expanded_index) {
+            return None;
+        }
+        self.visible_pinned()
+            .iter()
+            .copied()
+            .find(|slot| slot.expanded_index == expanded_index)
+    }
+
     /// Canvas-local vertical bounds `(top, bottom)` of a pinned row slot (invariant to `scroll_y`).
     #[inline]
     pub fn pinned_screen_bounds(&self, slot: PinnedRowSlot) -> (f64, f64) {
@@ -436,6 +451,130 @@ impl StickyRowLayout {
             total_rows,
             content_height_px: content as f32,
             max_scroll_y_px: max_scroll as f32,
+        }
+    }
+
+    /// Computes a clamped `scroll_y_px` that brings `row_index` into view per `alignment`,
+    /// keeping pinned rows as a clean no-op and aligning unpinned rows inside the compact
+    /// scrollable pane `[scrollable_pane_top_px(), pane_bottom_px())`.
+    pub fn scroll_y_for_row(
+        &self,
+        row_axis: RowAxis<'_>,
+        row_index: usize,
+        total_rows: usize,
+        alignment: super::ScrollAlignment,
+    ) -> f32 {
+        if self.pinned_sorted.is_empty() {
+            return row_axis.scroll_y_for_row(row_index, total_rows, alignment);
+        }
+        if self.is_pinned_index(row_index) {
+            return self.scroll_y as f32;
+        }
+        let metrics = self.metrics(total_rows, row_axis.content_y(total_rows));
+        let max_scroll = f64::from(metrics.max_scroll_y_px);
+        let pane_h = self.scrollable_pane_height_px();
+        let (row_top, row_bottom) = self.scrollable_content_bounds(row_axis, row_index);
+        let target = match alignment {
+            super::ScrollAlignment::Top => row_top,
+            super::ScrollAlignment::Bottom => row_bottom - pane_h,
+            super::ScrollAlignment::Center => f64::midpoint(row_top, row_bottom) - pane_h * 0.5,
+            super::ScrollAlignment::Nearest => {
+                let bottom_aligned = row_bottom - pane_h;
+                self.scroll_y
+                    .clamp(row_top.min(bottom_aligned), row_top.max(bottom_aligned))
+            }
+        };
+        let target = target.clamp(0.0, max_scroll);
+        let rounded = target as f32;
+        match alignment {
+            super::ScrollAlignment::Top if f64::from(rounded) < target => {
+                rounded.next_up().min(metrics.max_scroll_y_px)
+            }
+            super::ScrollAlignment::Bottom if f64::from(rounded) > target => {
+                rounded.next_down().max(0.0)
+            }
+            _ => rounded,
+        }
+    }
+
+    /// Captures a sticky-aware scrollable row anchor `(expanded_index, fraction)` under `y`.
+    pub(crate) fn anchor(&self, row_axis: RowAxis<'_>, total_rows: usize, y: f32) -> (usize, f64) {
+        if self.pinned_sorted.is_empty() {
+            return row_axis.anchor(y);
+        }
+        if total_rows == 0 {
+            return (0, 0.0);
+        }
+        let scroll_top = self.scrollable_pane_top_px();
+        let content = self.scroll_y + (f64::from(y) - scroll_top).max(0.0);
+        let mut lo = 0_usize;
+        let mut hi = total_rows;
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if self.scrollable_content_y(row_axis, mid + 1) <= content {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        while lo < total_rows && self.is_pinned_index(lo) {
+            lo += 1;
+        }
+        if lo >= total_rows {
+            if let Some(last) = (0..total_rows).rev().find(|&i| !self.is_pinned_index(i)) {
+                let (top, bottom) = self.scrollable_content_bounds(row_axis, last);
+                let h = bottom - top;
+                return (last, if h > 0.0 { (content - top) / h } else { 0.0 });
+            }
+            return (total_rows, 0.0);
+        }
+        let (top, bottom) = self.scrollable_content_bounds(row_axis, lo);
+        let h = bottom - top;
+        (lo, if h > 0.0 { (content - top) / h } else { 0.0 })
+    }
+
+    /// Restores `scroll_y_px` for a previously captured sticky-aware anchor `(expanded_index, fraction)`.
+    pub(crate) fn scroll_for_anchor(
+        &self,
+        row_axis: RowAxis<'_>,
+        (i, t): (usize, f64),
+        y: f32,
+    ) -> f32 {
+        if self.pinned_sorted.is_empty() {
+            return row_axis.scroll_for_anchor((i, t), y);
+        }
+        let scroll_top = self.scrollable_pane_top_px();
+        let offset = (f64::from(y) - scroll_top).max(0.0);
+        let (top, bottom) = self.scrollable_content_bounds(row_axis, i);
+        let h = bottom - top;
+        (top + t * h - offset).clamp(0.0, f64::from(f32::MAX)) as f32
+    }
+
+    /// Combines unclipped pinned and scrollable `DopeSheet` `RetimeCage` spans into a single
+    /// clipped vertical range `[lo, hi)`, shared identically by projection and hit-testing.
+    #[inline]
+    pub(crate) fn combine_cage_spans(
+        pinned_span: Option<(f64, f64)>,
+        scroll_span: Option<(f64, f64)>,
+        pane_top: f64,
+        scroll_top: f64,
+        pane_bottom: f64,
+    ) -> Option<(f64, f64)> {
+        let clipped_pinned = pinned_span.and_then(|(top, bottom)| {
+            let lo = top.max(pane_top);
+            let hi = bottom.min(scroll_top);
+            (lo < hi).then_some((lo, hi))
+        });
+        let clipped_scroll = scroll_span.and_then(|(top, bottom)| {
+            let lo = top.max(scroll_top);
+            let hi = bottom.min(pane_bottom);
+            (lo < hi).then_some((lo, hi))
+        });
+        match (clipped_pinned, clipped_scroll) {
+            (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -1270,5 +1409,240 @@ mod tests {
         update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
         assert_eq!(snap.pinned_rows_height_px, 0.0);
         assert_eq!(snap.visible_rows.len(), 0);
+    }
+
+    #[test]
+    fn w5a_sticky_ssot_pane_query_navigation_revisions_marquee_and_cage_parity() {
+        use crate::interaction::{
+            CageHandle, HitTarget, HitTest, Modifiers, PointerButton, TimelineInput,
+        };
+        use crate::view::ScrollAlignment;
+
+        let mut doc = TimelineDoc::new(DocId(1099));
+        let mut tracks = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..8 {
+            let (t, ks) = add_named_curve(&mut doc, None, &alloc::format!("Row {i}"), &[1, 2]);
+            tracks.push(t);
+            keys.push(ks);
+        }
+
+        // Pane: ruler_h = 28, canvas_h = 148 -> pane = [28, 148) (height 120 = 5 rows of 24px).
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 4) as f64,
+            canvas_px: (800.0, 148.0),
+            layout: RowLayoutConfig {
+                row_height_px: 24.0,
+                ruler_height_px: 28.0,
+                header_width_px: 200.0,
+                ..RowLayoutConfig::default()
+            },
+            mode: ViewMode::DopeSheet,
+            ..Viewport2D::default()
+        };
+        let mut session = TimelineSession::new(SessionId(1099), vp);
+        session.profile.drag_threshold_px = 0.0;
+
+        // 1. toggle_pin_row / set_pinned_rows / clear_pinned_rows bump revisions().visibility.
+        let r0 = session.revisions().visibility;
+        assert!(session.toggle_pin_row(tracks[6]));
+        let r1 = session.revisions().visibility;
+        assert!(r1 > r0);
+        session.set_pinned_rows(&[tracks[6], tracks[1]]);
+        let r2 = session.revisions().visibility;
+        assert!(r2 > r1);
+        session.clear_pinned_rows();
+        let r3 = session.revisions().visibility;
+        assert!(r3 > r2);
+
+        // Pin tracks[6] (expanded index 6): pinned_h = 24, scrollable pane = [52, 148) (height 96).
+        // 7 scrollable rows * 24 = 168 -> max_scroll = 168 - 96 = 72.
+        session.toggle_pin_row(tracks[6]);
+        let q = session.pane_query(&doc).unwrap();
+        assert_eq!(q.row_metrics().max_scroll_y_px, 72.0);
+        assert_eq!(q.row_at_canvas_y(35.0), Some(6)); // sticky band [28, 52)
+        assert_eq!(q.row_at_canvas_y(60.0), Some(0)); // scrollable band [52, 76)
+        assert_eq!(q.row_screen_bounds(6), Some((28.0, 52.0)));
+        assert_eq!(q.row_screen_bounds(0), Some((52.0, 76.0)));
+        // Concurrent pane_query(&doc) while `q` is held must succeed without borrow conflict.
+        assert_eq!(
+            session.pane_query(&doc).unwrap().row_at_canvas_y(35.0),
+            Some(6)
+        );
+        drop(q);
+
+        // 2. scroll_tracks / clamp_track_scroll / scroll_to_track use StickyRowLayout SSOT.
+        session.scroll_tracks(&doc, 500.0).unwrap();
+        assert_eq!(session.viewport.scroll_y_px, 72.0);
+        assert!(!session.clamp_track_scroll(&doc).unwrap());
+        // scroll_to_track on pinned row is a clean no-op.
+        assert!(
+            !session
+                .scroll_to_track(&doc, tracks[6], ScrollAlignment::Top)
+                .unwrap()
+        );
+        assert_eq!(session.viewport.scroll_y_px, 72.0);
+        // scroll_to_track on unpinned tracks[7] (compact top = 6*24 = 144, bottom = 168, bottom-96 = 72).
+        session.viewport.scroll_y_px = 0.0;
+        assert!(
+            session
+                .scroll_to_track(&doc, tracks[7], ScrollAlignment::Bottom)
+                .unwrap()
+        );
+        assert_eq!(session.viewport.scroll_y_px, 72.0);
+        // scroll_to_track Top on tracks[2] (compact top = 48 -> screen_y == 52 = scroll_top).
+        assert!(
+            session
+                .scroll_to_track(&doc, tracks[2], ScrollAlignment::Top)
+                .unwrap()
+        );
+        assert_eq!(session.viewport.scroll_y_px, 48.0);
+        assert_eq!(
+            session.pane_query(&doc).unwrap().row_screen_bounds(2),
+            Some((52.0, 76.0))
+        );
+
+        // 3. set_row_height_anchored keeps scrollable row under anchor pinned to the same Y.
+        session.viewport.scroll_y_px = 24.0; // tracks[1] at [52, 76), tracks[2] at [76, 100).
+        let anchor_y = 88.0; // center of tracks[2] in scrollable area
+        assert_eq!(
+            session.pane_query(&doc).unwrap().row_at_canvas_y(anchor_y),
+            Some(2)
+        );
+        session
+            .set_row_height_anchored(&doc, 32.0, anchor_y)
+            .unwrap();
+        // With row_h = 32, pinned band = [28, 60), anchor_y = 88 stays inside tracks[2]!
+        assert_eq!(
+            session.pane_query(&doc).unwrap().row_at_canvas_y(anchor_y),
+            Some(2)
+        );
+        session.viewport.layout.row_height_px = 24.0;
+
+        // 4. DopeSheet marquee starting in sticky band selects pinned key even when scrolled
+        //    and does NOT shift origin by scroll_y!
+        session.viewport.scroll_y_px = 48.0;
+        let x0 = session.viewport.tick_to_x_f64(sec(1).into()) as f32 - 10.0;
+        let x1 = session.viewport.tick_to_x_f64(sec(1).into()) as f32 + 10.0;
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerDown {
+                    button: PointerButton::Primary,
+                    pointer_px: (x0, 32.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        session.viewport.scroll_y_px = 72.0; // scroll mid-drag
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (x1, 48.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerUp {
+                    button: PointerButton::Primary,
+                    pointer_px: (x1, 48.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(session.selection.keys, vec![(tracks[6], keys[6][0])]);
+
+        // 5. Scrollable-origin marquee auto-scrolling upward (live_origin.1 < scroll_top)
+        //    must NEVER swallow pinned row tracks[6] AND must keep scrolled-past tracks[0]!
+        session.selection.clear();
+        session.viewport.scroll_y_px = 0.0;
+        // Start in scrollable tracks[0] ([52, 76), center 64) at y = 56.
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerDown {
+                    button: PointerButton::Primary,
+                    pointer_px: (x0, 56.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        // Auto-scroll down 36px -> live_origin.1 = 56 - 36 = 20 < scroll_top (52)!
+        // tracks[0] is now at [16, 40) (center 28, scrolled past), tracks[2] at [64, 88) (center 76).
+        session.viewport.scroll_y_px = 36.0;
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (x1, 80.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerUp {
+                    button: PointerButton::Primary,
+                    pointer_px: (x1, 80.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        assert!(
+            !session.selection.keys.contains(&(tracks[6], keys[6][0])),
+            "scrollable auto-scroll marquee must NOT swallow pinned row"
+        );
+        assert!(
+            session.selection.keys.contains(&(tracks[0], keys[0][0])),
+            "scrollable auto-scroll marquee must NOT drop scrolled-past scrollable row"
+        );
+        assert!(session.selection.keys.contains(&(tracks[1], keys[1][0])));
+        assert!(session.selection.keys.contains(&(tracks[2], keys[2][0])));
+
+        // 6. Unclipped center in partially clipped scrollable row (uncached HitTest + Marquee):
+        //    scroll_y = 14 -> tracks[0] is at [38, 62) with unclipped center = 50 (< scroll_top 52)!
+        //    So tracks[0]'s key center is hidden behind sticky band, and clicking y = 58 (visible
+        //    portion of tracks[0]) has center_dy = 58 - 50 = 8 > key_px (7), hitting TrackRow
+        //    identically in BOTH cached session hit_test and uncached HitTest::new!
+        session.viewport.scroll_y_px = 14.0;
+        let key_x = session.viewport.tick_to_x_f64(sec(1).into()) as f32;
+        let cached_hit = session.hit_test(&doc, (key_x, 58.0));
+        let uncached_hit = HitTest::new(
+            &doc,
+            &session.viewport,
+            ReadView::Committed,
+            session.overlay_input(),
+        )
+        .hit_test((key_x, 58.0));
+        assert_eq!(cached_hit, HitTarget::TrackRow { track: tracks[0] });
+        assert_eq!(uncached_hit, cached_hit);
+
+        // 7. RetimeCage DopeSheet bounds parity between view/snapshot.rs and hit.rs::cage_handle
+        //    when selected rows span offscreen scrollable rows above & below the viewport!
+        session.retime_cage_enabled = true;
+        session.viewport.scroll_y_px = 36.0; // tracks[0] scrolled completely above [52, 148), tracks[7] completely below!
+        session.selection.keys = vec![(tracks[0], keys[0][0]), (tracks[7], keys[7][1])];
+        let mut cage_snap = TimelineViewSnapshot::default();
+        update_view_snapshot(&mut doc, &session, &mut cage_snap).unwrap();
+        let (snap_top, snap_bottom) = cage_snap.retime_cage_px.unwrap().sheet_y_range_px.unwrap();
+        assert!((snap_top - 52.0).abs() < 1e-3);
+        assert!((snap_bottom - 148.0).abs() < 1e-3);
+        // Hit-testing left edge of cage inside [52, 148) must succeed (not return Empty/TrackRow)!
+        let left_x = session.viewport.tick_to_x_f64(sec(1).into()) as f32;
+        assert_eq!(
+            session.hit_test(&doc, (left_x, 100.0)),
+            HitTarget::RetimeCageHandle(CageHandle::Left)
+        );
+        // Above scroll_top (in pinned band) where pinned row has NO selected keys -> NOT cage!
+        assert_ne!(
+            session.hit_test(&doc, (left_x, 35.0)),
+            HitTarget::RetimeCageHandle(CageHandle::Left)
+        );
     }
 }

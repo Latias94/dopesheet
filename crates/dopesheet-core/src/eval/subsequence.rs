@@ -1839,14 +1839,17 @@ fn map_child_to_parent_linear(
     let mut multiple_in_bounds = false;
     let mut best_in_bounds: Option<(u128, TickReal)> = None;
     let mut best_any: Option<(u128, TickReal)> = None;
+    let mut skipped_candidate = false;
 
     for lap in search_lo..=search_hi {
         let reversed = clip.loop_mode == ClipLoopMode::PingPong && (lap & 1) != 0;
         let Some(unfolded) = unfold_for_lap(source_exact, media, clip.loop_mode, lap, reversed)
         else {
+            skipped_candidate = true;
             continue;
         };
         let Some(parent) = invert_linear_exact(clip, speed_exact, unfolded) else {
+            skipped_candidate = true;
             continue;
         };
         let dist = parent.0.abs_diff(ref_anchor.0);
@@ -1866,7 +1869,7 @@ fn map_child_to_parent_linear(
     }
 
     if let Some((_, best)) = best_in_bounds {
-        let searched_all_laps = search_lo == lap_lo && search_hi == lap_hi;
+        let searched_all_laps = search_lo == lap_lo && search_hi == lap_hi && !skipped_candidate;
         Some(if !multiple_in_bounds && searched_all_laps {
             ParentTimeMap::Unique(best)
         } else {
@@ -2021,6 +2024,8 @@ fn map_child_to_parent_curve(
                     && let Ok(q) = unfolded.quantize()
                 {
                     targets.push(q);
+                } else {
+                    window_truncated = true;
                 }
             }
         }
@@ -2187,7 +2192,44 @@ pub fn compute_child_active_range_for_child(
     let (src_lo, src_hi) = if let Some(media) = clip.loop_range().ok()? {
         let span_width = u_hi.raw_q64_64().abs_diff(u_lo.raw_q64_64());
         let media_width = (media.duration().0 as u128) << TickReal::FRAC_BITS;
-        if span_width >= media_width {
+        if clip.loop_mode == ClipLoopMode::PingPong {
+            if span_width >= media_width.saturating_mul(2) {
+                (
+                    TickReal::from_tick(media.start()),
+                    TickReal::from_tick(media.end()),
+                )
+            } else {
+                let f_lo =
+                    fold_media_tick(u_lo, media.start(), media.end(), ClipLoopMode::PingPong)
+                        .ok()?;
+                let f_hi =
+                    fold_media_tick(u_hi, media.start(), media.end(), ClipLoopMode::PingPong)
+                        .ok()?;
+                let lap_diff = f_hi.lap.abs_diff(f_lo.lap);
+                if lap_diff == 0 {
+                    (f_lo.folded.min(f_hi.folded), f_lo.folded.max(f_hi.folded))
+                } else if lap_diff == 1 {
+                    // Crossing a single PingPong reflection boundary (even when span_width >= media_width
+                    // and < 2 * media_width) only touches that single turn extremum, never the opposite end.
+                    if (f_lo.lap & 1) == 0 {
+                        (
+                            f_lo.folded.min(f_hi.folded),
+                            TickReal::from_tick(media.end()),
+                        )
+                    } else {
+                        (
+                            TickReal::from_tick(media.start()),
+                            f_lo.folded.max(f_hi.folded),
+                        )
+                    }
+                } else {
+                    (
+                        TickReal::from_tick(media.start()),
+                        TickReal::from_tick(media.end()),
+                    )
+                }
+            }
+        } else if span_width >= media_width {
             (
                 TickReal::from_tick(media.start()),
                 TickReal::from_tick(media.end()),
@@ -2197,20 +2239,6 @@ pub fn compute_child_active_range_for_child(
             let f_hi = fold_media_tick(u_hi, media.start(), media.end(), clip.loop_mode).ok()?;
             if f_lo.lap == f_hi.lap {
                 (f_lo.folded.min(f_hi.folded), f_lo.folded.max(f_hi.folded))
-            } else if clip.loop_mode == ClipLoopMode::PingPong && f_hi.lap == f_lo.lap + 1 {
-                // Spanning < 1 media period across a single PingPong turn boundary stays bounded
-                // by the folded endpoints and the turn extremum (media.end() or media.start()).
-                if (f_lo.lap & 1) == 0 {
-                    (
-                        f_lo.folded.min(f_hi.folded),
-                        TickReal::from_tick(media.end()),
-                    )
-                } else {
-                    (
-                        TickReal::from_tick(media.start()),
-                        f_lo.folded.max(f_hi.folded),
-                    )
-                }
             } else {
                 (
                     TickReal::from_tick(media.start()),
@@ -2792,6 +2820,74 @@ mod mapping_tests {
         assert_eq!(
             branch,
             ParentTimeMap::NearestBranch(TickReal::from_tick(Tick(125)))
+        );
+    }
+
+    #[test]
+    fn w5a_pingpong_single_fold_active_range_and_linear_loop_overflow_non_unique() {
+        let doc = TimelineDoc::new(DocId(14));
+
+        // 1. PingPong spanning >= 1 media period (span 120 > media 100) across a SINGLE turn
+        //    boundary ([40, 160] on [0, 100)) reflects 40 -> 100 -> 40, so active range is [40, 100],
+        //    NOT full [0, 100)!
+        let mut pp_peak =
+            Clip::new(tr(0, 120), Tick(40), FrameRate::default(), PayloadId(1)).unwrap();
+        pp_peak.available_range = Some(tr(0, 100));
+        pp_peak.loop_mode = ClipLoopMode::PingPong;
+        assert_eq!(
+            compute_child_active_range(&doc, &pp_peak).unwrap(),
+            tr(40, 100)
+        );
+
+        // Single valley turn ([140, 260] on [0, 100)): 60 -> 0 -> 60 -> active range is [0, 60].
+        let mut pp_valley =
+            Clip::new(tr(0, 120), Tick(140), FrameRate::default(), PayloadId(2)).unwrap();
+        pp_valley.available_range = Some(tr(0, 100));
+        pp_valley.loop_mode = ClipLoopMode::PingPong;
+        assert_eq!(
+            compute_child_active_range(&doc, &pp_valley).unwrap(),
+            tr(0, 60)
+        );
+
+        // Crossing BOTH boundaries ([90, 210] on [0, 100)): 90 -> 100 -> 0 -> 10 -> full [0, 100].
+        let mut pp_both =
+            Clip::new(tr(0, 120), Tick(90), FrameRate::default(), PayloadId(3)).unwrap();
+        pp_both.available_range = Some(tr(0, 100));
+        pp_both.loop_mode = ClipLoopMode::PingPong;
+        assert_eq!(
+            compute_child_active_range(&doc, &pp_both).unwrap(),
+            tr(0, 100)
+        );
+
+        // 2. Linear loop inverse where a candidate lap overflows Exact::shift must NEVER
+        //    return ParentTimeMap::Unique!
+        //    With media = [0, w) where w = 2^61 + 100, clip spans laps 2..=3 (s1 = 3w + 50 < i64::MAX).
+        //    Fractional child_time = (w - 10) + 2^-64 hits lap 2 in-bounds (parent = 490 + 2^-64),
+        //    while lap 3 overflows Exact::shift ((4w - 10) * 2^64 + 1 > i128::MAX)!
+        let w = (1_i64 << 61) + 100;
+        let mut ovf_clip = Clip::new(
+            TickRange::try_new(Tick(0), Tick(550)).unwrap(),
+            Tick(3 * w - 500),
+            FrameRate::default(),
+            PayloadId(4),
+        )
+        .unwrap();
+        ovf_clip.available_range = Some(TickRange::try_new(Tick(0), Tick(w)).unwrap());
+        ovf_clip.loop_mode = ClipLoopMode::Loop;
+        let frac_child = TickReal((i128::from(w - 10) << TickReal::FRAC_BITS) | 1);
+        let mapped = map_child_to_parent_detailed(
+            &doc,
+            None,
+            &ovf_clip,
+            frac_child,
+            None,
+            Some(TickReal::from_tick(Tick(490))),
+        )
+        .unwrap();
+        assert_eq!(
+            mapped,
+            ParentTimeMap::NearestBranch(TickReal((490_i128 << TickReal::FRAC_BITS) | 1)),
+            "overflowed lap 3 candidate must downgrade Unique to NearestBranch"
         );
     }
 }

@@ -53,9 +53,7 @@ impl TimelineSession {
             let Some(row) = query.row_of_track(track) else {
                 return Ok(false);
             };
-            query
-                .row_axis()
-                .scroll_y_for_row(row, query.row_count(), alignment)
+            query.scroll_y_for_row(row, alignment)
         };
         let changed = self.viewport.scroll_y_px.to_bits() != next.to_bits();
         self.viewport.scroll_y_px = next;
@@ -102,7 +100,7 @@ impl TimelineSession {
         if !y.is_finite() {
             return Err(CoreError::NonFiniteOrOutOfDomain("row anchor"));
         }
-        Ok(self.pane_query(doc)?.row_axis().anchor(y))
+        Ok(self.pane_query(doc)?.anchor(y))
     }
     fn restore_row_anchor(
         &mut self,
@@ -110,10 +108,7 @@ impl TimelineSession {
         anchor: (usize, f64),
         y: f32,
     ) -> Result<()> {
-        let next = self
-            .pane_query(doc)?
-            .row_axis()
-            .scroll_for_anchor(anchor, y);
+        let next = self.pane_query(doc)?.scroll_for_anchor(anchor, y);
         self.viewport.scroll_y_px = next;
         Ok(())
     }

@@ -417,10 +417,11 @@ impl TimelineSession {
         }
         let (action, focus, keys) = match hit {
             HitTarget::ClipWarpKey {
+                track,
+                clip,
                 warp_track,
                 key,
                 tick,
-                ..
             } if key != EPHEMERAL_KEY => {
                 self.choose(
                     SelectionSet {
@@ -429,7 +430,13 @@ impl TimelineSession {
                     },
                     intent,
                 );
-                if select_only || !editable(doc, warp_track) {
+                // Clip-linked TimeWarp curves are intentionally HIDDEN in the outliner when
+                // created by `plan_enable_clip_time_warp_curve`; require the visible clip track
+                // to be editable and the linked warp curve track to be unlocked.
+                if select_only
+                    || !editable(doc, track)
+                    || doc.ensure_track_editable(warp_track).is_err()
+                {
                     return Ok(());
                 }
                 let value = doc
@@ -437,9 +444,20 @@ impl TimelineSession {
                     .ok()
                     .and_then(|curve| curve.key(key))
                     .map(|k| k.value);
+                // Snap ClipWarpKey drags in timeline coordinates (`clip.start + key.tick - warp_phase_offset`)
+                // so snapping targets and snap guides align with the rendered clip overlay, then apply
+                // the snapped delta to the local warp curve key.
+                let snap_anchor = doc
+                    .clip(clip)
+                    .and_then(|c| {
+                        let tl = i128::from(c.start.0)
+                            + (i128::from(tick.0) - i128::from(c.warp_phase_offset.0));
+                        i64::try_from(tl).ok().map(super::Tick)
+                    })
+                    .unwrap_or(tick);
                 (
                     CurveAction::Move {
-                        anchor: tick,
+                        anchor: snap_anchor,
                         value,
                     },
                     warp_track,

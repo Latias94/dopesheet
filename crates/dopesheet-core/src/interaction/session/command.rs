@@ -2,7 +2,7 @@ use super::{
     ArrowStepMode, BeforeInput, Caps, CommitKind, CoreError, EditDelta, EditOp, EditPlan,
     FrameKeyBehavior, GestureKind, HistoryCommand, InputOutcome, Modifiers, PendingAction,
     PlanResult, PlayState, Result, SelectionScope, SelectionSet, Tick, TickReal, TimelineCommand,
-    TimelineDoc, TimelineInput, TimelineKey, TimelineSession, TrackKind, Vec, editable,
+    TimelineDoc, TimelineKey, TimelineSession, TrackKind, Vec, editable,
 };
 use crate::interaction::{ClipboardCommand, MarqueeTargetMask, ops};
 use crate::{BoundsScope, SeekCause, TimeBounds, TrackVisibilityScope};
@@ -36,7 +36,36 @@ impl TimelineSession {
         cmd: TimelineCommand,
     ) -> PlanResult<InputOutcome> {
         if cmd == TimelineCommand::Cancel {
-            return self.handle_input(doc, TimelineInput::WindowBlur);
+            let before = BeforeInput::capture(self, doc);
+            let was_active = self.gesture.is_present();
+            let lease_event = self.sync_document(doc)?;
+            let rows_before = self.row_versions();
+            let mut out = InputOutcome {
+                lease_event,
+                needs_redraw: was_active && self.gesture.is_idle(),
+                ..InputOutcome::default()
+            };
+            if out.lease_event.is_none() {
+                out.lease_event = self.cancel_if_active(doc)?;
+            }
+            out.consumed = was_active;
+            out.needs_redraw |= was_active
+                || self.hovered.is_some()
+                || self.hover_time.is_some()
+                || self.razor_preview.is_some()
+                || self.cursor != super::CursorHint::Default;
+            self.clear_hover();
+            if self.track_filter.selected_only
+                && rows_before != self.row_versions()
+                && self.viewport.validate_for_projection().is_ok()
+            {
+                self.reconcile_viewport(doc)?;
+            }
+            self.refresh_cage(doc);
+            before.finish(self, doc, &mut out);
+            out.repaint_hint = self.repaint_hint();
+            out.needs_tick = out.repaint_hint.needs_tick();
+            return Ok(out);
         }
         let before = BeforeInput::capture(self, doc);
         let mut out = InputOutcome {

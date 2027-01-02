@@ -359,7 +359,7 @@ impl MarqueeId for (TrackId, KeyId) {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MarqueePane {
-    DopeSheet,
+    DopeSheet { started_in_sticky: bool },
     Graph,
     None,
 }
@@ -407,11 +407,14 @@ impl Marquee {
             }
         }
         let panes = geometry.viewport.pane_y_ranges();
-        let origin_pane = if panes
+        let origin_pane = if let Some(pane) = panes
             .dopesheet
-            .is_some_and(|pane| super::geometry::in_pane(origin.1, pane))
+            .filter(|&pane| super::geometry::in_pane(origin.1, pane))
         {
-            MarqueePane::DopeSheet
+            let sticky_bottom = geometry.sticky_band_bottom(pane);
+            MarqueePane::DopeSheet {
+                started_in_sticky: f64::from(origin.1) < sticky_bottom,
+            }
         } else if panes
             .graph
             .is_some_and(|pane| super::geometry::in_pane(origin.1, pane))
@@ -461,10 +464,15 @@ impl Marquee {
         pointer: Point,
         threshold_px: f32,
     ) -> (SelectionRectPx, bool) {
-        let origin_y = if self.origin_pane == MarqueePane::DopeSheet {
-            self.origin.1 - (geometry.viewport.scroll_y_px - self.origin_scroll_y_px)
-        } else {
-            self.origin.1
+        let origin_y = match self.origin_pane {
+            MarqueePane::DopeSheet {
+                started_in_sticky: false,
+            } => self.origin.1 - (geometry.viewport.scroll_y_px - self.origin_scroll_y_px),
+            MarqueePane::DopeSheet {
+                started_in_sticky: true,
+            }
+            | MarqueePane::Graph
+            | MarqueePane::None => self.origin.1,
         };
         let live_origin = (
             geometry.viewport.tick_to_x_f64(self.origin_tick) as f32,
@@ -570,31 +578,82 @@ impl Marquee {
         };
         match self.origin_pane {
             MarqueePane::None => {}
-            MarqueePane::DopeSheet => {
+            MarqueePane::DopeSheet { started_in_sticky } => {
                 let Some(sheet_pane) = panes.dopesheet else {
                     return;
                 };
-                let scrolled_y = live_origin.1 < sheet_pane.0 || live_origin.1 > sheet_pane.1;
-                let (eff_min_y, eff_max_y) = if scrolled_y {
-                    let clamped_ptr_y = pointer.1.clamp(sheet_pane.0, sheet_pane.1);
-                    (
-                        live_origin.1.min(clamped_ptr_y),
-                        live_origin.1.max(clamped_ptr_y),
-                    )
-                } else {
-                    (rect.min_y.max(sheet_pane.0), rect.max_y.min(sheet_pane.1))
-                };
-                if eff_min_y > eff_max_y {
+                let pane_top = f64::from(sheet_pane.0);
+                let pane_bottom = f64::from(sheet_pane.1).max(pane_top);
+                let scroll_top = geometry.sticky_band_bottom(sheet_pane);
+                let clamped_ptr_y = f64::from(pointer.1).clamp(pane_top, pane_bottom);
+                let live_y = f64::from(live_origin.1);
+                let (pinned_eff, scroll_eff, scroll_vis_top, scroll_vis_bottom) =
+                    if started_in_sticky {
+                        let screen_min_y = f64::from(rect.min_y).max(pane_top);
+                        let screen_max_y = f64::from(rect.max_y).min(pane_bottom);
+                        let p_eff = (scroll_top > pane_top && screen_min_y <= scroll_top)
+                            .then(|| (screen_min_y, screen_max_y.min(scroll_top)))
+                            .filter(|&(lo, hi)| lo <= hi);
+                        let s_eff = (screen_max_y > scroll_top && scroll_top < pane_bottom)
+                            .then(|| (screen_min_y.max(scroll_top), screen_max_y))
+                            .filter(|&(lo, hi)| lo <= hi);
+                        (p_eff, s_eff, scroll_top, pane_bottom)
+                    } else {
+                        // A scrollable-origin marquee only enters the sticky band if the live
+                        // pointer itself drags into [pane_top, scroll_top), NEVER because
+                        // scroll_y shifted live_origin.1 above scroll_top.
+                        let p_eff = (scroll_top > pane_top && clamped_ptr_y < scroll_top)
+                            .then_some((clamped_ptr_y, scroll_top));
+                        let scrolled_y = live_y < scroll_top || live_y > pane_bottom;
+                        let s_eff = if scrolled_y {
+                            let ptr_in_scroll = clamped_ptr_y.max(scroll_top);
+                            Some((live_y.min(ptr_in_scroll), live_y.max(ptr_in_scroll)))
+                        } else {
+                            let lo = f64::from(rect.min_y).max(scroll_top);
+                            let hi = f64::from(rect.max_y).min(pane_bottom);
+                            (lo <= hi).then_some((lo, hi))
+                        };
+                        let vis_top = if live_y < scroll_top {
+                            live_y
+                        } else {
+                            scroll_top
+                        };
+                        let vis_bottom = if live_y > pane_bottom {
+                            live_y
+                        } else {
+                            pane_bottom
+                        };
+                        (p_eff, s_eff, vis_top, vis_bottom)
+                    };
+                if pinned_eff.is_none() && scroll_eff.is_none() {
                     return;
                 }
-                let eff_min_y = f64::from(eff_min_y);
-                let eff_max_y = f64::from(eff_max_y);
-                for (track, entry, (top, bottom)) in geometry.sheet_rows(sheet_pane) {
+                for (track, entry, b) in geometry.sheet_rows(sheet_pane) {
                     if !self.include_locked && !editable(geometry.doc, track) {
                         continue;
                     }
-                    let center = crate::view::RowAxis::screen_center((top, bottom));
-                    let row_key = (eff_min_y..=eff_max_y).contains(&center);
+                    let (eff_min_y, eff_max_y, row_clip_top, row_clip_bottom) = if b.pinned {
+                        let Some((lo, hi)) = pinned_eff else {
+                            continue;
+                        };
+                        (lo, hi, b.clip_top, b.clip_bottom)
+                    } else {
+                        let Some((lo, hi)) = scroll_eff else {
+                            continue;
+                        };
+                        (
+                            lo,
+                            hi,
+                            b.top.max(scroll_vis_top),
+                            b.bottom.min(scroll_vis_bottom),
+                        )
+                    };
+                    if row_clip_top >= row_clip_bottom {
+                        continue;
+                    }
+                    let center = crate::view::RowAxis::screen_center((b.top, b.bottom));
+                    let row_key = (row_clip_top..=row_clip_bottom).contains(&center)
+                        && (eff_min_y..=eff_max_y).contains(&center);
                     if self.targets.contains(Targets::KEYS) && row_key {
                         for key in geometry.keys(track, entry).within(min, max) {
                             if key.id != EPHEMERAL_KEY && in_x_tick(key.tick) {
@@ -623,8 +682,8 @@ impl Marquee {
                     }
                     if self.targets.contains(Targets::CLIPS)
                         && matches!(entry.kind(), TrackKind::Clip(_))
-                        && top <= eff_max_y
-                        && bottom > eff_min_y
+                        && row_clip_top <= eff_max_y
+                        && row_clip_bottom > eff_min_y
                         && let Ok(index) = geometry.doc.resolve_clip_track(track, geometry.view)
                     {
                         let first = index.max_end().partition_point(|&end| end < min);

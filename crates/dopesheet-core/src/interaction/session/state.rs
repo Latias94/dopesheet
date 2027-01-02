@@ -103,6 +103,7 @@ pub(crate) struct ViewState {
     pub(crate) heights: u64,
     pub(crate) visibility: (u64, u64, Option<u64>),
     pub(crate) pinned_curves: u64,
+    pub(crate) pinned_rows: u64,
     pub(crate) curve_isolation: CurveIsolationMode,
     pub(crate) show_clip_warp_overlay: bool,
     pub(crate) selection: u64,
@@ -225,6 +226,7 @@ impl TimelineSession {
             heights: self.row_height_overrides.version,
             visibility: self.visibility_versions(),
             pinned_curves: self.pinned_curves.version,
+            pinned_rows: self.pinned_rows.version,
             curve_isolation: self.curve_isolation,
             show_clip_warp_overlay: self.show_clip_warp_overlay,
             selection: self.selection.version,
@@ -278,6 +280,7 @@ impl TimelineSession {
             &mut rev.visibility,
             old.visibility != next.visibility
                 || old.pinned_curves != next.pinned_curves
+                || old.pinned_rows != next.pinned_rows
                 || old.curve_isolation != next.curve_isolation
                 || old.show_clip_warp_overlay != next.show_clip_warp_overlay
                 || (self.track_filter.selected_only
@@ -376,6 +379,7 @@ impl BeforeInput {
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: self.view.visibility != after.visibility
                 || self.view.pinned_curves != after.pinned_curves
+                || self.view.pinned_rows != after.pinned_rows
                 || self.view.curve_isolation != after.curve_isolation
                 || self.view.show_clip_warp_overlay != after.show_clip_warp_overlay
                 || (session.track_filter.selected_only && self.view.selection != after.selection),

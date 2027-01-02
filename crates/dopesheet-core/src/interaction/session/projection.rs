@@ -185,6 +185,7 @@ impl TimelineSession {
             HitTest::with_index(doc, &self.viewport, view, &overlay, Some(&self.grouped));
         oracle.rows = self.try_refresh_rows(doc).ok().map(|()| &self.rows);
         oracle.sticky = Some(&self.sticky_rows);
+        oracle.ruler_markers = Some(&self.ruler_marker_scratch);
         oracle.spatial = Some(&self.spatial);
         oracle.spatial_cache_key = Some(super::super::spatial::SpatialCacheKey {
             stamp: doc.stamp(),
@@ -232,6 +233,7 @@ impl TimelineSession {
             }
             rows.heights = Some(heights);
             rows.source = Some(source);
+            self.rows_gen.set(self.rows_gen.get().wrapping_add(1));
         }
         Ok(())
     }

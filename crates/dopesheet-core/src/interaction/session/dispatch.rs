@@ -54,10 +54,9 @@ impl TimelineSession {
                 outcome.needs_redraw |= active_cancelled
                     || self.hovered.is_some()
                     || self.hover_time.is_some()
+                    || self.razor_preview.is_some()
                     || self.cursor != super::CursorHint::Default;
-                self.hovered = None;
-                self.hover_time = None;
-                self.cursor = super::CursorHint::Default;
+                self.clear_hover();
             }
             TimelineInput::TickDt(dt)
                 if self.capabilities.contains(Caps::TRANSPORT)
@@ -86,12 +85,12 @@ impl TimelineSession {
                 ..
             } if self.gesture.is_idle()
                 && !cancelled
+                && self.tool_mode != super::EditToolMode::Razor
                 && finite_point(pointer_px)
                 && self.contains(pointer_px) =>
             {
                 let hit = self.hit_test(doc, pointer_px);
-                if self.tool_mode != super::EditToolMode::Razor
-                    && let super::HitTarget::ClipBody { track, clip } = hit
+                if let super::HitTarget::ClipBody { track, clip } = hit
                     && let Some(data) = doc.clip(clip)
                 {
                     outcome.activated_clip = Some((track, clip, data.payload));
