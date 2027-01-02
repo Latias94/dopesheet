@@ -1,9 +1,90 @@
 use super::{WasmStudio, abi::js_error};
 use dopesheet::BoundsScope;
+use dopesheet::interaction::RepaintHint;
 use dopesheet::{CoreError, EditCapabilities, Tick, TickRange};
 use wasm_bindgen::prelude::*;
+
+pub(super) const fn encode_repaint_hint(hint: RepaintHint) -> (u8, u32) {
+    match hint {
+        RepaintHint::Idle => (0, 0),
+        RepaintHint::Continuous => (1, 0),
+        RepaintHint::AfterMs(ms) => (2, ms),
+    }
+}
+
+/// Result of advancing wall-clock view motion or a combined playback + view frame.
+#[derive(Debug)]
+#[wasm_bindgen]
+pub struct WasmFrameOutcome {
+    #[wasm_bindgen(readonly)]
+    pub needs_redraw: bool,
+    #[wasm_bindgen(readonly)]
+    pub needs_tick: bool,
+    #[wasm_bindgen(readonly)]
+    pub repaint_hint: u8,
+    #[wasm_bindgen(readonly)]
+    pub repaint_after_ms: u32,
+}
+
 #[wasm_bindgen]
 impl WasmStudio {
+    /// Current scheduling hint: `0` = `Idle`, `1` = `Continuous`, `2` = `AfterMs`.
+    pub fn repaint_hint_code(&self) -> u8 {
+        encode_repaint_hint(self.workspace.session().repaint_hint()).0
+    }
+
+    /// Millisecond delay when `repaint_hint_code() == 2` (`AfterMs`), otherwise `0`.
+    pub fn repaint_after_ms(&self) -> u32 {
+        encode_repaint_hint(self.workspace.session().repaint_hint()).1
+    }
+
+    /// Advances only wall-clock view motion (`EdgeAutoPan`, `ViewportAnimator`, `PlayheadFollowMode`)
+    /// without stepping playback clocks.
+    pub fn advance_view(&mut self, dt_secs: f64) -> Result<WasmFrameOutcome, JsValue> {
+        self.mutate(|studio| {
+            let outcome = studio.workspace.advance_view(dt_secs).map_err(js_error)?;
+            let hint = studio.workspace.session().repaint_hint();
+            let (repaint_hint, repaint_after_ms) = encode_repaint_hint(hint);
+            Ok(WasmFrameOutcome {
+                needs_redraw: outcome.needs_redraw,
+                needs_tick: hint.needs_tick(),
+                repaint_hint,
+                repaint_after_ms,
+            })
+        })
+    }
+
+    /// Advances playback clocks (when `EditCapabilities::TRANSPORT` is enabled) and wall-clock
+    /// view motion (`EdgeAutoPan`, `ViewportAnimator`, `PlayheadFollowMode`) in one frame step.
+    pub fn advance_frame(&mut self, dt_secs: f64) -> Result<WasmFrameOutcome, JsValue> {
+        self.mutate(|studio| {
+            if studio
+                .workspace
+                .edit_capabilities()
+                .contains(EditCapabilities::TRANSPORT)
+            {
+                let frame = studio.workspace.advance_frame(dt_secs).map_err(js_error)?;
+                let (repaint_hint, repaint_after_ms) = encode_repaint_hint(frame.repaint_hint);
+                Ok(WasmFrameOutcome {
+                    needs_redraw: frame.needs_redraw,
+                    needs_tick: frame.needs_tick,
+                    repaint_hint,
+                    repaint_after_ms,
+                })
+            } else {
+                let outcome = studio.workspace.advance_view(dt_secs).map_err(js_error)?;
+                let hint = studio.workspace.session().view_repaint_hint();
+                let (repaint_hint, repaint_after_ms) = encode_repaint_hint(hint);
+                Ok(WasmFrameOutcome {
+                    needs_redraw: outcome.needs_redraw,
+                    needs_tick: hint.needs_tick(),
+                    repaint_hint,
+                    repaint_after_ms,
+                })
+            }
+        })
+    }
+
     pub fn step_playback(&mut self, dt_secs: f64) -> Result<(), JsValue> {
         self.mutate(|studio| {
             if !studio

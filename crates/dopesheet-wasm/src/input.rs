@@ -3,10 +3,12 @@ use super::{
     abi::{checked_u8, js_error},
 };
 use dopesheet::interaction::{
-    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineCommand, TimelineInput, TimelineKey,
+    CursorHint, InputOutcome, Modifiers, PointerButton, TimelineCommand, TimelineInput,
+    TimelineKey, WheelGranularity,
 };
 use dopesheet::{CaptureEffect, CoreError};
 use wasm_bindgen::prelude::*;
+
 #[wasm_bindgen]
 impl WasmStudio {
     /// Button numbers follow `PointerEvent.button`. Middle pans and Alt-primary retains its edit modifiers.
@@ -26,6 +28,31 @@ impl WasmStudio {
                 return Ok(false);
             }
             let outcome = studio.dispatch(TimelineInput::PointerDown {
+                button: mapped,
+                pointer_px,
+                modifiers: modifiers(shift, ctrl, alt),
+            })?;
+            Ok(outcome.consumed)
+        })
+    }
+
+    /// Dispatches a pointer double-click (for example, to insert a shape-preserving key on a Bézier curve segment).
+    pub fn pointer_double_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: f64,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let pointer_px = point(x, y)?;
+            let mapped = pointer_button(checked_u8(button)?)?;
+            if studio.active_button.is_some() {
+                return Ok(false);
+            }
+            let outcome = studio.dispatch(TimelineInput::PointerDoubleClick {
                 button: mapped,
                 pointer_px,
                 modifiers: modifiers(shift, ctrl, alt),
@@ -89,7 +116,41 @@ impl WasmStudio {
         })
     }
 
-    /// Applies CSS-pixel wheel deltas. Ctrl zooms time, Alt zooms graph values and Shift pans time.
+    /// Applies wheel deltas with an explicit `WheelGranularity` (`0`/omitted = Pixel, `1` = Line, `2` = Page).
+    /// Ctrl zooms time, Alt zooms graph values, and Shift pans time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        granularity: Option<f64>,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let granularity = match granularity {
+                None => WheelGranularity::Pixel,
+                Some(raw) => match checked_u8(raw)? {
+                    0 => WheelGranularity::Pixel,
+                    1 => WheelGranularity::Line,
+                    2 => WheelGranularity::Page,
+                    _ => return Err(js_error("invalid wheel granularity")),
+                },
+            };
+            let input = studio.workspace.session().wheel_input_with_granularity(
+                point(x, y)?,
+                point(dx, dy)?,
+                modifiers(shift, ctrl, alt),
+                granularity,
+            );
+            Ok(studio.dispatch(input)?.needs_redraw)
+        })
+    }
+
+    /// Applies CSS-pixel wheel deltas using `WheelGranularity::Pixel`.
     #[allow(clippy::too_many_arguments)]
     pub fn wheel(
         &mut self,
@@ -101,14 +162,13 @@ impl WasmStudio {
         ctrl: bool,
         alt: bool,
     ) -> Result<bool, JsValue> {
-        self.mutate(|studio| {
-            let input = studio.workspace.session().wheel_input(
-                point(x, y)?,
-                point(dx, dy)?,
-                modifiers(shift, ctrl, alt),
-            );
-            Ok(studio.dispatch(input)?.needs_redraw)
-        })
+        self.pointer_wheel(x, y, dx, dy, shift, ctrl, alt, None)
+    }
+
+    /// Whether OS key-repeat events for `KeyboardEvent.code` should be forwarded to `key_down`.
+    #[allow(clippy::unused_self)]
+    pub fn key_allows_repeat(&self, code: &str) -> bool {
+        map_key_code(code).is_some_and(dopesheet::studio::key_allows_repeat)
     }
 
     /// Handles a `KeyboardEvent.code`. Hosts may map Command to `ctrl`.
@@ -120,35 +180,14 @@ impl WasmStudio {
         alt: bool,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            let key = match code {
-                "Escape" => return studio.cancel_interaction(),
-                "KeyZ" => TimelineKey::KeyZ,
-                "KeyY" => TimelineKey::KeyY,
-                "KeyF" => TimelineKey::KeyF,
-                "KeyA" => TimelineKey::KeyA,
-                "KeyC" => TimelineKey::KeyC,
-                "KeyV" => TimelineKey::KeyV,
-                "KeyD" => TimelineKey::KeyD,
-                "KeyR" => TimelineKey::KeyR,
-                "KeyK" => TimelineKey::KeyK,
-                "KeyS" => TimelineKey::KeyS,
-                "BracketLeft" => TimelineKey::BracketLeft,
-                "BracketRight" => TimelineKey::BracketRight,
-                "Comma" => TimelineKey::Comma,
-                "Period" => TimelineKey::Period,
-                "Equal" | "NumpadAdd" | "+" => TimelineKey::Plus,
-                "Minus" | "NumpadSubtract" | "-" => TimelineKey::Minus,
-                "Digit0" => TimelineKey::Zero,
-                "Backspace" => TimelineKey::Backspace,
-                "Delete" => TimelineKey::Delete,
-                "Space" => TimelineKey::Space,
-                "ArrowLeft" => TimelineKey::Left,
-                "ArrowRight" => TimelineKey::Right,
-                "Home" => TimelineKey::Home,
-                "End" => TimelineKey::End,
-                _ => return Ok(false),
+            let Some(key) = map_key_code(code) else {
+                return Ok(false);
             };
             let modifiers = modifiers(shift, ctrl, alt);
+            if key == TimelineKey::Escape {
+                let outcome = studio.dispatch(TimelineInput::KeyDown { key, modifiers })?;
+                return Ok(outcome.consumed || outcome.needs_redraw);
+            }
             // Studio's Fit All also restores the graph value bounds. Respect
             // presets that bind F to a different command (e.g. Maya).
             if key == TimelineKey::KeyF
@@ -226,6 +265,7 @@ impl WasmStudio {
         }
     }
 }
+
 impl WasmStudio {
     fn dispatch(&mut self, input: TimelineInput) -> Result<InputOutcome, JsValue> {
         let previous = self.workspace.session().viewport;
@@ -249,6 +289,44 @@ impl WasmStudio {
         }
     }
 }
+
+fn map_key_code(code: &str) -> Option<TimelineKey> {
+    Some(match code {
+        "Escape" => TimelineKey::Escape,
+        "KeyZ" => TimelineKey::KeyZ,
+        "KeyY" => TimelineKey::KeyY,
+        "KeyF" => TimelineKey::KeyF,
+        "KeyA" => TimelineKey::KeyA,
+        "KeyC" => TimelineKey::KeyC,
+        "KeyV" => TimelineKey::KeyV,
+        "KeyD" => TimelineKey::KeyD,
+        "KeyR" => TimelineKey::KeyR,
+        "KeyK" => TimelineKey::KeyK,
+        "KeyS" => TimelineKey::KeyS,
+        "KeyI" => TimelineKey::KeyI,
+        "KeyM" => TimelineKey::KeyM,
+        "KeyL" => TimelineKey::KeyL,
+        "KeyO" => TimelineKey::KeyO,
+        "BracketLeft" => TimelineKey::BracketLeft,
+        "BracketRight" => TimelineKey::BracketRight,
+        "Comma" => TimelineKey::Comma,
+        "Period" => TimelineKey::Period,
+        "Equal" | "NumpadAdd" | "+" => TimelineKey::Plus,
+        "Minus" | "NumpadSubtract" | "-" => TimelineKey::Minus,
+        "Digit0" => TimelineKey::Zero,
+        "Backspace" => TimelineKey::Backspace,
+        "Delete" => TimelineKey::Delete,
+        "Space" => TimelineKey::Space,
+        "ArrowLeft" => TimelineKey::Left,
+        "ArrowRight" => TimelineKey::Right,
+        "ArrowUp" => TimelineKey::Up,
+        "ArrowDown" => TimelineKey::Down,
+        "Home" => TimelineKey::Home,
+        "End" => TimelineKey::End,
+        _ => return None,
+    })
+}
+
 fn point(x: f32, y: f32) -> Result<(f32, f32), JsValue> {
     if x.is_finite() && y.is_finite() {
         Ok((x, y))

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>Dopesheet Studio</title>
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
@@ -12,11 +12,18 @@
   <main class="studio">
     <header class="masthead">
       <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio</span></h1>
-      <fieldset id="file-controls" class="control-group" disabled aria-label="Project files">
-        <button id="import" type="button">Import <span class="extension">.dsbin</span></button>
-        <button id="export" type="button">Export <span class="extension">.dsbin</span></button>
-        <input id="file-input" type="file" accept=".dsbin" hidden>
-      </fieldset>
+      <div class="masthead-actions">
+        <select id="theme-preset" aria-label="Color theme" title="Studio color palette">
+          <option value="0" selected>Dark Studio</option>
+          <option value="1">Light Studio</option>
+          <option value="2">High Contrast</option>
+        </select>
+        <fieldset id="file-controls" class="control-group" disabled aria-label="Project files">
+          <button id="import" type="button">Import <span class="extension">.dsbin</span></button>
+          <button id="export" type="button">Export <span class="extension">.dsbin</span></button>
+          <input id="file-input" type="file" accept=".dsbin" hidden>
+        </fieldset>
+      </div>
     </header>
 
     <fieldset id="toolbar" class="toolbar" disabled aria-label="Timeline controls">
@@ -25,7 +32,12 @@
           <span class="play-icon" aria-hidden="true"></span><span id="play-label">Play</span>
         </button>
         <button id="stop" type="button" title="Stop playback"><span class="stop-icon" aria-hidden="true"></span>Stop</button>
-        <button id="loop" type="button" title="Loop playback" aria-pressed="true">Loop</button>
+        <button id="loop" type="button" title="Loop playback (L)" aria-pressed="true">Loop</button>
+        <select id="follow-mode" aria-label="Playhead follow mode" title="Playhead follow mode">
+          <option value="0" selected>Follow: Off</option>
+          <option value="1">Follow: Page</option>
+          <option value="2">Follow: Center</option>
+        </select>
       </div>
       <div class="clock">
         <span>Playhead</span>
@@ -50,6 +62,13 @@
         <button id="fit" type="button" title="Fit the document (F)">Fit All</button>
       </div>
       <div class="control-group curve-controls">
+        <select id="tool-mode" aria-label="Edit tool" title="Active timeline edit tool">
+          <option value="0" selected>Tool: Select</option>
+          <option value="1">Tool: Trim</option>
+          <option value="2">Tool: Roll</option>
+          <option value="3">Tool: Ripple</option>
+          <option value="4">Tool: Razor</option>
+        </select>
         <button id="retime" type="button" title="Show retime handles for selected keys" aria-pressed="false">Retime</button>
         <button id="simplify" type="button" title="Simplify the selected curve with 0.01 value tolerance">Simplify</button>
         <button id="bake" type="button" title="Bake the selected curve at the document frame rate">Bake</button>
@@ -78,7 +97,7 @@
       </aside>
 
       <div class="canvas-panel">
-        <canvas id="timeline" tabindex="0" aria-label="Timeline canvas. Drag to edit or scrub, Alt-drag to pan, and use the wheel to zoom."></canvas>
+        <canvas id="timeline" tabindex="0" aria-label="Timeline canvas. Drag to edit or scrub, middle-drag to pan, Ctrl+wheel to zoom time, Alt+wheel to zoom values."></canvas>
         <p id="loading" class="loading" role="status">Loading timeline…</p>
       </div>
     </section>
@@ -88,13 +107,14 @@
         <span id="key-count" class="key-count">— keys</span>
         <span id="m4-count" hidden></span>
         <span id="rebuild-time">Rebuild: — ms</span>
-        <span id="fps">— FPS</span>
+        <span id="fps">Idle (0 Hz)</span>
       </div>
       <p id="status" class="status" role="status" hidden></p>
       <div class="shortcuts" aria-label="Canvas shortcuts">
-        <span><kbd>Wheel</kbd> Zoom</span>
-        <span><kbd>Shift</kbd> + wheel Value zoom</span>
-        <span><kbd>Alt</kbd> + drag Pan</span>
+        <span><kbd>Ctrl</kbd>+wheel Time zoom</span>
+        <span><kbd>Alt</kbd>+wheel Value zoom</span>
+        <span><kbd>Alt</kbd>+drag Duplicate keys</span>
+        <span><kbd>DblClick</kbd> Curve Insert key</span>
       </div>
     </footer>
   </main>

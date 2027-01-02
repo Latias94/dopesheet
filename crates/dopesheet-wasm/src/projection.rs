@@ -1,9 +1,10 @@
-use super::{WasmStudio, abi::js_error, pack::u64_words};
+use super::{WasmStudio, abi::js_error, pack::u64_words, transport::encode_repaint_hint};
 use dopesheet::UpdatedLayers;
 use dopesheet::format::{StackLabel, format_playhead_readout};
 use dopesheet::interaction::PlayState;
 use dopesheet::model::preview::ReadView;
 use wasm_bindgen::prelude::*;
+
 /// Counts and timing for a completed snapshot rebuild.
 #[derive(Debug)]
 #[wasm_bindgen]
@@ -23,6 +24,8 @@ pub struct SnapshotStats {
     #[wasm_bindgen(readonly)]
     pub markers: usize,
     #[wasm_bindgen(readonly)]
+    pub hold_spans: usize,
+    #[wasm_bindgen(readonly)]
     pub ruler_ticks: usize,
     #[wasm_bindgen(readonly)]
     pub rebuild_us: f64,
@@ -36,6 +39,10 @@ pub struct SnapshotStats {
     pub can_redo: bool,
     #[wasm_bindgen(readonly)]
     pub is_playing: bool,
+    #[wasm_bindgen(readonly)]
+    pub repaint_hint: u8,
+    #[wasm_bindgen(readonly)]
+    pub repaint_after_ms: u32,
     readout: StackLabel<64>,
 }
 
@@ -46,6 +53,7 @@ impl SnapshotStats {
         self.readout.as_str().into()
     }
 }
+
 #[wasm_bindgen]
 impl WasmStudio {
     pub fn rebuild_snapshot(&mut self) -> Result<SnapshotStats, JsValue> {
@@ -156,6 +164,7 @@ impl WasmStudio {
         self.workspace.layer_revisions().snapshot_id
     }
 }
+
 impl WasmStudio {
     pub(super) fn clear_projection(&mut self) {
         self.buffers.clear();
@@ -177,7 +186,7 @@ impl WasmStudio {
         self.refresh_metrics();
         // A failure can precede invalidation of the workspace's own projection.
         // Always refill every array after the bridge has discarded its copy.
-        let layers = if force || self.buffers.playhead_x.is_empty() {
+        let mut layers = if force || self.buffers.playhead_x.is_empty() {
             self.workspace.rebuild_snapshot().map_err(js_error)?;
             UpdatedLayers::ALL
         } else {
@@ -186,14 +195,19 @@ impl WasmStudio {
                 .map_err(js_error)?
                 .layers
         };
+        let drag_feedback = self.workspace.session().active_drag_feedback();
         let snapshot = self.workspace.snapshot();
         let doc = self.workspace.doc();
-        let replacements = self.buffers.begin_projection(snapshot, layers);
+        let replacements = self.buffers.begin_projection(doc, snapshot, layers);
         if layers.rows {
             self.buffers.pack_rows(doc, self.workspace.header_rows());
         }
-        self.buffers.pack(doc, snapshot, replacements);
+        self.buffers
+            .pack(doc, snapshot, replacements, drag_feedback);
         self.buffers.record_replacements(replacements);
+        if !replacements.overlay && self.buffers.sync_drag_feedback(drag_feedback) {
+            layers.overlay = true;
+        }
         self.dirty = layers;
 
         let session = self.workspace.session();
@@ -204,6 +218,7 @@ impl WasmStudio {
             session.playback().playhead(),
             &mut readout,
         );
+        let (repaint_hint, repaint_after_ms) = encode_repaint_hint(session.repaint_hint());
         #[cfg(not(target_arch = "wasm32"))]
         let rebuild_us = started.elapsed().as_secs_f64() * 1_000_000.0;
         #[cfg(target_arch = "wasm32")]
@@ -217,6 +232,7 @@ impl WasmStudio {
             clips: snapshot.clips.len(),
             crossfades: snapshot.crossfades.len(),
             markers: snapshot.markers.len(),
+            hold_spans: snapshot.hold_spans.len(),
             ruler_ticks: snapshot.ruler_ticks.len(),
             rebuild_us,
             total_doc_keys: self.metrics.total_keys,
@@ -224,10 +240,13 @@ impl WasmStudio {
             can_undo: self.workspace.can_undo(),
             can_redo: self.workspace.can_redo(),
             is_playing: session.playback().state() == PlayState::Playing,
+            repaint_hint,
+            repaint_after_ms,
             readout,
         })
     }
 }
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
