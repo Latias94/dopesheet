@@ -172,13 +172,13 @@ pub use time::{
 
 #[cfg(feature = "edit")]
 pub use interaction::{
-    ActiveDragFeedback, BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand,
-    DragFeedbackKind, EdgeAutoPanConfig, EditCapabilities, EditToolMode, HistoryCommand,
-    InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, LoopEdge, MarkerFieldEdit, ModifierMask,
-    Modifiers, PaneQuery, PendingAction, PlaybackController, PlayheadFollowMode, RepaintHint,
-    RetimePivotMode, SeekCause, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand,
-    TimelineKey, TrackVisibilityScope, TransportRevisions, WheelGranularity, plan_clip_field_edit,
-    plan_key_field_edit, plan_marker_field_edit,
+    ActiveDragFeedback, BoundsScope, CaptureEffect, ClipEditKind, ClipFieldEdit, ClipboardCommand,
+    CurveSculptMode, DragFeedbackKind, EdgeAutoPanConfig, EditCapabilities, EditToolMode,
+    HistoryCommand, InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, LoopEdge,
+    MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery, PendingAction, PlaybackController,
+    PlayheadFollowMode, RepaintHint, RetimePivotMode, SeekCause, SessionPreferences, SnapPolicy,
+    SnapScope, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
+    WheelGranularity, plan_clip_field_edit, plan_key_field_edit, plan_marker_field_edit,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
@@ -196,13 +196,17 @@ pub use transaction::{
 };
 #[cfg(feature = "edit")]
 pub use view::{
-    CurvePrimitiveRanges, DenseCurveOutput, ExpandedRowIndex, FilterWorkspace, GhostKeySource,
-    HoverTarget, HoverTimeCursor, HoveredIndices, InteractionSnapshot, LayerRevisions,
-    ProjectionDamage, RangeBarConfig, RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy,
+    ClipMediaBounds, CurveIsolationMode, CurvePrimitiveRanges, CurveVisualFlags, DenseCurveOutput,
+    ExpandedRowIndex, ExtrapolationVisibility, FilterWorkspace, GhostCurveSnapshot, GhostKeySource,
+    GraphSeriesKind, HoverTarget, HoverTimeCursor, HoveredIndices, InteractionSnapshot,
+    KeyMarkerFlags, LayerRevisions, ProjectionDamage, QuatDiscontinuityKind, QuatGraphMode,
+    RangeBarConfig, RangeBarGeometry, RangeBarHit, RazorPreview, RowAxis, RowHeightPolicy,
     RowPrimitiveRanges, ScrollAlignment, SegmentEndpointFlags, SegmentEndpoints,
-    SegmentOriginFlags, SnapshotTextPool, SummarySelection, TangentSide, TimeAxis, TimeRangeBar,
-    TimeRangeDrag, TrackKindHeights, TrackValueAxis, UpdatedLayers, ValueAxis, ValueRangeBar,
-    ValueRangeDrag, ValueSnapGuide, ValueSnapKind, ValueTick, ValueTickIter, ValueTickSolver,
-    ViewUpdate, VisibleClipFade, VisibleCurveSegment, VisibleGhostKey, VisibleHoldSpan,
-    VisibleM4Span, VisibleValueSnapGuide,
+    SegmentOriginFlags, SnapshotTextPool, SummarySelection, TangentHandleFlags, TangentSide,
+    TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindFilter, TrackKindHeights, TrackValueAxis,
+    UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueSnapGuide, ValueSnapKind,
+    ValueTick, ValueTickIter, ValueTickSolver, ViewUpdate, VisibleClipFade, VisibleClipWarpPoint,
+    VisibleColorRampStrip, VisibleColorStop, VisibleCurveSegment, VisibleDiscreteSpan,
+    VisibleGhostKey, VisibleHoldSpan, VisibleM4Span, VisibleQuatDiscontinuity, VisibleRazorGuide,
+    VisibleRulerMarker, VisibleValueSnapGuide,
 };

@@ -87,6 +87,7 @@ fn track_filter_preserves_ancestors_of_visible_matches_and_direct_group_matches(
         name_query: "bÉat".into(),
         animated_only: true,
         selected_only: true,
+        ..TrackFilter::default()
     };
     let viewport = Viewport2D::default();
     let mut snapshot = TimelineViewSnapshot::default();

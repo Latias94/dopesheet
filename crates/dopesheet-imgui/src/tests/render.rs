@@ -474,10 +474,9 @@ fn renders_work_range_loop_ribbon_holds_fades_ghosts_value_snap_hover_time_and_h
                 key_id: k0,
                 side: TangentSide::Outgoing,
                 tangent_mode: mode,
+                flags: dopesheet::TangentHandleFlags::default(),
                 knot_px: [x, 320.0],
                 handle_px: [x + 15.0, 300.0],
-                selected: false,
-                hovered: false,
             });
     }
     assert!(snapshot.work_range_x_px.is_some());
@@ -496,8 +495,11 @@ fn renders_work_range_loop_ribbon_holds_fades_ghosts_value_snap_hover_time_and_h
     let feedback = ActiveDragFeedback {
         anchor_px: [220.0, 120.0],
         kind: DragFeedbackKind::Clip {
+            action: dopesheet::ClipEditKind::Move,
             delta_ticks: 50,
             duration: Tick(400),
+            secondary_duration: None,
+            source_in: None,
             feasibility: EditFeasibility {
                 contiguous_delta_range: (-100, 100),
                 min_blocker: None,

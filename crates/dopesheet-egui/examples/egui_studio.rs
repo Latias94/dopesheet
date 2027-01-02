@@ -389,6 +389,7 @@ impl Studio {
             name_query: "a".into(),
             animated_only: true,
             selected_only: false,
+            ..TrackFilter::default()
         })?;
         workspace.editor().seek(seconds(3.45).into());
         workspace.editor().set_work_range(Some(range(0.5, 7.0)?));

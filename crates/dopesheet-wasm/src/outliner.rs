@@ -24,6 +24,7 @@ impl WasmStudio {
                     name_query: query.trim().into(),
                     animated_only,
                     selected_only,
+                    ..TrackFilter::default()
                 })
                 .map_err(js_error)?;
             Ok(())

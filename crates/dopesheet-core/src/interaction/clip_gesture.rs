@@ -277,9 +277,19 @@ impl ClipDrag {
     pub fn feedback(&self) -> super::DragFeedbackKind {
         let duration = shift_edges(self.primary_range, self.primary_moves, self.delta)
             .map_or(self.primary_range.duration(), TickRange::duration);
+        let action = match self.action {
+            ClipAction::Move(_) => super::ClipEditKind::Move,
+            ClipAction::Trim(_, TrimEdge::Head) => super::ClipEditKind::TrimStart,
+            ClipAction::Trim(_, TrimEdge::Tail) => super::ClipEditKind::TrimEnd,
+            ClipAction::Roll { .. } => super::ClipEditKind::Roll,
+            ClipAction::Ripple { .. } => super::ClipEditKind::Ripple,
+        };
         super::DragFeedbackKind::Clip {
+            action,
             delta_ticks: i128::from(self.delta),
             duration,
+            secondary_duration: None,
+            source_in: None,
             feasibility: self.feasibility,
             clamped_min: self.clamped_min,
             clamped_max: self.clamped_max,

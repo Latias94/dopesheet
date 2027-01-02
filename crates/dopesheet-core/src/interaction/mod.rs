@@ -23,13 +23,13 @@ pub use hit::{
     CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, LoopEdge, MarkerEdge,
 };
 pub use input::{
-    ActiveDragFeedback, ArrowStepMode, CaptureEffect, ClipboardCommand, CursorHint,
-    DragFeedbackKind, DragModifier, EdgeAutoPanConfig, EditCapabilities, EditPolicy, EditToolMode,
-    FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,
-    InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction,
-    PlayheadFollowMode, PlayheadHitMode, PointerButton, RepaintHint, RetimePivotMode,
-    ShiftClickBehavior, SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
-    WheelGranularity,
+    ActiveDragFeedback, ArrowStepMode, CaptureEffect, ClipEditKind, ClipboardCommand, CursorHint,
+    CurveSculptMode, DragFeedbackKind, DragModifier, EdgeAutoPanConfig, EditCapabilities,
+    EditPolicy, EditToolMode, FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand,
+    InputChanges, InputOutcome, InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers,
+    PendingAction, PlayheadFollowMode, PlayheadHitMode, PointerButton, RepaintHint,
+    RetimePivotMode, ShiftClickBehavior, SnapTrackScope, TimelineCommand, TimelineInput,
+    TimelineKey, WheelGranularity,
 };
 pub use keymap::{KeyBinding, KeyMap, ModifierMask};
 pub use ops::*;

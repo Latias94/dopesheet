@@ -1,8 +1,8 @@
 //! Constant-size observations of public pane state, including in-place collection edits.
 use super::{
-    CursorHint, DocumentStamp, Gesture, InputOutcome, LeaseId, PlayState, ReadView,
-    RetimeCageBounds, SelectionRectPx, SnapGuide, Tick, TickRange, TickReal, TimelineDoc,
-    TimelineSession, ValueSnapGuide, Viewport2D,
+    ClipMediaBounds, CursorHint, CurveIsolationMode, DocumentStamp, Gesture, InputOutcome, LeaseId,
+    PlayState, RazorPreview, ReadView, RetimeCageBounds, SelectionRectPx, SnapGuide, Tick,
+    TickRange, TickReal, TimelineDoc, TimelineSession, ValueSnapGuide, Viewport2D,
 };
 #[cfg(feature = "nle")]
 use crate::RipplePreviewMode;
@@ -91,6 +91,10 @@ pub(crate) struct OverlayState {
     pub(crate) locks: Option<LeaseId>,
     pub(crate) placements: Option<(u64, i64)>,
     pub(crate) reflow: bool,
+    pub(crate) ghost_curves: u64,
+    pub(crate) ghost_curves_visible: bool,
+    pub(crate) context_range: Option<TickRange>,
+    pub(crate) clip_media_bounds: Option<ClipMediaBounds>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,11 +102,15 @@ pub(crate) struct ViewState {
     pub(crate) viewport: Viewport2D,
     pub(crate) heights: u64,
     pub(crate) visibility: (u64, u64, Option<u64>),
+    pub(crate) pinned_curves: u64,
+    pub(crate) curve_isolation: CurveIsolationMode,
+    pub(crate) show_clip_warp_overlay: bool,
     pub(crate) selection: u64,
     playhead: TickReal,
     pub(crate) hovered: Option<crate::HoverTarget>,
     pub(crate) cursor: CursorHint,
     pub(crate) hover_time: Option<Tick>,
+    pub(crate) razor_preview: Option<RazorPreview>,
     pub(crate) overlay: OverlayState,
     read_view: ReadView,
 }
@@ -207,12 +215,16 @@ impl TimelineSession {
             viewport: self.viewport,
             heights: self.row_height_overrides.version,
             visibility: self.visibility_versions(),
+            pinned_curves: self.pinned_curves.version,
+            curve_isolation: self.curve_isolation,
+            show_clip_warp_overlay: self.show_clip_warp_overlay,
             selection: self.selection.version,
             playhead: self.playback.playhead(),
             read_view: self.read_view(),
             hovered: self.hovered,
             cursor: self.cursor,
             hover_time: self.hover_time,
+            razor_preview: self.razor_preview,
             overlay: OverlayState {
                 guide: self.guide,
                 value_guide: self.value_guide,
@@ -227,6 +239,10 @@ impl TimelineSession {
                 locks,
                 placements,
                 reflow,
+                ghost_curves: self.ghost_curves.version,
+                ghost_curves_visible: self.ghost_curves_visible,
+                context_range: self.context_range,
+                clip_media_bounds: self.clip_media_bounds,
             },
         }
     }
@@ -252,6 +268,9 @@ impl TimelineSession {
         bump(
             &mut rev.visibility,
             old.visibility != next.visibility
+                || old.pinned_curves != next.pinned_curves
+                || old.curve_isolation != next.curve_isolation
+                || old.show_clip_warp_overlay != next.show_clip_warp_overlay
                 || (self.track_filter.selected_only
                     && next.visibility.2.is_none()
                     && old.selection != next.selection),
@@ -262,6 +281,7 @@ impl TimelineSession {
             &mut rev.overlay,
             old.hovered != next.hovered
                 || old.hover_time != next.hover_time
+                || old.razor_preview != next.razor_preview
                 || old.cursor != next.cursor
                 || old.overlay != next.overlay
                 || old.read_view != next.read_view,
@@ -337,10 +357,14 @@ impl BeforeInput {
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
             visibility_changed: self.view.visibility != after.visibility
+                || self.view.pinned_curves != after.pinned_curves
+                || self.view.curve_isolation != after.curve_isolation
+                || self.view.show_clip_warp_overlay != after.show_clip_warp_overlay
                 || (session.track_filter.selected_only && self.view.selection != after.selection),
             preview_changed: self.preview != doc.active_preview_stamp(),
             overlay_changed: self.view.hovered != after.hovered
                 || self.view.hover_time != after.hover_time
+                || self.view.razor_preview != after.razor_preview
                 || self.view.cursor != after.cursor
                 || self.view.overlay != after.overlay,
         });

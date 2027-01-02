@@ -46,6 +46,7 @@ fn filtered_snapshot_hit_and_marquee_share_the_same_rows_without_allocating() {
         name_query: "sHoW".into(),
         animated_only: true,
         selected_only: true,
+        ..TrackFilter::default()
     };
     view.selection.tracks.extend([second, fourth]);
     let mut snapshot = TimelineViewSnapshot::default();

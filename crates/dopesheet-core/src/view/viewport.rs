@@ -134,6 +134,18 @@ impl RowLayoutConfig {
                 .min(self.ruler_height_px * 0.5)
         }
     }
+
+    /// Optional ruler section ribbon height immediately below the loop bar when one or more
+    /// [`crate::model::TrackFlags::RULER_PINNED`] marker tracks are visible.
+    #[inline]
+    pub fn section_bar_height_px(self, has_pinned_markers: bool) -> f32 {
+        if !has_pinned_markers || !self.ruler_height_px.is_finite() || self.ruler_height_px < 18.0 {
+            0.0
+        } else {
+            let remaining = (self.ruler_height_px - self.loop_bar_height_px()).max(0.0);
+            (remaining * 0.35).clamp(5.0, 9.0).min(remaining * 0.45)
+        }
+    }
 }
 
 impl RowLayoutConfig {
@@ -308,6 +320,48 @@ pub enum DenseCurveOutput {
     Both,
 }
 
+/// Visibility policy for pre- and post-keyframe extrapolation tails in the Graph Editor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ExtrapolationVisibility {
+    /// Do not project pre/post-infinity tails.
+    Hidden,
+    /// Project only non-Hold extrapolation modes (`Linear`, `Cycle`, `CycleWithOffset`, `PingPong`).
+    NonHoldOnly,
+    /// Project all extrapolation modes (default).
+    #[default]
+    Always,
+}
+
+/// Graph Editor visualization mode for [`crate::model::QuatTrack`]s.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum QuatGraphMode {
+    /// Project 4 continuous X/Y/Z/W component curves colored by `ChannelRole::AxisX..W`.
+    #[default]
+    ComponentsXyzw,
+    /// Project scalar angular velocity magnitude `||ω(t)||` in degrees/second.
+    AngularVelocityDeg,
+    /// Project scalar angular velocity magnitude `||ω(t)||` in radians/second.
+    AngularVelocityRad,
+}
+
+/// Pane-local curve isolation mode for pinned curves in the Graph Editor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CurveIsolationMode {
+    /// No isolation; all filtered curves are active.
+    #[default]
+    Off,
+    /// Project and hit-test only pinned curves in the Graph Editor.
+    SoloPinned,
+    /// Project all filtered curves, dimming unpinned curves and excluding them from hit-testing.
+    DimUnpinned,
+}
+
 /// 2D horizontal time + vertical value/scroll viewport mapping (ADR-0001 / ADR-0004).
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -324,6 +378,10 @@ pub struct Viewport2D {
     pub mode: ViewMode,
     #[cfg_attr(feature = "serde", serde(default))]
     pub dense_curve_output: DenseCurveOutput,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extrapolation_visibility: ExtrapolationVisibility,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quat_graph_mode: QuatGraphMode,
     pub ruler_mode: RulerMode,
     pub layout: RowLayoutConfig,
 }
@@ -339,6 +397,8 @@ impl Default for Viewport2D {
             scroll_y_px: 0.0,
             mode: ViewMode::DopeSheet,
             dense_curve_output: DenseCurveOutput::default(),
+            extrapolation_visibility: ExtrapolationVisibility::default(),
+            quat_graph_mode: QuatGraphMode::default(),
             ruler_mode: RulerMode::Seconds,
             layout: RowLayoutConfig::default(),
         }
@@ -853,6 +913,42 @@ pub struct RippleGhostClip {
     pub range: TickRange,
 }
 
+/// Ephemeral session-owned snapshot of a scalar curve used as a translucent Ghost reference
+/// overlay in the Graph Editor (and optional one-way restore target).
+#[derive(Clone, Debug)]
+pub struct GhostCurveSnapshot {
+    pub track_id: TrackId,
+    pub source_doc_id: crate::id::DocId,
+    pub source_instance: crate::id::InstanceId,
+    pub times: alloc::vec::Vec<Tick>,
+    pub values: alloc::vec::Vec<f64>,
+    pub tangents: alloc::vec::Vec<crate::curve::KeyTangent>,
+    pub pre_values: alloc::vec::Vec<(usize, f64)>,
+    pub default_value: f64,
+    pub pre_extrapolation: crate::curve::Extrapolation,
+    pub post_extrapolation: crate::curve::Extrapolation,
+    pub modifiers: alloc::vec::Vec<crate::curve::CurveModifier>,
+}
+
+/// Snapped Razor / Blade tool hover preview state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RazorPreview {
+    pub tick: Tick,
+    pub all_tracks: bool,
+    pub track_id: Option<TrackId>,
+    pub clip_id: Option<ClipId>,
+    pub allowed: bool,
+}
+
+/// Active clip's remaining source-media bounds projected during Slip / Trim / Roll drags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClipMediaBounds {
+    pub track_id: TrackId,
+    pub clip_id: ClipId,
+    pub start: Tick,
+    pub end: Tick,
+}
+
 /// Read-only borrowed overlay state supplied by a view session when building a snapshot (`0 B` borrow).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewOverlayInput<'a> {
@@ -861,6 +957,9 @@ pub struct ViewOverlayInput<'a> {
     pub track_filter: Option<&'a TrackFilter>,
     /// Optionally freezes the selection used by `selected_only` during a marquee gesture.
     pub track_filter_selection: Option<&'a SelectionSet>,
+    /// Pane-local pinned curve tracks (bypass `selected_only` and govern [`CurveIsolationMode`]).
+    pub pinned_curves: &'a [TrackId],
+    pub curve_isolation: CurveIsolationMode,
     pub selected_tracks: &'a [TrackId],
     pub selected_keys: &'a [(TrackId, KeyId)],
     pub selected_clips: &'a [ClipId],
@@ -870,12 +969,18 @@ pub struct ViewOverlayInput<'a> {
     pub hover_time: Option<Tick>,
     pub playhead: TickReal,
     pub work_range: Option<TickRange>,
+    /// Optional parent subsequence active window rendered as dimmed outer curtains.
+    pub context_range: Option<TickRange>,
     pub loop_range: Option<TickRange>,
     pub loop_selection: Option<TickRange>,
     pub loop_enabled: bool,
     pub snap_guides: &'a [SnapGuide],
     pub value_snap_guide: Option<ValueSnapGuide>,
     pub ghost_keys: &'a [GhostKeySource],
+    pub ghost_curves: &'a [GhostCurveSnapshot],
+    pub razor_preview: Option<RazorPreview>,
+    pub clip_media_bounds: Option<ClipMediaBounds>,
+    pub show_clip_warp_overlay: bool,
     pub selection_rect: Option<SelectionRectPx>,
     pub retime_cage: Option<RetimeCageBounds>,
     pub ripple_ghosts: &'a [RippleGhostClip],

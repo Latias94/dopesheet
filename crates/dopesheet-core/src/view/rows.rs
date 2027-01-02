@@ -8,6 +8,74 @@ use crate::model::{TimelineDoc, TopologyIndex, TrackEntry, TrackFlags, TrackKind
 use super::{RowLayoutConfig, RowMetrics, ViewOverlayInput, Viewport2D, VisibleTrackKind};
 use crate::error::{CoreError, Result};
 
+/// Bitmask of leaf track kinds accepted by [`TrackFilter`]. An empty mask (`0`) matches all kinds.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct TrackKindFilter(u8);
+
+impl TrackKindFilter {
+    pub const ALL: Self = Self(0);
+    pub const CURVE: Self = Self(1 << 0);
+    pub const QUAT: Self = Self(1 << 1);
+    pub const DISCRETE: Self = Self(1 << 2);
+    pub const CLIP: Self = Self(1 << 3);
+    pub const MARKER: Self = Self(1 << 4);
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & 0x1F)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub fn matches_kind(self, kind: &TrackKind) -> bool {
+        if self.0 == 0 {
+            return true;
+        }
+        let bit = match kind {
+            TrackKind::Group => return false,
+            TrackKind::Curve(_) => Self::CURVE,
+            TrackKind::Quat(_) => Self::QUAT,
+            TrackKind::Discrete(_) => Self::DISCRETE,
+            TrackKind::Clip(_) => Self::CLIP,
+            TrackKind::Marker(_) => Self::MARKER,
+        };
+        self.contains(bit)
+    }
+}
+
+impl core::ops::BitOr for TrackKindFilter {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for TrackKindFilter {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Pane-local criteria. Active criteria are combined, and groups can expose matching children.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -18,24 +86,58 @@ pub struct TrackFilter {
     pub animated_only: bool,
     /// Shows selected tracks and tracks that own selected keys, clips, or markers.
     pub selected_only: bool,
+    /// Shows curve tracks carrying one or more active [`crate::curve::CurveModifier`]s.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_modifiers_only: bool,
+    /// Optional lock-state filter (`Some(true)` = locked only, `Some(false)` = unlocked only).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub locked_filter: Option<bool>,
+    /// Optional track-kind bitmask (`TrackKindFilter::ALL` = match all kinds).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind_mask: TrackKindFilter,
 }
 
 impl TrackFilter {
     pub fn is_active(&self) -> bool {
-        !self.name_query.is_empty() || self.animated_only || self.selected_only
+        !self.name_query.is_empty()
+            || self.animated_only
+            || self.selected_only
+            || self.has_modifiers_only
+            || self.locked_filter.is_some()
+            || !self.kind_mask.is_empty()
+    }
+
+    /// Zero-allocation ASCII case-insensitive UTF-8 byte match range for search highlighting.
+    pub fn name_match_range(&self, track_name: &str) -> Option<(u32, u32)> {
+        let query = self.name_query.as_bytes();
+        if query.is_empty() || query.len() > track_name.len() {
+            return None;
+        }
+        let hay = track_name.as_bytes();
+        for start in 0..=(hay.len() - query.len()) {
+            let end = start + query.len();
+            if track_name.is_char_boundary(start)
+                && track_name.is_char_boundary(end)
+                && hay[start..end].eq_ignore_ascii_case(query)
+            {
+                let s = u32::try_from(start).ok()?;
+                let e = u32::try_from(end).ok()?;
+                return Some((s, e));
+            }
+        }
+        None
     }
 
     fn matches(&self, entry: &TrackEntry, selected: impl FnOnce() -> bool) -> bool {
-        let query = self.name_query.as_bytes();
+        let has_mods = matches!(entry.kind(), TrackKind::Curve(c) if !c.modifiers().is_empty());
+        let locked = entry.properties().flags.contains(TrackFlags::LOCKED);
         (!self.animated_only || has_items(entry.kind()))
+            && (!self.has_modifiers_only || has_mods)
+            && self.locked_filter.is_none_or(|want| locked == want)
+            && self.kind_mask.matches_kind(entry.kind())
             && (!self.selected_only || selected())
-            && (query.is_empty()
-                || entry
-                    .properties()
-                    .name
-                    .as_bytes()
-                    .windows(query.len())
-                    .any(|part| part.eq_ignore_ascii_case(query)))
+            && (self.name_query.is_empty()
+                || self.name_match_range(&entry.properties().name).is_some())
     }
 }
 
@@ -1064,6 +1166,7 @@ mod tests {
                             name_query: name.into(),
                             animated_only,
                             selected_only,
+                            ..TrackFilter::default()
                         };
                         for collapsed in [&[][..], &groups[..1], &groups[depth - 1..], &groups[..]]
                         {

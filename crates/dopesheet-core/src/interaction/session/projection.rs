@@ -96,6 +96,17 @@ impl TimelineSession {
             },
             extremum_lock,
             track_extremum_locks,
+            pinned_curves: &self.pinned_curves,
+            curve_isolation: self.curve_isolation,
+            ghost_curves: if self.ghost_curves_visible {
+                &self.ghost_curves
+            } else {
+                &[]
+            },
+            context_range: self.context_range,
+            razor_preview: self.razor_preview,
+            clip_media_bounds: self.clip_media_bounds,
+            show_clip_warp_overlay: self.show_clip_warp_overlay,
         }
     }
 
@@ -172,7 +183,10 @@ impl TimelineSession {
     }
 
     pub(super) fn try_refresh_rows(&self, doc: &TimelineDoc) -> Result<()> {
-        let data = if self.track_filter.animated_only || self.track_filter.selected_only {
+        let data = if self.track_filter.animated_only
+            || self.track_filter.selected_only
+            || self.track_filter.has_modifiers_only
+        {
             doc.revisions().data
         } else {
             0

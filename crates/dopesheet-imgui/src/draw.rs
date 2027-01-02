@@ -484,7 +484,7 @@ impl Canvas<'_, '_> {
                 alpha(accent, dim)
             };
             self.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
-            if key.has_dual_value {
+            if key.has_dual_value() {
                 self.line(
                     [key.x_px, key.row_y_px - 2.0],
                     [key.x_px, key.row_y_px + 2.0],
@@ -931,26 +931,23 @@ impl Canvas<'_, '_> {
         let interaction = &snapshot.interaction;
         for handle in &interaction.tangent_handles {
             let mode_color = self.theme.tangent_color(handle.tangent_mode);
-            let stem_color = if handle.hovered {
+            let hovered = handle.hovered();
+            let stem_color = if hovered {
                 self.theme.hover_accent
             } else {
                 alpha(mode_color, 0.78)
             };
-            let stem_width = if handle.hovered { 1.6 } else { 1.1 };
+            let stem_width = if hovered { 1.6 } else { 1.1 };
             self.line(handle.knot_px, handle.handle_px, stem_color, stem_width);
-            let radius = if handle.hovered { 4.6 } else { 4.0 };
-            let fill_color = if handle.hovered {
+            let radius = if hovered { 4.6 } else { 4.0 };
+            let fill_color = if hovered {
                 self.theme.hover_accent
-            } else if handle.selected {
+            } else if handle.selected() {
                 self.theme.selection
             } else {
                 self.theme.canvas
             };
-            let ring_color = if handle.hovered {
-                self.theme.text
-            } else {
-                mode_color
-            };
+            let ring_color = if hovered { self.theme.text } else { mode_color };
             self.draw
                 .add_circle(self.point(handle.handle_px), radius, fill_color)
                 .filled(true)

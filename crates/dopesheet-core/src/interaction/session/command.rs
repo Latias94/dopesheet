@@ -364,7 +364,13 @@ impl TimelineSession {
                     label: "Add marker",
                 });
             }
+            // Wave 2 will wire these NLE / SubSequence commands to their respective ops.
+            TimelineCommand::RippleDeleteSelection
+            | TimelineCommand::RippleDeleteLoopRange
+            | TimelineCommand::InsertGapAtPlayhead
+            | TimelineCommand::PopSubSequence => {}
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
+            TimelineCommand::JumpPrevKeyOfType(_) | TimelineCommand::JumpNextKeyOfType(_) => {}
             JumpPrevKey | JumpNextKey => {
                 let target = self.adjacent_key(doc, cmd == JumpNextKey);
                 outcome.playback_interval =

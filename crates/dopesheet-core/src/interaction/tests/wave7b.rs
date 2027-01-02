@@ -652,6 +652,7 @@ fn persistence_roundtrips_owned_snap_overrides_and_rejects_invalid_geometry() {
         name_query: "angle".into(),
         animated_only: true,
         selected_only: false,
+        ..TrackFilter::default()
     });
     v.profile.snap_policy.priorities = &[(SnapTargetKind::Key, 1), (SnapTargetKind::Marker, 3)];
     v.profile.snap_policy.value_snap_per_unit = &[(UnitTag::Custom(19), 0.25)];

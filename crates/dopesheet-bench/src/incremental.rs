@@ -865,7 +865,7 @@ mod tests {
                         .filter(|h| h.track_id == track);
                     assert_eq!(handles.clone().count(), 2);
                     for handle in handles {
-                        assert!(handle.selected && !handle.hovered);
+                        assert!(handle.selected() && !handle.hovered());
                         assert_eq!((handle.track_id, handle.key_id), (track, selected));
                         assert_eq!(handle.knot_px[1].to_bits(), y.to_bits());
                     }
@@ -1069,11 +1069,14 @@ mod tests {
                         HoverTarget::Key { .. } => assert!(hi.dopesheet_key.is_some()),
                         HoverTarget::ClipBody { .. }
                         | HoverTarget::ClipEdge { .. }
-                        | HoverTarget::ClipFadeHandle { .. } => {
+                        | HoverTarget::ClipFadeHandle { .. }
+                        | HoverTarget::ClipWarpKey { .. } => {
                             assert!(hi.clip.is_some());
                         }
                         HoverTarget::LoopRangeEdge { .. } | HoverTarget::LoopRangeBody => {}
-                        HoverTarget::Marker { .. } => assert!(hi.marker.is_some()),
+                        HoverTarget::Marker { .. } | HoverTarget::MarkerEdge { .. } => {
+                            assert!(hi.marker.is_some());
+                        }
                         HoverTarget::Row { .. } => assert!(hi.row.is_some()),
                         HoverTarget::TangentHandle { .. } => assert!(hi.tangent_handle.is_some()),
                     }

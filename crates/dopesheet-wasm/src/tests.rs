@@ -241,7 +241,7 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
         x_px: 12.5,
         row_y_px: 32.0,
         interpolation: Interpolation::Linear,
-        has_dual_value: false,
+        flags: dopesheet::KeyMarkerFlags::default(),
     });
     snapshot.clips.push(VisibleClip {
         row_index: 0,
@@ -2108,10 +2108,9 @@ fn schema4_encodes_row_semantics_summary_collapsed_tangents_and_overlays() {
             key_id: KeyId::from_raw(idx as u32, 1),
             side: TangentSide::Outgoing,
             tangent_mode: mode,
+            flags: dopesheet::TangentHandleFlags::new(idx == 0, idx == 1, false),
             knot_px: [10.0, 20.0],
             handle_px: [30.0, 40.0],
-            selected: idx == 0,
-            hovered: idx == 1,
         });
     }
     snap.value_snap_guide_px = Some(VisibleValueSnapGuide {

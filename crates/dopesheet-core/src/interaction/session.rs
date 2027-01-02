@@ -19,8 +19,9 @@ use crate::transaction::{
     ApplyReceipt, EditDelta, EditOp, HistoryStack, delta_from_commit_proposal,
 };
 use crate::view::{
-    RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility, ValueSnapGuide,
-    ViewOverlayInput, Viewport2D,
+    ClipMediaBounds, CurveIsolationMode, GhostCurveSnapshot, RazorPreview, RetimeCageBounds,
+    RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility, ValueSnapGuide, ViewOverlayInput,
+    Viewport2D,
 };
 
 pub use crate::view::TrackFilter;
@@ -95,6 +96,19 @@ pub struct TimelineSession {
     row_height_overrides: Tracked<Vec<(TrackId, f32)>>,
     pub collapsed_tracks: Tracked<Vec<TrackId>>,
     pub track_filter: Tracked<TrackFilter>,
+    /// Pane-local pinned curve tracks that remain visible in the Graph Editor regardless of selection.
+    pub pinned_curves: Tracked<Vec<TrackId>>,
+    /// Graph Editor curve focus/isolation mode for this pane.
+    pub curve_isolation: CurveIsolationMode,
+    ghost_curves: Tracked<Vec<GhostCurveSnapshot>>,
+    /// Toggle visibility of captured session ghost reference curves without clearing them.
+    pub ghost_curves_visible: bool,
+    /// Optional parent subsequence active range in child-local ticks for dimmed outer curtains.
+    context_range: Option<TickRange>,
+    /// Toggle direct on-clip `TimeWarp` key overlays for curves with `ClipTimeWarp::Curve`.
+    pub show_clip_warp_overlay: bool,
+    razor_preview: Option<RazorPreview>,
+    clip_media_bounds: Option<ClipMediaBounds>,
     pub snap_config: SnapConfig,
     pub hit_radii: HitRadii,
     pub ripple_options: RippleOptions,
@@ -310,6 +324,45 @@ impl TimelineSession {
         self.work_range = range;
     }
 
+    /// Captured ephemeral ghost reference curves for this pane.
+    pub fn ghost_curves(&self) -> &[GhostCurveSnapshot] {
+        &self.ghost_curves
+    }
+
+    /// Replace captured ephemeral ghost reference curves for this pane.
+    pub fn set_ghost_curves(&mut self, snapshots: Vec<GhostCurveSnapshot>) {
+        *self.ghost_curves = snapshots;
+    }
+
+    /// Drop all captured ghost reference curves in this pane.
+    pub fn clear_ghost_curves(&mut self) {
+        self.ghost_curves.update(|list| {
+            let had = !list.is_empty();
+            list.clear();
+            had
+        });
+    }
+
+    /// Active parent subsequence window in child-local ticks, when drilled into a subsequence.
+    pub const fn context_range(&self) -> Option<TickRange> {
+        self.context_range
+    }
+
+    /// Set or clear the parent subsequence active window in child-local ticks.
+    pub fn set_context_range(&mut self, range: Option<TickRange>) {
+        self.context_range = range;
+    }
+
+    /// Snapped Razor / Blade hover preview line when `EditToolMode::Razor` is active.
+    pub const fn razor_preview(&self) -> Option<RazorPreview> {
+        self.razor_preview
+    }
+
+    /// Available media handle bounds during an active Slip / Trim / Roll gesture.
+    pub const fn clip_media_bounds(&self) -> Option<ClipMediaBounds> {
+        self.clip_media_bounds
+    }
+
     pub fn new(id: SessionId, viewport: Viewport2D) -> Self {
         let session = Self {
             id,
@@ -320,6 +373,14 @@ impl TimelineSession {
             row_height_overrides: Tracked::default(),
             collapsed_tracks: Tracked::default(),
             track_filter: Tracked::default(),
+            pinned_curves: Tracked::default(),
+            curve_isolation: CurveIsolationMode::default(),
+            ghost_curves: Tracked::default(),
+            ghost_curves_visible: true,
+            context_range: None,
+            show_clip_warp_overlay: false,
+            razor_preview: None,
+            clip_media_bounds: None,
             snap_config: SnapConfig::default(),
             hit_radii: HitRadii::default(),
             ripple_options: RippleOptions::default(),
@@ -379,10 +440,11 @@ impl TimelineSession {
         self.cursor
     }
 
-    /// Clears transient hover target, hover timestamp, and resets the cursor hint to `Default`.
+    /// Clears transient hover target, hover timestamp, razor guide, and resets cursor hint.
     pub fn clear_hover(&mut self) {
         self.hovered = None;
         self.hover_time = None;
+        self.razor_preview = None;
         self.cursor = CursorHint::Default;
     }
 

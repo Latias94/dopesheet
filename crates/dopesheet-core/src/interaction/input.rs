@@ -1,7 +1,8 @@
 //! Renderer-independent input and the effects a timeline host can consume.
 
 use crate::eval::EvalInterval;
-use crate::id::{DocumentStamp, LeaseId};
+use crate::id::{ClipId, DocumentStamp, LeaseId, PayloadId, TrackId};
+use crate::model::KeyframeType;
 use crate::model::preview::CommitProposal;
 use crate::nle::EditPlan;
 use crate::time::TickReal;
@@ -63,6 +64,8 @@ pub enum TimelineKey {
     Minus,
     Zero,
     Backspace,
+    F2,
+    Tab,
 }
 
 /// Granularity of a pointer scroll/wheel event.
@@ -204,6 +207,36 @@ pub struct ActiveDragFeedback {
     pub kind: DragFeedbackKind,
 }
 
+/// Interactive multi-key curve sculpting mode driven through local preview leases.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CurveSculptMode {
+    /// Blends each contiguous selected run toward `lerp(left_neighbor, right_neighbor, factor)`.
+    BreakdownSelection,
+    /// `factor < 0` blends toward left neighbor; `factor > 0` blends toward right neighbor.
+    BlendToNeighbor,
+    /// Scales deviation from the linear chord between bounding neighbors (`1.0` = identity).
+    PushPull,
+    /// Blends each selected key toward `CurveTrack::default_value()`.
+    BlendToDefault,
+}
+
+/// Specific clip manipulation mode carried by [`DragFeedbackKind::Clip`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ClipEditKind {
+    #[default]
+    Move,
+    TrimStart,
+    TrimEnd,
+    Roll,
+    Slip,
+    Slide,
+    Ripple,
+}
+
 /// Strongly typed direct-manipulation payload for [`ActiveDragFeedback`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,6 +267,10 @@ pub enum DragFeedbackKind {
     Breakdown {
         factor: f64,
     },
+    CurveSculpt {
+        mode: CurveSculptMode,
+        factor: f64,
+    },
     MoveMarkers {
         delta_ticks: i128,
     },
@@ -242,8 +279,11 @@ pub enum DragFeedbackKind {
         duration: Tick,
     },
     Clip {
+        action: ClipEditKind,
         delta_ticks: i128,
         duration: Tick,
+        secondary_duration: Option<Tick>,
+        source_in: Option<Tick>,
         feasibility: crate::nle::EditFeasibility,
         clamped_min: bool,
         clamped_max: bool,
@@ -342,6 +382,8 @@ pub struct InputOutcome {
     /// Present only after a successful publication.
     pub committed: Option<CommitSummary>,
     pub playback_interval: Option<EvalInterval>,
+    /// Emitted when a primary double-click activates a clip body (e.g. `SubSequence` drill-in).
+    pub activated_clip: Option<(TrackId, ClipId, PayloadId)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -492,11 +534,14 @@ pub enum GestureKind {
     Tangent,
     RetimeCage,
     Breakdown,
+    CurveSculpt,
     MoveMarkers,
     TrimMarker,
     MoveClips,
     Trim,
     Roll,
+    Slip,
+    Slide,
     Ripple,
     ClipFade,
     LoopRange,
@@ -513,6 +558,8 @@ pub enum EditToolMode {
     Roll,
     Ripple,
     Razor,
+    Slip,
+    Slide,
 }
 
 /// Horizontal scaling pivot used by Retime Cage left/right handles.
@@ -804,6 +851,15 @@ pub struct InteractionProfile<P = SnapPolicy<'static>> {
     pub reduced_motion: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub edge_auto_pan: EdgeAutoPanConfig,
+    /// When `true` (default), dragging right in Slip mode reveals earlier source media
+    /// (`source_in` decreases, matching Premiere / Resolve / Olive content-follow ergonomics).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub slip_invert_direction: bool,
+}
+
+#[cfg(feature = "serde")]
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for InteractionProfile {
@@ -825,6 +881,7 @@ impl Default for InteractionProfile {
             fine_drag_scale: 0.1,
             reduced_motion: false,
             edge_auto_pan: EdgeAutoPanConfig::default(),
+            slip_invert_direction: true,
         }
     }
 }
@@ -884,8 +941,14 @@ pub enum TimelineCommand {
     DuplicateSelection,
     ToggleRetimeCage,
     SplitAtPlayhead,
+    RippleDeleteSelection,
+    RippleDeleteLoopRange,
+    InsertGapAtPlayhead,
+    PopSubSequence,
     JumpPrevKey,
     JumpNextKey,
+    JumpPrevKeyOfType(KeyframeType),
+    JumpNextKeyOfType(KeyframeType),
     JumpPrevMarker,
     JumpNextMarker,
     ZoomIn,
@@ -933,6 +996,7 @@ impl<P> InteractionProfile<P> {
             fine_drag_scale: self.fine_drag_scale,
             reduced_motion: self.reduced_motion,
             edge_auto_pan: self.edge_auto_pan,
+            slip_invert_direction: self.slip_invert_direction,
         }
     }
 }

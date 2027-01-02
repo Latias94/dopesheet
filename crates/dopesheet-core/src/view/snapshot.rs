@@ -284,10 +284,44 @@ pub struct VisibleTrackRow {
     pub effective_locked: bool,
     /// True when this is a curve track with one or more active [`crate::curve::CurveModifier`]s.
     pub has_modifiers: bool,
+    /// True when this track is pinned in the pane-local Graph Editor curve pin list.
+    pub curve_pinned: bool,
+    /// True when this marker track carries [`crate::model::TrackFlags::RULER_PINNED`].
+    pub ruler_pinned: bool,
+    /// UTF-8 byte range `(start, end)` of the active `TrackFilter::name_query` match in the name.
+    pub name_match: Option<(u32, u32)>,
     /// Unambiguous semantic axis or color channel role derived from document [`crate::model::ChannelGroup`]s.
     pub channel_role: Option<ChannelRole>,
     pub unit: UnitTag,
     pub color_token: u32,
+}
+
+/// Bit-packed 1-byte flags on [`VisibleKeyMarker`] (`KeyframeType` in bits `0..=2`,
+/// `DUAL_VALUE` in bit `3`) keeping `size_of::<VisibleKeyMarker>() == 40`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyMarkerFlags(u8);
+
+impl KeyMarkerFlags {
+    const DUAL_VALUE: u8 = 1 << 3;
+
+    #[inline]
+    pub const fn new(key_type: crate::model::KeyframeType, has_dual_value: bool) -> Self {
+        Self((key_type.as_u8() & 0x07) | if has_dual_value { Self::DUAL_VALUE } else { 0 })
+    }
+
+    #[inline]
+    pub const fn key_type(self) -> crate::model::KeyframeType {
+        match crate::model::KeyframeType::from_u8(self.0 & 0x07) {
+            Some(kt) => kt,
+            None => crate::model::KeyframeType::Keyframe,
+        }
+    }
+
+    #[inline]
+    pub const fn has_dual_value(self) -> bool {
+        (self.0 & Self::DUAL_VALUE) != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,7 +335,21 @@ pub struct VisibleKeyMarker {
     pub row_y_px: f32,
     /// Glyph style. Quaternion slerp/squad use the linear/Bezier styles.
     pub interpolation: Interpolation,
-    pub has_dual_value: bool,
+    pub flags: KeyMarkerFlags,
+}
+
+const _: () = assert!(core::mem::size_of::<VisibleKeyMarker>() == 40);
+
+impl VisibleKeyMarker {
+    #[inline]
+    pub const fn has_dual_value(self) -> bool {
+        self.flags.has_dual_value()
+    }
+
+    #[inline]
+    pub const fn key_type(self) -> crate::model::KeyframeType {
+        self.flags.key_type()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,6 +410,17 @@ pub enum HoverTarget {
         track_id: TrackId,
         marker_id: MarkerId,
     },
+    MarkerEdge {
+        track_id: TrackId,
+        marker_id: MarkerId,
+        is_end: bool,
+    },
+    ClipWarpKey {
+        track_id: TrackId,
+        clip_id: ClipId,
+        warp_track_id: TrackId,
+        key_id: KeyId,
+    },
     Row {
         track_id: TrackId,
     },
@@ -373,6 +432,11 @@ impl HoverTarget {
             | Self::TangentHandle {
                 track_id, key_id, ..
             } => Some((track_id, key_id)),
+            Self::ClipWarpKey {
+                warp_track_id,
+                key_id,
+                ..
+            } => Some((warp_track_id, key_id)),
             _ => None,
         }
     }
@@ -380,7 +444,8 @@ impl HoverTarget {
         match self {
             Self::ClipBody { clip_id, .. }
             | Self::ClipEdge { clip_id, .. }
-            | Self::ClipFadeHandle { clip_id, .. } => Some(clip_id),
+            | Self::ClipFadeHandle { clip_id, .. }
+            | Self::ClipWarpKey { clip_id, .. } => Some(clip_id),
             _ => None,
         }
     }
@@ -423,6 +488,19 @@ pub struct HoverTimeCursor {
     pub x_px: f32,
 }
 
+/// Snapped Razor / Blade cut-line preview projected into [`InteractionSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleRazorGuide {
+    pub tick: Tick,
+    pub x_px: f32,
+    pub y_top: f32,
+    pub y_bottom: f32,
+    pub all_tracks: bool,
+    pub track_id: Option<TrackId>,
+    pub clip_id: Option<ClipId>,
+    pub allowed: bool,
+}
+
 /// Dynamic state for the current projection. Selection indices are sorted and
 /// refer to the corresponding flat static buffer. Only selected summaries are stored.
 #[derive(Debug, Default, PartialEq)]
@@ -434,6 +512,8 @@ pub struct InteractionSnapshot {
     pub cursor: CursorHint,
     /// Hovered timeline timestamp and pixel X coordinate for full-height hover guide rendering.
     pub hover_time: Option<HoverTimeCursor>,
+    /// Active Razor / Blade snapped cut preview line (present only when `EditToolMode::Razor`).
+    pub razor_guide: Option<VisibleRazorGuide>,
     pub selected_rows: Vec<u32>,
     pub selected_dopesheet_keys: Vec<u32>,
     pub selected_clips: Vec<u32>,
@@ -453,6 +533,7 @@ impl InteractionSnapshot {
         self.hovered_indices = HoveredIndices::default();
         self.cursor = CursorHint::Default;
         self.hover_time = None;
+        self.razor_guide = None;
         self.dense_graph_keys.clear();
         self.tangent_handles.clear();
         self.clear_selection();
@@ -551,6 +632,7 @@ impl SegmentOriginFlags {
     pub const REVERSED: Self = Self(1 << 1);
     pub const SAMPLED: Self = Self(1 << 2);
     pub const JUMP_CONNECTOR: Self = Self(1 << 3);
+    pub const GHOST_REFERENCE: Self = Self(1 << 4);
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -693,6 +775,36 @@ pub enum TangentSide {
     Outgoing,
 }
 
+/// Bit-packed 1-byte flags on [`VisibleTangentHandle`] keeping `size_of == 36`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TangentHandleFlags(u8);
+
+impl TangentHandleFlags {
+    pub const SELECTED: Self = Self(1 << 0);
+    pub const HOVERED: Self = Self(1 << 1);
+    pub const WEIGHTED: Self = Self(1 << 2);
+
+    #[inline]
+    pub const fn new(selected: bool, hovered: bool, weighted: bool) -> Self {
+        Self(
+            (if selected { Self::SELECTED.0 } else { 0 })
+                | (if hovered { Self::HOVERED.0 } else { 0 })
+                | (if weighted { Self::WEIGHTED.0 } else { 0 }),
+        )
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
 /// Projected Bézier tangent handle stored in [`InteractionSnapshot::tangent_handles`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleTangentHandle {
@@ -700,10 +812,37 @@ pub struct VisibleTangentHandle {
     pub key_id: KeyId,
     pub side: TangentSide,
     pub tangent_mode: TangentMode,
+    pub flags: TangentHandleFlags,
     pub knot_px: [f32; 2],
     pub handle_px: [f32; 2],
-    pub selected: bool,
-    pub hovered: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<VisibleTangentHandle>() == 36);
+
+impl VisibleTangentHandle {
+    #[inline]
+    pub const fn selected(self) -> bool {
+        self.flags.contains(TangentHandleFlags::SELECTED)
+    }
+
+    #[inline]
+    pub const fn hovered(self) -> bool {
+        self.flags.contains(TangentHandleFlags::HOVERED)
+    }
+
+    #[inline]
+    pub const fn weighted(self) -> bool {
+        self.flags.contains(TangentHandleFlags::WEIGHTED)
+    }
+
+    #[inline]
+    pub fn set_hovered(&mut self, hovered: bool) {
+        if hovered {
+            self.flags = TangentHandleFlags(self.flags.0 | TangentHandleFlags::HOVERED.0);
+        } else {
+            self.flags = TangentHandleFlags(self.flags.0 & !TangentHandleFlags::HOVERED.0);
+        }
+    }
 }
 
 /// An authored key projected onto the graph axis.
@@ -715,7 +854,10 @@ pub struct VisibleGraphKey {
     pub value: f64,
     pub position_px: [f32; 2],
     pub interpolation: Interpolation,
+    pub key_type: crate::model::KeyframeType,
 }
+
+const _: () = assert!(core::mem::size_of::<VisibleGraphKey>() == 48);
 
 /// Embedded clip fade-in or fade-out envelope projection stored directly on [`VisibleClip`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -912,10 +1054,144 @@ pub struct VisibleRippleGhost {
     pub height: f32,
 }
 
+/// Per-curve visual state flags aligned 1:1 with `curve_offsets` & `curve_key_lod_alpha`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CurveVisualFlags(u8);
+
+impl CurveVisualFlags {
+    pub const PINNED: Self = Self(1 << 0);
+    pub const ISOLATION_DIMMED: Self = Self(1 << 1);
+    pub const MUTED: Self = Self(1 << 2);
+    pub const SOLO_DIMMED: Self = Self(1 << 3);
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl core::ops::BitOr for CurveVisualFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for CurveVisualFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Distinguishes scalar F-Curve series from quaternion component and angular-velocity series.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GraphSeriesKind {
+    #[default]
+    ScalarCurve,
+    /// Quaternion component curve (`0=X, 1=Y, 2=Z, 3=W`).
+    QuatComponent(u8),
+    /// Quaternion scalar angular velocity `||ω(t)||`.
+    QuatAngularVelocity,
+}
+
+/// Continuous RGBA color gradient strip projected on a [`crate::model::ChannelGroup::ColorRgba`] row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleColorRampStrip {
+    pub group_id: crate::id::ChannelGroupId,
+    pub row_index: u32,
+    pub row_y_px: f32,
+    pub height_px: f32,
+    pub x0: f32,
+    pub x1: f32,
+    pub stop_start: u32,
+    pub stop_len: u32,
+}
+
+/// Single color stop inside [`TimelineViewSnapshot::color_ramp_stops`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleColorStop {
+    pub u_frac: f32,
+    pub rgba: [u8; 4],
+    pub hdr: bool,
+}
+
+/// Latched state band projected on a [`crate::model::DiscreteTrack`] row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleDiscreteSpan {
+    pub track_id: TrackId,
+    pub key_id: KeyId,
+    pub row_index: u32,
+    pub row_y_px: f32,
+    pub height_px: f32,
+    pub start_tick: Tick,
+    pub end_tick: Option<Tick>,
+    pub x0: f32,
+    pub x1: f32,
+    pub payload: crate::id::PayloadId,
+    pub color_token: u32,
+    pub kind: crate::model::DiscreteKind,
+    pub label_range: Option<(u32, u32)>,
+}
+
+/// Classification of a quaternion hemisphere double-cover sign flip (`dot(q[i-1], q[i]) < 0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuatDiscontinuityKind {
+    /// `Slerp` / `Squad` auto-aligns at eval time (informational badge).
+    DoubleCoverAutoAligned,
+    /// `CubicHermite` preserves raw signs, causing a real 360° flip (warning badge).
+    DoubleCoverHermiteFlip,
+}
+
+/// Projected quaternion hemisphere sign-flip seam badge in the Graph Editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleQuatDiscontinuity {
+    pub track_id: TrackId,
+    pub key_id: KeyId,
+    pub x_px: f32,
+    pub kind: QuatDiscontinuityKind,
+}
+
+/// Pinned range marker ribbon projected inside the ruler header band.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleRulerMarker {
+    pub track_id: TrackId,
+    pub marker_id: MarkerId,
+    pub range: TickRange,
+    pub x0: f32,
+    pub x1: f32,
+    pub lane: u8,
+    pub color_token: u32,
+    pub label_range: (u32, u32),
+}
+
+/// Direct on-clip `TimeWarp` key overlay knot (`session.show_clip_warp_overlay`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleClipWarpPoint {
+    pub track_id: TrackId,
+    pub clip_id: ClipId,
+    pub warp_track_id: TrackId,
+    pub key_id: KeyId,
+    pub x_px: f32,
+    pub y_norm: f32,
+    pub speed_ratio: f32,
+}
+
 /// Contiguous slices belonging to one expanded graph curve, in projection order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CurvePrimitiveRanges {
     pub track_id: TrackId,
+    pub series_kind: GraphSeriesKind,
     pub unit: UnitTag,
     pub curve_segments: Range<usize>,
     pub polyline_points: Range<usize>,
@@ -1055,27 +1331,42 @@ pub struct TimelineViewSnapshot {
     pub(super) curve_by_slot: Vec<usize>,
     /// Deterministic `[0, 255]` unselected-keyfade alpha per curve aligned with `curve_offsets`.
     pub curve_key_lod_alpha: Vec<u8>,
+    /// Per-curve visual flags (`PINNED | ISOLATION_DIMMED | MUTED | SOLO_DIMMED`) aligned with `curve_offsets`.
+    pub curve_flags: Vec<CurveVisualFlags>,
     pub curve_segments: Vec<VisibleCurveSegment>,
     pub polyline_points: Vec<[f32; 2]>,
     pub m4_strips: Vec<VisibleM4Strip>,
     pub m4_points: Vec<[f32; 2]>,
     pub graph_keys: Vec<VisibleGraphKey>,
     pub m4_spans: Vec<VisibleM4Span>,
+    pub quat_discontinuities: Vec<VisibleQuatDiscontinuity>,
     pub interaction: InteractionSnapshot,
     pub clips: Vec<VisibleClip>,
     pub clip_media_segments: Vec<VisibleClipMediaSegment>,
+    pub clip_warp_points: Vec<VisibleClipWarpPoint>,
     pub crossfades: Vec<VisibleCrossfade>,
     pub markers: Vec<VisibleMarker>,
+    pub ruler_markers: Vec<VisibleRulerMarker>,
     pub hold_spans: Vec<VisibleHoldSpan>,
+    pub color_ramp_strips: Vec<VisibleColorRampStrip>,
+    pub color_ramp_stops: Vec<VisibleColorStop>,
+    pub discrete_spans: Vec<VisibleDiscreteSpan>,
     pub y_axis_info: YAxisInfo,
     pub playhead_x_px: f32,
     pub work_range_x_px: Option<(f32, f32)>,
+    /// Dimmed outer parent subsequence active window (`Overlay` layer).
+    pub context_range_x_px: Option<(f32, f32)>,
+    /// Available media handle rails during active Slip / Trim / Roll (`Overlay` layer).
+    pub clip_media_bounds_px: Option<(f32, f32)>,
     pub loop_range_x_px: Option<(f32, f32)>,
     pub loop_selection_x_px: Option<(f32, f32)>,
     pub loop_enabled: bool,
     pub snap_guides_px: Vec<VisibleSnapGuide>,
     pub value_snap_guide_px: Option<VisibleValueSnapGuide>,
     pub ghost_keys: Vec<VisibleGhostKey>,
+    /// Ephemeral session ghost reference curves projected in the `Overlay` pass.
+    pub ghost_curve_segments: Vec<VisibleCurveSegment>,
+    pub ghost_polyline_points: Vec<[f32; 2]>,
     pub selection_rect: Option<SelectionRectPx>,
     pub retime_cage_px: Option<VisibleRetimeCage>,
     pub ripple_ghosts_px: Vec<VisibleRippleGhost>,
@@ -1091,6 +1382,13 @@ impl TimelineViewSnapshot {
     }
     pub fn curve_ranges(&self, curve_index: usize) -> Option<&CurvePrimitiveRanges> {
         self.curve_offsets.get(curve_index)
+    }
+    /// Per-curve visual flags (`PINNED | ISOLATION_DIMMED | MUTED | SOLO_DIMMED`) aligned with `curve_offsets`.
+    pub fn curve_flags(&self, curve_index: usize) -> CurveVisualFlags {
+        self.curve_flags
+            .get(curve_index)
+            .copied()
+            .unwrap_or_default()
     }
     /// Deterministic `[0, 255]` alpha for smoothly fading unselected graph keys before M4 density.
     pub fn curve_key_lod_alpha(&self, curve_index: usize) -> u8 {
@@ -1284,6 +1582,7 @@ impl TimelineViewSnapshot {
         self.curve_offsets.clear();
         self.curve_by_slot.clear();
         self.curve_key_lod_alpha.clear();
+        self.curve_flags.clear();
         self.curve_segments.clear();
         self.polyline_points.clear();
         self.m4_strips.clear();
@@ -1291,11 +1590,17 @@ impl TimelineViewSnapshot {
         self.graph_keys.clear();
         self.interaction.clear();
         self.m4_spans.clear();
+        self.quat_discontinuities.clear();
         self.clips.clear();
         self.clip_media_segments.clear();
+        self.clip_warp_points.clear();
         self.crossfades.clear();
         self.markers.clear();
+        self.ruler_markers.clear();
         self.hold_spans.clear();
+        self.color_ramp_strips.clear();
+        self.color_ramp_stops.clear();
+        self.discrete_spans.clear();
         self.y_axis_info.effective_mode = YAxisMode::Raw;
         self.y_axis_info.unit = None;
         self.y_axis_info.min_label = 0.0;
@@ -1303,12 +1608,16 @@ impl TimelineViewSnapshot {
         self.y_axis_info.normalization_ranges.clear();
         self.playhead_x_px = 0.0;
         self.work_range_x_px = None;
+        self.context_range_x_px = None;
+        self.clip_media_bounds_px = None;
         self.loop_range_x_px = None;
         self.loop_selection_x_px = None;
         self.loop_enabled = false;
         self.snap_guides_px.clear();
         self.value_snap_guide_px = None;
         self.ghost_keys.clear();
+        self.ghost_curve_segments.clear();
+        self.ghost_polyline_points.clear();
         self.selection_rect = None;
         self.retime_cage_px = None;
         self.ripple_ghosts_px.clear();
@@ -1543,8 +1852,12 @@ fn update<'c>(
         flags.selection = old.selection != state.selection;
         flags.hover_target = old.hovered != state.hovered;
         flags.hover_time = (x
-            && (state.hover_time.is_some() || out.interaction.hover_time.is_some()))
+            && (state.hover_time.is_some()
+                || out.interaction.hover_time.is_some()
+                || state.razor_preview.is_some()
+                || out.interaction.razor_guide.is_some()))
             || old.hover_time != state.hover_time
+            || old.razor_preview != state.razor_preview
             || old.cursor != state.cursor;
         flags.styles = flags.selection || flags.hover_target;
         flags.overlay = flags.transform || sheet_scroll || old.overlay != state.overlay;
@@ -1558,11 +1871,17 @@ fn update<'c>(
         {
             flags.overlay = true;
         }
+        let curve_display_changed = old.pinned_curves != state.pinned_curves
+            || old.curve_isolation != state.curve_isolation
+            || old.viewport.extrapolation_visibility != vp.extrapolation_visibility
+            || old.viewport.quat_graph_mode != vp.quat_graph_mode;
         flags.curves = old.viewport.dense_curve_output != vp.dense_curve_output
+            || curve_display_changed
             || x
             || axis
             || old.overlay.locks != state.overlay.locks;
-        flags.geometry = x || sheet_scroll;
+        flags.geometry =
+            x || sheet_scroll || old.show_clip_warp_overlay != state.show_clip_warp_overlay;
         if (old.overlay.reflow || state.overlay.reflow)
             && old.overlay.placements != state.overlay.placements
         {
@@ -1578,7 +1897,7 @@ fn update<'c>(
                 out.dirty(doc, track);
             }
         }
-        flags.rows = row_transform;
+        flags.rows = row_transform || old.pinned_curves != state.pinned_curves;
         let mut cursor = id.publication();
         let mut supplied = false;
         for change in changes {
@@ -1590,17 +1909,24 @@ fn update<'c>(
             cursor = change.after;
             flags.layout |= !change.changes.rows.is_empty();
             flags.ruler |= change.changes.timebase_changed;
+            if change.changes.payload_meta_changed {
+                flags.geometry = true;
+                flags.ruler = true;
+            }
             for item in &change.changes.tracks {
                 let mask = item.mask;
                 flags.rows |= rows.expanded.row_of_track(item.track).is_some();
                 flags.layout |= mask.intersects(Mask::HIERARCHY | Mask::FLAGS)
                     || (mask.contains(Mask::NAME) && !session.track_filter.name_query.is_empty())
-                    || (session.track_filter.animated_only || session.track_filter.selected_only)
+                    || (session.track_filter.animated_only
+                        || session.track_filter.selected_only
+                        || session.track_filter.has_modifiers_only)
                         && mask != Mask::NAME;
                 flags.curves |= mask.contains(Mask::UNIT);
                 if mask.intersects(
                     Mask::KEY_TIME
                         | Mask::KEY_VALUE
+                        | Mask::KEY_METADATA
                         | Mask::TANGENT
                         | Mask::INTERPOLATION
                         | Mask::MODIFIERS
@@ -1983,8 +2309,12 @@ fn render(
             || !snapshot.summary_keys.is_empty()
             || !snapshot.density_spans.is_empty()
             || !snapshot.clips.is_empty()
+            || !snapshot.clip_warp_points.is_empty()
             || !snapshot.markers.is_empty()
-            || !snapshot.hold_spans.is_empty();
+            || !snapshot.ruler_markers.is_empty()
+            || !snapshot.hold_spans.is_empty()
+            || !snapshot.color_ramp_strips.is_empty()
+            || !snapshot.discrete_spans.is_empty();
         snapshot.row_sizes.clear();
         snapshot.row_offsets.clear();
         snapshot.dopesheet_keys.clear();
@@ -1992,9 +2322,14 @@ fn render(
         snapshot.density_spans.clear();
         snapshot.clips.clear();
         snapshot.clip_media_segments.clear();
+        snapshot.clip_warp_points.clear();
         snapshot.crossfades.clear();
         snapshot.markers.clear();
+        snapshot.ruler_markers.clear();
         snapshot.hold_spans.clear();
+        snapshot.color_ramp_strips.clear();
+        snapshot.color_ramp_stops.clear();
+        snapshot.discrete_spans.clear();
         if sheet || had_sheet_storage {
             storage_rebased = true;
         }
@@ -2008,6 +2343,7 @@ fn render(
         snapshot.curve_offsets.clear();
         snapshot.curve_by_slot.clear();
         snapshot.curve_key_lod_alpha.clear();
+        snapshot.curve_flags.clear();
         snapshot.curve_segments.clear();
         snapshot.segment_spans.clear();
         snapshot.m4_points.clear();
@@ -2015,6 +2351,7 @@ fn render(
         snapshot.polyline_points.clear();
         snapshot.graph_keys.clear();
         snapshot.m4_spans.clear();
+        snapshot.quat_discontinuities.clear();
         snapshot.y_axis_info.normalization_ranges.clear();
         snapshot.y_axis_info.effective_mode = YAxisMode::Raw;
         snapshot.y_axis_info.unit = None;
@@ -2080,6 +2417,10 @@ fn render(
         snapshot.snap_guides_px.clear();
         snapshot.value_snap_guide_px = None;
         snapshot.ghost_keys.clear();
+        snapshot.ghost_curve_segments.clear();
+        snapshot.ghost_polyline_points.clear();
+        snapshot.context_range_x_px = None;
+        snapshot.clip_media_bounds_px = None;
         snapshot.ripple_ghosts_px.clear();
         project_overlays(viewport, input, axis, snapshot);
     }
@@ -2444,6 +2785,9 @@ fn resolve_hovered_indices(
         }
         | HoverTarget::ClipFadeHandle {
             track_id, clip_id, ..
+        }
+        | HoverTarget::ClipWarpKey {
+            track_id, clip_id, ..
         } => {
             if let Some(row) = visible_row_index(input, snapshot, track_id)
                 && let (Some(offsets), Some(sizes)) =
@@ -2492,6 +2836,11 @@ fn resolve_hovered_indices(
         HoverTarget::Marker {
             track_id,
             marker_id,
+        }
+        | HoverTarget::MarkerEdge {
+            track_id,
+            marker_id,
+            ..
         } => {
             if let Some(row) = visible_row_index(input, snapshot, track_id)
                 && let (Some(offsets), Some(sizes)) =

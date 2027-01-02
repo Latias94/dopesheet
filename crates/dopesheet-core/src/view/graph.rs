@@ -1424,13 +1424,19 @@ impl GraphCurve<'_> {
         let tick = samples.times()[i];
         let value = samples.values()[i];
         let p = self.point(tick.into(), value);
+        let key = key_id(curve, i);
+        let key_type = match curve {
+            ResolvedCurveTrack::Committed(c) => c.key_type(key),
+            ResolvedCurveTrack::Preview(_) => crate::model::KeyframeType::Keyframe,
+        };
         self.rect().contains(p).then(|| VisibleGraphKey {
             track_id: self.style.track_id,
-            key_id: key_id(curve, i),
+            key_id: key,
             tick,
             value,
             position_px: p.map(finite_pixel),
             interpolation: samples.tangents()[i].interpolation,
+            key_type,
         })
     }
 }
@@ -1557,15 +1563,17 @@ fn append_controls(
         }
         let hovered = !selected
             && matches!(input.overlay.hovered,Some(super::HoverTarget::TangentHandle{side:s,..}) if s==side);
+        let weighted = samples.tangents()[index]
+            .flags
+            .contains(crate::curve::TangentFlags::WEIGHTED);
         state.tangent_handles.push(VisibleTangentHandle {
             track_id,
             key_id,
             side,
             tangent_mode: samples.tangents()[index].tangent_mode,
+            flags: super::TangentHandleFlags::new(selected, hovered, weighted),
             knot_px: knot.map(finite_pixel),
             handle_px: handle.map(finite_pixel),
-            selected,
-            hovered,
         });
     }
     Ok(())
@@ -1606,7 +1614,7 @@ fn apply_hover(
                 &mut out.interaction.tangent_handles[first..positions[start + offset + 1]];
             for (local, handle) in handles.iter_mut().enumerate() {
                 if handle.side == side {
-                    handle.hovered = true;
+                    handle.set_hovered(true);
                     result.highlighted = Some(first + local);
                     result.track = Some(track);
                 }
@@ -1634,7 +1642,7 @@ fn update_hover(
     let old = out.scratch_graph.hover;
     let state = &mut out.interaction;
     if let Some(j) = old.highlighted {
-        state.tangent_handles[j].hovered = false;
+        state.tangent_handles[j].set_hovered(false);
     }
     let start = state.tangent_handles.len() - old.extra_handles;
     let handles = [
@@ -1819,6 +1827,7 @@ impl TimelineViewSnapshot {
             self.curve_by_slot[curve.track.index() as usize] = self.curve_offsets.len();
             self.curve_offsets.push(super::CurvePrimitiveRanges {
                 track_id: curve.track,
+                series_kind: super::GraphSeriesKind::ScalarCurve,
                 unit: curve.unit,
                 curve_segments,
                 polyline_points,

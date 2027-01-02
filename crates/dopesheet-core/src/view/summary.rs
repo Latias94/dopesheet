@@ -138,6 +138,8 @@ pub(super) fn project_rows(
                 } else {
                     None
                 };
+                let curve_pinned = overlay.pinned_curves.contains(&track_id);
+                let ruler_pinned = flags.contains(TrackFlags::RULER_PINNED);
                 out.push(VisibleTrackRow {
                     track_id,
                     track_rev: entry.revision(),
@@ -155,6 +157,9 @@ pub(super) fn project_rows(
                     effective_locked,
                     locked: flags.contains(TrackFlags::LOCKED),
                     has_modifiers,
+                    curve_pinned,
+                    ruler_pinned,
+                    name_match: None,
                     channel_role,
                     unit: properties.unit,
                     color_token: track_id.index(),
@@ -854,7 +859,10 @@ fn project_leaf(
                     x_px: window.visible_x(tick.into()),
                     row_y_px,
                     interpolation: key.interpolation,
-                    has_dual_value: key.has_dual_value,
+                    flags: super::KeyMarkerFlags::new(
+                        crate::model::KeyframeType::Keyframe,
+                        key.has_dual_value,
+                    ),
                 }
             }));
         } else {

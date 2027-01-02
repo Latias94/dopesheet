@@ -214,6 +214,7 @@ fn filtered_rows_drive_click_and_marquee_hit_testing() {
         name_query: "picked".into(),
         animated_only: true,
         selected_only: false,
+        ..TrackFilter::default()
     })
     .unwrap();
     let mut widget = TimelineWidget::new();

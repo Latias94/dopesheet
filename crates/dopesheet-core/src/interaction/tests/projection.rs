@@ -1881,7 +1881,7 @@ fn thousand_pointer_changes_leave_static_projection_untouched() {
                 && !layers.rows
         );
         assert_eq!(
-            out.interaction.tangent_handles[0].hovered,
+            out.interaction.tangent_handles[0].hovered(),
             matches!(target, H::TangentHandle { .. })
         );
         assert_eq!(out.layer_revisions.static_content, before.static_content);
@@ -2186,7 +2186,7 @@ fn large_selection_hover_damages_only_changed_tracks() {
             assert!(layers.controls && layers.hover && !layers.selection && !layers.curves);
         });
         assert_eq!(storage, out.layer_revisions.control_storage);
-        assert!(out.interaction.tangent_handles[j].hovered);
+        assert!(out.interaction.tangent_handles[j].hovered());
         let damaged = out
             .damage()
             .iter()

@@ -330,7 +330,7 @@ impl SnapshotBuffers {
                 lo,
                 hi,
                 interpolation_code(k.interpolation),
-                u32::from(k.has_dual_value) << 2,
+                u32::from(k.has_dual_value()) << 2,
             ]
         });
         let summaries = ranges.map(|r| &r.summary_keys);
@@ -495,7 +495,7 @@ impl SnapshotBuffers {
             let [ti, tg] = id_words(handle.track_id.raw());
             let [ki, kg] = id_words(handle.key_id.raw());
             let side = u32::from(handle.side == TangentSide::Outgoing);
-            let flags = selection_flags(handle.selected, handle.hovered)
+            let flags = selection_flags(handle.selected(), handle.hovered())
                 | (tangent_mode_code(handle.tangent_mode) << 4);
             self.tangent_data.extend([ti, tg, ki, kg, side, flags]);
         }
@@ -933,6 +933,7 @@ fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 6]) {
             feasibility,
             clamped_min,
             clamped_max,
+            ..
         } => {
             kind_code = 10;
             flags = u32::from(clamped_min)
@@ -1109,6 +1110,14 @@ fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32;
             track_id,
             marker_id,
         } => (5, track_id, id_words(marker_id.raw()), 0),
+        HoverTarget::MarkerEdge {
+            track_id,
+            marker_id,
+            is_end,
+        } => (10, track_id, id_words(marker_id.raw()), u32::from(is_end)),
+        HoverTarget::ClipWarpKey {
+            track_id, clip_id, ..
+        } => (11, track_id, id_words(clip_id.raw()), 0),
         HoverTarget::Row { track_id } => (6, track_id, [0, 0], 0),
     };
     let [ti, tg] = id_words(track.raw());

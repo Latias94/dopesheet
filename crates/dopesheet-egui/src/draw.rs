@@ -169,6 +169,7 @@ pub fn render_drag_feedback(
             feasibility,
             clamped_min,
             clamped_max,
+            ..
         } => {
             let blocked = clamped_min
                 || clamped_max
@@ -619,7 +620,7 @@ impl Canvas<'_> {
                 self.track_color(snapshot, key.track_id, key.track_id.index())
             };
             batch.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
-            if key.has_dual_value {
+            if key.has_dual_value() {
                 batch.stroke(
                     [
                         [key.x_px, key.row_y_px - 2.0],
@@ -1050,7 +1051,7 @@ impl Canvas<'_> {
             self.painter.circle(
                 self.point(handle.handle_px),
                 if hovered { 5.0 } else { 4.0 },
-                if handle.selected && !hovered {
+                if handle.selected() && !hovered {
                     alpha(mode_color, 0.28)
                 } else {
                     self.theme.canvas
