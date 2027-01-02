@@ -206,8 +206,8 @@ fn one_diamond_mesh_uses_flat_selection_and_hover_indices() {
     let theme = TimelineTheme::default();
     for (i, key) in snapshot.dopesheet_keys.iter().enumerate() {
         let color = match i {
-            1 => theme.playhead,
-            2 => theme.text,
+            1 => theme.selection,
+            2 => theme.hover_accent,
             _ => theme.curve(track_id.index()),
         };
         assert!(mesh.vertices.iter().any(|v| v.color == color
@@ -322,7 +322,7 @@ fn envelopes_batch_flat_and_varying_spans_with_optional_strips() {
             controls
                 .vertices
                 .iter()
-                .any(|v| v.color == TimelineTheme::default().playhead)
+                .any(|v| v.color == TimelineTheme::default().selection)
         );
     }
     let theme = TimelineTheme::default();
@@ -352,9 +352,14 @@ fn envelopes_batch_flat_and_varying_spans_with_optional_strips() {
         .unwrap();
         let output = paint(&ws, &snapshot);
         let controls = meshes(&output).last().unwrap();
-        assert!(controls.vertices.iter().any(|v| v.color == theme.text));
+        assert!(
+            controls
+                .vertices
+                .iter()
+                .any(|v| v.color == theme.hover_accent)
+        );
         assert_eq!(
-            controls.vertices.iter().any(|v| v.color == theme.playhead),
+            controls.vertices.iter().any(|v| v.color == theme.selection),
             selected
         );
     }
@@ -410,20 +415,20 @@ fn row_marker_and_clip_feedback_follow_the_exact_hover_target() {
     };
     let output = paint(&ws, &snapshot);
     assert_eq!(row_fill(&output), theme.selected_row);
-    assert!(has_outline(&output, theme.playhead));
-    assert!(flag_color(&output, theme.playhead));
+    assert!(has_outline(&output, theme.selection));
+    assert!(flag_color(&output, theme.selection));
     snapshot.interaction.hovered = Some(HoverTarget::Row { track_id: track });
     assert_ne!(row_fill(&paint(&ws, &snapshot)), theme.selected_row);
     snapshot.interaction.hovered = Some(HoverTarget::Marker {
         track_id: marker.track_id,
         marker_id,
     });
-    assert!(flag_color(&paint(&ws, &snapshot), theme.text));
+    assert!(flag_color(&paint(&ws, &snapshot), theme.hover_accent));
     snapshot.interaction.hovered = Some(HoverTarget::ClipBody {
         track_id: clip.track_id,
         clip_id,
     });
-    assert!(has_outline(&paint(&ws, &snapshot), theme.text));
+    assert!(has_outline(&paint(&ws, &snapshot), theme.hover_accent));
     for is_end in [false, true] {
         snapshot.interaction.hovered = Some(HoverTarget::ClipEdge {
             track_id: clip.track_id,
@@ -436,7 +441,7 @@ fn row_marker_and_clip_feedback_follow_the_exact_hover_target() {
             .iter()
             .filter_map(|s| match &s.shape {
                 Shape::LineSegment { points, stroke }
-                    if stroke.width == 4. && stroke.color == theme.text =>
+                    if stroke.width == 4. && stroke.color == theme.hover_accent =>
                 {
                     Some(points[0].x)
                 }
@@ -502,9 +507,9 @@ fn tangent_highlight_is_side_specific() {
         assert_eq!(snapshot.interaction.tangent_handles.len(), 2);
         for handle in &snapshot.interaction.tangent_handles {
             let color = if side == handle.side {
-                theme.snap
+                theme.hover_accent
             } else {
-                theme.playhead
+                theme.tangent_color(handle.tangent_mode)
             };
             assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if [c.center.x, c.center.y] == handle.handle_px && c.stroke.color == color)));
         }

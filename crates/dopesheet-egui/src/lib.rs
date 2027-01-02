@@ -39,7 +39,9 @@ mod history_panel;
 mod inspector;
 mod theme;
 mod widget;
+
 pub use dopesheet::PlaybackIntervals;
+pub use dopesheet::studio::TimelinePalette;
 pub use dopesheet::{ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit};
 
 pub use context_menu::{ContextAction, ContextMenuState};
@@ -48,7 +50,8 @@ pub use dopesheet::format::{
     StackLabel, format_axis_value, format_playhead_readout, format_ruler_tick, format_unit_suffix,
 };
 pub use draw::{
-    ClipContentPainter, render_snapshot_to_painter, render_snapshot_to_painter_with_clip_painter,
+    ClipContentPainter, render_drag_feedback, render_snapshot_to_painter,
+    render_snapshot_to_painter_with_clip_painter,
 };
 pub use history_panel::TimelineHistoryPanel;
 pub use inspector::TimelineInspector;

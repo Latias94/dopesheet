@@ -6,8 +6,8 @@ use dopesheet::curve::{
     WaveBlend, WaveShape,
 };
 use dopesheet::model::{
-    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTrack, CurveKey, CurveTrack, Marker, MarkerTrack,
-    TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
+    ChannelGroup, Clip, ClipLoopMode, ClipPlacementPolicy, ClipTrack, CurveKey, CurveTrack, Marker,
+    MarkerTrack, TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
 };
 use dopesheet::nle::PlanResult;
 use dopesheet::time::ruler::RulerMode;
@@ -200,6 +200,23 @@ impl Studio {
             "Translate X",
             UnitTag::Meters,
         )?;
+        let y_curve = curve(
+            &[
+                (0.5, 0.15),
+                (2.0, -0.35),
+                (3.6, 0.42),
+                (5.4, -0.18),
+                (7.2, 0.55),
+            ],
+            Interpolation::CubicBezier,
+        )?;
+        let y_track = add_track(
+            &mut doc,
+            Some(group),
+            TrackKind::Curve(y_curve),
+            "Translate Y",
+            UnitTag::Meters,
+        )?;
         let roll = curve(
             &[
                 (0.6, -0.04),
@@ -213,13 +230,14 @@ impl Studio {
                 dir: EasingDir::InOut,
             }),
         )?;
-        add_track(
+        let z_track = add_track(
             &mut doc,
             Some(group),
             TrackKind::Curve(roll),
             "Camera roll",
             UnitTag::Radians,
         )?;
+        doc.add_channel_group(ChannelGroup::Vec3([x, y_track, z_track]))?;
         let mut mocap = CurveTrack::default();
         for i in 0..100_000_i64 {
             let tick = Tick(i * (8 * FLICKS_PER_SECOND / 100_000));
@@ -327,7 +345,7 @@ impl Studio {
         )?;
         loop_clip.available_range = Some(range(0.0, 1.65)?);
         loop_clip.loop_mode = ClipLoopMode::PingPong;
-        loop_clip.set_legacy_fades(seconds(0.08), seconds(0.18))?;
+        loop_clip.set_legacy_fades(seconds(0.55), seconds(0.85))?;
         doc.add_clip(audio, loop_clip)?;
         let markers = add_track(
             &mut doc,
@@ -373,6 +391,7 @@ impl Studio {
             selected_only: false,
         })?;
         workspace.editor().seek(seconds(3.45).into());
+        workspace.editor().set_work_range(Some(range(0.5, 7.0)?));
         workspace.editor().set_loop_range(Some(range(1.0, 5.8)?));
         selected_data.value = 0.58;
         let edit = dopesheet::interaction::plan_update_curve_key(

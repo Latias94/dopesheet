@@ -35,6 +35,7 @@ mod studio_example;
 #[path = "tests/audit.rs"]
 mod audit;
 mod wave4;
+mod wave5;
 
 struct Headless {
     ctx: Context,

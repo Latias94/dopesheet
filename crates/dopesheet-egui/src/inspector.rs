@@ -1,6 +1,11 @@
+use dopesheet::curve::{Interpolation, TangentMode};
 use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use dopesheet::studio::{
+    ClipInspectorSnapshot, FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot,
+    SelectionInspection, TextEditOutcome, TextEditState,
+};
 use dopesheet::{
     ClipFieldEdit, CoalesceKey, CommitPolicy, FadeCurve, FadeEnvelope, InstanceId, KeyFieldEdit,
     MarkerFieldEdit, MarkerId,
@@ -182,12 +187,17 @@ struct FieldDraft {
     text: String,
 }
 
-/// A field-diff inspector for one selected scalar knot, clip or marker.
-/// Integer time fields edit canonical ticks. Numeric input is committed once when the
-/// field loses focus or Enter is pressed, and Escape discards the current draft.
+const MULTI_KEY_VALUE_FIELD: u64 = 1;
+const MULTI_CLIP_FADE_IN_FIELD: u64 = 2;
+const MULTI_CLIP_FADE_OUT_FIELD: u64 = 3;
+
+/// A field-diff inspector for selected scalar knots, clips, or markers, supporting both
+/// exact single-object editing and `Uniform`/`Mixed` multi-select batch commits backed by
+/// [`dopesheet::studio::InspectorModel`].
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     draft: Option<FieldDraft>,
+    multi_edit: TextEditState,
     fade_drag: Option<FadeDrag>,
     last_frame: Option<(u64, InstanceId, SessionId)>,
     frame_changed: bool,
@@ -219,6 +229,7 @@ impl TimelineInspector {
         if let Some(draft) = self.draft.take() {
             ctx.memory_mut(|memory| memory.surrender_focus(draft.id));
         }
+        self.multi_edit.cancel();
     }
 
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
@@ -231,6 +242,9 @@ impl TimelineInspector {
         }
         let item = SelectedItem::from_selection(target);
         let cancelled = ui.input(|input| !input.focused || input.key_pressed(Key::Escape));
+        if cancelled {
+            self.multi_edit.cancel();
+        }
         if let Some(drag) = &self.fade_drag
             && (cancelled
                 || drag.stamp != stamp
@@ -263,9 +277,10 @@ impl TimelineInspector {
         }
         ui.heading("Inspector");
         let Some(item) = item else {
-            ui.label("Select a scalar key, clip or marker.");
+            self.frame_changed |= self.show_multi_selection(ui, target)?;
             return Ok(self.frame_changed);
         };
+        self.multi_edit.cancel();
         if let Some(entry) = target.doc().track(item.track()) {
             let mut label = StackLabel::<32>::new();
             format_unit_suffix(entry.properties().unit, &mut label);
@@ -316,6 +331,10 @@ impl TimelineInspector {
                             Ok(changed)
                         })
                         .inner?;
+                    if let SelectedItem::Key(track, key_id) = item {
+                        changed |=
+                            self.single_key_tangent_fields(ui, target, track, key_id, width)?;
+                    }
                     if let SelectedItem::Clip(_, id) = item {
                         for incoming in [true, false] {
                             let clip = target
@@ -345,6 +364,393 @@ impl TimelineInspector {
             .inner?;
         self.frame_changed |= edited;
         Ok(self.frame_changed)
+    }
+
+    fn single_key_tangent_fields(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        track: TrackId,
+        key_id: KeyId,
+        width: f32,
+    ) -> Result<bool> {
+        let Some(key) = target
+            .doc()
+            .curve_track(track)
+            .ok()
+            .and_then(|c| c.key(key_id))
+        else {
+            return Ok(false);
+        };
+        let mut next_interp = None;
+        let mut next_tangent = None;
+        let tangent_editable = target.edit_capabilities().contains(Caps::TANGENT_EDIT);
+        ui.add_enabled_ui(tangent_editable, |ui| {
+            field_grid("key-tangent-fields").show(ui, |ui| {
+                ui.label("Interpolation");
+                ComboBox::from_id_salt("single-interp")
+                    .width(width - 12.0)
+                    .selected_text(interp_label(key.tangent.interpolation))
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            Interpolation::Constant,
+                            Interpolation::Linear,
+                            Interpolation::CubicBezier,
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    key.tangent.interpolation == choice,
+                                    interp_label(choice),
+                                )
+                                .clicked()
+                                && key.tangent.interpolation != choice
+                            {
+                                next_interp = Some(choice);
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Tangent");
+                ComboBox::from_id_salt("single-tangent")
+                    .width(width - 12.0)
+                    .selected_text(tangent_mode_label(key.tangent.tangent_mode))
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            TangentMode::AutoClamped,
+                            TangentMode::Auto,
+                            TangentMode::Vector,
+                            TangentMode::Aligned,
+                            TangentMode::Free,
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    key.tangent.tangent_mode == choice,
+                                    tangent_mode_label(choice),
+                                )
+                                .clicked()
+                                && key.tangent.tangent_mode != choice
+                            {
+                                next_tangent = Some(choice);
+                            }
+                        }
+                    });
+                ui.end_row();
+            });
+        });
+        if next_interp.is_some() || next_tangent.is_some() {
+            let mut changed = self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let outcome = InspectorModel::plan_set_curve_key_tangent(
+                target.doc(),
+                &[(track, key_id)],
+                next_interp,
+                next_tangent,
+            )?;
+            changed |= target.apply_outcome(outcome, "Set key tangent")?.is_some();
+            return Ok(changed);
+        }
+        Ok(false)
+    }
+
+    fn show_multi_selection(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+    ) -> Result<bool> {
+        let inspection = InspectorModel::inspect(target.doc(), &target.session().selection);
+        let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
+        match inspection {
+            SelectionInspection::Empty => {
+                ui.label("Select a scalar key, clip or marker.");
+                Ok(false)
+            }
+            SelectionInspection::Keys(snap) => self.show_multi_keys(ui, target, snap, width),
+            SelectionInspection::Clips(snap) => self.show_multi_clips(ui, target, snap, width),
+            SelectionInspection::Markers(snap) => {
+                ui.strong(format!("{} markers selected", snap.count));
+                let mode = target.session().viewport.ruler_mode;
+                let timebase = target.doc().timebase();
+                field_grid("multi-marker-fields").show(ui, |ui| {
+                    ui.label("Start");
+                    ui.monospace(format_field_tick(timebase, mode, snap.start));
+                    ui.end_row();
+                    ui.label("Duration");
+                    ui.monospace(format_field_tick(timebase, mode, snap.duration));
+                    ui.end_row();
+                });
+                Ok(false)
+            }
+            SelectionInspection::Tracks {
+                count,
+                editable_count,
+            } => {
+                ui.strong(format!(
+                    "{count} {} selected",
+                    if count == 1 { "track" } else { "tracks" }
+                ));
+                if editable_count < count {
+                    ui.weak(format!("{editable_count} editable"));
+                }
+                Ok(false)
+            }
+            SelectionInspection::MixedKind {
+                keys,
+                clips,
+                markers,
+                tracks,
+            } => {
+                ui.strong("Mixed selection");
+                ui.weak(format!(
+                    "{keys} keys · {clips} clips · {markers} markers · {tracks} tracks"
+                ));
+                Ok(false)
+            }
+        }
+    }
+
+    fn show_multi_keys(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        snap: KeyInspectorSnapshot,
+        width: f32,
+    ) -> Result<bool> {
+        ui.strong(format!("{} keys selected", snap.count));
+        let editable = target.pending_transaction().is_none()
+            && snap.editable_count > 0
+            && target
+                .edit_capabilities()
+                .contains(Caps::KEY_EDIT | Caps::HISTORY);
+        if snap.editable_count < snap.count {
+            ui.weak(format!(
+                "{} of {} editable",
+                snap.editable_count, snap.count
+            ));
+        }
+        let mode = target.session().viewport.ruler_mode;
+        let timebase = target.doc().timebase();
+        let mut commit_value: Option<f64> = None;
+        let mut next_interp: Option<Interpolation> = None;
+        let mut next_tangent: Option<TangentMode> = None;
+
+        ui.add_enabled_ui(editable, |ui| {
+            field_grid("multi-key-fields").show(ui, |ui| {
+                ui.label("Time");
+                ui.monospace(format_field_tick(timebase, mode, snap.tick));
+                ui.end_row();
+
+                if snap.curve_key_count > 0 {
+                    ui.label("Value");
+                    let display = match snap.value {
+                        StudioFieldValue::Uniform(v) => format!("{v}"),
+                        StudioFieldValue::Mixed => "—".to_owned(),
+                        StudioFieldValue::Empty => String::new(),
+                    };
+                    if let Some(committed) =
+                        self.multi_text_field(ui, MULTI_KEY_VALUE_FIELD, &display, width)
+                        && let Ok(parsed) = committed.trim().parse::<f64>()
+                        && parsed.is_finite()
+                    {
+                        commit_value = Some(parsed);
+                    }
+                    ui.end_row();
+
+                    let tangent_editable = target.edit_capabilities().contains(Caps::TANGENT_EDIT);
+                    ui.label("Interpolation");
+                    let interp_text = match snap.interpolation {
+                        StudioFieldValue::Uniform(i) => interp_label(i),
+                        StudioFieldValue::Mixed => "Mixed",
+                        StudioFieldValue::Empty => "—",
+                    };
+                    ui.add_enabled_ui(tangent_editable, |ui| {
+                        ComboBox::from_id_salt("multi-interp")
+                            .width(width - 12.0)
+                            .selected_text(interp_text)
+                            .show_ui(ui, |ui| {
+                                for choice in [
+                                    Interpolation::Constant,
+                                    Interpolation::Linear,
+                                    Interpolation::CubicBezier,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            snap.interpolation == StudioFieldValue::Uniform(choice),
+                                            interp_label(choice),
+                                        )
+                                        .clicked()
+                                    {
+                                        next_interp = Some(choice);
+                                    }
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label("Tangent");
+                    let tangent_text = match snap.tangent_mode {
+                        StudioFieldValue::Uniform(t) => tangent_mode_label(t),
+                        StudioFieldValue::Mixed => "Mixed",
+                        StudioFieldValue::Empty => "—",
+                    };
+                    ui.add_enabled_ui(tangent_editable, |ui| {
+                        ComboBox::from_id_salt("multi-tangent")
+                            .width(width - 12.0)
+                            .selected_text(tangent_text)
+                            .show_ui(ui, |ui| {
+                                for choice in [
+                                    TangentMode::AutoClamped,
+                                    TangentMode::Auto,
+                                    TangentMode::Vector,
+                                    TangentMode::Aligned,
+                                    TangentMode::Free,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            snap.tangent_mode == StudioFieldValue::Uniform(choice),
+                                            tangent_mode_label(choice),
+                                        )
+                                        .clicked()
+                                    {
+                                        next_tangent = Some(choice);
+                                    }
+                                }
+                            });
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+
+        let mut changed = false;
+        let keys = target.session().selection.keys.clone();
+        if let Some(val) = commit_value {
+            let outcome = InspectorModel::plan_set_curve_key_value(target.doc(), &keys, val)?;
+            changed |= target.apply_outcome(outcome, "Set keys value")?.is_some();
+        }
+        if next_interp.is_some() || next_tangent.is_some() {
+            let outcome = InspectorModel::plan_set_curve_key_tangent(
+                target.doc(),
+                &keys,
+                next_interp,
+                next_tangent,
+            )?;
+            changed |= target.apply_outcome(outcome, "Set keys tangent")?.is_some();
+        }
+        Ok(changed)
+    }
+
+    fn show_multi_clips(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        snap: ClipInspectorSnapshot,
+        width: f32,
+    ) -> Result<bool> {
+        ui.strong(format!("{} clips selected", snap.count));
+        let editable = target.pending_transaction().is_none()
+            && snap.editable_count > 0
+            && target
+                .edit_capabilities()
+                .contains(Caps::CLIP_EDIT | Caps::HISTORY);
+        let mode = target.session().viewport.ruler_mode;
+        let timebase = target.doc().timebase();
+        let mut commit_fade_in: Option<Tick> = None;
+        let mut commit_fade_out: Option<Tick> = None;
+
+        ui.add_enabled_ui(editable, |ui| {
+            field_grid("multi-clip-fields").show(ui, |ui| {
+                ui.label("Start");
+                ui.monospace(format_field_tick(timebase, mode, snap.start));
+                ui.end_row();
+                ui.label("Duration");
+                ui.monospace(format_field_tick(timebase, mode, snap.duration));
+                ui.end_row();
+
+                ui.label("Fade in");
+                let fi = match snap.fade_in {
+                    StudioFieldValue::Uniform(t) => t.0.to_string(),
+                    StudioFieldValue::Mixed => "—".to_owned(),
+                    StudioFieldValue::Empty => String::new(),
+                };
+                if let Some(committed) =
+                    self.multi_text_field(ui, MULTI_CLIP_FADE_IN_FIELD, &fi, width)
+                    && let Ok(tick) = parse_tick_or_raw(timebase, mode, &committed)
+                {
+                    commit_fade_in = Some(tick);
+                }
+                ui.end_row();
+
+                ui.label("Fade out");
+                let fo = match snap.fade_out {
+                    StudioFieldValue::Uniform(t) => t.0.to_string(),
+                    StudioFieldValue::Mixed => "—".to_owned(),
+                    StudioFieldValue::Empty => String::new(),
+                };
+                if let Some(committed) =
+                    self.multi_text_field(ui, MULTI_CLIP_FADE_OUT_FIELD, &fo, width)
+                    && let Ok(tick) = parse_tick_or_raw(timebase, mode, &committed)
+                {
+                    commit_fade_out = Some(tick);
+                }
+                ui.end_row();
+            });
+        });
+
+        if commit_fade_in.is_some() || commit_fade_out.is_some() {
+            let clips = target.session().selection.clips.clone();
+            let outcome = InspectorModel::plan_set_clips_fade_durations(
+                target.doc(),
+                &clips,
+                commit_fade_in,
+                commit_fade_out,
+            )?;
+            return Ok(target
+                .apply_outcome(outcome, "Set clips fade durations")?
+                .is_some());
+        }
+        Ok(false)
+    }
+
+    fn multi_text_field(
+        &mut self,
+        ui: &mut Ui,
+        field_id: u64,
+        display: &str,
+        width: f32,
+    ) -> Option<String> {
+        let active = self.multi_edit.active_field() == Some(field_id);
+        let mut text = if active {
+            self.multi_edit.draft().to_owned()
+        } else {
+            display.to_owned()
+        };
+        let response = ui.add(
+            TextEdit::singleline(&mut text)
+                .id(ui.make_persistent_id(("multi-field", field_id)))
+                .desired_width(width)
+                .font(TextStyle::Monospace)
+                .align(Align2::RIGHT_CENTER),
+        );
+        if !active && (response.gained_focus() || response.changed()) {
+            let initial = if display == "—" { "" } else { display };
+            self.multi_edit.begin(field_id, initial);
+            if response.changed() {
+                self.multi_edit.draft_mut().clone_from(&text);
+            }
+        } else if active && response.changed() {
+            *self.multi_edit.draft_mut() = text;
+        }
+        let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+        match self
+            .multi_edit
+            .step(field_id, response.has_focus(), enter, escape)
+        {
+            TextEditOutcome::Commit => Some(self.multi_edit.draft().to_owned()),
+            TextEditOutcome::Cancel | TextEditOutcome::Editing | TextEditOutcome::Idle => None,
+        }
     }
 
     fn clip_fields(
@@ -696,6 +1102,52 @@ impl TimelineInspector {
         };
         target.break_history_coalescing();
         Ok(receipt?.is_some())
+    }
+}
+
+fn format_field_tick(
+    timebase: &dopesheet::Timebase,
+    mode: dopesheet::time::ruler::RulerMode,
+    value: StudioFieldValue<Tick>,
+) -> String {
+    match value {
+        StudioFieldValue::Uniform(t) => {
+            let mut label = StackLabel::<64>::new();
+            InspectorModel::format_tick(timebase, mode, t, &mut label);
+            label.as_str().to_owned()
+        }
+        StudioFieldValue::Mixed => "— (Mixed)".to_owned(),
+        StudioFieldValue::Empty => "—".to_owned(),
+    }
+}
+
+fn parse_tick_or_raw(
+    timebase: &dopesheet::Timebase,
+    mode: dopesheet::time::ruler::RulerMode,
+    input: &str,
+) -> Result<Tick> {
+    if let Ok(raw) = input.trim().parse::<i64>() {
+        return Ok(Tick(raw));
+    }
+    InspectorModel::parse_tick(timebase, mode, input)
+}
+
+fn interp_label(interp: Interpolation) -> &'static str {
+    match interp {
+        Interpolation::Constant => "Constant",
+        Interpolation::Linear => "Linear",
+        Interpolation::CubicBezier => "Bezier",
+        Interpolation::Easing(_) => "Easing",
+    }
+}
+
+fn tangent_mode_label(mode: TangentMode) -> &'static str {
+    match mode {
+        TangentMode::AutoClamped => "Auto Clamped",
+        TangentMode::Auto => "Auto",
+        TangentMode::Vector => "Vector",
+        TangentMode::Aligned => "Aligned",
+        TangentMode::Free => "Free",
     }
 }
 

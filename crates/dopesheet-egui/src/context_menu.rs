@@ -11,11 +11,10 @@ use dopesheet::interaction::{
     plan_quantize_keys, plan_set_key_tangents,
 };
 use dopesheet::model::{TimelineDoc, TrackKind, preview::ReadView};
-
-use dopesheet::{DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
+use dopesheet::studio::{ContextActionPlan, ContextKind, ContextMenuModel, StudioContextAction};
+use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, Tick, TrackId};
 use egui::Ui;
 
-use dopesheet::DocumentStamp;
 use dopesheet::TimelineEditor;
 
 /// Authoring commands executed against the saved right-click target.
@@ -30,6 +29,7 @@ pub enum ContextAction {
     Copy,
     /// Paste the clipboard on the hit track at the captured time.
     Paste,
+    Delete,
     Mirror(MirrorAxis),
     Breakdown {
         at_tick: Tick,
@@ -39,61 +39,19 @@ pub enum ContextAction {
     Simplify(SimplifyOptions),
     Smooth(SmoothOptions),
     Bake(BakeOptions),
+    ResetClipFades,
+    SplitClipAtClick,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LockedTarget {
-    stamp: DocumentStamp,
-    hit: HitTarget,
-    track: TrackId,
-    key: Option<KeyId>,
-    kind: std::mem::Discriminant<TrackKind>,
-    tick: Tick,
-}
-
-impl LockedTarget {
-    fn validate(self, doc: &TimelineDoc) -> Result<&TrackKind> {
-        doc.validate_stamp(self.stamp)?;
-        doc.ensure_track_editable(self.track)?;
-        let kind = doc
-            .track(self.track)
-            .ok_or(CoreError::InvalidHandle("track"))?
-            .kind();
-        if std::mem::discriminant(kind) != self.kind {
-            return Err(CoreError::TrackKindMismatch { track: self.track });
-        }
-        if let Some(key) = self.key {
-            let valid = match kind {
-                TrackKind::Curve(curve) => curve.dense_index(key).is_some(),
-                TrackKind::Quat(curve) => curve.dense_index(key).is_some(),
-                TrackKind::Discrete(curve) => curve.dense_index(key).is_some(),
-                _ => false,
-            };
-            if !valid {
-                return Err(CoreError::InvalidHandle("key"));
-            }
-        }
-        Ok(kind)
-    }
-
-    fn selection(self) -> Result<SelectionSet> {
-        let key = self
-            .key
-            .ok_or(CoreError::EditRejected("right-click a key first"))?;
-        Ok(SelectionSet {
-            keys: vec![(self.track, key)],
-            ..SelectionSet::default()
-        })
-    }
-}
-
-/// A branch-bound context menu for a timeline editor.
+/// A branch-bound context menu for a timeline editor backed by
+/// [`dopesheet::studio::ContextMenuModel`].
 ///
-/// Right-click captures a key independently of the pane selection. Key commands act on the hit's
-/// primary key. Track processing and extrapolation act on the curve that owns that hit.
+/// Right-clicking a selected key/clip/marker acts on the current multi-selection of that kind;
+/// right-clicking an unselected object targets only the clicked object.
 #[derive(Debug, Default)]
 pub struct ContextMenuState {
-    target: Option<LockedTarget>,
+    model: ContextMenuModel,
+    track_kind: Option<std::mem::Discriminant<TrackKind>>,
     clipboard: Option<KeyClipboard>,
     clipboard_pending: bool,
 }
@@ -111,48 +69,25 @@ impl ContextMenuState {
         session: &TimelineSession,
         local_px: (f32, f32),
     ) -> Result<HitTarget> {
-        self.target = None;
-        let hit = session.hit_test_point(doc, local_px)?;
-        let (track, key, exact_tick) = match hit {
-            HitTarget::Key { track, keys } => (track, Some(keys.primary), Some(keys.tick)),
-            HitTarget::TangentHandle { track, key, .. } => (
-                track,
-                Some(key),
-                doc.curve_track(track)?.key(key).map(|key| key.tick),
-            ),
-            HitTarget::TrackRow { track }
-            | HitTarget::ClipBody { track, .. }
-            | HitTarget::ClipEdge { track, .. }
-            | HitTarget::Marker { track, .. } => (track, None, None),
-            HitTarget::SummaryKey { group_track, tick } => (group_track, None, Some(tick)),
-            _ => return Ok(hit),
-        };
-        let kind = doc
-            .track(track)
-            .ok_or(CoreError::InvalidHandle("track"))?
-            .kind();
-        let tick = if let Some(tick) = exact_tick {
-            tick
-        } else {
-            session
-                .viewport
-                .x_to_tick_real(f64::from(local_px.0))?
-                .round_tick()
-                .ok_or(CoreError::ArithmeticOverflow)?
-        };
-        self.target = Some(LockedTarget {
-            stamp: doc.stamp(),
-            hit,
-            track,
-            key,
-            kind: std::mem::discriminant(kind),
-            tick,
-        });
+        self.clear_target();
+        let locked = self.model.lock_target(doc, session, local_px)?;
+        let hit = locked.hit;
+        if locked.kind == ContextKind::Empty {
+            self.model.clear();
+            return Ok(hit);
+        }
+        if let Some(track) = locked.track {
+            let kind = doc
+                .track(track)
+                .ok_or(CoreError::InvalidHandle("track"))?
+                .kind();
+            self.track_kind = Some(std::mem::discriminant(kind));
+        }
         Ok(hit)
     }
 
     pub fn hit(&self) -> Option<HitTarget> {
-        self.target.map(|target| target.hit)
+        self.model.locked().map(|target| target.hit)
     }
 
     /// Clipboard last staged here or observed during a clipboard action.
@@ -167,7 +102,8 @@ impl ContextMenuState {
     }
 
     pub(crate) fn clear_target(&mut self) {
-        self.target = None;
+        self.model.clear();
+        self.track_kind = None;
     }
 
     /// Executes a previously captured menu command for a single-view workspace.
@@ -191,28 +127,78 @@ impl ContextMenuState {
         self.apply(&mut host.editor(pane)?, action)
     }
 
+    fn validate_locked<'a>(
+        &self,
+        doc: &'a TimelineDoc,
+    ) -> Result<(
+        &dopesheet::studio::LockedContextTarget,
+        TrackId,
+        &'a TrackKind,
+    )> {
+        let locked = self
+            .model
+            .locked()
+            .ok_or(CoreError::EditRejected("no context menu target"))?;
+        doc.validate_stamp(locked.stamp)?;
+        let track = locked
+            .track
+            .ok_or(CoreError::EditRejected("context target has no track"))?;
+        doc.ensure_track_editable(track)?;
+        let kind = doc
+            .track(track)
+            .ok_or(CoreError::InvalidHandle("track"))?
+            .kind();
+        if self
+            .track_kind
+            .is_some_and(|expected| std::mem::discriminant(kind) != expected)
+        {
+            return Err(CoreError::TrackKindMismatch { track });
+        }
+        if let Some(key) = locked.primary_key {
+            let valid = match kind {
+                TrackKind::Curve(curve) => curve.dense_index(key).is_some(),
+                TrackKind::Quat(curve) => curve.dense_index(key).is_some(),
+                TrackKind::Discrete(curve) => curve.dense_index(key).is_some(),
+                _ => false,
+            };
+            if !valid {
+                return Err(CoreError::InvalidHandle("key"));
+            }
+        }
+        Ok((locked, track, kind))
+    }
+
     pub(crate) fn apply(
         &mut self,
         target: &mut TimelineEditor<'_>,
         action: ContextAction,
     ) -> Result<bool> {
-        let locked = self
-            .target
-            .ok_or(CoreError::EditRejected("no context menu target"))?;
-        locked.validate(target.doc())?;
+        let (locked_clone, track) = {
+            let (locked, track, _) = self.validate_locked(target.doc())?;
+            (locked.clone(), track)
+        };
         if self.clipboard_pending {
             target.set_clipboard(self.clipboard.clone());
             self.clipboard_pending = false;
         }
         let doc = target.doc();
-        let track = locked.track;
         let collision_policy = target.session().key_collision_policy;
+        let key_selection = || -> Result<SelectionSet> {
+            if locked_clone.target_keys.is_empty() {
+                return Err(CoreError::EditRejected("right-click a key first"));
+            }
+            Ok(SelectionSet {
+                keys: locked_clone.target_keys.clone(),
+                ..SelectionSet::default()
+            })
+        };
+
         let (outcome, label) = match action {
             ContextAction::Copy => {
                 if !target.edit_capabilities().contains(Caps::CLIPBOARD) {
                     return Err(CoreError::EditRejected("clipboard disabled"));
                 }
-                let clipboard = plan_copy_keys(doc, &locked.selection()?)?;
+                let clipboard = plan_copy_keys(doc, &key_selection()?)?;
                 self.clipboard = Some(clipboard.clone());
                 target.set_clipboard(Some(clipboard));
                 return Ok(false);
@@ -223,18 +209,27 @@ impl ContextMenuState {
                     return Err(CoreError::EditRejected("key clipboard is empty"));
                 }
                 return target.paste_from_clipboard(PasteOptions {
-                    time_mode: PasteTimeMode::AtPlayhead(locked.tick),
+                    time_mode: PasteTimeMode::AtPlayhead(locked_clone.tick),
                     track_mapping: TrackMapping::SingleTargetTrack(track),
                     collision_policy,
                     ..PasteOptions::default()
                 });
             }
+            ContextAction::Delete => {
+                return self.apply_studio_plan(target, StudioContextAction::DeleteTarget);
+            }
+            ContextAction::ResetClipFades => {
+                return self.apply_studio_plan(target, StudioContextAction::ResetClipFades);
+            }
+            ContextAction::SplitClipAtClick => {
+                return self.apply_studio_plan(target, StudioContextAction::SplitClipAtClick);
+            }
             ContextAction::Interpolation(interpolation) => (
-                plan_set_key_tangents(doc, &locked.selection()?, Some(interpolation), None, true)?,
+                plan_set_key_tangents(doc, &key_selection()?, Some(interpolation), None, true)?,
                 "Set interpolation",
             ),
             ContextAction::Tangent(tangent) => (
-                plan_set_key_tangents(doc, &locked.selection()?, None, Some(tangent), true)?,
+                plan_set_key_tangents(doc, &key_selection()?, None, Some(tangent), true)?,
                 "Set tangent mode",
             ),
             ContextAction::Extrapolation { pre, post } => {
@@ -255,7 +250,7 @@ impl ContextMenuState {
                 )
             }
             ContextAction::Mirror(axis) => (
-                plan_mirror_keys(doc, &locked.selection()?, axis)?,
+                plan_mirror_keys(doc, &key_selection()?, axis)?,
                 "Mirror keys",
             ),
             ContextAction::Breakdown { at_tick, factor } => (
@@ -263,7 +258,7 @@ impl ContextMenuState {
                 "Breakdown tween",
             ),
             ContextAction::Quantize(grid) => (
-                plan_quantize_keys(doc, &locked.selection()?, grid, collision_policy)?,
+                plan_quantize_keys(doc, &key_selection()?, grid, collision_policy)?,
                 "Quantize keys",
             ),
             ContextAction::Simplify(options) => (
@@ -282,6 +277,27 @@ impl ContextMenuState {
         Ok(target.apply_outcome(outcome, label)?.is_some())
     }
 
+    fn apply_studio_plan(
+        &mut self,
+        target: &mut TimelineEditor<'_>,
+        action: StudioContextAction,
+    ) -> Result<bool> {
+        let plan = self
+            .model
+            .plan_action(target.doc(), target.clipboard(), action)?;
+        match plan {
+            ContextActionPlan::NoChange => Ok(false),
+            ContextActionPlan::Copied(clip) => {
+                self.clipboard = Some(clip.clone());
+                target.set_clipboard(Some(clip));
+                Ok(false)
+            }
+            ContextActionPlan::Edit { delta, label } => {
+                Ok(target.apply_edit(&delta, label)?.is_some())
+            }
+        }
+    }
+
     pub(crate) fn menu(
         &self,
         ui: &mut Ui,
@@ -289,30 +305,65 @@ impl ContextMenuState {
         session: &TimelineSession,
         has_clipboard: bool,
     ) -> Option<ContextAction> {
-        let Some(target) = self.target else {
-            ui.label("Right-click a key or curve track");
-            return None;
-        };
-        let kind = match target.validate(doc) {
-            Ok(kind) => kind,
+        let (target, track, kind) = match self.validate_locked(doc) {
+            Ok(valid) => valid,
             Err(error) => {
-                ui.label(error.to_string());
-                ui.label("Reopen the menu to refresh the target.");
+                if self.model.locked().is_none() {
+                    ui.label("Right-click a key, clip, marker, or track");
+                } else {
+                    ui.label(error.to_string());
+                    ui.label("Reopen the menu to refresh the target.");
+                }
                 return None;
             }
         };
+        let caps = session.edit_capabilities();
+        let mut action = None;
+        if let Some(entry) = doc.track(track) {
+            ui.strong(&entry.properties().name);
+        }
+
+        // Clip / ClipFade context menu
+        if matches!(target.kind, ContextKind::Clip | ContextKind::ClipFade) {
+            if caps.contains(Caps::CLIP_EDIT) {
+                command(
+                    ui,
+                    &mut action,
+                    "Split clip at click",
+                    ContextAction::SplitClipAtClick,
+                );
+                command(
+                    ui,
+                    &mut action,
+                    "Reset clip fades",
+                    ContextAction::ResetClipFades,
+                );
+                ui.separator();
+                command(ui, &mut action, "Delete clip", ContextAction::Delete);
+            } else {
+                ui.label("Clip editing is disabled");
+            }
+            return action;
+        }
+
+        // Marker context menu
+        if target.kind == ContextKind::Marker {
+            if caps.contains(Caps::MARKER_EDIT) {
+                command(ui, &mut action, "Delete marker", ContextAction::Delete);
+            } else {
+                ui.label("Marker editing is disabled");
+            }
+            return action;
+        }
+
         let scalar = matches!(kind, TrackKind::Curve(_));
         let key_track = scalar || matches!(kind, TrackKind::Quat(_) | TrackKind::Discrete(_));
         if !key_track {
             ui.label("No key authoring commands for this track");
             return None;
         }
-        let caps = session.edit_capabilities();
-        let mut action = None;
-        if let Some(entry) = doc.track(target.track) {
-            ui.strong(&entry.properties().name);
-        }
-        if scalar && target.key.is_some() && caps.contains(Caps::TANGENT_EDIT) {
+        let has_keys = !target.target_keys.is_empty();
+        if scalar && has_keys && caps.contains(Caps::TANGENT_EDIT) {
             ui.menu_button("Interpolation", |ui| {
                 for (label, interpolation) in [
                     ("Constant", Interpolation::Constant),
@@ -396,12 +447,14 @@ impl ContextMenuState {
             });
         }
         ui.separator();
-        ui.add_enabled_ui(
-            target.key.is_some() && caps.contains(Caps::CLIPBOARD),
-            |ui| {
-                command(ui, &mut action, "Copy key", ContextAction::Copy);
-            },
-        );
+        ui.add_enabled_ui(has_keys && caps.contains(Caps::CLIPBOARD), |ui| {
+            let label = if target.target_keys.len() > 1 {
+                "Copy keys"
+            } else {
+                "Copy key"
+            };
+            command(ui, &mut action, label, ContextAction::Copy);
+        });
         ui.add_enabled_ui(
             (has_clipboard || self.clipboard_pending)
                 && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
@@ -409,6 +462,14 @@ impl ContextMenuState {
                 command(ui, &mut action, "Paste at hit", ContextAction::Paste);
             },
         );
+        if has_keys && caps.contains(Caps::KEY_EDIT) {
+            let label = if target.target_keys.len() > 1 {
+                "Delete keys"
+            } else {
+                "Delete key"
+            };
+            command(ui, &mut action, label, ContextAction::Delete);
+        }
         if !caps.contains(Caps::KEY_EDIT) {
             return action;
         }
@@ -417,7 +478,7 @@ impl ContextMenuState {
             .playhead()
             .round_tick()
             .unwrap_or_else(|| session.playback().playhead().floor_tick());
-        if target.key.is_some() {
+        if has_keys {
             ui.menu_button("Mirror", |ui| {
                 command(
                     ui,
@@ -453,14 +514,24 @@ impl ContextMenuState {
         }
         if scalar {
             ui.separator();
-            ui.menu_button("Breakdown at playhead", |ui| {
+            let breakdown_tick = if target.kind == ContextKind::CurveSegment {
+                target.tick
+            } else {
+                playhead
+            };
+            let breakdown_label = if target.kind == ContextKind::CurveSegment {
+                "Breakdown at click"
+            } else {
+                "Breakdown at playhead"
+            };
+            ui.menu_button(breakdown_label, |ui| {
                 for (label, factor) in [("25%", 0.25), ("50%", 0.5), ("75%", 0.75)] {
                     command(
                         ui,
                         &mut action,
                         label,
                         ContextAction::Breakdown {
-                            at_tick: playhead,
+                            at_tick: breakdown_tick,
                             factor,
                         },
                     );
