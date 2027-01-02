@@ -1332,3 +1332,62 @@ fn v08_graph_envelope_y_culling_visible_window_zero_alloc_and_parity() {
         "warmed Y-culled graph snapshot must be 0 B"
     );
 }
+
+#[test]
+fn sticky_pinned_row_hit_test_matches_projected_top_coords_under_scroll() {
+    let mut doc = TimelineDoc::new(DocId(991));
+    let mut tracks = Vec::new();
+    for i in 0..8_i64 {
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(Tick(100), i as f64, KeyTangent::default()))
+            .unwrap();
+        tracks.push(doc.add_track(None, TrackKind::Curve(curve)).unwrap());
+    }
+    let pinned_track = tracks[6];
+    let pinned_key = doc.curve_track(pinned_track).unwrap().dense_to_key()[0];
+
+    let vp = Viewport2D {
+        canvas_px: (600.0, 200.0),
+        time_min: TickReal::ZERO,
+        time_spanned: 200.0,
+        mode: ViewMode::DopeSheet,
+        scroll_y_px: 72.0, // Scrolled down 3 rows!
+        ..Viewport2D::default()
+    };
+
+    let mut session = TimelineSession::new(SessionId(1), vp);
+    session.toggle_pin_row(pinned_track);
+
+    let mut snap = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        &mut doc,
+        session.read_view(),
+        &session.viewport,
+        &session.overlay_input(),
+        &mut snap,
+    )
+    .unwrap();
+
+    // The pinned row must be projected at the very top of the DopeSheet pane.
+    let pinned_row = snap
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == pinned_track)
+        .expect("pinned row visible");
+    assert!(pinned_row.row_pinned);
+    let key_x = session
+        .viewport
+        .tick_to_x_f64(TickReal::from_tick(Tick(100))) as f32;
+    let pinned_center_y = pinned_row.row_y_px + pinned_row.height_px * 0.5;
+
+    // Hit-test at the exact projected sticky key pixel must hit `pinned_track`/`pinned_key`
+    // (NOT whichever scrolled row would have been under that Y without pinning).
+    let hit = session
+        .hit_test_point(&doc, (key_x, pinned_center_y))
+        .unwrap();
+    assert!(
+        matches!(hit, HitTarget::Key { track, keys } if track == pinned_track && keys.primary == pinned_key),
+        "expected sticky pinned key hit, got {hit:?}"
+    );
+}

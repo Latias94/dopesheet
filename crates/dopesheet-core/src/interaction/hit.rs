@@ -208,6 +208,7 @@ pub struct HitTest<'a> {
     overlay: ViewOverlayInput<'a>,
     pub radii: HitRadii,
     pub(super) rows: Option<&'a core::cell::RefCell<crate::view::PaneRows>>,
+    pub(super) sticky: Option<&'a core::cell::RefCell<crate::view::StickyRowLayout>>,
     grouped: Option<&'a core::cell::RefCell<GroupedKeys>>,
     sorted: Option<alloc::vec::Vec<(TrackId, KeyId)>>,
     pub(super) spatial: Option<&'a core::cell::RefCell<GraphSpatialIndex>>,
@@ -243,6 +244,7 @@ impl<'a> HitTest<'a> {
             overlay: *overlay,
             radii: HitRadii::default(),
             rows: None,
+            sticky: None,
             grouped,
             sorted,
             spatial: None,
@@ -526,6 +528,7 @@ impl<'a> HitTest<'a> {
                 cache: self.rows,
             },
         )
+        .with_pinned_rows(self.overlay.pinned_rows, self.sticky)
     }
 
     fn companions(&self, track: TrackId, hit: KeyHit) -> impl Iterator<Item = KeyId> + 'a {
@@ -654,11 +657,41 @@ impl<'a> HitTest<'a> {
         let hit = if let Some(cache) = self.rows {
             let rows = cache.borrow();
             let axis = rows.expanded.for_pane(self.viewport, pane);
-            axis.row_at_canvas_y(pointer.1, rows.expanded.rows().len())
-                .and_then(|i| {
-                    let id = rows.expanded.rows()[i];
-                    Some((id, self.doc.track(id)?, axis.screen_bounds(i)))
-                })
+            if self.overlay.pinned_rows.is_empty() {
+                axis.row_at_canvas_y(pointer.1, rows.expanded.rows().len())
+                    .and_then(|i| {
+                        let id = rows.expanded.rows()[i];
+                        Some((id, self.doc.track(id)?, axis.screen_bounds(i)))
+                    })
+            } else {
+                let total = rows.expanded.rows().len();
+                let mut local_sticky = None;
+                let sticky = if let Some(cell) = self.sticky {
+                    let mut guard = cell.borrow_mut();
+                    guard.prepare_indexed(&rows.expanded, axis, self.overlay.pinned_rows);
+                    drop(guard);
+                    Some(cell.borrow())
+                } else {
+                    let mut owned = crate::view::StickyRowLayout::default();
+                    owned.prepare_indexed(&rows.expanded, axis, self.overlay.pinned_rows);
+                    local_sticky = Some(owned);
+                    None
+                };
+                let layout = sticky
+                    .as_deref()
+                    .or(local_sticky.as_ref())
+                    .expect("initialized sticky layout");
+                layout
+                    .row_at_canvas_y(axis, total, pointer.1)
+                    .and_then(|(i, _)| {
+                        let id = rows.expanded.rows()[i];
+                        Some((
+                            id,
+                            self.doc.track(id)?,
+                            layout.screen_bounds_for_row(axis, i),
+                        ))
+                    })
+            }
         } else {
             geometry
                 .sheet_rows(pane)
@@ -1763,35 +1796,41 @@ impl<'a> HitTest<'a> {
     ) -> Option<CageHandle> {
         let geometry = self.geometry();
         let panes = self.viewport.pane_y_ranges();
-        let (top, bottom, vertical) = if let Some(pane) =
-            panes.graph.filter(|&pane| in_pane(y, pane))
-        {
-            let bounds = if geometry.normalized() {
-                geometry.display_bounds()
+        let (top, bottom, vertical) =
+            if let Some(pane) = panes.graph.filter(|&pane| in_pane(y, pane)) {
+                let bounds = if geometry.normalized() {
+                    geometry.display_bounds()
+                } else {
+                    self.overlay
+                        .extremum_lock
+                        .unwrap_or_else(|| geometry.display_bounds())
+                };
+                (
+                    project_y(cage.max_val?, bounds, pane),
+                    project_y(cage.min_val?, bounds, pane),
+                    true,
+                )
             } else {
-                self.overlay
-                    .extremum_lock
-                    .unwrap_or_else(|| geometry.display_bounds())
+                let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
+                let (top, bottom) = geometry
+                    .sheet_rows(pane)
+                    .filter(|(track, _, _)| {
+                        super::geometry::editable(self.doc, *track)
+                            && !for_track(keys, *track).is_empty()
+                    })
+                    .fold(None::<(f64, f64)>, |acc, (_, _, (row_top, row_bottom))| {
+                        Some(match acc {
+                            Some((min_t, max_b)) => (min_t.min(row_top), max_b.max(row_bottom)),
+                            None => (row_top, row_bottom),
+                        })
+                    })?;
+                let top = top.max(f64::from(pane.0));
+                let bottom = bottom.min(f64::from(pane.1));
+                if top >= bottom {
+                    return None;
+                }
+                (top, bottom, false)
             };
-            (
-                project_y(cage.max_val?, bounds, pane),
-                project_y(cage.min_val?, bounds, pane),
-                true,
-            )
-        } else {
-            let pane = panes.dopesheet.filter(|&pane| in_pane(y, pane))?;
-            let mut rows = geometry.sheet_rows(pane).filter(|(track, _, _)| {
-                super::geometry::editable(self.doc, *track) && !for_track(keys, *track).is_empty()
-            });
-            let (_, _, (top, first_bottom)) = rows.next()?;
-            let bottom = rows.last().map_or(first_bottom, |(_, _, bounds)| bounds.1);
-            let top = top.max(f64::from(pane.0));
-            let bottom = bottom.min(f64::from(pane.1));
-            if top >= bottom {
-                return None;
-            }
-            (top, bottom, false)
-        };
         let (x, y) = (f64::from(x), f64::from(y));
         let (left, right) = (geometry.x(cage.min_tick), geometry.x(cage.max_tick));
         let radius = f64::from(self.radii.cage_handle_px);

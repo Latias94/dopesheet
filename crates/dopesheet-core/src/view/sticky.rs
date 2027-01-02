@@ -146,7 +146,7 @@ impl StickyRowLayout {
 
     /// Streaming counterpart for uncached [`super::project_track_rows`] calls, guaranteeing identical
     /// ordering, deduplication, height clamping, and metrics as [`Self::prepare_indexed`].
-    pub(super) fn prepare_streamed(
+    pub(crate) fn prepare_streamed(
         &mut self,
         row_axis: RowAxis<'_>,
         pinned_rows: &[TrackId],

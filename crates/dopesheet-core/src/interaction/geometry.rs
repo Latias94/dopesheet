@@ -5,7 +5,10 @@ use crate::model::preview::{PreviewCurveTrack, ReadView, ResolvedCurveTrack};
 use crate::model::{CurveTrack, TimelineDoc, TrackEntry, TrackFlags, TrackKind};
 use crate::time::{Tick, TickReal};
 use crate::view::curve_normalization_bounds;
-use crate::view::{RowAxis, SelectionRectPx, TrackVisibility, ViewMode, Viewport2D, YAxisMode};
+use crate::view::{
+    RowAxis, SelectionRectPx, StickyRowLayout, TrackVisibility, ViewMode, Viewport2D, YAxisMode,
+};
+use core::cell::RefCell;
 
 pub(super) type Point = (f32, f32);
 pub(super) type Pane = (f32, f32);
@@ -16,6 +19,8 @@ pub(super) struct Geometry<'a> {
     pub viewport: &'a Viewport2D,
     pub view: ReadView,
     pub visibility: TrackVisibility<'a>,
+    pinned_rows: &'a [TrackId],
+    sticky: Option<&'a RefCell<StickyRowLayout>>,
     normalized: Option<bool>,
 }
 
@@ -31,8 +36,20 @@ impl<'a> Geometry<'a> {
             viewport,
             view,
             visibility,
+            pinned_rows: &[],
+            sticky: None,
             normalized: None,
         }
+    }
+
+    pub fn with_pinned_rows(
+        mut self,
+        pinned_rows: &'a [TrackId],
+        sticky: Option<&'a RefCell<StickyRowLayout>>,
+    ) -> Self {
+        self.pinned_rows = pinned_rows;
+        self.sticky = sticky;
+        self
     }
 
     /// Pre-resolves `YAxisMode::GroupedByUnit` normalization once before iterating tracks,
@@ -91,21 +108,89 @@ impl<'a> Geometry<'a> {
         self,
         pane: Pane,
     ) -> impl Iterator<Item = (TrackId, &'a TrackEntry, (f64, f64))> + 'a {
-        let cached = self.visibility.cache.map(core::cell::RefCell::borrow);
+        let cached = self.visibility.cache.map(RefCell::borrow);
         let axis = RowAxis::for_pane(self.viewport, pane);
-        let mut extent = 0.0;
+        let has_pins = !self.pinned_rows.is_empty();
+        // Prepare StickyRowLayout when pinned rows are active: reuse session's RefCell at 0 B
+        // when cached, otherwise fall back to a local StickyRowLayout for standalone callers.
+        let mut owned_sticky = None::<StickyRowLayout>;
+        let borrowed_sticky = if has_pins {
+            if let (Some(rows), Some(cell)) = (&cached, self.sticky) {
+                cell.borrow_mut().prepare_indexed(
+                    &rows.expanded,
+                    rows.expanded.bind(axis),
+                    self.pinned_rows,
+                );
+                Some(cell.borrow())
+            } else {
+                let mut layout = StickyRowLayout::default();
+                if let Some(rows) = &cached {
+                    layout.prepare_indexed(
+                        &rows.expanded,
+                        rows.expanded.bind(axis),
+                        self.pinned_rows,
+                    );
+                } else {
+                    layout.prepare_streamed(
+                        axis,
+                        self.pinned_rows,
+                        self.visibility.rows(self.doc).enumerate().map(|(i, row)| {
+                            (
+                                i,
+                                row.id,
+                                row.depth,
+                                row.height(&self.viewport.layout, self.visibility.raw.overrides),
+                            )
+                        }),
+                    );
+                }
+                owned_sticky = Some(layout);
+                None
+            }
+        } else {
+            None
+        };
+        let mut extent = 0.0_f64;
         self.visibility
             .rows(self.doc)
             .enumerate()
-            .map(move |(i, row)| {
+            .filter_map(move |(i, row)| {
+                let row_h = if cached.is_some() {
+                    0.0
+                } else {
+                    row.height(&self.viewport.layout, self.visibility.raw.overrides)
+                };
+                let orig_start = extent;
+                extent += row_h;
+                let sticky_ref = borrowed_sticky.as_deref().or(owned_sticky.as_ref());
+                if let Some(sticky) = sticky_ref
+                    && !sticky.is_empty()
+                {
+                    if let Some(slot) = sticky.pinned_slot_for_index(i) {
+                        return Some((row.id, row.entry, sticky.pinned_screen_bounds(slot)));
+                    }
+                    let (top, bottom) = if let Some(rows) = &cached {
+                        sticky.scrollable_screen_bounds(rows.expanded.bind(axis), i)
+                    } else {
+                        let removed = sticky.removed_height_before(i);
+                        let c_top = (orig_start - removed).max(0.0);
+                        let c_bottom = (extent - removed).max(c_top);
+                        let origin = sticky.scrollable_pane_top_px();
+                        let scroll_y = axis.scroll_y_px();
+                        (origin + c_top - scroll_y, origin + c_bottom - scroll_y)
+                    };
+                    let scroll_top = sticky.scrollable_pane_top_px();
+                    if bottom <= scroll_top {
+                        return None;
+                    }
+                    return Some((row.id, row.entry, (top.max(scroll_top), bottom)));
+                }
                 let bounds = if let Some(rows) = &cached {
                     rows.expanded.bind(axis).screen_bounds(i)
                 } else {
-                    let start = extent;
-                    extent += row.height(&self.viewport.layout, self.visibility.raw.overrides);
-                    axis.screen_interval((start, extent))
+                    axis.screen_interval((orig_start, extent))
                 };
-                (row.id, row.entry, bounds)
+                Some((row.id, row.entry, bounds))
             })
     }
     pub fn normalized(self) -> bool {

@@ -184,6 +184,7 @@ impl TimelineSession {
         let mut oracle =
             HitTest::with_index(doc, &self.viewport, view, &overlay, Some(&self.grouped));
         oracle.rows = self.try_refresh_rows(doc).ok().map(|()| &self.rows);
+        oracle.sticky = Some(&self.sticky_rows);
         oracle.spatial = Some(&self.spatial);
         oracle.spatial_cache_key = Some(super::super::spatial::SpatialCacheKey {
             stamp: doc.stamp(),
@@ -250,5 +251,6 @@ impl TimelineSession {
                 cache: self.try_refresh_rows(doc).ok().map(|()| &self.rows),
             },
         )
+        .with_pinned_rows(&self.pinned_rows, Some(&self.sticky_rows))
     }
 }

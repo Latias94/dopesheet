@@ -398,47 +398,22 @@ impl TimelineSession {
                 if !self.capabilities.contains(Caps::KEY_EDIT) || spec.delta == Tick::ZERO {
                     return Ok(());
                 }
-                let in_side = |tick: Tick| match spec.side {
-                    super::TimeExtendSide::Left => tick < spec.pivot,
-                    super::TimeExtendSide::Right => tick > spec.pivot,
-                };
-                let mut selected = SelectionSet::default();
-                for (track, entry) in self.geometry(doc).rows() {
-                    if !editable(doc, track) {
-                        continue;
-                    }
-                    match entry.kind() {
-                        TrackKind::Curve(c) => {
-                            selected.keys.extend(
-                                c.times()
-                                    .iter()
-                                    .zip(c.dense_to_key())
-                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
-                            );
-                        }
-                        TrackKind::Quat(q) => {
-                            selected.keys.extend(
-                                q.times()
-                                    .iter()
-                                    .zip(q.dense_to_key())
-                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
-                            );
-                        }
-                        TrackKind::Discrete(d) => {
-                            selected.keys.extend(
-                                d.times()
-                                    .iter()
-                                    .zip(d.dense_to_key())
-                                    .filter_map(|(&t, &id)| in_side(t).then_some((track, id))),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                if selected.keys.is_empty() {
+                let tracks: Vec<super::TrackId> = self
+                    .geometry(doc)
+                    .rows()
+                    .filter_map(|(track, entry)| {
+                        (editable(doc, track)
+                            && matches!(
+                                entry.kind(),
+                                TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
+                            ))
+                        .then_some(track)
+                    })
+                    .collect();
+                if tracks.is_empty() {
                     return Ok(());
                 }
-                let delta = ops::nudge_keys(doc, &selected, spec.delta)?;
+                let delta = ops::plan_time_extend(doc, spec, &tracks)?;
                 if !delta.forward_ops.is_empty() {
                     outcome.pending_action = Some(PendingAction::Timeline {
                         plan: timeline_plan(delta),
