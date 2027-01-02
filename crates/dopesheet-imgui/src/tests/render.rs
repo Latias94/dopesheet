@@ -902,3 +902,633 @@ fn low_row_height_clip_fade_handles_and_locked_flag_paint_and_external_escape_ar
         "Escape must reject External pending transaction"
     );
 }
+
+#[test]
+fn v08_draw_primitives_zero_alloc_and_visual_colors() {
+    use dopesheet::curve::{Extrapolation, QuatInterp, TangentFlags};
+    use dopesheet::model::{
+        DiscreteKind, DiscreteTrack, KeyframeType, Marker, MarkerTrack, PayloadMeta,
+        PayloadMetaKey, QuatTrack,
+    };
+    use dopesheet::view::{
+        CurveVisualFlags, ExtrapolationVisibility, QuatGraphMode, VisibleRazorGuide,
+    };
+
+    let mut doc = TimelineDoc::new(DocId(801));
+
+    // 1. Curve with all 5 KeyframeTypes, Cycle extrapolation, and Weighted/Non-Weighted tangents.
+    let mut curve = CurveTrack::default();
+    curve.pre_extrapolation = Extrapolation::Cycle;
+    curve.post_extrapolation = Extrapolation::Cycle;
+    let mut kids = Vec::new();
+    for (idx, (t, v, kt, flags)) in [
+        (100, 0.0, KeyframeType::Keyframe, TangentFlags::WEIGHTED),
+        (180, 0.8, KeyframeType::Breakdown, TangentFlags::empty()),
+        (260, -0.5, KeyframeType::Extreme, TangentFlags::WEIGHTED),
+        (340, 0.6, KeyframeType::Jitter, TangentFlags::empty()),
+        (420, 0.2, KeyframeType::MovingHold, TangentFlags::WEIGHTED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kid = curve
+            .insert_key(CurveKey::new(
+                Tick(t),
+                v,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    tangent_mode: if idx % 2 == 0 {
+                        TangentMode::Aligned
+                    } else {
+                        TangentMode::Free
+                    },
+                    in_dt: -20.0,
+                    out_dt: 20.0,
+                    flags,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        curve.set_key_type(kid, kt).unwrap();
+        kids.push(kid);
+    }
+    let curve_track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    // 2. HDR ColorRgba ChannelGroup projecting a color ramp strip with HDR stop.
+    let color_grp = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut rgba_tracks = Vec::new();
+    for vals in [
+        [(50, 0.1), (300, 1.8), (550, 0.2)],
+        [(50, 0.3), (300, 0.6), (550, 0.9)],
+        [(50, 0.9), (300, 0.2), (550, 0.4)],
+        [(50, 1.0), (300, 1.0), (550, 1.0)],
+    ] {
+        let mut ch = CurveTrack::default();
+        for (t, v) in vals {
+            ch.insert_key(CurveKey::new(Tick(t), v, KeyTangent::default()))
+                .unwrap();
+        }
+        rgba_tracks.push(
+            doc.add_track(Some(color_grp), TrackKind::Curve(ch))
+                .unwrap(),
+        );
+    }
+    doc.add_channel_group(ChannelGroup::ColorRgba([
+        rgba_tracks[0],
+        rgba_tracks[1],
+        rgba_tracks[2],
+        rgba_tracks[3],
+    ]))
+    .unwrap();
+
+    // 3. Discrete Enum track with PayloadMeta labels & colors.
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Enum);
+    disc.insert_key(Tick(50), PayloadId(1)).unwrap();
+    disc.insert_key(Tick(250), PayloadId(2)).unwrap();
+    let disc_track = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(disc_track, PayloadId(1)),
+        PayloadMeta {
+            label: "Idle".into(),
+            color_token: 0,
+        },
+    )
+    .unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(disc_track, PayloadId(2)),
+        PayloadMeta {
+            label: "Run".into(),
+            color_token: 2,
+        },
+    )
+    .unwrap();
+
+    // 4. Quat track with both Slerp auto-aligned and CubicHermite warning ±q flips.
+    let mut quat = QuatTrack::default();
+    quat.insert_key(Tick(80), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    quat.insert_key(Tick(220), [0.0, 0.0, 0.0, -1.0], QuatInterp::CubicHermite)
+        .unwrap();
+    quat.insert_key(Tick(380), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    let quat_track = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+
+    // 5. Ruler-pinned range MarkerTrack.
+    let marker_track = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    doc.set_track_properties(
+        marker_track,
+        TrackProperties {
+            name: "Sections".into(),
+            flags: TrackFlags::RULER_PINNED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut m = Marker::new(
+        TickRange::try_new(Tick(60), Tick(240)).unwrap(),
+        PayloadId(50),
+        "Act I".into(),
+    );
+    m.color_token = 3;
+    let marker_id = doc.add_marker(marker_track, m).unwrap();
+
+    // 6. Warped Clip with TimeWarp overlay curve.
+    let mut warp_curve = CurveTrack::default();
+    warp_curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    warp_curve
+        .insert_key(CurveKey::new(Tick(150), 220.0, KeyTangent::default()))
+        .unwrap();
+    warp_curve
+        .insert_key(CurveKey::new(Tick(300), 300.0, KeyTangent::default()))
+        .unwrap();
+    let warp_track = doc.add_track(None, TrackKind::Curve(warp_curve)).unwrap();
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut warped_clip = clip(100, 300, 0, 99);
+    warped_clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp_track));
+    let clip_id = doc.add_clip(clip_track, warped_clip).unwrap();
+
+    let vp = Viewport2D {
+        mode: ViewMode::Split {
+            split_ratio: 0.50,
+            y_mode: YAxisMode::Raw,
+        },
+        time_min: TickReal::ZERO,
+        time_spanned: 600.0,
+        value_min: -1.5,
+        value_max: 2.0,
+        canvas_px: (700.0, 560.0),
+        extrapolation_visibility: ExtrapolationVisibility::Always,
+        quat_graph_mode: QuatGraphMode::ComponentsXyzw,
+        ..Default::default()
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, vp).unwrap();
+    ws.session_mut().collapsed_tracks.push(color_grp);
+    ws.session_mut().show_clip_warp_overlay = true;
+    ws.session_mut().selection.keys = vec![(curve_track, kids[0]), (curve_track, kids[1])];
+    ws.session_mut()
+        .set_context_range(Some(TickRange::try_new(Tick(100), Tick(400)).unwrap()));
+    ws.capture_ghost_curves(&[curve_track]).unwrap();
+    ws.session_mut().ghost_curves_visible = true;
+    ws.toggle_pin_curve(curve_track);
+    ws.set_curve_isolation(dopesheet::CurveIsolationMode::DimUnpinned);
+    ws.rebuild_snapshot().unwrap();
+
+    let mut snap = TimelineViewSnapshot::default();
+    let collapsed_slice = [color_grp];
+    let selected_keys_slice = [(curve_track, kids[0])];
+    let pinned_slice = [curve_track];
+    let overlay = ViewOverlayInput {
+        collapsed_tracks: &collapsed_slice,
+        selected_keys: &selected_keys_slice,
+        show_clip_warp_overlay: true,
+        context_range: Some(TickRange::try_new(Tick(100), Tick(400)).unwrap()),
+        pinned_curves: &pinned_slice,
+        curve_isolation: dopesheet::CurveIsolationMode::DimUnpinned,
+        hovered: Some(HoverTarget::MarkerEdge {
+            track_id: marker_track,
+            marker_id,
+            is_end: true,
+        }),
+        ..Default::default()
+    };
+    build_view_snapshot(
+        ws.doc_mut(),
+        dopesheet::ReadView::Committed,
+        &vp,
+        &overlay,
+        &mut snap,
+    )
+    .unwrap();
+    // Mirror ghost curves + synthetic razor guide + media bounds onto the snapshot.
+    snap.ghost_curve_segments = ws.snapshot().ghost_curve_segments.clone();
+    snap.ghost_polyline_points = ws.snapshot().ghost_polyline_points.clone();
+    snap.clip_media_bounds_px = Some((80.0, 520.0));
+    snap.interaction.razor_guide = Some(VisibleRazorGuide {
+        tick: Tick(200),
+        x_px: 233.0,
+        y_top: 28.0,
+        y_bottom: 280.0,
+        all_tracks: false,
+        track_id: Some(clip_track),
+        clip_id: Some(clip_id),
+        allowed: true,
+    });
+
+    assert!(
+        !snap.color_ramp_strips.is_empty(),
+        "color ramp strip projected"
+    );
+    assert!(
+        !snap.discrete_spans.is_empty(),
+        "discrete state bands projected"
+    );
+    assert!(
+        !snap.quat_discontinuities.is_empty(),
+        "quat ±q seams projected"
+    );
+    assert!(
+        !snap.ruler_markers.is_empty(),
+        "ruler-pinned markers projected"
+    );
+    assert!(
+        !snap.clip_warp_points.is_empty(),
+        "clip warp overlay projected"
+    );
+    assert!(
+        snap.context_range_x_px.is_some(),
+        "context curtains projected"
+    );
+    assert!(
+        !snap.ghost_curve_segments.is_empty(),
+        "ghost curves projected"
+    );
+    assert!(
+        snap.curve_flags
+            .iter()
+            .any(|f| f.contains(CurveVisualFlags::PINNED)),
+        "pinned curve flag set"
+    );
+    assert!(
+        snap.curve_flags
+            .iter()
+            .any(|f| f.contains(CurveVisualFlags::ISOLATION_DIMMED)),
+        "isolation dimmed curve flag set"
+    );
+
+    let theme = TimelineTheme::dark_studio();
+    let mut imgui = Headless::new();
+    let verts = vertices(&mut imgui, |ui, draw| {
+        let canvas = Canvas {
+            draw,
+            origin: [0.0; 2],
+            theme: &theme,
+        };
+        // Strict 0 B invariant on curves() including ghost curves, extrapolated dashed curves, and quat series!
+        let alloc = allocation_counter::measure(|| canvas.curves(&snap));
+        assert_eq!(alloc.bytes_total, 0, "v0.8 curves() must allocate 0 B");
+        canvas.render(ui, &vp, ws.doc(), &snap, None, None);
+    });
+
+    let has_color = |c: Color| verts.iter().any(|&(col, _)| col == bits(c));
+    assert!(has_color(theme.key_breakdown), "Breakdown keyframe color");
+    assert!(has_color(theme.key_extreme), "Extreme keyframe color");
+    assert!(has_color(theme.key_jitter), "Jitter keyframe color");
+    assert!(
+        has_color(theme.key_moving_hold),
+        "MovingHold keyframe color"
+    );
+    assert!(has_color(theme.ghost_curve), "Ghost reference curve color");
+    assert!(has_color(theme.razor_line), "Allowed razor guide line");
+    assert!(
+        has_color(theme.quat_seam_warn),
+        "Quat CubicHermite ±q warning"
+    );
+    assert!(has_color(theme.quat_seam_info), "Quat Slerp ±q info");
+    assert!(
+        has_color(theme.subseq_curtain),
+        "SubSequence context curtains"
+    );
+    assert!(has_color(theme.clip_media_wall), "Clip media handle rails");
+    assert!(has_color(theme.retime), "Clip TimeWarp overlay polyline");
+    assert!(
+        has_color(theme.marker_color(3)),
+        "Ruler/Range marker palette color_token"
+    );
+
+    // Blocked razor guide switches to razor_blocked color.
+    snap.interaction.razor_guide.as_mut().unwrap().allowed = false;
+    let blocked_verts = vertices(&mut imgui, |ui, draw| {
+        render_snapshot_to_draw_list(ui, draw, [0.0; 2], &vp, ws.doc(), &snap, &theme);
+    });
+    assert!(
+        blocked_verts
+            .iter()
+            .any(|&(col, _)| col == bits(theme.razor_blocked)),
+        "Blocked razor guide must use razor_blocked color"
+    );
+    let _ = quat_track;
+}
+
+#[test]
+fn viewport_range_bars_drag_double_click_escape_and_normalized_guard() {
+    let (mut ws, _, _, _, _) = authored_keys();
+    ws.set_view_mode(ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    })
+    .unwrap();
+    ws.mutate_viewport(|v| {
+        v.time_min = Tick(10).into();
+        v.time_spanned = 120.0;
+        v.value_min = 0.2;
+        v.value_max = 0.8;
+    })
+    .unwrap();
+    let mut bars = crate::ViewportRangeBars::new();
+    let theme = TimelineTheme::dark_studio();
+    let mut imgui = Headless::new();
+    let mut time_origin = [0.0; 2];
+    let mut val_origin = [0.0; 2];
+    imgui.frame(|ui| {
+        time_origin = ui.cursor_screen_pos();
+        bars.show_time_bar_workspace(ui, "tbar", &mut ws, 400.0, &theme)
+            .unwrap();
+        val_origin = ui.cursor_screen_pos();
+        bars.show_value_bar_workspace(ui, "vbar", &mut ws, 200.0, &theme)
+            .unwrap();
+    });
+
+    // Drag time bar thumb then press Escape to cancel and restore original time window.
+    let orig_min = ws.session().viewport.time_min;
+    let orig_span = ws.session().viewport.time_spanned;
+    let geom = bars
+        .controller()
+        .time_bar_geometry(
+            ws.session(),
+            ws.doc(),
+            dopesheet::RangeBarConfig {
+                track_px: 400.0,
+                min_thumb_px: 18.0,
+                handle_hit_px: 6.0,
+            },
+        )
+        .unwrap();
+    let mid_x = time_origin[0] + geom.thumb_start_px.midpoint(geom.thumb_end_px);
+    let mid_y = time_origin[1] + 7.0;
+    imgui.mouse([mid_x, mid_y]);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        bars.show_time_bar_workspace(ui, "tbar", &mut ws, 400.0, &theme)
+            .unwrap();
+    });
+    assert!(bars.is_dragging());
+    imgui.mouse([mid_x + 60.0, mid_y]);
+    imgui.frame(|ui| {
+        assert!(
+            bars.show_time_bar_workspace(ui, "tbar", &mut ws, 400.0, &theme)
+                .unwrap()
+        );
+    });
+    assert_ne!(ws.session().viewport.time_min, orig_min);
+    imgui.context.io_mut().add_key_event(Key::Escape, true);
+    imgui.frame(|ui| {
+        assert!(
+            bars.show_time_bar_workspace(ui, "tbar", &mut ws, 400.0, &theme)
+                .unwrap()
+        );
+    });
+    imgui.context.io_mut().add_key_event(Key::Escape, false);
+    imgui.button(MouseButton::Left, false);
+    assert!(!bars.is_dragging());
+    assert_eq!(ws.session().viewport.time_min, orig_min);
+    assert!((ws.session().viewport.time_spanned - orig_span).abs() < 1e-6);
+
+    // Value bar becomes non-interactive in YAxisMode::Normalized.
+    assert!(
+        bars.controller()
+            .value_bar_interactive(ws.session(), ws.doc())
+    );
+    ws.set_view_mode(ViewMode::GraphEditor {
+        y_mode: YAxisMode::Normalized,
+    })
+    .unwrap();
+    assert!(
+        !bars
+            .controller()
+            .value_bar_interactive(ws.session(), ws.doc())
+    );
+    let vmin = ws.session().viewport.value_min;
+    imgui.mouse([val_origin[0] + 7.0, val_origin[1] + 40.0]);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        bars.show_time_bar_workspace(ui, "tbar", &mut ws, 400.0, &theme)
+            .unwrap();
+        assert!(
+            !bars
+                .show_value_bar_workspace(ui, "vbar", &mut ws, 200.0, &theme)
+                .unwrap()
+        );
+    });
+    imgui.button(MouseButton::Left, false);
+    assert_eq!(ws.session().viewport.value_min, vmin);
+}
+
+#[test]
+fn outliner_inline_rename_filter_chips_focus_ring_and_curve_pin() {
+    use dopesheet::studio::{FocusOwner, StudioRegion};
+
+    let (mut ws, _group, track, _, _) = authored_keys();
+    ws.doc_mut()
+        .set_track_properties(
+            track,
+            TrackProperties {
+                name: "Arm.RotX".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ws.session_mut().selection.tracks = vec![track];
+
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig::default();
+    let mut imgui = Headless::new();
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+
+    // Tab advances StudioFocusRing across panels cleanly.
+    assert_eq!(widget.focus_ring().active, StudioRegion::TimelineCanvas);
+    imgui.context.io_mut().add_key_event(Key::Tab, true);
+    imgui.frame(|ui| {
+        let out = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        assert_eq!(out.focused_region, StudioRegion::Inspector);
+    });
+    imgui.context.io_mut().add_key_event(Key::Tab, false);
+
+    // F2 begins inline rename, claiming FocusOwner::InlineRename; Enter commits plan_rename_track.
+    assert!(widget.begin_inline_rename(ws.doc(), track));
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        assert_eq!(widget.focus_owner(), FocusOwner::InlineRename);
+    });
+    // Type suffix and press Enter (one event per frame to respect ImGui's input queue).
+    for ch in ['_', '2'] {
+        imgui.context.io_mut().add_input_character(ch);
+        imgui.frame(|ui| {
+            widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        });
+    }
+    imgui.context.io_mut().add_key_event(Key::Enter, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.context.io_mut().add_key_event(Key::Enter, false);
+    assert!(!widget.inline_rename().is_active());
+    assert_ne!(ws.doc().track(track).unwrap().properties().name, "Arm.RotX");
+    assert_eq!(ws.history().undo_len(), 1);
+    ws.undo().unwrap().unwrap();
+    assert_eq!(ws.doc().track(track).unwrap().properties().name, "Arm.RotX");
+
+    // Structured FilterChipState with name_query produces name_match highlight without panicking.
+    let mut chips = dopesheet::studio::FilterChipState {
+        name_query: "Rot".into(),
+        ..Default::default()
+    };
+    chips.toggle_kind(dopesheet::view::TrackKindFilter::CURVE);
+    ws.set_track_filter(chips.to_filter()).unwrap();
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    let row = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == track)
+        .unwrap();
+    assert!(row.name_match.is_some());
+}
+
+#[test]
+fn v08_inspector_compound_single_undo_quat_discrete_and_breadcrumb_sequence() {
+    use dopesheet::curve::QuatInterp;
+    use dopesheet::model::{DiscreteKind, DiscreteTrack, PayloadMeta, PayloadMetaKey, QuatTrack};
+    use dopesheet::{CommitPolicy, SequenceWorkspace};
+
+    let mut doc = TimelineDoc::new(DocId(810));
+    let mut ch_tracks = Vec::new();
+    for v in [0.2, 0.4, 0.6, 1.0] {
+        let mut c = CurveTrack::default();
+        c.insert_key(CurveKey::new(Tick(100), v, KeyTangent::default()))
+            .unwrap();
+        ch_tracks.push(doc.add_track(None, TrackKind::Curve(c)).unwrap());
+    }
+    doc.add_channel_group(ChannelGroup::ColorRgba([
+        ch_tracks[0],
+        ch_tracks[1],
+        ch_tracks[2],
+        ch_tracks[3],
+    ]))
+    .unwrap();
+
+    let mut quat = QuatTrack::default();
+    quat.insert_key(Tick(0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    quat.insert_key(Tick(100), [0.0, 0.0, 0.0, -1.0], QuatInterp::Slerp)
+        .unwrap();
+    let quat_track = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Bool);
+    disc.insert_key(Tick(0), PayloadId(1)).unwrap();
+    let disc_track = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(disc_track, PayloadId(1)),
+        PayloadMeta {
+            label: "ON".into(),
+            color_token: 1,
+        },
+    )
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    ws.session_mut().selection.tracks = vec![ch_tracks[0]];
+
+    // Compound commit via CompoundEditSession produces exactly 1 Undo entry for all 4 channels.
+    let snap = dopesheet::studio::InspectorModel::inspect_compound(
+        ws.doc(),
+        &ws.session().selection,
+        Tick(100),
+    )
+    .unwrap();
+    assert!(snap.is_color_rgba);
+    assert!(
+        TimelineInspector::commit_compound_edit(
+            &mut ws.editor(),
+            &snap,
+            &[1.5, 0.8, 0.1, 0.9],
+            0b1111,
+            "Edit color",
+        )
+        .unwrap()
+    );
+    assert_eq!(ws.history().undo_len(), 1);
+    assert!((ws.doc().curve_track(ch_tracks[0]).unwrap().values()[0] - 1.5).abs() < 1e-9);
+    ws.undo().unwrap().unwrap();
+    assert!((ws.doc().curve_track(ch_tracks[0]).unwrap().values()[0] - 0.2).abs() < 1e-9);
+
+    // Works cleanly under CommitPolicy::External too (stages 1 PendingTransaction, no stale lease).
+    ws.set_commit_policy(CommitPolicy::External);
+    let snap2 = dopesheet::studio::InspectorModel::inspect_compound(
+        ws.doc(),
+        &ws.session().selection,
+        Tick(100),
+    )
+    .unwrap();
+    assert!(
+        !TimelineInspector::commit_compound_edit(
+            &mut ws.editor(),
+            &snap2,
+            &[0.9, 0.3, 0.2, 1.0],
+            0b0111,
+            "Edit color external",
+        )
+        .unwrap()
+    );
+    assert!(ws.pending_transaction().is_some());
+    assert!(ws.doc().active_preview_stamp().is_none());
+    ws.accept_pending().unwrap().unwrap();
+    assert!((ws.doc().curve_track(ch_tracks[0]).unwrap().values()[0] - 0.9).abs() < 1e-9);
+    ws.set_commit_policy(CommitPolicy::Immediate);
+
+    // Inspector renders Compound, Quat, and Discrete sections cleanly in headless ImGui.
+    let mut inspector = TimelineInspector::new();
+    let mut imgui = Headless::new();
+    for tid in [ch_tracks[0], quat_track, disc_track] {
+        ws.session_mut().selection.tracks = vec![tid];
+        imgui.frame(|ui| {
+            let _ = inspector.show(ui, "v08-insp", &mut ws).unwrap();
+        });
+    }
+
+    // SequenceWorkspace + BreadcrumbBar drill-in and pop-out integration.
+    let mut root_doc = TimelineDoc::new(DocId(900));
+    let clip_track = root_doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let sub_clip = root_doc.add_clip(clip_track, clip(0, 500, 0, 777)).unwrap();
+    let mut seq = SequenceWorkspace::with_name(root_doc, "Root", Viewport2D::default()).unwrap();
+    let child_doc = TimelineDoc::new(DocId(901));
+    let child_id = seq
+        .add_document_named(child_doc, "Nested Shot", Viewport2D::default())
+        .unwrap();
+    seq.register_subsequence_binding(PayloadId(777), child_id);
+    let root_pane = seq.active_primary_pane().unwrap();
+    seq.drill_into_clip(root_pane, clip_track, sub_clip)
+        .unwrap();
+    assert_eq!(seq.depth(), 1);
+    assert_eq!(seq.active_doc_id(), child_id);
+
+    let mut widget = TimelineWidget::new();
+    let mut out = crate::TimelineWidgetOutput::default();
+    imgui.frame(|ui| {
+        widget
+            .show_sequence_with_painter_into(
+                ui,
+                "seq",
+                &mut seq,
+                &TimelineWidgetConfig::default(),
+                None,
+                &mut out,
+            )
+            .unwrap();
+    });
+    assert!(widget.focus_ring().has_breadcrumb);
+    assert_eq!(seq.pop_to_depth(0).unwrap(), 1);
+    assert_eq!(seq.active_doc_id(), DocId(900));
+}

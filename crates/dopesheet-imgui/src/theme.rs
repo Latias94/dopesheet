@@ -1,9 +1,9 @@
 use dear_imgui_rs::Color;
 use dopesheet::TrackId;
 use dopesheet::curve::TangentMode;
-use dopesheet::model::ChannelRole;
+use dopesheet::model::{ChannelRole, KeyframeType};
 use dopesheet::studio::{Rgba8, TimelinePalette};
-use dopesheet::view::{TimelineViewSnapshot, VisibleTrackKind, VisibleTrackRow};
+use dopesheet::view::{GraphSeriesKind, TimelineViewSnapshot, VisibleTrackKind, VisibleTrackRow};
 
 /// Colors used by the timeline canvas, track tree, and curve preview.
 ///
@@ -65,6 +65,29 @@ pub struct TimelineTheme {
     pub axis_z: Color,
     pub axis_w: Color,
     pub curve_colors: [Color; 8],
+
+    // v0.8 semantic tokens: keyframe types, infinity/ghosts, NLE razor/media walls,
+    // quaternion graph series, subsequence curtains, search highlights, discrete & marker palettes
+    pub key_breakdown: Color,
+    pub key_extreme: Color,
+    pub key_jitter: Color,
+    pub key_moving_hold: Color,
+    pub extrapolated_dash: Color,
+    pub ghost_curve: Color,
+    pub razor_line: Color,
+    pub razor_blocked: Color,
+    pub quat_x: Color,
+    pub quat_y: Color,
+    pub quat_z: Color,
+    pub quat_w: Color,
+    pub quat_velocity: Color,
+    pub quat_seam_info: Color,
+    pub quat_seam_warn: Color,
+    pub subseq_curtain: Color,
+    pub clip_media_wall: Color,
+    pub search_highlight: Color,
+    pub discrete_palette: [Color; 8],
+    pub marker_palette: [Color; 8],
 }
 
 impl TimelineTheme {
@@ -119,16 +142,28 @@ impl TimelineTheme {
             axis_y: from_rgba8(p.axis_y),
             axis_z: from_rgba8(p.axis_z),
             axis_w: from_rgba8(p.axis_w),
-            curve_colors: [
-                from_rgba8(p.curve_colors[0]),
-                from_rgba8(p.curve_colors[1]),
-                from_rgba8(p.curve_colors[2]),
-                from_rgba8(p.curve_colors[3]),
-                from_rgba8(p.curve_colors[4]),
-                from_rgba8(p.curve_colors[5]),
-                from_rgba8(p.curve_colors[6]),
-                from_rgba8(p.curve_colors[7]),
-            ],
+            curve_colors: map_palette_8(p.curve_colors),
+
+            key_breakdown: from_rgba8(p.key_breakdown),
+            key_extreme: from_rgba8(p.key_extreme),
+            key_jitter: from_rgba8(p.key_jitter),
+            key_moving_hold: from_rgba8(p.key_moving_hold),
+            extrapolated_dash: from_rgba8(p.extrapolated_dash),
+            ghost_curve: from_rgba8(p.ghost_curve),
+            razor_line: from_rgba8(p.razor_line),
+            razor_blocked: from_rgba8(p.razor_blocked),
+            quat_x: from_rgba8(p.quat_x),
+            quat_y: from_rgba8(p.quat_y),
+            quat_z: from_rgba8(p.quat_z),
+            quat_w: from_rgba8(p.quat_w),
+            quat_velocity: from_rgba8(p.quat_velocity),
+            quat_seam_info: from_rgba8(p.quat_seam_info),
+            quat_seam_warn: from_rgba8(p.quat_seam_warn),
+            subseq_curtain: from_rgba8(p.subseq_curtain),
+            clip_media_wall: from_rgba8(p.clip_media_wall),
+            search_highlight: from_rgba8(p.search_highlight),
+            discrete_palette: map_palette_8(p.discrete_palette),
+            marker_palette: map_palette_8(p.marker_palette),
         }
     }
 
@@ -167,6 +202,63 @@ impl TimelineTheme {
             ChannelRole::AxisY | ChannelRole::ColorG => Some(self.axis_y),
             ChannelRole::AxisZ | ChannelRole::ColorB => Some(self.axis_z),
             ChannelRole::AxisW | ChannelRole::ColorA => Some(self.axis_w),
+        }
+    }
+
+    /// Semantic fill override for non-default [`KeyframeType`] classifications.
+    #[inline]
+    pub const fn keyframe_type_color(self, kt: KeyframeType) -> Option<Color> {
+        match kt {
+            KeyframeType::Keyframe => None,
+            KeyframeType::Breakdown => Some(self.key_breakdown),
+            KeyframeType::Extreme => Some(self.key_extreme),
+            KeyframeType::Jitter => Some(self.key_jitter),
+            KeyframeType::MovingHold => Some(self.key_moving_hold),
+        }
+    }
+
+    /// Resolves a discrete payload color token (`0x8000_0000 | RRGGBB` = direct RGB24;
+    /// otherwise deterministic index into [`Self::discrete_palette`]).
+    #[inline]
+    pub const fn discrete_color(self, token: u32) -> Color {
+        if (token & 0x8000_0000) != 0 {
+            return from_rgba8(Rgba8::rgb(token & 0x00FF_FFFF));
+        }
+        self.discrete_palette[(token as usize) % self.discrete_palette.len()]
+    }
+
+    /// Resolves a marker color token (`0` = default [`Self::marker`], `0x8000_0000 | RRGGBB` =
+    /// direct RGB24, `1..=8` = curated [`Self::marker_palette`] cycle).
+    #[inline]
+    pub const fn marker_color(self, token: u32) -> Color {
+        if token == 0 {
+            return self.marker;
+        }
+        if (token & 0x8000_0000) != 0 {
+            return from_rgba8(Rgba8::rgb(token & 0x00FF_FFFF));
+        }
+        self.marker_palette[((token - 1) as usize) % self.marker_palette.len()]
+    }
+
+    /// Resolves a quaternion Graph Editor series color (`0..=3` = X/Y/Z/W, otherwise velocity).
+    #[inline]
+    pub const fn quat_component_color(self, comp: u8) -> Color {
+        match comp {
+            0 => self.quat_x,
+            1 => self.quat_y,
+            2 => self.quat_z,
+            3 => self.quat_w,
+            _ => self.quat_velocity,
+        }
+    }
+
+    /// Resolves the Graph Editor stroke color for a projected [`GraphSeriesKind`].
+    #[inline]
+    pub const fn graph_series_color(self, series: GraphSeriesKind, scalar_accent: Color) -> Color {
+        match series {
+            GraphSeriesKind::ScalarCurve => scalar_accent,
+            GraphSeriesKind::QuatComponent(comp) => self.quat_component_color(comp),
+            GraphSeriesKind::QuatAngularVelocity => self.quat_velocity,
         }
     }
 
@@ -238,6 +330,19 @@ impl From<TimelinePalette> for TimelineTheme {
     fn from(palette: TimelinePalette) -> Self {
         Self::from_palette(palette)
     }
+}
+
+const fn map_palette_8(src: [Rgba8; 8]) -> [Color; 8] {
+    [
+        from_rgba8(src[0]),
+        from_rgba8(src[1]),
+        from_rgba8(src[2]),
+        from_rgba8(src[3]),
+        from_rgba8(src[4]),
+        from_rgba8(src[5]),
+        from_rgba8(src[6]),
+        from_rgba8(src[7]),
+    ]
 }
 
 #[inline]

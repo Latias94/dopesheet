@@ -12,9 +12,12 @@ use dopesheet::interaction::{
 use dopesheet::model::preview::KeyCollisionPolicy;
 use dopesheet::model::{TimelineDoc, TrackKind};
 use dopesheet::studio::{
-    ContextActionPlan, ContextKind, ContextMenuModel, LockedContextTarget, StudioContextAction,
+    ContextExecutionPlan, ContextKind, ContextMenuModel, LockedContextTarget, MenuEntry,
+    StudioContextAction,
 };
-use dopesheet::{DopesheetWorkspace, KeyId, TimelineEditor, TrackId};
+use dopesheet::{ClipId, DopesheetWorkspace, KeyId, TimelineEditor, TrackId};
+
+use crate::viewport_bars::with_session_and_doc;
 
 pub(crate) const INTERPOLATIONS: [(&str, Interpolation); 9] = [
     ("Constant", Interpolation::Constant),
@@ -38,14 +41,6 @@ pub(crate) const TANGENT_MODES: [(&str, TangentMode); 5] = [
     ("Vector", TangentMode::Vector),
     ("Aligned", TangentMode::Aligned),
     ("Free", TangentMode::Free),
-];
-
-const EXTRAPOLATIONS: [(&str, Extrapolation); 5] = [
-    ("Hold", Extrapolation::Hold),
-    ("Linear", Extrapolation::Linear),
-    ("Cycle", Extrapolation::Cycle),
-    ("Cycle with Offset", Extrapolation::CycleWithOffset),
-    ("Ping-Pong", Extrapolation::PingPong),
 ];
 
 /// Action on the item hit when the menu opened. Key actions use the captured key selection if
@@ -78,6 +73,14 @@ pub enum ContextMenuAction {
     ResetClipFades,
     /// Splits the locked clip at the right-clicked tick.
     SplitClipAtHit,
+}
+
+/// Side effects produced when a context menu item is activated inside [`TimelineWidget`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PopupOutcome {
+    pub changed: bool,
+    pub begin_rename: Option<TrackId>,
+    pub drill_into_clip: Option<ClipId>,
 }
 
 /// Per-widget context menu target backed by [`dopesheet::studio::ContextMenuModel`].
@@ -114,8 +117,23 @@ impl ContextMenuState {
         self.model.locked().map(|locked| locked.kind)
     }
 
+    /// Builds the declarative [`MenuEntry`] tree from [`ContextMenuModel::build_menu_entries`].
+    pub fn build_entries(&self, doc: &TimelineDoc, session: &TimelineSession) -> Vec<MenuEntry> {
+        let kind = self.kind().unwrap_or(ContextKind::Empty);
+        self.model.build_menu_entries(doc, session, kind)
+    }
+
     pub(crate) fn close(&mut self) {
         self.model.clear();
+    }
+
+    /// Executes any v0.8 [`StudioContextAction`] through [`ContextMenuModel::execute_action`].
+    pub fn execute_studio_action(
+        &mut self,
+        ws: &mut DopesheetWorkspace,
+        action: StudioContextAction,
+    ) -> Result<ContextExecutionPlan> {
+        self.execute_studio_action_in_view(&mut ws.editor(), action)
     }
 
     /// Validates the captured target and dispatches under the workspace commit policy.
@@ -126,6 +144,43 @@ impl ContextMenuState {
         action: ContextMenuAction,
     ) -> Result<bool> {
         self.dispatch_to_view(&mut ws.editor(), action)
+    }
+
+    fn execute_studio_action_in_view(
+        &mut self,
+        view: &mut TimelineEditor<'_>,
+        action: StudioContextAction,
+    ) -> Result<ContextExecutionPlan> {
+        let clipboard = view.clipboard().cloned();
+        let plan = with_session_and_doc(view, |session, doc| {
+            self.model
+                .execute_action(doc, session, clipboard.as_ref(), action)
+        })?;
+        match plan {
+            ContextExecutionPlan::NoChange => Ok(ContextExecutionPlan::NoChange),
+            ContextExecutionPlan::SessionOnly => {
+                view.sync_links()?;
+                Ok(ContextExecutionPlan::SessionOnly)
+            }
+            ContextExecutionPlan::Copied(clip) => {
+                view.set_clipboard(Some(clip.clone()));
+                Ok(ContextExecutionPlan::Copied(clip))
+            }
+            ContextExecutionPlan::Edit { delta, label } => {
+                let applied = view.apply_edit(&delta, label)?.is_some();
+                if applied {
+                    Ok(ContextExecutionPlan::Edit { delta, label })
+                } else {
+                    Ok(ContextExecutionPlan::NoChange)
+                }
+            }
+            ContextExecutionPlan::BeginRename(track) => {
+                Ok(ContextExecutionPlan::BeginRename(track))
+            }
+            ContextExecutionPlan::DrillIntoClip(clip) => {
+                Ok(ContextExecutionPlan::DrillIntoClip(clip))
+            }
+        }
     }
 
     fn dispatch_to_view(
@@ -228,19 +283,11 @@ impl ContextMenuState {
         };
 
         if let Some(studio_action) = studio_action {
-            let plan = self
-                .model
-                .plan_action(doc, view.clipboard(), studio_action)?;
-            return match plan {
-                ContextActionPlan::NoChange => Ok(false),
-                ContextActionPlan::Copied(clipboard) => {
-                    view.set_clipboard(Some(clipboard));
-                    Ok(false)
-                }
-                ContextActionPlan::Edit { delta, label } => {
-                    Ok(view.apply_edit(&delta, label)?.is_some())
-                }
-            };
+            let plan = self.execute_studio_action_in_view(view, studio_action)?;
+            return Ok(matches!(
+                plan,
+                ContextExecutionPlan::SessionOnly | ContextExecutionPlan::Edit { .. }
+            ));
         }
 
         let (outcome, label) = match action {
@@ -284,41 +331,82 @@ impl ContextMenuState {
         Ok(view.apply_outcome(outcome, label)?.is_some())
     }
 
-    pub(crate) fn show_popup(&mut self, ui: &Ui, view: &mut TimelineEditor<'_>) -> Result<bool> {
+    /// Renders the declarative [`dopesheet::studio::ContextMenuModel::build_menu_entries`] tree
+    /// and executes the chosen item through [`ContextMenuModel::execute_action`].
+    pub(crate) fn show_popup(
+        &mut self,
+        ui: &Ui,
+        view: &mut TimelineEditor<'_>,
+    ) -> Result<PopupOutcome> {
         let Some(_popup) = ui.begin_popup("##timeline-context") else {
             self.model.clear();
-            return Ok(false);
+            return Ok(PopupOutcome::default());
         };
         let Some(locked) = self.model.locked() else {
             ui.close_current_popup();
-            return Ok(false);
+            return Ok(PopupOutcome::default());
         };
         let doc = view.doc();
-        let entry = match validate_locked(locked, doc) {
-            Ok(entry) => entry,
-            Err(error) => {
-                ui.text_disabled(error.to_string());
-                return Ok(false);
-            }
+        if let Err(error) = doc.validate_stamp(locked.stamp) {
+            ui.text_disabled(error.to_string());
+            return Ok(PopupOutcome::default());
+        }
+        let entries = self
+            .model
+            .build_menu_entries(doc, view.session(), locked.kind);
+        let Some(chosen) = render_menu_entries(ui, &entries) else {
+            return Ok(PopupOutcome::default());
         };
-        let can_paste = view
-            .clipboard()
-            .is_some_and(|clipboard| paste_mapping(locked, doc, clipboard).is_ok());
-        let scalar_keys = !locked.target_keys.is_empty()
-            && locked
-                .target_keys
-                .iter()
-                .all(|&(track, _)| doc.curve_track(track).is_ok());
-        let action = menu(
-            ui,
-            locked,
-            entry.kind(),
-            can_paste,
-            scalar_keys,
-            view.edit_capabilities(),
-        );
-        action.map_or(Ok(false), |action| self.dispatch_to_view(view, action))
+        match self.execute_studio_action_in_view(view, chosen)? {
+            ContextExecutionPlan::NoChange | ContextExecutionPlan::Copied(_) => {
+                Ok(PopupOutcome::default())
+            }
+            ContextExecutionPlan::SessionOnly | ContextExecutionPlan::Edit { .. } => {
+                Ok(PopupOutcome {
+                    changed: true,
+                    ..PopupOutcome::default()
+                })
+            }
+            ContextExecutionPlan::BeginRename(track) => Ok(PopupOutcome {
+                changed: false,
+                begin_rename: Some(track),
+                drill_into_clip: None,
+            }),
+            ContextExecutionPlan::DrillIntoClip(clip) => Ok(PopupOutcome {
+                changed: false,
+                begin_rename: None,
+                drill_into_clip: Some(clip),
+            }),
+        }
     }
+}
+
+fn render_menu_entries(ui: &Ui, entries: &[MenuEntry]) -> Option<StudioContextAction> {
+    let mut chosen = None;
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => ui.separator(),
+            MenuEntry::Action {
+                action,
+                label,
+                shortcut,
+                enabled,
+                checked,
+            } => {
+                if ui.menu_item_enabled_selected(label, *shortcut, *checked, *enabled) {
+                    chosen = Some(*action);
+                }
+            }
+            MenuEntry::Submenu { label, entries } => {
+                if let Some(_menu) = ui.begin_menu(label)
+                    && let Some(sub_chosen) = render_menu_entries(ui, entries)
+                {
+                    chosen = Some(sub_chosen);
+                }
+            }
+        }
+    }
+    chosen
 }
 
 fn validate_locked<'a>(
@@ -477,148 +565,4 @@ fn select(selection: &mut SelectionSet, locked: &LockedContextTarget) -> bool {
         }
         ContextKind::Empty => false,
     }
-}
-
-fn menu(
-    ui: &Ui,
-    locked: &LockedContextTarget,
-    kind: &TrackKind,
-    can_paste: bool,
-    scalar_keys: bool,
-    caps: Caps,
-) -> Option<ContextMenuAction> {
-    use ContextMenuAction as Action;
-
-    let select_label = match locked.kind {
-        ContextKind::Key | ContextKind::TangentHandle => "Select Key",
-        ContextKind::Clip | ContextKind::ClipFade => "Select Clip",
-        ContextKind::Marker => "Select Marker",
-        ContextKind::TrackRow
-        | ContextKind::CurveSegment
-        | ContextKind::SummaryKey
-        | ContextKind::Empty => "Select Track",
-    };
-    if caps.contains(Caps::SELECTION) && ui.menu_item(select_label) {
-        return Some(Action::Select);
-    }
-    if matches!(locked.kind, ContextKind::Clip | ContextKind::ClipFade) {
-        if caps.contains(Caps::CLIP_EDIT) {
-            ui.separator();
-            if ui.menu_item("Split Clip at Hit") {
-                return Some(Action::SplitClipAtHit);
-            }
-            if ui.menu_item("Reset Clip Fades") {
-                return Some(Action::ResetClipFades);
-            }
-            if ui.menu_item("Delete Clip") {
-                return Some(Action::Delete);
-            }
-        }
-        return None;
-    }
-    if locked.kind == ContextKind::Marker {
-        if caps.contains(Caps::MARKER_EDIT) {
-            ui.separator();
-            if ui.menu_item("Delete Marker") {
-                return Some(Action::Delete);
-            }
-        }
-        return None;
-    }
-    if scalar_keys && caps.contains(Caps::TANGENT_EDIT) {
-        ui.separator();
-        if let Some(_menu) = ui.begin_menu("Key Interpolation") {
-            for (label, interp) in INTERPOLATIONS {
-                if ui.menu_item(label) {
-                    return Some(Action::Interpolation(interp));
-                }
-            }
-        }
-        if let Some(_menu) = ui.begin_menu("Tangent Mode") {
-            for (label, mode) in TANGENT_MODES {
-                if ui.menu_item(label) {
-                    return Some(Action::TangentMode(mode));
-                }
-            }
-        }
-    }
-    if !caps.contains(Caps::KEY_EDIT) {
-        return (caps.contains(Caps::CLIPBOARD)
-            && !locked.target_keys.is_empty()
-            && ui.menu_item("Copy"))
-        .then_some(Action::Copy);
-    }
-    if let TrackKind::Curve(curve) = kind
-        && let Some(_menu) = ui.begin_menu("Track Extrapolation")
-    {
-        for (label, current, action) in [
-            (
-                "Before First Key",
-                curve.pre_extrapolation,
-                Action::PreExtrapolation as fn(_) -> _,
-            ),
-            (
-                "After Last Key",
-                curve.post_extrapolation,
-                Action::PostExtrapolation,
-            ),
-        ] {
-            if let Some(_menu) = ui.begin_menu(label) {
-                for (label, mode) in EXTRAPOLATIONS {
-                    if ui.menu_item_enabled_selected_no_shortcut(label, mode == current, true) {
-                        return Some(action(mode));
-                    }
-                }
-            }
-        }
-    }
-    if !matches!(
-        kind,
-        TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
-    ) {
-        return None;
-    }
-    ui.separator();
-    let has_keys = !locked.target_keys.is_empty();
-    for (label, enabled, action) in [
-        (
-            "Copy",
-            has_keys && caps.contains(Caps::CLIPBOARD),
-            Action::Copy,
-        ),
-        (
-            "Paste at hit",
-            can_paste && caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT),
-            Action::PasteAtHit,
-        ),
-        ("Duplicate", has_keys, Action::Duplicate),
-        ("Mirror Time", has_keys, Action::MirrorTime),
-        ("Mirror Value", scalar_keys, Action::MirrorValue),
-        ("Quantize (Frames)", has_keys, Action::QuantizeFrames),
-    ] {
-        if ui.menu_item_enabled_selected_no_shortcut(label, false, enabled) {
-            return Some(action);
-        }
-    }
-    if matches!(kind, TrackKind::Curve(_)) {
-        ui.separator();
-        for (label, action) in [
-            ("Breakdown Tween (0.5)", Action::BreakdownTween),
-            ("Simplify", Action::Simplify),
-            ("Smooth", Action::Smooth),
-            ("Bake", Action::Bake),
-            ("Clean Redundant Keys", Action::CleanRedundantKeys),
-        ] {
-            if ui.menu_item(label) {
-                return Some(action);
-            }
-        }
-    }
-    if has_keys {
-        ui.separator();
-        if ui.menu_item("Delete Key") {
-            return Some(Action::Delete);
-        }
-    }
-    None
 }

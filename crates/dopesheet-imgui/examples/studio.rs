@@ -1,4 +1,4 @@
-//! Flagship Dopesheet Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
+//! Flagship Dopesheet v0.8 Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
 //!
 //! Run interactively:
 //! `cargo run -p dopesheet-imgui --example studio`
@@ -20,22 +20,25 @@ use dear_imgui_rs::{
 };
 use dear_imgui_wgpu::{FramebufferExtent, GammaMode, WgpuInitInfo, WgpuRenderer};
 use dopesheet::curve::{
-    CurveSmoothMode, EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode,
+    AngleUnit, CurveSmoothMode, EasingDir, EasingKind, EasingSpec, EulerOrder, Extrapolation,
+    Interpolation, KeyTangent, QuatInterp, TangentFlags, TangentMode,
 };
 use dopesheet::model::{
-    Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey, CurveTrack, Marker,
-    MarkerTrack, TimelineDoc, TrackKind, TrackProperties, TransitionCurve, UnitTag,
+    ChannelGroup, Clip, ClipLoopMode, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CurveKey,
+    CurveTrack, DiscreteKind, DiscreteTrack, KeyframeType, Marker, MarkerTrack, PayloadMeta,
+    PayloadMetaKey, QuatTrack, TimelineDoc, TrackFlags, TrackKind, TrackProperties,
+    TransitionCurve, UnitTag,
 };
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::time::{
     FLICKS_PER_SECOND, FrameRate, SmallGrouping, TempoCurve, TempoMap, TempoPoint, Tick, TickRange,
     TickReal, TimeSigChange, TimeSigMap, Timebase,
 };
-
 use dopesheet::view::{
-    DenseCurveOutput, ViewMode, Viewport2D, VisibleClip, VisibleClipMediaSegment, YAxisMode,
+    DenseCurveOutput, ExtrapolationVisibility, ViewMode, Viewport2D, VisibleClip,
+    VisibleClipMediaSegment, YAxisMode,
 };
-use dopesheet::{DocId, MultiViewHost, PayloadId, SessionId};
+use dopesheet::{DocId, MultiViewHost, PayloadId, ScalarCurveRef, SequenceWorkspace};
 use dopesheet_imgui::{
     ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, PlaybackDrive,
     TimelineHistoryPanel, TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
@@ -121,7 +124,7 @@ fn parse_args() -> CliOptions {
 fn payload_label(payload: PayloadId) -> Option<&'static str> {
     match payload.0 {
         101 => Some("Shot 01 - Establishing"),
-        102 => Some("Shot 02 - Hero Action"),
+        102 => Some("Shot 02 - Hero SubSeq"),
         103 => Some("Shot 03 - Ping-Pong"),
         201 => Some("Intro"),
         202 => Some("Tempo Ramp"),
@@ -175,8 +178,8 @@ impl ClipContentPainter for Waveform {
 }
 
 struct StudioState {
-    host: MultiViewHost,
-    pane: SessionId,
+    sequence: SequenceWorkspace,
+    subseq_clip: (dopesheet::TrackId, dopesheet::ClipId),
     timeline: TimelineWidget,
     output: TimelineWidgetOutput,
     inspector: TimelineInspector,
@@ -233,7 +236,7 @@ impl StudioState {
         let sec = |s: f64| Tick((s * FLICKS_PER_SECOND as f64).round() as i64);
         let sf = FLICKS_PER_SECOND as f64;
 
-        // 1. Hero Rig group with 3 distinct interpolation / unit channels.
+        // 1. Hero Rig group showcasing KeyframeTypes, Weighted tangents, Extrapolation, Euler, Quat.
         let hero = doc.add_track(None, TrackKind::Group).expect("group");
         doc.set_track_properties(
             hero,
@@ -245,14 +248,58 @@ impl StudioState {
         .unwrap();
 
         let mut pos_x = CurveTrack::default();
-        for (t, v, in_dt, in_dv, out_dt, out_dv) in [
-            (0.0, -1.2, -0.3 * sf, 0.0, 0.65 * sf, 1.4),
-            (2.2, 2.4, -0.55 * sf, 0.1, 0.55 * sf, -0.2),
-            (4.8, -0.6, -0.5 * sf, -0.5, 0.6 * sf, 0.9),
-            (7.5, 1.8, -0.55 * sf, 0.35, 0.45 * sf, 0.0),
-            (9.6, 0.4, -0.4 * sf, 0.0, 0.3 * sf, 0.0),
-        ] {
-            pos_x
+        pos_x.pre_extrapolation = Extrapolation::Linear;
+        pos_x.post_extrapolation = Extrapolation::Cycle;
+        let key_specs = [
+            (
+                0.8,
+                -1.2,
+                -0.3 * sf,
+                0.0,
+                0.65 * sf,
+                1.4,
+                KeyframeType::Keyframe,
+            ),
+            (
+                2.4,
+                2.4,
+                -0.55 * sf,
+                0.1,
+                0.55 * sf,
+                -0.2,
+                KeyframeType::Extreme,
+            ),
+            (
+                4.4,
+                -0.6,
+                -0.5 * sf,
+                -0.5,
+                0.6 * sf,
+                0.9,
+                KeyframeType::Breakdown,
+            ),
+            (
+                6.4,
+                1.8,
+                -0.55 * sf,
+                0.35,
+                0.45 * sf,
+                0.0,
+                KeyframeType::Jitter,
+            ),
+            (
+                7.8,
+                0.4,
+                -0.4 * sf,
+                0.0,
+                0.3 * sf,
+                0.0,
+                KeyframeType::MovingHold,
+            ),
+        ];
+        let mut pos_key_ids = Vec::new();
+        for (t, v, in_dt, in_dv, out_dt, out_dv, kt) in key_specs {
+            let kid = pos_x
                 .insert_key(CurveKey::new(
                     sec(t),
                     v,
@@ -263,10 +310,12 @@ impl StudioState {
                         in_dv,
                         out_dt,
                         out_dv,
-                        flags: dopesheet::TangentFlags::empty(),
+                        flags: TangentFlags::WEIGHTED,
                     },
                 ))
                 .unwrap();
+            pos_x.set_key_type(kid, kt).unwrap();
+            pos_key_ids.push(kid);
         }
         let pos_track = doc.add_track(Some(hero), TrackKind::Curve(pos_x)).unwrap();
         doc.set_track_properties(
@@ -279,64 +328,173 @@ impl StudioState {
         )
         .unwrap();
 
-        let mut rot_z = CurveTrack::default();
-        rot_z
-            .insert_key(CurveKey::new(
-                sec(0.5),
-                -35.0,
-                KeyTangent {
-                    interpolation: Interpolation::Easing(EasingSpec {
-                        kind: EasingKind::Back,
-                        dir: EasingDir::Out,
-                    }),
-                    ..KeyTangent::default()
+        // Euler XYZ group with an intentional 360-degree wrap for Euler Filter demo.
+        let mut euler_ids = Vec::new();
+        for (name, vals) in [
+            ("Euler.X", [(0.5, -20.0), (3.5, 35.0), (7.0, 395.0)]),
+            ("Euler.Y", [(0.5, 10.0), (3.5, 70.0), (7.0, 45.0)]),
+            ("Euler.Z", [(0.5, -35.0), (3.5, 65.0), (7.0, 20.0)]),
+        ] {
+            let mut tr = CurveTrack::default();
+            for (t, v) in vals {
+                tr.insert_key(CurveKey::new(
+                    sec(t),
+                    v,
+                    KeyTangent {
+                        interpolation: Interpolation::CubicBezier,
+                        tangent_mode: TangentMode::AutoClamped,
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+            }
+            let tid = doc.add_track(Some(hero), TrackKind::Curve(tr)).unwrap();
+            doc.set_track_properties(
+                tid,
+                TrackProperties {
+                    name: name.into(),
+                    unit: UnitTag::Degrees,
+                    ..TrackProperties::default()
                 },
-            ))
+            )
             .unwrap();
-        rot_z
-            .insert_key(CurveKey::new(
-                sec(3.0),
-                65.0,
-                KeyTangent {
-                    interpolation: Interpolation::Constant,
-                    ..KeyTangent::default()
-                },
-            ))
+            euler_ids.push(tid);
+        }
+        doc.add_channel_group(ChannelGroup::Euler {
+            tracks: [euler_ids[0], euler_ids[1], euler_ids[2]],
+            order: EulerOrder::Xyz,
+            unit: AngleUnit::Degrees,
+        })
+        .unwrap();
+
+        // Quaternion rotation track with a ±q double-cover flip seam.
+        let mut quat = QuatTrack::default();
+        quat.insert_key(sec(0.5), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
             .unwrap();
-        rot_z
-            .insert_key(CurveKey::new(
-                sec(5.4),
-                15.0,
-                KeyTangent {
-                    interpolation: Interpolation::Easing(EasingSpec {
-                        kind: EasingKind::Elastic,
-                        dir: EasingDir::Out,
-                    }),
-                    ..KeyTangent::default()
-                },
-            ))
+        quat.insert_key(
+            sec(3.2),
+            [
+                0.0,
+                core::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                core::f64::consts::FRAC_1_SQRT_2,
+            ],
+            QuatInterp::CubicHermite,
+        )
+        .unwrap();
+        // Deliberate negated hemisphere to show ±q warning badge and Fixup button.
+        quat.insert_key(sec(6.2), [0.0, -0.3827, 0.0, -0.9239], QuatInterp::Slerp)
             .unwrap();
-        rot_z
-            .insert_key(CurveKey::new(
-                sec(8.6),
-                45.0,
-                KeyTangent {
-                    interpolation: Interpolation::Linear,
-                    ..KeyTangent::default()
-                },
-            ))
+        quat.insert_key(sec(9.0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
             .unwrap();
-        let rot_track = doc.add_track(Some(hero), TrackKind::Curve(rot_z)).unwrap();
+        let quat_track = doc.add_track(Some(hero), TrackKind::Quat(quat)).unwrap();
         doc.set_track_properties(
-            rot_track,
+            quat_track,
             TrackProperties {
-                name: "Rot.Z".into(),
-                unit: UnitTag::Degrees,
+                name: "Head.Quat".into(),
                 ..TrackProperties::default()
             },
         )
         .unwrap();
 
+        // 2. HDR ColorRgba group projecting a live gradient ramp strip on the parent group row.
+        let color_grp = doc.add_track(None, TrackKind::Group).unwrap();
+        doc.set_track_properties(
+            color_grp,
+            TrackProperties {
+                name: "Hero.Emissive".into(),
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+        let mut rgba_ids = Vec::new();
+        for (name, keys) in [
+            (
+                "Color.R",
+                [(0.2, 0.15), (3.8, 1.65), (7.5, 0.25), (9.6, 0.95)],
+            ),
+            (
+                "Color.G",
+                [(0.2, 0.45), (3.8, 0.72), (7.5, 0.85), (9.6, 0.35)],
+            ),
+            (
+                "Color.B",
+                [(0.2, 0.95), (3.8, 0.22), (7.5, 0.92), (9.6, 0.55)],
+            ),
+            (
+                "Color.A",
+                [(0.2, 1.00), (3.8, 1.00), (7.5, 0.90), (9.6, 1.00)],
+            ),
+        ] {
+            let mut ch = CurveTrack::default();
+            for (t, v) in keys {
+                ch.insert_key(CurveKey::new(
+                    sec(t),
+                    v,
+                    KeyTangent {
+                        interpolation: Interpolation::Linear,
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+            }
+            let tid = doc
+                .add_track(Some(color_grp), TrackKind::Curve(ch))
+                .unwrap();
+            doc.set_track_properties(
+                tid,
+                TrackProperties {
+                    name: name.into(),
+                    unit: UnitTag::Normalized01,
+                    ..TrackProperties::default()
+                },
+            )
+            .unwrap();
+            rgba_ids.push(tid);
+        }
+        doc.add_channel_group(ChannelGroup::ColorRgba([
+            rgba_ids[0],
+            rgba_ids[1],
+            rgba_ids[2],
+            rgba_ids[3],
+        ]))
+        .unwrap();
+
+        // 3. Discrete Enum & Bool state tracks with PayloadMetaTable labels & colors.
+        let mut state_disc = DiscreteTrack::default();
+        state_disc.set_kind(DiscreteKind::Enum);
+        state_disc.insert_key(sec(0.2), PayloadId(1)).unwrap();
+        state_disc.insert_key(sec(2.4), PayloadId(2)).unwrap();
+        state_disc.insert_key(sec(5.0), PayloadId(3)).unwrap();
+        state_disc.insert_key(sec(7.4), PayloadId(4)).unwrap();
+        let state_track = doc
+            .add_track(None, TrackKind::Discrete(state_disc))
+            .unwrap();
+        doc.set_track_properties(
+            state_track,
+            TrackProperties {
+                name: "Character.State".into(),
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+        for (pid, label, col) in [
+            (1, "Idle", 0),
+            (2, "Sprint", 1),
+            (3, "Dash", 2),
+            (4, "Impact", 4),
+        ] {
+            doc.upsert_payload_meta(
+                PayloadMetaKey::Track(state_track, PayloadId(pid)),
+                PayloadMeta {
+                    label: label.into(),
+                    color_token: col,
+                },
+            )
+            .unwrap();
+        }
+
+        // 4. Camera FOV smooth ContinuousAccel curve.
         let mut fov = CurveTrack::default();
         fov.smooth_mode = CurveSmoothMode::ContinuousAccel;
         for (t, v, in_dt, out_dt) in [
@@ -355,7 +513,7 @@ impl StudioState {
                     in_dv: 0.0,
                     out_dt,
                     out_dv: 0.0,
-                    flags: dopesheet::TangentFlags::empty(),
+                    flags: TangentFlags::empty(),
                 },
             ))
             .unwrap();
@@ -371,7 +529,7 @@ impl StudioState {
         )
         .unwrap();
 
-        // 2. Dense 100,000-key mocap curve demonstrating smooth M4 octave envelopes.
+        // 5. Dense 100,000-key mocap curve demonstrating smooth M4 octave envelopes.
         let mocap_key_count = 100_000_usize;
         let mut mocap = CurveTrack::default();
         let step = (10 * FLICKS_PER_SECOND) / mocap_key_count as i64;
@@ -409,7 +567,36 @@ impl StudioState {
         )
         .unwrap();
 
-        // 3. NLE ClipTrack with crossfade + warped clip.
+        // 6. NLE ClipTrack with crossfade, TimeWarp curve overlay, and SubSequence clip.
+        let mut warp_curve = CurveTrack::default();
+        warp_curve
+            .insert_key(CurveKey::new(Tick::ZERO, 0.0, KeyTangent::default()))
+            .unwrap();
+        warp_curve
+            .insert_key(CurveKey::new(
+                sec(1.4),
+                2.0 * sf,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    tangent_mode: TangentMode::AutoClamped,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        warp_curve
+            .insert_key(CurveKey::new(sec(2.8), 2.8 * sf, KeyTangent::default()))
+            .unwrap();
+        let warp_track = doc.add_track(None, TrackKind::Curve(warp_curve)).unwrap();
+        doc.set_track_properties(
+            warp_track,
+            TrackProperties {
+                name: "Shot03.TimeWarp".into(),
+                flags: TrackFlags::HIDDEN,
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+
         let clip_track = doc
             .add_track(
                 None,
@@ -458,12 +645,12 @@ impl StudioState {
             PayloadId(103),
         )
         .unwrap();
-        c3.time_warp = ClipTimeWarp::Linear(1.5);
-        c3.available_range = Some(TickRange::try_new(Tick::ZERO, sec(1.45)).unwrap());
+        c3.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp_track));
+        c3.available_range = Some(TickRange::try_new(Tick::ZERO, sec(2.8)).unwrap());
         c3.loop_mode = ClipLoopMode::PingPong;
         let loop_clip = doc.add_clip(clip_track, c3).unwrap();
 
-        // 4. Story Cues MarkerTrack.
+        // 7. Ruler-Pinned Story Cues MarkerTrack with curated color_tokens.
         let marker_track = doc
             .add_track(None, TrackKind::Marker(MarkerTrack::default()))
             .unwrap();
@@ -471,15 +658,16 @@ impl StudioState {
             marker_track,
             TrackProperties {
                 name: "Story Cues".into(),
+                flags: TrackFlags::RULER_PINNED,
                 ..TrackProperties::default()
             },
         )
         .unwrap();
         for (start, dur, pid, label, color) in [
-            (0.2, 1.4, 201, "Intro", 0x006B_D7B5),
-            (2.8, 0.0, 202, "Tempo Ramp", 0x00FF_9E3D),
-            (4.8, 1.8, 203, "Impact Peak", 0x00DE_9CF1),
-            (8.6, 0.0, 204, "Outro", 0x007A_AFFF),
+            (0.2, 1.8, 201, "Intro", 3),
+            (2.8, 1.4, 202, "Tempo Ramp", 4),
+            (4.8, 2.0, 203, "Impact Peak", 1),
+            (8.2, 1.2, 204, "Outro", 2),
         ] {
             let mut m = Marker::new(
                 TickRange::try_new(sec(start), sec(dur)).unwrap(),
@@ -490,7 +678,7 @@ impl StudioState {
             doc.add_marker(marker_track, m).unwrap();
         }
 
-        let selected_key = doc.curve_track(pos_track).unwrap().dense_to_key()[1];
+        let selected_key = pos_key_ids[1];
         let mut viewport = Viewport2D {
             time_min: TickReal::ZERO,
             time_spanned: 10.0 * sf,
@@ -500,27 +688,30 @@ impl StudioState {
             mode,
             ruler_mode: ruler,
             dense_curve_output: DenseCurveOutput::Both,
+            extrapolation_visibility: ExtrapolationVisibility::NonHoldOnly,
             ..Viewport2D::default()
         };
-        viewport.layout.row_height_px = 33.0;
+        viewport.layout.row_height_px = 31.0;
+        viewport.layout.ruler_height_px = 42.0;
+
         let mut host = MultiViewHost::from_doc(doc).unwrap();
         let pane = host.create_pane(viewport).unwrap();
-        let mut editor = host.editor(pane).unwrap();
-        editor.seek(TickReal::from_tick(sec(3.4)));
-        editor.set_loop_range(Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()));
+        {
+            let mut editor = host.editor(pane).unwrap();
+            editor.seek(TickReal::from_tick(sec(3.4)));
+            editor.set_loop_range(Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()));
+            let _ = editor.capture_ghost_curves(&[pos_track]);
+        }
         let session = host.pane_mut(pane).unwrap().session_mut();
+        session.ghost_curves_visible = true;
+        session.show_clip_warp_overlay = true;
         session.selection.keys.push((pos_track, selected_key));
         session.selection.tracks.push(pos_track);
         session.selection.clips.push(loop_clip);
         session.retime_cage_enabled = false;
-        let index = host
-            .doc()
-            .root_tracks()
-            .iter()
-            .filter(|&&id| id != marker_track)
-            .position(|&id| id == clip_track)
-            .unwrap();
-        host.move_track(marker_track, None, index).unwrap();
+        // Collapse the RGBA child channels so the gradient ramp strip shines cleanly on Hero.Emissive.
+        session.collapsed_tracks.push(color_grp);
+
         let mut clip = host.doc().clip(loop_clip).unwrap().clone();
         clip.set_legacy_fades(sec(0.12), sec(0.20)).unwrap();
         host.apply_outcome(
@@ -529,17 +720,65 @@ impl StudioState {
         )
         .unwrap();
 
+        // Build a nested child sub-sequence bound to Shot 02 (PayloadId(102)).
+        let mut child_doc = TimelineDoc::new(DocId(10));
+        let mut child_curve = CurveTrack::default();
+        for (t, v) in [(0.0, 0.0), (1.2, 1.5), (2.4, -0.4), (3.6, 0.8)] {
+            child_curve
+                .insert_key(CurveKey::new(
+                    sec(t),
+                    v,
+                    KeyTangent {
+                        interpolation: Interpolation::Easing(EasingSpec {
+                            kind: EasingKind::Back,
+                            dir: EasingDir::Out,
+                        }),
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+        }
+        let child_tid = child_doc
+            .add_track(None, TrackKind::Curve(child_curve))
+            .unwrap();
+        child_doc
+            .set_track_properties(
+                child_tid,
+                TrackProperties {
+                    name: "SubSeq.HeroLift".into(),
+                    unit: UnitTag::Meters,
+                    ..TrackProperties::default()
+                },
+            )
+            .unwrap();
+
+        let mut sequence = SequenceWorkspace::from_root_host(host, "Main Cut").unwrap();
+        let child_vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 4.0 * sf,
+            value_min: -1.0,
+            value_max: 2.0,
+            mode,
+            ruler_mode: ruler,
+            ..Viewport2D::default()
+        };
+        let child_id = sequence
+            .add_document_named(child_doc, "Shot 02 - Hero SubSeq", child_vp)
+            .unwrap();
+        sequence.register_subsequence_binding(PayloadId(102), child_id);
+
         let config = TimelineWidgetConfig {
             theme: TimelineTheme::dark_studio(),
             track_header_width: 245.0,
             playback_drive: PlaybackDrive::Host,
             loop_range: Some(TickRange::try_new(sec(1.0), sec(7.0)).unwrap()),
             payload_label: Some(payload_label),
+            show_range_bars: true,
         };
 
         Self {
-            host,
-            pane,
+            sequence,
+            subseq_clip: (clip_track, c2),
             timeline: TimelineWidget::new(),
             output: TimelineWidgetOutput::default(),
             inspector: TimelineInspector::new(),
@@ -561,7 +800,8 @@ impl StudioState {
     fn draw_ui(&mut self, ui: &Ui) {
         let mut intervals = Vec::new();
         if let Err(error) = self
-            .host
+            .sequence
+            .active_host_mut()
             .advance_frame_into(f64::from(ui.io().delta_time()), &mut intervals)
         {
             self.status = Some(error.to_string());
@@ -582,17 +822,16 @@ impl StudioState {
             )
             .build(|| {
                 let avail = ui.content_region_avail();
-                let inspector_w = 276.0_f32.min(avail[0] * 0.30).max(200.0);
+                let inspector_w = 290.0_f32.min(avail[0] * 0.30).max(210.0);
                 let timeline_w = (avail[0] - inspector_w - 10.0).max(320.0);
 
                 ui.child_window("##TimelinePane")
                     .size([timeline_w, avail[1]])
                     .build(|| {
-                        let result = self.timeline.show_pane_with_painter_into(
+                        let result = self.timeline.show_sequence_with_painter_into(
                             ui,
                             "main_timeline",
-                            &mut self.host,
-                            self.pane,
+                            &mut self.sequence,
                             &self.config,
                             Some(&mut self.waveform),
                             &mut self.output,
@@ -600,34 +839,39 @@ impl StudioState {
                         if let Err(error) = result {
                             self.status = Some(error.to_string());
                         }
-                        // The final layout item in this pane is at the bottom of the outliner.
+                        // The final layout item in this pane anchors `item_rect_min()` at canvas bottom.
                         let [left, bottom] = ui.item_rect_min();
-                        let pane = self.host.pane(self.pane).unwrap();
-                        let viewport = &pane.session().viewport;
-                        self.context_key_px = pane
-                            .snapshot()
-                            .dopesheet_keys
-                            .iter()
-                            .filter(|key| {
-                                key.x_px > viewport.canvas_px.0 * 0.45
-                                    && key.x_px < viewport.canvas_px.0 * 0.70
-                            })
-                            .min_by(|a, b| a.row_y_px.total_cmp(&b.row_y_px))
-                            .map(|key| {
-                                [
-                                    left + viewport.layout.header_width_px + key.x_px,
-                                    bottom - viewport.canvas_px.1 + key.row_y_px,
-                                ]
-                            });
+                        if let Some(pane_id) = self.sequence.active_primary_pane()
+                            && let Some(pane) = self.sequence.active_host().pane(pane_id)
+                        {
+                            let viewport = &pane.session().viewport;
+                            self.context_key_px = pane
+                                .snapshot()
+                                .dopesheet_keys
+                                .iter()
+                                .filter(|key| {
+                                    key.x_px > viewport.canvas_px.0 * 0.40
+                                        && key.x_px < viewport.canvas_px.0 * 0.70
+                                })
+                                .min_by(|a, b| a.row_y_px.total_cmp(&b.row_y_px))
+                                .map(|key| {
+                                    [
+                                        left + viewport.layout.header_width_px + key.x_px,
+                                        bottom - viewport.canvas_px.1 + key.row_y_px,
+                                    ]
+                                });
+                        }
                     });
 
                 // Measure warm steady-state snapshot rebuild after first two layout frames.
                 self.warmup_frames = self.warmup_frames.saturating_add(1);
-                if self.warmup_frames >= 3 {
+                if self.warmup_frames >= 3
+                    && let Some(pane_id) = self.sequence.active_primary_pane()
+                {
+                    let host = self.sequence.active_host_mut();
                     let t0 = Instant::now();
                     let allocs = allocation_counter::measure(|| {
-                        self.host
-                            .rebuild_snapshot(self.pane)
+                        host.rebuild_snapshot(pane_id)
                             .expect("valid studio snapshot");
                     });
                     self.snapshot_us_last = t0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -662,22 +906,34 @@ impl StudioState {
             1.0,
         ];
 
-        ui.text_colored(accent, "DOPESHEET STUDIO PRO");
-        ui.text_colored(muted, "Right-click a key for actions");
+        ui.text_colored(accent, "DOPESHEET STUDIO v0.8");
+        ui.text_colored(muted, format!("Focus: {:?}", self.output.focused_region));
+        if self.sequence.depth() == 0 {
+            if ui.small_button("Drill Into Shot 02 SubSeq")
+                && let Some(pane_id) = self.sequence.active_primary_pane()
+            {
+                let (track, clip) = self.subseq_clip;
+                if let Err(err) = self.sequence.drill_into_clip(pane_id, track, clip) {
+                    self.status = Some(err.to_string());
+                }
+            }
+        } else if ui.small_button("Pop To Main Cut") {
+            let _ = self.sequence.pop_to_depth(0);
+        }
         ui.separator();
 
-        if let Err(error) = self
-            .inspector
-            .show_pane(ui, "selection", &mut self.host, self.pane)
-        {
-            self.status = Some(error.to_string());
-        }
-        ui.spacing();
-        ui.child_window("##History").size([0.0, 94.0]).build(|| {
-            if let Err(error) = self.history.show_host(ui, "edits", &mut self.host) {
+        if let Some(pane_id) = self.sequence.active_primary_pane() {
+            let host = self.sequence.active_host_mut();
+            if let Err(error) = self.inspector.show_pane(ui, "selection", host, pane_id) {
                 self.status = Some(error.to_string());
             }
-        });
+            ui.spacing();
+            ui.child_window("##History").size([0.0, 94.0]).build(|| {
+                if let Err(error) = self.history.show_host(ui, "edits", host) {
+                    self.status = Some(error.to_string());
+                }
+            });
+        }
         if let Some(status) = &self.status {
             ui.text_wrapped(status);
         }
@@ -705,9 +961,10 @@ impl StudioState {
 
         ui.text("Curve Previews");
         let field_cfg = CurveFieldConfig {
-            preview_size: [inner_w.max(120.0), 68.0],
+            preview_size: [inner_w.max(120.0), 64.0],
             editor_size: [420.0, 240.0],
             theme,
+            unit: UnitTag::Normalized01,
         };
         let _ = self.bloom_curve.show(ui, "Bloom Falloff", &field_cfg);
         ui.spacing();
@@ -716,8 +973,8 @@ impl StudioState {
 
         ui.text("Controls");
         ui.text_colored(muted, "Wheel: Zoom X | Shift+Wheel: Y");
-        ui.text_colored(muted, "Middle Drag: Pan | LMB: Edit/Box");
-        ui.text_colored(muted, "Alt+Drag Clip: Ripple | Space: Play");
+        ui.text_colored(muted, "F2 / DblClick: Inline Rename");
+        ui.text_colored(muted, "Tab: Panel Focus | RMB: v0.8 Menu");
         ui.text_colored(muted, "Ctrl+Z / Ctrl+Y: Atomic Undo/Redo");
     }
 }
@@ -770,7 +1027,7 @@ fn render_offscreen_screenshot(
 
     let mut state = StudioState::new(opts.mode, opts.ruler);
 
-    // Run 4 frames so layout, lazy M4 envelope caches, and steady-state 0-B telemetry stabilize.
+    // Run 5 frames so layout, lazy M4 envelope caches, and steady-state 0-B telemetry stabilize.
     for index in 0..5 {
         if opts.context_menu
             && let Some(point) = state.context_key_px
@@ -908,7 +1165,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let config = AppConfig {
-        window_title: "Dopesheet Studio Pro".to_owned(),
+        window_title: "Dopesheet Studio v0.8".to_owned(),
         window_size: (f64::from(opts.width), f64::from(opts.height)),
         clear_color: [0.086, 0.094, 0.114, 1.0],
         theme: Some(Theme::Dark),
