@@ -1327,6 +1327,9 @@ pub struct TimelineViewSnapshot {
     projected_playhead: TickReal,
     standalone_rows: PaneRows,
     channel_roles: ChannelRoleCache,
+    pub(super) sticky_layout: super::StickyRowLayout,
+    last_pinned_rows: Vec<TrackId>,
+    last_pinned_rows_rev: u64,
     // Each visible row owns consecutive keys, summaries, densities, clips, media, crossfades,
     // markers, holds, clip warp points, color ramp strips, color ramp stops, and discrete spans.
     pub(super) row_sizes: Vec<[usize; 12]>,
@@ -1409,6 +1412,39 @@ pub struct TimelineViewSnapshot {
 impl TimelineViewSnapshot {
     pub fn curve_count(&self) -> usize {
         self.curve_offsets.len()
+    }
+    /// Resolved sticky top-row layout SSOT corresponding to `visible_rows` and
+    /// `pinned_rows_height_px`.
+    pub fn sticky_layout(&self) -> &super::StickyRowLayout {
+        &self.sticky_layout
+    }
+    /// Resolves `track_id` to its index in `self.visible_rows` across both the pinned prefix
+    /// (arbitrary `row_index` order) and the compact scrollable suffix (strictly ascending
+    /// `row_index`, possibly with gaps where pinned tracks were lifted out).
+    pub(super) fn visible_row_index_of(
+        &self,
+        expanded: &super::ExpandedRowIndex,
+        track_id: TrackId,
+    ) -> Option<usize> {
+        let expanded_row = expanded.row_of_track(track_id)?;
+        let pinned_len = self
+            .sticky_layout
+            .visible_pinned_count()
+            .min(self.visible_rows.len());
+        let (pinned, scrollable) = self.visible_rows.split_at(pinned_len);
+        for (i, row) in pinned.iter().enumerate() {
+            if row.track_id == track_id {
+                return Some(i);
+            }
+        }
+        let target = u32::try_from(expanded_row).ok()?;
+        if let Ok(offset) = scrollable.binary_search_by_key(&target, |r| r.row_index) {
+            let idx = pinned_len + offset;
+            if self.visible_rows[idx].track_id == track_id {
+                return Some(idx);
+            }
+        }
+        None
     }
     pub fn curve_ranges(&self, curve_index: usize) -> Option<&CurvePrimitiveRanges> {
         self.curve_offsets.get(curve_index)
@@ -1627,8 +1663,13 @@ impl TimelineViewSnapshot {
         self.reflow_tracks.clear();
         self.last_structure.clear();
         self.channel_roles.clear();
+        self.sticky_layout.clear();
+        self.last_pinned_rows.clear();
+        self.last_pinned_rows_rev = 0;
         self.text_pool.clear();
         self.ruler_ticks.clear();
+        self.secondary_ruler_ticks.clear();
+        self.pinned_rows_height_px = 0.0;
         self.visible_rows.clear();
         self.dopesheet_keys.clear();
         self.summary_keys.clear();
@@ -1850,6 +1891,42 @@ impl TimelineViewSnapshot {
                 .map(|&node| LayoutStructureEntry::from_node(doc, node)),
         );
     }
+
+    fn capture_pinned_rows(&mut self, session: &TimelineSession) {
+        self.last_pinned_rows.clear();
+        self.last_pinned_rows
+            .extend_from_slice(session.pinned_rows.as_slice());
+        self.last_pinned_rows_rev = session.pinned_rows.revision();
+    }
+}
+
+fn solve_rulers(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    window: TimeWindow,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    RulerSolver.solve(
+        doc.timebase(),
+        viewport.ruler_mode,
+        window.min,
+        window.max,
+        viewport.canvas_px.0,
+        &mut snapshot.ruler_ticks,
+    )?;
+    if let Some(secondary_mode) = viewport.secondary_ruler_mode {
+        RulerSolver.solve(
+            doc.timebase(),
+            secondary_mode,
+            window.min,
+            window.max,
+            viewport.canvas_px.0,
+            &mut snapshot.secondary_ruler_ticks,
+        )?;
+    } else {
+        snapshot.secondary_ruler_ticks.clear();
+    }
+    Ok(())
 }
 
 fn matching_tracks(rows: &PaneRows) -> impl Iterator<Item = TrackId> + '_ {
@@ -1897,13 +1974,20 @@ fn update<'c>(
         let x = old.viewport.time_min != vp.time_min
             || old.viewport.time_spanned.to_bits() != vp.time_spanned.to_bits()
             || old.viewport.canvas_px.0.to_bits() != vp.canvas_px.0.to_bits();
-        let layout_changed = old.viewport.layout != vp.layout;
+        let secondary_ruler_changed = old.viewport.secondary_ruler_mode != vp.secondary_ruler_mode;
+        let secondary_height_changed =
+            old.viewport.secondary_ruler_mode.is_some() != vp.secondary_ruler_mode.is_some();
+        let layout_changed = old.viewport.layout != vp.layout || secondary_height_changed;
         let y = (layout_changed && vp.pane_y_ranges().dopesheet.is_some())
+            || old.viewport.pane_y_ranges().dopesheet != vp.pane_y_ranges().dopesheet
             || old.viewport.pane_y_ranges().graph != vp.pane_y_ranges().graph
             || old.viewport.canvas_px.1.to_bits() != vp.canvas_px.1.to_bits()
             || old.viewport.mode != vp.mode;
         let scroll = old.viewport.scroll_y_px.to_bits() != vp.scroll_y_px.to_bits();
-        let row_transform = scroll || layout_changed || old.heights != state.heights;
+        let pinned_rows_changed = out.last_pinned_rows_rev != session.pinned_rows.revision()
+            && out.last_pinned_rows.as_slice() != session.pinned_rows.as_slice();
+        let row_transform =
+            scroll || layout_changed || old.heights != state.heights || pinned_rows_changed;
         let sheet_scroll = row_transform && vp.pane_y_ranges().dopesheet.is_some();
         let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
             || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
@@ -1931,6 +2015,7 @@ fn update<'c>(
             old.viewport.pane_y_ranges().graph.is_some() && vp.pane_y_ranges().graph.is_none();
         flags.ruler = x
             || old.viewport.ruler_mode != vp.ruler_mode
+            || secondary_ruler_changed
             || stamp_before.document.timebase != stamp.document.timebase;
         flags.playhead = x || out.projected_playhead != session.playback().playhead();
         flags.selection = old.selection != state.selection;
@@ -2098,6 +2183,7 @@ fn update<'c>(
         )?;
         out.capture_reflow(doc, session);
         out.capture_preview(doc, identity);
+        out.capture_pinned_rows(session);
         out.damage.push(ProjectionDamage::FullRebuild);
         out.capture_structure(doc, &rows);
         if session.track_filter.selected_only {
@@ -2227,14 +2313,7 @@ fn update<'c>(
         out.capture_structure(doc, &rows);
     }
     if layers.ruler {
-        RulerSolver.solve(
-            doc.timebase(),
-            vp.ruler_mode,
-            window.min,
-            window.max,
-            vp.canvas_px.0,
-            &mut out.ruler_ticks,
-        )?;
+        solve_rulers(doc, vp, window, out)?;
     }
     if layers.playhead {
         out.playhead_x_px = finite_pixel(window.x(session.playback().playhead()));
@@ -2325,6 +2404,9 @@ fn update<'c>(
     out.view_stamp = Some(stamp);
     out.dependencies = Some((token, state));
     out.projected_playhead = session.playback().playhead();
+    if out.last_pinned_rows_rev != session.pinned_rows.revision() {
+        out.capture_pinned_rows(session);
+    }
     out.layer_revisions
         .bump(layers, storage_rebased, control_rebased);
     Ok((identity, layers))
@@ -2385,14 +2467,7 @@ fn build(
     let read_view = identity.read_view;
     let window = TimeWindow::new(viewport)?;
 
-    RulerSolver.solve(
-        doc.timebase(),
-        viewport.ruler_mode,
-        window.min,
-        window.max,
-        viewport.canvas_px.0,
-        &mut snapshot.ruler_ticks,
-    )?;
+    solve_rulers(doc, viewport, window, snapshot)?;
 
     let mut owned_rows = if borrowed_rows.is_none() {
         let mut rows = core::mem::take(&mut snapshot.standalone_rows);
@@ -2456,14 +2531,17 @@ fn render(
     if layers.rows {
         snapshot.visible_rows.clear();
         snapshot.channel_roles.refresh(doc);
-        snapshot.row_metrics = super::summary::project_rows(
+        let (metrics, pinned_height) = super::summary::project_rows_with_sticky(
             doc,
             viewport,
             input.overlay,
             &mut snapshot.visible_rows,
             Some(input.rows),
             Some(&snapshot.channel_roles),
+            &mut snapshot.sticky_layout,
         )?;
+        snapshot.row_metrics = metrics;
+        snapshot.pinned_rows_height_px = pinned_height;
     }
     let redraw_sheet = full || flags.geometry || flags.layout;
     if redraw_sheet {
@@ -2595,8 +2673,19 @@ fn render(
             } else if let Some(track_id) = razor.track_id {
                 let row_idx = visible_row_index(input, snapshot, track_id)?;
                 let row = snapshot.visible_rows[row_idx];
-                let top = row.row_y_px.max(pane_top);
-                let bottom = (row.row_y_px + row.height_px).min(pane_bottom);
+                let (clip_top, clip_bottom) = if row.row_pinned {
+                    (
+                        pane_top,
+                        (pane_top + snapshot.pinned_rows_height_px).min(pane_bottom),
+                    )
+                } else {
+                    (
+                        (pane_top + snapshot.pinned_rows_height_px).min(pane_bottom),
+                        pane_bottom,
+                    )
+                };
+                let top = row.row_y_px.max(clip_top);
+                let bottom = (row.row_y_px + row.height_px).min(clip_bottom);
                 if top >= bottom {
                     return None;
                 }
@@ -2846,8 +2935,9 @@ fn project_overlays(
     snapshot.retime_cage_px = overlay.retime_cage.map(|cage| {
         let sheet_y_range_px = viewport.pane_y_ranges().dopesheet.and_then(|pane| {
             let row_axis = input.rows.expanded.for_pane(viewport, pane);
-            let mut first_top: Option<f64> = None;
-            let mut last_bottom: Option<f64> = None;
+            let sticky = &snapshot.sticky_layout;
+            let mut pinned_span: Option<(f64, f64)> = None;
+            let mut scroll_span: Option<(f64, f64)> = None;
             for (i, &track) in input.rows.expanded.rows().iter().enumerate() {
                 if !input.selected_keys(track).is_empty()
                     && input
@@ -2856,15 +2946,39 @@ fn project_overlays(
                         .get(track)
                         .is_some_and(|node| !node.effective_locked)
                 {
-                    let (top, bottom) = row_axis.screen_bounds(i);
-                    first_top.get_or_insert(top);
-                    last_bottom = Some(bottom);
+                    if let Some(slot) = sticky.pinned_slot_for_index(i) {
+                        let (top, bottom) = sticky.pinned_screen_bounds(slot);
+                        pinned_span = Some(match pinned_span {
+                            Some((lo, hi)) => (lo.min(top), hi.max(bottom)),
+                            None => (top, bottom),
+                        });
+                    } else {
+                        let (top, bottom) = sticky.scrollable_screen_bounds(row_axis, i);
+                        scroll_span = Some(match scroll_span {
+                            Some((lo, hi)) => (lo.min(top), hi.max(bottom)),
+                            None => (top, bottom),
+                        });
+                    }
                 }
             }
-            let (top, bottom) = first_top.zip(last_bottom)?;
-            let lo = top.max(row_axis.pane_top_px());
-            let hi = bottom.min(row_axis.pane_bottom_px());
-            (lo < hi).then(|| (finite_pixel(lo), finite_pixel(hi)))
+            let scroll_top = sticky.scrollable_pane_top_px();
+            let clipped_pinned = pinned_span.and_then(|(top, bottom)| {
+                let lo = top.max(sticky.pane_top_px());
+                let hi = bottom.min(scroll_top);
+                (lo < hi).then_some((lo, hi))
+            });
+            let clipped_scroll = scroll_span.and_then(|(top, bottom)| {
+                let lo = top.max(scroll_top);
+                let hi = bottom.min(sticky.pane_bottom_px());
+                (lo < hi).then_some((lo, hi))
+            });
+            let (lo, hi) = match (clipped_pinned, clipped_scroll) {
+                (Some((a0, a1)), Some((b0, b1))) => (a0.min(b0), a1.max(b1)),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            Some((finite_pixel(lo), finite_pixel(hi)))
         });
         VisibleRetimeCage {
             x0: finite_pixel(window.x(cage.min_tick.into())),
@@ -2886,24 +3000,24 @@ fn project_overlays(
     if viewport.pane_y_ranges().dopesheet.is_none() {
         return;
     }
-    snapshot
-        .ripple_ghosts_px
-        .extend(overlay.ripple_ghosts.iter().filter_map(|ghost| {
-            let (x0, x1) = window.range_x(ghost.range)?;
-            let row = snapshot
-                .visible_rows
-                .iter()
-                .find(|row| row.track_id == ghost.track_id)?;
-            Some(VisibleRippleGhost {
-                track_id: ghost.track_id,
-                clip_id: ghost.clip_id,
-                row_index: row.row_index,
-                x0,
-                x1,
-                row_y: row.row_y_px,
-                height: row.height_px,
-            })
-        }));
+    for ghost in overlay.ripple_ghosts {
+        let Some((x0, x1)) = window.range_x(ghost.range) else {
+            continue;
+        };
+        let Some(row_idx) = visible_row_index(input, snapshot, ghost.track_id) else {
+            continue;
+        };
+        let row = snapshot.visible_rows[row_idx];
+        snapshot.ripple_ghosts_px.push(VisibleRippleGhost {
+            track_id: ghost.track_id,
+            clip_id: ghost.clip_id,
+            row_index: row.row_index,
+            x0,
+            x1,
+            row_y: row.row_y_px,
+            height: row.height_px,
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2942,14 +3056,7 @@ fn visible_row_index(
     snapshot: &TimelineViewSnapshot,
     track_id: TrackId,
 ) -> Option<usize> {
-    let first = snapshot.visible_rows.first()?;
-    let expanded = input.rows.expanded.row_of_track(track_id)?;
-    let idx = expanded.checked_sub(first.row_index as usize)?;
-    snapshot
-        .visible_rows
-        .get(idx)
-        .filter(|r| r.track_id == track_id)
-        .map(|_| idx)
+    snapshot.visible_row_index_of(&input.rows.expanded, track_id)
 }
 
 fn key_tick_in_view(

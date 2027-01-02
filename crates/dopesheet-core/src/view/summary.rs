@@ -39,7 +39,7 @@ pub struct RowMetrics {
 
 fn pane(viewport: &Viewport2D) -> (f32, f32) {
     // A graph-only view can still display a full-height independent outliner.
-    let top = viewport.layout.ruler_height_px;
+    let top = viewport.effective_ruler_height_px();
     viewport
         .pane_y_ranges()
         .dopesheet
@@ -87,119 +87,245 @@ pub(super) fn project_rows(
     cached: Option<&super::PaneRows>,
     roles: Option<&super::snapshot::ChannelRoleCache>,
 ) -> Result<RowMetrics> {
+    let mut sticky = super::StickyRowLayout::default();
+    let (metrics, _) =
+        project_rows_with_sticky(doc, viewport, overlay, out, cached, roles, &mut sticky)?;
+    Ok(metrics)
+}
+
+pub(super) fn project_rows_with_sticky(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    overlay: &super::ViewOverlayInput<'_>,
+    out: &mut Vec<VisibleTrackRow>,
+    cached: Option<&super::PaneRows>,
+    roles: Option<&super::snapshot::ChannelRoleCache>,
+    sticky: &mut super::StickyRowLayout,
+) -> Result<(RowMetrics, f32)> {
     let axis = RowAxis::for_pane(viewport, pane(viewport));
     let row_axis = cached.map_or(axis, |rows| rows.expanded.bind(axis));
     let top = row_axis.pane_top_px();
     let bottom = row_axis.pane_bottom_px();
-    if let Some(rows) = cached {
-        out.reserve(rows.expanded.window_capacity(row_axis.pane_height_px()));
-    }
+    let scroll_y = row_axis.scroll_y_px();
     let has_effective_solo = cached.map_or_else(
         || doc.has_effective_solo(),
         |rows| rows.topology.has_effective_solo(),
     );
-    let mut extent = 0.0;
-    let mut total_rows = 0;
-    let mut push =
-        |index: usize, track: super::rows::TrackRow<'_>, bounds: (f64, f64)| -> Result<()> {
-            let (y, end_y) = row_axis.screen_interval(bounds);
-            if top >= bottom || y >= bottom {
-                return Ok(());
-            }
-            let track_id = track.id;
-            let entry = track.entry;
-            let properties = entry.properties();
-            let flags = properties.flags;
-            let kind = VisibleTrackKind::from(entry.kind());
-            let collapsed = kind == VisibleTrackKind::Group
-                && cached.map_or_else(
-                    || overlay.collapsed_tracks.contains(&track_id),
-                    |rows| {
-                        rows.filter
-                            .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
-                    },
-                );
-            if end_y > top {
-                let row_index = u32::try_from(index).unwrap_or(u32::MAX);
-                let (effective_locked, inherited_muted, solo_eligible) = if let Some(rows) = cached
-                {
-                    let node = rows.topology.get(track_id).expect("indexed row");
-                    (
-                        node.effective_locked,
-                        node.inherited_muted,
-                        node.solo_eligible,
-                    )
-                } else {
-                    let (muted, solo) = doc.effective_mix_flags(track_id);
-                    (doc.locking_track(track_id)?.is_some(), muted, solo)
-                };
-                let solo_dimmed = !inherited_muted && has_effective_solo && !solo_eligible;
-                let has_modifiers = matches!(
-                    entry.kind(),
-                    TrackKind::Curve(curve) if !curve.modifiers().is_empty()
-                );
-                let channel_role = if kind == VisibleTrackKind::Curve {
-                    roles.map_or_else(|| doc.channel_role(track_id), |cache| cache.get(track_id))
-                } else {
-                    None
-                };
-                let curve_pinned = overlay.pinned_curves.contains(&track_id);
-                let ruler_pinned = flags.contains(TrackFlags::RULER_PINNED);
-                let name_match = overlay
-                    .track_filter
-                    .and_then(|f| f.name_match_range(&properties.name));
-                out.push(VisibleTrackRow {
-                    track_id,
-                    track_rev: entry.revision(),
-                    row_index,
-                    depth: track.depth,
-                    content_y_px: finite_pixel(bounds.0),
-                    row_y_px: y as f32,
-                    height_px: finite_pixel(bounds.1 - bounds.0),
-                    kind,
-                    collapsed,
-                    muted: flags.contains(TrackFlags::MUTE),
-                    inherited_muted,
-                    solo: flags.contains(TrackFlags::SOLO),
-                    solo_dimmed,
-                    effective_locked,
-                    locked: flags.contains(TrackFlags::LOCKED),
-                    has_modifiers,
-                    curve_pinned,
-                    row_pinned: false,
-                    ruler_pinned,
-                    name_match,
-                    channel_role,
-                    unit: properties.unit,
-                    color_token: track_id.index(),
-                });
-            }
-            Ok(())
+    let push_row = |out: &mut Vec<VisibleTrackRow>,
+                    index: usize,
+                    track: super::rows::TrackRow<'_>,
+                    content_top: f64,
+                    screen_y: f64,
+                    height: f64,
+                    row_pinned: bool|
+     -> Result<()> {
+        let track_id = track.id;
+        let entry = track.entry;
+        let properties = entry.properties();
+        let flags = properties.flags;
+        let kind = VisibleTrackKind::from(entry.kind());
+        let collapsed = kind == VisibleTrackKind::Group
+            && cached.map_or_else(
+                || overlay.collapsed_tracks.contains(&track_id),
+                |rows| {
+                    rows.filter
+                        .is_collapsed(rows.topology.index_of(track_id).expect("indexed row"))
+                },
+            );
+        let row_index = u32::try_from(index).unwrap_or(u32::MAX);
+        let (effective_locked, inherited_muted, solo_eligible) = if let Some(rows) = cached {
+            let node = rows.topology.get(track_id).expect("indexed row");
+            (
+                node.effective_locked,
+                node.inherited_muted,
+                node.solo_eligible,
+            )
+        } else {
+            let (muted, solo) = doc.effective_mix_flags(track_id);
+            (doc.locking_track(track_id)?.is_some(), muted, solo)
         };
+        let solo_dimmed = !inherited_muted && has_effective_solo && !solo_eligible;
+        let has_modifiers = matches!(
+            entry.kind(),
+            TrackKind::Curve(curve) if !curve.modifiers().is_empty()
+        );
+        let channel_role = if kind == VisibleTrackKind::Curve {
+            roles.map_or_else(|| doc.channel_role(track_id), |cache| cache.get(track_id))
+        } else {
+            None
+        };
+        let curve_pinned = overlay.pinned_curves.contains(&track_id);
+        let ruler_pinned = flags.contains(TrackFlags::RULER_PINNED);
+        let name_match = overlay
+            .track_filter
+            .and_then(|f| f.name_match_range(&properties.name));
+        out.push(VisibleTrackRow {
+            track_id,
+            track_rev: entry.revision(),
+            row_index,
+            depth: track.depth,
+            content_y_px: finite_pixel(content_top),
+            row_y_px: screen_y as f32,
+            height_px: finite_pixel(height),
+            kind,
+            collapsed,
+            muted: flags.contains(TrackFlags::MUTE),
+            inherited_muted,
+            solo: flags.contains(TrackFlags::SOLO),
+            solo_dimmed,
+            effective_locked,
+            locked: flags.contains(TrackFlags::LOCKED),
+            has_modifiers,
+            curve_pinned,
+            row_pinned,
+            ruler_pinned,
+            name_match,
+            channel_role,
+            unit: properties.unit,
+            color_token: track_id.index(),
+        });
+        Ok(())
+    };
     if let Some(rows) = cached {
-        total_rows = rows.expanded.rows().len();
-        extent = row_axis.content_y(total_rows);
-        for index in row_axis.visible_range(total_rows) {
+        let total_rows = rows.expanded.rows().len();
+        let extent = row_axis.content_y(total_rows);
+        sticky.prepare_indexed(&rows.expanded, row_axis, overlay.pinned_rows);
+        out.reserve(
+            sticky.visible_pinned_count().saturating_add(
+                rows.expanded
+                    .window_capacity(sticky.scrollable_pane_height_px()),
+            ),
+        );
+        for &slot in sticky.visible_pinned() {
+            let id = slot.track_id;
+            let (y, _) = sticky.pinned_screen_bounds(slot);
+            push_row(
+                out,
+                slot.expanded_index,
+                super::rows::TrackRow {
+                    id,
+                    entry: doc.track(id).ok_or(CoreError::InvalidHandle("track"))?,
+                    depth: rows.topology.get(id).expect("indexed row").depth,
+                },
+                slot.top_offset_px,
+                y,
+                slot.height_px,
+                true,
+            )?;
+        }
+        let scroll_top = sticky.scrollable_pane_top_px();
+        let mut pin_cursor = 0_usize;
+        for index in sticky.scrollable_visible_index_range(row_axis, total_rows) {
+            let (is_pinned, removed_before) = sticky.advance_pinned_cursor(&mut pin_cursor, index);
+            if is_pinned {
+                continue;
+            }
+            let (orig_top, orig_bottom) = row_axis.content_bounds(index);
+            let content_top = (orig_top - removed_before).max(0.0);
+            let content_bottom = (orig_bottom - removed_before).max(content_top);
+            let height = (orig_bottom - orig_top).max(0.0);
+            let y = scroll_top + content_top - scroll_y;
+            let end_y = scroll_top + content_bottom - scroll_y;
+            if scroll_top >= bottom || y >= bottom || end_y <= scroll_top {
+                continue;
+            }
             let id = rows.expanded.rows()[index];
-            push(
+            push_row(
+                out,
                 index,
                 super::rows::TrackRow {
                     id,
                     entry: doc.track(id).ok_or(CoreError::InvalidHandle("track"))?,
                     depth: rows.topology.get(id).expect("indexed row").depth,
                 },
-                row_axis.content_bounds(index),
+                content_top,
+                y,
+                height,
+                false,
             )?;
         }
-    } else {
+        Ok((
+            sticky.metrics(total_rows, extent),
+            sticky.pinned_rows_height_px(),
+        ))
+    } else if overlay.pinned_rows.is_empty() {
+        sticky.prepare_indexed(&super::ExpandedRowIndex::default(), row_axis, &[]);
+        let mut extent = 0.0_f64;
+        let mut total_rows = 0_usize;
         for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
             total_rows += 1;
             let start = extent;
-            extent += track.height(&viewport.layout, overlay.row_height_overrides);
-            push(index, track, (start, extent))?;
+            let height = track.height(&viewport.layout, overlay.row_height_overrides);
+            extent += height;
+            let (y, end_y) = row_axis.screen_interval((start, extent));
+            if top < bottom && y < bottom && end_y > top {
+                push_row(out, index, track, start, y, height, false)?;
+            }
         }
+        Ok((row_axis.metrics_for_height(total_rows, extent), 0.0))
+    } else {
+        let (total_rows, extent) = sticky.prepare_streamed(
+            row_axis,
+            overlay.pinned_rows,
+            overlay
+                .track_visibility()
+                .rows(doc)
+                .enumerate()
+                .map(|(index, track)| {
+                    (
+                        index,
+                        track.id,
+                        track.depth,
+                        track.height(&viewport.layout, overlay.row_height_overrides),
+                    )
+                }),
+        );
+        for &slot in sticky.visible_pinned() {
+            let entry = doc
+                .track(slot.track_id)
+                .ok_or(CoreError::InvalidHandle("track"))?;
+            let (y, _) = sticky.pinned_screen_bounds(slot);
+            push_row(
+                out,
+                slot.expanded_index,
+                super::rows::TrackRow {
+                    id: slot.track_id,
+                    entry,
+                    depth: slot.depth,
+                },
+                slot.top_offset_px,
+                y,
+                slot.height_px,
+                true,
+            )?;
+        }
+        let scroll_top = sticky.scrollable_pane_top_px();
+        if scroll_top < bottom {
+            let mut scroll_extent = 0.0_f64;
+            let mut pin_cursor = 0_usize;
+            for (index, track) in overlay.track_visibility().rows(doc).enumerate() {
+                let (is_pinned, _) = sticky.advance_pinned_cursor(&mut pin_cursor, index);
+                if is_pinned {
+                    continue;
+                }
+                let start = scroll_extent;
+                let height = track.height(&viewport.layout, overlay.row_height_overrides);
+                scroll_extent += height;
+                let y = scroll_top + start - scroll_y;
+                let end_y = scroll_top + scroll_extent - scroll_y;
+                if y >= bottom {
+                    break;
+                }
+                if end_y > scroll_top {
+                    push_row(out, index, track, start, y, height, false)?;
+                }
+            }
+        }
+        Ok((
+            sticky.metrics(total_rows, extent),
+            sticky.pinned_rows_height_px(),
+        ))
     }
-    Ok(row_axis.metrics_for_height(total_rows, extent))
 }
 
 pub(super) fn project(
@@ -477,14 +603,10 @@ pub(super) fn select(
 // The filter index already accounts for selected-only queries and collapsed
 // descendants. Walk only selected owners and their visible summary ancestors.
 fn select_summaries(doc: &TimelineDoc, input: ProjectionInput<'_>, out: &mut TimelineViewSnapshot) {
-    let Some(first) = out
-        .visible_rows
-        .first()
-        .filter(|_| !out.summary_keys.is_empty())
-    else {
+    if out.visible_rows.is_empty() || out.summary_keys.is_empty() {
         return;
-    };
-    let hits = &mut out.summary_counts;
+    }
+    let mut hits = core::mem::take(&mut out.summary_counts);
     hits.clear();
     let rows = input.rows;
     for group in input.keys.chunk_by(|a, b| a.0 == b.0) {
@@ -532,11 +654,7 @@ fn select_summaries(doc: &TimelineDoc, input: ProjectionInput<'_>, out: &mut Tim
                 continue;
             };
             for parent in doc.ancestors_of(track) {
-                let Some(row) = rows
-                    .expanded
-                    .row_of_track(parent)
-                    .and_then(|i| i.checked_sub(first.row_index as usize))
-                else {
+                let Some(row) = out.visible_row_index_of(&rows.expanded, parent) else {
                     continue;
                 };
                 if let Some(offsets) = out.row_offsets.get(row) {
@@ -562,6 +680,7 @@ fn select_summaries(doc: &TimelineDoc, input: ProjectionInput<'_>, out: &mut Tim
                 any_selected: true,
             });
     }
+    out.summary_counts = hits;
 }
 
 #[derive(Clone, Copy)]
