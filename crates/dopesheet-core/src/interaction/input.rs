@@ -1007,6 +1007,7 @@ pub enum TimelineCommand {
     ZoomOut,
     NudgeLeft,
     NudgeRight,
+    TimeExtend(TimeExtend),
 }
 
 impl From<SnapTrackScope> for super::TrackVisibilityScope<'_> {

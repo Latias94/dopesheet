@@ -121,22 +121,23 @@ impl TimelineSession {
         };
         let origin_tick = self.viewport.x_to_tick_real(f64::from(origin.0))?;
         if self.profile.drag_threshold_px > 0.0 {
-            self.gesture = Some(Gesture::Pending(super::PendingDrag {
-                stamp: doc.publication_stamp(),
-                view: self.read_view(),
-                preview: super::peer_preview(doc),
-                selection: self.selection.version,
-                saved_selection: Some(saved_selection),
-                capabilities: self.capabilities,
-                origin,
-                origin_tick,
-                begin_viewport: self.viewport,
-                kind: super::PendingKind::Marker {
-                    track,
-                    marker,
-                    edge,
-                },
-            }));
+            self.gesture
+                .set_active(Gesture::Pending(super::PendingDrag {
+                    stamp: doc.publication_stamp(),
+                    view: self.read_view(),
+                    preview: super::peer_preview(doc),
+                    selection: self.selection.version,
+                    saved_selection: Some(saved_selection),
+                    capabilities: self.capabilities,
+                    origin,
+                    origin_tick,
+                    begin_viewport: self.viewport,
+                    kind: super::PendingKind::Marker {
+                        track,
+                        marker,
+                        edge,
+                    },
+                }));
             return Ok(());
         }
         self.activate_marker_drag(doc, track, marker, edge, origin, origin_tick, self.viewport)
@@ -144,7 +145,7 @@ impl TimelineSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn activate_marker_drag(
+    pub(in crate::interaction) fn activate_marker_drag(
         &mut self,
         doc: &mut TimelineDoc,
         track: TrackId,
@@ -156,6 +157,26 @@ impl TimelineSession {
     ) -> Result<LeaseId> {
         if !self.capabilities.contains(Caps::MARKER_EDIT) || !editable(doc, track) {
             return Err(CoreError::EditRejected("marker not editable"));
+        }
+        let rows = self.indexed_rows(doc).ok();
+        let is_visible_for_drag = |t: TrackId| -> bool {
+            if !editable(doc, t) {
+                return false;
+            }
+            if doc.track(t).is_some_and(|e| {
+                e.properties()
+                    .flags
+                    .contains(crate::model::TrackFlags::RULER_PINNED)
+            }) {
+                return true;
+            }
+            rows.as_ref().map_or_else(
+                || self.geometry(doc).rows().any(|(id, _)| id == t),
+                |r| r.expanded.row_of_track(t).is_some(),
+            )
+        };
+        if !is_visible_for_drag(track) {
+            return Err(CoreError::EditRejected("marker track not visible"));
         }
         let range = doc
             .marker(marker)
@@ -173,7 +194,7 @@ impl TimelineSession {
             if edge.is_some() && id != marker {
                 continue;
             }
-            let Some(owner) = doc.marker_owner(id).filter(|&t| editable(doc, t)) else {
+            let Some(owner) = doc.marker_owner(id).filter(|&t| is_visible_for_drag(t)) else {
                 continue;
             };
             let r = doc.marker(id).expect("owned marker").range;
@@ -189,8 +210,12 @@ impl TimelineSession {
             groups.entry(owner).or_default().push(id);
             markers.push(id);
         }
+        if markers.is_empty() {
+            return Err(CoreError::EditRejected("no visible markers to drag"));
+        }
+        drop(rows);
         let lease = doc.begin_marker_lease(self.id, &groups.into_iter().collect::<Vec<_>>())?;
-        self.gesture = Some(Gesture::Marker(MarkerDrag {
+        self.gesture.set_active(Gesture::Marker(MarkerDrag {
             lease,
             edge,
             origin,

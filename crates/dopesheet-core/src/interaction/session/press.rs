@@ -32,7 +32,7 @@ impl TimelineSession {
         outcome.consumed = true;
         outcome.needs_redraw = true;
         if button == PointerButton::Middle {
-            self.gesture = Some(Gesture::Pan);
+            self.gesture.set_active(Gesture::Pan);
             outcome.cursor = CursorHint::AllScroll;
             return Ok(());
         }
@@ -46,6 +46,8 @@ impl TimelineSession {
                 | HitTarget::Playhead
                 | HitTarget::LoopRangeEdge { .. }
                 | HitTarget::LoopRangeBody
+                | HitTarget::WorkRangeEdge { .. }
+                | HitTarget::WorkRangeBody
         ) {
             if !self.capabilities.contains(Caps::TRANSPORT) {
                 outcome.consumed = false;
@@ -53,6 +55,41 @@ impl TimelineSession {
             }
         } else if !self.capabilities.contains(Caps::SELECTION) {
             outcome.consumed = false;
+            return Ok(());
+        }
+        // Tool-First Dispatch for Razor: never fall through to dragging keys, summary keys,
+        // markers, retime cage handles, or starting a marquee when Razor mode is active.
+        if self.tool_mode == EditToolMode::Razor
+            && !matches!(
+                hit,
+                HitTarget::Ruler
+                    | HitTarget::Playhead
+                    | HitTarget::LoopRangeEdge { .. }
+                    | HitTarget::LoopRangeBody
+                    | HitTarget::WorkRangeEdge { .. }
+                    | HitTarget::WorkRangeBody
+            )
+        {
+            #[cfg(feature = "nle")]
+            {
+                let clip_target = match hit {
+                    HitTarget::ClipBody { track, clip }
+                    | HitTarget::ClipEdge { track, clip, .. }
+                    | HitTarget::ClipFadeHandle { track, clip, .. }
+                    | HitTarget::ClipWarpKey { track, clip, .. } => Some((track, clip)),
+                    _ => None,
+                };
+                self.try_razor_split(doc, clip_target, pointer, modifiers, outcome)?;
+                outcome.cursor = if outcome.pending_action.is_some() {
+                    CursorHint::Crosshair
+                } else {
+                    CursorHint::NotAllowed
+                };
+            }
+            #[cfg(not(feature = "nle"))]
+            {
+                outcome.cursor = CursorHint::NotAllowed;
+            }
             return Ok(());
         }
         outcome.cursor = hint(hit);
@@ -64,7 +101,7 @@ impl TimelineSession {
                     self.profile,
                     self.profile.drag_config(self.snap_config, modifiers),
                 )?);
-                self.gesture = Some(Gesture::Scrub);
+                self.gesture.set_active(Gesture::Scrub);
             }
             HitTarget::LoopRangeEdge { edge } => {
                 self.start_loop_range(doc, pointer, Some(edge))?;
@@ -72,34 +109,16 @@ impl TimelineSession {
             HitTarget::LoopRangeBody => {
                 self.start_loop_range(doc, pointer, None)?;
             }
+            HitTarget::WorkRangeEdge { edge } => {
+                self.start_work_range(doc, pointer, Some(edge))?;
+            }
+            HitTarget::WorkRangeBody => {
+                self.start_work_range(doc, pointer, None)?;
+            }
             HitTarget::TrackRow { track } => {
-                #[cfg(feature = "nle")]
-                if self.tool_mode == EditToolMode::Razor
-                    && modifiers.shift
-                    && self
-                        .viewport
-                        .pane_y_ranges()
-                        .dopesheet
-                        .is_some_and(|p| super::in_pane(pointer.1, p))
-                {
-                    self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
-                    return Ok(());
-                }
                 self.start_marquee(doc, pointer, Some(track), modifiers);
             }
             HitTarget::Empty | HitTarget::CurveSegment { .. } => {
-                #[cfg(feature = "nle")]
-                if self.tool_mode == EditToolMode::Razor
-                    && modifiers.shift
-                    && self
-                        .viewport
-                        .pane_y_ranges()
-                        .dopesheet
-                        .is_some_and(|p| super::in_pane(pointer.1, p))
-                {
-                    self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
-                    return Ok(());
-                }
                 self.start_marquee(doc, pointer, None, modifiers);
             }
             _ => {
@@ -126,17 +145,6 @@ impl TimelineSession {
                         .map_err(Into::into)
                     }
                     HitTarget::ClipFadeHandle { track, clip, side } => {
-                        #[cfg(feature = "nle")]
-                        if self.tool_mode == EditToolMode::Razor {
-                            self.try_razor_split(
-                                doc,
-                                Some((track, clip)),
-                                pointer,
-                                modifiers,
-                                outcome,
-                            )?;
-                            return Ok(());
-                        }
                         let intent = self.intent(modifiers);
                         self.choose(
                             SelectionSet {
@@ -153,7 +161,7 @@ impl TimelineSession {
                         }
                         let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
                         if self.profile.drag_threshold_px > 0.0 {
-                            self.gesture = Some(Gesture::Pending(PendingDrag {
+                            self.gesture.set_active(Gesture::Pending(PendingDrag {
                                 stamp: doc.publication_stamp(),
                                 view: self.read_view(),
                                 preview: peer_preview(doc),
@@ -189,17 +197,6 @@ impl TimelineSession {
                         } else {
                             None
                         };
-                        #[cfg(feature = "nle")]
-                        if self.tool_mode == EditToolMode::Razor {
-                            self.try_razor_split(
-                                doc,
-                                Some((track, clip)),
-                                pointer,
-                                modifiers,
-                                outcome,
-                            )?;
-                            return Ok(());
-                        }
                         let intent = self.intent(modifiers);
                         self.choose(
                             SelectionSet {
@@ -283,7 +280,7 @@ impl TimelineSession {
                                     };
                                     let origin_tick =
                                         self.viewport.x_to_tick_real(f64::from(pointer.0))?;
-                                    self.gesture = Some(Gesture::Pending(PendingDrag {
+                                    self.gesture.set_active(Gesture::Pending(PendingDrag {
                                         stamp: doc.publication_stamp(),
                                         view: self.read_view(),
                                         preview: peer_preview(doc),
@@ -337,7 +334,7 @@ impl TimelineSession {
                 }
             }
         }
-        if let Some(gesture) = &self.gesture {
+        if let Some(gesture) = self.gesture.as_ref() {
             if let Some(lease) = gesture.lease() {
                 outcome.lease_event = Some(LeaseEvent::Begun(lease));
             }
@@ -398,7 +395,7 @@ impl TimelineSession {
                 return Ok(());
             }
             let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
-            self.gesture = Some(Gesture::Pending(PendingDrag {
+            self.gesture.set_active(Gesture::Pending(PendingDrag {
                 stamp: doc.publication_stamp(),
                 view: self.read_view(),
                 preview: peer_preview(doc),
@@ -419,6 +416,36 @@ impl TimelineSession {
             return Ok(());
         }
         let (action, focus, keys) = match hit {
+            HitTarget::ClipWarpKey {
+                warp_track,
+                key,
+                tick,
+                ..
+            } if key != EPHEMERAL_KEY => {
+                self.choose(
+                    SelectionSet {
+                        keys: vec![(warp_track, key)],
+                        ..SelectionSet::default()
+                    },
+                    intent,
+                );
+                if select_only || !editable(doc, warp_track) {
+                    return Ok(());
+                }
+                let value = doc
+                    .curve_track(warp_track)
+                    .ok()
+                    .and_then(|curve| curve.key(key))
+                    .map(|k| k.value);
+                (
+                    CurveAction::Move {
+                        anchor: tick,
+                        value,
+                    },
+                    warp_track,
+                    vec![(warp_track, key)],
+                )
+            }
             HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
                 let mut picked = Vec::with_capacity(keys.companion_count + 1);
                 self.oracle(doc, true).visit_key_stack(track, keys, |id| {
@@ -441,14 +468,21 @@ impl TimelineSession {
                     .ok()
                     .and_then(|curve| curve.key(keys.primary))
                     .map(|key| key.value);
-
+                let timed = doc
+                    .track(track)
+                    .is_some_and(|e| matches!(e.kind(), crate::model::TrackKind::Quat(_)))
+                    || self
+                        .viewport
+                        .pane_y_ranges()
+                        .dopesheet
+                        .is_some_and(|pane| super::in_pane(pointer.1, pane));
                 (
                     CurveAction::Move {
                         anchor: keys.tick,
                         value,
                     },
                     track,
-                    self.drag_selection(doc, SelectionScope::VisibleEditable, pointer),
+                    self.selected_keys_in(doc, SelectionScope::VisibleEditable, timed),
                 )
             }
             HitTarget::SummaryKey { group_track, tick } => {
@@ -565,7 +599,7 @@ impl TimelineSession {
             },
         };
         if self.profile.drag_threshold_px > 0.0 {
-            self.gesture = Some(Gesture::Pending(pending));
+            self.gesture.set_active(Gesture::Pending(pending));
             return Ok(());
         }
         self.activate_curve_drag(doc, pending).map(|_| ())
@@ -606,7 +640,7 @@ impl TimelineSession {
         )?;
         let drag = CurveDrag::begin(doc, self.id, self.key_collision_policy, prepared)?;
         let lease = drag.lease;
-        self.gesture = Some(Gesture::Curve(drag));
+        self.gesture.set_active(Gesture::Curve(drag));
         Ok(lease)
     }
 
@@ -638,7 +672,7 @@ impl TimelineSession {
             keys,
         );
         self.gesture_token = state::token();
-        self.gesture = Some(Gesture::DuplicateKeys(drag));
+        self.gesture.set_active(Gesture::DuplicateKeys(drag));
     }
 
     /// Collects live scalar keys in the requested scope. Gesture preparation uses
@@ -775,7 +809,7 @@ impl TimelineSession {
         let begin_loop_rev = self.playback.revisions().loop_range;
         let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
         if self.profile.drag_threshold_px > 0.0 {
-            self.gesture = Some(Gesture::Pending(PendingDrag {
+            self.gesture.set_active(Gesture::Pending(PendingDrag {
                 stamp: doc.publication_stamp(),
                 view: self.read_view(),
                 preview: peer_preview(doc),
@@ -814,16 +848,67 @@ impl TimelineSession {
         begin_viewport: crate::view::Viewport2D,
     ) {
         self.gesture_token = state::token();
-        self.gesture = Some(Gesture::LoopRange(super::LoopRangeDrag {
-            edge,
-            origin,
-            origin_tick,
-            begin_viewport,
-            begin_range,
-            begin_loop_rev,
-            current_range: begin_range,
-            changed: false,
-        }));
+        self.gesture
+            .set_active(Gesture::LoopRange(super::LoopRangeDrag {
+                edge,
+                origin,
+                origin_tick,
+                begin_viewport,
+                begin_range,
+                begin_loop_rev,
+                current_range: begin_range,
+                changed: false,
+            }));
+    }
+
+    fn start_work_range(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        edge: Option<super::LoopEdge>,
+    ) -> Result<()> {
+        let Some(begin_range) = self.work_range.filter(|r| !r.is_empty()) else {
+            return Ok(());
+        };
+        let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+        if self.profile.drag_threshold_px > 0.0 {
+            self.gesture.set_active(Gesture::Pending(PendingDrag {
+                stamp: doc.publication_stamp(),
+                view: self.read_view(),
+                preview: peer_preview(doc),
+                selection: self.selection.version,
+                saved_selection: None,
+                capabilities: self.capabilities,
+                origin: pointer,
+                origin_tick,
+                begin_viewport: self.viewport,
+                kind: PendingKind::WorkRange { edge, begin_range },
+            }));
+            return Ok(());
+        }
+        self.activate_work_range_drag(edge, begin_range, pointer, origin_tick, self.viewport);
+        Ok(())
+    }
+
+    pub(super) fn activate_work_range_drag(
+        &mut self,
+        edge: Option<super::LoopEdge>,
+        begin_range: super::TickRange,
+        origin: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
+    ) {
+        self.gesture_token = state::token();
+        self.gesture
+            .set_active(Gesture::WorkRange(super::WorkRangeDrag {
+                edge,
+                origin,
+                origin_tick,
+                begin_viewport,
+                begin_range,
+                current_range: begin_range,
+                changed: false,
+            }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -861,19 +946,20 @@ impl TimelineSession {
         };
         let current_fades = begin_clip.fades;
         self.gesture_token = state::token();
-        self.gesture = Some(Gesture::ClipFade(super::ClipFadeDrag {
-            lease,
-            begin_stamp,
-            track,
-            clip,
-            side,
-            origin,
-            origin_tick,
-            begin_viewport,
-            begin_clip,
-            current_fades,
-            changed: false,
-        }));
+        self.gesture
+            .set_active(Gesture::ClipFade(super::ClipFadeDrag {
+                lease,
+                begin_stamp,
+                track,
+                clip,
+                side,
+                origin,
+                origin_tick,
+                begin_viewport,
+                begin_clip,
+                current_fades,
+                changed: false,
+            }));
         Ok(lease)
     }
 
@@ -890,7 +976,7 @@ impl TimelineSession {
             .x_to_tick_real(f64::from(pointer.0))
             .unwrap_or(self.viewport.time_min);
         if self.profile.drag_threshold_px > 0.0 {
-            self.gesture = Some(Gesture::Pending(PendingDrag {
+            self.gesture.set_active(Gesture::Pending(PendingDrag {
                 stamp: doc.publication_stamp(),
                 view: self.read_view(),
                 preview: peer_preview(doc),
@@ -937,7 +1023,7 @@ impl TimelineSession {
             self.profile.marquee_targets,
         );
         marquee.reserve_selection(&mut self.selection.value);
-        self.gesture = Some(Gesture::Marquee(marquee));
+        self.gesture.set_active(Gesture::Marquee(marquee));
     }
 
     #[cfg(feature = "nle")]
@@ -1104,7 +1190,7 @@ impl TimelineSession {
         drag.second_anchor = second_anchor;
         self.clip_media_bounds = drag.media_bounds(doc);
         self.gesture_token = state::token();
-        self.gesture = Some(Gesture::Clip {
+        self.gesture.set_active(Gesture::Clip {
             drag,
             begin_stamp,
             origin: pointer,

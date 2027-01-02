@@ -577,3 +577,312 @@ pub(super) fn key_tick(
         _ => None,
     }
 }
+
+/// Shortest geodesic angle in radians between two unit quaternions (double-cover safe).
+#[inline]
+pub(crate) fn quat_angle_between(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let rel = crate::curve::quat_mul(crate::curve::quat_conj(a), b);
+    let v_norm = libm::hypot(libm::hypot(rel[0], rel[1]), rel[2]);
+    2.0 * libm::atan2(v_norm, rel[3].abs())
+}
+
+fn quat_hermite_angular_speed_rad_s(
+    track: &crate::model::QuatTrack,
+    index: usize,
+    u: f64,
+    dt_ticks: f64,
+    ticks_per_sec: f64,
+) -> f64 {
+    if dt_ticks <= 0.0 || ticks_per_sec <= 0.0 {
+        return 0.0;
+    }
+    let u = u.clamp(0.0, 1.0);
+    let v = 1.0 - u;
+    let q0 = track.quats()[index];
+    let q1 = track.quats()[index + 1];
+    let out_t0 = track.out_tangents()[index];
+    let in_t1 = track.in_tangents()[index + 1];
+    let h00 = (1.0 + 2.0 * u) * v * v;
+    let h01 = (1.0 + 2.0 * v) * u * u;
+    let h10 = u * v * v;
+    let h11 = -u * u * v;
+    let dh00 = -6.0 * u * v;
+    let dh01 = 6.0 * u * v;
+    let dh10 = v * (1.0 - 3.0 * u);
+    let dh11 = u * (3.0 * u - 2.0);
+    let p: [f64; 4] = core::array::from_fn(|i| {
+        h00 * q0[i] + h01 * q1[i] + dt_ticks * (h10 * out_t0[i] + h11 * in_t1[i])
+    });
+    let dp: [f64; 4] = core::array::from_fn(|i| {
+        dh00 * q0[i] + dh01 * q1[i] + dt_ticks * (dh10 * out_t0[i] + dh11 * in_t1[i])
+    });
+    let norm_sq = crate::curve::quat_dot(p, p);
+    let dt_sec = dt_ticks / ticks_per_sec;
+    if norm_sq >= 1e-24 && norm_sq.is_finite() {
+        let dot_p_dp = crate::curve::quat_dot(p, dp);
+        let proj = dot_p_dp / norm_sq;
+        let inv_norm = 1.0 / libm::sqrt(norm_sq);
+        let dq: [f64; 4] = core::array::from_fn(|i| (dp[i] - proj * p[i]) * inv_norm);
+        let dq_norm = libm::sqrt(crate::curve::quat_dot(dq, dq).max(0.0));
+        let speed = 2.0 * dq_norm / dt_sec;
+        if speed.is_finite() {
+            return speed;
+        }
+    }
+    quat_angle_between(q0, q1) / dt_sec
+}
+
+/// Shared pure angular speed evaluation for `QuatTrack` in deg/s or rad/s, used identically by
+/// `view::graph`, `interaction::hit`, `interaction::selection`, and `FrameSelection`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quat_angular_speed_at(
+    doc: &TimelineDoc,
+    track: &crate::model::QuatTrack,
+    track_id: TrackId,
+    read_view: ReadView,
+    time: TickReal,
+    ticks_per_sec: f64,
+    degrees: bool,
+    segment_idx: Option<usize>,
+    cursor: &mut crate::eval::EvalCursor,
+) -> crate::error::Result<f64> {
+    let times = track.times();
+    if times.len() < 2 || ticks_per_sec <= 0.0 {
+        return Ok(0.0);
+    }
+    let first = TickReal::from_tick(times[0]);
+    let last = TickReal::from_tick(times[times.len() - 1]);
+    if time < first || time > last {
+        return Ok(0.0);
+    }
+    let idx = if let Some(explicit) = segment_idx {
+        explicit.min(times.len() - 2)
+    } else if time == last {
+        times.len() - 2
+    } else {
+        times
+            .partition_point(|&t| TickReal::from_tick(t) <= time)
+            .saturating_sub(1)
+            .min(times.len() - 2)
+    };
+    let t0 = times[idx];
+    let t1 = times[idx + 1];
+    let dt_ticks = t1.diff_i128(t0) as f64;
+    if dt_ticks <= 0.0 {
+        return Ok(0.0);
+    }
+    let rad_s = match track.interps()[idx] {
+        crate::curve::QuatInterp::Constant => 0.0,
+        crate::curve::QuatInterp::Slerp => {
+            let dt_sec = dt_ticks / ticks_per_sec;
+            quat_angle_between(track.quats()[idx], track.quats()[idx + 1]) / dt_sec
+        }
+        crate::curve::QuatInterp::CubicHermite => {
+            let u = time.ratio_in_span(t0, t1);
+            quat_hermite_angular_speed_rad_s(track, idx, u, dt_ticks, ticks_per_sec)
+        }
+        crate::curve::QuatInterp::Squad => {
+            let hi = (dt_ticks * 0.25).max(1e-6);
+            let lo = 1.0_f64.min(hi);
+            let eps_ticks = (dt_ticks * 1e-4).clamp(lo, hi);
+            let eps = TickReal::try_from_f64(eps_ticks).unwrap_or(TickReal::from_tick(Tick(1)));
+            let r0 = TickReal::from_tick(t0);
+            let r1 = TickReal::from_tick(t1);
+            let (ta, tb) = if let Some(next) = time.checked_add(eps)
+                && next <= r1
+            {
+                (time, next)
+            } else if let Some(prev) = time.checked_sub(eps)
+                && prev >= r0
+            {
+                (prev, time)
+            } else {
+                (r0, r1)
+            };
+            let actual_dt = tb.diff_f64(ta);
+            if actual_dt <= 0.0 {
+                0.0
+            } else {
+                let qa =
+                    crate::eval::evaluate_quat_at_view(doc, track_id, ta, read_view, Some(cursor))?;
+                let qb =
+                    crate::eval::evaluate_quat_at_view(doc, track_id, tb, read_view, Some(cursor))?;
+                quat_angle_between(qa, qb) / (actual_dt / ticks_per_sec)
+            }
+        }
+    };
+    let value = if degrees {
+        rad_s * (180.0 / core::f64::consts::PI)
+    } else {
+        rad_s
+    };
+    Ok(if value.is_finite() { value } else { 0.0 })
+}
+
+/// Shared pure Graph Editor Y-value evaluation for a `QuatTrack` key at `dense_idx`.
+/// Returns `(values, series_count)` matching `project_quat_component` (4 series: X/Y/Z/W)
+/// and `project_quat_angular_velocity` (1 series: deg/s or rad/s) bit-for-bit.
+pub(crate) fn quat_graph_key_values(
+    doc: &TimelineDoc,
+    track: &crate::model::QuatTrack,
+    track_id: TrackId,
+    read_view: ReadView,
+    mode: crate::view::QuatGraphMode,
+    dense_idx: usize,
+    cursor: &mut crate::eval::EvalCursor,
+) -> crate::error::Result<([f64; 4], usize)> {
+    match mode {
+        crate::view::QuatGraphMode::ComponentsXyzw => Ok((track.quats()[dense_idx], 4)),
+        crate::view::QuatGraphMode::AngularVelocityDeg
+        | crate::view::QuatGraphMode::AngularVelocityRad => {
+            let tick = track.times()[dense_idx];
+            let ticks_per_sec = doc.timebase().ticks_per_second as f64;
+            let degrees = mode == crate::view::QuatGraphMode::AngularVelocityDeg;
+            let value = quat_angular_speed_at(
+                doc,
+                track,
+                track_id,
+                read_view,
+                tick.into(),
+                ticks_per_sec,
+                degrees,
+                None,
+                cursor,
+            )?;
+            Ok(([value, 0.0, 0.0, 0.0], 1))
+        }
+    }
+}
+
+pub(crate) fn quat_component_normalization_bounds(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    read_view: ReadView,
+    min: TickReal,
+    max: TickReal,
+    comp: u8,
+) -> crate::error::Result<[f64; 2]> {
+    let c = usize::from(comp.min(3));
+    let first = crate::eval::evaluate_quat_at_view(doc, track_id, min, read_view, None)?[c];
+    let last = crate::eval::evaluate_quat_at_view(doc, track_id, max, read_view, None)?[c];
+    let mut lo = first.min(last);
+    let mut hi = first.max(last);
+    let track = doc.resolve_quat_track(track_id, read_view)?;
+    let times = track.times();
+    let start = times.partition_point(|&t| TickReal::from_tick(t) < min);
+    let end = times.partition_point(|&t| TickReal::from_tick(t) <= max);
+    for i in start..end {
+        let v = track.quats()[i][c];
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Ok([lo, hi])
+}
+
+pub(crate) fn quat_velocity_normalization_bounds(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    read_view: ReadView,
+    min: TickReal,
+    max: TickReal,
+    degrees: bool,
+) -> crate::error::Result<[f64; 2]> {
+    let track = doc.resolve_quat_track(track_id, read_view)?;
+    let ticks_per_sec = doc.timebase().ticks_per_second as f64;
+    let mut cursor = crate::eval::EvalCursor::new();
+    let mut lo = 0.0_f64;
+    let mut hi = 0.0_f64;
+    let steps = 32usize;
+    let extent = max.0.abs_diff(min.0);
+    let whole = extent / steps as u128;
+    let rem = extent % steps as u128;
+    for step in 0..=steps {
+        let offset = whole * step as u128 + rem * step as u128 / steps as u128;
+        let t = TickReal(min.0.wrapping_add(offset as i128));
+        let v = quat_angular_speed_at(
+            doc,
+            track,
+            track_id,
+            read_view,
+            t,
+            ticks_per_sec,
+            degrees,
+            None,
+            &mut cursor,
+        )?;
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Ok([lo, hi])
+}
+
+/// Shared per-series normalization bounds for a `QuatTrack` in Graph Editor modes,
+/// matching `view::graph::project` bit-for-bit.
+pub(crate) fn quat_graph_normalization_bounds(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    read_view: ReadView,
+    mode: crate::view::QuatGraphMode,
+    min: TickReal,
+    max: TickReal,
+    series_idx: usize,
+) -> crate::error::Result<[f64; 2]> {
+    match mode {
+        crate::view::QuatGraphMode::ComponentsXyzw => quat_component_normalization_bounds(
+            doc,
+            track_id,
+            read_view,
+            min,
+            max,
+            series_idx.min(3) as u8,
+        ),
+        crate::view::QuatGraphMode::AngularVelocityDeg => {
+            quat_velocity_normalization_bounds(doc, track_id, read_view, min, max, true)
+        }
+        crate::view::QuatGraphMode::AngularVelocityRad => {
+            quat_velocity_normalization_bounds(doc, track_id, read_view, min, max, false)
+        }
+    }
+}
+
+/// Shared aggregate Graph Editor Y-value bounds for framing a `QuatTrack` over `[min, max]`.
+pub(crate) fn quat_graph_range_bounds(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    read_view: ReadView,
+    mode: crate::view::QuatGraphMode,
+    min: TickReal,
+    max: TickReal,
+) -> crate::error::Result<[f64; 2]> {
+    let track = doc.resolve_quat_track(track_id, read_view)?;
+    match mode {
+        crate::view::QuatGraphMode::ComponentsXyzw => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for comp in 0..4u8 {
+                let [c_lo, c_hi] =
+                    quat_component_normalization_bounds(doc, track_id, read_view, min, max, comp)?;
+                lo = lo.min(c_lo);
+                hi = hi.max(c_hi);
+            }
+            Ok([lo, hi])
+        }
+        crate::view::QuatGraphMode::AngularVelocityDeg
+        | crate::view::QuatGraphMode::AngularVelocityRad => {
+            let degrees = mode == crate::view::QuatGraphMode::AngularVelocityDeg;
+            let [mut lo, mut hi] =
+                quat_velocity_normalization_bounds(doc, track_id, read_view, min, max, degrees)?;
+            let mut cursor = crate::eval::EvalCursor::new();
+            let times = track.times();
+            let start = times.partition_point(|&t| TickReal::from_tick(t) < min);
+            let end = times.partition_point(|&t| TickReal::from_tick(t) <= max);
+            for i in start..end {
+                let ([v, ..], _) =
+                    quat_graph_key_values(doc, track, track_id, read_view, mode, i, &mut cursor)?;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            Ok([lo, hi])
+        }
+    }
+}

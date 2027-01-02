@@ -16,7 +16,7 @@ impl TimelineSession {
             extremum_lock,
             track_extremum_locks,
             ghost_keys,
-        ) = match &self.gesture {
+        ) = match self.gesture.as_ref() {
             Some(Gesture::Curve(drag)) => (
                 &[][..],
                 &[][..],
@@ -61,7 +61,7 @@ impl TimelineSession {
             row_height_overrides: &self.row_height_overrides,
             collapsed_tracks: &self.collapsed_tracks,
             track_filter: Some(&self.track_filter),
-            track_filter_selection: match &self.gesture {
+            track_filter_selection: match self.gesture.as_ref() {
                 Some(Gesture::Marquee(marquee)) if self.track_filter.selected_only => {
                     Some(&marquee.baseline)
                 }
@@ -75,7 +75,7 @@ impl TimelineSession {
             cursor: self.cursor,
             hover_time: self.hover_time,
             playhead: self.playback.playhead(),
-            work_range: self.work_range,
+            work_range: self.effective_work_range(),
             loop_range: self.effective_loop_range(),
             loop_selection: self.effective_loop_selection(),
             loop_enabled: self.loop_enabled(),
@@ -88,7 +88,7 @@ impl TimelineSession {
             live_reflow_clips,
             live_reflow_clip_data,
             live_reflow_markers,
-            live_clip_fade: match &self.gesture {
+            live_clip_fade: match self.gesture.as_ref() {
                 Some(Gesture::ClipFade(drag)) if drag.lease.is_none() => {
                     Some((drag.track, drag.clip, drag.current_fades))
                 }
@@ -115,7 +115,7 @@ impl TimelineSession {
     /// draws new split fragments by ID. An empty slice means the Begin layout is in effect.
     pub fn live_reflow_clips(&self) -> &[RippleGhostClip] {
         #[cfg(feature = "nle")]
-        if let Some(Gesture::Clip { drag, .. }) = &self.gesture
+        if let Some(Gesture::Clip { drag, .. }) = self.gesture.as_ref()
             && drag.mode == RipplePreviewMode::LiveReflow
         {
             return &drag.placements;
@@ -125,7 +125,7 @@ impl TimelineSession {
 
     pub fn live_reflow_markers(&self) -> &[(MarkerId, TickRange)] {
         #[cfg(feature = "nle")]
-        if let Some(Gesture::Clip { drag, .. }) = &self.gesture
+        if let Some(Gesture::Clip { drag, .. }) = self.gesture.as_ref()
             && drag.mode == RipplePreviewMode::LiveReflow
         {
             return &drag.marker_placements;
@@ -135,7 +135,7 @@ impl TimelineSession {
 
     pub fn clip_feasibility(&self) -> Option<EditFeasibility> {
         #[cfg(feature = "nle")]
-        if let Some(Gesture::Clip { drag, .. }) = &self.gesture {
+        if let Some(Gesture::Clip { drag, .. }) = self.gesture.as_ref() {
             return Some(drag.feasibility);
         }
         None
@@ -144,6 +144,12 @@ impl TimelineSession {
     pub fn hit_test(&self, doc: &TimelineDoc, pointer_px: Point) -> HitTarget {
         self.refresh_cage(doc);
         self.oracle(doc, true).hit_test(pointer_px)
+    }
+
+    /// Reference brute-force hit-test bypassing [`super::super::GraphSpatialIndex`].
+    pub fn hit_test_brute_force(&self, doc: &TimelineDoc, pointer_px: Point) -> HitTarget {
+        self.refresh_cage(doc);
+        self.oracle(doc, true).hit_test_brute_force(pointer_px)
     }
 
     /// Resolves a canvas-local point using this pane's current projection and hit radii.
@@ -158,7 +164,11 @@ impl TimelineSession {
         Ok(self.hit_test(doc, point_px))
     }
 
-    pub(super) fn oracle<'a>(&'a self, doc: &'a TimelineDoc, cage: bool) -> HitTest<'a> {
+    pub(in crate::interaction) fn oracle<'a>(
+        &'a self,
+        doc: &'a TimelineDoc,
+        cage: bool,
+    ) -> HitTest<'a> {
         let mut overlay = self.overlay_input();
         // A noninteractive cage must not intercept keys or empty-space marquee starts.
         if !cage || !self.capabilities.contains(Caps::KEY_EDIT) {
@@ -170,14 +180,23 @@ impl TimelineSession {
             grouped.keys.sort_unstable();
             grouped.version = self.selection.version;
         }
-        let mut oracle = HitTest::with_index(
-            doc,
-            &self.viewport,
-            self.read_view(),
-            &overlay,
-            Some(&self.grouped),
-        );
+        let view = self.read_view();
+        let mut oracle =
+            HitTest::with_index(doc, &self.viewport, view, &overlay, Some(&self.grouped));
         oracle.rows = self.try_refresh_rows(doc).ok().map(|()| &self.rows);
+        oracle.spatial = Some(&self.spatial);
+        oracle.spatial_cache_key = Some(super::super::spatial::SpatialCacheKey {
+            stamp: doc.stamp(),
+            preview_seq: (view != ReadView::Committed).then(|| doc.preview_seq()),
+            read_view: view,
+            viewport: self.viewport,
+            row_versions: self.row_versions(),
+            pinned_curves: self.pinned_curves.version,
+            curve_isolation: self.curve_isolation,
+            extremum_lock: overlay
+                .extremum_lock
+                .map(|(a, b)| (a.to_bits(), b.to_bits())),
+        });
         oracle.playhead_hit_mode = self.profile.playhead_hit_mode;
         oracle.radii = self.hit_radii;
         oracle

@@ -13,13 +13,17 @@ use crate::curve::{
     CurveModifier, Extrapolation, Interpolation, KeyTangent, QuatInterp, SpanValueBounds,
     bezier_parameter_at_real, de_casteljau_split_at_u, eval_easing, eval_modifier_time,
     eval_modifier_value, eval_span_at_real, extrapolation_endpoint_slope, map_extrapolation,
-    modifier::next_range_boundary, monotone_span_handles, quat_conj, quat_dot, quat_mul,
+    modifier::next_range_boundary, monotone_span_handles, quat_dot,
 };
 use crate::error::{CoreError, Result};
 use crate::eval::{EvalCursor, evaluate_curve_at_view, evaluate_quat_at_view};
 use crate::id::{KeyId, TrackId};
+use crate::interaction::geometry::{
+    quat_angle_between, quat_angular_speed_at, quat_component_normalization_bounds,
+    quat_velocity_normalization_bounds,
+};
 use crate::model::{
-    CurveSamples, QuatTrack, TimelineDoc, UnitTag,
+    CurveSamples, TimelineDoc, UnitTag,
     preview::{ReadView, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickReal};
@@ -672,13 +676,23 @@ fn project_curve(
     };
     let count = times.len().saturating_sub(1);
     let root = tree.cached_full_bounds(count).filter(|_| cull);
-    let authored_controls_visible = root.is_none_or(|b| !outside(axis, b));
+    let visible_authored_bounds = if !cull || count == 0 {
+        None
+    } else if root.is_some_and(|b| outside(axis, b)) {
+        root
+    } else if committed.modifiers().is_empty() {
+        tree.query_range_bounds_cached(samples, window.min, window.max)
+    } else {
+        root
+    };
+    let authored_controls_visible = visible_authored_bounds.is_none_or(|b| !outside(axis, b));
     // Each node includes the outgoing key at both ends. A skipped run can also
     // bypass static key projection, while its last key still starts the next span.
     let skip_block = |index: usize, start: usize| {
         if cull && count >= 64 && index < count {
-            for (level, width) in [(1, 256), (0, 64)] {
-                if (index == start || index.is_multiple_of(width))
+            for (level, width) in [(2, 1024), (1, 256), (0, 64)] {
+                if count >= width
+                    && (index == start || index.is_multiple_of(width))
                     && tree
                         .cached_block(count, index / width, level)
                         .is_some_and(|b| outside(axis, b))
@@ -832,6 +846,9 @@ fn project_curve(
         return Ok((dense, key_lod_alpha));
     }
     project_exterior(doc, graph, samples, out)?;
+    if !authored_controls_visible {
+        return Ok((dense, key_lod_alpha));
+    }
     if dense {
         super::m4::project(doc, graph, out)?;
         return Ok((true, 0));
@@ -2089,152 +2106,14 @@ fn quat_component_normalization_range(
     track_id: TrackId,
     comp: u8,
 ) -> Result<[f64; 2]> {
-    let c = usize::from(comp.min(3));
-    let window = input.window;
-    let first = evaluate_quat_at_view(doc, track_id, window.min, input.read_view, None)?[c];
-    let last = evaluate_quat_at_view(doc, track_id, window.max, input.read_view, None)?[c];
-    let mut lo = first.min(last);
-    let mut hi = first.max(last);
-    let track = doc.resolve_quat_track(track_id, input.read_view)?;
-    let visible = window.key_indices(track.times());
-    for i in visible {
-        let v = track.quats()[i][c];
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    Ok([lo, hi])
-}
-
-#[inline]
-fn quat_angle_between(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let rel = quat_mul(quat_conj(a), b);
-    let v_norm = libm::hypot(libm::hypot(rel[0], rel[1]), rel[2]);
-    2.0 * libm::atan2(v_norm, rel[3].abs())
-}
-
-fn quat_hermite_angular_speed_rad_s(
-    track: &QuatTrack,
-    index: usize,
-    u: f64,
-    dt_ticks: f64,
-    ticks_per_sec: f64,
-) -> f64 {
-    if dt_ticks <= 0.0 || ticks_per_sec <= 0.0 {
-        return 0.0;
-    }
-    let u = u.clamp(0.0, 1.0);
-    let v = 1.0 - u;
-    let q0 = track.quats()[index];
-    let q1 = track.quats()[index + 1];
-    let out_t0 = track.out_tangents()[index];
-    let in_t1 = track.in_tangents()[index + 1];
-    let h00 = (1.0 + 2.0 * u) * v * v;
-    let h01 = (1.0 + 2.0 * v) * u * u;
-    let h10 = u * v * v;
-    let h11 = -u * u * v;
-    let dh00 = -6.0 * u * v;
-    let dh01 = 6.0 * u * v;
-    let dh10 = v * (1.0 - 3.0 * u);
-    let dh11 = u * (3.0 * u - 2.0);
-    let p: [f64; 4] = core::array::from_fn(|i| {
-        h00 * q0[i] + h01 * q1[i] + dt_ticks * (h10 * out_t0[i] + h11 * in_t1[i])
-    });
-    let dp: [f64; 4] = core::array::from_fn(|i| {
-        dh00 * q0[i] + dh01 * q1[i] + dt_ticks * (dh10 * out_t0[i] + dh11 * in_t1[i])
-    });
-    let norm_sq = quat_dot(p, p);
-    let dt_sec = dt_ticks / ticks_per_sec;
-    if norm_sq >= 1e-24 && norm_sq.is_finite() {
-        let dot_p_dp = quat_dot(p, dp);
-        let proj = dot_p_dp / norm_sq;
-        let inv_norm = 1.0 / libm::sqrt(norm_sq);
-        let dq: [f64; 4] = core::array::from_fn(|i| (dp[i] - proj * p[i]) * inv_norm);
-        let dq_norm = libm::sqrt(quat_dot(dq, dq).max(0.0));
-        let speed = 2.0 * dq_norm / dt_sec;
-        if speed.is_finite() {
-            return speed;
-        }
-    }
-    quat_angle_between(q0, q1) / dt_sec
-}
-
-#[allow(clippy::too_many_arguments)]
-fn quat_angular_speed_at(
-    doc: &TimelineDoc,
-    track: &QuatTrack,
-    track_id: TrackId,
-    read_view: ReadView,
-    time: TickReal,
-    ticks_per_sec: f64,
-    degrees: bool,
-    segment_idx: Option<usize>,
-    cursor: &mut EvalCursor,
-) -> Result<f64> {
-    let times = track.times();
-    if times.len() < 2 || ticks_per_sec <= 0.0 {
-        return Ok(0.0);
-    }
-    let first = TickReal::from_tick(times[0]);
-    let last = TickReal::from_tick(times[times.len() - 1]);
-    if time < first || time > last {
-        return Ok(0.0);
-    }
-    let idx = if let Some(explicit) = segment_idx {
-        explicit.min(times.len() - 2)
-    } else if time == last {
-        times.len() - 2
-    } else {
-        times
-            .partition_point(|&t| TickReal::from_tick(t) <= time)
-            .saturating_sub(1)
-            .min(times.len() - 2)
-    };
-    let t0 = times[idx];
-    let t1 = times[idx + 1];
-    let dt_ticks = t1.diff_i128(t0) as f64;
-    if dt_ticks <= 0.0 {
-        return Ok(0.0);
-    }
-    let rad_s = match track.interps()[idx] {
-        QuatInterp::Constant => 0.0,
-        QuatInterp::Slerp => {
-            let dt_sec = dt_ticks / ticks_per_sec;
-            quat_angle_between(track.quats()[idx], track.quats()[idx + 1]) / dt_sec
-        }
-        QuatInterp::CubicHermite => {
-            let u = time.ratio_in_span(t0, t1);
-            quat_hermite_angular_speed_rad_s(track, idx, u, dt_ticks, ticks_per_sec)
-        }
-        QuatInterp::Squad => {
-            let hi = (dt_ticks * 0.25).max(1e-6);
-            let lo = 1.0_f64.min(hi);
-            let eps_ticks = (dt_ticks * 1e-4).clamp(lo, hi);
-            let eps = TickReal::try_from_f64(eps_ticks).unwrap_or(TickReal::from_tick(Tick(1)));
-            let r0 = TickReal::from_tick(t0);
-            let r1 = TickReal::from_tick(t1);
-            let (ta, tb) = if let Some(next) = time.checked_add(eps)
-                && next <= r1
-            {
-                (time, next)
-            } else if let Some(prev) = time.checked_sub(eps)
-                && prev >= r0
-            {
-                (prev, time)
-            } else {
-                (r0, r1)
-            };
-            let actual_dt = tb.diff_f64(ta);
-            if actual_dt <= 0.0 {
-                0.0
-            } else {
-                let qa = evaluate_quat_at_view(doc, track_id, ta, read_view, Some(cursor))?;
-                let qb = evaluate_quat_at_view(doc, track_id, tb, read_view, Some(cursor))?;
-                quat_angle_between(qa, qb) / (actual_dt / ticks_per_sec)
-            }
-        }
-    };
-    let value = if degrees { rad_s * (180.0 / PI) } else { rad_s };
-    Ok(if value.is_finite() { value } else { 0.0 })
+    quat_component_normalization_bounds(
+        doc,
+        track_id,
+        input.read_view,
+        input.window.min,
+        input.window.max,
+        comp,
+    )
 }
 
 fn quat_velocity_normalization_range(
@@ -2243,34 +2122,14 @@ fn quat_velocity_normalization_range(
     track_id: TrackId,
     degrees: bool,
 ) -> Result<[f64; 2]> {
-    let track = doc.resolve_quat_track(track_id, input.read_view)?;
-    let ticks_per_sec = doc.timebase().ticks_per_second as f64;
-    let window = input.window;
-    let mut cursor = EvalCursor::new();
-    let mut lo = 0.0_f64;
-    let mut hi = 0.0_f64;
-    let steps = 32usize;
-    let extent = window.max.0.abs_diff(window.min.0);
-    let whole = extent / steps as u128;
-    let rem = extent % steps as u128;
-    for step in 0..=steps {
-        let offset = whole * step as u128 + rem * step as u128 / steps as u128;
-        let t = TickReal(window.min.0.wrapping_add(offset as i128));
-        let v = quat_angular_speed_at(
-            doc,
-            track,
-            track_id,
-            input.read_view,
-            t,
-            ticks_per_sec,
-            degrees,
-            None,
-            &mut cursor,
-        )?;
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    Ok([lo, hi])
+    quat_velocity_normalization_bounds(
+        doc,
+        track_id,
+        input.read_view,
+        input.window.min,
+        input.window.max,
+        degrees,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3173,5 +3032,103 @@ pub(super) fn project_ghost_curve(
                 out_segments,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod y_cull_tests {
+    use crate::curve::{Interpolation, KeyTangent, TangentMode};
+    use crate::id::DocId;
+    use crate::model::{CurveKey, CurveTrack, TimelineDoc, TrackKind, preview::ReadView};
+    use crate::time::Tick;
+    use crate::view::{
+        TimelineViewSnapshot, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
+        build_view_snapshot,
+    };
+
+    #[test]
+    fn visible_window_envelope_y_culling_matches_unculled_and_allocates_zero_bytes() {
+        let mut doc = TimelineDoc::new(DocId(909));
+        let linear = KeyTangent {
+            interpolation: Interpolation::Linear,
+            tangent_mode: TangentMode::Free,
+            ..KeyTangent::default()
+        };
+        let mut off_window = CurveTrack::default();
+        off_window
+            .insert_key(CurveKey::new(Tick(0), 5.0, linear))
+            .unwrap();
+        off_window
+            .insert_key(CurveKey::new(Tick(10), 500.0, linear))
+            .unwrap();
+        for i in 0..80 {
+            off_window
+                .insert_key(CurveKey::new(
+                    Tick(500 + i * 2),
+                    500.0 + (i % 5) as f64,
+                    linear,
+                ))
+                .unwrap();
+        }
+        let off_track = doc.add_track(None, TrackKind::Curve(off_window)).unwrap();
+
+        let mut visible = CurveTrack::default();
+        visible
+            .insert_key(CurveKey::new(Tick(500), 2.0, linear))
+            .unwrap();
+        visible
+            .insert_key(CurveKey::new(Tick(600), 8.0, linear))
+            .unwrap();
+        let vis_track = doc.add_track(None, TrackKind::Curve(visible)).unwrap();
+
+        let viewport = Viewport2D {
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            time_min: Tick(500).into(),
+            time_spanned: 100.0,
+            canvas_px: (400.0, 280.0),
+            value_min: 0.0,
+            value_max: 10.0,
+            ..Viewport2D::default()
+        };
+        let overlay = ViewOverlayInput::default();
+
+        let mut culled = TimelineViewSnapshot::default();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut culled,
+        )
+        .unwrap();
+        let mut unculled = TimelineViewSnapshot::default();
+        unculled.disable_culling = true;
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut unculled,
+        )
+        .unwrap();
+
+        assert!(!culled.graph_keys.iter().any(|k| k.track_id == off_track));
+        assert!(culled.graph_keys.iter().any(|k| k.track_id == vis_track));
+        assert_eq!(culled.graph_keys, unculled.graph_keys);
+        assert_eq!(culled.curve_segments, unculled.curve_segments);
+
+        let alloc = allocation_counter::measure(|| {
+            build_view_snapshot(
+                &mut doc,
+                ReadView::Committed,
+                &viewport,
+                &overlay,
+                &mut culled,
+            )
+            .unwrap();
+        });
+        assert_eq!(alloc.bytes_total, 0);
     }
 }

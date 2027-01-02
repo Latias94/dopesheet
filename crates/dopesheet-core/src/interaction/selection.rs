@@ -357,13 +357,20 @@ impl MarqueeId for (TrackId, KeyId) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MarqueePane {
+    DopeSheet,
+    Graph,
+    None,
+}
+
 #[derive(Debug)]
 pub(super) struct Marquee {
     pub baseline: SelectionSet,
     pub origin: Point,
     origin_tick: crate::time::TickReal,
     origin_scroll_y_px: f32,
-    origin_in_sheet: bool,
+    origin_pane: MarqueePane,
     pub row: Option<TrackId>,
     pub moved: bool,
     pub intent: SelectionIntent,
@@ -399,18 +406,27 @@ impl Marquee {
                 markers += index.markers().len();
             }
         }
-        let origin_in_sheet = geometry
-            .viewport
-            .pane_y_ranges()
+        let panes = geometry.viewport.pane_y_ranges();
+        let origin_pane = if panes
             .dopesheet
-            .is_some_and(|pane| super::geometry::in_pane(origin.1, pane));
+            .is_some_and(|pane| super::geometry::in_pane(origin.1, pane))
+        {
+            MarqueePane::DopeSheet
+        } else if panes
+            .graph
+            .is_some_and(|pane| super::geometry::in_pane(origin.1, pane))
+        {
+            MarqueePane::Graph
+        } else {
+            MarqueePane::None
+        };
         Self {
             targets,
             baseline: selection.clone(),
             origin,
             origin_tick,
             origin_scroll_y_px,
-            origin_in_sheet,
+            origin_pane,
             row,
             moved: false,
             intent,
@@ -445,7 +461,7 @@ impl Marquee {
         pointer: Point,
         threshold_px: f32,
     ) -> (SelectionRectPx, bool) {
-        let origin_y = if self.origin_in_sheet {
+        let origin_y = if self.origin_pane == MarqueePane::DopeSheet {
             self.origin.1 - (geometry.viewport.scroll_y_px - self.origin_scroll_y_px)
         } else {
             self.origin.1
@@ -543,100 +559,197 @@ impl Marquee {
         };
         let geometry = geometry.with_resolved_axis();
         let panes = geometry.viewport.pane_y_ranges();
-        let cached = geometry.visibility.cache.map(core::cell::RefCell::borrow);
-        let row_axis = panes.dopesheet.and_then(|pane| {
-            cached
-                .as_ref()
-                .map(|r| r.expanded.for_pane(geometry.viewport, pane))
-        });
-        let y_inside = |y: f64| (f64::from(rect.min_y)..=f64::from(rect.max_y)).contains(&y);
-        for (row, (track, entry)) in geometry.rows().enumerate() {
-            if !self.include_locked && !editable(geometry.doc, track) {
-                continue;
+        let in_x_tick = |tick: crate::time::Tick| -> bool {
+            if let Some((lo_real, hi_real)) = exact_real {
+                (lo_real..=hi_real).contains(&crate::time::TickReal::from_tick(tick))
+            } else {
+                let x = time_axis.tick_to_x(tick.into());
+                time_axis.contains(tick.into())
+                    && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
             }
-            let row_key = row_axis.is_some_and(|axis| {
-                let (top, bottom) = axis.screen_bounds(row);
-                let center = crate::view::RowAxis::screen_center((top, bottom));
-                (axis.pane_top_px()..axis.pane_bottom_px()).contains(&center) && y_inside(center)
-            });
-            if self.targets.contains(Targets::KEYS) {
-                let dim_unpinned_graph = geometry.visibility.raw.curve_isolation
-                    == crate::view::CurveIsolationMode::DimUnpinned
-                    && !geometry.visibility.raw.pinned_curves.is_empty()
-                    && !geometry.visibility.raw.pinned_curves.contains(&track);
-                if row_key || !dim_unpinned_graph {
-                    // The sheet includes every gesture key, hence also every graph survivor
-                    // at the same x. A row hit already covers the union in Split mode.
-                    let keys = if row_key {
-                        geometry.keys(track, entry)
-                    } else {
-                        geometry.graph_keys(track, entry)
-                    };
-                    let axis = (!dim_unpinned_graph)
-                        .then(|| panes.graph.map(|_| geometry.axis(track, None)))
-                        .flatten();
-                    for key in keys.within(min, max) {
-                        let x = time_axis.tick_to_x(key.tick.into());
-                        let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
-                            |((pane, axis), value)| {
-                                let y = geometry.y(value, axis, pane);
-                                (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
-                            },
-                        );
-                        let in_x = if let Some((lo_real, hi_real)) = exact_real {
-                            (lo_real..=hi_real)
-                                .contains(&crate::time::TickReal::from_tick(key.tick))
-                        } else {
-                            time_axis.contains(key.tick.into())
-                                && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
-                        };
-                        if key.id != EPHEMERAL_KEY && (row_key || graph_key) && in_x {
-                            self.hits.keys.push((track, key.id));
+        };
+        match self.origin_pane {
+            MarqueePane::None => {}
+            MarqueePane::DopeSheet => {
+                let Some(sheet_pane) = panes.dopesheet else {
+                    return;
+                };
+                let scrolled_y = live_origin.1 < sheet_pane.0 || live_origin.1 > sheet_pane.1;
+                let (eff_min_y, eff_max_y) = if scrolled_y {
+                    let clamped_ptr_y = pointer.1.clamp(sheet_pane.0, sheet_pane.1);
+                    (
+                        live_origin.1.min(clamped_ptr_y),
+                        live_origin.1.max(clamped_ptr_y),
+                    )
+                } else {
+                    (rect.min_y.max(sheet_pane.0), rect.max_y.min(sheet_pane.1))
+                };
+                if eff_min_y > eff_max_y {
+                    return;
+                }
+                let eff_min_y = f64::from(eff_min_y);
+                let eff_max_y = f64::from(eff_max_y);
+                for (track, entry, (top, bottom)) in geometry.sheet_rows(sheet_pane) {
+                    if !self.include_locked && !editable(geometry.doc, track) {
+                        continue;
+                    }
+                    let center = crate::view::RowAxis::screen_center((top, bottom));
+                    let row_key = (eff_min_y..=eff_max_y).contains(&center);
+                    if self.targets.contains(Targets::KEYS) && row_key {
+                        for key in geometry.keys(track, entry).within(min, max) {
+                            if key.id != EPHEMERAL_KEY && in_x_tick(key.tick) {
+                                self.hits.keys.push((track, key.id));
+                            }
+                        }
+                    }
+                    if self.targets.contains(Targets::MARKERS)
+                        && row_key
+                        && matches!(entry.kind(), TrackKind::Marker(_))
+                        && let Ok(index) = geometry.doc.resolve_marker_track(track, geometry.view)
+                    {
+                        let first = index.max_end().partition_point(|&end| end < min);
+                        for &id in &index.markers()[first..] {
+                            let Some(marker) = geometry.doc.resolve_marker(id, geometry.view)
+                            else {
+                                continue;
+                            };
+                            if marker.range.start() > max {
+                                break;
+                            }
+                            if intersects(marker.range) {
+                                self.hits.markers.push(id);
+                            }
+                        }
+                    }
+                    if self.targets.contains(Targets::CLIPS)
+                        && matches!(entry.kind(), TrackKind::Clip(_))
+                        && top <= eff_max_y
+                        && bottom > eff_min_y
+                        && let Ok(index) = geometry.doc.resolve_clip_track(track, geometry.view)
+                    {
+                        let first = index.max_end().partition_point(|&end| end < min);
+                        for &id in &index.clips()[first..] {
+                            let Some(range) = geometry
+                                .doc
+                                .resolve_clip(id, geometry.view)
+                                .and_then(|clip| clip.range().ok())
+                            else {
+                                continue;
+                            };
+                            if range.start() > max {
+                                break;
+                            }
+                            if intersects(range) && geometry.doc.clip(id).is_some() {
+                                self.hits.clips.push(id);
+                            }
                         }
                     }
                 }
             }
-            if self.targets.contains(Targets::MARKERS)
-                && row_key
-                && matches!(entry.kind(), TrackKind::Marker(_))
-                && let Ok(index) = geometry.doc.resolve_marker_track(track, geometry.view)
-            {
-                let first = index.max_end().partition_point(|&end| end < min);
-                for &id in &index.markers()[first..] {
-                    let Some(marker) = geometry.doc.resolve_marker(id, geometry.view) else {
-                        continue;
-                    };
-                    if marker.range.start() > max {
-                        break;
-                    }
-                    if intersects(marker.range) {
-                        self.hits.markers.push(id);
-                    }
+            MarqueePane::Graph => {
+                if !self.targets.contains(Targets::KEYS) {
+                    return;
                 }
-            }
-            if self.targets.contains(Targets::CLIPS)
-                && matches!(entry.kind(), TrackKind::Clip(_))
-                && let Ok(index) = geometry.doc.resolve_clip_track(track, geometry.view)
-                && row_axis
-                    .and_then(|axis| axis.clipped_screen_bounds(row))
-                    .is_some_and(|(lo, hi)| {
-                        lo <= f64::from(rect.max_y) && hi > f64::from(rect.min_y)
-                    })
-            {
-                let first = index.max_end().partition_point(|&end| end < min);
-                for &id in &index.clips()[first..] {
-                    let Some(range) = geometry
-                        .doc
-                        .resolve_clip(id, geometry.view)
-                        .and_then(|clip| clip.range().ok())
-                    else {
+                let Some(graph_pane) = panes.graph else {
+                    return;
+                };
+                let eff_min_y = f64::from(rect.min_y.max(graph_pane.0));
+                let eff_max_y = f64::from(rect.max_y.min(graph_pane.1));
+                if eff_min_y > eff_max_y {
+                    return;
+                }
+                let y_inside = |y: f64| {
+                    (f64::from(graph_pane.0)..=f64::from(graph_pane.1)).contains(&y)
+                        && (eff_min_y..=eff_max_y).contains(&y)
+                };
+                let quat_mode = geometry.viewport.quat_graph_mode;
+                let normalized = geometry.normalized();
+                let mut cursor = crate::eval::EvalCursor::new();
+                for (track, entry) in geometry.rows() {
+                    if !self.include_locked && !editable(geometry.doc, track) {
                         continue;
-                    };
-                    if range.start() > max {
-                        break;
                     }
-                    if intersects(range) && geometry.doc.clip(id).is_some() {
-                        self.hits.clips.push(id);
+                    let dim_unpinned_graph = geometry.visibility.raw.curve_isolation
+                        == crate::view::CurveIsolationMode::DimUnpinned
+                        && !geometry.visibility.raw.pinned_curves.is_empty()
+                        && !geometry.visibility.raw.pinned_curves.contains(&track);
+                    if dim_unpinned_graph {
+                        continue;
+                    }
+                    match entry.kind() {
+                        TrackKind::Curve(_) => {
+                            let axis = geometry.axis(track, None);
+                            for key in geometry.graph_keys(track, entry).within(min, max) {
+                                let Some(value) = key.value else { continue };
+                                let y = geometry.y(value, axis, graph_pane);
+                                if key.id != EPHEMERAL_KEY && y_inside(y) && in_x_tick(key.tick) {
+                                    self.hits.keys.push((track, key.id));
+                                }
+                            }
+                        }
+                        TrackKind::Quat(_) => {
+                            let Ok(qt) = geometry.doc.resolve_quat_track(track, geometry.view)
+                            else {
+                                continue;
+                            };
+                            let times = qt.times();
+                            let ids = qt.dense_to_key();
+                            let start = times.partition_point(|&t| t < min);
+                            let end = times.partition_point(|&t| t <= max);
+                            if start >= end {
+                                continue;
+                            }
+                            let series_count = match quat_mode {
+                                crate::view::QuatGraphMode::ComponentsXyzw => 4,
+                                crate::view::QuatGraphMode::AngularVelocityDeg
+                                | crate::view::QuatGraphMode::AngularVelocityRad => 1,
+                            };
+                            let mut axes = [super::geometry::ValueAxis::Raw; 4];
+                            if normalized {
+                                for (s, slot) in axes.iter_mut().enumerate().take(series_count) {
+                                    if let Ok([lo, hi]) =
+                                        super::geometry::quat_graph_normalization_bounds(
+                                            geometry.doc,
+                                            track,
+                                            geometry.view,
+                                            quat_mode,
+                                            time_axis.min,
+                                            time_axis.max,
+                                            s,
+                                        )
+                                    {
+                                        *slot = super::geometry::ValueAxis::Normalized {
+                                            min: lo,
+                                            max: hi,
+                                        };
+                                    }
+                                }
+                            }
+                            for i in start..end {
+                                let tick = times[i];
+                                let key_id = ids[i];
+                                if key_id == EPHEMERAL_KEY || !in_x_tick(tick) {
+                                    continue;
+                                }
+                                let Ok((vals, count)) = super::geometry::quat_graph_key_values(
+                                    geometry.doc,
+                                    qt,
+                                    track,
+                                    geometry.view,
+                                    quat_mode,
+                                    i,
+                                    &mut cursor,
+                                ) else {
+                                    continue;
+                                };
+                                if (0..count)
+                                    .any(|s| y_inside(geometry.y(vals[s], axes[s], graph_pane)))
+                                {
+                                    self.hits.keys.push((track, key_id));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

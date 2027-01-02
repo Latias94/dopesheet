@@ -125,6 +125,8 @@ pub(super) struct CageDependencies {
     view: ReadView,
     selection: u64,
     visibility: (u64, u64, Option<u64>),
+    pinned_curves: u64,
+    curve_isolation: CurveIsolationMode,
     enabled: bool,
     sheet: bool,
     pivot_mode: super::RetimePivotMode,
@@ -151,7 +153,7 @@ impl TimelineSession {
     }
     fn visibility_versions(&self) -> (u64, u64, Option<u64>) {
         let baseline = (self.track_filter.selected_only
-            && matches!(self.gesture, Some(Gesture::Marquee(_))))
+            && matches!(self.gesture.as_ref(), Some(Gesture::Marquee(_))))
         .then_some(self.gesture_token);
         (
             self.collapsed_tracks.version,
@@ -167,6 +169,8 @@ impl TimelineSession {
             view,
             selection: self.selection.version,
             visibility: self.visibility_versions(),
+            pinned_curves: self.pinned_curves.version,
+            curve_isolation: self.curve_isolation,
             enabled: self.retime_cage_enabled,
             sheet: self.viewport.pane_y_ranges().dopesheet.is_some(),
             pivot_mode: self.retime_pivot_mode,
@@ -176,7 +180,7 @@ impl TimelineSession {
     }
 
     fn view_state(&self) -> ViewState {
-        let locks = match &self.gesture {
+        let locks = match self.gesture.as_ref() {
             Some(Gesture::Curve(drag))
                 if drag.extremum_lock.is_some() || !drag.track_extremum_locks.is_empty() =>
             {
@@ -184,7 +188,7 @@ impl TimelineSession {
             }
             _ => None,
         };
-        let (placements, reflow) = match &self.gesture {
+        let (placements, reflow) = match self.gesture.as_ref() {
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. })
                 if !drag.placements.is_empty()
@@ -198,11 +202,11 @@ impl TimelineSession {
             }
             _ => (None, false),
         };
-        let ghost_active = match &self.gesture {
+        let ghost_active = match self.gesture.as_ref() {
             Some(Gesture::Curve(drag)) if !drag.ghost_sources().is_empty() => Some(drag.lease),
             _ => None,
         };
-        let duplicate_ghost = match &self.gesture {
+        let duplicate_ghost = match self.gesture.as_ref() {
             Some(Gesture::DuplicateKeys(drag)) => Some((
                 self.gesture_token,
                 drag.delta_ticks,
@@ -210,7 +214,7 @@ impl TimelineSession {
             )),
             _ => None,
         };
-        let live_clip_fade = match &self.gesture {
+        let live_clip_fade = match self.gesture.as_ref() {
             Some(Gesture::ClipFade(drag)) if drag.lease.is_none() => {
                 Some((drag.track, drag.clip, drag.current_fades))
             }
@@ -235,7 +239,7 @@ impl TimelineSession {
                 value_guide: self.value_guide,
                 rect: self.selection_rect,
                 cage: self.cage.get(),
-                work_range: self.work_range,
+                work_range: self.effective_work_range(),
                 loop_selection: self.effective_loop_selection(),
                 loop_enabled: self.loop_enabled(),
                 ghost_active,

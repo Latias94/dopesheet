@@ -18,7 +18,7 @@ impl TimelineSession {
             return Err(CoreError::EditRejected("missing tangent capability"));
         }
         self.sync_document(doc)?;
-        if self.gesture.is_some() {
+        if self.gesture.is_present() {
             return Err(CoreError::EditRejected(
                 "session already has an active gesture",
             ));
@@ -30,7 +30,7 @@ impl TimelineSession {
         self.hovered = None;
         self.hover_time = None;
         self.gesture_token = super::state::token();
-        self.gesture = Some(Gesture::Breakdown {
+        self.gesture.set_active(Gesture::Breakdown {
             lease,
             changed: false,
             factor: 0.5,
@@ -42,14 +42,14 @@ impl TimelineSession {
     /// the committed curves. Values outside the slider's endpoints overshoot the blend.
     pub fn update_breakdown_scrub(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
-        if self.is_awaiting_commit() {
+        if self.gesture.is_frozen() {
             return Err(CoreError::EditRejected("gesture awaiting commit"));
         }
         let Some(Gesture::Breakdown {
             lease,
             changed,
             factor: stored_factor,
-        }) = &mut self.gesture
+        }) = self.gesture.as_mut_active()
         else {
             return Err(CoreError::EditRejected("no active breakdown scrub"));
         };
@@ -72,15 +72,14 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
     ) -> Result<Option<CommitProposal>> {
         self.check_document(doc)?;
-        let Some(Gesture::Breakdown { lease, changed, .. }) = self.gesture else {
+        let Some(&Gesture::Breakdown { lease, changed, .. }) = self.gesture.as_ref() else {
             return Ok(None);
         };
         let proposal = match finish_breakdown(doc, lease, changed) {
             Ok(proposal) => proposal,
             Err(error) => return self.breakdown_error(doc, error),
         };
-        self.gesture = None;
-        self.clear_drag_overlays();
+        self.end_gesture(None);
         self.refresh_cage(doc);
         Ok(proposal)
     }
@@ -89,12 +88,11 @@ impl TimelineSession {
     /// was still active when cancelled.
     pub fn cancel_breakdown_scrub(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
         self.check_document(doc)?;
-        let Some(Gesture::Breakdown { lease, .. }) = self.gesture else {
+        let Some(&Gesture::Breakdown { lease, .. }) = self.gesture.as_ref() else {
             return Ok(false);
         };
         let cancelled = doc.cancel_lease(lease)?;
-        self.gesture = None;
-        self.clear_drag_overlays();
+        self.end_gesture(None);
         self.refresh_cage(doc);
         Ok(cancelled)
     }
@@ -118,7 +116,7 @@ impl TimelineSession {
             return Err(CoreError::EditRejected("read-only session"));
         }
         self.sync_document(doc)?;
-        if self.gesture.is_some() {
+        if self.gesture.is_present() {
             return Err(CoreError::EditRejected(
                 "session already has an active gesture",
             ));
@@ -178,7 +176,7 @@ impl TimelineSession {
         self.hovered = None;
         self.hover_time = None;
         self.gesture_token = super::state::token();
-        self.gesture = Some(Gesture::CurveSculpt {
+        self.gesture.set_active(Gesture::CurveSculpt {
             lease,
             mode,
             factor: initial_factor,
@@ -196,7 +194,7 @@ impl TimelineSession {
     /// Updates the live curve sculpt lease from its Begin values at `factor`.
     pub fn update_curve_sculpt(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
-        if self.is_awaiting_commit() {
+        if self.gesture.is_frozen() {
             return Err(CoreError::EditRejected("gesture awaiting commit"));
         }
         if !self.capabilities.contains(super::Caps::KEY_EDIT) {
@@ -216,7 +214,7 @@ impl TimelineSession {
             track_updates,
             track_key_ids,
             changed,
-        }) = &mut self.gesture
+        }) = self.gesture.as_mut_active()
         else {
             return Err(CoreError::EditRejected("no active curve sculpt"));
         };
@@ -289,7 +287,7 @@ impl TimelineSession {
         doc: &TimelineDoc,
     ) -> Result<Option<crate::transaction::PreparedEdit>> {
         self.check_document(doc)?;
-        let Some(Gesture::CurveSculpt { lease, changed, .. }) = self.gesture else {
+        let Some(&Gesture::CurveSculpt { lease, changed, .. }) = self.gesture.as_ref() else {
             return Ok(None);
         };
         if !self.capabilities.contains(super::Caps::KEY_EDIT) {
@@ -310,15 +308,14 @@ impl TimelineSession {
     /// Ends the curve sculpt lease and returns a commit proposal if keys changed.
     pub fn commit_curve_sculpt(&mut self, doc: &mut TimelineDoc) -> Result<Option<CommitProposal>> {
         self.check_document(doc)?;
-        let Some(Gesture::CurveSculpt { lease, changed, .. }) = self.gesture else {
+        let Some(&Gesture::CurveSculpt { lease, changed, .. }) = self.gesture.as_ref() else {
             return Ok(None);
         };
         let proposal = match finish_breakdown(doc, lease, changed) {
             Ok(proposal) => proposal,
             Err(error) => return self.breakdown_error(doc, error),
         };
-        self.gesture = None;
-        self.clear_drag_overlays();
+        self.end_gesture(None);
         self.refresh_cage(doc);
         Ok(proposal)
     }
@@ -326,12 +323,228 @@ impl TimelineSession {
     /// Cancels an active curve sculpt gesture and releases its preview lease.
     pub fn cancel_curve_sculpt(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
         self.check_document(doc)?;
-        let Some(Gesture::CurveSculpt { lease, .. }) = self.gesture else {
+        let Some(&Gesture::CurveSculpt { lease, .. }) = self.gesture.as_ref() else {
             return Ok(false);
         };
         let cancelled = doc.cancel_lease(lease)?;
-        self.gesture = None;
-        self.clear_drag_overlays();
+        self.end_gesture(None);
+        self.refresh_cage(doc);
+        Ok(cancelled)
+    }
+
+    /// Begins a live keyframe `TimeExtend` gesture across all visible editable `Curve`, `Quat`,
+    /// and `Discrete` tracks, capturing keys strictly on `side` of `pivot`.
+    /// Returns `Ok(false)` when no editable keys lie on the requested side of `pivot`.
+    pub fn begin_time_extend(
+        &mut self,
+        doc: &mut TimelineDoc,
+        side: super::TimeExtendSide,
+        pivot: Tick,
+    ) -> Result<bool> {
+        self.require_editable()?;
+        self.sync_document(doc)?;
+        if self.gesture.is_present() {
+            return Err(CoreError::EditRejected(
+                "session already has an active gesture",
+            ));
+        }
+        let mut curves: alloc::vec::Vec<(TrackId, alloc::vec::Vec<super::KeyId>)> =
+            alloc::vec::Vec::new();
+        let mut quats: alloc::vec::Vec<(TrackId, alloc::vec::Vec<super::KeyId>)> =
+            alloc::vec::Vec::new();
+        let mut discretes: alloc::vec::Vec<(TrackId, alloc::vec::Vec<super::KeyId>)> =
+            alloc::vec::Vec::new();
+        let mut curve_tracks = alloc::vec::Vec::new();
+        let in_side = |tick: Tick| match side {
+            super::TimeExtendSide::Left => tick < pivot,
+            super::TimeExtendSide::Right => tick > pivot,
+        };
+        for (track, entry) in self.geometry(doc).rows() {
+            if !super::editable(doc, track) {
+                continue;
+            }
+            match entry.kind() {
+                crate::model::TrackKind::Curve(c) => {
+                    let ids: alloc::vec::Vec<_> = c
+                        .times()
+                        .iter()
+                        .zip(c.dense_to_key())
+                        .filter_map(|(&t, &id)| in_side(t).then_some(id))
+                        .collect();
+                    if !ids.is_empty() {
+                        curve_tracks.push(track);
+                        curves.push((track, ids));
+                    }
+                }
+                crate::model::TrackKind::Quat(q) => {
+                    let ids: alloc::vec::Vec<_> = q
+                        .times()
+                        .iter()
+                        .zip(q.dense_to_key())
+                        .filter_map(|(&t, &id)| in_side(t).then_some(id))
+                        .collect();
+                    if !ids.is_empty() {
+                        quats.push((track, ids));
+                    }
+                }
+                crate::model::TrackKind::Discrete(d) => {
+                    let ids: alloc::vec::Vec<_> = d
+                        .times()
+                        .iter()
+                        .zip(d.dense_to_key())
+                        .filter_map(|(&t, &id)| in_side(t).then_some(id))
+                        .collect();
+                    if !ids.is_empty() {
+                        discretes.push((track, ids));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if curves.is_empty() && quats.is_empty() && discretes.is_empty() {
+            return Ok(false);
+        }
+        let lease = doc.begin_multi_key_lease(
+            self.id,
+            &curves,
+            &quats,
+            &discretes,
+            self.key_collision_policy,
+            crate::model::preview::LocalEditIntent::default(),
+        )?;
+        self.hovered = None;
+        self.hover_time = None;
+        self.gesture_token = super::state::token();
+        self.gesture
+            .set_active(Gesture::TimeExtend(super::TimeExtendGesture {
+                lease,
+                side,
+                pivot,
+                delta_ticks: 0,
+                changed: false,
+                curve_tracks,
+            }));
+        Ok(true)
+    }
+
+    /// Updates an active `TimeExtend` gesture live at `0 B` heap allocation across Curve, Quat,
+    /// and Discrete tracks from their Begin timestamps.
+    pub fn update_time_extend(&mut self, doc: &mut TimelineDoc, delta_ticks: i64) -> Result<bool> {
+        self.check_document(doc)?;
+        if self.gesture.is_frozen() {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
+        self.require_editable()?;
+        let Some(Gesture::TimeExtend(drag)) = self.gesture.as_mut_active() else {
+            return Err(CoreError::EditRejected("no active time extend"));
+        };
+        if drag.delta_ticks == delta_ticks {
+            return Ok(drag.changed);
+        }
+        let lease = drag.lease;
+        let prev_delta = drag.delta_ticks;
+        let offset = Tick(delta_ticks);
+        let res = doc.update_multi_key_lease(
+            lease,
+            |_, key| {
+                let mut next = key.begin;
+                next.tick = next
+                    .tick
+                    .checked_add(offset)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                Ok(next)
+            },
+            |_, _, tick| {
+                tick.checked_add(offset)
+                    .ok_or(CoreError::ArithmeticOverflow)
+            },
+        );
+        if let Err(error) = res {
+            return self.breakdown_error(doc, error);
+        }
+        let mut warp_ok = true;
+        for &track in &drag.curve_tracks {
+            if !super::super::curve_gesture::validate_preview_warp_track(doc, lease, track)? {
+                warp_ok = false;
+                break;
+            }
+        }
+        if !warp_ok {
+            let rollback = Tick(prev_delta);
+            let _ = doc.update_multi_key_lease(
+                lease,
+                |_, key| {
+                    let mut next = key.begin;
+                    next.tick = next
+                        .tick
+                        .checked_add(rollback)
+                        .ok_or(CoreError::ArithmeticOverflow)?;
+                    Ok(next)
+                },
+                |_, _, tick| {
+                    tick.checked_add(rollback)
+                        .ok_or(CoreError::ArithmeticOverflow)
+                },
+            );
+            let prev_changed = drag.changed;
+            self.refresh_cage(doc);
+            return Ok(prev_changed);
+        }
+        drag.delta_ticks = delta_ticks;
+        drag.changed = delta_ticks != 0;
+        let changed = drag.changed;
+        self.refresh_cage(doc);
+        Ok(changed)
+    }
+
+    /// Prepares a validated atomic `PreparedEdit` from an active or frozen `TimeExtend` gesture
+    /// without consuming the preview lease (for `CommitPolicy::External` host approval).
+    pub fn prepare_time_extend(
+        &self,
+        doc: &TimelineDoc,
+    ) -> Result<Option<crate::transaction::PreparedEdit>> {
+        self.check_document(doc)?;
+        let Some(Gesture::TimeExtend(drag)) = self.gesture.as_ref() else {
+            return Ok(None);
+        };
+        self.require_editable()?;
+        if !drag.changed {
+            return Ok(None);
+        }
+        let edit = doc.prepare_lease(drag.lease)?.into_inner();
+        if let Some(ref prepared) = edit
+            && !self.capabilities.allows_delta(doc, prepared.delta())
+        {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
+        Ok(edit)
+    }
+
+    /// Ends an active or frozen `TimeExtend` gesture and returns its `CommitProposal` if changed.
+    pub fn commit_time_extend(&mut self, doc: &mut TimelineDoc) -> Result<Option<CommitProposal>> {
+        self.check_document(doc)?;
+        let Some(Gesture::TimeExtend(drag)) = self.gesture.as_ref() else {
+            return Ok(None);
+        };
+        let (lease, changed) = (drag.lease, drag.changed);
+        let proposal = match finish_breakdown(doc, lease, changed) {
+            Ok(proposal) => proposal,
+            Err(error) => return self.breakdown_error(doc, error),
+        };
+        self.end_gesture(None);
+        self.refresh_cage(doc);
+        Ok(proposal)
+    }
+
+    /// Cancels an active or frozen `TimeExtend` gesture and releases its preview lease.
+    pub fn cancel_time_extend(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
+        self.check_document(doc)?;
+        let Some(Gesture::TimeExtend(drag)) = self.gesture.as_ref() else {
+            return Ok(false);
+        };
+        let lease = drag.lease;
+        let cancelled = doc.cancel_lease(lease)?;
+        self.end_gesture(None);
         self.refresh_cage(doc);
         Ok(cancelled)
     }

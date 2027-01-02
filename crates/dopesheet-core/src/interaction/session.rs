@@ -36,7 +36,8 @@ use super::geometry::{
 };
 use super::hit::{CageHandle, HitRadii, HitTarget, HitTest, LoopEdge};
 use super::input::{
-    AutoKeyMode, EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, ShiftClickBehavior,
+    AutoKeyMode, EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind,
+    ShiftClickBehavior, TimeExtendSide,
 };
 use super::input::{
     CursorHint, InputOutcome, LeaseEvent, Modifiers, PlayheadFollowMode, PointerButton,
@@ -98,7 +99,7 @@ pub struct TimelineSession {
     pub track_filter: Tracked<TrackFilter>,
     /// Pane-local pinned curve tracks that remain visible in the Graph Editor regardless of selection.
     pub pinned_curves: Tracked<Vec<TrackId>>,
-    /// Pane-local sticky top rows frozen at the top of the DopeSheet and Outliner.
+    /// Pane-local sticky top rows frozen at the top of the `DopeSheet` and Outliner.
     pub pinned_rows: Tracked<Vec<TrackId>>,
     /// Graph Editor curve focus/isolation mode for this pane.
     pub curve_isolation: CurveIsolationMode,
@@ -140,6 +141,7 @@ pub struct TimelineSession {
     rows: RefCell<PaneRows>,
     selection_order: RefCell<Vec<usize>>,
     grouped: RefCell<super::hit::GroupedKeys>,
+    spatial: RefCell<super::spatial::GraphSpatialIndex>,
     runtime_token: u64,
     gesture_token: u64,
     observed: Observed,
@@ -147,8 +149,7 @@ pub struct TimelineSession {
     cage_logical: RefCell<LogicalCage>,
     cage_screen: Cell<Option<crate::view::Viewport2D>>,
     binding: Option<DocumentStamp>,
-    gesture: Option<Gesture>,
-    awaiting_commit: bool,
+    gesture: GestureLifecycle,
     pending_capture_release: Option<PointerButton>,
     snap: SnapEngine,
     guide: Option<SnapGuide>,
@@ -211,6 +212,10 @@ pub(super) enum PendingKind {
         edge: Option<LoopEdge>,
         begin_range: TickRange,
         begin_loop_rev: u64,
+    },
+    WorkRange {
+        edge: Option<LoopEdge>,
+        begin_range: TickRange,
     },
 }
 
@@ -279,6 +284,112 @@ impl LoopRangeDrag {
 }
 
 #[derive(Debug)]
+pub(super) struct WorkRangeDrag {
+    pub edge: Option<LoopEdge>,
+    pub origin: Point,
+    pub origin_tick: TickReal,
+    pub begin_viewport: Viewport2D,
+    pub begin_range: TickRange,
+    pub current_range: TickRange,
+    pub changed: bool,
+}
+
+impl WorkRangeDrag {
+    pub fn feedback(&self) -> DragFeedbackKind {
+        DragFeedbackKind::WorkRange {
+            start: self.current_range.start(),
+            end: self.current_range.end(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct TimeExtendGesture {
+    pub lease: LeaseId,
+    pub side: TimeExtendSide,
+    pub pivot: Tick,
+    pub delta_ticks: i64,
+    pub changed: bool,
+    pub curve_tracks: Vec<TrackId>,
+}
+
+impl TimeExtendGesture {
+    pub fn feedback(&self) -> DragFeedbackKind {
+        DragFeedbackKind::TimeExtend {
+            pivot: self.pivot,
+            side: self.side,
+            delta: Tick(self.delta_ticks),
+        }
+    }
+}
+
+/// Compile-time state machine making `gesture == None && awaiting_commit == true` unrepresentable.
+#[derive(Debug, Default)]
+enum GestureLifecycle {
+    #[default]
+    Idle,
+    Active(Gesture),
+    Frozen(Gesture),
+}
+
+impl GestureLifecycle {
+    #[inline]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    #[inline]
+    pub const fn is_present(&self) -> bool {
+        !self.is_idle()
+    }
+
+    #[inline]
+    pub const fn is_frozen(&self) -> bool {
+        matches!(self, Self::Frozen(_))
+    }
+
+    #[inline]
+    pub const fn as_ref(&self) -> Option<&Gesture> {
+        match self {
+            Self::Idle => None,
+            Self::Active(g) | Self::Frozen(g) => Some(g),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_active(&mut self) -> Option<&mut Gesture> {
+        match self {
+            Self::Active(g) => Some(g),
+            Self::Idle | Self::Frozen(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn set_active(&mut self, gesture: Gesture) {
+        *self = Self::Active(gesture);
+    }
+
+    #[inline]
+    pub fn take(&mut self) -> Option<Gesture> {
+        match core::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Active(g) | Self::Frozen(g) => Some(g),
+        }
+    }
+
+    #[inline]
+    pub fn freeze(&mut self) -> bool {
+        match core::mem::replace(self, Self::Idle) {
+            Self::Idle => false,
+            Self::Active(g) | Self::Frozen(g) => {
+                *self = Self::Frozen(g);
+                true
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 enum Gesture {
     Pending(PendingDrag),
     Scrub,
@@ -289,6 +400,8 @@ enum Gesture {
     Marker(MarkerDrag),
     ClipFade(ClipFadeDrag),
     LoopRange(LoopRangeDrag),
+    WorkRange(WorkRangeDrag),
+    TimeExtend(TimeExtendGesture),
     Breakdown {
         lease: LeaseId,
         changed: bool,
@@ -605,6 +718,7 @@ impl TimelineSession {
             rows: RefCell::default(),
             selection_order: RefCell::default(),
             grouped: RefCell::default(),
+            spatial: RefCell::default(),
             runtime_token: state::token(),
             gesture_token: 0,
             observed: Observed::default(),
@@ -612,8 +726,7 @@ impl TimelineSession {
             cage_logical: RefCell::default(),
             cage_screen: Cell::new(None),
             binding: None,
-            gesture: None,
-            awaiting_commit: false,
+            gesture: GestureLifecycle::Idle,
             pending_capture_release: None,
             snap: SnapEngine::new(),
             guide: None,
@@ -649,7 +762,19 @@ impl TimelineSession {
 
     /// True when the session has frozen an active preview/overlay gesture awaiting host approval.
     pub const fn is_awaiting_commit(&self) -> bool {
-        self.awaiting_commit
+        self.gesture.is_frozen()
+    }
+
+    /// Unified exit transition for every gesture path, clearing overlays/hover, resetting the
+    /// lifecycle to `Idle`, and optionally queueing a pointer capture release.
+    fn end_gesture(&mut self, release_capture: Option<PointerButton>) -> Option<Gesture> {
+        let ended = self.gesture.take();
+        if let Some(button) = release_capture {
+            self.pending_capture_release = Some(button);
+        }
+        self.hovered = None;
+        self.clear_drag_overlays();
+        ended
     }
 
     /// Immediately stops any in-flight smooth viewport transition (wheel zoom, frame, page follow).
@@ -703,13 +828,13 @@ impl TimelineSession {
     }
 
     pub(super) fn is_edge_auto_pan_active(&self) -> bool {
-        if self.awaiting_commit {
+        if self.gesture.is_frozen() {
             return false;
         }
         let Some(pointer) = self.last_pointer else {
             return false;
         };
-        let eligible = match &self.gesture {
+        let eligible = match self.gesture.as_ref() {
             Some(Gesture::Curve(drag)) => match drag.action {
                 CurveAction::Cage {
                     handle: CageHandle::Top | CageHandle::Bottom,
@@ -745,7 +870,8 @@ impl TimelineSession {
                 | Gesture::Marquee(_)
                 | Gesture::Scrub
                 | Gesture::ClipFade(_)
-                | Gesture::LoopRange(_),
+                | Gesture::LoopRange(_)
+                | Gesture::WorkRange(_),
             ) => true,
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { .. }) => true,
@@ -875,12 +1001,12 @@ impl TimelineSession {
             }
         }
         if !resampled_drag
-            && !self.awaiting_commit
+            && !self.gesture.is_frozen()
             && self
                 .last_drag_viewport
                 .is_some_and(|vp| vp != self.viewport)
             && let Some(pointer) = self.last_pointer
-            && self.gesture.is_some()
+            && self.gesture.is_present()
         {
             self.try_refresh_rows(doc)?;
             if let Err(err) = self.apply_drag_sample(
@@ -906,7 +1032,7 @@ impl TimelineSession {
             && self.follow_mode != PlayheadFollowMode::Off
             && !self.is_follow_suspended()
             && self.playback.state() == PlayState::Playing
-            && self.gesture.is_none()
+            && self.gesture.is_idle()
             && self.viewport.validate().is_ok()
         {
             let playhead = self.playback.playhead();
@@ -967,7 +1093,7 @@ impl TimelineSession {
             }
         }
 
-        if self.gesture.is_some() {
+        if self.gesture.is_present() {
             outcome.cursor = self.cursor;
         } else if self.viewport != before_vp {
             if let Some(pointer) = self.last_pointer {
@@ -991,8 +1117,7 @@ impl TimelineSession {
     /// Freezes the current active gesture for external host approval, releasing pointer capture
     /// while preserving live preview / duplicate-ghost overlays until accept or reject.
     pub fn enter_awaiting_commit(&mut self) -> bool {
-        if self.gesture.is_some() {
-            self.awaiting_commit = true;
+        if self.gesture.freeze() {
             self.cursor = CursorHint::Default;
             true
         } else {
@@ -1003,7 +1128,7 @@ impl TimelineSession {
     /// True when the active gesture is still a `Pending` press and `pointer_px` does not cross
     /// the drag activation threshold (so releasing at `pointer_px` is a plain click, not a mutation).
     pub fn is_pending_below_threshold(&self, pointer_px: (f32, f32)) -> bool {
-        let Some(Gesture::Pending(pending)) = &self.gesture else {
+        let Some(Gesture::Pending(pending)) = self.gesture.as_ref() else {
             return false;
         };
         let threshold = self.profile.drag_threshold_px;
@@ -1023,7 +1148,7 @@ impl TimelineSession {
         &self,
         doc: &TimelineDoc,
     ) -> Result<Option<crate::transaction::EditDelta>> {
-        let Some(Gesture::DuplicateKeys(drag)) = &self.gesture else {
+        let Some(Gesture::DuplicateKeys(drag)) = self.gesture.as_ref() else {
             return Ok(None);
         };
         drag.plan_delta(doc, self.key_collision_policy)
@@ -1031,7 +1156,7 @@ impl TimelineSession {
 
     /// Opaque identity of the currently active gesture, or `0` when no gesture is active.
     pub const fn active_gesture_token(&self) -> u64 {
-        if self.gesture.is_some() {
+        if self.gesture.is_present() {
             self.gesture_token
         } else {
             0
@@ -1044,7 +1169,7 @@ impl TimelineSession {
         &self,
         doc: &TimelineDoc,
     ) -> Result<Option<crate::transaction::EditDelta>> {
-        let Some(Gesture::ClipFade(drag)) = &self.gesture else {
+        let Some(Gesture::ClipFade(drag)) = self.gesture.as_ref() else {
             return Ok(None);
         };
         drag.begin_stamp.validate(doc.publication_stamp())?;
@@ -1074,7 +1199,7 @@ impl TimelineSession {
     pub fn plan_clip_commit(&self, doc: &TimelineDoc) -> PlanResult<Option<EditPlan>> {
         let Some(Gesture::Clip {
             drag, begin_stamp, ..
-        }) = &self.gesture
+        }) = self.gesture.as_ref()
         else {
             return Ok(None);
         };
@@ -1097,6 +1222,8 @@ impl TimelineSession {
             Gesture::Marker(drag) => drag.feedback(),
             Gesture::ClipFade(drag) => drag.feedback(),
             Gesture::LoopRange(drag) => drag.feedback(),
+            Gesture::WorkRange(drag) => drag.feedback(),
+            Gesture::TimeExtend(drag) => drag.feedback(),
             Gesture::Breakdown { factor, .. } => DragFeedbackKind::Breakdown { factor: *factor },
             Gesture::CurveSculpt { mode, factor, .. } => DragFeedbackKind::CurveSculpt {
                 mode: *mode,
@@ -1121,6 +1248,7 @@ impl Gesture {
             Self::Curve(drag) => Some(drag.lease),
             Self::Marker(drag) => Some(drag.lease),
             Self::ClipFade(drag) => drag.lease,
+            Self::TimeExtend(drag) => Some(drag.lease),
             #[cfg(feature = "nle")]
             Self::Clip { drag, .. } => drag.lease,
             Self::Breakdown { lease, .. } | Self::CurveSculpt { lease, .. } => Some(*lease),
@@ -1134,7 +1262,8 @@ impl Gesture {
                 PendingKind::Marquee { .. } => CursorHint::Crosshair,
                 PendingKind::Marker { edge: Some(_), .. }
                 | PendingKind::ClipFade { .. }
-                | PendingKind::LoopRange { edge: Some(_), .. } => CursorHint::ResizeEw,
+                | PendingKind::LoopRange { edge: Some(_), .. }
+                | PendingKind::WorkRange { edge: Some(_), .. } => CursorHint::ResizeEw,
                 #[cfg(feature = "nle")]
                 PendingKind::Clip { cursor, .. } => *cursor,
                 PendingKind::Curve {
@@ -1144,7 +1273,8 @@ impl Gesture {
                 PendingKind::Curve { .. }
                 | PendingKind::DuplicateKeys { .. }
                 | PendingKind::Marker { edge: None, .. }
-                | PendingKind::LoopRange { edge: None, .. } => CursorHint::Grabbing,
+                | PendingKind::LoopRange { edge: None, .. }
+                | PendingKind::WorkRange { edge: None, .. } => CursorHint::Grabbing,
             },
             Self::Marquee(_) => CursorHint::Crosshair,
             Self::Curve(drag) => match drag.action {
@@ -1161,8 +1291,15 @@ impl Gesture {
                     CursorHint::Grabbing
                 }
             }
-            Self::ClipFade(_) => CursorHint::ResizeEw,
+            Self::ClipFade(_) | Self::TimeExtend(_) => CursorHint::ResizeEw,
             Self::LoopRange(drag) => {
+                if drag.edge.is_some() {
+                    CursorHint::ResizeEw
+                } else {
+                    CursorHint::Grabbing
+                }
+            }
+            Self::WorkRange(drag) => {
                 if drag.edge.is_some() {
                     CursorHint::ResizeEw
                 } else {
@@ -1191,7 +1328,8 @@ fn hint(target: HitTarget) -> CursorHint {
         | HitTarget::SummaryKey { .. }
         | HitTarget::TangentHandle { .. }
         | HitTarget::Marker { .. }
-        | HitTarget::ClipBody { .. } => CursorHint::Grab,
+        | HitTarget::ClipBody { .. }
+        | HitTarget::ClipWarpKey { .. } => CursorHint::Grab,
         HitTarget::CurveSegment { .. } | HitTarget::Empty | HitTarget::TrackRow { .. } => {
             CursorHint::Crosshair
         }

@@ -448,6 +448,12 @@ impl CurveDrag {
                             (CageHandle::Right, RetimePivotMode::OppositeEdge) => {
                                 (bounds.max_tick, bounds.min_tick)
                             }
+                            (CageHandle::Left, RetimePivotMode::Custom(tick)) => {
+                                (bounds.min_tick, tick)
+                            }
+                            (CageHandle::Right, RetimePivotMode::Custom(tick)) => {
+                                (bounds.max_tick, tick)
+                            }
                             (CageHandle::Left, _) => (bounds.min_tick, bounds.pivot_tick),
                             (CageHandle::Right, _) => (bounds.max_tick, bounds.pivot_tick),
                             _ => unreachable!(),
@@ -1062,20 +1068,27 @@ impl CurveMotion {
             }
             Transform::SkewTime { ticks, values } => {
                 let (min, max) = values.unwrap_or((0.0, 0.0));
-                let weight = if min < max {
-                    (self.axis.display(key.value) - min) / (max - min)
+                let weight = if min < max && (max - min).is_finite() {
+                    let w = (self.axis.display(key.value) - min) / (max - min);
+                    if w.is_finite() { w } else { self.row_fraction }
                 } else {
                     self.row_fraction
                 };
                 key.tick = offset_tick(key.tick, scale_ticks(ticks, weight)?)?;
                 if min < max {
                     let span = self.axis.raw_delta(max - min);
-                    key.tangent.in_dt =
-                        libm::fma(ticks as f64, key.tangent.in_dv / span, key.tangent.in_dt)
-                            .min(0.0);
-                    key.tangent.out_dt =
-                        libm::fma(ticks as f64, key.tangent.out_dv / span, key.tangent.out_dt)
-                            .max(0.0);
+                    if span.is_finite() && span.abs() > 0.0 {
+                        let next_in =
+                            libm::fma(ticks as f64, key.tangent.in_dv / span, key.tangent.in_dt);
+                        if next_in.is_finite() {
+                            key.tangent.in_dt = next_in.min(0.0);
+                        }
+                        let next_out =
+                            libm::fma(ticks as f64, key.tangent.out_dv / span, key.tangent.out_dt);
+                        if next_out.is_finite() {
+                            key.tangent.out_dt = next_out.max(0.0);
+                        }
+                    }
                 }
             }
             Transform::SkewValue { min, max, value } => {
@@ -1247,7 +1260,23 @@ fn edit_tangent(
                     *opposite_t = -sign * (opp_span / 3.0);
                 }
                 if *selected_t != 0.0 {
-                    *opposite_v = (*opposite_t / *selected_t) * *selected_v;
+                    if *selected_v == 0.0 {
+                        *opposite_v = 0.0;
+                    } else {
+                        let primary = (*opposite_t / *selected_t) * *selected_v;
+                        if primary.is_finite() {
+                            *opposite_v = primary;
+                        } else {
+                            let reassociated = (*selected_v / *selected_t) * *opposite_t;
+                            if reassociated.is_finite() {
+                                *opposite_v = reassociated;
+                            } else {
+                                // Near-vertical tangent overflow: align vertically without NaN/Inf.
+                                *opposite_t = 0.0;
+                                *opposite_v = opposite_v.abs().copysign(-*selected_v);
+                            }
+                        }
+                    }
                 } else if *selected_v != 0.0 {
                     *opposite_t = 0.0;
                     *opposite_v = opposite_v.abs().copysign(-*selected_v);
