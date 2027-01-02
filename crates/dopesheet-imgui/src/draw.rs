@@ -473,14 +473,10 @@ impl Canvas<'_, '_> {
     ) {
         let theme = self.theme;
         let row_accent_and_dim = |row_index: u32, track_id| {
-            snapshot
-                .visible_rows
-                .get(row_index as usize)
-                .filter(|r| r.track_id == track_id)
-                .map_or_else(
-                    || theme.track_color_in_snapshot(snapshot, track_id, track_id.index()),
-                    |row| (theme.track_accent(row), row_dim(row)),
-                )
+            find_visible_row(snapshot, row_index, track_id).map_or_else(
+                || theme.track_color_in_snapshot(snapshot, track_id, track_id.index()),
+                |row| (theme.track_accent(row), row_dim(row)),
+            )
         };
 
         // 1. ColorRgba gradient ramp strips (native 4-corner gradient quads, 0 B).
@@ -949,7 +945,7 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn discrete_bands(self, ui: &Ui, snapshot: &TimelineViewSnapshot, canvas_w: f32) {
+    pub(crate) fn discrete_bands(self, ui: &Ui, snapshot: &TimelineViewSnapshot, canvas_w: f32) {
         if snapshot.discrete_spans.is_empty() {
             return;
         }
@@ -960,10 +956,8 @@ impl Canvas<'_, '_> {
             if span.x1 <= span.x0 {
                 continue;
             }
-            let dim = snapshot
-                .visible_rows
-                .get(span.row_index as usize)
-                .map_or(1.0, row_dim);
+            let dim =
+                find_visible_row(snapshot, span.row_index, span.track_id).map_or(1.0, row_dim);
             let top = span.row_y_px + 3.0;
             let bottom = span.row_y_px + span.height_px - 3.0;
             if bottom <= top {
@@ -2223,6 +2217,25 @@ fn segment_end_point(seg: VisibleCurveSegment, polyline_points: &[[f32; 2]]) -> 
             .last()
             .copied(),
     }
+}
+
+#[inline]
+fn find_visible_row(
+    snapshot: &TimelineViewSnapshot,
+    row_index: u32,
+    track_id: dopesheet::TrackId,
+) -> Option<&dopesheet::view::VisibleTrackRow> {
+    let first = snapshot.visible_rows.first()?.row_index;
+    if let Some(local) = row_index.checked_sub(first)
+        && let Some(row) = snapshot.visible_rows.get(local as usize)
+        && row.track_id == track_id
+    {
+        return Some(row);
+    }
+    snapshot
+        .visible_rows
+        .iter()
+        .find(|row| row.track_id == track_id)
 }
 
 fn diamond([x, y]: [f32; 2], radius: f32) -> [[f32; 2]; 4] {
