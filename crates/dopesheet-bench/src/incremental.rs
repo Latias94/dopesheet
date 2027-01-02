@@ -2466,4 +2466,495 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn time_extend_live_update_zero_alloc() {
+        use dopesheet::curve::QuatInterp;
+        use dopesheet::interaction::{GestureKind, TimeExtendSide};
+        use dopesheet::model::QuatTrack;
+
+        let mut doc = TimelineDoc::new(DocId(811));
+        let mut curve = CurveTrack::default();
+        for (i, t) in [SEC, 2 * SEC, 3 * SEC, 4 * SEC].into_iter().enumerate() {
+            curve
+                .insert_key(CurveKey::new(Tick(t), i as f64, KeyTangent::default()))
+                .unwrap();
+        }
+        let curve_t = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let mut quat = QuatTrack::default();
+        for t in [SEC, 2 * SEC, 3 * SEC, 4 * SEC] {
+            quat.insert_key(Tick(t), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+                .unwrap();
+        }
+        let quat_t = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+
+        let mut discrete = DiscreteTrack::default();
+        for (i, t) in [SEC, 2 * SEC, 3 * SEC, 4 * SEC].into_iter().enumerate() {
+            discrete
+                .insert_key(Tick(t), PayloadId(i as u64 + 1))
+                .unwrap();
+        }
+        let discrete_t = doc.add_track(None, TrackKind::Discrete(discrete)).unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (6 * SEC) as f64,
+            canvas_px: (800., 300.),
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(811), viewport);
+        assert!(
+            session
+                .begin_time_extend(&mut doc, TimeExtendSide::Right, Tick(2 * SEC))
+                .unwrap()
+        );
+        assert_eq!(session.active_gesture(), Some(GestureKind::TimeExtend));
+
+        // Warm one live update so preview mirrors are at steady-state capacity.
+        assert!(session.update_time_extend(&mut doc, SEC / 4).unwrap());
+
+        assert_zero("v0.8 TimeExtend live update (Curve+Quat+Discrete)", || {
+            for delta in [SEC / 2, -SEC / 4, SEC / 3, SEC / 8, -SEC / 8, SEC / 2] {
+                assert!(session.update_time_extend(&mut doc, delta).unwrap());
+                assert!(session.active_drag_feedback().is_some());
+                let view = session.read_view();
+                assert_eq!(
+                    doc.resolve_curve_track(curve_t, view)
+                        .unwrap()
+                        .samples()
+                        .times()[2],
+                    Tick(3 * SEC + delta)
+                );
+                assert_eq!(
+                    doc.resolve_quat_track(quat_t, view).unwrap().times()[2],
+                    Tick(3 * SEC + delta)
+                );
+                assert_eq!(
+                    doc.resolve_discrete_track(discrete_t, view)
+                        .unwrap()
+                        .times()[2],
+                    Tick(3 * SEC + delta)
+                );
+            }
+        });
+        session.cancel_gesture(&mut doc).unwrap();
+    }
+
+    #[test]
+    fn work_range_drag_zero_alloc() {
+        use dopesheet::interaction::GestureKind;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let mut doc = TimelineDoc::new(DocId(812));
+        doc.add_track(
+            None,
+            TrackKind::Curve(build_dense_curve_track(8, 4, Extrapolation::Hold)),
+        )
+        .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (6 * SEC) as f64,
+            canvas_px: (600., 240.),
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(812), viewport);
+        session.profile.drag_threshold_px = 0.0;
+        session.set_work_range(Some(TickRange::try_new(Tick(SEC), Tick(2 * SEC)).unwrap()));
+
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        let ribbon_y = session.viewport.layout.loop_bar_height_px() * 0.5;
+        let static_before = snapshot.layer_revisions.static_content;
+
+        // Phase 1: WorkRangeEdge drag (End edge starts at x = 300.0 px for [1s, 3s) on 600px/6s).
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerDown {
+                    pointer_px: (300.0, ribbon_y),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        for x in [330.0_f32, 280.0] {
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerMove {
+                        pointer_px: (x, ribbon_y),
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        }
+        assert_eq!(session.active_gesture(), Some(GestureKind::WorkRange));
+        assert!(snapshot.work_range_x_px.is_some());
+
+        assert_zero("v0.8 WorkRangeEdge live drag", || {
+            for step in 0..16 {
+                let x = if step % 2 == 0 { 360.0_f32 } else { 260.0 };
+                session
+                    .handle_input(
+                        &mut doc,
+                        TimelineInput::PointerMove {
+                            pointer_px: (x, ribbon_y),
+                            modifiers: Modifiers::default(),
+                        },
+                    )
+                    .unwrap();
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(!update.full_rebuild);
+                assert!(update.layers.overlay);
+                assert_eq!(snapshot.layer_revisions.static_content, static_before);
+                let (_, end_x) = snapshot.work_range_x_px.unwrap();
+                assert!((end_x - x).abs() < 1.0);
+            }
+        });
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerUp {
+                    pointer_px: (300.0, ribbon_y),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+
+        // Phase 2: WorkRangeBody slide drag (body center at x = 200.0 px).
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerDown {
+                    pointer_px: (200.0, ribbon_y),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        for x in [230.0_f32, 180.0] {
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerMove {
+                        pointer_px: (x, ribbon_y),
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        }
+        assert_eq!(session.active_gesture(), Some(GestureKind::WorkRange));
+
+        assert_zero("v0.8 WorkRangeBody live slide", || {
+            for step in 0..16 {
+                let x = if step % 2 == 0 { 250.0_f32 } else { 170.0 };
+                session
+                    .handle_input(
+                        &mut doc,
+                        TimelineInput::PointerMove {
+                            pointer_px: (x, ribbon_y),
+                            modifiers: Modifiers::default(),
+                        },
+                    )
+                    .unwrap();
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(!update.full_rebuild);
+                assert!(update.layers.overlay);
+                assert_eq!(snapshot.layer_revisions.static_content, static_before);
+                assert!(snapshot.work_range_x_px.is_some());
+            }
+        });
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerUp {
+                    pointer_px: (200.0, ribbon_y),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn sticky_pinned_rows_scroll_and_hit_zero_alloc() {
+        use dopesheet::interaction::HitTarget;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let mut doc = TimelineDoc::new(DocId(813));
+        let mut tracks = Vec::with_capacity(200);
+        for i in 0..200_i64 {
+            let mut curve = CurveTrack::default();
+            for k in 1..=3_i64 {
+                curve
+                    .insert_key(CurveKey::new(
+                        Tick(k * SEC),
+                        (i % 10) as f64 * 0.2,
+                        KeyTangent::default(),
+                    ))
+                    .unwrap();
+            }
+            tracks.push(doc.add_track(None, TrackKind::Curve(curve)).unwrap());
+        }
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            canvas_px: (800., 400.),
+            mode: ViewMode::DopeSheet,
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(813), viewport);
+        let pinned = [
+            tracks[10],
+            tracks[50],
+            tracks[100],
+            tracks[150],
+            tracks[190],
+        ];
+        for track in pinned {
+            assert!(session.toggle_pin_row(track));
+        }
+
+        let mut snapshot = TimelineViewSnapshot::default();
+        let key_x = session.viewport.tick_to_x_f64(Tick(2 * SEC).into()) as f32;
+        let empty_x = session.viewport.tick_to_x_f64(Tick(SEC / 2).into()) as f32;
+
+        // Warm projection, sticky layout, and hit-test caches across multiple scroll offsets.
+        for scroll in [0.0_f32, 600.0, 1800.0, 3000.0, 0.0] {
+            session.viewport.scroll_y_px = scroll;
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+            let pinned_y =
+                snapshot.visible_rows[2].row_y_px + snapshot.visible_rows[2].height_px * 0.5;
+            let unpinned_row = snapshot
+                .visible_rows
+                .iter()
+                .find(|r| !r.row_pinned)
+                .unwrap();
+            let unpinned_y = unpinned_row.row_y_px + unpinned_row.height_px * 0.5;
+            let _ = session.hit_test_point(&doc, (key_x, pinned_y)).unwrap();
+            let _ = session.hit_test_point(&doc, (empty_x, unpinned_y)).unwrap();
+        }
+        assert!(snapshot.pinned_rows_height_px > 0.0);
+
+        assert_zero("v0.8 sticky pinned rows scroll + hit test", || {
+            for scroll in [240.0_f32, 960.0, 1920.0, 3120.0, 720.0, 1440.0] {
+                session.viewport.scroll_y_px = scroll;
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(update.layers.rows);
+                assert!(snapshot.pinned_rows_height_px > 0.0);
+                for (i, &expected_track) in pinned.iter().enumerate() {
+                    let row = snapshot.visible_rows[i];
+                    assert!(row.row_pinned);
+                    assert_eq!(row.track_id, expected_track);
+                }
+
+                // Hit-test both key and row body on a pinned row.
+                let p_row = snapshot.visible_rows[2];
+                let p_y = p_row.row_y_px + p_row.height_px * 0.5;
+                assert!(matches!(
+                    session.hit_test_point(&doc, (key_x, p_y)).unwrap(),
+                    HitTarget::Key { track, .. } if track == pinned[2]
+                ));
+                assert_eq!(
+                    session.hit_test_point(&doc, (empty_x, p_y)).unwrap(),
+                    HitTarget::TrackRow { track: pinned[2] }
+                );
+
+                // Hit-test both key and row body on a scrolled unpinned row.
+                let u_row = snapshot
+                    .visible_rows
+                    .iter()
+                    .find(|r| !r.row_pinned)
+                    .copied()
+                    .unwrap();
+                let u_y = u_row.row_y_px + u_row.height_px * 0.5;
+                assert!(matches!(
+                    session.hit_test_point(&doc, (key_x, u_y)).unwrap(),
+                    HitTarget::Key { track, .. } if track == u_row.track_id
+                ));
+                assert_eq!(
+                    session.hit_test_point(&doc, (empty_x, u_y)).unwrap(),
+                    HitTarget::TrackRow {
+                        track: u_row.track_id
+                    }
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn dual_ruler_projection_zero_alloc() {
+        use dopesheet::time::ruler::RulerMode;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let mut doc = TimelineDoc::new(DocId(814));
+        doc.add_track(
+            None,
+            TrackKind::Curve(build_dense_curve_track(32, 4, Extrapolation::Hold)),
+        )
+        .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            canvas_px: (1000., 320.),
+            ruler_mode: RulerMode::Frames,
+            secondary_ruler_mode: Some(RulerMode::Seconds),
+            ..Default::default()
+        };
+        assert!(viewport.effective_ruler_height_px() > viewport.layout.ruler_height_px);
+
+        let mut session = TimelineSession::new(SessionId(814), viewport);
+        let mut snapshot = TimelineViewSnapshot::default();
+
+        // Warm across varied zoom spans so both ruler_ticks and secondary_ruler_ticks reach peak cap.
+        let states = [
+            (Tick::ZERO, (4 * SEC) as f64),
+            (Tick(SEC / 2), (2 * SEC) as f64),
+            (Tick(SEC), SEC as f64),
+            (Tick(SEC / 4), (6 * SEC) as f64),
+            (Tick(3 * SEC / 2), (3 * SEC) as f64),
+        ];
+        for (t0, span) in states {
+            session.viewport.time_min = t0.into();
+            session.viewport.time_spanned = span;
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+            assert_ne!(snapshot.ruler_ticks.len(), 0);
+            assert_ne!(snapshot.secondary_ruler_ticks.len(), 0);
+        }
+
+        assert_zero("v0.8 dual ruler pan + zoom projection", || {
+            for _ in 0..4 {
+                for (t0, span) in states {
+                    session.viewport.time_min = t0.into();
+                    session.viewport.time_spanned = span;
+                    let update =
+                        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                    assert!(update.layers.ruler);
+                    assert_ne!(snapshot.ruler_ticks.len(), 0);
+                    assert_ne!(snapshot.secondary_ruler_ticks.len(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn graph_spatial_index_10k_curves_hover_zero_alloc_and_brute_force_parity() {
+        use dopesheet::curve::{Interpolation, TangentMode};
+        use dopesheet::interaction::HitTarget;
+
+        let mut doc = TimelineDoc::new(DocId(815));
+        let cubic = KeyTangent {
+            in_dt: -(SEC as f64) * 0.25,
+            in_dv: -0.15,
+            out_dt: (SEC as f64) * 0.25,
+            out_dv: 0.15,
+            interpolation: Interpolation::CubicBezier,
+            tangent_mode: TangentMode::Free,
+            ..KeyTangent::default()
+        };
+
+        // 10,000 curves: mix visible curves across the [-2, 2] value range and offscreen Y-culled curves.
+        for i in 0..10_000_usize {
+            let mut curve = CurveTrack::default();
+            let base = if i < 2_500 {
+                -1.6 + (i % 64) as f64 * (3.2 / 63.0)
+            } else {
+                // Offscreen above/below viewport [-2.0, 2.0] to exercise Y-cull pruning.
+                if i % 2 == 0 { 10.0 } else { -10.0 }
+            };
+            let amp = 0.2 + (i % 5) as f64 * 0.05;
+            for k in 0..=4_i64 {
+                let v = base + if k % 2 == 0 { -amp } else { amp };
+                curve
+                    .insert_key(CurveKey::new(Tick(k * SEC), v, cubic))
+                    .unwrap();
+            }
+            let id = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+            // Populate CurveEnvelopeTree root bounds for Raw Y-culling.
+            doc.query_curve_range_bounds(
+                id,
+                ReadView::Committed,
+                Tick::ZERO.into(),
+                Tick(4 * SEC).into(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            value_min: -2.0,
+            value_max: 2.0,
+            canvas_px: (1000., 500.),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Default::default()
+        };
+        let session = TimelineSession::new(SessionId(815), viewport);
+
+        // Warm GraphSpatialIndex and row/geometry caches once.
+        let _ = session.hit_test(&doc, (500.0, 250.0));
+
+        // Build a probe grid covering keys (x = 250, 500, 750), curve mid-spans, and empty space.
+        let mut probes = Vec::new();
+        for xi in 0..8 {
+            let x = 62.5 + xi as f32 * 125.0;
+            for yi in 0..6 {
+                let y = 60.0 + yi as f32 * 75.0;
+                probes.push((x, y));
+            }
+        }
+        // Add direct key and mid-span probes near track 0's values.
+        probes.extend_from_slice(&[
+            (250.0, 415.0),
+            (375.0, 425.0),
+            (500.0, 250.0),
+            (625.0, 240.0),
+            (750.0, 120.0),
+            (125.0, 45.0),
+        ]);
+
+        // Bit-for-bit parity check between GraphSpatialIndex hit_test and hit_test_brute_force.
+        let mut hit_keys = 0_usize;
+        let mut hit_segments = 0_usize;
+        for &pt in &probes {
+            let indexed = session.hit_test(&doc, pt);
+            let brute = session.hit_test_brute_force(&doc, pt);
+            assert_eq!(
+                indexed, brute,
+                "GraphSpatialIndex mismatch at probe {pt:?}: indexed={indexed:?}, brute={brute:?}"
+            );
+            match indexed {
+                HitTarget::Key { .. } => hit_keys += 1,
+                HitTarget::CurveSegment { .. } => hit_segments += 1,
+                _ => {}
+            }
+        }
+        assert!(hit_keys > 0, "expected at least one Key hit in probe grid");
+        assert!(
+            hit_segments > 0,
+            "expected at least one CurveSegment hit in probe grid"
+        );
+
+        // Steady-state 0 B hover sweep across all probes over 10,000 curves.
+        assert_zero("v0.8 GraphSpatialIndex 10k curves hover sweep", || {
+            for _ in 0..4 {
+                for &pt in &probes {
+                    let _ = session.hit_test(&doc, pt);
+                }
+            }
+        });
+    }
 }
