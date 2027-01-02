@@ -119,8 +119,15 @@ impl<'a> Geometry<'a> {
         if mode != YAxisMode::GroupedByUnit {
             return mode == YAxisMode::Normalized;
         }
-        let mut units = self.rows().filter_map(|(_, entry)| {
-            matches!(entry.kind(), TrackKind::Curve(_)).then_some(entry.properties().unit)
+        let quat_unit = match self.viewport.quat_graph_mode {
+            crate::view::QuatGraphMode::ComponentsXyzw => crate::model::UnitTag::Unitless,
+            crate::view::QuatGraphMode::AngularVelocityDeg => crate::model::UnitTag::Degrees,
+            crate::view::QuatGraphMode::AngularVelocityRad => crate::model::UnitTag::Radians,
+        };
+        let mut units = self.rows().filter_map(|(_, entry)| match entry.kind() {
+            TrackKind::Curve(_) => Some(entry.properties().unit),
+            TrackKind::Quat(_) => Some(quat_unit),
+            _ => None,
         });
         units
             .next()
@@ -284,6 +291,51 @@ impl TrackKeys<'_> {
                 .checked_sub(1)?
         };
         times.get(index).copied()
+    }
+
+    /// Search sorted projections for the nearest key satisfying `predicate` without scanning
+    /// from `Tick::MIN` on backward jumps.
+    pub fn adjacent_matching(
+        self,
+        now: TickReal,
+        forward: bool,
+        mut predicate: impl FnMut(KeyId) -> bool,
+    ) -> Option<Tick> {
+        let (times, ids) = match self {
+            Self::Curve(curve) => (curve.times(), curve.dense_to_key()),
+            Self::Timed(times, ids) => (times, ids),
+            Self::Survivors(curve) => (curve.samples().times(), curve.dense_to_key()),
+            Self::Preview(_) => {
+                return self
+                    .iter()
+                    .filter(|key| {
+                        let ok_side = if forward {
+                            TickReal::from_tick(key.tick) > now
+                        } else {
+                            TickReal::from_tick(key.tick) < now
+                        };
+                        ok_side && predicate(key.id)
+                    })
+                    .map(|key| key.tick)
+                    .min_by_key(|&t| TickReal::from_tick(t).diff_signed_u128(now).1);
+            }
+        };
+        if forward {
+            let start = times.partition_point(|&t| TickReal::from_tick(t) <= now);
+            for i in start..times.len() {
+                if predicate(ids[i]) {
+                    return Some(times[i]);
+                }
+            }
+        } else {
+            let end = times.partition_point(|&t| TickReal::from_tick(t) < now);
+            for i in (0..end).rev() {
+                if predicate(ids[i]) {
+                    return Some(times[i]);
+                }
+            }
+        }
+        None
     }
 
     pub fn within(self, min: Tick, max: Tick) -> impl Iterator<Item = KeyPoint> {

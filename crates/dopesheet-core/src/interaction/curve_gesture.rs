@@ -607,63 +607,89 @@ impl CurveDrag {
 
     fn validate_preview_warp_dependents(&self, doc: &TimelineDoc) -> Result<bool> {
         for motion in &self.tracks {
-            let track = motion.id;
-            let mut dependents = doc.warp_dependents(track);
-            let Some(first_clip) = dependents.next() else {
-                continue;
-            };
-            let crate::model::preview::ResolvedCurveTrack::Preview(preview) =
-                doc.resolve_curve_track(track, ReadView::Preview(self.lease))?
-            else {
-                continue;
-            };
-            let samples = preview.projected().samples();
-            let default_value = doc.curve_track(track)?.default_value();
-            for clip_id in core::iter::once(first_clip).chain(dependents) {
-                let Some(clip) = doc.clip(clip_id) else {
-                    continue;
-                };
-                let mut min_local = Tick::ZERO;
-                let mut max_local = clip.duration;
-                if let Some(owner) = doc.clip_owner(clip_id)
-                    && let Ok(clip_track) = doc.clip_track(owner)
-                {
-                    for pair in clip_track.clips().windows(2) {
-                        let [left_id, right_id] = *pair else {
-                            continue;
-                        };
-                        let Some(tr) = doc.crossfade(owner, left_id, right_id) else {
-                            continue;
-                        };
-                        if tr.left_clip == clip_id {
-                            let overlap = tr.envelope.phase.duration;
-                            if let Some(tail) = clip.duration.checked_add(overlap) {
-                                max_local = max_local.max(tail);
-                            }
-                        } else if tr.right_clip == clip_id {
-                            let overlap = tr.envelope.phase.duration;
-                            min_local = min_local.min(Tick(-overlap.0));
-                        }
-                    }
-                }
-                let Some(start) = clip.warp_phase_offset.checked_add(min_local) else {
-                    return Ok(false);
-                };
-                let Some(end) = clip.warp_phase_offset.checked_add(max_local) else {
-                    return Ok(false);
-                };
-                let Some(bounds) =
-                    samples.held_range_bounds(start.into(), end.into(), default_value)
-                else {
-                    return Ok(false);
-                };
-                if clip.validate_precomputed_curve_bounds(bounds).is_err() {
-                    return Ok(false);
-                }
+            if !validate_preview_warp_track(doc, self.lease, motion.id)? {
+                return Ok(false);
             }
         }
         Ok(true)
     }
+}
+
+pub(super) fn validate_preview_warp_track(
+    doc: &TimelineDoc,
+    lease: LeaseId,
+    track: TrackId,
+) -> Result<bool> {
+    let mut dependents = doc.warp_dependents(track);
+    let Some(first_clip) = dependents.next() else {
+        return Ok(true);
+    };
+    let crate::model::preview::ResolvedCurveTrack::Preview(preview) =
+        doc.resolve_curve_track(track, ReadView::Preview(lease))?
+    else {
+        return Ok(true);
+    };
+    let samples = preview.projected().samples();
+    let default_value = doc.curve_track(track)?.default_value();
+    for clip_id in core::iter::once(first_clip).chain(dependents) {
+        let Some(clip) = doc.clip(clip_id) else {
+            continue;
+        };
+        let Ok(clip_range) = clip.range() else {
+            return Ok(false);
+        };
+        let mut min_local = Tick::ZERO;
+        let mut max_local = clip.duration;
+        if let Some(owner) = doc.clip_owner(clip_id)
+            && let Ok(clip_track) = doc.clip_track(owner)
+        {
+            for &other_id in clip_track.clips() {
+                if other_id == clip_id {
+                    continue;
+                }
+                if doc.crossfade(owner, clip_id, other_id).is_some()
+                    && let Some(other) = doc.clip(other_id)
+                {
+                    let Ok(other_range) = other.range() else {
+                        return Ok(false);
+                    };
+                    if let Some(overlap) = clip_range.intersection(other_range) {
+                        let Some(tail) = clip.duration.checked_add(overlap.duration()) else {
+                            return Ok(false);
+                        };
+                        max_local = max_local.max(tail);
+                    }
+                }
+                if doc.crossfade(owner, other_id, clip_id).is_some()
+                    && let Some(other) = doc.clip(other_id)
+                {
+                    let Ok(other_range) = other.range() else {
+                        return Ok(false);
+                    };
+                    if let Some(overlap) = other_range.intersection(clip_range) {
+                        let Some(neg_overlap) = overlap.duration().0.checked_neg() else {
+                            return Ok(false);
+                        };
+                        min_local = min_local.min(Tick(neg_overlap));
+                    }
+                }
+            }
+        }
+        let Some(start) = clip.warp_phase_offset.checked_add(min_local) else {
+            return Ok(false);
+        };
+        let Some(end) = clip.warp_phase_offset.checked_add(max_local) else {
+            return Ok(false);
+        };
+        let Some(bounds) = samples.held_range_bounds(start.into(), end.into(), default_value)
+        else {
+            return Ok(false);
+        };
+        if clip.validate_precomputed_curve_bounds(bounds).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Transform {
@@ -1135,82 +1161,98 @@ fn edit_tangent(
     break_tangent: bool,
 ) {
     let tangent = &mut key.tangent;
+    let moved = dt != 0.0 || dv != 0.0;
     if break_tangent {
         tangent.tangent_mode = TangentMode::Free;
+        tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
+    } else if moved
+        && matches!(
+            tangent.tangent_mode,
+            TangentMode::Auto | TangentMode::AutoClamped | TangentMode::Vector
+        )
+    {
+        tangent.tangent_mode = TangentMode::Aligned;
+        tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
     }
-    let (selected_t, selected_v, opposite_t, opposite_v, adjacent) = match side {
+    let weighted = tangent.is_weighted();
+    let mirrored = !break_tangent
+        && tangent.tangent_mode == TangentMode::Aligned
+        && tangent
+            .flags
+            .contains(crate::curve::TangentFlags::MIRRORED_WEIGHT);
+    let (selected_t, selected_v, opposite_t, opposite_v, selected_span, opposite_span) = match side
+    {
         HandleSide::In => (
             &mut tangent.in_dt,
             &mut tangent.in_dv,
             &mut tangent.out_dt,
             &mut tangent.out_dv,
-            spans.before,
+            spans.before.map(|(t, _)| t.abs()),
+            spans.after.map(|(t, _)| t.abs()),
         ),
         HandleSide::Out => (
             &mut tangent.out_dt,
             &mut tangent.out_dv,
             &mut tangent.in_dt,
             &mut tangent.in_dv,
-            spans.after,
+            spans.after.map(|(t, _)| t.abs()),
+            spans.before.map(|(t, _)| t.abs()),
         ),
     };
     let sign = if side == HandleSide::In { -1.0 } else { 1.0 };
-    *selected_t = sign * (sign * (*selected_t + dt)).max(0.0);
-    *selected_v += dv;
+    let ptr_t = sign * (sign * (*selected_t + dt)).max(0.0);
+    let ptr_v = *selected_v + dv;
+    if !weighted
+        && matches!(
+            tangent.tangent_mode,
+            TangentMode::Aligned | TangentMode::Free
+        )
+    {
+        let locked_t = selected_span.map_or(*selected_t, |span| sign * (span / 3.0));
+        *selected_t = locked_t;
+        if ptr_t != 0.0 && locked_t != 0.0 {
+            let slope = ptr_v / ptr_t;
+            let next_v = locked_t * slope;
+            if next_v.is_finite() {
+                *selected_v = next_v;
+            }
+        } else {
+            *selected_v = ptr_v;
+        }
+    } else {
+        *selected_t = ptr_t;
+        *selected_v = ptr_v;
+    }
     match tangent.tangent_mode {
-        TangentMode::Free => {}
-        TangentMode::Vector => {
-            if let Some((ticks, value)) = adjacent {
-                *selected_t = sign * selected_t.abs().min(ticks.abs());
-                *selected_v = (*selected_t / ticks) * value;
-            }
-        }
-        TangentMode::Aligned | TangentMode::Auto => {
-            if *selected_t != 0.0 {
-                *opposite_v = (*opposite_t / *selected_t) * *selected_v;
-            } else if *selected_v != 0.0 {
-                *opposite_t = 0.0;
-                *opposite_v = opposite_v.abs().copysign(-*selected_v);
-            }
-        }
-        TangentMode::AutoClamped => {
-            let allowed_slope = |span: Option<(f64, f64)>, handle_dt: f64| {
-                span.map(|(ticks, value)| {
-                    (
-                        value / ticks,
-                        if handle_dt == 0.0 {
-                            f64::INFINITY
-                        } else {
-                            (value / handle_dt).abs()
-                        },
-                    )
-                })
-            };
-            let before = allowed_slope(spans.before, tangent.in_dt);
-            let after = allowed_slope(spans.after, tangent.out_dt);
-            let (left, right) = (before.or(after), after.or(before));
-            if let (Some((a, a_limit)), Some((b, b_limit))) = (left, right) {
-                let (chosen_t, chosen_v) = match side {
-                    HandleSide::In => (tangent.in_dt, tangent.in_dv),
-                    HandleSide::Out => (tangent.out_dt, tangent.out_dv),
-                };
-                let wanted = if chosen_t == 0.0 {
+        TangentMode::Aligned => {
+            if mirrored {
+                *opposite_t = if *selected_t == 0.0 {
                     0.0
                 } else {
-                    chosen_v / chosen_t
+                    -*selected_t
                 };
-                let limit = a_limit.min(b_limit).min(3.0 * a.abs().min(b.abs()));
-                let slope = if a > 0.0 && b > 0.0 {
-                    wanted.clamp(0.0, limit)
-                } else if a < 0.0 && b < 0.0 {
-                    wanted.clamp(-limit, 0.0)
-                } else {
+                *opposite_v = if *selected_v == 0.0 {
                     0.0
+                } else {
+                    -*selected_v
                 };
-                tangent.in_dv = tangent.in_dt * slope;
-                tangent.out_dv = tangent.out_dt * slope;
+            } else {
+                if !weighted && let Some(opp_span) = opposite_span {
+                    *opposite_t = -sign * (opp_span / 3.0);
+                }
+                if *selected_t != 0.0 {
+                    *opposite_v = (*opposite_t / *selected_t) * *selected_v;
+                } else if *selected_v != 0.0 {
+                    *opposite_t = 0.0;
+                    *opposite_v = opposite_v.abs().copysign(-*selected_v);
+                }
             }
         }
+        TangentMode::Free | TangentMode::Auto | TangentMode::AutoClamped | TangentMode::Vector => {}
     }
 }
 

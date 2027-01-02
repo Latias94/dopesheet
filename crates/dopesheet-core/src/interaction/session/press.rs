@@ -74,7 +74,14 @@ impl TimelineSession {
             }
             HitTarget::TrackRow { track } => {
                 #[cfg(feature = "nle")]
-                if self.tool_mode == EditToolMode::Razor && modifiers.shift {
+                if self.tool_mode == EditToolMode::Razor
+                    && modifiers.shift
+                    && self
+                        .viewport
+                        .pane_y_ranges()
+                        .dopesheet
+                        .is_some_and(|p| super::in_pane(pointer.1, p))
+                {
                     self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
                     return Ok(());
                 }
@@ -82,7 +89,14 @@ impl TimelineSession {
             }
             HitTarget::Empty | HitTarget::CurveSegment { .. } => {
                 #[cfg(feature = "nle")]
-                if self.tool_mode == EditToolMode::Razor && modifiers.shift {
+                if self.tool_mode == EditToolMode::Razor
+                    && modifiers.shift
+                    && self
+                        .viewport
+                        .pane_y_ranges()
+                        .dopesheet
+                        .is_some_and(|p| super::in_pane(pointer.1, p))
+                {
                     self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
                     return Ok(());
                 }
@@ -222,71 +236,90 @@ impl TimelineSession {
                             let is_ripple = tool_mode == EditToolMode::Ripple;
                             let is_slip = tool_mode == EditToolMode::Slip;
                             let is_slide = tool_mode == EditToolMode::Slide;
-                            let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
-                            let roll_check = if let (true, Some(clip_edge)) = (is_roll, edge) {
-                                ClipAction::roll(doc, track, clip, clip_edge).map(|_| ())
+                            let is_roll = tool_mode == EditToolMode::Roll;
+                            let mut nle_opts = self.profile.nle_options;
+                            if modifiers.alt {
+                                nle_opts.link_policy = crate::LinkEditPolicy::IgnoreLinks;
+                            }
+                            let roll_resolved = if is_roll {
+                                match self
+                                    .resolve_roll_edge(doc, track, clip, edge, pointer.0, nle_opts)
+                                {
+                                    Ok(Some((resolved_edge, _))) => {
+                                        edge = Some(resolved_edge);
+                                        Ok(true)
+                                    }
+                                    Ok(None) => Ok(false),
+                                    Err(err) => Err(err),
+                                }
                             } else {
-                                Ok(())
+                                Ok(true)
                             };
-                            if let Err(err) = roll_check {
-                                Err(err)
-                            } else if self.profile.drag_threshold_px > 0.0 {
-                                let kind = if is_ripple {
-                                    super::GestureKind::Ripple
-                                } else if is_slip {
-                                    super::GestureKind::Slip
-                                } else if is_slide {
-                                    super::GestureKind::Slide
-                                } else if is_roll {
-                                    super::GestureKind::Roll
-                                } else if edge.is_some() {
-                                    super::GestureKind::Trim
-                                } else {
-                                    super::GestureKind::MoveClips
-                                };
-                                let cursor =
-                                    if edge.is_some() && !is_ripple && !is_slip && !is_slide {
+                            match roll_resolved {
+                                Err(err) => Err(err),
+                                Ok(false) => Ok(()),
+                                Ok(true) if self.profile.drag_threshold_px > 0.0 => {
+                                    let kind = if is_ripple {
+                                        super::GestureKind::Ripple
+                                    } else if is_slip {
+                                        super::GestureKind::Slip
+                                    } else if is_slide {
+                                        super::GestureKind::Slide
+                                    } else if is_roll {
+                                        super::GestureKind::Roll
+                                    } else if edge.is_some() {
+                                        super::GestureKind::Trim
+                                    } else {
+                                        super::GestureKind::MoveClips
+                                    };
+                                    let cursor = if (edge.is_some() || is_roll)
+                                        && !is_ripple
+                                        && !is_slip
+                                        && !is_slide
+                                    {
                                         CursorHint::ResizeEw
                                     } else {
                                         CursorHint::Grabbing
                                     };
-                                let origin_tick =
-                                    self.viewport.x_to_tick_real(f64::from(pointer.0))?;
-                                self.gesture = Some(Gesture::Pending(PendingDrag {
-                                    stamp: doc.publication_stamp(),
-                                    view: self.read_view(),
-                                    preview: peer_preview(doc),
-                                    selection: self.selection.version,
-                                    saved_selection: Some(saved.clone()),
-                                    capabilities: self.capabilities,
-                                    origin: pointer,
-                                    origin_tick,
-                                    begin_viewport: self.viewport,
-                                    kind: PendingKind::Clip {
+                                    let origin_tick =
+                                        self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+                                    self.gesture = Some(Gesture::Pending(PendingDrag {
+                                        stamp: doc.publication_stamp(),
+                                        view: self.read_view(),
+                                        preview: peer_preview(doc),
+                                        selection: self.selection.version,
+                                        saved_selection: Some(saved.clone()),
+                                        capabilities: self.capabilities,
+                                        origin: pointer,
+                                        origin_tick,
+                                        begin_viewport: self.viewport,
+                                        kind: PendingKind::Clip {
+                                            track,
+                                            clip,
+                                            edge,
+                                            modifiers,
+                                            tool_mode,
+                                            kind,
+                                            cursor,
+                                        },
+                                    }));
+                                    Ok(())
+                                }
+                                Ok(true) => {
+                                    let origin_tick =
+                                        self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+                                    self.begin_clip_drag(
+                                        doc,
                                         track,
                                         clip,
                                         edge,
+                                        pointer,
+                                        origin_tick,
+                                        self.viewport,
                                         modifiers,
                                         tool_mode,
-                                        kind,
-                                        cursor,
-                                    },
-                                }));
-                                Ok(())
-                            } else {
-                                let origin_tick =
-                                    self.viewport.x_to_tick_real(f64::from(pointer.0))?;
-                                self.begin_clip_drag(
-                                    doc,
-                                    track,
-                                    clip,
-                                    edge,
-                                    pointer,
-                                    origin_tick,
-                                    self.viewport,
-                                    modifiers,
-                                    tool_mode,
-                                )
+                                    )
+                                }
                             }
                         }
                         #[cfg(not(feature = "nle"))]
@@ -908,6 +941,49 @@ impl TimelineSession {
     }
 
     #[cfg(feature = "nle")]
+    fn resolve_roll_edge(
+        &self,
+        doc: &TimelineDoc,
+        track: TrackId,
+        clip: ClipId,
+        explicit_edge: Option<ClipEdge>,
+        pointer_x: f32,
+        nle_opts: crate::nle::NleEditOptions,
+    ) -> PlanResult<Option<(ClipEdge, ClipAction)>> {
+        if let Some(edge) = explicit_edge {
+            let action = ClipAction::roll(doc, track, clip, edge)?;
+            return Ok(Some((edge, action)));
+        }
+        let Some(range) = doc.clip(clip).and_then(|c| c.range().ok()) else {
+            return Ok(None);
+        };
+        let geom = self.geometry(doc);
+        let mut best: Option<(f64, ClipEdge, ClipAction)> = None;
+        for (edge, seam_tick) in [
+            (ClipEdge::Start, range.start()),
+            (ClipEdge::End, range.end()),
+        ] {
+            let Ok(action) = ClipAction::roll(doc, track, clip, edge) else {
+                continue;
+            };
+            let ClipAction::Roll { left, right } = action else {
+                continue;
+            };
+            if crate::nle::roll_feasibility_with_options(doc, left, right, nle_opts).is_err() {
+                continue;
+            }
+            let dist = (f64::from(pointer_x) - geom.x(seam_tick)).abs();
+            if best
+                .as_ref()
+                .is_none_or(|(best_dist, _, _)| dist < *best_dist)
+            {
+                best = Some((dist, edge, action));
+            }
+        }
+        Ok(best.map(|(_, edge, action)| (edge, action)))
+    }
+
+    #[cfg(feature = "nle")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_clip_drag(
         &mut self,
@@ -918,18 +994,22 @@ impl TimelineSession {
         pointer: Point,
         origin_tick: crate::time::TickReal,
         begin_viewport: crate::view::Viewport2D,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         tool_mode: EditToolMode,
     ) -> PlanResult<()> {
         let range = doc
             .clip(clip)
             .ok_or(CoreError::InvalidHandle("clip"))?
             .range()?;
+        let mut nle_opts = self.profile.nle_options;
+        if modifiers.alt {
+            nle_opts.link_policy = crate::LinkEditPolicy::IgnoreLinks;
+        }
         let is_ripple = tool_mode == EditToolMode::Ripple;
         let is_slip = tool_mode == EditToolMode::Slip;
         let is_slide = tool_mode == EditToolMode::Slide;
-        let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
-        let cursor = if edge.is_some() && !is_ripple && !is_slip && !is_slide {
+        let is_roll = tool_mode == EditToolMode::Roll;
+        let cursor = if (edge.is_some() || is_roll) && !is_ripple && !is_slip && !is_slide {
             CursorHint::ResizeEw
         } else {
             CursorHint::Grabbing
@@ -952,17 +1032,23 @@ impl TimelineSession {
             (ClipAction::Slip(clip), range.start())
         } else if is_slide {
             (ClipAction::Slide(clip), range.start())
+        } else if is_roll {
+            let Some((resolved_edge, action)) =
+                self.resolve_roll_edge(doc, track, clip, edge, pointer.0, nle_opts)?
+            else {
+                return Ok(());
+            };
+            let anchor = match resolved_edge {
+                ClipEdge::Start => range.start(),
+                ClipEdge::End => range.end(),
+            };
+            (action, anchor)
         } else if let Some(edge) = edge {
             let (edge_kind, anchor) = match edge {
                 ClipEdge::Start => (TrimEdge::Head, range.start()),
                 ClipEdge::End => (TrimEdge::Tail, range.end()),
             };
-            let action = if is_roll {
-                ClipAction::roll(doc, track, clip, edge)?
-            } else {
-                ClipAction::Trim(clip, edge_kind)
-            };
-            (action, anchor)
+            (ClipAction::Trim(clip, edge_kind), anchor)
         } else {
             let geometry = self.geometry(doc);
             let visible: alloc::collections::BTreeSet<_> = geometry
@@ -1001,6 +1087,7 @@ impl TimelineSession {
             second_anchor = anchors.next();
             (ClipAction::Move(clips), first)
         };
+        let begin_stamp = doc.publication_stamp();
         let mut drag = ClipDrag::new(
             doc,
             action,
@@ -1008,7 +1095,7 @@ impl TimelineSession {
             clip,
             range,
             self.ripple_options.preview,
-            self.profile.nle_options,
+            nle_opts,
         )?;
         if !self.capabilities.contains(Caps::MARKER_EDIT) && !drag.exclusions().markers.is_empty() {
             return Err(CoreError::EditRejected("marker edits disabled").into());
@@ -1019,6 +1106,7 @@ impl TimelineSession {
         self.gesture_token = state::token();
         self.gesture = Some(Gesture::Clip {
             drag,
+            begin_stamp,
             origin: pointer,
             origin_tick,
             begin_viewport,
@@ -1079,48 +1167,37 @@ impl TimelineSession {
         }
         let at = self.snapped_razor_tick(doc, pointer, modifiers)?;
         if modifiers.shift {
-            let mut merged_ops = Vec::new();
-            let mut merged_tracks = Vec::new();
-            let mut merged_splits = Vec::new();
-            let clip_tracks: Vec<TrackId> = self
-                .geometry(doc)
-                .rows()
-                .filter_map(|(t, entry)| {
-                    (matches!(entry.kind(), TrackKind::Clip(_)) && editable(doc, t)).then_some(t)
-                })
-                .collect();
-            for track in clip_tracks {
-                let Ok(clips) = doc.clip_track(track) else {
+            if !self
+                .viewport
+                .pane_y_ranges()
+                .dopesheet
+                .is_some_and(|p| super::in_pane(pointer.1, p))
+            {
+                return Ok(());
+            }
+            let mut clips = Vec::new();
+            for (t, entry) in self.geometry(doc).rows() {
+                if !matches!(entry.kind(), TrackKind::Clip(_)) || !editable(doc, t) {
+                    continue;
+                }
+                let Ok(track_clips) = doc.clip_track(t) else {
                     continue;
                 };
-                for &cid in clips.clips() {
+                for &cid in track_clips.clips() {
                     let Some(range) = doc.clip(cid).and_then(|c| c.range().ok()) else {
                         continue;
                     };
-                    if at <= range.start() || at >= range.end() {
-                        continue;
-                    }
-                    if let crate::nle::PlanOutcome::Changed(plan) =
-                        crate::nle::plan_split_with_options(doc, cid, at, self.profile.nle_options)?
-                    {
-                        merged_ops.extend(plan.delta.forward_ops);
-                        merged_tracks.extend(plan.affected_tracks);
-                        merged_splits.extend(plan.splits);
+                    if at > range.start() && at < range.end() {
+                        clips.push(cid);
                     }
                 }
             }
-            if !merged_ops.is_empty() {
-                merged_tracks.sort_unstable();
-                merged_tracks.dedup();
-                let mut delta = crate::transaction::EditDelta::new(doc, merged_ops);
-                delta.dirty_tracks.clone_from(&merged_tracks);
+            if !clips.is_empty()
+                && let crate::nle::PlanOutcome::Changed(plan) =
+                    crate::nle::plan_split_selection(doc, &clips, at, self.profile.nle_options)?
+            {
                 outcome.pending_action = Some(PendingAction::Timeline {
-                    plan: crate::nle::EditPlan {
-                        stamp: delta.stamp,
-                        affected_tracks: merged_tracks,
-                        delta,
-                        splits: merged_splits,
-                    },
+                    plan,
                     required_capabilities: Caps::CLIP_EDIT,
                     kind: super::CommitKind::Edited,
                     label: "Razor split all tracks",

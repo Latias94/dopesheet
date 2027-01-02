@@ -560,30 +560,39 @@ impl Marquee {
                 (axis.pane_top_px()..axis.pane_bottom_px()).contains(&center) && y_inside(center)
             });
             if self.targets.contains(Targets::KEYS) {
-                // The sheet includes every gesture key, hence also every graph survivor
-                // at the same x. A row hit already covers the union in Split mode.
-                let keys = if row_key {
-                    geometry.keys(track, entry)
-                } else {
-                    geometry.graph_keys(track, entry)
-                };
-                let axis = panes.graph.map(|_| geometry.axis(track, None));
-                for key in keys.within(min, max) {
-                    let x = time_axis.tick_to_x(key.tick.into());
-                    let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
-                        |((pane, axis), value)| {
-                            let y = geometry.y(value, axis, pane);
-                            (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
-                        },
-                    );
-                    let in_x = if let Some((lo_real, hi_real)) = exact_real {
-                        (lo_real..=hi_real).contains(&crate::time::TickReal::from_tick(key.tick))
+                let dim_unpinned_graph = geometry.visibility.raw.curve_isolation
+                    == crate::view::CurveIsolationMode::DimUnpinned
+                    && !geometry.visibility.raw.pinned_curves.is_empty()
+                    && !geometry.visibility.raw.pinned_curves.contains(&track);
+                if row_key || !dim_unpinned_graph {
+                    // The sheet includes every gesture key, hence also every graph survivor
+                    // at the same x. A row hit already covers the union in Split mode.
+                    let keys = if row_key {
+                        geometry.keys(track, entry)
                     } else {
-                        time_axis.contains(key.tick.into())
-                            && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
+                        geometry.graph_keys(track, entry)
                     };
-                    if key.id != EPHEMERAL_KEY && (row_key || graph_key) && in_x {
-                        self.hits.keys.push((track, key.id));
+                    let axis = (!dim_unpinned_graph)
+                        .then(|| panes.graph.map(|_| geometry.axis(track, None)))
+                        .flatten();
+                    for key in keys.within(min, max) {
+                        let x = time_axis.tick_to_x(key.tick.into());
+                        let graph_key = panes.graph.zip(axis).zip(key.value).is_some_and(
+                            |((pane, axis), value)| {
+                                let y = geometry.y(value, axis, pane);
+                                (f64::from(pane.0)..f64::from(pane.1)).contains(&y) && y_inside(y)
+                            },
+                        );
+                        let in_x = if let Some((lo_real, hi_real)) = exact_real {
+                            (lo_real..=hi_real)
+                                .contains(&crate::time::TickReal::from_tick(key.tick))
+                        } else {
+                            time_axis.contains(key.tick.into())
+                                && (f64::from(eff_min_x)..=f64::from(eff_max_x)).contains(&x)
+                        };
+                        if key.id != EPHEMERAL_KEY && (row_key || graph_key) && in_x {
+                            self.hits.keys.push((track, key.id));
+                        }
                     }
                 }
             }

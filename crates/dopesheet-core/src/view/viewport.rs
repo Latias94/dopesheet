@@ -1083,7 +1083,7 @@ impl<'a> ViewOverlayInput<'a> {
     }
 }
 
-type RowVersions = (u64, u64, Option<u64>, Option<u64>);
+type RowVersions = (u64, u64, Option<u64>, Option<u64>, bool);
 
 /// Shared by session projection, hit testing, navigation and snap queries.
 #[derive(Debug, Default)]
@@ -1147,6 +1147,16 @@ pub(crate) struct TrackVisibility<'a> {
 }
 
 impl<'a> TrackVisibility<'a> {
+    pub fn with_curve_isolation(
+        mut self,
+        pinned_curves: &'a [TrackId],
+        curve_isolation: CurveIsolationMode,
+    ) -> Self {
+        self.raw.pinned_curves = pinned_curves;
+        self.raw.curve_isolation = curve_isolation;
+        self
+    }
+
     pub fn rows(self, doc: &'a TimelineDoc) -> impl Iterator<Item = rows::TrackRow<'a>> + 'a {
         let cached = self.cache.map(RefCell::borrow);
         let mut i = 0;

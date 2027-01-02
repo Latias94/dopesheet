@@ -1281,11 +1281,15 @@ struct LayoutStructureEntry {
     depth: usize,
     effective_hidden: bool,
     effective_locked: bool,
+    flags: crate::model::TrackFlags,
+    inherited_muted: bool,
+    solo_eligible: bool,
     unit: UnitTag,
 }
 
 impl LayoutStructureEntry {
     fn from_node(doc: &TimelineDoc, node: crate::model::TopologyNode) -> Self {
+        let props = doc.track(node.track).expect("indexed track").properties();
         Self {
             track: node.track,
             parent: node.parent,
@@ -1293,11 +1297,10 @@ impl LayoutStructureEntry {
             depth: node.depth,
             effective_hidden: node.effective_hidden,
             effective_locked: node.effective_locked,
-            unit: doc
-                .track(node.track)
-                .expect("indexed track")
-                .properties()
-                .unit,
+            flags: props.flags,
+            inherited_muted: node.inherited_muted,
+            solo_eligible: node.solo_eligible,
+            unit: props.unit,
         }
     }
 }
@@ -1950,7 +1953,13 @@ fn update<'c>(
         let curve_display_changed = old.viewport.extrapolation_visibility
             != vp.extrapolation_visibility
             || old.viewport.quat_graph_mode != vp.quat_graph_mode
-            || solo_membership_changed;
+            || solo_membership_changed
+            || (stamp_before.document.timebase != stamp.document.timebase
+                && matches!(
+                    vp.quat_graph_mode,
+                    super::QuatGraphMode::AngularVelocityDeg
+                        | super::QuatGraphMode::AngularVelocityRad
+                ));
         flags.curves = old.viewport.dense_curve_output != vp.dense_curve_output
             || curve_display_changed
             || x
@@ -2011,7 +2020,18 @@ fn update<'c>(
                     | Mask::LINK_MEMBERSHIP
                     | Mask::CHANNEL_GROUP
                     | Mask::BINDING;
-                if mask.intersects(geom_mask) {
+                let is_discrete_whole_track = mask.contains(Mask::KEY_METADATA)
+                    && matches!(
+                        (item.before, item.after),
+                        (
+                            crate::transaction::TimeDamage::WholeTrack,
+                            crate::transaction::TimeDamage::WholeTrack
+                        )
+                    )
+                    && doc
+                        .track(item.track)
+                        .is_some_and(|e| matches!(e.kind(), crate::model::TrackKind::Discrete(_)));
+                if mask.intersects(geom_mask) || is_discrete_whole_track {
                     out.dirty(doc, item.track);
                 } else if mask.contains(Mask::KEY_METADATA) {
                     out.metadata_tracks.push(item.track);
@@ -2996,24 +3016,29 @@ fn find_graph_key(
     key_id: KeyId,
     tick: Option<Tick>,
 ) -> Option<u32> {
-    let range = snapshot
-        .curve_ranges_for_track(track_id)?
-        .graph_keys
-        .clone();
-    let slice = snapshot.graph_keys.get(range.clone())?;
-    if let Some(tick) = tick {
-        let mut idx = slice.partition_point(|k| k.tick < tick);
-        while idx < slice.len() && slice[idx].tick == tick {
-            if slice[idx].key_id == key_id {
-                return u32::try_from(range.start + idx).ok();
-            }
-            idx += 1;
+    let mut series_idx = *snapshot.curve_by_slot.get(track_id.index() as usize)?;
+    while let Some(curve) = snapshot.curve_offsets.get(series_idx) {
+        if curve.track_id != track_id {
+            break;
         }
+        let range = curve.graph_keys.clone();
+        if let Some(slice) = snapshot.graph_keys.get(range.clone()) {
+            if let Some(tick) = tick {
+                let mut idx = slice.partition_point(|k| k.tick < tick);
+                while idx < slice.len() && slice[idx].tick == tick {
+                    if slice[idx].key_id == key_id {
+                        return u32::try_from(range.start + idx).ok();
+                    }
+                    idx += 1;
+                }
+            }
+            if let Some(i) = slice.iter().position(|k| k.key_id == key_id) {
+                return u32::try_from(range.start + i).ok();
+            }
+        }
+        series_idx += 1;
     }
-    slice
-        .iter()
-        .position(|k| k.key_id == key_id)
-        .and_then(|i| u32::try_from(range.start + i).ok())
+    None
 }
 
 fn find_dense_graph_key(
