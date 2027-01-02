@@ -366,7 +366,13 @@ fn hit_priority_across_panes_and_folded_rows() {
             HitTarget::RetimeCageHandle(CageHandle::Left)
         );
         overlay.playhead = real(104);
-        assert_eq!(hit(overlay, point), HitTarget::Playhead);
+        assert_eq!(
+            hit(overlay, point),
+            HitTarget::RetimeCageHandle(CageHandle::Left)
+        );
+        let mut global_oracle = HitTest::new(&doc, &view, ReadView::Committed, overlay);
+        global_oracle.playhead_hit_mode = crate::interaction::PlayheadHitMode::GlobalPriority;
+        assert_eq!(global_oracle.hit_test(point), HitTarget::Playhead);
         overlay.retime_cage = None;
         overlay.playhead = real(-100);
         if matches!(mode, ViewMode::Split { .. }) {

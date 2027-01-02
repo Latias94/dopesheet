@@ -73,11 +73,36 @@ impl MultiViewHost {
         id: SessionId,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
+        if let TimelineInput::KeyDown {
+            key: crate::TimelineKey::Escape,
+            ..
+        } = input
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.origin() == Some(id))
+        {
+            let before = self.before_input(id)?;
+            let cancelled = self.reject_pending()?;
+            let mut out = InputOutcome {
+                consumed: true,
+                needs_redraw: true,
+                lease_event: cancelled.lease_event,
+                ..Default::default()
+            };
+            before.finish(self, id, &mut out);
+            return Ok(out);
+        }
         if let TimelineInput::PointerUp {
             button: PointerButton::Primary,
             pointer_px,
             modifiers,
         } = input
+            && !self
+                .pane(id)
+                .ok_or(MISSING_PANE)?
+                .session()
+                .is_pending_below_threshold(pointer_px)
             && let Some(intent) = self.gesture_intent(id)?
         {
             return self.prepare_release(id, pointer_px, modifiers, intent);
@@ -214,6 +239,7 @@ impl MultiViewHost {
         let session = self.pane(id).ok_or(MISSING_PANE)?.session();
         Ok(match session.active_gesture() {
             Some(G::MoveKeys) => Some((CommitKind::Moved, "Move keys")),
+            Some(G::DuplicateKeys) => Some((CommitKind::Inserted, "Duplicate keys")),
             Some(G::Tangent) => Some((CommitKind::TangentEdited, "Edit tangent")),
             Some(G::RetimeCage) => Some((CommitKind::Retimed, "Retime keys")),
             Some(G::MoveMarkers) => Some((CommitKind::Moved, "Move markers")),
@@ -228,7 +254,7 @@ impl MultiViewHost {
         id: SessionId,
         pointer_px: (f32, f32),
         modifiers: crate::Modifiers,
-        (kind, label): (CommitKind, &str),
+        (kind, label): (CommitKind, &'static str),
     ) -> PlanResult<InputOutcome> {
         if let Err(error) = self.ensure_available() {
             if !self
@@ -271,7 +297,41 @@ impl MultiViewHost {
                 out.lease_event = self.cancel_release(id)?;
             }
             if staged? {
+                self.panes
+                    .get_mut(&id)
+                    .unwrap()
+                    .session
+                    .enter_awaiting_commit();
                 out.lease_event = Some(LeaseEvent::ProposedCommit(lease));
+            }
+        } else if self.panes[&id].session.active_gesture() == Some(GestureKind::DuplicateKeys) {
+            match self.panes[&id].session.plan_duplicate_commit(&self.doc) {
+                Ok(Some(delta)) => {
+                    self.panes
+                        .get_mut(&id)
+                        .unwrap()
+                        .session
+                        .enter_awaiting_commit();
+                    let affected_tracks = delta.dirty_tracks.clone();
+                    out.pending_action = Some(PendingAction::Timeline {
+                        plan: crate::nle::EditPlan {
+                            stamp: delta.stamp,
+                            affected_tracks,
+                            splits: crate::nle::SplitMap::default(),
+                            delta,
+                        },
+                        kind,
+                        label,
+                        required_capabilities: EditCapabilities::KEY_EDIT,
+                    });
+                }
+                Ok(None) => {
+                    self.cancel_release(id)?;
+                }
+                Err(err) => {
+                    self.cancel_release(id)?;
+                    return Err(err.into());
+                }
             }
         } else if self.panes[&id].session.captured_button() == Some(PointerButton::Primary) {
             // A press below the activation threshold has no lease.

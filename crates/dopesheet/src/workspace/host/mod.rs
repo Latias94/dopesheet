@@ -204,15 +204,9 @@ impl MultiViewHost {
         })
     }
 
-    /// Compatibility entry point for adapters that consume a Begin event on press.
+    /// Creates a new pane using the default DCC interaction profile.
     pub fn create_pane(&mut self, viewport: Viewport2D) -> Result<SessionId> {
-        self.create_pane_with_profile(
-            viewport,
-            InteractionProfile {
-                drag_threshold_px: 0.,
-                ..Default::default()
-            },
-        )
+        self.create_pane_with_profile(viewport, InteractionProfile::default())
     }
 
     pub fn create_pane_with_profile(

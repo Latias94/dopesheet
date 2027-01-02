@@ -189,6 +189,22 @@ impl SelectionSet {
         remap: &crate::transaction::SelectionRemap,
         initiating: bool,
     ) -> bool {
+        if initiating && !remap.replace_initiating_keys.is_empty() {
+            let mut next = remap.replace_initiating_keys.clone();
+            let mut seen = alloc::collections::BTreeSet::new();
+            next.retain(|pair| seen.insert(*pair));
+            let changed = self.keys != next
+                || !self.tracks.is_empty()
+                || !self.clips.is_empty()
+                || !self.markers.is_empty();
+            if changed {
+                self.tracks.clear();
+                self.clips.clear();
+                self.markers.clear();
+                self.keys = next;
+            }
+            return changed;
+        }
         let changed = self.apply_track_survivor_map(&remap.replaced_keys);
         (initiating && self.apply_track_survivor_map(&remap.initiating_view)) || changed
     }
@@ -413,12 +429,12 @@ impl Marquee {
         geometry: Geometry<'_>,
         selection: &mut SelectionSet,
         pointer: Point,
+        threshold_px: f32,
     ) -> (SelectionRectPx, bool) {
         let rect = selection_rect(self.origin, pointer);
-        self.moved |= (pointer.0 - self.origin.0)
-            .abs()
-            .max((pointer.1 - self.origin.1).abs())
-            >= 2.0;
+        let threshold = threshold_px.max(0.0);
+        self.moved |=
+            libm::hypotf(pointer.0 - self.origin.0, pointer.1 - self.origin.1) >= threshold;
         if !self.moved {
             return (rect, false);
         }

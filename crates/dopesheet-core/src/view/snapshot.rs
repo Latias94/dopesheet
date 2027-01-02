@@ -1678,8 +1678,12 @@ fn update<'c>(
                         || session.overlay_input().retime_cage.is_some()))
                 || (graph
                     && (flags.curves || flags.layout || dirty_graph)
-                    && (session.overlay_input().retime_cage.is_some()
-                        || !out.ghost_keys.is_empty()
+                    && session.overlay_input().retime_cage.is_some())
+                || (graph
+                    && (flags.curves
+                        || flags.layout
+                        || (dirty_graph && state.overlay.locks.is_none()))
+                    && (!out.ghost_keys.is_empty()
                         || !session.overlay_input().ghost_keys.is_empty()
                         || out.value_snap_guide_px.is_some()
                         || session.overlay_input().value_snap_guide.is_some()))

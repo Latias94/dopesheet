@@ -77,9 +77,35 @@ fn deferred_drag_checks_preview_sequence_owner_and_liveness() {
     host.set_commit_policy(CommitPolicy::External);
     let initial = host.stamp();
     host.dispatch_input(a, down(90.)).unwrap();
-    host.dispatch_input(a, up(94.)).unwrap();
+    let release = host.dispatch_input(a, up(94.)).unwrap();
+    assert_eq!(
+        release.capture,
+        CaptureEffect::Release(PointerButton::Primary)
+    );
+    assert!(host.pane(a).unwrap().session().is_awaiting_commit());
+    let frozen_preview = host.doc().active_preview_stamp().unwrap();
+    // Moving the pointer while awaiting external approval must keep the staged preview frozen.
     host.handle_input(a, motion(96.)).unwrap();
-    assert!(host.accept_pending().is_err());
+    assert_eq!(host.doc().active_preview_stamp(), Some(frozen_preview));
+    // Pressing Escape (even with modifiers) rejects the pending transaction cleanly.
+    let esc = host
+        .dispatch_input(
+            a,
+            TimelineInput::KeyDown {
+                key: TimelineKey::Escape,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(esc.consumed && host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+
+    // Re-stage on pane a, then cancel directly and start a newer lease on pane b.
+    host.dispatch_input(a, down(90.)).unwrap();
+    host.dispatch_input(a, up(94.)).unwrap();
     host.cancel_gesture(a).unwrap();
     host.dispatch_input(b, down(90.)).unwrap();
     let newer = host.doc().active_preview_stamp().unwrap();
@@ -97,6 +123,56 @@ fn deferred_drag_checks_preview_sequence_owner_and_liveness() {
         host.accept_pending().unwrap().unwrap().summary.kind,
         CommitKind::Moved
     );
+
+    // Alt+Drag duplicate under CommitPolicy::External: overlay freezes on PointerMove,
+    // Escape cancels cleanly without mutating sources, Accept publishes and switches selection.
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .profile
+        .drag_threshold_px = 4.0;
+    host.dispatch_input(
+        a,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (96., 40.),
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        a,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (140., 40.),
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert!(host.pane(a).unwrap().session().is_awaiting_commit());
+    assert_ne!(
+        host.pane(a).unwrap().session().overlay_input().ghost_keys,
+        []
+    );
+    host.dispatch_input(
+        a,
+        TimelineInput::KeyDown {
+            key: TimelineKey::Escape,
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(a).unwrap().session().is_awaiting_commit());
+    assert_eq!(
+        host.pane(a).unwrap().session().overlay_input().ghost_keys,
+        []
+    );
 }
 
 #[test]
@@ -113,7 +189,7 @@ fn hundred_thousand_key_drag_keeps_sparse_prepare_and_publication() {
     ws.session_mut().snap_config.enabled_time = false;
     ws.set_commit_policy(CommitPolicy::External);
     ws.dispatch_input(down(90.)).unwrap();
-    ws.dispatch_input(motion(93.)).unwrap();
+    ws.dispatch_input(motion(94.)).unwrap();
     let prepare = allocation_counter::measure(|| {
         ws.dispatch_input(up(95.)).unwrap();
     });

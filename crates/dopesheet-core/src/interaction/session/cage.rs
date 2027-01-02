@@ -92,12 +92,25 @@ impl TimelineSession {
                     min = min.min(axis.display(lo));
                     max = max.max(axis.display(hi));
                 }
+                let pivot_tick = if let Some(super::Gesture::Curve(drag)) = &self.gesture
+                    && let super::CurveAction::Cage { bounds, .. } = drag.action
+                {
+                    bounds.pivot_tick
+                } else {
+                    match self.retime_pivot_mode {
+                        super::RetimePivotMode::OppositeEdge
+                        | super::RetimePivotMode::SelectionCenter => {
+                            Tick(i64::midpoint(min_tick.0, max_tick.0))
+                        }
+                        super::RetimePivotMode::Playhead => self.playback.playhead().floor_tick(),
+                    }
+                };
                 RetimeCageBounds {
                     min_tick,
                     max_tick,
                     min_val: min.is_finite().then_some(min),
                     max_val: max.is_finite().then_some(max),
-                    pivot_tick: Tick(i64::midpoint(min_tick.0, max_tick.0)),
+                    pivot_tick,
                 }
             }));
             self.cage_screen.set(Some(self.viewport));

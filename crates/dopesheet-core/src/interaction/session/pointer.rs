@@ -2,10 +2,10 @@
 use super::{super::geometry::round_tick, ClipAction, SnapGuide};
 use super::{
     CommitKind, CursorHint, CurveAction, EPHEMERAL_KEY, Geometry, Gesture, HitTarget, InputOutcome,
-    InteractionProfile, LeaseEvent, Modifiers, PendingAction, PlanResult, Point, ReadView, Result,
-    SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions, SnapScope, TickReal,
-    TimelineDoc, TimelineSession, TrackVisibility, finish_breakdown, hint, in_pane, peer_preview,
-    rounded_delta, shifted_time, vec,
+    InteractionProfile, LeaseEvent, Modifiers, PendingAction, PendingKind, PlanResult, Point,
+    ReadView, Result, SelectionIntent, SelectionSet, SnapConfig, SnapContext, SnapExclusions,
+    SnapScope, TickReal, TimelineDoc, TimelineSession, TrackVisibility, finish_breakdown, hint,
+    in_pane, peer_preview, rounded_delta, shifted_time, vec,
 };
 
 impl TimelineSession {
@@ -15,7 +15,13 @@ impl TimelineSession {
         pointer: Point,
         modifiers: Modifiers,
         outcome: &mut InputOutcome,
-    ) -> Result<()> {
+    ) -> PlanResult<()> {
+        if self.awaiting_commit {
+            // Frozen awaiting host commit approval: never mutate the staged preview lease.
+            self.last_pointer = Some(pointer);
+            self.last_modifiers = modifiers;
+            return Ok(());
+        }
         let prior = self.last_pointer.replace(pointer);
         self.last_modifiers = modifiers;
         if matches!(self.gesture, Some(Gesture::Pending(_)))
@@ -44,6 +50,9 @@ impl TimelineSession {
             Some(Gesture::Curve(_)) => {
                 self.move_curve(doc, pointer, modifiers, profile, config, outcome)?;
             }
+            Some(Gesture::DuplicateKeys(_)) => {
+                self.move_duplicate_keys(doc, pointer, modifiers, profile, config)?;
+            }
             Some(Gesture::Marker(_)) => {
                 self.move_marker(doc, pointer, modifiers, profile, config, outcome)?;
             }
@@ -67,6 +76,56 @@ impl TimelineSession {
         Ok(())
     }
 
+    fn pending_valid(&self, doc: &TimelineDoc, pending: &super::PendingDrag) -> bool {
+        let keys_valid = match &pending.kind {
+            PendingKind::Curve { keys, .. } | PendingKind::DuplicateKeys { keys, .. } => {
+                keys.iter().all(|&(track, key)| {
+                    crate::interaction::geometry::key_tick(doc, track, key, ReadView::Committed)
+                        .is_some()
+                })
+            }
+            PendingKind::Marker { marker, .. } => doc.marker(*marker).is_some(),
+            #[cfg(feature = "nle")]
+            PendingKind::Clip { clip, .. } => doc.clip(*clip).is_some(),
+            PendingKind::Marquee { .. } => true,
+        };
+        pending.stamp == doc.publication_stamp()
+            && pending.view == self.read_view()
+            && pending.preview == peer_preview(doc)
+            && pending.selection == self.selection.version
+            && pending.capabilities == self.capabilities
+            && keys_valid
+    }
+
+    pub(super) fn select_key_column(&mut self, doc: &TimelineDoc, column_tick: super::Tick) {
+        let geometry = self.geometry(doc);
+        let read_only = self.edit_policy() == super::EditPolicy::ReadOnly;
+        let picked: alloc::vec::Vec<_> = geometry
+            .rows()
+            .filter(|&(track, _)| read_only || super::editable(doc, track))
+            .flat_map(|(track, entry)| {
+                geometry
+                    .keys(track, entry)
+                    .within(column_tick, column_tick)
+                    .filter(|k| k.id != EPHEMERAL_KEY)
+                    .map(move |k| (track, k.id))
+            })
+            .collect();
+        if !picked.is_empty() {
+            self.selection.update(|set| {
+                let changed = set.keys != picked
+                    || !set.tracks.is_empty()
+                    || !set.clips.is_empty()
+                    || !set.markers.is_empty();
+                if changed {
+                    set.clear();
+                    set.keys = picked;
+                }
+                changed
+            });
+        }
+    }
+
     // Crossing the threshold activates the drag and processes this same pointer sample.
     #[inline(never)]
     fn move_pending(
@@ -74,36 +133,86 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
         pointer: Point,
         outcome: &mut InputOutcome,
-    ) -> Result<bool> {
+    ) -> PlanResult<bool> {
         if let Some(Gesture::Pending(pending)) = &self.gesture {
-            if pending.stamp != doc.publication_stamp()
-                || pending.view != self.read_view()
-                || pending.preview != peer_preview(doc)
-                || pending.selection != self.selection.version
-                || pending.capabilities != self.capabilities
-                || !pending.keys.iter().all(|&(track, key)| {
-                    crate::interaction::geometry::key_tick(doc, track, key, ReadView::Committed)
-                        .is_some()
-                })
-            {
+            if !self.pending_valid(doc, pending) {
                 self.cancel_if_active(doc)?;
                 return Ok(false);
             }
             let threshold = self.profile.drag_threshold_px;
-            if libm::hypotf(pointer.0 - pending.origin.0, pointer.1 - pending.origin.1) < threshold
-            {
+            let dist = libm::hypotf(pointer.0 - pending.origin.0, pointer.1 - pending.origin.1);
+            let wait_for_move = dist < threshold
+                || (threshold == 0.0
+                    && matches!(pending.kind, PendingKind::DuplicateKeys { .. })
+                    && dist == 0.0);
+            if wait_for_move {
                 outcome.consumed = true;
-                outcome.cursor = CursorHint::Grab;
+                outcome.cursor = self
+                    .gesture
+                    .as_ref()
+                    .map_or(CursorHint::Grab, Gesture::cursor);
                 return Ok(false);
             }
-            let Some(Gesture::Pending(pending)) = self.gesture.take() else {
+            let capture = self.captured_button();
+            let Some(Gesture::Pending(mut pending)) = self.gesture.take() else {
                 unreachable!()
             };
-            match self.activate_drag(doc, pending) {
-                Ok(lease) => outcome.lease_event = Some(LeaseEvent::Begun(lease)),
-                Err(error) => {
-                    self.clear_drag_overlays();
-                    return Err(error);
+            let saved_selection = pending.saved_selection.take();
+            let origin = pending.origin;
+            let fail = |session: &mut Self, err: crate::nle::PlanError| {
+                if let Some((old, version)) = saved_selection {
+                    session.selection.value = old;
+                    session.selection.version = version;
+                }
+                if let Some(button) = capture {
+                    session.pending_capture_release = Some(button);
+                }
+                session.clear_drag_overlays();
+                session.cursor = CursorHint::Default;
+                Err(err)
+            };
+            match pending.kind {
+                PendingKind::Curve { .. } => match self.activate_curve_drag(doc, pending) {
+                    Ok(lease) => outcome.lease_event = Some(LeaseEvent::Begun(lease)),
+                    Err(error) => return fail(self, error.into()),
+                },
+                PendingKind::DuplicateKeys {
+                    focus,
+                    anchor,
+                    value,
+                    keys,
+                    ..
+                } => {
+                    self.activate_duplicate_drag(doc, origin, focus, anchor, value, keys);
+                }
+                PendingKind::Marker {
+                    track,
+                    marker,
+                    edge,
+                } => match self.activate_marker_drag(doc, track, marker, edge, origin) {
+                    Ok(lease) => outcome.lease_event = Some(LeaseEvent::Begun(lease)),
+                    Err(error) => return fail(self, error.into()),
+                },
+                #[cfg(feature = "nle")]
+                PendingKind::Clip {
+                    track,
+                    clip,
+                    edge,
+                    modifiers,
+                    tool_mode,
+                    ..
+                } => {
+                    if let Err(error) =
+                        self.begin_clip_drag(doc, track, clip, edge, origin, modifiers, tool_mode)
+                    {
+                        return fail(self, error);
+                    }
+                    if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
+                        outcome.lease_event = Some(LeaseEvent::Begun(lease));
+                    }
+                }
+                PendingKind::Marquee { row, intent } => {
+                    self.activate_marquee(doc, origin, row, intent);
                 }
             }
         }
@@ -113,6 +222,7 @@ impl TimelineSession {
     #[inline(never)]
     fn move_marquee(&mut self, doc: &TimelineDoc, pointer: Point) {
         let view = self.read_view();
+        let threshold = self.profile.drag_threshold_px;
         let Some(Gesture::Marquee(marquee)) = &mut self.gesture else {
             unreachable!("dispatched marquee gesture")
         };
@@ -127,10 +237,52 @@ impl TimelineSession {
             },
         );
         self.selection.update(|set| {
-            let (rect, changed) = marquee.update(geometry, set, pointer);
+            let (rect, changed) = marquee.update(geometry, set, pointer, threshold);
             self.selection_rect = Some(rect);
             changed
         });
+    }
+
+    #[inline(never)]
+    fn move_duplicate_keys(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<()> {
+        let Some(Gesture::DuplicateKeys(drag)) = &mut self.gesture else {
+            unreachable!("dispatched duplicate keys gesture")
+        };
+        self.guide = None;
+        self.value_guide = None;
+        self.guide = drag.update(
+            doc,
+            pointer,
+            &mut self.snap,
+            &config,
+            self.playback.playhead(),
+            profile,
+            &self.snap_overrides,
+            modifiers,
+            &self.rows.borrow().query(
+                &self.viewport,
+                self.viewport
+                    .pane_y_ranges()
+                    .graph
+                    .is_some_and(|pane| in_pane(drag.origin.1, pane)),
+            ),
+        )?;
+        self.value_guide = self
+            .snap
+            .active_value_snap()
+            .map(|value| crate::view::ValueSnapGuide {
+                track_id: Some(drag.focus),
+                value,
+                kind: crate::view::ValueSnapKind::Grid,
+            });
+        Ok(())
     }
 
     #[inline(never)]
@@ -413,9 +565,12 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
         outcome: &mut InputOutcome,
     ) -> PlanResult<()> {
+        let capture = self.captured_button();
         let Some(gesture) = self.gesture.take() else {
+            self.awaiting_commit = false;
             return Ok(());
         };
+        self.awaiting_commit = false;
         self.clear_drag_overlays();
         match gesture {
             Gesture::Marker(drag) => {
@@ -480,6 +635,51 @@ impl TimelineSession {
                     label,
                     required_capabilities: super::Caps::CLIP_EDIT,
                 });
+            }
+            Gesture::DuplicateKeys(drag) => {
+                let delta = match drag.finish(doc, self.key_collision_policy) {
+                    Ok(delta) => delta,
+                    Err(err) => {
+                        if let Some(button) = capture {
+                            self.pending_capture_release = Some(button);
+                        }
+                        self.hovered = None;
+                        self.cursor = CursorHint::Default;
+                        return Err(err.into());
+                    }
+                };
+                if let Some(delta) = delta {
+                    outcome.pending_action = Some(PendingAction::Timeline {
+                        plan: super::command::timeline_plan(delta),
+                        kind: CommitKind::Inserted,
+                        label: "Duplicate keys",
+                        required_capabilities: super::Caps::KEY_EDIT,
+                    });
+                }
+            }
+            Gesture::Pending(pending) => {
+                if self.pending_valid(doc, &pending) {
+                    match pending.kind {
+                        PendingKind::DuplicateKeys { column_tick, .. } => {
+                            // Alt+Click below drag threshold strictly selects the full column of keys.
+                            self.select_key_column(doc, column_tick);
+                        }
+                        PendingKind::Marquee { row, intent } => {
+                            if let Some(track) = row {
+                                self.choose(
+                                    SelectionSet {
+                                        tracks: vec![track],
+                                        ..SelectionSet::default()
+                                    },
+                                    intent,
+                                );
+                            } else if intent == SelectionIntent::Replace {
+                                self.selection.update(SelectionSet::clear);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             Gesture::Marquee(marquee) if !marquee.moved => {
                 if let Some(track) = marquee.row {

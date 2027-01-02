@@ -1,12 +1,12 @@
 use super::{
-    Caps, CursorHint, CurveAction, CurveDrag, CurveStart, EPHEMERAL_KEY, EditPolicy, Gesture,
-    HitTarget, InputOutcome, KeyId, LeaseEvent, LeaseId, Marquee, Modifiers, PendingDrag,
-    PlanResult, Point, PointerButton, PreparedCurveDrag, Result, SelectionIntent, SelectionScope,
-    SelectionSet, TimelineDoc, TimelineSession, TrackId, Vec, editable, hint, peer_preview,
-    selection_rect, state, vec,
+    Caps, CursorHint, CurveAction, CurveDrag, CurveStart, DuplicateKeysDrag, EPHEMERAL_KEY,
+    EditPolicy, EditToolMode, Gesture, HitTarget, InputOutcome, KeyId, LeaseEvent, LeaseId,
+    Marquee, Modifiers, PendingDrag, PendingKind, PlanResult, Point, PointerButton,
+    PreparedCurveDrag, Result, SelectionIntent, SelectionScope, SelectionSet, TimelineDoc,
+    TimelineSession, TrackId, Vec, editable, hint, peer_preview, selection_rect, state, vec,
 };
 #[cfg(feature = "nle")]
-use super::{ClipAction, ClipDrag, ClipId, CoreError, TrackKind};
+use super::{ClipAction, ClipDrag, ClipId, CoreError, PendingAction, TrackKind};
 #[cfg(feature = "nle")]
 use crate::{interaction::ClipEdge, nle::TrimEdge};
 
@@ -30,7 +30,7 @@ impl TimelineSession {
         outcome.needs_redraw = true;
         if button == PointerButton::Middle {
             self.gesture = Some(Gesture::Pan);
-            outcome.cursor = CursorHint::Grabbing;
+            outcome.cursor = CursorHint::AllScroll;
             return Ok(());
         }
         self.refresh_cage(doc);
@@ -60,7 +60,9 @@ impl TimelineSession {
             HitTarget::TrackRow { track } => {
                 self.start_marquee(doc, pointer, Some(track), modifiers);
             }
-            HitTarget::Empty => self.start_marquee(doc, pointer, None, modifiers),
+            HitTarget::Empty | HitTarget::CurveSegment { .. } => {
+                self.start_marquee(doc, pointer, None, modifiers);
+            }
             _ => {
                 // Gestures derive their drag set from the proposed selection. Roll back
                 // that choice (including its revision) if preparation rejects the drag.
@@ -73,21 +75,60 @@ impl TimelineSession {
                         } else {
                             None
                         };
-                        self.start_marker(doc, track, marker, edge, pointer, modifiers)
-                            .map_err(Into::into)
+                        self.start_marker(
+                            doc,
+                            track,
+                            marker,
+                            edge,
+                            pointer,
+                            modifiers,
+                            saved.clone(),
+                        )
+                        .map_err(Into::into)
                     }
                     HitTarget::ClipEdge { track, clip, .. }
                     | HitTarget::ClipBody { track, clip } => {
-                        let edge = if let HitTarget::ClipEdge { edge, .. } = hit {
+                        #[cfg(feature = "nle")]
+                        let mut edge = if let HitTarget::ClipEdge { edge, .. } = hit {
                             Some(edge)
                         } else {
                             None
                         };
-                        let intent = if edge.is_some() && modifiers.shift && !modifiers.toggle() {
-                            SelectionIntent::Extend
-                        } else {
-                            self.intent(modifiers)
-                        };
+                        #[cfg(feature = "nle")]
+                        if self.tool_mode == EditToolMode::Razor {
+                            if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, track)
+                            {
+                                return Ok(());
+                            }
+                            let at = crate::interaction::geometry::round_tick(
+                                self.viewport.x_to_tick_real(f64::from(pointer.0))?,
+                            );
+                            let Some(clip_range) =
+                                doc.clip(clip).and_then(|data| data.range().ok())
+                            else {
+                                return Ok(());
+                            };
+                            if at <= clip_range.start() || at >= clip_range.end() {
+                                return Ok(());
+                            }
+                            if let crate::nle::PlanOutcome::Changed(plan) =
+                                crate::nle::plan_split_with_options(
+                                    doc,
+                                    clip,
+                                    at,
+                                    self.profile.nle_options,
+                                )?
+                            {
+                                outcome.pending_action = Some(PendingAction::Timeline {
+                                    plan,
+                                    required_capabilities: Caps::CLIP_EDIT,
+                                    kind: super::CommitKind::Edited,
+                                    label: "Razor split clip",
+                                });
+                            }
+                            return Ok(());
+                        }
+                        let intent = self.intent(modifiers);
                         self.choose(
                             SelectionSet {
                                 clips: vec![clip],
@@ -103,7 +144,71 @@ impl TimelineSession {
                         }
                         #[cfg(feature = "nle")]
                         {
-                            self.begin_clip_drag(doc, track, clip, edge, pointer, modifiers)
+                            let tool_mode = self.tool_mode;
+                            if tool_mode == EditToolMode::Trim
+                                && edge.is_none()
+                                && let Some(clip_range) =
+                                    doc.clip(clip).and_then(|data| data.range().ok())
+                            {
+                                let geom = self.geometry(doc);
+                                let mid = f64::midpoint(
+                                    geom.x(clip_range.start()),
+                                    geom.x(clip_range.end()),
+                                );
+                                edge = Some(if f64::from(pointer.0) < mid {
+                                    ClipEdge::Start
+                                } else {
+                                    ClipEdge::End
+                                });
+                            }
+                            let is_ripple = tool_mode == EditToolMode::Ripple;
+                            let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
+                            let roll_check = if let (true, Some(clip_edge)) = (is_roll, edge) {
+                                ClipAction::roll(doc, track, clip, clip_edge).map(|_| ())
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(err) = roll_check {
+                                Err(err)
+                            } else if self.profile.drag_threshold_px > 0.0 {
+                                let kind = if is_ripple {
+                                    super::GestureKind::Ripple
+                                } else if is_roll {
+                                    super::GestureKind::Roll
+                                } else if edge.is_some() {
+                                    super::GestureKind::Trim
+                                } else {
+                                    super::GestureKind::MoveClips
+                                };
+                                let cursor = if edge.is_some() && !is_ripple {
+                                    CursorHint::ResizeEw
+                                } else {
+                                    CursorHint::Grabbing
+                                };
+                                self.gesture = Some(Gesture::Pending(PendingDrag {
+                                    stamp: doc.publication_stamp(),
+                                    view: self.read_view(),
+                                    preview: peer_preview(doc),
+                                    selection: self.selection.version,
+                                    saved_selection: Some(saved.clone()),
+                                    capabilities: self.capabilities,
+                                    origin: pointer,
+                                    kind: PendingKind::Clip {
+                                        track,
+                                        clip,
+                                        edge,
+                                        modifiers,
+                                        tool_mode,
+                                        kind,
+                                        cursor,
+                                    },
+                                }));
+                                Ok(())
+                            } else {
+                                self.begin_clip_drag(
+                                    doc, track, clip, edge, pointer, modifiers, tool_mode,
+                                )
+                            }
                         }
                         #[cfg(not(feature = "nle"))]
                         {
@@ -111,7 +216,7 @@ impl TimelineSession {
                         }
                     }
                     _ => self
-                        .start_key(doc, hit, pointer, modifiers)
+                        .start_key(doc, hit, pointer, modifiers, saved.clone())
                         .map_err(Into::into),
                 };
                 if let Err(err) = result {
@@ -135,12 +240,9 @@ impl TimelineSession {
         hit: HitTarget,
         pointer: Point,
         modifiers: Modifiers,
+        saved_selection: (SelectionSet, u64),
     ) -> Result<()> {
         let intent = self.intent(modifiers);
-        // Proportional editing of an existing selection opts into eager falloff capture.
-        let proportional = self.soft_selection.active()
-            && matches!(hit,HitTarget::Key {track,keys}
-            if self.selection.keys.contains(&(track,keys.primary)));
         let permission = if matches!(hit, HitTarget::TangentHandle { .. }) {
             Caps::TANGENT_EDIT
         } else {
@@ -148,6 +250,59 @@ impl TimelineSession {
         };
         let select_only =
             intent == SelectionIntent::Toggle || !self.capabilities.contains(permission);
+        // Alt+Press on a key defers deciding between Alt+Click (column select) and
+        // Alt+Drag (overlay duplicate-drag) without mutating the source selection first.
+        if modifiers.alt
+            && !modifiers.shift
+            && !modifiers.toggle()
+            && self.tool_mode == EditToolMode::Select
+            && let HitTarget::Key { track, keys } = hit
+            && keys.primary != EPHEMERAL_KEY
+        {
+            let value = doc
+                .curve_track(track)
+                .ok()
+                .and_then(|curve| curve.key(keys.primary))
+                .map(|key| key.value);
+            let drag_keys = if !self.capabilities.contains(Caps::KEY_EDIT) {
+                Vec::new()
+            } else if self.selection.keys.contains(&(track, keys.primary)) {
+                self.drag_selection(doc, SelectionScope::VisibleEditable, pointer)
+            } else if editable(doc, track) {
+                let mut picked = Vec::with_capacity(keys.companion_count + 1);
+                self.oracle(doc, true).visit_key_stack(track, keys, |id| {
+                    if id != EPHEMERAL_KEY {
+                        picked.push((track, id));
+                    }
+                });
+                picked
+            } else {
+                Vec::new()
+            };
+            if drag_keys.is_empty() {
+                // Read-only or locked track: perform column select immediately without entering a
+                // mutating gesture.
+                self.select_key_column(doc, keys.tick);
+                return Ok(());
+            }
+            self.gesture = Some(Gesture::Pending(PendingDrag {
+                stamp: doc.publication_stamp(),
+                view: self.read_view(),
+                preview: peer_preview(doc),
+                selection: self.selection.version,
+                saved_selection: None,
+                capabilities: self.capabilities,
+                origin: pointer,
+                kind: PendingKind::DuplicateKeys {
+                    focus: track,
+                    anchor: keys.tick,
+                    value,
+                    keys: drag_keys,
+                    column_tick: keys.tick,
+                },
+            }));
+            return Ok(());
+        }
         let (action, focus, keys) = match hit {
             HitTarget::Key { track, keys } if keys.primary != EPHEMERAL_KEY => {
                 let mut picked = Vec::with_capacity(keys.companion_count + 1);
@@ -266,6 +421,7 @@ impl TimelineSession {
                         handle,
                         bounds,
                         skew: modifiers.alt,
+                        pivot_mode: self.retime_pivot_mode,
                     },
                     focus,
                     keys,
@@ -281,31 +437,40 @@ impl TimelineSession {
             view: self.read_view(),
             preview: peer_preview(doc),
             selection: self.selection.version,
+            saved_selection: Some(saved_selection),
             capabilities: self.capabilities,
             origin: pointer,
-            focus,
-            action,
-            keys,
+            kind: PendingKind::Curve {
+                focus,
+                action,
+                keys,
+            },
         };
-        if self.profile.drag_threshold_px > 0.0 && !proportional {
+        if self.profile.drag_threshold_px > 0.0 {
             self.gesture = Some(Gesture::Pending(pending));
             return Ok(());
         }
-        self.activate_drag(doc, pending).map(|_| ())
+        self.activate_curve_drag(doc, pending).map(|_| ())
     }
 
-    pub(super) fn activate_drag(
+    pub(super) fn activate_curve_drag(
         &mut self,
         doc: &mut TimelineDoc,
         pending: PendingDrag,
     ) -> Result<LeaseId> {
         let PendingDrag {
             origin: pointer,
-            focus,
-            action,
-            keys,
+            kind:
+                PendingKind::Curve {
+                    focus,
+                    action,
+                    keys,
+                },
             ..
-        } = pending;
+        } = pending
+        else {
+            unreachable!("expected curve pending drag")
+        };
         let prepared = PreparedCurveDrag::new(
             CurveStart {
                 origin: pointer,
@@ -321,6 +486,32 @@ impl TimelineSession {
         let lease = drag.lease;
         self.gesture = Some(Gesture::Curve(drag));
         Ok(lease)
+    }
+
+    pub(super) fn activate_duplicate_drag(
+        &mut self,
+        doc: &TimelineDoc,
+        origin: Point,
+        focus: TrackId,
+        anchor: super::Tick,
+        value: Option<f64>,
+        keys: Vec<(TrackId, KeyId)>,
+    ) {
+        if !self.capabilities.contains(Caps::KEY_EDIT) || keys.is_empty() {
+            return;
+        }
+        let drag = DuplicateKeysDrag::begin(
+            CurveStart {
+                origin,
+                geometry: self.geometry(doc),
+                focus,
+            },
+            anchor,
+            value,
+            keys,
+        );
+        self.gesture_token = state::token();
+        self.gesture = Some(Gesture::DuplicateKeys(drag));
     }
 
     /// Collects live scalar keys in the requested scope. Gesture preparation uses
@@ -452,6 +643,30 @@ impl TimelineSession {
         row: Option<TrackId>,
         modifiers: Modifiers,
     ) {
+        let intent = self.intent(modifiers);
+        if self.profile.drag_threshold_px > 0.0 {
+            self.gesture = Some(Gesture::Pending(PendingDrag {
+                stamp: doc.publication_stamp(),
+                view: self.read_view(),
+                preview: peer_preview(doc),
+                selection: self.selection.version,
+                saved_selection: None,
+                capabilities: self.capabilities,
+                origin: pointer,
+                kind: PendingKind::Marquee { row, intent },
+            }));
+            return;
+        }
+        self.activate_marquee(doc, pointer, row, intent);
+    }
+
+    pub(super) fn activate_marquee(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        row: Option<TrackId>,
+        intent: SelectionIntent,
+    ) {
         self.selection_rect = Some(selection_rect(pointer, pointer));
         self.gesture_token = state::token();
         let marquee = Marquee::new(
@@ -459,7 +674,7 @@ impl TimelineSession {
             &self.selection,
             pointer,
             row,
-            self.intent(modifiers),
+            intent,
             self.edit_policy() == EditPolicy::ReadOnly,
             self.profile.marquee_targets,
         );
@@ -468,26 +683,30 @@ impl TimelineSession {
     }
 
     #[cfg(feature = "nle")]
-    fn begin_clip_drag(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_clip_drag(
         &mut self,
         doc: &mut TimelineDoc,
         track: TrackId,
         clip: ClipId,
         edge: Option<ClipEdge>,
         pointer: Point,
-        modifiers: Modifiers,
+        _modifiers: Modifiers,
+        tool_mode: EditToolMode,
     ) -> PlanResult<()> {
         let range = doc
             .clip(clip)
             .ok_or(CoreError::InvalidHandle("clip"))?
             .range()?;
-        let cursor = if edge.is_some() && !modifiers.alt {
+        let is_ripple = tool_mode == EditToolMode::Ripple;
+        let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
+        let cursor = if edge.is_some() && !is_ripple {
             CursorHint::ResizeEw
         } else {
             CursorHint::Grabbing
         };
         let mut second_anchor = None;
-        let (action, anchor) = if modifiers.alt {
+        let (action, anchor) = if is_ripple {
             let mut tracks = self.ripple_tracks.clone();
             tracks.push(track);
             tracks.sort_unstable();
@@ -505,7 +724,7 @@ impl TimelineSession {
                 ClipEdge::Start => (TrimEdge::Head, range.start()),
                 ClipEdge::End => (TrimEdge::Tail, range.end()),
             };
-            let action = if modifiers.shift {
+            let action = if is_roll {
                 ClipAction::roll(doc, track, clip, edge)?
             } else {
                 ClipAction::Trim(clip, edge_kind)

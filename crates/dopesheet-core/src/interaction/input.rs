@@ -37,6 +37,8 @@ pub enum TimelineKey {
     Space,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
     KeyF,
@@ -49,6 +51,10 @@ pub enum TimelineKey {
     KeyR,
     KeyK,
     KeyS,
+    KeyI,
+    KeyM,
+    KeyL,
+    KeyO,
     BracketLeft,
     BracketRight,
     Comma,
@@ -63,6 +69,11 @@ pub enum TimelineKey {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TimelineInput {
     PointerDown {
+        button: PointerButton,
+        pointer_px: (f32, f32),
+        modifiers: Modifiers,
+    },
+    PointerDoubleClick {
         button: PointerButton,
         pointer_px: (f32, f32),
         modifiers: Modifiers,
@@ -389,6 +400,7 @@ pub enum GestureKind {
     Pan,
     Marquee,
     MoveKeys,
+    DuplicateKeys,
     Tangent,
     RetimeCage,
     Breakdown,
@@ -398,6 +410,30 @@ pub enum GestureKind {
     Trim,
     Roll,
     Ripple,
+}
+
+/// Active direct-manipulation tool mode for timeline editing.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EditToolMode {
+    #[default]
+    Select,
+    Trim,
+    Roll,
+    Ripple,
+    Razor,
+}
+
+/// Horizontal scaling pivot used by Retime Cage left/right handles.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RetimePivotMode {
+    #[default]
+    OppositeEdge,
+    SelectionCenter,
+    Playhead,
 }
 
 use super::snap::{SnapConfig, SnapPolicy};
@@ -607,8 +643,8 @@ impl From<EditPolicy> for EditCapabilities {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PlayheadHitMode {
-    #[default]
     GlobalPriority,
+    #[default]
     RulerOnly,
 }
 
@@ -674,8 +710,8 @@ pub struct InteractionProfile<P = SnapPolicy<'static>> {
 impl Default for InteractionProfile {
     fn default() -> Self {
         Self {
-            drag_threshold_px: 3.0,
-            playhead_hit_mode: PlayheadHitMode::GlobalPriority,
+            drag_threshold_px: 4.0,
+            playhead_hit_mode: PlayheadHitMode::default(),
             arrow_step_mode: ArrowStepMode::Frame,
             wheel_zoom_sensitivity: 0.01,
             wheel_pan_px_per_line: 1.0,
@@ -683,9 +719,9 @@ impl Default for InteractionProfile {
             snap_scope: SnapTrackScope::FilteredTree,
             snap_policy: SnapPolicy::default(),
             nle_options: NleEditOptions::default(),
-            shift_axis_lock: false,
+            shift_axis_lock: true,
             disable_snap: DragModifier::None,
-            invert_snap: DragModifier::None,
+            invert_snap: DragModifier::Ctrl,
             fine_drag: DragModifier::None,
             fine_drag_scale: 0.1,
         }
@@ -726,6 +762,8 @@ pub enum TimelineCommand {
     TogglePlayback,
     StepBackward,
     StepForward,
+    StepLargeBackward,
+    StepLargeForward,
     SeekStart,
     SeekEnd,
     FrameAll,
@@ -733,6 +771,9 @@ pub enum TimelineCommand {
     FrameVisible,
     FrameSelectionOrAll,
     ToggleLoop,
+    ToggleSoftSelection,
+    InsertKeyAtPlayhead,
+    AddMarkerAtPlayhead,
     Undo,
     Redo,
     SelectAll,

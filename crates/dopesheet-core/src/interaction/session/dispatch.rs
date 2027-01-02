@@ -13,16 +13,20 @@ impl TimelineSession {
     }
 
     /// Handles input in controlled mode. The host publishes proposals and plans through
-    /// the transaction layer. Alt starts a ripple or cage skew; Shift on a clip edge rolls.
+    /// the transaction layer. Clip Trim, Roll, Ripple, and Razor operations are controlled via
+    /// `EditToolMode`; `Alt+Click` selects key columns and `Alt+Drag` duplicates keys via overlay.
     pub fn handle_input(
         &mut self,
         doc: &mut TimelineDoc,
         input: TimelineInput,
     ) -> PlanResult<InputOutcome> {
-        if let TimelineInput::KeyDown { key, modifiers } = input
-            && let Some(cmd) = self.resolve_key(key, modifiers)
-        {
-            return self.execute_command(doc, cmd);
+        if let TimelineInput::KeyDown { key, modifiers } = input {
+            if key == super::TimelineKey::Escape {
+                return self.execute_command(doc, super::TimelineCommand::Cancel);
+            }
+            if let Some(cmd) = self.resolve_key(key, modifiers) {
+                return self.execute_command(doc, cmd);
+            }
         }
         let before = BeforeInput::capture(self, doc);
         let was_active = self.gesture.is_some();
@@ -61,12 +65,53 @@ impl TimelineSession {
                 modifiers,
             } if self.gesture.is_none() && !cancelled => {
                 self.pointer_down(doc, button, pointer_px, modifiers, &mut outcome)?;
-                if outcome.consumed {
-                    self.cursor = outcome.cursor;
-                }
                 if self.gesture.is_some() {
+                    if outcome.consumed {
+                        self.cursor = outcome.cursor;
+                    }
                     self.hovered = None;
                     self.hover_time = None;
+                }
+            }
+            TimelineInput::PointerDoubleClick {
+                button: PointerButton::Primary,
+                pointer_px,
+                ..
+            } if self.gesture.is_none()
+                && !self.awaiting_commit
+                && !cancelled
+                && finite_point(pointer_px)
+                && self.contains(pointer_px) =>
+            {
+                let hit = self.hit_test(doc, pointer_px);
+                if let super::HitTarget::CurveSegment {
+                    track,
+                    left_key,
+                    right_key,
+                    tick,
+                    stamp,
+                    ..
+                } = hit
+                    && stamp == doc.publication_stamp()
+                    && self.capabilities.contains(Caps::KEY_EDIT)
+                    && super::editable(doc, track)
+                    && let Some(delta) = super::super::ops::plan_insert_bezier_key_on_span(
+                        doc, track, left_key, right_key, tick,
+                    )?
+                    .into_inner()
+                {
+                    let required = Caps::required_for_delta(doc, &delta)
+                        .unwrap_or(Caps::KEY_EDIT | Caps::TANGENT_EDIT);
+                    if self.capabilities.contains(required) {
+                        outcome.pending_action = Some(PendingAction::Timeline {
+                            plan: super::command::timeline_plan(delta),
+                            required_capabilities: required,
+                            kind: CommitKind::Inserted,
+                            label: "Insert key",
+                        });
+                        outcome.consumed = true;
+                        outcome.needs_redraw = true;
+                    }
                 }
             }
             TimelineInput::PointerMove {
@@ -84,7 +129,7 @@ impl TimelineSession {
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut outcome)
                 {
                     self.cancel_if_active(doc)?;
-                    return Err(err.into());
+                    return Err(err);
                 }
                 self.finish(doc, &mut outcome)?;
             }
@@ -136,12 +181,14 @@ impl TimelineSession {
             pointer_px,
             modifiers,
         } = input
+            && !self.awaiting_commit
             && matches!(
                 self.gesture,
                 Some(Gesture::Curve(_) | Gesture::Marker(_) | Gesture::Pending(_))
             )
         {
             let before = BeforeInput::capture(self, doc);
+            let rows_before = self.row_versions();
             let mut out = InputOutcome {
                 lease_event: self.sync_document(doc)?,
                 ..Default::default()
@@ -151,23 +198,39 @@ impl TimelineSession {
                     && let Err(err) = self.pointer_move(doc, pointer_px, modifiers, &mut out)
                 {
                     self.cancel_if_active(doc)?;
-                    return Err(err.into());
+                    return Err(err);
                 }
-                let lease = self.gesture.as_ref().and_then(Gesture::lease);
+                let lease = matches!(self.gesture, Some(Gesture::Curve(_) | Gesture::Marker(_)))
+                    .then(|| self.gesture.as_ref().and_then(Gesture::lease))
+                    .flatten();
                 let receipt = self.commit_gesture(doc, history, &mut out)?;
                 out.consumed = true;
                 out.needs_redraw = true;
                 out.needs_tick = self.playback.state() == PlayState::Playing;
-                out.lease_event = lease.map(|id| {
-                    if receipt.is_some() {
+                if let Some(id) = lease {
+                    out.lease_event = Some(if receipt.is_some() {
                         LeaseEvent::ProposedCommit(id)
                     } else {
                         LeaseEvent::Cancelled(id)
-                    }
-                });
+                    });
+                }
+                if self.track_filter.selected_only
+                    && rows_before != self.row_versions()
+                    && self.viewport.validate_for_projection().is_ok()
+                {
+                    self.reconcile_viewport(doc)?;
+                }
+                self.refresh_cage(doc);
                 before.finish(self, doc, &mut out);
                 return Ok((out, receipt));
             }
+            if self.track_filter.selected_only
+                && rows_before != self.row_versions()
+                && self.viewport.validate_for_projection().is_ok()
+            {
+                self.reconcile_viewport(doc)?;
+            }
+            self.refresh_cage(doc);
             before.finish(self, doc, &mut out);
             return Ok((out, None));
         }

@@ -1206,6 +1206,7 @@ mod tests {
         let mut ws = DopesheetWorkspace::from_doc(doc, viewport).unwrap();
         ws.session_mut().snap_config.enabled_time = false;
         ws.session_mut().snap_config.enabled_value = false;
+        ws.session_mut().profile.drag_threshold_px = 0.0;
         (ws, track)
     }
 
@@ -1493,22 +1494,20 @@ mod tests {
             f32::midpoint(lead_bar.x0, lead_bar.x1),
             lead_bar.row_y + lead_bar.height * 0.5,
         );
-        let alt = Modifiers {
-            alt: true,
-            ..Modifiers::default()
-        };
+        ws.session_mut().tool_mode = crate::EditToolMode::Ripple;
+        let none = Modifiers::default();
 
         ws.handle_input(TimelineInput::PointerDown {
             button: PointerButton::Primary,
             pointer_px: start_px,
-            modifiers: alt,
+            modifiers: none,
         })
         .unwrap();
         // Drag right by +100px => +100 ticks in LiveReflow mode before commit.
         for dx in [20.0_f32, 60.0, 100.0] {
             ws.handle_input(TimelineInput::PointerMove {
                 pointer_px: (start_px.0 + dx, start_px.1),
-                modifiers: alt,
+                modifiers: none,
             })
             .unwrap();
             ws.rebuild_snapshot().unwrap();
@@ -1592,7 +1591,7 @@ mod tests {
             for dx in [110.0_f32, 120.0, 90.0, 80.0] {
                 ws.handle_input(TimelineInput::PointerMove {
                     pointer_px: (start_px.0 + dx, start_px.1),
-                    modifiers: alt,
+                    modifiers: none,
                 })
                 .unwrap();
                 ws.rebuild_snapshot().unwrap();
@@ -1604,7 +1603,7 @@ mod tests {
         ws.dispatch_input(TimelineInput::PointerUp {
             button: PointerButton::Primary,
             pointer_px: (start_px.0 + 100.0, start_px.1),
-            modifiers: alt,
+            modifiers: none,
         })
         .unwrap();
         assert_eq!(
@@ -1826,6 +1825,7 @@ mod tests {
             let id = host.create_pane(viewport()).unwrap();
             let session = host.pane_mut(id).unwrap().session_mut();
             session.snap_config.enabled_time = false;
+            session.profile.drag_threshold_px = 0.0;
             session.key_collision_policy = KeyCollisionPolicy::KeepExisting;
             session.selection.keys.push((track, keys[0]));
             id
@@ -2237,6 +2237,7 @@ mod tests {
     fn exercise_editor(mut editor: TimelineEditor<'_>, track: TrackId) {
         assert_eq!(editor.doc().stamp(), editor.stamp());
         editor.session_mut().snap_config.enabled_time = false;
+        editor.session_mut().profile.drag_threshold_px = 0.0;
         assert_eq!(editor.edit_policy(), EditPolicy::Editable);
         assert!(matches!(
             editor.hit_test_point((90., 40.)).unwrap(),

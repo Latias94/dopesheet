@@ -81,6 +81,7 @@ impl MarkerDrag {
     }
 }
 impl TimelineSession {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_marker(
         &mut self,
         doc: &mut TimelineDoc,
@@ -89,6 +90,7 @@ impl TimelineSession {
         edge: Option<MarkerEdge>,
         origin: Point,
         modifiers: Modifiers,
+        saved_selection: (SelectionSet, u64),
     ) -> Result<()> {
         let intent = self.intent(modifiers);
         self.choose(
@@ -103,6 +105,38 @@ impl TimelineSession {
             || !editable(doc, track)
         {
             return Ok(());
+        }
+        if self.profile.drag_threshold_px > 0.0 {
+            self.gesture = Some(Gesture::Pending(super::PendingDrag {
+                stamp: doc.publication_stamp(),
+                view: self.read_view(),
+                preview: super::peer_preview(doc),
+                selection: self.selection.version,
+                saved_selection: Some(saved_selection),
+                capabilities: self.capabilities,
+                origin,
+                kind: super::PendingKind::Marker {
+                    track,
+                    marker,
+                    edge,
+                },
+            }));
+            return Ok(());
+        }
+        self.activate_marker_drag(doc, track, marker, edge, origin)
+            .map(|_| ())
+    }
+
+    pub(super) fn activate_marker_drag(
+        &mut self,
+        doc: &mut TimelineDoc,
+        track: TrackId,
+        marker: MarkerId,
+        edge: Option<MarkerEdge>,
+        origin: Point,
+    ) -> Result<LeaseId> {
+        if !self.capabilities.contains(Caps::MARKER_EDIT) || !editable(doc, track) {
+            return Err(CoreError::EditRejected("marker not editable"));
         }
         let range = doc
             .marker(marker)
@@ -147,6 +181,6 @@ impl TimelineSession {
             delta: 0,
             limits,
         }));
-        Ok(())
+        Ok(lease)
     }
 }

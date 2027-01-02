@@ -81,6 +81,11 @@ impl CurveTrack {
         &self.keys.dense_to_key
     }
 
+    #[cfg(feature = "edit")]
+    pub(crate) fn peek_next_key_at(&self, nth: usize) -> Option<KeyId> {
+        self.keys.key_slots.peek_next_key_at(nth)
+    }
+
     pub fn pre_values(&self) -> PreValues<'_> {
         PreValues::new(self.dense_to_key(), &self.pre_values)
     }

@@ -31,6 +31,7 @@ fn body_drag_stops_at_the_connected_overlap_boundary_and_moves_linked_peers() {
     doc.add_link_group(&[moving, peer]).unwrap();
     let committed = doc.history_head();
     let mut view = session(1);
+    view.profile.drag_threshold_px = 0.0;
     view.handle_input(&mut doc, down((15.0, 40.0), Modifiers::default()))
         .unwrap();
     let feasible = view.clip_feasibility().unwrap();
@@ -84,17 +85,9 @@ fn head_trim_and_roll_emit_the_same_geometry_as_the_transaction() {
     let plan = outcome.nle_plan().unwrap();
     apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(left).unwrap().warp_phase_offset, Tick(15));
-    view.handle_input(
-        &mut doc,
-        down(
-            (160.0, 40.0),
-            Modifiers {
-                shift: true,
-                ..Modifiers::default()
-            },
-        ),
-    )
-    .unwrap();
+    view.tool_mode = crate::interaction::EditToolMode::Roll;
+    view.handle_input(&mut doc, down((160.0, 40.0), Modifiers::default()))
+        .unwrap();
     let outcome = view.handle_input(&mut doc, up((180.0, 40.0))).unwrap();
     let plan = outcome.nle_plan().unwrap();
     apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
@@ -129,21 +122,13 @@ fn ripple_modes_share_one_plan_including_split_fragments_and_markers() {
             )
             .unwrap();
         let mut view = session(1);
+        view.tool_mode = crate::interaction::EditToolMode::Ripple;
         view.ripple_tracks.push(sync);
         view.ripple_options.preview = mode;
         view.ripple_options.markers = MarkerRipplePolicy::RippleAll;
         view.ripple_options.spanning = SpanningClipPolicy::AutoSplit;
-        view.handle_input(
-            &mut doc,
-            down(
-                (125.0, 40.0),
-                Modifiers {
-                    alt: true,
-                    ..Modifiers::default()
-                },
-            ),
-        )
-        .unwrap();
+        view.handle_input(&mut doc, down((125.0, 40.0), Modifiers::default()))
+            .unwrap();
         view.handle_input(&mut doc, motion((145.0, 40.0))).unwrap();
         let ghosts = view.overlay_input().ripple_ghosts;
         let reflow = view.live_reflow_clips();
@@ -250,6 +235,7 @@ fn live_head_trim_keeps_the_exact_envelope_phase_of_the_commit() {
         let mut view = session(1);
         view.profile.nle_options = edit;
         view.ripple_options.preview = RipplePreviewMode::LiveReflow;
+        view.profile.drag_threshold_px = 0.0;
         view.handle_input(&mut doc, down((60., 40.), Modifiers::default()))
             .unwrap();
         let alloc = allocation_counter::measure(|| {

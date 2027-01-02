@@ -47,6 +47,11 @@ impl QuatTrack {
         &self.keys.dense_to_key
     }
 
+    #[cfg(feature = "edit")]
+    pub(crate) fn peek_next_key_at(&self, nth: usize) -> Option<KeyId> {
+        self.keys.key_slots.peek_next_key_at(nth)
+    }
+
     pub fn dense_index(&self, id: KeyId) -> Option<usize> {
         self.keys.dense_index(id)
     }

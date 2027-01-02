@@ -1,10 +1,11 @@
 #[cfg(feature = "nle")]
 use super::ClipAction;
 use super::{
-    Caps, CoreError, CurveAction, EditPolicy, FrameKeyBehavior, Gesture, GestureCancellation,
-    GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers, PointerButton,
-    ReadView, Result, RippleOptions, SelectionIntent, SelectionSet, ShiftClickBehavior, SnapConfig,
-    SoftSelectionConfig, TickRange, TimelineDoc, TimelineSession, TrackFilter, TrackId, Vec,
+    Caps, CoreError, CurveAction, EditPolicy, EditToolMode, FrameKeyBehavior, Gesture,
+    GestureCancellation, GestureKind, HitRadii, InteractionProfile, KeyCollisionPolicy, Modifiers,
+    PendingKind, PointerButton, ReadView, Result, RetimePivotMode, RippleOptions, SelectionIntent,
+    SelectionSet, ShiftClickBehavior, SnapConfig, SoftSelectionConfig, TickRange, TimelineDoc,
+    TimelineSession, TrackFilter, TrackId, Vec,
 };
 
 impl TimelineSession {
@@ -25,8 +26,16 @@ impl TimelineSession {
         let mut result = GestureCancellation::default();
         if self.capabilities != capabilities
             && (self.has_active_mutation()
-                || (matches!(self.gesture, Some(Gesture::Marquee(_)))
-                    && !capabilities.contains(Caps::SELECTION))
+                || (matches!(
+                    self.gesture,
+                    Some(
+                        Gesture::Marquee(_)
+                            | Gesture::Pending(super::PendingDrag {
+                                kind: PendingKind::Marquee { .. },
+                                ..
+                            })
+                    )
+                ) && !capabilities.contains(Caps::SELECTION))
                 || (matches!(self.gesture, Some(Gesture::Scrub))
                     && !capabilities.contains(Caps::TRANSPORT)))
         {
@@ -85,16 +94,30 @@ impl TimelineSession {
             Gesture::Pan => GestureKind::Pan,
             Gesture::Marquee(_) => GestureKind::Marquee,
             Gesture::Breakdown { .. } => GestureKind::Breakdown,
-            Gesture::Pending(pending) => match pending.action {
-                CurveAction::Move { .. } => GestureKind::MoveKeys,
-                CurveAction::Tangent { .. } => GestureKind::Tangent,
-                CurveAction::Cage { .. } => GestureKind::RetimeCage,
+            Gesture::Pending(pending) => match &pending.kind {
+                PendingKind::Curve { action, .. } => match action {
+                    CurveAction::Move { .. } => GestureKind::MoveKeys,
+                    CurveAction::Tangent { .. } => GestureKind::Tangent,
+                    CurveAction::Cage { .. } => GestureKind::RetimeCage,
+                },
+                PendingKind::DuplicateKeys { .. } => GestureKind::DuplicateKeys,
+                PendingKind::Marker { edge, .. } => {
+                    if edge.is_some() {
+                        GestureKind::TrimMarker
+                    } else {
+                        GestureKind::MoveMarkers
+                    }
+                }
+                #[cfg(feature = "nle")]
+                PendingKind::Clip { kind, .. } => *kind,
+                PendingKind::Marquee { .. } => GestureKind::Marquee,
             },
             Gesture::Curve(drag) => match drag.action {
                 CurveAction::Move { .. } => GestureKind::MoveKeys,
                 CurveAction::Tangent { .. } => GestureKind::Tangent,
                 CurveAction::Cage { .. } => GestureKind::RetimeCage,
             },
+            Gesture::DuplicateKeys(_) => GestureKind::DuplicateKeys,
             #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => match drag.action {
                 ClipAction::Move(_) => GestureKind::MoveClips,
@@ -108,11 +131,22 @@ impl TimelineSession {
     pub fn has_active_mutation(&self) -> bool {
         !matches!(
             self.gesture,
-            None | Some(Gesture::Pan | Gesture::Scrub | Gesture::Marquee(_))
+            None | Some(
+                Gesture::Pan
+                    | Gesture::Scrub
+                    | Gesture::Marquee(_)
+                    | Gesture::Pending(super::PendingDrag {
+                        kind: PendingKind::Marquee { .. },
+                        ..
+                    })
+            )
         )
     }
 
     pub fn captured_button(&self) -> Option<PointerButton> {
+        if self.awaiting_commit {
+            return None;
+        }
         match self.gesture {
             Some(Gesture::Pan) => Some(PointerButton::Middle),
             None | Some(Gesture::Breakdown { .. }) => None,
@@ -167,6 +201,10 @@ pub struct SessionPreferences {
     pub soft_selection: SoftSelectionConfig,
     pub key_collision_policy: KeyCollisionPolicy,
     pub retime_cage_enabled: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tool_mode: EditToolMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub retime_pivot_mode: RetimePivotMode,
     pub follow_active_preview: bool,
     pub row_height_overrides: Vec<(TrackId, f32)>,
     pub track_filter: TrackFilter,
@@ -197,6 +235,8 @@ impl TimelineSession {
             soft_selection: self.soft_selection,
             key_collision_policy: self.key_collision_policy,
             retime_cage_enabled: self.retime_cage_enabled,
+            tool_mode: self.tool_mode,
+            retime_pivot_mode: self.retime_pivot_mode,
             follow_active_preview: self.follow_active_preview,
             row_height_overrides: self.row_height_overrides.clone(),
             track_filter: self.track_filter.clone(),
@@ -223,6 +263,8 @@ impl TimelineSession {
             soft_selection,
             key_collision_policy,
             retime_cage_enabled,
+            tool_mode,
+            retime_pivot_mode,
             follow_active_preview,
             row_height_overrides,
             track_filter,
@@ -243,6 +285,8 @@ impl TimelineSession {
         self.soft_selection = soft_selection;
         self.key_collision_policy = key_collision_policy;
         self.retime_cage_enabled = retime_cage_enabled;
+        self.tool_mode = tool_mode;
+        self.retime_pivot_mode = retime_pivot_mode;
         self.follow_active_preview = follow_active_preview;
         self.profile = profile.map_policy(|p| self.snap_overrides.install(p));
         self.key_map = key_map;

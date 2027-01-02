@@ -1218,17 +1218,15 @@ fn clip_painter_receives_loop_seams_and_live_autosplit_media() {
             lead_bar.row_y + lead_bar.height * 0.5,
         );
     let to = from + vec2(canvas.width() / 10.0, 0.0);
-    let alt = Modifiers {
-        alt: true,
-        ..Modifiers::NONE
-    };
+    ws.session_mut().tool_mode = dopesheet::EditToolMode::Ripple;
+    let none = Modifiers::NONE;
     media_frame(
         &mut harness,
         &mut widget,
         &mut ws,
         &mut recorder,
-        press(from, PointerButton::Primary, true, alt),
-        alt,
+        press(from, PointerButton::Primary, true, none),
+        none,
     );
     media_frame(
         &mut harness,
@@ -1236,7 +1234,7 @@ fn clip_painter_receives_loop_seams_and_live_autosplit_media() {
         &mut ws,
         &mut recorder,
         vec![Event::PointerMoved(to)],
-        alt,
+        none,
     );
     let fragments: Vec<_> = recorder
         .calls
@@ -1258,8 +1256,8 @@ fn clip_painter_receives_loop_seams_and_live_autosplit_media() {
         &mut widget,
         &mut ws,
         &mut recorder,
-        press(to, PointerButton::Primary, false, alt),
-        alt,
+        press(to, PointerButton::Primary, false, none),
+        none,
     );
     assert!(ws.doc().clip(right_id).is_some());
     assert_eq!(

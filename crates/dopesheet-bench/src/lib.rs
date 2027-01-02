@@ -333,6 +333,7 @@ pub fn build_soft_selection_drag() -> SoftSelectionDrag {
     let mut session = TimelineSession::new(SessionId(1), viewport);
     session.selection.keys.push((track, key));
     session.snap_config.enabled_time = false;
+    session.profile.drag_threshold_px = 0.0;
     session.soft_selection = SoftSelectionConfig {
         enabled: true,
         radius_ticks: 6 * SEC,

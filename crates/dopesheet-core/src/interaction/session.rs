@@ -1,8 +1,8 @@
 //! A view's complete input state. The host can own publication and history.
 
 use super::{
-    ActiveDragFeedback, ArrowStepMode, DragFeedbackKind, EditCapabilities as Caps,
-    InteractionProfile, SnapScope, TimelineCommand,
+    ActiveDragFeedback, ArrowStepMode, DragFeedbackKind, EditCapabilities as Caps, EditToolMode,
+    InteractionProfile, RetimePivotMode, SnapScope, TimelineCommand,
 };
 use crate::view::PaneRows;
 use alloc::{vec, vec::Vec};
@@ -27,7 +27,9 @@ pub use crate::view::TrackFilter;
 
 #[cfg(feature = "nle")]
 use super::clip_gesture::{ClipAction, ClipDrag};
-use super::curve_gesture::{CurveAction, CurveDrag, CurveStart, PreparedCurveDrag};
+use super::curve_gesture::{
+    CurveAction, CurveDrag, CurveStart, DuplicateKeysDrag, PreparedCurveDrag,
+};
 use super::geometry::{
     Geometry, Point, editable, in_pane, rounded_delta, selection_rect, shifted_time,
 };
@@ -100,6 +102,8 @@ pub struct TimelineSession {
     pub key_collision_policy: KeyCollisionPolicy,
     pub soft_selection: SoftSelectionConfig,
     pub retime_cage_enabled: bool,
+    pub tool_mode: EditToolMode,
+    pub retime_pivot_mode: RetimePivotMode,
     pub follow_active_preview: bool,
     pub shift_click_behavior: ShiftClickBehavior,
     pub frame_key_behavior: FrameKeyBehavior,
@@ -120,6 +124,7 @@ pub struct TimelineSession {
     cage_screen: Cell<Option<crate::view::Viewport2D>>,
     binding: Option<DocumentStamp>,
     gesture: Option<Gesture>,
+    awaiting_commit: bool,
     pending_capture_release: Option<PointerButton>,
     snap: SnapEngine,
     guide: Option<SnapGuide>,
@@ -141,16 +146,50 @@ struct LogicalCage {
 }
 
 #[derive(Debug)]
-struct PendingDrag {
-    stamp: crate::PublicationStamp,
-    view: ReadView,
-    preview: Option<crate::PreviewStamp>,
-    selection: u64,
-    capabilities: Caps,
-    origin: Point,
-    focus: TrackId,
-    action: CurveAction,
-    keys: Vec<(TrackId, KeyId)>,
+pub(super) enum PendingKind {
+    Curve {
+        focus: TrackId,
+        action: CurveAction,
+        keys: Vec<(TrackId, KeyId)>,
+    },
+    DuplicateKeys {
+        focus: TrackId,
+        anchor: Tick,
+        value: Option<f64>,
+        keys: Vec<(TrackId, KeyId)>,
+        column_tick: Tick,
+    },
+    Marker {
+        track: TrackId,
+        marker: MarkerId,
+        edge: Option<super::MarkerEdge>,
+    },
+    #[cfg(feature = "nle")]
+    Clip {
+        track: TrackId,
+        clip: ClipId,
+        edge: Option<super::ClipEdge>,
+        modifiers: Modifiers,
+        tool_mode: EditToolMode,
+        kind: GestureKind,
+        cursor: CursorHint,
+    },
+    Marquee {
+        row: Option<TrackId>,
+        intent: SelectionIntent,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct PendingDrag {
+    pub stamp: crate::PublicationStamp,
+    pub view: ReadView,
+    pub preview: Option<crate::PreviewStamp>,
+    pub selection: u64,
+    pub saved_selection: Option<(SelectionSet, u64)>,
+    pub capabilities: Caps,
+    pub origin: Point,
+    pub kind: PendingKind,
 }
 
 #[derive(Debug)]
@@ -160,6 +199,7 @@ enum Gesture {
     Pan,
     Marquee(Marquee),
     Curve(CurveDrag),
+    DuplicateKeys(DuplicateKeysDrag),
     Marker(MarkerDrag),
     Breakdown {
         lease: LeaseId,
@@ -216,6 +256,8 @@ impl TimelineSession {
             key_collision_policy: KeyCollisionPolicy::default(),
             soft_selection: SoftSelectionConfig::default(),
             retime_cage_enabled: false,
+            tool_mode: EditToolMode::default(),
+            retime_pivot_mode: RetimePivotMode::default(),
             follow_active_preview: false,
             shift_click_behavior: ShiftClickBehavior::default(),
             frame_key_behavior: FrameKeyBehavior::default(),
@@ -235,6 +277,7 @@ impl TimelineSession {
             cage_screen: Cell::new(None),
             binding: None,
             gesture: None,
+            awaiting_commit: false,
             pending_capture_release: None,
             snap: SnapEngine::new(),
             guide: None,
@@ -267,11 +310,58 @@ impl TimelineSession {
         self.cursor = CursorHint::Default;
     }
 
+    /// True when the session has frozen an active preview/overlay gesture awaiting host approval.
+    pub const fn is_awaiting_commit(&self) -> bool {
+        self.awaiting_commit
+    }
+
+    /// Freezes the current active gesture for external host approval, releasing pointer capture
+    /// while preserving live preview / duplicate-ghost overlays until accept or reject.
+    pub fn enter_awaiting_commit(&mut self) -> bool {
+        if self.gesture.is_some() {
+            self.awaiting_commit = true;
+            self.cursor = CursorHint::Default;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when the active gesture is still a `Pending` press and `pointer_px` does not cross
+    /// the drag activation threshold (so releasing at `pointer_px` is a plain click, not a mutation).
+    pub fn is_pending_below_threshold(&self, pointer_px: (f32, f32)) -> bool {
+        let Some(Gesture::Pending(pending)) = &self.gesture else {
+            return false;
+        };
+        let threshold = self.profile.drag_threshold_px;
+        let dist = libm::hypotf(
+            pointer_px.0 - pending.origin.0,
+            pointer_px.1 - pending.origin.1,
+        );
+        dist < threshold
+            || (threshold == 0.0
+                && matches!(pending.kind, PendingKind::DuplicateKeys { .. })
+                && dist == 0.0)
+    }
+
+    /// Plans the atomic duplicate-keys delta from an active `DuplicateKeys` gesture without
+    /// consuming the frozen overlay state.
+    pub fn plan_duplicate_commit(
+        &self,
+        doc: &TimelineDoc,
+    ) -> Result<Option<crate::transaction::EditDelta>> {
+        let Some(Gesture::DuplicateKeys(drag)) = &self.gesture else {
+            return Ok(None);
+        };
+        drag.plan_delta(doc, self.key_collision_policy)
+    }
+
     /// Zero-allocation query returning real-time drag HUD feedback during active edits.
     pub fn active_drag_feedback(&self) -> Option<ActiveDragFeedback> {
         let anchor = self.last_pointer.unwrap_or((0.0, 0.0));
         let kind = match self.gesture.as_ref()? {
             Gesture::Curve(drag) => drag.feedback(),
+            Gesture::DuplicateKeys(drag) => drag.feedback(),
             Gesture::Marker(drag) => drag.feedback(),
             Gesture::Breakdown { factor, .. } => DragFeedbackKind::Breakdown { factor: *factor },
             #[cfg(feature = "nle")]
@@ -301,12 +391,25 @@ impl Gesture {
 
     fn cursor(&self) -> CursorHint {
         match self {
-            Self::Pending(_) => CursorHint::Grab,
+            Self::Pending(pending) => match &pending.kind {
+                PendingKind::Marquee { .. } => CursorHint::Crosshair,
+                PendingKind::Marker { edge: Some(_), .. } => CursorHint::ResizeEw,
+                #[cfg(feature = "nle")]
+                PendingKind::Clip { cursor, .. } => *cursor,
+                PendingKind::Curve {
+                    action: CurveAction::Cage { handle, .. },
+                    ..
+                } => cage_cursor(*handle),
+                PendingKind::Curve { .. }
+                | PendingKind::DuplicateKeys { .. }
+                | PendingKind::Marker { edge: None, .. } => CursorHint::Grabbing,
+            },
             Self::Marquee(_) => CursorHint::Crosshair,
             Self::Curve(drag) => match drag.action {
                 CurveAction::Cage { handle, .. } => cage_cursor(handle),
                 _ => CursorHint::Grabbing,
             },
+            Self::DuplicateKeys(_) => CursorHint::Grabbing,
             #[cfg(feature = "nle")]
             Self::Clip { cursor, .. } => *cursor,
             Self::Marker(drag) => {
@@ -316,7 +419,8 @@ impl Gesture {
                     CursorHint::Grabbing
                 }
             }
-            Self::Pan | Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
+            Self::Pan => CursorHint::AllScroll,
+            Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
         }
     }
 }
@@ -332,7 +436,9 @@ fn hint(target: HitTarget) -> CursorHint {
         | HitTarget::TangentHandle { .. }
         | HitTarget::Marker { .. }
         | HitTarget::ClipBody { .. } => CursorHint::Grab,
-        HitTarget::Empty | HitTarget::TrackRow { .. } => CursorHint::Crosshair,
+        HitTarget::CurveSegment { .. } | HitTarget::Empty | HitTarget::TrackRow { .. } => {
+            CursorHint::Crosshair
+        }
         HitTarget::Ruler => CursorHint::Default,
     }
 }

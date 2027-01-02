@@ -700,10 +700,10 @@ fn committed_peer_refreshes_identity_while_follower_reprojects_only_leased_track
         .handle_input(&mut doc, down((100., 40.), Modifiers::default()))
         .unwrap();
     assert_eq!(owner.selection.keys, [(track, id)]);
-    assert_eq!(owner.profile.drag_threshold_px, 3.);
-    owner.handle_input(&mut doc, motion((102., 40.))).unwrap();
+    assert_eq!(owner.profile.drag_threshold_px, 4.);
+    owner.handle_input(&mut doc, motion((103., 40.))).unwrap();
     assert!(doc.preview().active_lease().is_none());
-    for (i, p) in [103., 105., 110., 120., 200., 110.].into_iter().enumerate() {
+    for (i, p) in [104., 105., 110., 120., 200., 110.].into_iter().enumerate() {
         owner.handle_input(&mut doc, motion((p, 40.))).unwrap();
         assert!(doc.preview().change_scope().is_some());
         expect_update(
@@ -1177,6 +1177,11 @@ fn profile_commands_live_modifiers_and_visibility_scopes_are_observed() {
     )
     .unwrap();
     assert_eq!(view.playback().playhead(), real(80));
+    assert!(matches!(
+        view.hit_test(&doc, (80., 40.)),
+        crate::interaction::HitTarget::Key { .. }
+    ));
+    view.profile.playhead_hit_mode = PlayheadHitMode::GlobalPriority;
     assert_eq!(
         view.hit_test(&doc, (80., 40.)),
         crate::interaction::HitTarget::Playhead

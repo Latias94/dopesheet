@@ -171,11 +171,11 @@ pub use time::{
 #[cfg(feature = "edit")]
 pub use interaction::{
     ActiveDragFeedback, BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand,
-    DragFeedbackKind, EditCapabilities, HistoryCommand, InteractionProfile, KeyBinding,
-    KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery, PendingAction,
-    PlaybackController, SeekCause, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand,
-    TimelineKey, TrackVisibilityScope, TransportRevisions, plan_clip_field_edit,
-    plan_key_field_edit, plan_marker_field_edit,
+    DragFeedbackKind, EditCapabilities, EditToolMode, HistoryCommand, InteractionProfile,
+    KeyBinding, KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery,
+    PendingAction, PlaybackController, RetimePivotMode, SeekCause, SessionPreferences, SnapPolicy,
+    SnapScope, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
+    plan_clip_field_edit, plan_key_field_edit, plan_marker_field_edit,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;

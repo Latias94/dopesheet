@@ -113,8 +113,10 @@ impl TimelineSession {
         let button = self.captured_button();
         let gesture = self.active_gesture();
         if gesture.is_none() {
+            self.awaiting_commit = false;
             return Ok(GestureCancellation::default());
         }
+        self.awaiting_commit = false;
         let mut selection_changed = false;
         let event = if let Some(lease) = self.gesture.as_ref().and_then(Gesture::lease) {
             doc.cancel_lease(lease)?;

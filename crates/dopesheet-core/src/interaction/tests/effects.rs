@@ -243,15 +243,40 @@ fn delete_undo_redo_preserve_the_correct_label_and_borrow_history_in_order() {
 #[cfg(feature = "nle")]
 #[test]
 fn clip_gestures_publish_intent_and_exact_clip_counts() {
-    for (start, end, shift, alt, kind, label, count) in [
-        (120., 110., false, false, CommitKind::Moved, "Move clips", 1),
-        (90., 105., false, false, CommitKind::Trimmed, "Trim clip", 1),
-        (160., 180., true, false, CommitKind::Rolled, "Roll edit", 2),
+    use crate::interaction::EditToolMode;
+    for (start, end, tool, alt, kind, label, count) in [
+        (
+            120.,
+            110.,
+            EditToolMode::Select,
+            false,
+            CommitKind::Moved,
+            "Move clips",
+            1,
+        ),
+        (
+            90.,
+            105.,
+            EditToolMode::Select,
+            false,
+            CommitKind::Trimmed,
+            "Trim clip",
+            1,
+        ),
+        (
+            160.,
+            180.,
+            EditToolMode::Roll,
+            false,
+            CommitKind::Rolled,
+            "Roll edit",
+            2,
+        ),
         (
             120.,
             130.,
+            EditToolMode::Ripple,
             false,
-            true,
             CommitKind::Rippled,
             "Ripple edit",
             2,
@@ -262,13 +287,13 @@ fn clip_gestures_publish_intent_and_exact_clip_counts() {
         let first = clip(&mut doc, track, 90, 160);
         clip(&mut doc, track, 160, 230);
         let mut view = session(1);
+        view.tool_mode = tool;
         let mut history = HistoryStack::default();
         view.handle_input(
             &mut doc,
             down(
                 (start, 40.),
                 Modifiers {
-                    shift,
                     alt,
                     ..Default::default()
                 },

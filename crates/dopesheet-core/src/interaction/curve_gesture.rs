@@ -16,7 +16,9 @@ use super::geometry::{
 use super::hit::{CageHandle, HandleSide};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
 use super::soft_select::{SoftSelectionConfig, SoftSelectionScope};
-use super::{DragFeedbackKind, InteractionProfile, Modifiers, SnapScope, VisibilityQuery};
+use super::{
+    DragFeedbackKind, InteractionProfile, Modifiers, RetimePivotMode, SnapScope, VisibilityQuery,
+};
 
 const MAX_GHOST_KEYS: usize = 4096;
 
@@ -33,6 +35,7 @@ pub(super) enum CurveAction {
         handle: CageHandle,
         bounds: RetimeCageBounds,
         skew: bool,
+        pivot_mode: RetimePivotMode,
     },
 }
 
@@ -97,6 +100,7 @@ enum Transform {
         side: HandleSide,
         dt: f64,
         dv: f64,
+        break_tangent: bool,
     },
     ScaleTime {
         pivot: Tick,
@@ -149,6 +153,7 @@ impl CurveDrag {
                     handle,
                     bounds,
                     skew,
+                    pivot_mode,
                 } => match handle {
                     CageHandle::Move => DragFeedbackKind::MoveKeys {
                         delta_ticks: 0,
@@ -158,11 +163,21 @@ impl CurveDrag {
                         DragFeedbackKind::SkewTime { delta_ticks: 0 }
                     }
                     CageHandle::Left => DragFeedbackKind::ScaleTime {
-                        pivot: bounds.max_tick,
+                        pivot: match pivot_mode {
+                            RetimePivotMode::OppositeEdge => bounds.max_tick,
+                            RetimePivotMode::SelectionCenter | RetimePivotMode::Playhead => {
+                                bounds.pivot_tick
+                            }
+                        },
                         factor: 1.0,
                     },
                     CageHandle::Right => DragFeedbackKind::ScaleTime {
-                        pivot: bounds.min_tick,
+                        pivot: match pivot_mode {
+                            RetimePivotMode::OppositeEdge => bounds.min_tick,
+                            RetimePivotMode::SelectionCenter | RetimePivotMode::Playhead => {
+                                bounds.pivot_tick
+                            }
+                        },
                         factor: 1.0,
                     },
                     CageHandle::Top | CageHandle::Bottom if skew => {
@@ -182,7 +197,7 @@ impl CurveDrag {
                 delta_ticks: ticks,
                 delta_value: self.graph.map(|_| self.focus_axis.raw_delta(value)),
             },
-            Transform::Tangent { side, dt, dv } => DragFeedbackKind::Tangent {
+            Transform::Tangent { side, dt, dv, .. } => DragFeedbackKind::Tangent {
                 side: match side {
                     HandleSide::In => TangentSide::Incoming,
                     HandleSide::Out => TangentSide::Outgoing,
@@ -374,24 +389,36 @@ impl CurveDrag {
                     side,
                     dt: self.viewport.time_axis()?.delta_ticks_f64(dx),
                     dv: dy,
+                    break_tangent: modifiers.alt,
                 }
             }
             CurveAction::Cage {
                 handle,
                 bounds,
                 skew,
+                pivot_mode,
             } => {
                 snap.release_value();
                 match handle {
                     CageHandle::Move => Transform::Translate {
-                        ticks: translate_time(bounds.pivot_tick, snap, &mut guide),
+                        ticks: translate_time(
+                            Tick(i64::midpoint(bounds.min_tick.0, bounds.max_tick.0)),
+                            snap,
+                            &mut guide,
+                        ),
                         value: dy,
                     },
                     CageHandle::Left | CageHandle::Right => {
-                        let (anchor, pivot) = if handle == CageHandle::Left {
-                            (bounds.min_tick, bounds.max_tick)
-                        } else {
-                            (bounds.max_tick, bounds.min_tick)
+                        let (anchor, pivot) = match (handle, pivot_mode) {
+                            (CageHandle::Left, RetimePivotMode::OppositeEdge) => {
+                                (bounds.min_tick, bounds.max_tick)
+                            }
+                            (CageHandle::Right, RetimePivotMode::OppositeEdge) => {
+                                (bounds.max_tick, bounds.min_tick)
+                            }
+                            (CageHandle::Left, _) => (bounds.min_tick, bounds.pivot_tick),
+                            (CageHandle::Right, _) => (bounds.max_tick, bounds.pivot_tick),
+                            _ => unreachable!(),
                         };
                         let ticks = translate_time(anchor, snap, &mut guide);
                         let span = anchor.diff_i128(pivot);
@@ -401,7 +428,7 @@ impl CurveDrag {
                                 values: self.graph.and(bounds.min_val.zip(bounds.max_val)),
                             }
                         } else if span == 0 {
-                            Transform::Translate { ticks, value: 0.0 }
+                            Transform::Identity
                         } else {
                             Transform::ScaleTime {
                                 pivot,
@@ -831,13 +858,19 @@ impl CurveMotion {
                 key.tick = offset_tick(key.tick, ticks)?;
                 offset_value(&mut key, self.axis.raw_delta(value * member.weight));
             }
-            Transform::Tangent { side, dt, dv } => {
+            Transform::Tangent {
+                side,
+                dt,
+                dv,
+                break_tangent,
+            } => {
                 edit_tangent(
                     &mut key,
                     side,
                     dt,
                     self.axis.raw_delta(dv),
                     self.tangent.unwrap_or_default(),
+                    break_tangent,
                 );
             }
             Transform::ScaleTime { pivot, factor } => {
@@ -946,8 +979,18 @@ fn scale_ticks(offset: i128, factor: f64) -> Result<i128> {
     })
 }
 
-fn edit_tangent(key: &mut CurveKey, side: HandleSide, dt: f64, dv: f64, spans: TangentSpans) {
+fn edit_tangent(
+    key: &mut CurveKey,
+    side: HandleSide,
+    dt: f64,
+    dv: f64,
+    spans: TangentSpans,
+    break_tangent: bool,
+) {
     let tangent = &mut key.tangent;
+    if break_tangent {
+        tangent.tangent_mode = TangentMode::Free;
+    }
     let (selected_t, selected_v, opposite_t, opposite_v, adjacent) = match side {
         HandleSide::In => (
             &mut tangent.in_dt,
@@ -1021,5 +1064,260 @@ fn edit_tangent(key: &mut CurveKey, side: HandleSide, dt: f64, dv: f64, spans: T
                 tangent.out_dv = tangent.out_dt * slope;
             }
         }
+    }
+}
+
+/// Overlay-only `Alt+Drag` key duplication gesture. Leaves `TimelineDoc` and `PreviewWorkspace`
+/// completely untouched until release, then emits one atomic `EditDelta` protecting all source keys.
+#[derive(Debug)]
+pub(super) struct DuplicateKeysDrag {
+    pub origin: Point,
+    viewport: Viewport2D,
+    graph: Option<Pane>,
+    display_span: f64,
+    focus_axis: ValueAxis,
+    track_axes: Vec<(TrackId, ValueAxis)>,
+    pub focus: TrackId,
+    anchor: Tick,
+    value: Option<f64>,
+    keys: Vec<(TrackId, KeyId)>,
+    begin_sources: Vec<GhostKeySource>,
+    current_ghosts: Vec<GhostKeySource>,
+    pub delta_ticks: i128,
+    pub delta_value: f64,
+}
+
+impl DuplicateKeysDrag {
+    pub fn begin(
+        start: CurveStart<'_>,
+        anchor: Tick,
+        value: Option<f64>,
+        keys: Vec<(TrackId, KeyId)>,
+    ) -> Self {
+        let CurveStart {
+            origin,
+            geometry,
+            focus,
+        } = start;
+        let viewport = *geometry.viewport;
+        let geometry = geometry.with_resolved_axis();
+        let graph = viewport
+            .pane_y_ranges()
+            .graph
+            .filter(|&pane| in_pane(origin.1, pane));
+        let focus_axis = graph.map_or(ValueAxis::Raw, |_| geometry.axis(focus, None));
+        let (min, max) = geometry.display_bounds();
+        let display_span = max - min;
+        let mut track_axes = Vec::new();
+        let mut begin_sources = Vec::with_capacity(keys.len().min(MAX_GHOST_KEYS));
+        for &(track_id, key_id) in &keys {
+            if graph.is_some()
+                && geometry.doc.curve_track(track_id).is_ok()
+                && let Err(pos) = track_axes.binary_search_by_key(&track_id, |&(t, _)| t)
+            {
+                track_axes.insert(pos, (track_id, geometry.axis(track_id, None)));
+            }
+            if begin_sources.len() >= MAX_GHOST_KEYS {
+                continue;
+            }
+            if let Ok(curve) = geometry.doc.curve_track(track_id) {
+                if let Some(k) = curve.key(key_id) {
+                    begin_sources.push(GhostKeySource {
+                        track_id,
+                        key_id,
+                        tick: k.tick,
+                        value: Some(k.value),
+                    });
+                }
+            } else if let Some(tick) =
+                super::geometry::key_tick(geometry.doc, track_id, key_id, ReadView::Committed)
+            {
+                begin_sources.push(GhostKeySource {
+                    track_id,
+                    key_id,
+                    tick,
+                    value: None,
+                });
+            }
+        }
+        let current_ghosts = begin_sources.clone();
+        Self {
+            origin,
+            viewport,
+            graph,
+            display_span,
+            focus_axis,
+            track_axes,
+            focus,
+            anchor,
+            value,
+            keys,
+            begin_sources,
+            current_ghosts,
+            delta_ticks: 0,
+            delta_value: 0.0,
+        }
+    }
+
+    fn axis_for(&self, track: TrackId) -> ValueAxis {
+        self.track_axes
+            .binary_search_by_key(&track, |&(t, _)| t)
+            .ok()
+            .map_or(self.focus_axis, |i| self.track_axes[i].1)
+    }
+
+    pub fn current_ghosts(&self) -> &[GhostKeySource] {
+        // Vertical-only (delta_ticks == 0) is a protected no-op, so hide duplicate ghosts.
+        if self.delta_ticks != 0 {
+            &self.current_ghosts
+        } else {
+            &[]
+        }
+    }
+
+    pub fn feedback(&self) -> DragFeedbackKind {
+        DragFeedbackKind::MoveKeys {
+            delta_ticks: self.delta_ticks,
+            delta_value: self
+                .graph
+                .and(self.value)
+                .map(|_| self.focus_axis.raw_delta(self.delta_value)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        snap: &mut SnapEngine,
+        config: &SnapConfig,
+        playhead: TickReal,
+        profile: InteractionProfile,
+        overrides: &super::snap::SnapOverrides,
+        modifiers: Modifiers,
+        visibility: &VisibilityQuery<'_>,
+    ) -> Result<Option<SnapGuide>> {
+        let policy = profile.policy(config, overrides);
+        let mut pointer = profile.drag_point(self.origin, pointer, modifiers);
+        if self.graph.is_some() && profile.shift_axis_lock && modifiers.shift {
+            if (pointer.0 - self.origin.0).abs() >= (pointer.1 - self.origin.1).abs() {
+                pointer.1 = self.origin.1;
+            } else {
+                pointer.0 = self.origin.0;
+            }
+        }
+        let dx = f64::from(pointer.0) - f64::from(self.origin.0);
+        let dy = self.graph.map_or(0.0, |(top, bottom)| {
+            ((f64::from(self.origin.1) - f64::from(pointer.1))
+                / (f64::from(bottom) - f64::from(top)))
+                * self.display_span
+        });
+        let mut guide = None;
+        let ticks = if dx == 0.0 {
+            snap.release_time();
+            0
+        } else {
+            let candidate = shifted_time(&self.viewport, self.anchor.into(), dx);
+            let result = snap.snap_time_with_policy_and_filter(
+                config,
+                candidate,
+                SnapContext {
+                    doc,
+                    viewport: &self.viewport,
+                    read_view: ReadView::Committed,
+                    playhead,
+                    exclusions: SnapExclusions {
+                        keys: &self.keys,
+                        ..Default::default()
+                    },
+                },
+                &policy,
+                SnapScope {
+                    tracks: profile.snap_scope.into(),
+                    ..Default::default()
+                },
+                Some(visibility),
+                |_| true,
+            );
+            guide = result.guide;
+            if result.guide.is_some() {
+                result.tick.diff_i128(self.anchor)
+            } else {
+                rounded_delta(candidate, self.anchor.into())
+            }
+        };
+        let display_delta = if let Some(raw) = self.value.filter(|_| dy != 0.0) {
+            let desired = self.focus_axis.display(raw) + dy;
+            let desired_raw = self.focus_axis.raw(desired);
+            let pixels = self
+                .graph
+                .map_or(0.0, |(top, bottom)| f64::from(bottom) - f64::from(top));
+            let raw_span = self.focus_axis.raw_delta(self.display_span);
+            if config.enabled_value {
+                self.focus_axis.display(
+                    snap.snap_value_for_unit(
+                        config,
+                        &policy,
+                        doc.track(self.focus)
+                            .ok_or(CoreError::InvalidHandle("track"))?
+                            .properties()
+                            .unit,
+                        desired_raw,
+                        pixels / raw_span,
+                    ),
+                ) - self.focus_axis.display(raw)
+            } else {
+                snap.release_value();
+                dy
+            }
+        } else {
+            snap.release_value();
+            0.0
+        };
+        self.delta_ticks = ticks;
+        self.delta_value = display_delta;
+        let track_axes = &self.track_axes;
+        let focus_axis = self.focus_axis;
+        for (dst, src) in self.current_ghosts.iter_mut().zip(&self.begin_sources) {
+            dst.tick = offset_tick(src.tick, ticks).unwrap_or(src.tick);
+            let axis = track_axes
+                .binary_search_by_key(&src.track_id, |&(t, _)| t)
+                .ok()
+                .map_or(focus_axis, |i| track_axes[i].1);
+            let raw_dv = axis.raw_delta(display_delta);
+            dst.value = src.value.map(|v| v + raw_dv);
+        }
+        Ok(guide)
+    }
+
+    pub fn plan_delta(
+        &self,
+        doc: &TimelineDoc,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<Option<crate::transaction::EditDelta>> {
+        if self.delta_ticks == 0 {
+            return Ok(None);
+        }
+        let selection = super::SelectionSet {
+            keys: self.keys.clone(),
+            ..Default::default()
+        };
+        Ok(super::ops::plan_duplicate_keys_with_track_offsets(
+            doc,
+            &selection,
+            self.delta_ticks,
+            |track| self.axis_for(track).raw_delta(self.delta_value),
+            collision_policy,
+        )?
+        .into_inner())
+    }
+
+    pub fn finish(
+        self,
+        doc: &TimelineDoc,
+        collision_policy: KeyCollisionPolicy,
+    ) -> Result<Option<crate::transaction::EditDelta>> {
+        self.plan_delta(doc, collision_policy)
     }
 }

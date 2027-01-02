@@ -289,14 +289,18 @@ impl MultiViewHost {
         let Some(tx) = self.pending.take() else {
             return Ok(GestureCancellation::default());
         };
-        if let (Some(id), Some(stamp)) = (tx.origin, tx.preview_stamp())
+        if let Some(id) = tx.origin
             && let Some(pane) = self.panes.get_mut(&id)
-            && pane.session.read_view() == ReadView::Preview(stamp.lease)
             && self.doc.instance_id() == tx.base.document.instance_id
         {
-            let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
-            self.observe_preview();
-            return Ok(cancelled);
+            let owns_lease = tx
+                .preview_stamp()
+                .is_some_and(|stamp| pane.session.read_view() == ReadView::Preview(stamp.lease));
+            if owns_lease || pane.session.is_awaiting_commit() {
+                let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
+                self.observe_preview();
+                return Ok(cancelled);
+            }
         }
         Ok(GestureCancellation::default())
     }

@@ -550,6 +550,8 @@ pub struct SelectionRemap {
     pub replaced_keys: Vec<(TrackId, KeyId, KeyId)>,
     /// A live source copied onto a destination. Only the initiating view follows it.
     pub initiating_view: Vec<(TrackId, KeyId, KeyId)>,
+    /// Atomic key selection replacement for the initiating view on fresh duplicate commits.
+    pub replace_initiating_keys: Vec<(TrackId, KeyId)>,
 }
 
 #[derive(Clone, Debug)]

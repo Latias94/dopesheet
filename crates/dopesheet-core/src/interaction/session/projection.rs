@@ -26,6 +26,15 @@ impl TimelineSession {
                 drag.track_extremum_locks.as_slice(),
                 drag.ghost_sources(),
             ),
+            Some(Gesture::DuplicateKeys(drag)) => (
+                &[][..],
+                &[][..],
+                &[][..],
+                &[][..],
+                None,
+                &[][..],
+                drag.current_ghosts(),
+            ),
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => (
                 drag.placements.as_slice(),

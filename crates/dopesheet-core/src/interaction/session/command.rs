@@ -72,11 +72,12 @@ impl TimelineSession {
         outcome: &mut InputOutcome,
     ) -> PlanResult<()> {
         use TimelineCommand::{
-            Cancel, ClearSelection, CopySelection, DeleteSelection, DuplicateSelection, FrameAll,
-            FrameSelection, FrameSelectionOrAll, FrameVisible, JumpNextKey, JumpNextMarker,
-            JumpPrevKey, JumpPrevMarker, NudgeLeft, NudgeRight, PasteAtPlayhead, SeekEnd,
-            SeekStart, SelectAll, SplitAtPlayhead, StepBackward, StepForward, ToggleLoop,
-            TogglePlayback, ToggleRetimeCage, ZoomIn, ZoomOut,
+            AddMarkerAtPlayhead, Cancel, ClearSelection, CopySelection, DeleteSelection,
+            DuplicateSelection, FrameAll, FrameSelection, FrameSelectionOrAll, FrameVisible,
+            InsertKeyAtPlayhead, JumpNextKey, JumpNextMarker, JumpPrevKey, JumpPrevMarker,
+            NudgeLeft, NudgeRight, PasteAtPlayhead, SeekEnd, SeekStart, SelectAll, SplitAtPlayhead,
+            StepBackward, StepForward, StepLargeBackward, StepLargeForward, ToggleLoop,
+            TogglePlayback, ToggleRetimeCage, ToggleSoftSelection, ZoomIn, ZoomOut,
         };
         match cmd {
             Cancel => return Ok(()),
@@ -258,6 +259,105 @@ impl TimelineSession {
                         label: "Delete selection",
                     });
             }
+            ToggleSoftSelection => {
+                self.soft_selection.enabled = !self.soft_selection.enabled;
+                if self.soft_selection.enabled && self.soft_selection.radius_ticks <= 0 {
+                    let tps = i128::from(doc.timebase().ticks_per_second);
+                    let fr = doc.timebase().frame_rate;
+                    let frame_ticks = (tps * i128::from(fr.den()) / i128::from(fr.num())).max(1);
+                    self.soft_selection.radius_ticks =
+                        i64::try_from(frame_ticks.saturating_mul(10)).unwrap_or(i64::MAX);
+                }
+            }
+            InsertKeyAtPlayhead => {
+                if !self.capabilities.contains(Caps::KEY_EDIT) {
+                    return Ok(());
+                }
+                let at = self.playback.playhead().floor_tick();
+                let target_track = self
+                    .selection
+                    .tracks
+                    .iter()
+                    .copied()
+                    .chain(self.selection.keys.iter().map(|&(t, _)| t))
+                    .find(|&t| doc.curve_track(t).is_ok() && editable(doc, t))
+                    .or_else(|| {
+                        self.geometry(doc).rows().find_map(|(t, entry)| {
+                            (matches!(entry.kind(), TrackKind::Curve(_)) && editable(doc, t))
+                                .then_some(t)
+                        })
+                    });
+                let Some(track) = target_track else {
+                    return Ok(());
+                };
+                let curve = doc.curve_track(track)?;
+                if curve.times().binary_search(&at).is_ok() {
+                    return Ok(());
+                }
+                let val = crate::eval::curve_eval::evaluate_authored_curve_at(
+                    doc,
+                    track,
+                    TickReal::from_tick(at),
+                )?;
+                let mut delta = EditDelta::new(
+                    doc,
+                    alloc::vec![EditOp::InsertCurveKey {
+                        track,
+                        key: crate::model::CurveKey::new(
+                            at,
+                            val,
+                            crate::curve::KeyTangent::default(),
+                        ),
+                    }],
+                );
+                delta.dirty_tracks.push(track);
+                outcome.pending_action = Some(PendingAction::Timeline {
+                    plan: timeline_plan(delta),
+                    required_capabilities: Caps::KEY_EDIT,
+                    kind: CommitKind::Inserted,
+                    label: "Insert key",
+                });
+            }
+            AddMarkerAtPlayhead => {
+                if !self.capabilities.contains(Caps::MARKER_EDIT) {
+                    return Ok(());
+                }
+                let at = self.playback.playhead().floor_tick();
+                let target_track = self
+                    .selection
+                    .tracks
+                    .iter()
+                    .copied()
+                    .find(|&t| {
+                        matches!(
+                            doc.track(t).map(crate::model::track::TrackEntry::kind),
+                            Some(TrackKind::Marker(_))
+                        ) && editable(doc, t)
+                    })
+                    .or_else(|| {
+                        self.geometry(doc).rows().find_map(|(t, entry)| {
+                            (matches!(entry.kind(), TrackKind::Marker(_)) && editable(doc, t))
+                                .then_some(t)
+                        })
+                    });
+                let Some(track) = target_track else {
+                    return Ok(());
+                };
+                let marker = crate::model::Marker::new(
+                    crate::time::TickRange::try_new(at, Tick::ZERO)?,
+                    crate::id::PayloadId(0),
+                    alloc::string::String::from("Marker"),
+                );
+                let mut delta =
+                    EditDelta::new(doc, alloc::vec![EditOp::AddMarker { track, marker }]);
+                delta.dirty_tracks.push(track);
+                outcome.pending_action = Some(PendingAction::Timeline {
+                    plan: timeline_plan(delta),
+                    required_capabilities: Caps::MARKER_EDIT,
+                    kind: CommitKind::Inserted,
+                    label: "Add marker",
+                });
+            }
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
             JumpPrevKey | JumpNextKey => {
                 let target = self.adjacent_key(doc, cmd == JumpNextKey);
@@ -272,7 +372,11 @@ impl TimelineSession {
             TogglePlayback => self.playback.toggle(),
             ToggleLoop => self.set_loop_enabled(!self.loop_enabled()),
             StepBackward | StepForward => {
-                outcome.playback_interval = Some(self.step_arrow(doc, cmd == StepForward)?);
+                outcome.playback_interval = Some(self.step_arrow(doc, cmd == StepForward, 1)?);
+            }
+            StepLargeBackward | StepLargeForward => {
+                outcome.playback_interval =
+                    Some(self.step_arrow(doc, cmd == StepLargeForward, 10)?);
             }
             SeekStart | SeekEnd => {
                 let bounds = self
@@ -295,13 +399,18 @@ impl TimelineSession {
         &mut self,
         doc: &TimelineDoc,
         forward: bool,
+        multiplier: i64,
     ) -> Result<crate::eval::EvalInterval> {
-        let direction = if forward { 1 } else { -1 };
+        let direction = if forward { multiplier } else { -multiplier };
         let now = self.playback.playhead();
         let target = match self.profile.arrow_step_mode {
             ArrowStepMode::Frame => return self.playback.step_frame(doc.timebase(), direction),
             ArrowStepMode::Tick(step) => {
-                let offset = TickReal::from_tick(step);
+                let scaled = step
+                    .0
+                    .checked_mul(multiplier)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                let offset = TickReal::from_tick(Tick(scaled));
                 if forward {
                     now.checked_add(offset)
                 } else {
@@ -628,7 +737,7 @@ impl TimelineSession {
     }
 }
 
-fn timeline_plan(mut delta: EditDelta) -> EditPlan {
+pub(super) fn timeline_plan(mut delta: EditDelta) -> EditPlan {
     delta.dirty_tracks.sort_unstable();
     delta.dirty_tracks.dedup();
     EditPlan {

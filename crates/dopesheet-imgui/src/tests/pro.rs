@@ -757,6 +757,7 @@ fn ripple_workspace() -> (DopesheetWorkspace, ClipId, ClipId, ClipId) {
     .unwrap();
     let session = ws.session_mut();
     session.snap_config.enabled_time = false;
+    session.tool_mode = dopesheet::EditToolMode::Ripple;
     session.ripple_options.preview = RipplePreviewMode::LiveReflow;
     session.ripple_options.spanning = SpanningClipPolicy::AutoSplit;
     *session.ripple_tracks = vec![clips, loop_track];

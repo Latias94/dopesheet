@@ -1,3 +1,4 @@
+use super::projection::begin_immediate as begin;
 use super::*;
 use crate::curve::QuatInterp;
 use crate::eval::{
@@ -671,21 +672,13 @@ fn reflow_ripple_shares_split_clip_and_marker_events_with_other_readers() {
     clip(&mut doc, other, 80, 120);
     let (m, [_, b, _]) = markers(&mut doc, None);
     let mut view = session(1);
+    view.tool_mode = crate::interaction::EditToolMode::Ripple;
     view.ripple_tracks.push(other);
     view.ripple_options.preview = RipplePreviewMode::LiveReflow;
     view.ripple_options.markers = MarkerRipplePolicy::RippleAll;
     view.ripple_options.spanning = SpanningClipPolicy::AutoSplit;
-    view.handle_input(
-        &mut doc,
-        down(
-            (125., 40.),
-            Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            },
-        ),
-    )
-    .unwrap();
+    view.handle_input(&mut doc, down((125., 40.), Modifiers::default()))
+        .unwrap();
     view.handle_input(&mut doc, motion((145., 40.))).unwrap();
     let mut samples = Vec::new();
     sample_clips_view(&doc, other, real(110), LIVE, &mut samples).unwrap();
@@ -796,20 +789,12 @@ fn ripple_split_inside_overlap_preserves_the_shifted_phase() {
     clip(&mut doc, track, 30, 140);
     clip(&mut doc, track, 80, 180);
     let mut view = session(1);
+    view.tool_mode = crate::interaction::EditToolMode::Ripple;
     view.ripple_tracks.push(track);
     view.ripple_options.preview = RipplePreviewMode::LiveReflow;
     view.ripple_options.spanning = crate::nle::SpanningClipPolicy::AutoSplit;
-    view.handle_input(
-        &mut doc,
-        down(
-            (125., 40.),
-            Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-        ),
-    )
-    .unwrap();
+    view.handle_input(&mut doc, down((125., 40.), Modifiers::default()))
+        .unwrap();
     view.handle_input(&mut doc, motion((145., 40.))).unwrap();
     let mut live = Vec::new();
     sample_clips_view(&doc, track, real(130), LIVE, &mut live).unwrap();

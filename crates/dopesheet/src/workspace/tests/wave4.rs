@@ -165,6 +165,7 @@ fn outliner_command_roundtrip_and_capabilities() {
         press.capture,
         CaptureEffect::Acquire(PointerButton::Primary)
     );
+    ws.dispatch_input(motion(96.)).unwrap();
     let out = ws.editor().execute_outliner_command(replace).unwrap();
     assert_eq!(out.capture, CaptureEffect::Release(PointerButton::Primary));
     assert!(out.captured_button.is_none() && out.changes.preview_changed);

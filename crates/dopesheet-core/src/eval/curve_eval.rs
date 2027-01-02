@@ -31,6 +31,17 @@ pub fn evaluate_curve_at(
     Ok(ScalarRead::new(doc, track_id, entry, curve).sample(time, cursor))
 }
 
+/// Samples a committed scalar curve's authored base spline without applying curve modifiers.
+#[cfg(feature = "edit")]
+pub(crate) fn evaluate_authored_curve_at(
+    doc: &TimelineDoc,
+    track_id: TrackId,
+    time: TickReal,
+) -> Result<f64> {
+    let (entry, curve) = scalar_entry(doc, track_id)?;
+    Ok(ScalarRead::new(doc, track_id, entry, curve).sample_base(time, None))
+}
+
 /// Samples the scalar curve selected by the document's read-view rules.
 #[cfg(feature = "edit")]
 pub fn evaluate_curve_at_view(

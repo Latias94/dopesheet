@@ -24,12 +24,12 @@ pub struct HitRadii {
 impl Default for HitRadii {
     fn default() -> Self {
         Self {
-            key_px: 6.0,
-            handle_px: 5.0,
+            key_px: 7.0,
+            handle_px: 7.0,
             clip_edge_px: 5.0,
-            playhead_px: 4.0,
+            playhead_px: 7.0,
             marker_px: 5.0,
-            cage_handle_px: 5.0,
+            cage_handle_px: 6.0,
         }
     }
 }
@@ -113,6 +113,15 @@ pub enum HitTarget {
     Key {
         track: TrackId,
         keys: KeyHit,
+    },
+    /// Authored, provably shape-preserving cubic Bézier curve span in the Graph Editor.
+    CurveSegment {
+        track: TrackId,
+        left_key: KeyId,
+        right_key: KeyId,
+        tick: Tick,
+        value: f64,
+        stamp: crate::PublicationStamp,
     },
     SummaryKey {
         group_track: TrackId,
@@ -235,6 +244,7 @@ impl<'a> HitTest<'a> {
             return self
                 .graph_tangent(pointer_px, pane, keys)
                 .or_else(|| self.graph_key(pointer_px, pane))
+                .or_else(|| self.graph_curve_segment(pointer_px, pane))
                 .unwrap_or(HitTarget::Empty);
         }
         if let Some(pane) = panes.dopesheet.filter(|&pane| in_pane(y, pane)) {
@@ -415,20 +425,40 @@ impl<'a> HitTest<'a> {
             clips.max_end().partition_point(|&end| end < min)
         };
         let geometry = self.geometry();
-        let mut best_edge = None;
+        let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
         let mut body = None;
+        // Track the containing clip's span if the pointer lies in its protected central 50%.
+        let mut protected_body: Option<(f64, f64, HitTarget)> = None;
         let mut consider = |clip, range: TickRange| {
             let (left, right) = (geometry.x(range.start()), geometry.x(range.end()));
-            if (left..right).contains(&x) {
-                body = Some(HitTarget::ClipBody { track, clip });
+            let width = (right - left).max(0.0);
+            let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
+            let contains = (left..right).contains(&x);
+            if contains {
+                let candidate = HitTarget::ClipBody { track, clip };
+                body = Some(candidate);
+                if x >= left + effective_edge && x <= right - effective_edge {
+                    protected_body = Some((left, right, candidate));
+                }
             }
             for (edge, edge_x) in [(ClipEdge::Start, left), (ClipEdge::End, right)] {
-                keep_nearest(
-                    &mut best_edge,
-                    (edge_x - x).abs(),
-                    self.radii.clip_edge_px,
-                    HitTarget::ClipEdge { track, clip, edge },
-                );
+                let dist = (edge_x - x).abs();
+                if within(dist, effective_edge as f32) {
+                    let target = HitTarget::ClipEdge { track, clip, edge };
+                    let replace = match best_edge {
+                        None => true,
+                        Some((best_dist, best_contains, _, _, _)) => {
+                            match dist.total_cmp(&best_dist) {
+                                core::cmp::Ordering::Less => true,
+                                core::cmp::Ordering::Equal => contains && !best_contains,
+                                core::cmp::Ordering::Greater => false,
+                            }
+                        }
+                    };
+                    if replace {
+                        best_edge = Some((dist, contains, left, right, target));
+                    }
+                }
             }
         };
         for &clip in &clips.clips()[first..] {
@@ -464,7 +494,18 @@ impl<'a> HitTest<'a> {
                 }
             }
         }
-        best_edge.map(|(_, target)| target).or(body)
+        // Protected central 50% only suppresses overhanging edges from non-overlapping neighbors,
+        // never edges belonging to the clip itself or a crossfading overlapping clip.
+        if let Some((e_left, e_right, target)) = best_edge.map(|(_, _, l, r, t)| (l, r, t)) {
+            if let Some((b_left, b_right, b_target)) = protected_body {
+                let overlaps = e_left < b_right && b_left < e_right;
+                if !overlaps {
+                    return Some(b_target);
+                }
+            }
+            return Some(target);
+        }
+        protected_body.map(|(_, _, t)| t).or(body)
     }
 
     fn marker_hit(
@@ -475,9 +516,11 @@ impl<'a> HitTest<'a> {
         dy: f64,
     ) -> Option<HitTarget> {
         let mut nearest = None;
+        let mut point_hit = None;
         let geometry = self.geometry();
         let reflow = self.overlay.live_reflow_markers;
-        let mut edge_hit = None;
+        let mut edge_hit: Option<(f64, bool, f64, f64, HitTarget)> = None;
+        let mut protected_body: Option<(f64, f64, HitTarget)> = None;
         let radius = f64::from(self.radii.marker_px.max(self.radii.clip_edge_px).max(0.0));
         let (min, _) = tick_bounds(self.viewport, x - radius, x + radius);
         let first = if reflow.is_empty() {
@@ -502,28 +545,184 @@ impl<'a> HitTest<'a> {
                 continue;
             }
             if !range.is_empty() && dy.abs() <= f64::from(self.radii.marker_px) {
+                let width = (right - left).max(0.0);
+                let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
+                let contains = (left..right).contains(&x);
+                if contains && x >= left + effective_edge && x <= right - effective_edge {
+                    protected_body = Some((left, right, HitTarget::Marker { track, marker: id }));
+                }
                 for (edge, at) in [(MarkerEdge::Start, left), (MarkerEdge::End, right)] {
-                    keep_nearest(
-                        &mut edge_hit,
-                        (at - x).abs(),
-                        self.radii.clip_edge_px,
-                        HitTarget::MarkerEdge {
+                    let dist = (at - x).abs();
+                    if within(dist, effective_edge as f32) {
+                        let target = HitTarget::MarkerEdge {
                             track,
                             marker: id,
                             edge,
-                        },
-                    );
+                        };
+                        let replace = match edge_hit {
+                            None => true,
+                            Some((best_dist, best_contains, _, _, _)) => {
+                                match dist.total_cmp(&best_dist) {
+                                    core::cmp::Ordering::Less => true,
+                                    core::cmp::Ordering::Equal => contains && !best_contains,
+                                    core::cmp::Ordering::Greater => false,
+                                }
+                            }
+                        };
+                        if replace {
+                            edge_hit = Some((dist, contains, left, right, target));
+                        }
+                    }
                 }
             }
             let distance = libm::hypot(x - x.clamp(left, right), dy);
-            keep_nearest(
-                &mut nearest,
-                distance,
-                self.radii.marker_px,
-                HitTarget::Marker { track, marker: id },
-            );
+            let target = HitTarget::Marker { track, marker: id };
+            if range.is_empty() {
+                keep_nearest(&mut point_hit, distance, self.radii.marker_px, target);
+            }
+            keep_nearest(&mut nearest, distance, self.radii.marker_px, target);
         }
-        edge_hit.or(nearest).map(|(_, target)| target)
+        if let Some((_, target)) = point_hit {
+            return Some(target);
+        }
+        if let Some((e_left, e_right, target)) = edge_hit.map(|(_, _, l, r, t)| (l, r, t)) {
+            if let Some((b_left, b_right, b_target)) = protected_body {
+                let overlaps = e_left < b_right && b_left < e_right;
+                if !overlaps {
+                    return Some(b_target);
+                }
+            }
+            return Some(target);
+        }
+        protected_body
+            .map(|(_, _, t)| t)
+            .or_else(|| nearest.map(|(_, target)| target))
+    }
+
+    fn graph_curve_segment(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
+        let time_real = self.viewport.x_to_tick_real(f64::from(x)).ok()?;
+        let tick = super::geometry::round_tick(time_real);
+        let geometry = self.geometry().with_resolved_axis();
+        let (xf, yf) = (f64::from(x), f64::from(y));
+        let radius = self.radii.key_px;
+        let window = self.viewport.time_axis().ok()?;
+        let stamp = self.doc.publication_stamp();
+        let px_per_tick = self.viewport.px_per_tick();
+        let pane_height = f64::from(pane.1 - pane.0);
+        let (disp_min, disp_max) = geometry.display_bounds();
+        let disp_span = disp_max - disp_min;
+        let mut closest = None;
+        for (track, entry) in geometry
+            .rows()
+            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
+        {
+            let TrackKind::Curve(committed) = entry.kind() else {
+                continue;
+            };
+            if !committed.modifiers().is_empty() {
+                continue;
+            }
+            // Only hit authored committed curves; never hit curves currently under a live preview lease.
+            if !matches!(
+                self.doc.resolve_curve_track(track, self.view),
+                Ok(ResolvedCurveTrack::Committed(_))
+            ) {
+                continue;
+            }
+            let samples = committed.samples();
+            let times = samples.times();
+            if times.len() < 2 {
+                continue;
+            }
+            // Match view/graph.rs::span_indices and DENSE_SPANS_PER_PX identically.
+            let first_vis = times
+                .partition_point(|&t| crate::time::TickReal::from_tick(t) < window.min)
+                .saturating_sub(1);
+            let end_vis = times
+                .partition_point(|&t| crate::time::TickReal::from_tick(t) < window.max)
+                .min(times.len().saturating_sub(1));
+            let vis_spans = end_vis.saturating_sub(first_vis);
+            if vis_spans as f64 > window.width_px * crate::view::DENSE_SPANS_PER_PX {
+                continue;
+            }
+            let next = times.partition_point(|&t| t <= tick);
+            if next == 0 || next >= times.len() {
+                continue;
+            }
+            let left_idx = next - 1;
+            let right_idx = next;
+            if tick <= times[left_idx] || tick >= times[right_idx] {
+                continue;
+            }
+            let tangents = samples.tangents();
+            if tangents[left_idx].interpolation != Interpolation::CubicBezier {
+                continue;
+            }
+            let right_in = samples
+                .right_in_value(right_idx)
+                .unwrap_or(samples.values()[right_idx]);
+            let Some(split) = crate::curve::insert_breakdown_span(
+                times[left_idx],
+                samples.values()[left_idx],
+                &tangents[left_idx],
+                times[right_idx],
+                right_in,
+                &tangents[right_idx],
+                tick,
+            ) else {
+                continue;
+            };
+            let axis = geometry.axis(
+                track,
+                self.overlay
+                    .track_extremum_lock(track)
+                    .or(self.overlay.extremum_lock),
+            );
+            let curve_y = project_y(axis.display(split.value), geometry.display_bounds(), pane);
+            if !curve_y.is_finite() || !(f64::from(pane.0)..=f64::from(pane.1)).contains(&curve_y) {
+                continue;
+            }
+            let left_key = committed.dense_to_key()[left_idx];
+            let right_key = committed.dense_to_key()[right_idx];
+            // Convert vertical pixel delta to approximate perpendicular distance using local slope.
+            let slope_px =
+                if split.out_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
+                    let dv_dt = split.out_handle.1 / split.out_handle.0;
+                    let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
+                    (dy_disp / disp_span) * pane_height / px_per_tick
+                } else if split.in_handle.0.abs() > 1e-9 && px_per_tick > 0.0 && disp_span > 0.0 {
+                    let dv_dt = split.in_handle.1 / split.in_handle.0;
+                    let dy_disp = axis.display(split.value + dv_dt) - axis.display(split.value);
+                    (dy_disp / disp_span) * pane_height / px_per_tick
+                } else {
+                    0.0
+                };
+            let norm = if slope_px.is_finite() {
+                libm::hypot(1.0, slope_px)
+            } else {
+                1.0
+            };
+            let dist = (curve_y - yf).abs() / norm;
+            // Require pointer X to be clearly inside the span on screen as well.
+            let lx = geometry.x(times[left_idx]);
+            let rx = geometry.x(times[right_idx]);
+            if xf > lx && xf < rx {
+                keep_nearest(
+                    &mut closest,
+                    dist,
+                    radius,
+                    HitTarget::CurveSegment {
+                        track,
+                        left_key,
+                        right_key,
+                        tick,
+                        value: split.value,
+                        stamp,
+                    },
+                );
+            }
+        }
+        closest.map(|(_, target)| target)
     }
 
     fn graph_key(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {

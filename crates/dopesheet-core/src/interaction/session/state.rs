@@ -86,6 +86,7 @@ pub(crate) struct OverlayState {
     loop_selection: Option<TickRange>,
     loop_enabled: bool,
     pub(crate) ghost_active: Option<LeaseId>,
+    pub(crate) duplicate_ghost: Option<(u64, i128, u64)>,
     pub(crate) locks: Option<LeaseId>,
     pub(crate) placements: Option<(u64, i64)>,
     pub(crate) reflow: bool,
@@ -117,6 +118,8 @@ pub(super) struct CageDependencies {
     visibility: (u64, u64, Option<u64>),
     enabled: bool,
     sheet: bool,
+    pivot_mode: super::RetimePivotMode,
+    pivot_playhead: Option<Tick>,
 }
 
 impl TimelineSession {
@@ -152,6 +155,9 @@ impl TimelineSession {
             visibility: self.visibility_versions(),
             enabled: self.retime_cage_enabled,
             sheet: self.viewport.pane_y_ranges().dopesheet.is_some(),
+            pivot_mode: self.retime_pivot_mode,
+            pivot_playhead: (self.retime_pivot_mode == super::RetimePivotMode::Playhead)
+                .then(|| self.playback.playhead().floor_tick()),
         }
     }
 
@@ -182,6 +188,14 @@ impl TimelineSession {
             Some(Gesture::Curve(drag)) if !drag.ghost_sources().is_empty() => Some(drag.lease),
             _ => None,
         };
+        let duplicate_ghost = match &self.gesture {
+            Some(Gesture::DuplicateKeys(drag)) => Some((
+                self.gesture_token,
+                drag.delta_ticks,
+                drag.delta_value.to_bits(),
+            )),
+            _ => None,
+        };
         ViewState {
             viewport: self.viewport,
             heights: self.row_height_overrides.version,
@@ -201,6 +215,7 @@ impl TimelineSession {
                 loop_selection: self.loop_selection(),
                 loop_enabled: self.loop_enabled(),
                 ghost_active,
+                duplicate_ghost,
                 locks,
                 placements,
                 reflow,
