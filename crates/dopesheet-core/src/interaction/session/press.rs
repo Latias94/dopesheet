@@ -40,7 +40,13 @@ impl TimelineSession {
         let hit = self
             .oracle(doc, self.intent(modifiers) != SelectionIntent::Toggle)
             .hit_test(pointer);
-        if matches!(hit, HitTarget::Ruler | HitTarget::Playhead) {
+        if matches!(
+            hit,
+            HitTarget::Ruler
+                | HitTarget::Playhead
+                | HitTarget::LoopRangeEdge { .. }
+                | HitTarget::LoopRangeBody
+        ) {
             if !self.capabilities.contains(Caps::TRANSPORT) {
                 outcome.consumed = false;
                 return Ok(());
@@ -59,6 +65,12 @@ impl TimelineSession {
                     self.profile.drag_config(self.snap_config, modifiers),
                 )?);
                 self.gesture = Some(Gesture::Scrub);
+            }
+            HitTarget::LoopRangeEdge { edge } => {
+                self.start_loop_range(doc, pointer, Some(edge))?;
+            }
+            HitTarget::LoopRangeBody => {
+                self.start_loop_range(doc, pointer, None)?;
             }
             HitTarget::TrackRow { track } => {
                 self.start_marquee(doc, pointer, Some(track), modifiers);
@@ -88,6 +100,85 @@ impl TimelineSession {
                             saved.clone(),
                         )
                         .map_err(Into::into)
+                    }
+                    HitTarget::ClipFadeHandle { track, clip, side } => {
+                        #[cfg(feature = "nle")]
+                        if self.tool_mode == EditToolMode::Razor {
+                            if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, track)
+                            {
+                                return Ok(());
+                            }
+                            let at = crate::interaction::geometry::round_tick(
+                                self.viewport.x_to_tick_real(f64::from(pointer.0))?,
+                            );
+                            let Some(clip_range) =
+                                doc.clip(clip).and_then(|data| data.range().ok())
+                            else {
+                                return Ok(());
+                            };
+                            if at <= clip_range.start() || at >= clip_range.end() {
+                                return Ok(());
+                            }
+                            if let crate::nle::PlanOutcome::Changed(plan) =
+                                crate::nle::plan_split_with_options(
+                                    doc,
+                                    clip,
+                                    at,
+                                    self.profile.nle_options,
+                                )?
+                            {
+                                outcome.pending_action = Some(PendingAction::Timeline {
+                                    plan,
+                                    required_capabilities: Caps::CLIP_EDIT,
+                                    kind: super::CommitKind::Edited,
+                                    label: "Razor split clip",
+                                });
+                            }
+                            return Ok(());
+                        }
+                        let intent = self.intent(modifiers);
+                        self.choose(
+                            SelectionSet {
+                                clips: vec![clip],
+                                ..SelectionSet::default()
+                            },
+                            intent,
+                        );
+                        if !self.capabilities.contains(Caps::CLIP_EDIT)
+                            || intent == SelectionIntent::Toggle
+                            || !editable(doc, track)
+                        {
+                            return Ok(());
+                        }
+                        let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+                        if self.profile.drag_threshold_px > 0.0 {
+                            self.gesture = Some(Gesture::Pending(PendingDrag {
+                                stamp: doc.publication_stamp(),
+                                view: self.read_view(),
+                                preview: peer_preview(doc),
+                                selection: self.selection.version,
+                                saved_selection: Some(saved.clone()),
+                                capabilities: self.capabilities,
+                                origin: pointer,
+                                origin_tick,
+                                begin_viewport: self.viewport,
+                                kind: PendingKind::ClipFade { track, clip, side },
+                            }));
+                            Ok(())
+                        } else {
+                            if let Some(lease) = self.activate_clip_fade_drag(
+                                doc,
+                                track,
+                                clip,
+                                side,
+                                pointer,
+                                origin_tick,
+                                self.viewport,
+                            )? {
+                                outcome.lease_event = Some(LeaseEvent::Begun(lease));
+                            }
+                            Ok(())
+                        }
                     }
                     HitTarget::ClipEdge { track, clip, .. }
                     | HitTarget::ClipBody { track, clip } => {
@@ -666,6 +757,120 @@ impl TimelineSession {
         }));
         order.sort_unstable_by_key(|&i| (rows.topology.index_of(selected[i].0), i));
         keys.extend(order.iter().map(|&i| selected[i]));
+    }
+
+    fn start_loop_range(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        edge: Option<super::LoopEdge>,
+    ) -> Result<()> {
+        let Some(begin_range) = self.loop_selection().filter(|r| !r.is_empty()) else {
+            return Ok(());
+        };
+        let begin_loop_rev = self.playback.revisions().loop_range;
+        let origin_tick = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+        if self.profile.drag_threshold_px > 0.0 {
+            self.gesture = Some(Gesture::Pending(PendingDrag {
+                stamp: doc.publication_stamp(),
+                view: self.read_view(),
+                preview: peer_preview(doc),
+                selection: self.selection.version,
+                saved_selection: None,
+                capabilities: self.capabilities,
+                origin: pointer,
+                origin_tick,
+                begin_viewport: self.viewport,
+                kind: PendingKind::LoopRange {
+                    edge,
+                    begin_range,
+                    begin_loop_rev,
+                },
+            }));
+            return Ok(());
+        }
+        self.activate_loop_range_drag(
+            edge,
+            begin_range,
+            begin_loop_rev,
+            pointer,
+            origin_tick,
+            self.viewport,
+        );
+        Ok(())
+    }
+
+    pub(super) fn activate_loop_range_drag(
+        &mut self,
+        edge: Option<super::LoopEdge>,
+        begin_range: super::TickRange,
+        begin_loop_rev: u64,
+        origin: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
+    ) {
+        self.gesture_token = state::token();
+        self.gesture = Some(Gesture::LoopRange(super::LoopRangeDrag {
+            edge,
+            origin,
+            origin_tick,
+            begin_viewport,
+            begin_range,
+            begin_loop_rev,
+            current_range: begin_range,
+            changed: false,
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn activate_clip_fade_drag(
+        &mut self,
+        doc: &mut TimelineDoc,
+        track: TrackId,
+        clip: super::ClipId,
+        side: crate::nle::FadeSide,
+        origin: Point,
+        origin_tick: crate::time::TickReal,
+        begin_viewport: crate::view::Viewport2D,
+    ) -> Result<Option<super::LeaseId>> {
+        if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, track) {
+            return Err(crate::CoreError::EditRejected("clip fade not editable"));
+        }
+        if doc.clip_owner(clip) != Some(track) {
+            return Err(crate::CoreError::InvalidHandle("clip"));
+        }
+        let begin_clip = doc
+            .clip(clip)
+            .ok_or(crate::CoreError::InvalidHandle("clip"))?
+            .clone();
+        let begin_stamp = doc.publication_stamp();
+        #[cfg(feature = "nle")]
+        let lease = Some(doc.begin_clip_preview_lease(self.id, &[track])?);
+        #[cfg(not(feature = "nle"))]
+        let lease = {
+            if doc.active_preview_stamp().is_some() {
+                return Err(crate::CoreError::EditRejected(
+                    "another preview lease is active",
+                ));
+            }
+            None
+        };
+        let current_fades = begin_clip.fades;
+        self.gesture_token = state::token();
+        self.gesture = Some(Gesture::ClipFade(super::ClipFadeDrag {
+            lease,
+            begin_stamp,
+            track,
+            clip,
+            side,
+            origin,
+            origin_tick,
+            begin_viewport,
+            begin_clip,
+            current_fades,
+            changed: false,
+        }));
+        Ok(lease)
     }
 
     fn start_marquee(

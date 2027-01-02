@@ -87,6 +87,7 @@ pub(crate) struct OverlayState {
     loop_enabled: bool,
     pub(crate) ghost_active: Option<LeaseId>,
     pub(crate) duplicate_ghost: Option<(u64, i128, u64)>,
+    pub(crate) live_clip_fade: Option<(crate::TrackId, crate::ClipId, crate::model::ClipFades)>,
     pub(crate) locks: Option<LeaseId>,
     pub(crate) placements: Option<(u64, i64)>,
     pub(crate) reflow: bool,
@@ -196,6 +197,12 @@ impl TimelineSession {
             )),
             _ => None,
         };
+        let live_clip_fade = match &self.gesture {
+            Some(Gesture::ClipFade(drag)) if drag.lease.is_none() => {
+                Some((drag.track, drag.clip, drag.current_fades))
+            }
+            _ => None,
+        };
         ViewState {
             viewport: self.viewport,
             heights: self.row_height_overrides.version,
@@ -212,10 +219,11 @@ impl TimelineSession {
                 rect: self.selection_rect,
                 cage: self.cage.get(),
                 work_range: self.work_range,
-                loop_selection: self.loop_selection(),
+                loop_selection: self.effective_loop_selection(),
                 loop_enabled: self.loop_enabled(),
                 ghost_active,
                 duplicate_ghost,
+                live_clip_fade,
                 locks,
                 placements,
                 reflow,
@@ -279,6 +287,7 @@ pub(super) struct BeforeInput {
     preview: Option<(crate::id::LeaseId, u64)>,
     state: PlayState,
     loop_mode: crate::interaction::LoopMode,
+    loop_selection: Option<TickRange>,
 }
 
 impl BeforeInput {
@@ -291,6 +300,7 @@ impl BeforeInput {
             preview: doc.active_preview_stamp(),
             state: session.playback.state(),
             loop_mode: session.playback.loop_mode(),
+            loop_selection: session.playback.loop_selection(),
         }
     }
     pub(super) fn finish(
@@ -321,7 +331,8 @@ impl BeforeInput {
             selection_changed: self.view.selection != after.selection,
             playhead_changed: self.view.playhead != after.playhead,
             playback_changed: self.state != session.playback.state()
-                || self.loop_mode != session.playback.loop_mode(),
+                || self.loop_mode != session.playback.loop_mode()
+                || self.loop_selection != session.playback.loop_selection(),
             viewport_changed: old != new || self.view.heights != after.heights,
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),

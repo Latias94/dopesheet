@@ -157,6 +157,7 @@ pub struct RowPrimitiveRanges {
     pub clip_media_segments: Range<usize>,
     pub crossfades: Range<usize>,
     pub markers: Range<usize>,
+    pub hold_spans: Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -348,6 +349,15 @@ pub enum HoverTarget {
         clip_id: ClipId,
         is_end: bool,
     },
+    ClipFadeHandle {
+        track_id: TrackId,
+        clip_id: ClipId,
+        side: crate::nle::FadeSide,
+    },
+    LoopRangeEdge {
+        is_end: bool,
+    },
+    LoopRangeBody,
     Marker {
         track_id: TrackId,
         marker_id: MarkerId,
@@ -368,7 +378,9 @@ impl HoverTarget {
     }
     pub const fn clip(self) -> Option<ClipId> {
         match self {
-            Self::ClipBody { clip_id, .. } | Self::ClipEdge { clip_id, .. } => Some(clip_id),
+            Self::ClipBody { clip_id, .. }
+            | Self::ClipEdge { clip_id, .. }
+            | Self::ClipFadeHandle { clip_id, .. } => Some(clip_id),
             _ => None,
         }
     }
@@ -705,6 +717,31 @@ pub struct VisibleGraphKey {
     pub interpolation: Interpolation,
 }
 
+/// Embedded clip fade-in or fade-out envelope projection stored directly on [`VisibleClip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleClipFade {
+    pub envelope: crate::FadeEnvelope,
+    /// Visible clipped horizontal range of the fade ramp in canvas pixels.
+    pub x0: f32,
+    pub x1: f32,
+    /// Canvas-local X coordinate of the draggable fade handle.
+    pub handle_x: f32,
+    /// True when the fade handle lies inside the visible clip interval.
+    pub handle_visible: bool,
+}
+
+/// Explicit `Interpolation::Constant` hold span projected onto a `DopeSheet` row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleHoldSpan {
+    pub track_id: TrackId,
+    pub row_index: u32,
+    pub row_y_px: f32,
+    pub start_tick: Tick,
+    pub end_tick: Tick,
+    pub x0: f32,
+    pub x1: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VisibleClip {
     pub clip_id: ClipId,
@@ -720,6 +757,8 @@ pub struct VisibleClip {
     pub has_warp: bool,
     /// Normalized unfolded source positions at the visible left and right edges.
     pub source_uv: (f32, f32),
+    pub fade_in: Option<VisibleClipFade>,
+    pub fade_out: Option<VisibleClipFade>,
     pub media_segment_start: usize,
     pub media_segment_len: usize,
     /// `true` when the visible clip contained more than 64 media segments and extra spans were omitted.
@@ -993,9 +1032,9 @@ pub struct TimelineViewSnapshot {
     projected_playhead: TickReal,
     standalone_rows: PaneRows,
     channel_roles: ChannelRoleCache,
-    // Each visible row owns consecutive keys, summaries, densities, clips, media, fades and markers.
-    pub(super) row_sizes: Vec<[usize; 7]>,
-    pub(super) row_offsets: Vec<[usize; 7]>,
+    // Each visible row owns consecutive keys, summaries, densities, clips, media, crossfades, markers, and holds.
+    pub(super) row_sizes: Vec<[usize; 8]>,
+    pub(super) row_offsets: Vec<[usize; 8]>,
     pub(super) segment_spans: Vec<Option<core::num::NonZeroUsize>>,
     pub(super) scratch_graph: super::graph::GraphBuffers,
     pub(super) selected_owners: crate::interaction::SelectionSet,
@@ -1027,6 +1066,7 @@ pub struct TimelineViewSnapshot {
     pub clip_media_segments: Vec<VisibleClipMediaSegment>,
     pub crossfades: Vec<VisibleCrossfade>,
     pub markers: Vec<VisibleMarker>,
+    pub hold_spans: Vec<VisibleHoldSpan>,
     pub y_axis_info: YAxisInfo,
     pub playhead_x_px: f32,
     pub work_range_x_px: Option<(f32, f32)>,
@@ -1041,7 +1081,6 @@ pub struct TimelineViewSnapshot {
     pub ripple_ghosts_px: Vec<VisibleRippleGhost>,
     pub(super) scratch_ticks: Vec<SummaryTick>,
     pub(super) scratch_buckets: Vec<DensityBucket>,
-    pub(super) scratch_key_order: Vec<usize>,
     pub(super) scratch_curve_ranges: Vec<CurveRange>,
     scratch_selected_keys: Vec<(TrackId, KeyId)>,
 }
@@ -1161,6 +1200,7 @@ impl TimelineViewSnapshot {
             clip_media_segments: offsets[4]..offsets[4] + sizes[4],
             crossfades: offsets[5]..offsets[5] + sizes[5],
             markers: offsets[6]..offsets[6] + sizes[6],
+            hold_spans: offsets[7]..offsets[7] + sizes[7],
         })
     }
 
@@ -1197,6 +1237,12 @@ impl TimelineViewSnapshot {
     pub fn row_markers(&self, visible_row_index: usize) -> &[VisibleMarker] {
         self.row_ranges(visible_row_index)
             .and_then(|r| self.markers.get(r.markers))
+            .unwrap_or_default()
+    }
+
+    pub fn row_hold_spans(&self, visible_row_index: usize) -> &[VisibleHoldSpan] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.hold_spans.get(r.hold_spans))
             .unwrap_or_default()
     }
 
@@ -1249,6 +1295,7 @@ impl TimelineViewSnapshot {
         self.clip_media_segments.clear();
         self.crossfades.clear();
         self.markers.clear();
+        self.hold_spans.clear();
         self.y_axis_info.effective_mode = YAxisMode::Raw;
         self.y_axis_info.unit = None;
         self.y_axis_info.min_label = 0.0;
@@ -1267,7 +1314,6 @@ impl TimelineViewSnapshot {
         self.ripple_ghosts_px.clear();
         self.scratch_ticks.clear();
         self.scratch_buckets.clear();
-        self.scratch_key_order.clear();
         self.scratch_curve_ranges.clear();
         self.scratch_selected_keys.clear();
     }
@@ -1523,6 +1569,14 @@ fn update<'c>(
             out.dirty_tracks.extend_from_slice(&out.reflow_tracks);
             out.capture_reflow(doc, session);
             out.dirty_tracks.extend_from_slice(&out.reflow_tracks);
+        }
+        if old.overlay.live_clip_fade != state.overlay.live_clip_fade {
+            if let Some((track, _, _)) = old.overlay.live_clip_fade {
+                out.dirty(doc, track);
+            }
+            if let Some((track, _, _)) = state.overlay.live_clip_fade {
+                out.dirty(doc, track);
+            }
         }
         flags.rows = row_transform;
         let mut cursor = id.publication();
@@ -1929,7 +1983,8 @@ fn render(
             || !snapshot.summary_keys.is_empty()
             || !snapshot.density_spans.is_empty()
             || !snapshot.clips.is_empty()
-            || !snapshot.markers.is_empty();
+            || !snapshot.markers.is_empty()
+            || !snapshot.hold_spans.is_empty();
         snapshot.row_sizes.clear();
         snapshot.row_offsets.clear();
         snapshot.dopesheet_keys.clear();
@@ -1939,6 +1994,7 @@ fn render(
         snapshot.clip_media_segments.clear();
         snapshot.crossfades.clear();
         snapshot.markers.clear();
+        snapshot.hold_spans.clear();
         if sheet || had_sheet_storage {
             storage_rebased = true;
         }
@@ -2385,6 +2441,9 @@ fn resolve_hovered_indices(
         HoverTarget::ClipBody { track_id, clip_id }
         | HoverTarget::ClipEdge {
             track_id, clip_id, ..
+        }
+        | HoverTarget::ClipFadeHandle {
+            track_id, clip_id, ..
         } => {
             if let Some(row) = visible_row_index(input, snapshot, track_id)
                 && let (Some(offsets), Some(sizes)) =
@@ -2429,6 +2488,7 @@ fn resolve_hovered_indices(
                 }
             }
         }
+        HoverTarget::LoopRangeEdge { .. } | HoverTarget::LoopRangeBody => {}
         HoverTarget::Marker {
             track_id,
             marker_id,

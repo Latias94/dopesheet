@@ -33,7 +33,7 @@ use super::curve_gesture::{
 use super::geometry::{
     Geometry, Point, editable, in_pane, rounded_delta, selection_rect, world_drag_x,
 };
-use super::hit::{CageHandle, HitRadii, HitTarget, HitTest};
+use super::hit::{CageHandle, HitRadii, HitTarget, HitTest, LoopEdge};
 use super::input::{
     CursorHint, InputOutcome, LeaseEvent, Modifiers, PlayheadFollowMode, PointerButton,
     RepaintHint, TimelineInput, TimelineKey, WheelGranularity,
@@ -119,7 +119,6 @@ pub struct TimelineSession {
     pub key_map: super::KeyMap,
     snap_overrides: super::snap::SnapOverrides,
     capabilities: Caps,
-    remembered_loop: Option<TickRange>,
     rows: RefCell<PaneRows>,
     selection_order: RefCell<Vec<usize>>,
     grouped: RefCell<super::hit::GroupedKeys>,
@@ -185,6 +184,16 @@ pub(super) enum PendingKind {
         row: Option<TrackId>,
         intent: SelectionIntent,
     },
+    ClipFade {
+        track: TrackId,
+        clip: ClipId,
+        side: crate::nle::FadeSide,
+    },
+    LoopRange {
+        edge: Option<LoopEdge>,
+        begin_range: TickRange,
+        begin_loop_rev: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -202,6 +211,56 @@ pub(super) struct PendingDrag {
 }
 
 #[derive(Debug)]
+pub(super) struct ClipFadeDrag {
+    pub lease: Option<LeaseId>,
+    pub begin_stamp: crate::PublicationStamp,
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub side: crate::nle::FadeSide,
+    pub origin: Point,
+    pub origin_tick: TickReal,
+    pub begin_viewport: Viewport2D,
+    pub begin_clip: crate::model::Clip,
+    pub current_fades: crate::model::ClipFades,
+    pub changed: bool,
+}
+
+impl ClipFadeDrag {
+    pub fn feedback(&self) -> DragFeedbackKind {
+        let env = match self.side {
+            crate::nle::FadeSide::Incoming => self.current_fades.incoming,
+            crate::nle::FadeSide::Outgoing => self.current_fades.outgoing,
+        };
+        DragFeedbackKind::ClipFade {
+            side: self.side,
+            duration: env.map_or(Tick::ZERO, |f| f.duration),
+            curve: env.map_or(crate::FadeCurve::Linear, |f| f.curve),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct LoopRangeDrag {
+    pub edge: Option<LoopEdge>,
+    pub origin: Point,
+    pub origin_tick: TickReal,
+    pub begin_viewport: Viewport2D,
+    pub begin_range: TickRange,
+    pub begin_loop_rev: u64,
+    pub current_range: TickRange,
+    pub changed: bool,
+}
+
+impl LoopRangeDrag {
+    pub fn feedback(&self) -> DragFeedbackKind {
+        DragFeedbackKind::LoopRange {
+            start: self.current_range.start(),
+            end: self.current_range.end(),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum Gesture {
     Pending(PendingDrag),
     Scrub,
@@ -210,6 +269,8 @@ enum Gesture {
     Curve(CurveDrag),
     DuplicateKeys(DuplicateKeysDrag),
     Marker(MarkerDrag),
+    ClipFade(ClipFadeDrag),
+    LoopRange(LoopRangeDrag),
     Breakdown {
         lease: LeaseId,
         changed: bool,
@@ -281,7 +342,6 @@ impl TimelineSession {
             key_map: super::KeyMap::default(),
             snap_overrides: super::snap::SnapOverrides::default(),
             capabilities: Caps::full(),
-            remembered_loop: None,
             rows: RefCell::default(),
             selection_order: RefCell::default(),
             grouped: RefCell::default(),
@@ -419,7 +479,13 @@ impl TimelineSession {
                         .is_some_and(|pane| in_pane(drag.origin.1, pane))
                     && (pointer.1 - drag.origin.1).abs() > (pointer.0 - drag.origin.0).abs())
             }
-            Some(Gesture::Marker(_) | Gesture::Marquee(_) | Gesture::Scrub) => true,
+            Some(
+                Gesture::Marker(_)
+                | Gesture::Marquee(_)
+                | Gesture::Scrub
+                | Gesture::ClipFade(_)
+                | Gesture::LoopRange(_),
+            ) => true,
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { .. }) => true,
             _ => false,
@@ -702,6 +768,45 @@ impl TimelineSession {
         drag.plan_delta(doc, self.key_collision_policy)
     }
 
+    /// Opaque identity of the currently active gesture, or `0` when no gesture is active.
+    pub const fn active_gesture_token(&self) -> u64 {
+        if self.gesture.is_some() {
+            self.gesture_token
+        } else {
+            0
+        }
+    }
+
+    /// Plans the atomic `SetClipFades` delta from an active `ClipFade` gesture after verifying
+    /// exact document publication stamp, track ownership, lock state, and `CLIP_EDIT` capability.
+    pub fn plan_clip_fade_commit(
+        &self,
+        doc: &TimelineDoc,
+    ) -> Result<Option<crate::transaction::EditDelta>> {
+        let Some(Gesture::ClipFade(drag)) = &self.gesture else {
+            return Ok(None);
+        };
+        drag.begin_stamp.validate(doc.publication_stamp())?;
+        if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, drag.track) {
+            return Err(CoreError::EditRejected("clip fade not editable"));
+        }
+        if doc.clip_owner(drag.clip) != Some(drag.track) {
+            return Err(CoreError::InvalidHandle("clip"));
+        }
+        if !drag.changed {
+            return Ok(None);
+        }
+        let mut delta = crate::transaction::EditDelta::new(
+            doc,
+            alloc::vec![crate::transaction::EditOp::SetClipFades {
+                clip: drag.clip,
+                fades: drag.current_fades,
+            }],
+        );
+        delta.dirty_tracks.push(drag.track);
+        Ok(Some(delta))
+    }
+
     /// Zero-allocation query returning real-time drag HUD feedback during active edits.
     pub fn active_drag_feedback(&self) -> Option<ActiveDragFeedback> {
         let anchor = self.last_pointer.unwrap_or((0.0, 0.0));
@@ -709,6 +814,8 @@ impl TimelineSession {
             Gesture::Curve(drag) => drag.feedback(),
             Gesture::DuplicateKeys(drag) => drag.feedback(),
             Gesture::Marker(drag) => drag.feedback(),
+            Gesture::ClipFade(drag) => drag.feedback(),
+            Gesture::LoopRange(drag) => drag.feedback(),
             Gesture::Breakdown { factor, .. } => DragFeedbackKind::Breakdown { factor: *factor },
             #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => drag.feedback(),
@@ -728,6 +835,7 @@ impl Gesture {
         match self {
             Self::Curve(drag) => Some(drag.lease),
             Self::Marker(drag) => Some(drag.lease),
+            Self::ClipFade(drag) => drag.lease,
             #[cfg(feature = "nle")]
             Self::Clip { drag, .. } => drag.lease,
             Self::Breakdown { lease, .. } => Some(*lease),
@@ -739,7 +847,9 @@ impl Gesture {
         match self {
             Self::Pending(pending) => match &pending.kind {
                 PendingKind::Marquee { .. } => CursorHint::Crosshair,
-                PendingKind::Marker { edge: Some(_), .. } => CursorHint::ResizeEw,
+                PendingKind::Marker { edge: Some(_), .. }
+                | PendingKind::ClipFade { .. }
+                | PendingKind::LoopRange { edge: Some(_), .. } => CursorHint::ResizeEw,
                 #[cfg(feature = "nle")]
                 PendingKind::Clip { cursor, .. } => *cursor,
                 PendingKind::Curve {
@@ -748,7 +858,8 @@ impl Gesture {
                 } => cage_cursor(*handle),
                 PendingKind::Curve { .. }
                 | PendingKind::DuplicateKeys { .. }
-                | PendingKind::Marker { edge: None, .. } => CursorHint::Grabbing,
+                | PendingKind::Marker { edge: None, .. }
+                | PendingKind::LoopRange { edge: None, .. } => CursorHint::Grabbing,
             },
             Self::Marquee(_) => CursorHint::Crosshair,
             Self::Curve(drag) => match drag.action {
@@ -765,6 +876,14 @@ impl Gesture {
                     CursorHint::Grabbing
                 }
             }
+            Self::ClipFade(_) => CursorHint::ResizeEw,
+            Self::LoopRange(drag) => {
+                if drag.edge.is_some() {
+                    CursorHint::ResizeEw
+                } else {
+                    CursorHint::Grabbing
+                }
+            }
             Self::Pan => CursorHint::AllScroll,
             Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
         }
@@ -774,9 +893,13 @@ impl Gesture {
 fn hint(target: HitTarget) -> CursorHint {
     match target {
         HitTarget::Key { keys, .. } if keys.primary == EPHEMERAL_KEY => CursorHint::Default,
-        HitTarget::ClipEdge { .. } | HitTarget::MarkerEdge { .. } => CursorHint::ResizeEw,
+        HitTarget::ClipEdge { .. }
+        | HitTarget::ClipFadeHandle { .. }
+        | HitTarget::MarkerEdge { .. }
+        | HitTarget::LoopRangeEdge { .. } => CursorHint::ResizeEw,
         HitTarget::RetimeCageHandle(handle) => cage_cursor(handle),
         HitTarget::Playhead
+        | HitTarget::LoopRangeBody
         | HitTarget::Key { .. }
         | HitTarget::SummaryKey { .. }
         | HitTarget::TangentHandle { .. }

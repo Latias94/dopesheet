@@ -121,6 +121,22 @@ impl Default for RowLayoutConfig {
 }
 
 impl RowLayoutConfig {
+    /// Vertical extent (`[0.0, loop_bar_height_px)`) at the top of the ruler reserved
+    /// for interactive loop range drag handles and body, keeping the lower two-thirds of
+    /// the ruler unobstructed for playhead scrubbing.
+    #[inline]
+    pub fn loop_bar_height_px(self) -> f32 {
+        if !self.ruler_height_px.is_finite() || self.ruler_height_px <= 0.0 {
+            0.0
+        } else {
+            (self.ruler_height_px / 3.0)
+                .clamp(4.0, 9.0)
+                .min(self.ruler_height_px * 0.5)
+        }
+    }
+}
+
+impl RowLayoutConfig {
     pub fn height_for_kind(&self, kind: super::VisibleTrackKind) -> f32 {
         use super::VisibleTrackKind as Kind;
         let RowHeightPolicy::ByKind(h) = self.height_policy else {
@@ -869,6 +885,8 @@ pub struct ViewOverlayInput<'a> {
     pub live_reflow_clip_data: &'a [Clip],
     /// Live-reflowed marker ranges for `RipplePreviewMode::LiveReflow`.
     pub live_reflow_markers: &'a [(MarkerId, TickRange)],
+    /// Local clip-fade preview override used when the `nle` clip preview lease is unavailable.
+    pub live_clip_fade: Option<(TrackId, ClipId, crate::model::ClipFades)>,
     /// Locked vertical extremum `(min_v, max_v)` captured during an active Graph Editor handle drag.
     pub extremum_lock: Option<(f64, f64)>,
     /// Per-track locked vertical extrema `(track_id, min_v, max_v)` sorted by `track_id` for

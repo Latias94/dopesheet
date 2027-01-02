@@ -45,11 +45,12 @@ impl TimelineSession {
         };
         match input {
             TimelineInput::WindowBlur => {
-                if outcome.lease_event.is_none() {
+                if !self.awaiting_commit && outcome.lease_event.is_none() {
                     outcome.lease_event = self.cancel_if_active(doc)?;
                 }
-                outcome.consumed = was_active;
-                outcome.needs_redraw |= was_active
+                let active_cancelled = was_active && !self.awaiting_commit;
+                outcome.consumed = active_cancelled;
+                outcome.needs_redraw |= active_cancelled
                     || self.hovered.is_some()
                     || self.hover_time.is_some()
                     || self.cursor != super::CursorHint::Default;

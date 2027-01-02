@@ -19,7 +19,9 @@ pub mod soft_select;
 pub mod visibility;
 
 pub use crate::view::ViewRevisions;
-pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, MarkerEdge};
+pub use hit::{
+    CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, LoopEdge, MarkerEdge,
+};
 pub use input::{
     ActiveDragFeedback, ArrowStepMode, CaptureEffect, ClipboardCommand, CursorHint,
     DragFeedbackKind, DragModifier, EdgeAutoPanConfig, EditCapabilities, EditPolicy, EditToolMode,

@@ -76,8 +76,8 @@ impl TimelineSession {
             hover_time: self.hover_time,
             playhead: self.playback.playhead(),
             work_range: self.work_range,
-            loop_range: self.playback.loop_mode().range(),
-            loop_selection: self.loop_selection(),
+            loop_range: self.effective_loop_range(),
+            loop_selection: self.effective_loop_selection(),
             loop_enabled: self.loop_enabled(),
             snap_guides: self.guide.as_slice(),
             value_snap_guide: self.value_guide,
@@ -88,6 +88,12 @@ impl TimelineSession {
             live_reflow_clips,
             live_reflow_clip_data,
             live_reflow_markers,
+            live_clip_fade: match &self.gesture {
+                Some(Gesture::ClipFade(drag)) if drag.lease.is_none() => {
+                    Some((drag.track, drag.clip, drag.current_fades))
+                }
+                _ => None,
+            },
             extremum_lock,
             track_extremum_locks,
         }

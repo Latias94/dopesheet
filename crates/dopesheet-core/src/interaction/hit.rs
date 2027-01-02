@@ -84,6 +84,12 @@ pub enum MarkerEdge {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoopEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CageHandle {
     Left,
     Right,
@@ -127,6 +133,11 @@ pub enum HitTarget {
         group_track: TrackId,
         tick: Tick,
     },
+    ClipFadeHandle {
+        track: TrackId,
+        clip: ClipId,
+        side: crate::nle::FadeSide,
+    },
     ClipEdge {
         track: TrackId,
         clip: ClipId,
@@ -136,6 +147,10 @@ pub enum HitTarget {
         track: TrackId,
         clip: ClipId,
     },
+    LoopRangeEdge {
+        edge: LoopEdge,
+    },
+    LoopRangeBody,
     MarkerEdge {
         track: TrackId,
         marker: MarkerId,
@@ -221,6 +236,11 @@ impl<'a> HitTest<'a> {
         {
             return HitTarget::Empty;
         }
+        if y < self.viewport.layout.loop_bar_height_px()
+            && let Some(loop_hit) = self.ruler_loop_hit(pointer_px)
+        {
+            return loop_hit;
+        }
         let playhead_x = self.viewport.tick_to_x_f64(self.overlay.playhead);
         if (self.playhead_hit_mode == super::PlayheadHitMode::GlobalPriority
             || y < self.viewport.layout.ruler_height_px)
@@ -251,9 +271,53 @@ impl<'a> HitTest<'a> {
             return self.row_hit(pointer_px, pane);
         }
         if y < self.viewport.layout.ruler_height_px {
+            if let Some(loop_hit) = self.ruler_loop_hit(pointer_px) {
+                return loop_hit;
+            }
             HitTarget::Ruler
         } else {
             HitTarget::Empty
+        }
+    }
+
+    fn ruler_loop_hit(&self, (x, y): Point) -> Option<HitTarget> {
+        let range = self
+            .overlay
+            .loop_selection
+            .or(self.overlay.loop_range)
+            .filter(|r| !r.is_empty())?;
+        let loop_h = self.viewport.layout.loop_bar_height_px();
+        // Loop range handles and body occupy the top ribbon of the ruler so the lower
+        // two-thirds remain an unobstructed playhead scrub lane.
+        if loop_h <= 0.0 || y >= loop_h {
+            return None;
+        }
+        let x = f64::from(x);
+        let left = self.viewport.tick_to_x_f64(range.start().into());
+        let right = self.viewport.tick_to_x_f64(range.end().into());
+        let width = (right - left).max(0.0);
+        let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
+        let start_dist = (left - x).abs();
+        let end_dist = (right - x).abs();
+        let hit_start = within(start_dist, effective_edge as f32);
+        let hit_end = within(end_dist, effective_edge as f32);
+        match (hit_start, hit_end) {
+            (true, true) => Some(HitTarget::LoopRangeEdge {
+                edge: if start_dist <= end_dist {
+                    LoopEdge::Start
+                } else {
+                    LoopEdge::End
+                },
+            }),
+            (true, false) => Some(HitTarget::LoopRangeEdge {
+                edge: LoopEdge::Start,
+            }),
+            (false, true) => Some(HitTarget::LoopRangeEdge {
+                edge: LoopEdge::End,
+            }),
+            (false, false) => (left..=right)
+                .contains(&x)
+                .then_some(HitTarget::LoopRangeBody),
         }
     }
 
@@ -380,7 +444,7 @@ impl<'a> HitTest<'a> {
                 .doc
                 .resolve_clip_track(track, self.view)
                 .ok()
-                .and_then(|clips| self.clip_hit(track, clips, x)),
+                .and_then(|clips| self.clip_hit(track, clips, x, y, top, bottom)),
             TrackKind::Marker(_) => self
                 .doc
                 .resolve_marker_track(track, self.view)
@@ -414,8 +478,11 @@ impl<'a> HitTest<'a> {
         track: TrackId,
         clips: &crate::model::ClipTrack,
         x: f64,
+        y: f64,
+        top: f64,
+        bottom: f64,
     ) -> Option<HitTarget> {
-        let radius = f64::from(self.radii.clip_edge_px.max(0.0));
+        let radius = f64::from(self.radii.clip_edge_px.max(self.radii.handle_px).max(0.0));
         let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
         let reflow = self.overlay.live_reflow_clips;
         let moved = reflow.iter().any(|placement| placement.track_id == track);
@@ -425,15 +492,105 @@ impl<'a> HitTest<'a> {
             clips.max_end().partition_point(|&end| end < min)
         };
         let geometry = self.geometry();
+        let row_h = (bottom - top).max(0.0);
+        let fade_zone_max_y = top + (row_h * 0.35).min(10.0);
+        let handle_y = top + (row_h * 0.18).min(5.0);
+        let in_fade_zone = y >= top && y <= fade_zone_max_y;
+        let mut best_fade: Option<(f64, bool, f64, f64, HitTarget)> = None;
         let mut best_edge: Option<(f64, bool, f64, f64, HitTarget)> = None;
         let mut body = None;
         // Track the containing clip's span if the pointer lies in its protected central 50%.
         let mut protected_body: Option<(f64, f64, HitTarget)> = None;
-        let mut consider = |clip, range: TickRange| {
+        let mut consider = |clip, range: TickRange, fades: Option<crate::model::ClipFades>| {
             let (left, right) = (geometry.x(range.start()), geometry.x(range.end()));
             let width = (right - left).max(0.0);
             let effective_edge = f64::from(self.radii.clip_edge_px).min(width * 0.25);
             let contains = (left..right).contains(&x);
+            if in_fade_zone
+                && width >= 24.0
+                && let Some(fades) = fades
+            {
+                let interior = contains && x > left + effective_edge && x < right - effective_edge;
+                let tab_inset = (effective_edge + 4.0).min(width * 0.25);
+                for (side, env) in [
+                    (crate::nle::FadeSide::Incoming, fades.incoming),
+                    (crate::nle::FadeSide::Outgoing, fades.outgoing),
+                ] {
+                    let incoming = side == crate::nle::FadeSide::Incoming;
+                    let active_handle = env.and_then(|fade| {
+                        let (_, _, handle_abs) =
+                            crate::view::summary::visible_clip_fade_bounds(range, fade, incoming)?;
+                        let clip_start = i128::from(range.start().0);
+                        let clip_end = i128::from(range.end().0);
+                        (handle_abs >= clip_start && handle_abs <= clip_end)
+                            .then(|| i64::try_from(handle_abs).ok().map(Tick))
+                            .flatten()
+                            .map(|t| geometry.x(t))
+                    });
+                    let (handle_x, is_active) = if let Some(hx) = active_handle {
+                        (Some(hx), true)
+                    } else if env
+                        .and_then(|fade| {
+                            crate::view::summary::visible_clip_fade_bounds(range, fade, incoming)
+                        })
+                        .is_none()
+                    {
+                        // Uncreated (or completely off-clip) fade corner tab sits strictly inside
+                        // the trim-edge interior so ClipEdge::Start and ClipEdge::End stay symmetric.
+                        (
+                            interior.then_some(if incoming {
+                                left + tab_inset
+                            } else {
+                                right - tab_inset
+                            }),
+                            false,
+                        )
+                    } else {
+                        // Visible envelope whose handle lies outside the clip bounds: no draggable handle.
+                        (None, false)
+                    };
+                    if let Some(hx) = handle_x {
+                        let hit_r = if is_active {
+                            self.radii.handle_px
+                        } else {
+                            self.radii.handle_px.min(5.0)
+                        };
+                        let dist = libm::hypot(hx - x, handle_y - y);
+                        if within(dist, hit_r) {
+                            let target = HitTarget::ClipFadeHandle { track, clip, side };
+                            let replace = match best_fade {
+                                None => true,
+                                Some((best_dist, best_active, _, _, best_target)) => {
+                                    match dist.total_cmp(&best_dist) {
+                                        core::cmp::Ordering::Less => true,
+                                        core::cmp::Ordering::Greater => false,
+                                        core::cmp::Ordering::Equal => {
+                                            if is_active != best_active {
+                                                is_active
+                                            } else if matches!(
+                                                best_target,
+                                                HitTarget::ClipFadeHandle {
+                                                    clip: prev_clip,
+                                                    side: crate::nle::FadeSide::Incoming,
+                                                    ..
+                                                } if prev_clip == clip && !incoming
+                                            ) {
+                                                // Deterministic split when incoming/outgoing handles coincide.
+                                                x >= hx
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            if replace {
+                                best_fade = Some((dist, is_active, left, right, target));
+                            }
+                        }
+                    }
+                }
+            }
             if contains {
                 let candidate = HitTarget::ClipBody { track, clip };
                 body = Some(candidate);
@@ -465,16 +622,21 @@ impl<'a> HitTest<'a> {
             let placement = reflow
                 .iter()
                 .find(|placement| placement.track_id == track && placement.clip_id == clip);
-            let range = placement.map(|placement| placement.range).or_else(|| {
-                self.doc
-                    .resolve_clip(clip, self.view)
-                    .and_then(|data| data.range().ok())
-            });
+            let resolved = self.doc.resolve_clip(clip, self.view);
+            let range = placement
+                .map(|placement| placement.range)
+                .or_else(|| resolved.and_then(|data| data.range().ok()));
             let Some(range) = range else { continue };
             if !moved && range.start() > max {
                 break;
             }
-            consider(clip, range);
+            let fades = self
+                .overlay
+                .live_clip_fade
+                .filter(|&(t, c, _)| t == track && c == clip)
+                .map(|(_, _, f)| f)
+                .or_else(|| resolved.map(|c| c.fades));
+            consider(clip, range, fades);
         }
         if moved {
             for placement in reflow.iter().filter(|placement| {
@@ -484,15 +646,24 @@ impl<'a> HitTest<'a> {
                         .resolve_clip(placement.clip_id, self.view)
                         .is_none()
             }) {
-                if self
+                if let Some(clip) = self
                     .overlay
                     .live_reflow_clip_data
                     .iter()
-                    .any(|clip| clip.id == placement.clip_id)
+                    .find(|clip| clip.id == placement.clip_id)
                 {
-                    consider(placement.clip_id, placement.range);
+                    consider(placement.clip_id, placement.range, Some(clip.fades));
                 }
             }
+        }
+        if let Some((_, _, f_left, f_right, fade_target)) = best_fade {
+            if let Some((b_left, b_right, b_target)) = protected_body {
+                let overlaps = f_left < b_right && b_left < f_right;
+                if !overlaps {
+                    return Some(b_target);
+                }
+            }
+            return Some(fade_target);
         }
         // Protected central 50% only suppresses overhanging edges from non-overlapping neighbors,
         // never edges belonging to the clip itself or a crossfading overlapping clip.

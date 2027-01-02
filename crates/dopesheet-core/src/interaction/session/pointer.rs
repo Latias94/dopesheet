@@ -22,16 +22,21 @@ impl TimelineSession {
             self.last_modifiers = modifiers;
             return Ok(());
         }
-        let prior = self.last_pointer.replace(pointer);
-        self.last_modifiers = modifiers;
+        let prior = self.last_pointer;
         if matches!(self.gesture, Some(Gesture::Pending(_)))
             && !self.move_pending(doc, pointer, outcome)?
         {
+            self.last_pointer = Some(pointer);
+            self.last_modifiers = modifiers;
             return Ok(());
         }
         self.try_refresh_rows(doc)?;
         match self.gesture {
-            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => return Ok(()),
+            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => {
+                self.last_pointer = Some(pointer);
+                self.last_modifiers = modifiers;
+                return Ok(());
+            }
             Some(Gesture::Pan) => {
                 if let Some(prior) = prior {
                     self.viewport_animator.interrupt();
@@ -41,6 +46,8 @@ impl TimelineSession {
                 }
             }
             None => {
+                self.last_pointer = Some(pointer);
+                self.last_modifiers = modifiers;
                 self.update_hover(doc, pointer, outcome);
                 return Ok(());
             }
@@ -57,6 +64,8 @@ impl TimelineSession {
                 self.apply_drag_sample(doc, pointer, modifiers, drag_dir, outcome)?;
             }
         }
+        self.last_pointer = Some(pointer);
+        self.last_modifiers = modifiers;
         outcome.consumed = true;
         outcome.needs_redraw = true;
         outcome.cursor = self
@@ -93,6 +102,12 @@ impl TimelineSession {
             Some(Gesture::Marker(_)) => {
                 self.move_marker(doc, pointer, modifiers, profile, config, outcome)?;
             }
+            Some(Gesture::ClipFade(_)) => {
+                self.move_clip_fade(doc, pointer, modifiers, profile, config, outcome)?;
+            }
+            Some(Gesture::LoopRange(_)) => {
+                self.move_loop_range(doc, pointer, modifiers, profile, config)?;
+            }
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { .. }) => {
                 self.move_clip(doc, pointer, modifiers, profile, config, outcome)?;
@@ -112,6 +127,15 @@ impl TimelineSession {
                 })
             }
             PendingKind::Marker { marker, .. } => doc.marker(*marker).is_some(),
+            PendingKind::ClipFade { clip, .. } => doc.clip(*clip).is_some(),
+            PendingKind::LoopRange {
+                begin_range,
+                begin_loop_rev,
+                ..
+            } => {
+                self.loop_selection() == Some(*begin_range)
+                    && self.playback.revisions().loop_range == *begin_loop_rev
+            }
             #[cfg(feature = "nle")]
             PendingKind::Clip { clip, .. } => doc.clip(*clip).is_some(),
             PendingKind::Marquee { .. } => true,
@@ -273,6 +297,34 @@ impl TimelineSession {
                         begin_viewport.scroll_y_px,
                         row,
                         intent,
+                    );
+                }
+                PendingKind::ClipFade { track, clip, side } => {
+                    match self.activate_clip_fade_drag(
+                        doc,
+                        track,
+                        clip,
+                        side,
+                        origin,
+                        origin_tick,
+                        begin_viewport,
+                    ) {
+                        Ok(lease) => outcome.lease_event = lease.map(LeaseEvent::Begun),
+                        Err(error) => return fail(self, error.into()),
+                    }
+                }
+                PendingKind::LoopRange {
+                    edge,
+                    begin_range,
+                    begin_loop_rev,
+                } => {
+                    self.activate_loop_range_drag(
+                        edge,
+                        begin_range,
+                        begin_loop_rev,
+                        origin,
+                        origin_tick,
+                        begin_viewport,
                     );
                 }
             }
@@ -457,6 +509,277 @@ impl TimelineSession {
         Ok(())
     }
 
+    #[inline(never)]
+    fn move_clip_fade(
+        &mut self,
+        doc: &mut TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+        outcome: &mut InputOutcome,
+    ) -> Result<()> {
+        let Some(Gesture::ClipFade(drag)) = &mut self.gesture else {
+            unreachable!("dispatched clip fade gesture")
+        };
+        let drag_x = world_drag_x(
+            &drag.begin_viewport,
+            &self.viewport,
+            drag.origin.0,
+            drag.origin_tick,
+            pointer.0,
+            profile.drag_scale(modifiers),
+        )?;
+        let clip_range = drag.begin_clip.range()?;
+        let clip_start = i128::from(drag.begin_clip.start.0);
+        let clip_dur = i128::from(drag.begin_clip.duration.0);
+        let incoming = drag.side == crate::nle::FadeSide::Incoming;
+        // Treat completely off-clip envelopes (non-intersecting with [clip_start, clip_end)) as absent.
+        let orig_visible = match drag.side {
+            crate::nle::FadeSide::Incoming => drag.begin_clip.fades.incoming.filter(|&f| {
+                crate::view::summary::visible_clip_fade_bounds(clip_range, f, true).is_some()
+            }),
+            crate::nle::FadeSide::Outgoing => drag.begin_clip.fades.outgoing.filter(|&f| {
+                crate::view::summary::visible_clip_fade_bounds(clip_range, f, false).is_some()
+            }),
+        };
+        let (begin_handle_local, min_local, max_local): (i128, i128, i128) = if incoming {
+            let start_local = orig_visible.map_or(0_i128, |f| i128::from(f.start.0));
+            let begin = orig_visible.map_or(0_i128, |f| start_local + i128::from(f.duration.0));
+            let min_l = start_local.max(0);
+            let max_l = (start_local + i128::from(i64::MAX)).min(clip_dur);
+            (begin.clamp(min_l, max_l), min_l, max_l)
+        } else {
+            let orig_end = orig_visible.map_or(clip_dur, |f| {
+                i128::from(f.start.0) + i128::from(f.duration.0)
+            });
+            let begin = orig_visible.map_or(clip_dur, |f| i128::from(f.start.0));
+            let min_l = (orig_end - i128::from(i64::MAX)).max(0);
+            let max_l = orig_end.min(clip_dur);
+            (begin.clamp(min_l, max_l), min_l, max_l)
+        };
+        let anchor_tick = crate::Tick(
+            (clip_start + begin_handle_local).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                as i64,
+        );
+        let anchor = TickReal::from_tick(anchor_tick);
+        let candidate = drag_x.shift(anchor);
+        let (delta, snapped) = if drag_x.is_zero() {
+            self.snap.release_time();
+            self.guide = None;
+            (0_i128, false)
+        } else {
+            let result = self.snap.snap_time_with_policy_and_filter(
+                &config,
+                candidate,
+                SnapContext {
+                    doc,
+                    viewport: &self.viewport,
+                    read_view: ReadView::Committed,
+                    playhead: self.playback.playhead(),
+                    exclusions: SnapExclusions::default(),
+                },
+                &profile.policy(&config, &self.snap_overrides),
+                SnapScope {
+                    tracks: profile.snap_scope.into(),
+                    ..Default::default()
+                },
+                Some(&self.rows.borrow().query(&self.viewport, false)),
+                |target| {
+                    let local = i128::from(target.tick.0) - clip_start;
+                    local >= min_local && local <= max_local
+                },
+            );
+            self.guide = result.guide;
+            if result.guide.is_some() {
+                (result.tick.diff_i128(anchor_tick), true)
+            } else {
+                (rounded_delta(candidate, anchor), false)
+            }
+        };
+        let unclamped = begin_handle_local + delta;
+        let new_handle_local = unclamped.clamp(min_local, max_local);
+        if snapped && new_handle_local != unclamped {
+            self.snap.release_time();
+            self.guide = None;
+        }
+        let mut next_clip = drag.begin_clip.clone();
+        if incoming {
+            if new_handle_local <= min_local {
+                next_clip.set_fade_duration(true, crate::Tick::ZERO)?;
+            } else if let Some(orig) = orig_visible {
+                let start_local = i128::from(orig.start.0);
+                let dur_tick = crate::Tick(
+                    i64::try_from((new_handle_local - start_local).max(1))
+                        .map_err(|_| crate::CoreError::ArithmeticOverflow)?,
+                );
+                // Reuses Clip::set_fade_duration so pre-trimmed start < 0 phase & curve are preserved.
+                next_clip.set_fade_duration(true, dur_tick)?;
+            } else {
+                let dur_tick = crate::Tick(
+                    i64::try_from(new_handle_local.max(1))
+                        .map_err(|_| crate::CoreError::ArithmeticOverflow)?,
+                );
+                next_clip.fades.incoming = None;
+                next_clip.set_fade_duration(true, dur_tick)?;
+            }
+        } else if new_handle_local >= max_local {
+            next_clip.set_fade_duration(false, crate::Tick::ZERO)?;
+        } else if let Some(orig) = orig_visible {
+            let orig_end = i128::from(orig.start.0) + i128::from(orig.duration.0);
+            let new_start = crate::Tick(
+                i64::try_from(new_handle_local)
+                    .map_err(|_| crate::CoreError::ArithmeticOverflow)?,
+            );
+            let new_dur = crate::Tick(
+                i64::try_from((orig_end - new_handle_local).max(1))
+                    .map_err(|_| crate::CoreError::ArithmeticOverflow)?,
+            );
+            let fade = crate::FadeEnvelope {
+                start: new_start,
+                duration: new_dur,
+                curve: orig.curve,
+            };
+            fade.validate()?;
+            next_clip.fades.outgoing = Some(fade);
+        } else {
+            let dur_tick = crate::Tick(
+                i64::try_from((clip_dur - new_handle_local).max(1))
+                    .map_err(|_| crate::CoreError::ArithmeticOverflow)?,
+            );
+            next_clip.fades.outgoing = None;
+            next_clip.set_fade_duration(false, dur_tick)?;
+        }
+        // Optional 2D vertical drag adjusts exponential curve tension once past 6px deadzone.
+        let dy = f64::from(drag.origin.1 - pointer.1);
+        if dy.abs() >= 6.0 {
+            let slot = if incoming {
+                &mut next_clip.fades.incoming
+            } else {
+                &mut next_clip.fades.outgoing
+            };
+            if let Some(fade) = slot {
+                let exponent = libm::exp((dy / 40.0).clamp(-1.8, 1.8));
+                fade.curve = crate::FadeCurve::Exponential { exponent };
+            }
+        }
+        let next_fades = next_clip.fades;
+        if next_fades != drag.current_fades {
+            #[cfg(feature = "nle")]
+            if let Some(lease) = drag.lease {
+                let track = drag.track;
+                doc.update_clip_preview_lease(lease, &[(track, next_clip)], &[])?;
+                outcome.lease_event = Some(LeaseEvent::Updated(lease));
+            }
+            #[cfg(not(feature = "nle"))]
+            let _ = (&doc, &outcome);
+            drag.current_fades = next_fades;
+            drag.changed = drag.current_fades != drag.begin_clip.fades;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn move_loop_range(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+        profile: InteractionProfile,
+        config: SnapConfig,
+    ) -> Result<()> {
+        let Some(Gesture::LoopRange(drag)) = &mut self.gesture else {
+            unreachable!("dispatched loop range gesture")
+        };
+        if self.playback.revisions().loop_range != drag.begin_loop_rev {
+            self.gesture = None;
+            self.clear_drag_overlays();
+            self.pending_capture_release = Some(super::PointerButton::Primary);
+            return Ok(());
+        }
+        let drag_x = world_drag_x(
+            &drag.begin_viewport,
+            &self.viewport,
+            drag.origin.0,
+            drag.origin_tick,
+            pointer.0,
+            profile.drag_scale(modifiers),
+        )?;
+        let orig_start = i128::from(drag.begin_range.start().0);
+        let orig_end = i128::from(drag.begin_range.end().0);
+        let orig_dur = i128::from(drag.begin_range.duration().0);
+        let (anchor_tick, min_target, max_target) = match drag.edge {
+            None => (
+                drag.begin_range.start(),
+                i128::from(i64::MIN),
+                i128::from(i64::MAX) - orig_dur,
+            ),
+            Some(super::LoopEdge::Start) => (
+                drag.begin_range.start(),
+                (orig_end - i128::from(i64::MAX)).max(i128::from(i64::MIN)),
+                orig_end - 1,
+            ),
+            Some(super::LoopEdge::End) => (
+                drag.begin_range.end(),
+                orig_start + 1,
+                (orig_start + i128::from(i64::MAX)).min(i128::from(i64::MAX)),
+            ),
+        };
+        let anchor = TickReal::from_tick(anchor_tick);
+        let candidate = drag_x.shift(anchor);
+        let (delta, snapped) = if drag_x.is_zero() {
+            self.snap.release_time();
+            self.guide = None;
+            (0_i128, false)
+        } else {
+            let result = self.snap.snap_time_with_policy_and_filter(
+                &config,
+                candidate,
+                SnapContext {
+                    doc,
+                    viewport: &self.viewport,
+                    read_view: ReadView::Committed,
+                    playhead: self.playback.playhead(),
+                    exclusions: SnapExclusions::default(),
+                },
+                &profile.policy(&config, &self.snap_overrides),
+                SnapScope {
+                    tracks: profile.snap_scope.into(),
+                    ..Default::default()
+                },
+                Some(&self.rows.borrow().query(&self.viewport, false)),
+                |target| {
+                    let t = i128::from(target.tick.0);
+                    t >= min_target && t <= max_target
+                },
+            );
+            self.guide = result.guide;
+            if result.guide.is_some() {
+                (result.tick.diff_i128(anchor_tick), true)
+            } else {
+                (rounded_delta(candidate, anchor), false)
+            }
+        };
+        let raw_target = i128::from(anchor_tick.0) + delta;
+        let clamped_target = raw_target.clamp(min_target, max_target);
+        if snapped && clamped_target != raw_target {
+            self.snap.release_time();
+            self.guide = None;
+        }
+        let (new_start, new_end) = match drag.edge {
+            None => (clamped_target, clamped_target + orig_dur),
+            Some(super::LoopEdge::Start) => (clamped_target, orig_end),
+            Some(super::LoopEdge::End) => (orig_start, clamped_target),
+        };
+        if let (Ok(s), Ok(d)) = (i64::try_from(new_start), i64::try_from(new_end - new_start))
+            && let Ok(next_range) = crate::TickRange::try_new(crate::Tick(s), crate::Tick(d))
+        {
+            drag.current_range = next_range;
+            drag.changed = next_range != drag.begin_range;
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "nle")]
     #[inline(never)]
     fn move_clip(
@@ -598,6 +921,19 @@ impl TimelineSession {
                     HandleSide::Out => TangentSide::Outgoing,
                 },
             }),
+            HitTarget::ClipFadeHandle {
+                track: track_id,
+                clip: clip_id,
+                side,
+            } => Some(Hover::ClipFadeHandle {
+                track_id,
+                clip_id,
+                side,
+            }),
+            HitTarget::LoopRangeEdge { edge } => Some(Hover::LoopRangeEdge {
+                is_end: edge == super::LoopEdge::End,
+            }),
+            HitTarget::LoopRangeBody => Some(Hover::LoopRangeBody),
             HitTarget::ClipEdge {
                 track: track_id,
                 clip: clip_id,
@@ -716,6 +1052,69 @@ impl TimelineSession {
                     label,
                     required_capabilities: super::Caps::CLIP_EDIT,
                 });
+            }
+            Gesture::ClipFade(drag) => {
+                let lease = drag.lease;
+                let planned = (|| -> Result<Option<crate::transaction::EditDelta>> {
+                    drag.begin_stamp.validate(doc.publication_stamp())?;
+                    if !self.capabilities.contains(super::Caps::CLIP_EDIT)
+                        || !super::editable(doc, drag.track)
+                    {
+                        return Err(crate::CoreError::EditRejected("clip fade not editable"));
+                    }
+                    if doc.clip_owner(drag.clip) != Some(drag.track) {
+                        return Err(crate::CoreError::InvalidHandle("clip"));
+                    }
+                    if !drag.changed {
+                        return Ok(None);
+                    }
+                    let mut delta = crate::transaction::EditDelta::new(
+                        doc,
+                        alloc::vec![crate::transaction::EditOp::SetClipFades {
+                            clip: drag.clip,
+                            fades: drag.current_fades,
+                        }],
+                    );
+                    delta.dirty_tracks.push(drag.track);
+                    Ok(Some(delta))
+                })();
+                if let Some(lease) = lease {
+                    doc.cancel_lease(lease)?;
+                }
+                let delta = match planned {
+                    Ok(delta) => delta,
+                    Err(err) => {
+                        if let Some(button) = capture {
+                            self.pending_capture_release = Some(button);
+                        }
+                        self.hovered = None;
+                        self.cursor = CursorHint::Default;
+                        return Err(err.into());
+                    }
+                };
+                if let Some(lease) = lease {
+                    outcome.lease_event = Some(if delta.is_some() {
+                        LeaseEvent::ProposedCommit(lease)
+                    } else {
+                        LeaseEvent::Cancelled(lease)
+                    });
+                }
+                if let Some(delta) = delta {
+                    outcome.pending_action = Some(PendingAction::Timeline {
+                        plan: super::command::timeline_plan(delta),
+                        kind: CommitKind::Edited,
+                        label: "Edit clip fade",
+                        required_capabilities: super::Caps::CLIP_EDIT,
+                    });
+                }
+            }
+            Gesture::LoopRange(drag) => {
+                if drag.changed
+                    && self.capabilities.contains(super::Caps::TRANSPORT)
+                    && self.playback.revisions().loop_range == drag.begin_loop_rev
+                {
+                    self.playback.set_loop_selection(Some(drag.current_range));
+                }
             }
             Gesture::DuplicateKeys(drag) => {
                 let delta = match drag.finish(doc, self.key_collision_policy) {

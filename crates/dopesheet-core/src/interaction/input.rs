@@ -248,6 +248,15 @@ pub enum DragFeedbackKind {
         clamped_min: bool,
         clamped_max: bool,
     },
+    ClipFade {
+        side: crate::nle::FadeSide,
+        duration: Tick,
+        curve: crate::model::FadeCurve,
+    },
+    LoopRange {
+        start: Tick,
+        end: Tick,
+    },
 }
 
 /// Transition requested of the host's pointer capture for this event.
@@ -489,6 +498,8 @@ pub enum GestureKind {
     Trim,
     Roll,
     Ripple,
+    ClipFade,
+    LoopRange,
 }
 
 /// Active direct-manipulation tool mode for timeline editing.

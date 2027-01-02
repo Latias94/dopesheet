@@ -36,8 +36,17 @@ impl TimelineSession {
                             })
                     )
                 ) && !capabilities.contains(Caps::SELECTION))
-                || (matches!(self.gesture, Some(Gesture::Scrub))
-                    && !capabilities.contains(Caps::TRANSPORT)))
+                || (matches!(
+                    self.gesture,
+                    Some(
+                        Gesture::Scrub
+                            | Gesture::LoopRange(_)
+                            | Gesture::Pending(super::PendingDrag {
+                                kind: PendingKind::LoopRange { .. },
+                                ..
+                            })
+                    )
+                ) && !capabilities.contains(Caps::TRANSPORT)))
         {
             result = self.cancel_gesture(doc)?;
         }
@@ -46,29 +55,33 @@ impl TimelineSession {
     }
 
     pub fn loop_selection(&self) -> Option<TickRange> {
-        self.loop_range().or(self.remembered_loop)
+        self.playback.loop_selection()
+    }
+    pub(super) fn effective_loop_selection(&self) -> Option<TickRange> {
+        match &self.gesture {
+            Some(Gesture::LoopRange(drag)) => Some(drag.current_range),
+            _ => self.playback.loop_selection(),
+        }
+    }
+    pub(super) fn effective_loop_range(&self) -> Option<TickRange> {
+        self.effective_loop_selection()
+            .filter(|_| self.loop_enabled())
     }
     pub fn loop_enabled(&self) -> bool {
-        self.loop_range().is_some()
+        self.playback.loop_enabled()
     }
     pub fn loop_range(&self) -> Option<TickRange> {
-        self.playback.loop_mode().range()
+        self.playback.loop_range()
     }
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
-        self.remembered_loop = range.or_else(|| self.loop_selection());
         self.playback.set_loop_range(range);
     }
     /// Edit the remembered range independently of playback looping.
     pub fn set_loop_selection(&mut self, range: Option<TickRange>) {
-        self.remembered_loop = range;
-        if self.loop_enabled() {
-            self.playback.set_loop_range(range);
-        }
+        self.playback.set_loop_selection(range);
     }
     pub fn set_loop_enabled(&mut self, enabled: bool) {
-        self.remembered_loop = self.loop_selection();
-        self.playback
-            .set_loop_range(self.remembered_loop.filter(|_| enabled));
+        self.playback.set_loop_enabled(enabled);
     }
 
     /// Switching to read-only preserves navigation and selection gestures. Only a
@@ -111,6 +124,8 @@ impl TimelineSession {
                 #[cfg(feature = "nle")]
                 PendingKind::Clip { kind, .. } => *kind,
                 PendingKind::Marquee { .. } => GestureKind::Marquee,
+                PendingKind::ClipFade { .. } => GestureKind::ClipFade,
+                PendingKind::LoopRange { .. } => GestureKind::LoopRange,
             },
             Gesture::Curve(drag) => match drag.action {
                 CurveAction::Move { .. } => GestureKind::MoveKeys,
@@ -118,6 +133,8 @@ impl TimelineSession {
                 CurveAction::Cage { .. } => GestureKind::RetimeCage,
             },
             Gesture::DuplicateKeys(_) => GestureKind::DuplicateKeys,
+            Gesture::ClipFade(_) => GestureKind::ClipFade,
+            Gesture::LoopRange(_) => GestureKind::LoopRange,
             #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => match drag.action {
                 ClipAction::Move(_) => GestureKind::MoveClips,
@@ -134,9 +151,10 @@ impl TimelineSession {
             None | Some(
                 Gesture::Pan
                     | Gesture::Scrub
+                    | Gesture::LoopRange(_)
                     | Gesture::Marquee(_)
                     | Gesture::Pending(super::PendingDrag {
-                        kind: PendingKind::Marquee { .. },
+                        kind: PendingKind::Marquee { .. } | PendingKind::LoopRange { .. },
                         ..
                     })
             )

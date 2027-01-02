@@ -1067,9 +1067,12 @@ mod tests {
                     let hi = snapshot.interaction.hovered_indices;
                     match target {
                         HoverTarget::Key { .. } => assert!(hi.dopesheet_key.is_some()),
-                        HoverTarget::ClipBody { .. } | HoverTarget::ClipEdge { .. } => {
+                        HoverTarget::ClipBody { .. }
+                        | HoverTarget::ClipEdge { .. }
+                        | HoverTarget::ClipFadeHandle { .. } => {
                             assert!(hi.clip.is_some());
                         }
+                        HoverTarget::LoopRangeEdge { .. } | HoverTarget::LoopRangeBody => {}
                         HoverTarget::Marker { .. } => assert!(hi.marker.is_some()),
                         HoverTarget::Row { .. } => assert!(hi.row.is_some()),
                         HoverTarget::TangentHandle { .. } => assert!(hi.tangent_handle.is_some()),

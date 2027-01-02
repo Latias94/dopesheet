@@ -15,11 +15,14 @@ use crate::time::{Tick, TickRange, TickReal};
 use super::snapshot::{ProjectionInput, TimeWindow, finite_pixel};
 use super::{
     DensitySpan, RowAxis, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip,
-    VisibleClipMediaSegment, VisibleCrossfade, VisibleKeyMarker, VisibleMarker, VisibleTrackKind,
-    VisibleTrackRow,
+    VisibleClipFade, VisibleClipMediaSegment, VisibleCrossfade, VisibleHoldSpan, VisibleKeyMarker,
+    VisibleMarker, VisibleTrackKind, VisibleTrackRow,
 };
 
 const MIN_KEY_GAP_PX: f64 = 3.0;
+const CLUSTER_MERGE_PX: f64 = 4.0;
+const MAX_ISOLATED_SAME_TICK_KEYS: usize = 4;
+const MIN_FADE_HANDLE_CLIP_WIDTH_PX: f64 = 24.0;
 const MAX_CLIP_MEDIA_SEGMENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -192,7 +195,7 @@ pub(super) fn project(
     partial: bool,
 ) -> Result<bool> {
     let tree = doc.track_tree();
-    let mut offsets = [0; 7];
+    let mut offsets = [0; 8];
     let mut media_changed = false;
     let mut storage_rebased = !partial;
     if partial {
@@ -203,7 +206,7 @@ pub(super) fn project(
         let old = if partial {
             snapshot.row_sizes[index]
         } else {
-            [0; 7]
+            [0; 8]
         };
         snapshot.row_offsets.push(offsets);
         let dirty = !partial || snapshot.dirty_tracks.binary_search(&row.track_id).is_ok();
@@ -222,6 +225,7 @@ pub(super) fn project(
                 s.clip_media_segments.len(),
                 s.crossfades.len(),
                 s.markers.len(),
+                s.hold_spans.len(),
             ]
         };
         let before = sizes(snapshot);
@@ -291,13 +295,7 @@ pub(super) fn project(
                 }
             }
             kind => {
-                if let Some(keys) = key_series(
-                    doc,
-                    input,
-                    row.track_id,
-                    kind,
-                    &mut snapshot.scratch_key_order,
-                )? {
+                if let Some(keys) = key_series(doc, input, row.track_id, kind)? {
                     project_leaf(
                         input,
                         row,
@@ -307,6 +305,14 @@ pub(super) fn project(
                         &mut snapshot.scratch_buckets,
                     );
                 }
+                project_holds(
+                    doc,
+                    input,
+                    row,
+                    kind,
+                    &mut snapshot.hold_spans,
+                    &mut snapshot.scratch_buckets,
+                )?;
             }
         }
         let after = sizes(snapshot);
@@ -328,6 +334,7 @@ pub(super) fn project(
             );
             replace_tail(&mut snapshot.crossfades, offsets[5], old[5], before[5]);
             replace_tail(&mut snapshot.markers, offsets[6], old[6], before[6]);
+            replace_tail(&mut snapshot.hold_spans, offsets[7], old[7], before[7]);
             media_changed |= added[3] != 0 || old[3] != 0;
             snapshot.row_sizes[index] = added;
         } else {
@@ -599,7 +606,6 @@ fn key_series<'a>(
     input: ProjectionInput<'_>,
     id: TrackId,
     kind: &'a TrackKind,
-    order: &'a mut Vec<usize>,
 ) -> Result<Option<KeySeries<'a>>> {
     if let Some((times, ids)) = doc.timed_gesture(id, input.read_view) {
         let rotation = match kind {
@@ -612,13 +618,7 @@ fn key_series<'a>(
         TrackKind::Curve(_) => match doc.resolve_curve_track(id, input.read_view)? {
             ResolvedCurveTrack::Committed(track) => KeySeries::Curve(track),
             ResolvedCurveTrack::Preview(track) => {
-                let keys = track.gesture_keys();
-                order.clear();
-                if !keys.is_sorted_by_key(|key| key.current.tick) {
-                    order.extend(0..keys.len());
-                    order.sort_unstable_by_key(|&i| (keys[i].current.tick, keys[i].begin_order));
-                }
-                KeySeries::Gesture(keys, order)
+                KeySeries::Gesture(track.gesture_keys(), track.gesture_order())
             }
         },
         TrackKind::Quat(_) => KeySeries::Quat(doc.resolve_quat_track(id, input.read_view)?),
@@ -629,16 +629,158 @@ fn key_series<'a>(
     }))
 }
 
+#[derive(Clone, Copy)]
+enum SurvivorSeries<'a> {
+    Curve {
+        times: &'a [Tick],
+        tangents: &'a [crate::curve::KeyTangent],
+    },
+    Quat(&'a QuatTrack),
+    Discrete(&'a DiscreteTrack),
+}
+
+impl<'a> SurvivorSeries<'a> {
+    fn times(self) -> &'a [Tick] {
+        match self {
+            Self::Curve { times, .. } => times,
+            Self::Quat(track) => track.times(),
+            Self::Discrete(track) => track.times(),
+        }
+    }
+
+    fn is_constant_hold(self, index: usize) -> bool {
+        match self {
+            Self::Curve { tangents, .. } => {
+                tangents[index].interpolation == Interpolation::Constant
+            }
+            Self::Quat(track) => track.interps()[index] == QuatInterp::Constant,
+            Self::Discrete(_) => true,
+        }
+    }
+}
+
+/// Strictly O(W log N) extraction of explicit `Interpolation::Constant` hold spans from the
+/// projected survivor series (including viewport-spanning holds and colliding live previews).
+fn project_holds(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    kind: &TrackKind,
+    holds: &mut Vec<VisibleHoldSpan>,
+    scratch: &mut Vec<DensityBucket>,
+) -> Result<()> {
+    let series = match kind {
+        TrackKind::Curve(_) => {
+            let resolved = doc.resolve_curve_track(row.track_id, input.read_view)?;
+            let samples = resolved.samples();
+            SurvivorSeries::Curve {
+                times: samples.times(),
+                tangents: samples.tangents(),
+            }
+        }
+        TrackKind::Quat(_) => {
+            SurvivorSeries::Quat(doc.resolve_quat_track(row.track_id, input.read_view)?)
+        }
+        TrackKind::Discrete(_) => {
+            SurvivorSeries::Discrete(doc.resolve_discrete_track(row.track_id, input.read_view)?)
+        }
+        _ => return Ok(()),
+    };
+    let times = series.times();
+    let total_keys = times.len();
+    if total_keys < 2 {
+        return Ok(());
+    }
+    let window = input.window;
+    let indices = window.key_indices(times);
+    let row_y_px = center(row);
+    let mut maybe_push_hold = |left_idx: usize, right_idx: usize| {
+        if !series.is_constant_hold(left_idx) {
+            return;
+        }
+        let t0 = times[left_idx];
+        let t1 = times[right_idx];
+        if t0 >= t1 {
+            return;
+        }
+        let r0 = TickReal::from_tick(t0);
+        let r1 = TickReal::from_tick(t1);
+        let vis_start = r0.max(window.min);
+        let vis_end = r1.min(window.max);
+        if vis_start >= vis_end {
+            return;
+        }
+        let x0 = window.visible_x(vis_start);
+        let x1 = window.visible_x(vis_end);
+        let spans_viewport = r0 <= window.min && r1 >= window.max;
+        if x1 > x0 && (x1 - x0 >= 1.5 || spans_viewport) {
+            holds.push(VisibleHoldSpan {
+                track_id: row.track_id,
+                row_index: row.row_index,
+                row_y_px,
+                start_tick: t0,
+                end_tick: t1,
+                x0,
+                x1,
+            });
+        }
+    };
+    if indices.is_empty() {
+        if indices.start > 0 && indices.start < total_keys {
+            maybe_push_hold(indices.start - 1, indices.start);
+        }
+        return Ok(());
+    }
+    scratch.clear();
+    collect_time_buckets(window, times, indices.clone(), scratch);
+    if indices.start > 0 {
+        maybe_push_hold(indices.start - 1, indices.start);
+    }
+    for pair in scratch.windows(2) {
+        maybe_push_hold(pair[0].end_index - 1, pair[1].first_index);
+    }
+    if indices.end < total_keys {
+        maybe_push_hold(indices.end - 1, indices.end);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DensityBucket {
     pixel: f64,
     first: Tick,
     last: Tick,
+    first_index: usize,
+    end_index: usize,
     count: usize,
 }
 
 pub(super) type SummaryTick = DensityBucket;
 
+fn within_cluster_merge_px(window: TimeWindow, first: Tick, last: Tick) -> bool {
+    (last.diff_i128(first) as f64) * window.px_per_tick <= CLUSTER_MERGE_PX
+}
+
+fn density_bounds_px(window: TimeWindow, first: Tick, last: Tick, pixel: f64) -> (f32, f32) {
+    let raw_x0 = window.visible_x(first.into());
+    let raw_x1 = window.visible_x(last.into());
+    let width = window.width_px as f32;
+    if raw_x1 - raw_x0 >= 1.0 || width <= 0.0 {
+        return (raw_x0, raw_x1);
+    }
+    let cell_x0 = (pixel as f32).clamp(0.0, width);
+    let cell_x1 = ((pixel + 1.0).min(window.width_px) as f32).clamp(0.0, width);
+    let x0 = raw_x0.min(cell_x0);
+    let mut x1 = raw_x1.max(cell_x1);
+    if x1 <= x0 {
+        x1 = (x0 + 1.0).min(width);
+    }
+    (x0, x1)
+}
+
+/// O(W log N) leaf row projection: emits local density clusters only where adjacent keys fall
+/// below `MIN_KEY_GAP_PX` (or a same-tick preview stack exceeds `MAX_ISOLATED_SAME_TICK_KEYS`),
+/// while preserving sparse individual keys on the same track.
 fn project_leaf(
     input: ProjectionInput<'_>,
     row: VisibleTrackRow,
@@ -647,54 +789,108 @@ fn project_leaf(
     density: &mut Vec<DensitySpan>,
     scratch: &mut Vec<DensityBucket>,
 ) {
-    let indices = keys.in_window(input.window);
-    let count = if matches!(keys, KeySeries::Gesture(..) | KeySeries::Timed(..)) {
-        indices
-            .clone()
-            .map(|i| keys.tick(i))
-            .fold((None, 0), |(prev, count), tick| {
-                (Some(tick), count + usize::from(prev != Some(tick)))
-            })
-            .1
-    } else {
-        indices.len()
-    };
-    let row_y_px = center(row);
-    if count > 1
-        && (crowded(
-            input.window,
-            keys.tick(indices.start),
-            keys.tick(indices.end - 1),
-            count,
-        ) || (indices.start + 1..indices.end)
-            .any(|i| separated_by_less_than_key_gap(input.window, keys.tick(i - 1), keys.tick(i))))
-    {
-        scratch.clear();
-        collect_buckets(input, keys, indices, scratch);
-        emit_density(
-            input.window,
-            row.track_id,
-            row.row_index,
-            row_y_px,
-            scratch,
-            density,
-        );
+    let window = input.window;
+    let indices = keys.in_window(window);
+    if indices.is_empty() {
         return;
     }
-    markers.extend(indices.map(|index| {
-        let key = keys.details(index);
-        let tick = keys.tick(index);
-        VisibleKeyMarker {
-            track_id: row.track_id,
-            key_id: key.id,
-            row_index: row.row_index,
-            tick,
-            x_px: input.window.visible_x(tick.into()),
-            row_y_px,
-            interpolation: key.interpolation,
-            has_dual_value: key.has_dual_value,
+    let row_y_px = center(row);
+    scratch.clear();
+    collect_buckets(input, keys, indices, scratch);
+
+    // O(W) single-pass local cluster merging over `<= width_px + 1` pixel buckets.
+    // Pass A: uniform peak per-bucket count across locally dense runs (prevents 4px brightness cliffs).
+    let mut max_bucket_count = 0_usize;
+    let mut run_start = 0;
+    while run_start < scratch.len() {
+        let mut run_end = run_start + 1;
+        while run_end < scratch.len()
+            && separated_by_less_than_key_gap(
+                window,
+                scratch[run_end - 1].last,
+                scratch[run_end].first,
+            )
+        {
+            run_end += 1;
         }
-    }));
+        let is_isolated = run_end - run_start == 1
+            && scratch[run_start].first == scratch[run_start].last
+            && scratch[run_start].count <= MAX_ISOLATED_SAME_TICK_KEYS;
+        if !is_isolated {
+            for b in &scratch[run_start..run_end] {
+                max_bucket_count = max_bucket_count.max(b.count);
+            }
+        }
+        run_start = run_end;
+    }
+    let max_count_f = max_bucket_count.max(1) as f32;
+
+    // Pass B: emit individual VisibleKeyMarkers for isolated keys and strictly positive-width DensitySpans for dense clusters.
+    let mut run_start = 0;
+    while run_start < scratch.len() {
+        let mut run_end = run_start + 1;
+        while run_end < scratch.len()
+            && separated_by_less_than_key_gap(
+                window,
+                scratch[run_end - 1].last,
+                scratch[run_end].first,
+            )
+        {
+            run_end += 1;
+        }
+        let is_isolated = run_end - run_start == 1
+            && scratch[run_start].first == scratch[run_start].last
+            && scratch[run_start].count <= MAX_ISOLATED_SAME_TICK_KEYS;
+        if is_isolated {
+            let b = scratch[run_start];
+            markers.extend((b.first_index..b.end_index).map(|index| {
+                let key = keys.details(index);
+                let tick = keys.tick(index);
+                VisibleKeyMarker {
+                    track_id: row.track_id,
+                    key_id: key.id,
+                    row_index: row.row_index,
+                    tick,
+                    x_px: window.visible_x(tick.into()),
+                    row_y_px,
+                    interpolation: key.interpolation,
+                    has_dual_value: key.has_dual_value,
+                }
+            }));
+        } else {
+            let first = scratch[run_start].first;
+            let last = scratch[run_end - 1].last;
+            if within_cluster_merge_px(window, first, last) {
+                let sum: usize = scratch[run_start..run_end].iter().map(|b| b.count).sum();
+                let (min_x_px, max_x_px) =
+                    density_bounds_px(window, first, last, scratch[run_start].pixel);
+                let span_px = ((last.diff_i128(first) as f64) * window.px_per_tick).max(1.0) as f32;
+                density.push(DensitySpan {
+                    track_id: row.track_id,
+                    row_index: row.row_index,
+                    row_y_px,
+                    min_x_px,
+                    max_x_px,
+                    key_count: sum,
+                    normalized_density: ((sum as f32 / span_px) / max_count_f).clamp(0.0, 1.0),
+                });
+            } else {
+                for b in &scratch[run_start..run_end] {
+                    let (min_x_px, max_x_px) = density_bounds_px(window, b.first, b.last, b.pixel);
+                    density.push(DensitySpan {
+                        track_id: row.track_id,
+                        row_index: row.row_index,
+                        row_y_px,
+                        min_x_px,
+                        max_x_px,
+                        key_count: b.count,
+                        normalized_density: (b.count as f32 / max_count_f).clamp(0.0, 1.0),
+                    });
+                }
+            }
+        }
+        run_start = run_end;
+    }
 }
 
 fn project_group(
@@ -706,13 +902,7 @@ fn project_group(
     snapshot.scratch_ticks.clear();
     for track in input.rows.summary(row.track_id) {
         let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
-        if let Some(keys) = key_series(
-            doc,
-            input,
-            track,
-            entry.kind(),
-            &mut snapshot.scratch_key_order,
-        )? {
+        if let Some(keys) = key_series(doc, input, track, entry.kind())? {
             collect_buckets(
                 input,
                 keys,
@@ -738,47 +928,134 @@ fn project_group(
         }
     }
     let buckets = &snapshot.scratch_buckets;
-    let Some((first, last)) = buckets.first().zip(buckets.last()) else {
+    if buckets.is_empty() {
         return Ok(());
-    };
+    }
+    let window = input.window;
     let y = center(row);
-    if crowded(input.window, first.first, last.last, buckets.len())
-        || buckets.iter().any(|b| b.first != b.last)
-        || buckets
-            .windows(2)
-            .any(|pair| separated_by_less_than_key_gap(input.window, pair[0].last, pair[1].first))
-    {
-        emit_density(
-            input.window,
-            row.track_id,
-            row.row_index,
-            y,
-            buckets,
-            &mut snapshot.density_spans,
-        );
-    } else {
-        snapshot
-            .summary_keys
-            .extend(buckets.iter().map(|b| SummaryKeyMarker {
+    // O(W) local cluster merging on group summary rows (matching leaf rows).
+    let mut max_bucket_count = 0_usize;
+    let mut run_start = 0;
+    while run_start < buckets.len() {
+        let mut run_end = run_start + 1;
+        while run_end < buckets.len()
+            && separated_by_less_than_key_gap(
+                window,
+                buckets[run_end - 1].last,
+                buckets[run_end].first,
+            )
+        {
+            run_end += 1;
+        }
+        let is_isolated =
+            run_end - run_start == 1 && buckets[run_start].first == buckets[run_start].last;
+        if !is_isolated {
+            for b in &buckets[run_start..run_end] {
+                max_bucket_count = max_bucket_count.max(b.count);
+            }
+        }
+        run_start = run_end;
+    }
+    let max_count_f = max_bucket_count.max(1) as f32;
+    let mut run_start = 0;
+    while run_start < buckets.len() {
+        let mut run_end = run_start + 1;
+        while run_end < buckets.len()
+            && separated_by_less_than_key_gap(
+                window,
+                buckets[run_end - 1].last,
+                buckets[run_end].first,
+            )
+        {
+            run_end += 1;
+        }
+        let is_isolated =
+            run_end - run_start == 1 && buckets[run_start].first == buckets[run_start].last;
+        if is_isolated {
+            let b = buckets[run_start];
+            snapshot.summary_keys.push(SummaryKeyMarker {
                 group_track_id: row.track_id,
                 row_index: row.row_index,
                 tick: b.first,
-                x_px: input.window.visible_x(b.first.into()),
+                x_px: window.visible_x(b.first.into()),
                 row_y_px: y,
                 key_count: b.count,
                 collapsed: row.collapsed,
-            }));
+            });
+        } else {
+            let first = buckets[run_start].first;
+            let last = buckets[run_end - 1].last;
+            if within_cluster_merge_px(window, first, last) {
+                let sum: usize = buckets[run_start..run_end].iter().map(|b| b.count).sum();
+                let (min_x_px, max_x_px) =
+                    density_bounds_px(window, first, last, buckets[run_start].pixel);
+                let span_px = ((last.diff_i128(first) as f64) * window.px_per_tick).max(1.0) as f32;
+                snapshot.density_spans.push(DensitySpan {
+                    track_id: row.track_id,
+                    row_index: row.row_index,
+                    row_y_px: y,
+                    min_x_px,
+                    max_x_px,
+                    key_count: sum,
+                    normalized_density: ((sum as f32 / span_px) / max_count_f).clamp(0.0, 1.0),
+                });
+            } else {
+                for b in &buckets[run_start..run_end] {
+                    let (min_x_px, max_x_px) = density_bounds_px(window, b.first, b.last, b.pixel);
+                    snapshot.density_spans.push(DensitySpan {
+                        track_id: row.track_id,
+                        row_index: row.row_index,
+                        row_y_px: y,
+                        min_x_px,
+                        max_x_px,
+                        key_count: b.count,
+                        normalized_density: (b.count as f32 / max_count_f).clamp(0.0, 1.0),
+                    });
+                }
+            }
+        }
+        run_start = run_end;
     }
     Ok(())
 }
 
-fn center(row: VisibleTrackRow) -> f32 {
-    RowAxis::center_px(row.row_y_px, row.height_px)
+fn collect_time_buckets(
+    window: TimeWindow,
+    times: &[Tick],
+    indices: Range<usize>,
+    out: &mut Vec<DensityBucket>,
+) {
+    let max_px = libm::floor(window.width_px);
+    let pixel = |tick: Tick| libm::floor(window.x(tick.into()).clamp(0.0, window.width_px));
+    let mut index = indices.start;
+    while index < indices.end {
+        let first = times[index];
+        let px = pixel(first);
+        let next = index + 1;
+        let end = if px >= max_px {
+            indices.end
+        } else {
+            let next_px = px + 1.0;
+            if next == indices.end || window.x(times[next].into()) >= next_px {
+                next
+            } else {
+                gallop_partition(next..indices.end, |i| window.x(times[i].into()) < next_px)
+            }
+        };
+        out.push(DensityBucket {
+            pixel: px,
+            first,
+            last: times[end - 1],
+            first_index: index,
+            end_index: end,
+            count: end - index,
+        });
+        index = end;
+    }
 }
 
-fn crowded(window: TimeWindow, first: Tick, last: Tick, count: usize) -> bool {
-    last.diff_i128(first) as f64 * window.px_per_tick
-        < count.saturating_sub(1) as f64 * MIN_KEY_GAP_PX
+fn center(row: VisibleTrackRow) -> f32 {
+    RowAxis::center_px(row.row_y_px, row.height_px)
 }
 
 fn separated_by_less_than_key_gap(window: TimeWindow, first: Tick, last: Tick) -> bool {
@@ -816,6 +1093,8 @@ fn collect_buckets(
             pixel: px,
             first,
             last: keys.tick(end - 1),
+            first_index: index,
+            end_index: end,
             count: end - index,
         });
         index = end;
@@ -844,26 +1123,6 @@ fn partition(range: Range<usize>, mut before: impl FnMut(usize) -> bool) -> usiz
         }
     }
     lo
-}
-
-fn emit_density(
-    window: TimeWindow,
-    track_id: TrackId,
-    row_index: u32,
-    row_y_px: f32,
-    buckets: &[DensityBucket],
-    out: &mut Vec<DensitySpan>,
-) {
-    let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1) as f32;
-    out.extend(buckets.iter().map(|b| DensitySpan {
-        track_id,
-        row_index,
-        row_y_px,
-        min_x_px: window.visible_x(b.first.into()),
-        max_x_px: window.visible_x(b.last.into()),
-        key_count: b.count,
-        normalized_density: b.count as f32 / max_count,
-    }));
 }
 
 fn project_clips(
@@ -1029,6 +1288,14 @@ fn project_clip(
             ControlFlow::Continue(())
         },
     )?;
+    let clip_width_px = (range.duration().0 as f64) * window.px_per_tick;
+    let fades = input
+        .overlay
+        .live_clip_fade
+        .filter(|&(t, c, _)| t == row.track_id && c == clip.id)
+        .map_or(clip.fades, |(_, _, f)| f);
+    let fade_in = project_clip_fade(window, range, clip_width_px, fades.incoming, true);
+    let fade_out = project_clip_fade(window, range, clip_width_px, fades.outgoing, false);
     snapshot.clips.push(VisibleClip {
         clip_id: clip.id,
         track_id: row.track_id,
@@ -1042,9 +1309,64 @@ fn project_clip(
         height: row.height_px,
         has_warp: !matches!(clip.time_warp, ClipTimeWarp::Linear(rate) if rate == 1.0),
         source_uv,
+        fade_in,
+        fade_out,
         media_segment_start,
         media_segment_len: segments.len() - media_segment_start,
         media_segments_truncated,
     });
     Ok(true)
+}
+
+/// Shared SSOT for checking whether a clip fade envelope intersects the visible clip interval
+/// `[clip_start, clip_end)`, returning `(clamped_start, clamped_end, handle_abs_tick)`.
+pub(crate) fn visible_clip_fade_bounds(
+    clip_range: TickRange,
+    env: crate::FadeEnvelope,
+    incoming: bool,
+) -> Option<(Tick, Tick, i128)> {
+    let clip_start = i128::from(clip_range.start().0);
+    let clip_end = i128::from(clip_range.end().0);
+    let fade_start = clip_start + i128::from(env.start.0);
+    let fade_end = fade_start + i128::from(env.duration.0);
+    let clamped_start = fade_start.max(clip_start);
+    let clamped_end = fade_end.min(clip_end);
+    if clamped_start >= clamped_end {
+        return None;
+    }
+    let start_tick = Tick(i64::try_from(clamped_start).ok()?);
+    let end_tick = Tick(i64::try_from(clamped_end).ok()?);
+    let handle_abs = if incoming { fade_end } else { fade_start };
+    Some((start_tick, end_tick, handle_abs))
+}
+
+fn project_clip_fade(
+    window: TimeWindow,
+    clip_range: TickRange,
+    clip_width_px: f64,
+    envelope: Option<crate::FadeEnvelope>,
+    incoming: bool,
+) -> Option<VisibleClipFade> {
+    let env = envelope?;
+    let (start_tick, end_tick, handle_abs) = visible_clip_fade_bounds(clip_range, env, incoming)?;
+    let vis_start = TickReal::from_tick(start_tick).max(window.min);
+    let vis_end = TickReal::from_tick(end_tick).min(window.max);
+    if vis_start >= vis_end {
+        return None;
+    }
+    let clip_start = i128::from(clip_range.start().0);
+    let clip_end = i128::from(clip_range.end().0);
+    let handle_in_clip = handle_abs >= clip_start && handle_abs <= clip_end;
+    let handle_real = TickReal::from_tick(Tick(
+        handle_abs.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+    ));
+    Some(VisibleClipFade {
+        envelope: env,
+        x0: window.visible_x(vis_start),
+        x1: window.visible_x(vis_end),
+        handle_x: finite_pixel(window.x(handle_real)),
+        handle_visible: clip_width_px >= MIN_FADE_HANDLE_CLIP_WIDTH_PX
+            && handle_in_clip
+            && window.contains(handle_real),
+    })
 }

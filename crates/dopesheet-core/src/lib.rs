@@ -172,10 +172,10 @@ pub use time::{
 pub use interaction::{
     ActiveDragFeedback, BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand,
     DragFeedbackKind, EdgeAutoPanConfig, EditCapabilities, EditToolMode, HistoryCommand,
-    InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers,
-    PaneQuery, PendingAction, PlaybackController, PlayheadFollowMode, RepaintHint, RetimePivotMode,
-    SeekCause, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand, TimelineKey,
-    TrackVisibilityScope, TransportRevisions, WheelGranularity, plan_clip_field_edit,
+    InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, LoopEdge, MarkerFieldEdit, ModifierMask,
+    Modifiers, PaneQuery, PendingAction, PlaybackController, PlayheadFollowMode, RepaintHint,
+    RetimePivotMode, SeekCause, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand,
+    TimelineKey, TrackVisibilityScope, TransportRevisions, WheelGranularity, plan_clip_field_edit,
     plan_key_field_edit, plan_marker_field_edit,
 };
 #[cfg(feature = "edit")]
@@ -201,5 +201,6 @@ pub use view::{
     SegmentOriginFlags, SnapshotTextPool, SummarySelection, TangentSide, TimeAxis, TimeRangeBar,
     TimeRangeDrag, TrackKindHeights, TrackValueAxis, UpdatedLayers, ValueAxis, ValueRangeBar,
     ValueRangeDrag, ValueSnapGuide, ValueSnapKind, ValueTick, ValueTickIter, ValueTickSolver,
-    ViewUpdate, VisibleCurveSegment, VisibleGhostKey, VisibleM4Span, VisibleValueSnapGuide,
+    ViewUpdate, VisibleClipFade, VisibleCurveSegment, VisibleGhostKey, VisibleHoldSpan,
+    VisibleM4Span, VisibleValueSnapGuide,
 };

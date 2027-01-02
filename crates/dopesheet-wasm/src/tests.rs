@@ -256,6 +256,8 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
         height: 32.0,
         has_warp: false,
         source_uv: (0.0, 1.0),
+        fade_in: None,
+        fade_out: None,
         media_segment_start: 0,
         media_segment_len: 1,
         media_segments_truncated: false,

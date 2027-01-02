@@ -129,22 +129,25 @@ impl WasmStudio {
                 return Err(js_error("transport disabled"));
             }
             studio.refresh_metrics();
-            let range = if enabled {
-                let range = studio
-                    .demo_loop
-                    .or_else(|| {
-                        let (min, max) = studio.metrics.bounds?;
-                        let duration = max.checked_sub(min)?;
-                        TickRange::try_new(min, duration)
-                            .ok()
-                            .filter(|range| !range.is_empty())
-                    })
-                    .ok_or_else(|| js_error(CoreError::EditRejected("no nonempty loop range")))?;
-                Some(range)
-            } else {
-                None
-            };
-            studio.workspace.editor().set_loop_range(range);
+            if !enabled {
+                studio.workspace.editor().set_loop_enabled(false);
+                return Ok(());
+            }
+            if studio.workspace.session().loop_selection().is_some() {
+                studio.workspace.editor().set_loop_enabled(true);
+                return Ok(());
+            }
+            let range = studio
+                .demo_loop
+                .or_else(|| {
+                    let (min, max) = studio.metrics.bounds?;
+                    let duration = max.checked_sub(min)?;
+                    TickRange::try_new(min, duration)
+                        .ok()
+                        .filter(|range| !range.is_empty())
+                })
+                .ok_or_else(|| js_error(CoreError::EditRejected("no nonempty loop range")))?;
+            studio.workspace.editor().set_loop_range(Some(range));
             Ok(())
         })
     }

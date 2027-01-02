@@ -14,7 +14,19 @@ impl TimelineSession {
             .as_ref()
             .and_then(Gesture::lease)
             .is_some_and(|lease| doc.validate_lease(lease).is_err());
-        let cancelled = if changed || lost_lease {
+        let stale_loop = match &self.gesture {
+            Some(Gesture::LoopRange(drag)) => {
+                self.playback.revisions().loop_range != drag.begin_loop_rev
+            }
+            Some(Gesture::Pending(pending)) => match pending.kind {
+                super::PendingKind::LoopRange { begin_loop_rev, .. } => {
+                    self.playback.revisions().loop_range != begin_loop_rev
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let cancelled = if changed || lost_lease || stale_loop {
             self.cancel_if_active(doc)?
         } else {
             None

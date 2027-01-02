@@ -66,6 +66,7 @@ pub struct PlaybackController {
     state: PlayState,
     speed: f64,
     loop_mode: LoopMode,
+    remembered_loop: Option<TickRange>,
     cursor_unstarted: bool,
     revisions: TransportRevisions,
     last_seek_cause: Option<SeekCause>,
@@ -84,6 +85,7 @@ impl PlaybackController {
             state: PlayState::Paused,
             speed: 1.0,
             loop_mode: LoopMode::None,
+            remembered_loop: None,
             cursor_unstarted: true,
             revisions: TransportRevisions {
                 seek: 0,
@@ -106,6 +108,19 @@ impl PlaybackController {
     }
     pub const fn loop_mode(&self) -> LoopMode {
         self.loop_mode
+    }
+    pub const fn loop_range(&self) -> Option<TickRange> {
+        self.loop_mode.range()
+    }
+    /// Active loop range if enabled, or the remembered range kept across loop toggles.
+    pub const fn loop_selection(&self) -> Option<TickRange> {
+        match self.loop_mode.range() {
+            Some(range) => Some(range),
+            None => self.remembered_loop,
+        }
+    }
+    pub const fn loop_enabled(&self) -> bool {
+        self.loop_mode.range().is_some()
     }
     pub const fn is_playing(&self) -> bool {
         matches!(self.state, PlayState::Playing)
@@ -135,6 +150,7 @@ impl PlaybackController {
         self.state = other.state;
         self.speed = other.speed;
         self.loop_mode = other.loop_mode;
+        self.remembered_loop = other.remembered_loop;
         self.cursor_unstarted = other.cursor_unstarted;
     }
 
@@ -169,7 +185,7 @@ impl PlaybackController {
         if self.state != other.state || self.speed.to_bits() != other.speed.to_bits() {
             bump(&mut self.revisions.state);
         }
-        if self.loop_mode != other.loop_mode {
+        if self.loop_mode != other.loop_mode || self.remembered_loop != other.remembered_loop {
             bump(&mut self.revisions.loop_range);
         }
         *self = Self {
@@ -209,7 +225,29 @@ impl PlaybackController {
 
     pub fn set_loop_range(&mut self, range: Option<TickRange>) {
         bump(&mut self.revisions.loop_range);
-        self.loop_mode = range.map_or(LoopMode::None, LoopMode::Range);
+        let non_empty = range.filter(|r| !r.is_empty());
+        self.remembered_loop = non_empty.or_else(|| self.loop_selection());
+        self.loop_mode = non_empty.map_or(LoopMode::None, LoopMode::Range);
+    }
+
+    /// Edits the remembered loop selection independently of whether looping is currently enabled.
+    pub fn set_loop_selection(&mut self, range: Option<TickRange>) {
+        bump(&mut self.revisions.loop_range);
+        let non_empty = range.filter(|r| !r.is_empty());
+        self.remembered_loop = non_empty;
+        if self.loop_enabled() {
+            self.loop_mode = non_empty.map_or(LoopMode::None, LoopMode::Range);
+        }
+    }
+
+    /// Enables or disables playback looping while preserving the remembered range across clocks.
+    pub fn set_loop_enabled(&mut self, enabled: bool) {
+        bump(&mut self.revisions.loop_range);
+        self.remembered_loop = self.loop_selection();
+        self.loop_mode = self
+            .remembered_loop
+            .filter(|_| enabled)
+            .map_or(LoopMode::None, LoopMode::Range);
     }
 
     pub fn step_seconds(&mut self, dt_secs: f64, ticks_per_second: i64) -> Result<EvalInterval> {

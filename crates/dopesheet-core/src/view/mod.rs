@@ -13,7 +13,7 @@ pub use range_bar::{
 };
 mod rows;
 mod snapshot;
-mod summary;
+pub(crate) mod summary;
 mod text_pool;
 mod value_axis;
 pub use text_pool::SnapshotTextPool;
@@ -28,12 +28,12 @@ pub use snapshot::{
     InteractionSnapshot, LayerRevisions, ProjectionDamage, RowPrimitiveRanges,
     SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, SnapshotIdentity, SummaryKeyMarker,
     SummarySelection, TangentSide, TimelineViewSnapshot, TrackNormalizationRange, UpdatedLayers,
-    ViewRevisions, ViewStamp, ViewUpdate, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade,
-    VisibleCurveSegment, VisibleGhostKey, VisibleGraphKey, VisibleKeyMarker, VisibleM4Span,
-    VisibleM4Strip, VisibleMarker, VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide,
-    VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow, VisibleValueSnapGuide, YAxisInfo,
-    build_view_snapshot, update_view_snapshot, update_view_snapshot_detailed,
-    update_view_snapshot_with_changes,
+    ViewRevisions, ViewStamp, ViewUpdate, VisibleClip, VisibleClipFade, VisibleClipMediaSegment,
+    VisibleCrossfade, VisibleCurveSegment, VisibleGhostKey, VisibleGraphKey, VisibleHoldSpan,
+    VisibleKeyMarker, VisibleM4Span, VisibleM4Strip, VisibleMarker, VisibleRetimeCage,
+    VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow,
+    VisibleValueSnapGuide, YAxisInfo, build_view_snapshot, update_view_snapshot,
+    update_view_snapshot_detailed, update_view_snapshot_with_changes,
 };
 
 pub use summary::{RowMetrics, project_track_rows};

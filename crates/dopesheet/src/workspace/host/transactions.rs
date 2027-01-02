@@ -77,6 +77,7 @@ pub struct PendingTransaction {
     label: String,
     required: Caps,
     coalesce: Option<CoalesceKey>,
+    frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
     payload: Payload,
 }
 impl PendingTransaction {
@@ -123,9 +124,14 @@ impl PendingTransaction {
     pub fn preview_stamp(&self) -> Option<PreviewStamp> {
         if let Payload::Prepared(e) = &self.payload {
             e.preview_stamp()
+        } else if let Some((_, Some((lease, preview_seq)))) = self.frozen_gesture {
+            Some(PreviewStamp { lease, preview_seq })
         } else {
             None
         }
+    }
+    pub(super) fn frozen_gesture_token(&self) -> Option<u64> {
+        self.frozen_gesture.map(|(token, _)| token)
     }
     pub(super) fn matches_paste(
         &self,
@@ -150,6 +156,12 @@ impl PendingTransaction {
                     || host.doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq)))
             {
                 return Err(CoreError::EditRejected("stale preview"));
+            }
+            if let Some((token, _)) = self.frozen_gesture
+                && (!host.panes[&id].session.is_awaiting_commit()
+                    || host.panes[&id].session.active_gesture_token() != token)
+            {
+                return Err(CoreError::EditRejected("stale frozen gesture"));
             }
         }
         if let Some(plan) = self.edit_plan() {
@@ -249,6 +261,19 @@ impl MultiViewHost {
         required: Caps,
         coalesce: Option<CoalesceKey>,
     ) -> Result<()> {
+        self.stage_with_gesture(origin, payload, kind, label, required, coalesce, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage_with_gesture(
+        &mut self,
+        origin: Option<SessionId>,
+        payload: Payload,
+        kind: CommitKind,
+        label: &str,
+        required: Caps,
+        coalesce: Option<CoalesceKey>,
+        frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
+    ) -> Result<()> {
         self.ensure_available()?;
         self.reconcile_external_doc_edit()?;
         let mut tx = PendingTransaction {
@@ -258,6 +283,7 @@ impl MultiViewHost {
             label: label.into(),
             required,
             coalesce,
+            frozen_gesture,
             payload,
         };
         if let Some(delta) = tx.delta()
@@ -270,6 +296,20 @@ impl MultiViewHost {
             self.pending = Some(tx);
         }
         Ok(())
+    }
+    pub(super) fn clear_stale_frozen_pending(&mut self, id: SessionId) {
+        let stale = self.pending.as_ref().is_some_and(|tx| {
+            tx.origin == Some(id)
+                && tx.frozen_gesture.is_some_and(|(token, _)| {
+                    self.panes.get(&id).is_none_or(|pane| {
+                        !pane.session.is_awaiting_commit()
+                            || pane.session.active_gesture_token() != token
+                    })
+                })
+        });
+        if stale {
+            self.pending = None;
+        }
     }
     pub(super) fn route_pending(&mut self) -> Result<Option<ApplyReceipt>> {
         if self.commit_policy == CommitPolicy::External {
@@ -296,7 +336,10 @@ impl MultiViewHost {
             let owns_lease = tx
                 .preview_stamp()
                 .is_some_and(|stamp| pane.session.read_view() == ReadView::Preview(stamp.lease));
-            if owns_lease || pane.session.is_awaiting_commit() {
+            let owns_frozen = tx.frozen_gesture_token().is_some_and(|token| {
+                pane.session.is_awaiting_commit() && pane.session.active_gesture_token() == token
+            });
+            if owns_lease || owns_frozen {
                 let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
                 self.observe_preview();
                 return Ok(cancelled);
@@ -338,6 +381,7 @@ impl MultiViewHost {
             kind,
             label,
             coalesce,
+            frozen_gesture,
             payload,
             ..
         } = self.pending.take().expect("staged transaction");
@@ -349,6 +393,9 @@ impl MultiViewHost {
             (None, Payload::Prepared(edit)) => *edit,
             _ => unreachable!("prepared payload"),
         };
+        if let Some((_, Some((lease, _)))) = frozen_gesture {
+            let _ = self.doc.cancel_lease(lease);
+        }
         let applied = self.doc.publish_prepared(edit)?;
         applied
             .into_inner()

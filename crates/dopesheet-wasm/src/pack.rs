@@ -609,6 +609,23 @@ fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32;
             clip_id,
             is_end,
         } => (4, track_id, id_words(clip_id.raw()), u32::from(is_end)),
+        HoverTarget::ClipFadeHandle {
+            track_id,
+            clip_id,
+            side,
+        } => (
+            7,
+            track_id,
+            id_words(clip_id.raw()),
+            u32::from(side == dopesheet::FadeSide::Outgoing),
+        ),
+        HoverTarget::LoopRangeEdge { is_end } => (
+            8,
+            dopesheet::TrackId::from_raw(0, 0),
+            [0, 0],
+            u32::from(is_end),
+        ),
+        HoverTarget::LoopRangeBody => (9, dopesheet::TrackId::from_raw(0, 0), [0, 0], 0),
         HoverTarget::Marker {
             track_id,
             marker_id,

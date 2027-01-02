@@ -60,6 +60,7 @@ fn assert_reference(
     assert_eq!(snapshot.dopesheet_keys, reference.dopesheet_keys);
     assert_eq!(snapshot.summary_keys, reference.summary_keys);
     assert_eq!(snapshot.density_spans, reference.density_spans);
+    assert_eq!(snapshot.hold_spans, reference.hold_spans);
     assert_eq!(snapshot.curve_segments, reference.curve_segments);
     assert_eq!(snapshot.curve_key_lod_alpha, reference.curve_key_lod_alpha);
     assert_eq!(snapshot.polyline_points, reference.polyline_points);

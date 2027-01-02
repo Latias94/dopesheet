@@ -40,7 +40,8 @@ impl InputState {
             selection_changed: before.selection != after.selection,
             playhead_changed: self.playback.playhead() != playback.playhead(),
             playback_changed: self.playback.state() != playback.state()
-                || self.playback.loop_mode() != playback.loop_mode(),
+                || self.playback.loop_mode() != playback.loop_mode()
+                || self.playback.loop_selection() != playback.loop_selection(),
             viewport_changed: old != new,
             zoom_changed: new.zoom_changed_from(&old),
             scroll_changed: old.scroll_y_px.to_bits() != new.scroll_y_px.to_bits(),
@@ -258,6 +259,7 @@ impl MultiViewHost {
             Some(G::RetimeCage) => Some((CommitKind::Retimed, "Retime keys")),
             Some(G::MoveMarkers) => Some((CommitKind::Moved, "Move markers")),
             Some(G::TrimMarker) => Some((CommitKind::Trimmed, "Trim marker")),
+            Some(G::ClipFade) => Some((CommitKind::Edited, "Edit clip fade")),
             _ => None,
         })
     }
@@ -305,7 +307,48 @@ impl MultiViewHost {
         };
         out.consumed = true;
         out.needs_redraw = true;
-        if let ReadView::Preview(lease) = self.panes[&id].session.read_view() {
+        if self.panes[&id].session.active_gesture() == Some(GestureKind::ClipFade) {
+            match self.panes[&id].session.plan_clip_fade_commit(&self.doc) {
+                Ok(Some(delta)) => {
+                    let lease_stamp = self.doc.active_preview_stamp();
+                    self.panes
+                        .get_mut(&id)
+                        .unwrap()
+                        .session
+                        .enter_awaiting_commit();
+                    let token = self.panes[&id].session.active_gesture_token();
+                    let affected_tracks = delta.dirty_tracks.clone();
+                    let plan = crate::nle::EditPlan {
+                        stamp: delta.stamp,
+                        affected_tracks,
+                        splits: crate::nle::SplitMap::default(),
+                        delta,
+                    };
+                    if let Err(err) = self.stage_with_gesture(
+                        Some(id),
+                        Payload::Plan(plan),
+                        kind,
+                        label,
+                        EditCapabilities::CLIP_EDIT,
+                        None,
+                        Some((token, lease_stamp)),
+                    ) {
+                        out.lease_event = self.cancel_release(id)?;
+                        return Err(err.into());
+                    }
+                    out.lease_event =
+                        lease_stamp.map(|(lease, _)| LeaseEvent::ProposedCommit(lease));
+                    out.proposal_id = token;
+                }
+                Ok(None) => {
+                    out.lease_event = self.cancel_release(id)?;
+                }
+                Err(err) => {
+                    out.lease_event = self.cancel_release(id)?;
+                    return Err(err.into());
+                }
+            }
+        } else if let ReadView::Preview(lease) = self.panes[&id].session.read_view() {
             let staged = self.stage_lease(id, lease, kind, label);
             if !matches!(staged, Ok(true)) {
                 out.lease_event = self.cancel_release(id)?;
@@ -492,6 +535,14 @@ impl MultiViewHost {
                     return Ok(true);
                 }
             }
+            if out.proposal_id != 0
+                && out.committed.is_none()
+                && let Some(tx) = self.pending_transaction()
+                && tx.origin() == Some(id)
+                && tx.frozen_gesture_token() == Some(out.proposal_id)
+            {
+                return Ok(true);
+            }
             return Ok(false);
         };
         match action {
@@ -575,13 +626,18 @@ impl MultiViewHost {
                 else {
                     unreachable!("validated timeline action")
                 };
-                self.stage(
+                let frozen = self.panes[&id]
+                    .session
+                    .is_awaiting_commit()
+                    .then(|| (self.panes[&id].session.active_gesture_token(), None));
+                self.stage_with_gesture(
                     Some(id),
                     Payload::Plan(plan),
                     kind,
                     label,
                     required_capabilities,
                     None,
+                    frozen,
                 )?;
             }
             _ => return Err(CoreError::EditRejected("unsupported pending action")),
@@ -660,6 +716,7 @@ impl MultiViewHost {
             .session
             .cancel_gesture(&mut self.doc)?;
         self.observe_preview();
+        self.clear_stale_frozen_pending(id);
         if cancelled.selection_changed {
             self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
         }
@@ -685,6 +742,7 @@ impl MultiViewHost {
             session.set_edit_policy(&mut self.doc, policy)?
         };
         self.observe_preview();
+        self.clear_stale_frozen_pending(id);
         if cancelled.selection_changed {
             self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
         }
@@ -704,6 +762,7 @@ impl MultiViewHost {
             .session
             .set_edit_capabilities(&mut self.doc, capabilities)?;
         self.observe_preview();
+        self.clear_stale_frozen_pending(id);
         if cancelled.selection_changed {
             self.sync_fields(id, PaneLinkPolicy::SELECTION)?;
         }
@@ -843,6 +902,23 @@ impl MultiViewHost {
         Ok(self.decide(id, out, gate)?)
     }
     fn plan_command(&mut self, id: SessionId, cmd: TimelineCommand) -> PlanResult<InputOutcome> {
+        if cmd == TimelineCommand::Cancel
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.origin() == Some(id))
+        {
+            let before = self.before_input(id)?;
+            let cancelled = self.reject_pending()?;
+            let mut out = InputOutcome {
+                consumed: true,
+                needs_redraw: true,
+                lease_event: cancelled.lease_event,
+                ..Default::default()
+            };
+            before.finish(self, id, &mut out);
+            return Ok(out);
+        }
         let before = self.before_input(id)?;
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane.session.execute_command(doc, cmd);

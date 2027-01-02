@@ -193,6 +193,7 @@ pub struct PreviewCurveTrack {
     keys: Vec<PreviewKey>,
     staged: Vec<CurveKey>,
     order: Vec<usize>,
+    published_order: Vec<usize>,
     projected: ProjectedCurveTrack,
     synced: Option<(InstanceId, u64)>,
     local: LocalSelection,
@@ -362,6 +363,11 @@ impl PreviewCurveTrack {
         &self.keys
     }
 
+    /// Cached ascending tick permutation for `gesture_keys()`, or empty when already in index order.
+    pub(crate) fn gesture_order(&self) -> &[usize] {
+        &self.published_order
+    }
+
     pub const fn projected(&self) -> &ProjectedCurveTrack {
         &self.projected
     }
@@ -374,6 +380,7 @@ impl PreviewCurveTrack {
         reserve(&mut self.keys, keys);
         reserve(&mut self.staged, keys);
         reserve(&mut self.order, keys);
+        reserve(&mut self.published_order, keys);
         self.projected.prewarm(keys);
     }
 
@@ -383,6 +390,7 @@ impl PreviewCurveTrack {
         self.default_value = curve.default_value();
         self.breakdown = None;
         self.keys.clear();
+        self.published_order.clear();
         self.projected.clear();
         for (begin_order, &id) in curve.dense_to_key().iter().enumerate() {
             let begin = curve.key_at(begin_order);
@@ -714,6 +722,10 @@ impl PreviewCurveTrack {
                 }));
         }
         self.sort_projection_indices();
+        self.published_order.clear();
+        if self.order.iter().enumerate().any(|(i, &idx)| i != idx) {
+            self.published_order.extend_from_slice(&self.order);
+        }
         for (gesture, &current) in self.keys.iter_mut().zip(&self.staged) {
             gesture.current = current;
         }

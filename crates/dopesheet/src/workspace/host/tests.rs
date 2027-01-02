@@ -732,3 +732,279 @@ fn advance_frame_preserves_cross_pane_capture_release_scrub_and_zero_alloc_sync(
     });
     assert_eq!(alloc.bytes_total, 0);
 }
+
+#[test]
+fn wave4_linked_loop_disable_reenable_and_external_clip_fade_freeze() {
+    use crate::model::{Clip, ClipTrack};
+    use crate::view::ViewMode;
+    use crate::{ClockBinding, ClockGroupId, DocId, PayloadId, TickRange};
+
+    let mut doc = TimelineDoc::new(DocId(404));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(
+        TickRange::try_new(Tick(100), Tick(160)).unwrap(),
+        Tick(0),
+        crate::FrameRate::default(),
+        PayloadId(1),
+    )
+    .unwrap();
+    clip.fades.incoming = Some(crate::FadeEnvelope {
+        start: Tick(-40),
+        duration: Tick(120),
+        curve: crate::FadeCurve::SmoothStep,
+    });
+    let clip_id = doc.add_clip(track, clip).unwrap();
+
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let vp = Viewport2D {
+        mode: ViewMode::DopeSheet,
+        time_spanned: 400.0,
+        canvas_px: (400.0, 280.0),
+        layout: crate::view::RowLayoutConfig {
+            ruler_height_px: 24.0,
+            ..crate::view::RowLayoutConfig::default()
+        },
+        ..Viewport2D::default()
+    };
+    let p1 = host.create_pane(vp).unwrap();
+    let p2 = host.create_pane(vp).unwrap();
+    let p3 = host.create_pane(vp).unwrap();
+    let p4 = host.create_pane(vp).unwrap();
+    host.set_clock_binding(p3, ClockBinding::Group(ClockGroupId(7)))
+        .unwrap();
+    host.set_clock_binding(p4, ClockBinding::Group(ClockGroupId(7)))
+        .unwrap();
+
+    // 1. Shared clock: Pane 1 sets loop range, disables looping; Pane 2 re-enables and restores exact range.
+    let range = TickRange::try_new(Tick(40), Tick(120)).unwrap();
+    host.set_loop_range(p1, Some(range)).unwrap();
+    assert_eq!(host.pane(p2).unwrap().session().loop_range(), Some(range));
+    host.set_loop_enabled(p1, false).unwrap();
+    assert!(!host.pane(p2).unwrap().session().loop_enabled());
+    assert_eq!(
+        host.pane(p2).unwrap().session().loop_selection(),
+        Some(range)
+    );
+    host.set_loop_enabled(p2, true).unwrap();
+    assert!(host.pane(p1).unwrap().session().loop_enabled());
+    assert_eq!(host.pane(p1).unwrap().session().loop_range(), Some(range));
+
+    // Same for Group clock (p3 <-> p4).
+    let g_range = TickRange::try_new(Tick(80), Tick(90)).unwrap();
+    host.set_loop_range(p3, Some(g_range)).unwrap();
+    host.set_loop_enabled(p3, false).unwrap();
+    assert!(!host.pane(p4).unwrap().session().loop_enabled());
+    host.set_loop_enabled(p4, true).unwrap();
+    assert_eq!(host.pane(p3).unwrap().session().loop_range(), Some(g_range));
+
+    // 2. Ruler LoopRange drag mirrors to shared peer ONLY on PointerUp (not mid-drag).
+    let ribbon_y = vp.layout.loop_bar_height_px() * 0.5;
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (100.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (120.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(host.pane(p2).unwrap().session().loop_range(), Some(range));
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (120.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    let shifted = TickRange::try_new(Tick(60), Tick(120)).unwrap();
+    assert_eq!(host.pane(p2).unwrap().session().loop_range(), Some(shifted));
+
+    // 3. CommitPolicy::External freezes ClipFade preview in AwaitingCommitDecision across peer panes
+    // until accept/reject; WindowBlur preserves frozen preview while cancel_gesture clears pending.
+    host.set_commit_policy(crate::CommitPolicy::External);
+    let handle_y = host.update_snapshot(p1).unwrap().1.clips[0].row_y + 2.0;
+
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (180.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    // Active pane p1 sees live ClipFade; under `nle`, peer pane p2 also sees it via doc lease!
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[0]
+            .fade_in
+            .unwrap()
+            .envelope
+            .duration,
+        Tick(145)
+    );
+    #[cfg(feature = "nle")]
+    assert_eq!(
+        host.update_snapshot(p2).unwrap().1.clips[0]
+            .fade_in
+            .unwrap()
+            .envelope
+            .duration,
+        Tick(145)
+    );
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    // WindowBlur while awaiting external commit approval preserves frozen preview and pending tx.
+    host.dispatch_input(p1, TimelineInput::WindowBlur).unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[0]
+            .fade_in
+            .unwrap()
+            .envelope
+            .duration,
+        Tick(145)
+    );
+    // Explicit cancel_gesture invalidates pending transaction so accept_pending cannot publish it.
+    host.cancel_gesture(p1).unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert_eq!(
+        host.doc()
+            .clip(clip_id)
+            .unwrap()
+            .fades
+            .incoming
+            .unwrap()
+            .duration,
+        Tick(120)
+    );
+    // Drag again, release, and Reject reverts cleanly.
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (180.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.reject_pending().unwrap();
+    assert!(!host.pane(p1).unwrap().session().is_awaiting_commit());
+    // Drag again and Accept commits atomically with phase preserved.
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (180.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (205.0, handle_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.accept_pending().unwrap();
+    let committed = host.doc().clip(clip_id).unwrap().fades.incoming.unwrap();
+    assert_eq!(committed.start, Tick(-40));
+    assert_eq!(committed.duration, Tick(145));
+
+    // 4. Concurrent peer loop update cancels p1's active LoopRange drag instead of being overwritten.
+    let before_concurrent = host.pane(p1).unwrap().session().loop_range().unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (before_concurrent.start().0 as f32 + 20.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (before_concurrent.start().0 as f32 + 50.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    let peer_override = TickRange::try_new(Tick(10), Tick(50)).unwrap();
+    host.set_loop_range(p2, Some(peer_override)).unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (before_concurrent.start().0 as f32 + 50.0, ribbon_y),
+            modifiers: crate::Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().loop_range(),
+        Some(peer_override)
+    );
+    assert_eq!(
+        host.pane(p2).unwrap().session().loop_range(),
+        Some(peer_override)
+    );
+}

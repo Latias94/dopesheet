@@ -60,10 +60,16 @@ impl MultiViewHost {
 
     /// The first member seeds a group's clock. Later members adopt its current state.
     pub fn set_clock_binding(&mut self, id: SessionId, binding: ClockBinding) -> Result<()> {
-        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
-        if pane.clock == binding {
+        let old_binding = self.pane(id).ok_or(MISSING_PANE)?.clock;
+        if old_binding == binding {
             return Ok(());
         }
+        if self.panes[&id].session.active_gesture()
+            == Some(crate::interaction::GestureKind::LoopRange)
+        {
+            self.cancel_gesture(id)?;
+        }
+        let pane = self.panes.get_mut(&id).ok_or(MISSING_PANE)?;
         if let ClockBinding::Group(group) = pane.clock {
             let old = self.clocks.get_mut(&group).expect("registered clock");
             old.members -= 1;
@@ -115,7 +121,11 @@ impl MultiViewHost {
     ) {
         let before = current.revisions();
         let after = next.revisions();
-        if after != before
+        let loop_changed_without_rev = (current.loop_mode() != next.loop_mode()
+            || current.loop_selection() != next.loop_selection())
+            && after.loop_range == before.loop_range;
+        if !loop_changed_without_rev
+            && after != before
             && after.seek >= before.seek
             && after.state >= before.state
             && after.reset >= before.reset
@@ -165,7 +175,20 @@ impl MultiViewHost {
             }
             if playback.playhead() == clock.playhead()
                 && playback.cursor_unstarted() == clock.cursor_unstarted()
+                && playback.loop_mode() == clock.loop_mode()
+                && playback.loop_selection() == clock.loop_selection()
             {
+                return;
+            }
+            if playback.loop_mode() != clock.loop_mode()
+                || playback.loop_selection() != clock.loop_selection()
+            {
+                clock.adopt_state_preserving_revisions(&playback);
+                pane.session
+                    .playback_mut()
+                    .sync_commands_from(clock, pane.observed_clock);
+                pane.observe(clock);
+                self.propagate_clock(binding, Some(id));
                 return;
             }
         }
