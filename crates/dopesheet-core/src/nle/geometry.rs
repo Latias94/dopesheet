@@ -137,10 +137,14 @@ pub fn project_transition_envelope_for_placement(
 pub(super) enum MotionKind {
     #[default]
     Fixed,
+    /// Rigid per-clip pre-computed timeline shift applied independently of drag `delta`.
+    FixedShift(i64),
     Shift,
     Head,
     Tail,
     Slip,
+    /// Linked peer slip scaled by `f64::from_bits(bits)` (`peer_speed / primary_speed`).
+    SlipScaled(u64),
 }
 
 #[derive(Debug)]
@@ -189,21 +193,61 @@ impl Motion {
         matches!(self.kind, MotionKind::Tail | MotionKind::Shift)
     }
 
+    fn is_slip(&self) -> bool {
+        matches!(self.kind, MotionKind::Slip | MotionKind::SlipScaled(_))
+    }
+
+    fn fixed_shift(&self) -> i64 {
+        match self.kind {
+            MotionKind::FixedShift(shift) => shift,
+            _ => 0,
+        }
+    }
+
+    fn slip_delta(&self, delta: i64) -> GeometryResult<i64> {
+        match self.kind {
+            MotionKind::Slip => Ok(delta),
+            MotionKind::SlipScaled(bits) => {
+                if delta == 0 {
+                    return Ok(0);
+                }
+                let ratio = f64::from_bits(bits);
+                let scaled = libm::round(delta as f64 * ratio);
+                // 9_223_372_036_854_775_808.0 == 2^63; strict `<` keeps `as i64` in range.
+                if !scaled.is_finite()
+                    || scaled < -9_223_372_036_854_775_808.0
+                    || scaled >= 9_223_372_036_854_775_808.0
+                {
+                    return Err(ConstraintBlocker::WarpBoundsExceeded(self.clip.id));
+                }
+                Ok(scaled as i64)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn start_at_zero(&self) -> i128 {
+        i128::from(self.clip.start.0) + i128::from(self.fixed_shift())
+    }
+
     fn end_at_zero(&self) -> i128 {
-        i128::from(self.clip.start.0) + i128::from(self.clip.duration.0)
+        self.start_at_zero() + i128::from(self.clip.duration.0)
     }
 
     /// Exact inclusive `delta` range for which [`Self::range_at`] succeeds,
     /// assuming `delta = 0` is already valid.
     fn delta_range_bounds(&self) -> (i64, i64) {
-        let s0 = i128::from(self.clip.start.0);
+        let s0 = self.start_at_zero();
         let dur0 = i128::from(self.clip.duration.0);
         let e0 = s0 + dur0;
         let floor = i128::from(self.clip.start.0.min(0));
         let min_i64 = i128::from(i64::MIN);
         let max_i64 = i128::from(i64::MAX);
         let (lo, hi) = match self.kind {
-            MotionKind::Fixed | MotionKind::Slip => (min_i64, max_i64),
+            MotionKind::Fixed
+            | MotionKind::FixedShift(_)
+            | MotionKind::Slip
+            | MotionKind::SlipScaled(_) => (min_i64, max_i64),
             MotionKind::Shift => (floor - s0, max_i64 - e0),
             MotionKind::Head => ((floor - s0).max(dur0 - max_i64), dur0 - 1),
             MotionKind::Tail => (1 - dur0, (max_i64 - e0).min(max_i64 - dur0)),
@@ -216,8 +260,7 @@ impl Motion {
 
     pub(super) fn range_at(&self, delta: i64) -> GeometryResult<TickRange> {
         let floor = self.clip.start.0.min(0);
-        let start =
-            i128::from(self.clip.start.0) + i128::from(delta) * i128::from(self.moves_start());
+        let start = self.start_at_zero() + i128::from(delta) * i128::from(self.moves_start());
         let end = self.end_at_zero() + i128::from(delta) * i128::from(self.moves_end());
         if start < i128::from(floor) || end > i128::from(i64::MAX) {
             return Err(ConstraintBlocker::TimelineFloor);
@@ -241,10 +284,11 @@ impl Motion {
                 .checked_add(Tick(delta))
                 .ok_or(ConstraintBlocker::WarpBoundsExceeded(clip.id))?;
         }
-        if self.kind == MotionKind::Slip {
+        if self.is_slip() {
+            let sd = self.slip_delta(delta)?;
             clip.source_in = clip
                 .source_in
-                .checked_add(Tick(delta))
+                .checked_add(Tick(sd))
                 .ok_or(ConstraintBlocker::WarpBoundsExceeded(clip.id))?;
         }
         if matches!(self.kind, MotionKind::Head | MotionKind::Tail) {
@@ -284,13 +328,16 @@ impl Motion {
         } else {
             other.clip.id
         };
-        let translation = transition_translation(
-            (self.moves_start(), self.moves_end()),
-            (other.moves_start(), other.moves_end()),
-            original,
-            overlap,
-            Tick(delta),
-        );
+        let translation = match (self.kind, other.kind) {
+            (MotionKind::FixedShift(a), MotionKind::FixedShift(b)) if a == b => Tick(a),
+            _ => transition_translation(
+                (self.moves_start(), self.moves_end()),
+                (other.moves_start(), other.moves_end()),
+                original,
+                overlap,
+                Tick(delta),
+            ),
+        };
         if self.origin == self.clip.id
             && other.origin == other.clip.id
             && original.duration() == overlap.duration()
@@ -475,10 +522,10 @@ impl<'a> PreparedTrack<'a> {
             range_lo = range_lo.max(lo);
             range_hi = range_hi.min(hi);
 
-            let start = i128::from(motion.clip.start.0);
+            let start = motion.start_at_zero();
             let end = motion.end_at_zero();
             match motion.kind {
-                MotionKind::Fixed => {
+                MotionKind::Fixed | MotionKind::FixedShift(_) => {
                     max_stationary_dur = max_stationary_dur.max(motion.clip.duration.0);
                     stationary_sorted.push(IndexedInterval {
                         start,
@@ -487,7 +534,7 @@ impl<'a> PreparedTrack<'a> {
                         clip_idx,
                     });
                 }
-                MotionKind::Slip => {
+                MotionKind::Slip | MotionKind::SlipScaled(_) => {
                     has_slip = true;
                     non_fixed_indices.push(clip_idx);
                     body_change_indices.push(clip_idx);
@@ -552,7 +599,7 @@ impl<'a> PreparedTrack<'a> {
             for item in &stationary_sorted {
                 let entry = &clips[item.clip_idx];
                 let max_ov = entry.motion.clip.duration.0.min(max_rigid_dur);
-                if entry.motion.kind == MotionKind::Slip
+                if entry.motion.is_slip()
                     || !clip_guaranteed_handle_safe(&entry.motion.clip, entry.warp, max_ov)
                 {
                     handle_sensitive_stationary.push(item.clip_idx);
@@ -993,7 +1040,7 @@ fn find_slip_stationary_pairs(
 ) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for item in stationary_sorted {
-        if clips[item.clip_idx].motion.kind != MotionKind::Slip {
+        if !clips[item.clip_idx].motion.is_slip() {
             continue;
         }
         let pos = stationary_max_end.partition_point(|&end| end <= item.start);
@@ -1268,7 +1315,7 @@ fn validate_source_span(
         CoreError::EditRejected(_) => ConstraintBlocker::MediaHandleExhausted(id),
         _ => outside_warp,
     };
-    if warp.is_some() && motion.kind != MotionKind::Slip && first != last {
+    if warp.is_some() && !motion.is_slip() && first != last {
         // Body windows at consecutive integer deltas share at least an endpoint. Adding
         // transition handles keeps their union continuous. Within a boundary cell each
         // endpoint is affine, so its extreme occurs at the first or last delta.

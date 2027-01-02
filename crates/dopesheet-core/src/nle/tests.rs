@@ -813,11 +813,9 @@ fn zero_edits_and_empty_scopes_leave_the_redo_branch_and_peer_lease_intact() {
     ] {
         assert!(outcome.unwrap().is_no_change());
     }
-    assert_eq!(
-        plan_slide(&doc, a, 1).unwrap_err(),
-        PlanError::Blocked(ConstraintBlocker::SlideMissingNeighbors)
-    );
-    assert!(slide_feasibility(&doc, a).is_err());
+    // Single-sided Slide: `a` has right neighbor `b` (no left neighbor) and slides cleanly.
+    assert!(slide_feasibility(&doc, a).is_ok());
+    assert!(plan_slide(&doc, a, 1).is_ok());
     assert_eq!(
         plan_roll(&doc, a, c, 0).unwrap_err(),
         PlanError::Blocked(ConstraintBlocker::RollNotAdjacent)
@@ -1051,4 +1049,378 @@ proptest! {
             prop_assert_eq!((limit,blocker),expected);
         }
     }
+}
+
+#[test]
+fn linked_trim_and_slip_follow_or_ignore_links_atomically() {
+    let mut doc = TimelineDoc::new(DocId(301));
+    let video = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let audio = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+
+    let mut vc = media(10, 30);
+    vc.source_in = Tick(10);
+    vc.available_range = Some(range(0, 50));
+    let v = doc.add_clip(video, vc).unwrap();
+
+    let mut ac = media(10, 30);
+    ac.source_in = Tick(5);
+    ac.available_range = Some(range(0, 35));
+    let a = doc.add_clip(audio, ac).unwrap();
+    doc.add_link_group(&[v, a]).unwrap();
+
+    // FollowLinks trim feasibility intersects both clips' handle limits:
+    // video tail slack = 50 - 30 = 20, audio tail slack = 35 - 25 = 10 -> max = 10.
+    let linked_trim = trim_feasibility(&doc, v, TrimEdge::Tail).unwrap();
+    assert_eq!(linked_trim.contiguous_delta_range, (-19, 10));
+    assert_eq!(
+        linked_trim.max_blocker,
+        Some(ConstraintBlocker::MediaHandleExhausted(a))
+    );
+
+    // IgnoreLinks lets video trim up to its own +20 slack without modifying audio.
+    let solo_opts = NleEditOptions::default().ignore_links();
+    let solo_trim = trim_feasibility_with_options(&doc, v, TrimEdge::Tail, solo_opts).unwrap();
+    assert_eq!(solo_trim.contiguous_delta_range, (-19, 20));
+
+    // Apply FollowLinks tail trim by +8: both video and audio extend to [10, 38).
+    let plan = plan_trim(&doc, v, TrimEdge::Tail, 8)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(v).unwrap().range().unwrap(), range(10, 38));
+    assert_eq!(doc.clip(a).unwrap().range().unwrap(), range(10, 38));
+
+    // FollowLinks slip intersects head/tail media handles:
+    // video: src [10, 38] inside [0, 50] -> [-10, 12]
+    // audio: src [5, 33] inside [0, 35] -> [-5, 2]
+    let slip_f = slip_feasibility(&doc, v).unwrap();
+    assert_eq!(slip_f.contiguous_delta_range, (-5, 2));
+    assert_eq!(
+        slip_f.min_blocker,
+        Some(ConstraintBlocker::MediaHandleExhausted(a))
+    );
+    assert_eq!(
+        slip_f.max_blocker,
+        Some(ConstraintBlocker::MediaHandleExhausted(a))
+    );
+    let slip_plan = plan_slip(&doc, v, 2).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &slip_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.clip(v).unwrap().source_in, Tick(12));
+    assert_eq!(doc.clip(a).unwrap().source_in, Tick(7));
+    assert_eq!(doc.clip(v).unwrap().range().unwrap(), range(10, 38));
+    assert_eq!(doc.clip(a).unwrap().range().unwrap(), range(10, 38));
+}
+
+#[test]
+fn linked_slip_scales_linear_peer_speed_and_rejects_curve_warped_peer() {
+    let mut doc = TimelineDoc::new(DocId(302));
+    let v_track = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let a_track = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+
+    let mut v_clip = media(0, 10);
+    v_clip.source_in = Tick(20);
+    v_clip.available_range = Some(range(0, 100));
+    let v = doc.add_clip(v_track, v_clip).unwrap();
+
+    let mut a_clip = media(0, 10);
+    a_clip.time_warp = ClipTimeWarp::Linear(2.0);
+    a_clip.source_in = Tick(20);
+    a_clip.available_range = Some(range(0, 100));
+    let a = doc.add_clip(a_track, a_clip).unwrap();
+    doc.add_link_group(&[v, a]).unwrap();
+
+    let plan = plan_slip(&doc, v, 5).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(v).unwrap().source_in, Tick(25));
+    // 2.0x peer advances by 5 * 2 = 10 source ticks.
+    assert_eq!(doc.clip(a).unwrap().source_in, Tick(30));
+
+    // Curve-warped linked peer is rejected with explicit WarpBoundsExceeded blocker.
+    let warp = quadratic(&mut doc);
+    let mut w_clip = media(50, 60);
+    w_clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    w_clip.available_range = Some(range(-100, 1000));
+    let w = doc.add_clip(v_track, w_clip).unwrap();
+    let other = add(&mut doc, a_track, 50, 60);
+    doc.add_link_group(&[other, w]).unwrap();
+    let blocked = slip_feasibility(&doc, other).unwrap();
+    assert_eq!(blocked.contiguous_delta_range, (0, 0));
+    assert_eq!(
+        blocked.max_blocker,
+        Some(ConstraintBlocker::WarpBoundsExceeded(w))
+    );
+}
+
+#[test]
+fn slide_supports_left_only_right_only_and_isolated_clips() {
+    let mut doc = TimelineDoc::new(DocId(303));
+    let t1 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let left = add(&mut doc, t1, 0, 20);
+    let right = add(&mut doc, t1, 20, 40);
+
+    // Left-only neighbor: sliding `right` shifts `right` and trims `left` tail.
+    let p1 = plan_slide(&doc, right, -5).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &p1).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(0, 15));
+    assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(15, 35));
+
+    // Right-only neighbor: sliding `left` shifts `left` and trims `right` head with phase preserved.
+    let p2 = plan_slide(&doc, left, 4).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &p2).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(left).unwrap().range().unwrap(), range(4, 19));
+    assert_eq!(doc.clip(right).unwrap().range().unwrap(), range(19, 35));
+    assert_eq!(doc.clip(right).unwrap().warp_phase_offset, Tick(4));
+
+    // Neither neighbor: isolated clip slides as bounded move.
+    let t2 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let solo = add(&mut doc, t2, 10, 20);
+    let f = slide_feasibility(&doc, solo).unwrap();
+    assert_eq!(f.contiguous_delta_range.0, -10);
+    let p3 = plan_slide(&doc, solo, -6).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &p3).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(solo).unwrap().range().unwrap(), range(4, 14));
+}
+
+#[test]
+fn split_clones_curve_warp_into_independent_hidden_track_with_undo_redo() {
+    let mut doc = TimelineDoc::new(DocId(304));
+    let warp = quadratic(&mut doc);
+    let timeline = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let mut c = media(10, 30);
+    c.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    c.available_range = Some(range(-100, 1000));
+    let id = doc.add_clip(timeline, c).unwrap();
+
+    let tracks_before = doc.tracks().count();
+    let sample_at_25_before = doc.clip_source_tick_at(id, Tick(15).into()).unwrap();
+
+    let mut history = HistoryStack::default();
+    let split = plan_split(&doc, id, Tick(20))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let right_id = split.splits[0].right;
+    history
+        .record(
+            apply_plan(&mut doc, &split).unwrap().into_inner().unwrap(),
+            "Split warped",
+        )
+        .unwrap();
+
+    let left_warp = match doc.clip(id).unwrap().time_warp {
+        ClipTimeWarp::Curve(r) => r.track_id(),
+        other @ ClipTimeWarp::Linear(_) => panic!("expected curve warp on left, got {other:?}"),
+    };
+    let right_warp = match doc.clip(right_id).unwrap().time_warp {
+        ClipTimeWarp::Curve(r) => r.track_id(),
+        other @ ClipTimeWarp::Linear(_) => panic!("expected curve warp on right, got {other:?}"),
+    };
+    assert_eq!(left_warp, warp);
+    assert_ne!(right_warp, warp);
+    assert!(
+        doc.track(right_warp)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::HIDDEN)
+    );
+    assert_eq!(doc.tracks().count(), tracks_before + 1);
+    assert_eq!(
+        doc.clip_source_tick_at(right_id, Tick(5).into()).unwrap(),
+        sample_at_25_before
+    );
+
+    // Mutating the left warp curve must NOT alter the right fragment's source mapping.
+    let key_id = doc.curve_track(warp).unwrap().dense_to_key()[1];
+    let mutate = crate::transaction::EditDelta::new(
+        &doc,
+        alloc::vec![crate::transaction::EditOp::UpdateCurveKey {
+            track: warp,
+            id: key_id,
+            key: CurveKey::new(Tick(24), 100.0, KeyTangent::default()),
+        }],
+    );
+    apply_delta(&mut doc, &mutate)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(
+        doc.clip_source_tick_at(right_id, Tick(5).into()).unwrap(),
+        sample_at_25_before
+    );
+
+    // Re-test clean Undo/Redo from fresh split.
+    let mut doc2 = TimelineDoc::new(DocId(305));
+    let warp2 = quadratic(&mut doc2);
+    let t2 = track(&mut doc2, ClipPlacementPolicy::StrictNonOverlapping);
+    let mut c2 = media(10, 30);
+    c2.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp2));
+    c2.available_range = Some(range(-100, 1000));
+    let id2 = doc2.add_clip(t2, c2).unwrap();
+    let count0 = doc2.tracks().count();
+    let mut hist2 = HistoryStack::default();
+    let split2 = plan_split(&doc2, id2, Tick(20))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let right2 = split2.splits[0].right;
+    hist2
+        .record(
+            apply_plan(&mut doc2, &split2)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            "Split",
+        )
+        .unwrap();
+    assert_eq!(doc2.tracks().count(), count0 + 1);
+    hist2.undo(&mut doc2).unwrap().unwrap();
+    assert_eq!(doc2.tracks().count(), count0);
+    assert!(doc2.clip(right2).is_none());
+    hist2.redo(&mut doc2).unwrap().unwrap();
+    assert_eq!(doc2.tracks().count(), count0 + 1);
+    assert!(doc2.clip(right2).is_some());
+}
+
+#[test]
+fn ripple_delete_clips_closes_multiple_disjoint_gaps_and_markers_atomically() {
+    let mut doc = TimelineDoc::new(DocId(306));
+    let v = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let a = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let m = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+
+    let v1 = add(&mut doc, v, 0, 10);
+    let v2 = add(&mut doc, v, 10, 20); // delete (gap 10)
+    let v3 = add(&mut doc, v, 20, 30); // shifts -10 -> [10, 20)
+    let v4 = add(&mut doc, v, 40, 55); // delete (gap 15)
+    let v5 = add(&mut doc, v, 60, 70); // shifts -25 -> [35, 45)
+
+    let a_mid = add(&mut doc, a, 22, 32); // shifts -10 -> [12, 22)
+    let a_end = add(&mut doc, a, 60, 70); // shifts -25 -> [35, 45)
+
+    let m_inside = put_marker(&mut doc, m, 15); // removed
+    let m_mid = put_marker(&mut doc, m, 25); // shifts -10 -> 15
+    let m_end = put_marker(&mut doc, m, 65); // shifts -25 -> 40
+
+    let opts = RippleOptions {
+        spanning: SpanningClipPolicy::Block,
+        markers: MarkerRipplePolicy::RippleWithTrack,
+        preview: RipplePreviewMode::GhostOverlay,
+    };
+    let mut history = HistoryStack::default();
+    let plan =
+        plan_ripple_delete_clips(&doc, &[v2, v4], &[v, a, m], opts, NleEditOptions::default())
+            .unwrap()
+            .into_inner()
+            .unwrap();
+    history
+        .record(
+            apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap(),
+            "Ripple delete clips",
+        )
+        .unwrap();
+
+    assert!(doc.clip(v2).is_none());
+    assert!(doc.clip(v4).is_none());
+    assert_eq!(doc.clip(v1).unwrap().range().unwrap(), range(0, 10));
+    assert_eq!(doc.clip(v3).unwrap().range().unwrap(), range(10, 20));
+    assert_eq!(doc.clip(v5).unwrap().range().unwrap(), range(35, 45));
+    assert_eq!(doc.clip(a_mid).unwrap().range().unwrap(), range(12, 22));
+    assert_eq!(doc.clip(a_end).unwrap().range().unwrap(), range(35, 45));
+    assert!(doc.marker(m_inside).is_none());
+    assert_eq!(doc.marker(m_mid).unwrap().range.start(), Tick(15));
+    assert_eq!(doc.marker(m_end).unwrap().range.start(), Tick(40));
+
+    history.undo(&mut doc).unwrap().unwrap();
+    assert!(doc.clip(v2).is_some());
+    assert!(doc.clip(v4).is_some());
+    assert_eq!(doc.clip(v5).unwrap().range().unwrap(), range(60, 70));
+    assert_eq!(doc.marker(m_end).unwrap().range.start(), Tick(65));
+}
+
+#[test]
+fn ripple_delete_range_and_insert_gap_handle_spanning_clips_and_markers() {
+    let mut doc = TimelineDoc::new(DocId(307));
+    let v = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let m = doc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    let span_clip = add(&mut doc, v, 0, 50);
+    let tail_clip = add(&mut doc, v, 50, 70);
+    let marker = put_marker(&mut doc, m, 60);
+
+    // Insert gap at 20 of duration 15 with AutoSplit: splits [0, 50) -> [0, 20) + [35, 65), shifts tail to [65, 85), marker to 75.
+    let gap_opts = RippleOptions {
+        spanning: SpanningClipPolicy::AutoSplit,
+        markers: MarkerRipplePolicy::RippleWithTrack,
+        preview: RipplePreviewMode::GhostOverlay,
+    };
+    let gap_plan = plan_insert_gap(
+        &doc,
+        &[v, m],
+        Tick(20),
+        Tick(15),
+        gap_opts,
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    let right_frag = gap_plan.splits[0].right;
+    apply_plan(&mut doc, &gap_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.clip(span_clip).unwrap().range().unwrap(), range(0, 20));
+    assert_eq!(
+        doc.clip(right_frag).unwrap().range().unwrap(),
+        range(35, 65)
+    );
+    assert_eq!(doc.clip(tail_clip).unwrap().range().unwrap(), range(65, 85));
+    assert_eq!(doc.marker(marker).unwrap().range.start(), Tick(75));
+
+    // Negative duration rejected.
+    assert!(
+        plan_insert_gap(
+            &doc,
+            &[v],
+            Tick(20),
+            Tick(-5),
+            gap_opts,
+            NleEditOptions::default()
+        )
+        .is_err()
+    );
+
+    // Ripple delete range [10, 45): trims span_clip to [0, 10), trims right_frag to [10, 30), shifts tail_clip to [30, 50) and marker to 40.
+    let del_plan = plan_ripple_delete_range(
+        &doc,
+        &[v, m],
+        range(10, 45),
+        RippleOptions {
+            markers: MarkerRipplePolicy::RippleWithTrack,
+            ..RippleOptions::default()
+        },
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    apply_plan(&mut doc, &del_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.clip(span_clip).unwrap().range().unwrap(), range(0, 10));
+    assert_eq!(
+        doc.clip(right_frag).unwrap().range().unwrap(),
+        range(10, 30)
+    );
+    assert_eq!(doc.clip(tail_clip).unwrap().range().unwrap(), range(30, 50));
+    assert_eq!(doc.marker(marker).unwrap().range.start(), Tick(40));
 }

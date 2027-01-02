@@ -1044,6 +1044,8 @@ impl TimelineSession {
                     ClipAction::Move(_) => (CommitKind::Moved, "Move clips"),
                     ClipAction::Trim(..) => (CommitKind::Trimmed, "Trim clip"),
                     ClipAction::Roll { .. } => (CommitKind::Rolled, "Roll edit"),
+                    ClipAction::Slip(_) => (CommitKind::Edited, "Slip clip"),
+                    ClipAction::Slide(_) => (CommitKind::Moved, "Slide clip"),
                     ClipAction::Ripple { .. } => (CommitKind::Rippled, "Ripple edit"),
                 };
                 outcome.pending_action = drag.finish(doc)?.map(|plan| PendingAction::Timeline {

@@ -5,16 +5,33 @@ use alloc::{
 };
 
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, LinkGroupId, TrackId};
-use crate::model::{Clip, TimelineDoc, TrackKind};
+use crate::id::{ClipId, LinkGroupId, ScalarCurveRef, TrackId};
+use crate::model::{
+    Clip, ClipTimeWarp, CurveTrack, TimelineDoc, TrackFlags, TrackKind, TrackProperties,
+};
 use crate::time::{Tick, TickRange};
 
-use super::draft::{Draft, MarkerEdit, owner_of, require_nonempty, with_linked};
+use super::draft::{Draft, MarkerEdit, expand_members, owner_of, require_nonempty};
 use super::geometry::MotionKind;
 use super::{
     ConstraintBlocker, EditFeasibility, MarkerRipplePolicy, NleEditOptions, PlanOutcome,
     PlanResult, RippleOptions, SpanningClipPolicy, SplitRecord,
 };
+
+/// Clones a warp [`CurveTrack`] and its [`TrackProperties`] (marking it [`TrackFlags::HIDDEN`])
+/// for an independent right split fragment.
+pub fn clone_warp_curve_on_split(
+    doc: &TimelineDoc,
+    warp_track: TrackId,
+) -> Result<(CurveTrack, TrackProperties)> {
+    let entry = doc
+        .track(warp_track)
+        .ok_or(CoreError::InvalidHandle("clip warp curve"))?;
+    let curve = doc.curve_track(warp_track)?.clone();
+    let mut properties = entry.properties().clone();
+    properties.flags |= TrackFlags::HIDDEN;
+    Ok((curve, properties))
+}
 
 fn validate_scope_track(doc: &TimelineDoc, track: TrackId) -> Result<()> {
     match doc
@@ -271,7 +288,7 @@ fn split_many<'a>(
 ) -> PlanResult<Draft<'a>> {
     let mut draft = Draft::new(doc, options);
     let mut groups = RightGroups::new();
-    for member in with_linked(doc, ids.iter().copied())? {
+    for member in expand_members(doc, ids.iter().copied(), options.link_policy)? {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
             let owner = owner_of(doc, member)?;
@@ -440,6 +457,321 @@ pub fn plan_ripple_delete_with_options(
     draft.plan(shift)
 }
 
+/// Checks whether excising `range` across `tracks` and closing the gap succeeds.
+pub fn check_ripple_delete_range(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    range: TickRange,
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<()> {
+    let (draft, shift) = ripple_delete(doc, tracks, range, options.markers, edit)?;
+    Ok(draft.validate_span(shift, shift)?)
+}
+
+/// Splits spanning clips at `range.start()` and `range.end()`, removes clips/fragments inside
+/// `range`, and closes the gap cleanly.
+pub fn plan_ripple_delete_range(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    range: TickRange,
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    let (draft, shift) = ripple_delete(doc, tracks, range, options.markers, edit)?;
+    draft.plan(shift)
+}
+
+/// Checks whether inserting a gap of `duration` ticks at `at` succeeds.
+pub fn check_insert_gap(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    at: Tick,
+    duration: Tick,
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<()> {
+    if duration < Tick::ZERO {
+        return Err(ConstraintBlocker::MinClipDuration.into());
+    }
+    check_ripple_with_options(doc, tracks, at, duration.0, options, edit)
+}
+
+/// Splits spanning clips at `at` (per `options.spanning`) and shifts clips and markers
+/// at or after `at` right by `duration` ticks.
+pub fn plan_insert_gap(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    at: Tick,
+    duration: Tick,
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    if duration < Tick::ZERO {
+        return Err(ConstraintBlocker::MinClipDuration.into());
+    }
+    plan_ripple_with_options(doc, tracks, at, duration.0, options, edit)
+}
+
+/// Checks whether deleting `clips` and closing their merged timeline intervals succeeds.
+pub fn check_ripple_delete_clips(
+    doc: &TimelineDoc,
+    clips: &[ClipId],
+    ripple_tracks: &[TrackId],
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<()> {
+    let Some(draft) = ripple_delete_clips(doc, clips, ripple_tracks, options, edit)? else {
+        return Ok(());
+    };
+    Ok(draft.validate_span(0, 0)?)
+}
+
+/// Merges selected clips' timeline intervals into sorted disjoint union spans, deletes the clips,
+/// and shifts all subsequent clips and markers on affected tracks left by the cumulative closed
+/// gap in one atomic [`super::EditPlan`].
+pub fn plan_ripple_delete_clips(
+    doc: &TimelineDoc,
+    clips: &[ClipId],
+    ripple_tracks: &[TrackId],
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<PlanOutcome> {
+    let Some(draft) = ripple_delete_clips(doc, clips, ripple_tracks, options, edit)? else {
+        return Ok(PlanOutcome::NoChange);
+    };
+    draft.plan(0)
+}
+
+fn merge_disjoint_spans(mut raw: Vec<(Tick, Tick)>) -> PlanResult<Vec<TickRange>> {
+    raw.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(Tick, Tick)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(start, end)| {
+            let dur = end
+                .checked_sub(start)
+                .ok_or(ConstraintBlocker::TimelineFloor)?;
+            let range =
+                TickRange::try_new(start, dur).map_err(|_| ConstraintBlocker::TimelineFloor)?;
+            require_nonempty(range)?;
+            Ok(range)
+        })
+        .collect()
+}
+
+fn cumulative_closed_shift(tick: Tick, spans: &[TickRange]) -> PlanResult<i64> {
+    let mut closed = 0_i128;
+    for span in spans {
+        if span.end() <= tick {
+            closed = closed
+                .checked_add(i128::from(span.duration().0))
+                .ok_or(ConstraintBlocker::TimelineFloor)?;
+        } else {
+            break;
+        }
+    }
+    let neg = closed
+        .checked_neg()
+        .ok_or(ConstraintBlocker::TimelineFloor)?;
+    i64::try_from(neg).map_err(|_| ConstraintBlocker::TimelineFloor.into())
+}
+
+fn subtract_spans(clip_range: TickRange, spans: &[TickRange]) -> Vec<(Tick, Tick)> {
+    let mut pieces = Vec::new();
+    let mut cursor = clip_range.start();
+    let clip_end = clip_range.end();
+    for span in spans {
+        if span.end() <= cursor {
+            continue;
+        }
+        if span.start() >= clip_end {
+            break;
+        }
+        if span.start() > cursor {
+            pieces.push((cursor, span.start()));
+        }
+        cursor = cursor.max(span.end());
+        if cursor >= clip_end {
+            break;
+        }
+    }
+    if cursor < clip_end {
+        pieces.push((cursor, clip_end));
+    }
+    pieces
+}
+
+fn ripple_delete_clips<'a>(
+    doc: &'a TimelineDoc,
+    clips: &[ClipId],
+    ripple_tracks: &[TrackId],
+    options: RippleOptions,
+    edit: NleEditOptions,
+) -> PlanResult<Option<Draft<'a>>> {
+    let scope = Scope::new(doc, ripple_tracks)?;
+    let delete_set = expand_members(doc, clips.iter().copied(), edit.link_policy)?;
+    if delete_set.is_empty() {
+        for &track in scope.selected.iter() {
+            doc.ensure_track_editable(track)?;
+        }
+        return Ok(None);
+    }
+
+    let mut raw_spans = Vec::with_capacity(delete_set.len());
+    let mut affected_clip_tracks = BTreeSet::new();
+    for &track in scope.selected.iter() {
+        if doc.clip_track(track).is_ok() {
+            affected_clip_tracks.insert(track);
+        }
+    }
+    for &id in &delete_set {
+        let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+        let r = clip.range()?;
+        raw_spans.push((r.start(), r.end()));
+        affected_clip_tracks.insert(owner_of(doc, id)?);
+    }
+    let spans = merge_disjoint_spans(raw_spans)?;
+    let first_start = spans[0].start();
+
+    let mut draft = Draft::new(doc, edit);
+    for &track in scope.selected.iter() {
+        draft.check_lock(track);
+    }
+    for &track in &affected_clip_tracks {
+        draft.check_lock(track);
+    }
+    for &id in &delete_set {
+        draft.remove(owner_of(doc, id)?, id)?;
+    }
+
+    let mut seeds = BTreeSet::new();
+    for &track in &affected_clip_tracks {
+        for &id in doc.clip_track(track)?.clips() {
+            if delete_set.contains(&id) {
+                continue;
+            }
+            if draft.clip(id)?.range()?.end() > first_start {
+                seeds.insert(id);
+            }
+        }
+    }
+    let participants = expand_members(doc, seeds, edit.link_policy)?;
+    let mut right_groups = RightGroups::new();
+    for id in participants {
+        if delete_set.contains(&id) {
+            continue;
+        }
+        let clip = draft.clip(id)?;
+        let owner = owner_of(doc, id)?;
+        let placement = clip.range()?;
+        let overlaps_any = spans.iter().any(|&span| placement.overlaps(span));
+        if !overlaps_any {
+            let shift = cumulative_closed_shift(placement.start(), &spans)?;
+            if shift != 0 {
+                draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+            }
+            continue;
+        }
+        match options.spanning {
+            SpanningClipPolicy::Block => {
+                draft.block(ConstraintBlocker::SpanningClipBlocked(id));
+            }
+            SpanningClipPolicy::ShiftDownstreamOnly => {
+                let shift = cumulative_closed_shift(placement.start(), &spans)?;
+                if shift != 0 {
+                    draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                }
+            }
+            SpanningClipPolicy::AutoSplit => {
+                let pieces = subtract_spans(placement, &spans);
+                if pieces.is_empty() {
+                    draft.remove(owner, id)?;
+                } else {
+                    let (first_s, first_e) = pieces[0];
+                    let first_frag = draft.fragment(clip, first_s, first_e)?;
+                    let first_shift = cumulative_closed_shift(first_s, &spans)?;
+                    let first_motion = if first_shift == 0 {
+                        MotionKind::Fixed
+                    } else {
+                        MotionKind::FixedShift(first_shift)
+                    };
+                    draft.put(owner, first_frag, first_motion)?;
+                    for &(piece_s, piece_e) in &pieces[1..] {
+                        let mut right = draft.fragment(clip, piece_s, piece_e)?;
+                        right.link_group = None;
+                        let shift = cumulative_closed_shift(piece_s, &spans)?;
+                        let motion = if shift == 0 {
+                            MotionKind::Fixed
+                        } else {
+                            MotionKind::FixedShift(shift)
+                        };
+                        let right_id = draft.add(owner, right, motion, Some(clip.id))?;
+                        if let ClipTimeWarp::Curve(ScalarCurveRef(warp_track)) = clip.time_warp {
+                            draft.clone_warp_curve_for_clip(right_id, warp_track)?;
+                        }
+                        if let Some(group) = clip.link_group {
+                            right_groups.entry(group).or_default().push(right_id);
+                        }
+                        draft.splits.push(SplitRecord {
+                            original: clip.id,
+                            left: clip.id,
+                            right: right_id,
+                            cut_tick: first_e,
+                            original_local_offset: piece_s
+                                .checked_sub(clip.start)
+                                .ok_or(ConstraintBlocker::MinClipDuration)?,
+                            old_link_group: clip.link_group,
+                            right_link_group: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    finish_groups(&mut draft, right_groups)?;
+
+    if options.markers != MarkerRipplePolicy::Fixed {
+        for (track_id, entry) in doc.tracks() {
+            let TrackKind::Marker(markers) = entry.kind() else {
+                continue;
+            };
+            if options.markers == MarkerRipplePolicy::RippleWithTrack
+                && scope.selected.binary_search(&track_id).is_err()
+            {
+                continue;
+            }
+            for &marker_id in markers.markers() {
+                let marker = doc
+                    .marker(marker_id)
+                    .ok_or(CoreError::InvalidHandle("marker"))?;
+                let start = marker.range.start();
+                if spans.iter().any(|span| span.contains(start)) {
+                    draft.marker(track_id, MarkerEdit::Remove(marker.clone()));
+                } else {
+                    let shift = cumulative_closed_shift(start, &spans)?;
+                    if shift != 0 {
+                        draft.marker(track_id, MarkerEdit::ShiftBy(marker.clone(), shift));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(draft))
+}
+
 fn ripple_delete<'a>(
     doc: &'a TimelineDoc,
     tracks: &[TrackId],
@@ -459,7 +791,7 @@ fn ripple_delete<'a>(
             seeds.insert(id);
         }
     }
-    let participants = with_linked(doc, seeds)?;
+    let participants = expand_members(doc, seeds, edit_options.link_policy)?;
     let mut group_sides = BTreeMap::<LinkGroupId, (bool, bool, bool)>::new();
     for &id in &participants {
         let clip = draft.clip(id)?;
@@ -587,6 +919,9 @@ fn split_clip(
     let mut right = draft.fragment(clip, right_start, clip.range()?.end())?;
     right.link_group = None;
     let right = draft.add(track, right, right_motion, Some(clip.id))?;
+    if let ClipTimeWarp::Curve(ScalarCurveRef(warp_track)) = clip.time_warp {
+        draft.clone_warp_curve_for_clip(right, warp_track)?;
+    }
     draft.put(track, left, MotionKind::Fixed)?;
     if let Some(group) = clip.link_group {
         groups.entry(group).or_default().push(right);

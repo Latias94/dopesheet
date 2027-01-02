@@ -4,9 +4,11 @@ use alloc::{
 };
 
 use crate::error::{CoreError, Result};
-use crate::id::{ClipId, LinkGroupId, TrackId};
+use crate::id::{ClipId, LinkGroupId, ScalarCurveRef, TrackId};
 use crate::model::doc::edit::{clip_id_at, link_id_at};
-use crate::model::{Clip, Marker, TimelineDoc};
+use crate::model::{
+    Clip, ClipTimeWarp, CurveTrack, Marker, TimelineDoc, TrackFlags, TrackKind, TrackProperties,
+};
 use crate::time::{Tick, TickRange};
 use crate::transaction::{EditDelta, EditOp};
 
@@ -16,12 +18,14 @@ use super::geometry::{
 };
 use super::{
     ConstraintBlocker, CrossfadeEditPolicy, EditFeasibility, EditPlan, FadePlacement,
-    NleEditOptions, PlanOutcome, PlanResult, SplitRecord, project_clip_fades_for_placement,
+    LinkEditPolicy, NleEditOptions, PlanOutcome, PlanResult, SplitRecord,
+    project_clip_fades_for_placement,
 };
 
 #[derive(Debug)]
 pub(super) enum MarkerEdit {
     Shift(Marker),
+    ShiftBy(Marker, i64),
     Remove(Marker),
 }
 
@@ -34,6 +38,9 @@ pub(super) struct Draft<'a> {
     new_clips: Vec<(TrackId, ClipId)>,
     right_groups: Vec<Vec<ClipId>>,
     markers: Vec<(TrackId, MarkerEdit)>,
+    cloned_warps: Vec<(Option<TrackId>, TrackId, CurveTrack, TrackProperties)>,
+    warp_remaps: BTreeMap<ClipId, TrackId>,
+    track_alloc: Option<TimelineDoc>,
     edit_point_bounds: (i128, i128),
     blocked: Option<ConstraintBlocker>,
 }
@@ -48,9 +55,35 @@ impl<'a> Draft<'a> {
             new_clips: Vec::new(),
             right_groups: Vec::new(),
             markers: Vec::new(),
+            cloned_warps: Vec::new(),
+            warp_remaps: BTreeMap::new(),
+            track_alloc: None,
             edit_point_bounds: (i128::MIN, i128::MAX),
             blocked: None,
         }
+    }
+
+    /// Clones `orig_warp_track` into a fresh hidden [`CurveTrack`] and binds `right_clip`
+    /// to the newly allocated track ID upon plan emission.
+    pub fn clone_warp_curve_for_clip(
+        &mut self,
+        right_clip: ClipId,
+        orig_warp_track: TrackId,
+    ) -> Result<TrackId> {
+        let orig_entry = self
+            .doc
+            .track(orig_warp_track)
+            .ok_or(CoreError::InvalidHandle("clip warp curve"))?;
+        let orig_curve = self.doc.curve_track(orig_warp_track)?.clone();
+        let parent = orig_entry.parent();
+        let mut props = orig_entry.properties().clone();
+        props.flags |= TrackFlags::HIDDEN;
+        let allocator = self.track_alloc.get_or_insert_with(|| self.doc.clone());
+        let new_track_id = allocator.add_track(parent, TrackKind::Curve(orig_curve.clone()))?;
+        self.cloned_warps
+            .push((parent, new_track_id, orig_curve, props));
+        self.warp_remaps.insert(right_clip, new_track_id);
+        Ok(new_track_id)
     }
 
     pub fn clip(&self, id: ClipId) -> Result<&'a Clip> {
@@ -208,9 +241,15 @@ impl<'a> Draft<'a> {
             })?;
         }
         for (_, edit) in &self.markers {
-            if let MarkerEdit::Shift(marker) = edit {
-                validate_shift_marker(marker, first)?;
-                validate_shift_marker(marker, last)?;
+            match edit {
+                MarkerEdit::Shift(marker) => {
+                    validate_shift_marker(marker, first)?;
+                    validate_shift_marker(marker, last)?;
+                }
+                MarkerEdit::ShiftBy(marker, shift) => {
+                    validate_shift_marker(marker, *shift)?;
+                }
+                MarkerEdit::Remove(_) => {}
             }
         }
         Ok(())
@@ -295,9 +334,24 @@ impl<'a> Draft<'a> {
         })?;
         let mut ops = Vec::new();
         let mut affected = BTreeSet::new();
+        // Emit cloned hidden warp curves first so newly split right fragments resolve their handles.
+        for (parent, track_id, curve, properties) in self.cloned_warps {
+            ops.push(EditOp::AddTrack {
+                parent,
+                kind: TrackKind::Curve(curve),
+            });
+            ops.push(EditOp::SetTrackProperties {
+                track: track_id,
+                properties,
+            });
+            affected.insert(track_id);
+        }
         // Allocation order matches the model's free stack, including pre-existing vacant slots.
         for &(track, id) in &self.new_clips {
-            let clip = self.tracks[&track].clips[&id].clip_at(delta)?;
+            let mut clip = self.tracks[&track].clips[&id].clip_at(delta)?;
+            if let Some(&new_warp) = self.warp_remaps.get(&id) {
+                clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(new_warp));
+            }
             ops.push(EditOp::AddClip { track, clip });
             affected.insert(track);
         }
@@ -363,6 +417,14 @@ impl<'a> Draft<'a> {
                         marker: shift_marker(&marker, delta)?,
                     }
                 }
+                MarkerEdit::ShiftBy(marker, shift) => {
+                    let id = marker.id;
+                    EditOp::ReplaceMarker {
+                        track,
+                        id,
+                        marker: shift_marker(&marker, shift)?,
+                    }
+                }
                 MarkerEdit::Remove(marker) => EditOp::RemoveMarker {
                     track,
                     id: marker.id,
@@ -382,6 +444,26 @@ impl<'a> Draft<'a> {
             splits: self.splits,
             affected_tracks,
         }))
+    }
+}
+
+/// Expands `seeds` through link groups when `policy == LinkEditPolicy::FollowLinks`,
+/// or validates and deduplicates `seeds` directly when `policy == LinkEditPolicy::IgnoreLinks`.
+pub(super) fn expand_members(
+    doc: &TimelineDoc,
+    seeds: impl IntoIterator<Item = ClipId>,
+    policy: LinkEditPolicy,
+) -> Result<BTreeSet<ClipId>> {
+    match policy {
+        LinkEditPolicy::FollowLinks => with_linked(doc, seeds),
+        LinkEditPolicy::IgnoreLinks => {
+            let mut members = BTreeSet::new();
+            for id in seeds {
+                doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+                members.insert(id);
+            }
+            Ok(members)
+        }
     }
 }
 
