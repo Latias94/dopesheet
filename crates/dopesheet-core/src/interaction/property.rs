@@ -154,13 +154,119 @@ pub fn plan_key_field_edit(
     plan_update_curve_key(doc, track, id, key)
 }
 
-/// Atomically updates or inserts keys across all member tracks of a [`crate::model::ChannelGroup`]
-/// (`Vec2`, `Vec3`, `Vec4`, `ColorRgba`, `Euler`) at `tick` in one [`EditDelta`].
-pub fn plan_set_compound_values(
+/// Stages an upsert (update existing or optionally insert) of a single scalar curve key at `tick`,
+/// preserving any `pre_value` step delta and recalculating affected automatic tangents.
+pub(super) fn stage_curve_value_at_tick(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    tick: Tick,
+    value: f64,
+    allow_insert: bool,
+    tangent_recalc: &mut TangentRecalc,
+) -> Result<()> {
+    if !value.is_finite() {
+        return Err(CoreError::NonFiniteOrOutOfDomain("curve key value"));
+    }
+    let curve = doc.curve_track(track)?;
+    let ids = curve.dense_to_key();
+    if let Ok(idx) = curve.times().binary_search(&tick) {
+        doc.ensure_track_editable(track)?;
+        let mut keys: Vec<CurveKey> = (0..ids.len())
+            .map(|i| curve.key(ids[i]).expect("live scalar key"))
+            .collect();
+        let old = keys[idx];
+        if old.value.to_bits() == value.to_bits() {
+            return Ok(());
+        }
+        let delta_v = value - old.value;
+        if !delta_v.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("curve key delta"));
+        }
+        let mut updated = old;
+        updated.value = value;
+        if let Some(pre) = updated.pre_value.as_mut() {
+            let shifted = *pre + delta_v;
+            if !shifted.is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("curve key pre_value"));
+            }
+            *pre = shifted;
+        }
+        validate_curve_key(updated)?;
+        keys[idx] = updated;
+        tangent_recalc.run(&mut keys, [idx], curve.smooth_mode, curve.cyclic_handles)?;
+        let mut changes = Vec::new();
+        for (i, &k) in keys.iter().enumerate() {
+            validate_curve_key(k)?;
+            let orig = curve.key(ids[i]).expect("live scalar key");
+            if !same_key(orig, k) {
+                changes.push((ids[i], k));
+            }
+        }
+        if changes.len() == 1 {
+            let (id, key) = changes[0];
+            delta
+                .forward_ops
+                .push(EditOp::UpdateCurveKey { track, id, key });
+            delta.dirty_tracks.push(track);
+        } else if !changes.is_empty() {
+            delta
+                .forward_ops
+                .push(EditOp::UpdateCurveKeys { track, changes });
+            delta.dirty_tracks.push(track);
+        }
+    } else if allow_insert {
+        doc.ensure_track_editable(track)?;
+        let mut keys: Vec<CurveKey> = (0..ids.len())
+            .map(|i| curve.key(ids[i]).expect("live scalar key"))
+            .collect();
+        let insert_idx = curve.times().partition_point(|&t| t < tick);
+        let inserted = CurveKey::new(tick, value, KeyTangent::default());
+        validate_curve_key(inserted)?;
+        keys.insert(insert_idx, inserted);
+        tangent_recalc.run(
+            &mut keys,
+            [insert_idx],
+            curve.smooth_mode,
+            curve.cyclic_handles,
+        )?;
+        validate_curve_key(keys[insert_idx])?;
+        delta.forward_ops.push(EditOp::InsertCurveKey {
+            track,
+            key: keys[insert_idx],
+        });
+        let mut neighbor_changes = Vec::new();
+        for (i, &k) in keys.iter().enumerate() {
+            if i == insert_idx {
+                continue;
+            }
+            validate_curve_key(k)?;
+            let orig_idx = if i < insert_idx { i } else { i - 1 };
+            let orig = curve.key(ids[orig_idx]).expect("live scalar key");
+            if !same_key(orig, k) {
+                neighbor_changes.push((ids[orig_idx], k));
+            }
+        }
+        if !neighbor_changes.is_empty() {
+            delta.forward_ops.push(EditOp::UpdateCurveKeys {
+                track,
+                changes: neighbor_changes,
+            });
+        }
+        delta.dirty_tracks.push(track);
+    }
+    Ok(())
+}
+
+/// Atomically updates or inserts keys at `tick` only on member tracks of a
+/// [`crate::model::ChannelGroup`] whose bit `(1 << i)` is set in `dirty_mask`.
+/// Untouched channels are neither modified nor spuriously keyed.
+pub fn plan_set_compound_values_masked(
     doc: &TimelineDoc,
     group_id: ChannelGroupId,
     tick: Tick,
     values: &[f64],
+    dirty_mask: u8,
 ) -> Result<EditDelta> {
     let group = doc
         .channel_group(group_id)
@@ -171,101 +277,43 @@ pub fn plan_set_compound_values(
             "compound value count does not match channel group",
         ));
     }
-    for &value in values {
+    for (i, (&track, &value)) in tracks.iter().zip(values.iter()).enumerate() {
+        if i >= 8 || (dirty_mask & (1u8 << i)) == 0 {
+            continue;
+        }
         if !value.is_finite() {
             return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
         }
+        doc.ensure_track_editable(track)?;
     }
     let mut delta = EditDelta::new(doc, Vec::new());
     let mut tangent_recalc = TangentRecalc::default();
-    for (&track, &value) in tracks.iter().zip(values.iter()) {
-        doc.ensure_track_editable(track)?;
-        let curve = doc.curve_track(track)?;
-        let ids = curve.dense_to_key();
-        let mut keys: Vec<CurveKey> = (0..ids.len())
-            .map(|i| curve.key(ids[i]).expect("live scalar key"))
-            .collect();
-        if let Ok(idx) = curve.times().binary_search(&tick) {
-            let old = keys[idx];
-            if old.value.to_bits() == value.to_bits() {
-                continue;
-            }
-            let delta_v = value - old.value;
-            if !delta_v.is_finite() {
-                return Err(CoreError::NonFiniteOrOutOfDomain("compound channel delta"));
-            }
-            let mut updated = old;
-            updated.value = value;
-            if let Some(pre) = updated.pre_value.as_mut() {
-                let shifted = *pre + delta_v;
-                if !shifted.is_finite() {
-                    return Err(CoreError::NonFiniteOrOutOfDomain(
-                        "compound channel pre_value",
-                    ));
-                }
-                *pre = shifted;
-            }
-            validate_curve_key(updated)?;
-            keys[idx] = updated;
-            tangent_recalc.run(&mut keys, [idx], curve.smooth_mode, curve.cyclic_handles)?;
-            let mut changes = Vec::new();
-            for (i, &k) in keys.iter().enumerate() {
-                validate_curve_key(k)?;
-                let orig = curve.key(ids[i]).expect("live scalar key");
-                if !same_key(orig, k) {
-                    changes.push((ids[i], k));
-                }
-            }
-            if changes.len() == 1 {
-                let (id, key) = changes[0];
-                delta
-                    .forward_ops
-                    .push(EditOp::UpdateCurveKey { track, id, key });
-                delta.dirty_tracks.push(track);
-            } else if !changes.is_empty() {
-                delta
-                    .forward_ops
-                    .push(EditOp::UpdateCurveKeys { track, changes });
-                delta.dirty_tracks.push(track);
-            }
-        } else {
-            let insert_idx = curve.times().partition_point(|&t| t < tick);
-            let inserted = CurveKey::new(tick, value, KeyTangent::default());
-            validate_curve_key(inserted)?;
-            keys.insert(insert_idx, inserted);
-            tangent_recalc.run(
-                &mut keys,
-                [insert_idx],
-                curve.smooth_mode,
-                curve.cyclic_handles,
-            )?;
-            validate_curve_key(keys[insert_idx])?;
-            delta.forward_ops.push(EditOp::InsertCurveKey {
-                track,
-                key: keys[insert_idx],
-            });
-            let mut neighbor_changes = Vec::new();
-            for (i, &k) in keys.iter().enumerate() {
-                if i == insert_idx {
-                    continue;
-                }
-                validate_curve_key(k)?;
-                let orig_idx = if i < insert_idx { i } else { i - 1 };
-                let orig = curve.key(ids[orig_idx]).expect("live scalar key");
-                if !same_key(orig, k) {
-                    neighbor_changes.push((ids[orig_idx], k));
-                }
-            }
-            if !neighbor_changes.is_empty() {
-                delta.forward_ops.push(EditOp::UpdateCurveKeys {
-                    track,
-                    changes: neighbor_changes,
-                });
-            }
-            delta.dirty_tracks.push(track);
+    for (i, (&track, &value)) in tracks.iter().zip(values.iter()).enumerate() {
+        if i >= 8 || (dirty_mask & (1u8 << i)) == 0 {
+            continue;
         }
+        stage_curve_value_at_tick(
+            doc,
+            &mut delta,
+            track,
+            tick,
+            value,
+            true,
+            &mut tangent_recalc,
+        )?;
     }
     Ok(delta)
+}
+
+/// Atomically updates or inserts keys across all member tracks of a [`crate::model::ChannelGroup`]
+/// (`Vec2`, `Vec3`, `Vec4`, `ColorRgba`, `Euler`) at `tick` in one [`EditDelta`].
+pub fn plan_set_compound_values(
+    doc: &TimelineDoc,
+    group_id: ChannelGroupId,
+    tick: Tick,
+    values: &[f64],
+) -> Result<EditDelta> {
+    plan_set_compound_values_masked(doc, group_id, tick, values, u8::MAX)
 }
 
 pub fn plan_clip_field_edit(
@@ -512,5 +560,50 @@ mod tests {
         assert_eq!(cy.values(), &[0.0, 40.0, 20.0]);
         assert!(cy.tangents()[0].out_dv > 0.0);
         assert!(cy.tangents()[2].in_dv > 0.0 || cy.tangents()[2].in_dv < 0.0);
+    }
+
+    #[test]
+    fn compound_values_masked_never_inserts_keys_on_untouched_channels() {
+        let mut doc = TimelineDoc::new(DocId(823));
+        let mut x = CurveTrack::default();
+        x.insert_key(CurveKey::new(Tick(10), 1.0, KeyTangent::default()))
+            .unwrap();
+        let tx = doc.add_track(None, TrackKind::Curve(x)).unwrap();
+        // Y has no key at Tick(10); Z has a key at Tick(0) only and is locked.
+        let ty = doc
+            .add_track(None, TrackKind::Curve(CurveTrack::default()))
+            .unwrap();
+        let mut z = CurveTrack::default();
+        z.insert_key(CurveKey::new(Tick(0), 5.0, KeyTangent::default()))
+            .unwrap();
+        let tz = doc.add_track(None, TrackKind::Curve(z)).unwrap();
+        let mut props = doc.track(tz).unwrap().properties().clone();
+        props.flags.set(TrackFlags::LOCKED, true);
+        doc.set_track_properties(tz, props).unwrap();
+
+        let group_id = doc
+            .add_channel_group(ChannelGroup::Vec3([tx, ty, tz]))
+            .unwrap();
+
+        // Only channel 0 (X) is dirty: Y must NOT get a key inserted, locked Z must NOT block.
+        let delta =
+            plan_set_compound_values_masked(&doc, group_id, Tick(10), &[9.0, 99.0, 99.0], 0b001)
+                .unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        assert_eq!(doc.curve_track(tx).unwrap().times(), &[Tick(10)]);
+        assert_eq!(doc.curve_track(tx).unwrap().values(), &[9.0]);
+        assert_eq!(doc.curve_track(ty).unwrap().times(), []);
+        assert_eq!(doc.curve_track(tz).unwrap().times(), &[Tick(0)]);
+
+        // Zero mask returns an empty no-op delta without inserting keys.
+        let empty =
+            plan_set_compound_values_masked(&doc, group_id, Tick(10), &[0.0, 0.0, 0.0], 0).unwrap();
+        assert!(empty.forward_ops.is_empty());
+
+        // Marking locked channel Z dirty rejects cleanly.
+        assert!(matches!(
+            plan_set_compound_values_masked(&doc, group_id, Tick(10), &[9.0, 0.0, 7.0], 0b100),
+            Err(CoreError::LockedTrack(t)) if t == tz
+        ));
     }
 }

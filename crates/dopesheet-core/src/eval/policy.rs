@@ -2,7 +2,7 @@
 
 use super::BatchTracks;
 use crate::TrackId;
-use crate::model::{TimelineDoc, TrackFlags};
+use crate::model::{TimelineDoc, TrackFlags, TrackKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MuteBehavior {
@@ -131,6 +131,20 @@ impl EvalPolicy {
         result
     }
 
+    /// True when `track` is a non-group writer track that satisfies this policy's
+    /// effective solo criteria (solo-eligible and not blocked by mute/lock filters).
+    /// Matches [`TimelineDoc::has_effective_solo`] under `EvalPolicy::playback()`.
+    pub(super) fn is_effective_solo_writer(self, doc: &TimelineDoc, track: TrackId) -> bool {
+        let Some(entry) = doc.track(track) else {
+            return false;
+        };
+        if matches!(entry.kind(), TrackKind::Group) {
+            return false;
+        }
+        let eligibility = self.eligibility(doc, track);
+        eligibility.solo_eligible && !eligibility.blocked
+    }
+
     /// Flagged activation and external document writers are time-independent.
     /// For effective document solo, represented tracks use their actual request gains.
     pub(super) fn static_solo(
@@ -152,17 +166,9 @@ impl EvalPolicy {
         }
         for track in tracks {
             covered.intern(track);
-            if self.solo_inheritance == SoloInheritance::SelfAndAncestors {
-                for parent in doc.ancestors_of(track) {
-                    covered.intern(parent);
-                }
-            }
         }
-        doc.tracks().any(|(id, entry)| {
-            entry.properties().flags.contains(TrackFlags::SOLO)
-                && !covered.contains(id)
-                && !self.eligibility(doc, id).blocked
-        })
+        doc.tracks()
+            .any(|(id, _)| !covered.contains(id) && self.is_effective_solo_writer(doc, id))
     }
 }
 

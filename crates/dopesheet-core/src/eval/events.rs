@@ -9,7 +9,7 @@ use crate::time::{Tick, TickRange, TickReal};
 mod warp;
 #[cfg(feature = "edit")]
 pub(crate) use warp::visit_clip_media_spans;
-pub(super) use warp::{ClipSourceMap, SourceTime};
+pub(super) use warp::{ClipSourceMap, SourceTime, span_turning_times};
 pub use warp::{sample_warped_clip_events, visit_warped_clip_events};
 
 /// An advance traverses edges. A seek samples the discrete state at the destination.

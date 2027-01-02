@@ -456,3 +456,68 @@ fn plans_reject_earlier_updates_in_the_same_lease_and_preview_scalar_axes() {
         0
     );
 }
+
+#[test]
+fn document_effective_solo_respects_external_group_siblings_and_skips_group_only_solo() {
+    let mut doc = TimelineDoc::new(DocId(35));
+    let solo_group = doc.add_track(None, TrackKind::Group).unwrap();
+    flags(&mut doc, solo_group, TrackFlags::SOLO);
+    let in_plan_muted = axis(&mut doc, Some(solo_group), 10.0);
+    flags(&mut doc, in_plan_muted, TrackFlags::MUTE);
+    let external_sibling = axis(&mut doc, Some(solo_group), 20.0);
+    let unrelated = axis(&mut doc, None, 30.0);
+
+    let policy = EvalPolicy {
+        solo_scope: SoloScope::Document,
+        ..EvalPolicy::playback()
+    };
+
+    // Plan contains muted child `in_plan_muted` + `unrelated`. External sibling `external_sibling`
+    // inherits SOLO from `solo_group` and is unmuted -> `unrelated` MUST be silenced.
+    let mut batch = CompiledCurveBatch::new();
+    batch
+        .compile_with_policy(
+            &doc,
+            &[request(in_plan_muted, 0), request(unrelated, 1)],
+            2,
+            policy,
+        )
+        .unwrap();
+    let mut out = [0.0; 2];
+    batch
+        .evaluate(&doc, TickReal::ZERO, &[1.0, 2.0], &mut out)
+        .unwrap();
+    assert_eq!(out, [1.0, 2.0]);
+
+    // Same when `in_plan_muted` is unmuted but has zero request weight: `external_sibling`
+    // still activates effective document solo so `unrelated` stays silenced.
+    flags(&mut doc, in_plan_muted, TrackFlags::default());
+    let zero_req = CurveEvalRequest {
+        track: in_plan_muted,
+        slot: 0,
+        weight: 0.0,
+        blend: BlendMode::Override,
+    };
+    batch
+        .compile_with_policy(&doc, &[zero_req, request(unrelated, 1)], 2, policy)
+        .unwrap();
+    batch
+        .evaluate(&doc, TickReal::ZERO, &[1.0, 2.0], &mut out)
+        .unwrap();
+    assert_eq!(out, [1.0, 2.0]);
+
+    // Now mute `external_sibling` and `in_plan_muted`: `solo_group` itself is only a Group
+    // with no unmuted leaf writers -> `has_effective_solo` is false -> `unrelated` MUST play!
+    flags(&mut doc, in_plan_muted, TrackFlags::MUTE);
+    flags(&mut doc, external_sibling, TrackFlags::MUTE);
+    #[cfg(feature = "edit")]
+    assert!(!doc.has_effective_solo());
+    batch
+        .compile_with_policy(&doc, &[request(unrelated, 0)], 1, policy)
+        .unwrap();
+    let mut out1 = [0.0];
+    batch
+        .evaluate(&doc, TickReal::ZERO, &[1.0], &mut out1)
+        .unwrap();
+    assert_eq!(out1, [30.0]);
+}

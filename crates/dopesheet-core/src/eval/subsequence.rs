@@ -246,10 +246,12 @@ impl<'a, R: SubSequenceResolver> Compiler<'a, '_, R> {
         if self.policy.solo_scope == SoloScope::Document {
             for (id, _) in doc.tracks() {
                 consume(&mut self.work, doc.ancestors_of(id).count(), self.max_work)?;
-                let e = self.policy.eligibility(doc, id);
-                if e.solo_eligible
-                    && (self.policy.solo_activation == SoloActivation::Flagged || !e.blocked)
-                {
+                let active = if self.policy.solo_activation == SoloActivation::Flagged {
+                    self.policy.eligibility(doc, id).solo_eligible
+                } else {
+                    self.policy.is_effective_solo_writer(doc, id)
+                };
+                if active {
                     solo = true;
                     break;
                 }
@@ -547,15 +549,51 @@ impl SubSequenceWorkspace {
     }
 }
 
-fn child_time(parent: &TimelineDoc, child: &TimelineDoc, time: TickReal) -> Result<TickReal> {
-    let n = i128::from(child.timebase().ticks_per_second);
-    let d = i128::from(parent.timebase().ticks_per_second);
+/// Exact Euclidean-floor Q64.64 timebase scaling shared by playback and navigation.
+fn scale_timebase_q64_64(from_tps: i64, to_tps: i64, time: TickReal) -> Result<TickReal> {
+    if from_tps == to_tps {
+        return Ok(time);
+    }
+    let divisor = gcd(
+        u128::from(to_tps.unsigned_abs()),
+        u128::from(from_tps.unsigned_abs()),
+    ) as u128;
+    let num = (to_tps as u128) / divisor;
+    let den = (from_tps as u128) / divisor;
+    let den_signed = den as i128;
     let raw = time.raw_q64_64();
-    (raw / d)
-        .checked_mul(n)
-        .and_then(|v| v.checked_add((raw % d) * n / d))
-        .map(TickReal)
-        .ok_or(CoreError::ArithmeticOverflow)
+    let quot = raw.div_euclid(den_signed);
+    let rem = raw.rem_euclid(den_signed) as u128;
+    // rem < den < 2^63 and num < 2^63, so rem * num < 2^126 cannot overflow u128.
+    let frac_part = (rem * num) / den;
+    if quot >= 0 {
+        let whole = (quot as u128)
+            .checked_mul(num)
+            .and_then(|v| v.checked_add(frac_part))
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        i128::try_from(whole)
+            .map(TickReal)
+            .map_err(|_| CoreError::ArithmeticOverflow)
+    } else {
+        let prod = quot
+            .unsigned_abs()
+            .checked_mul(num)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        let neg_mag = prod - frac_part;
+        match neg_mag.cmp(&(1_u128 << 127)) {
+            Ordering::Equal => Ok(TickReal(i128::MIN)),
+            Ordering::Less => Ok(TickReal(-(neg_mag as i128))),
+            Ordering::Greater => Err(CoreError::ArithmeticOverflow),
+        }
+    }
+}
+
+fn child_time(parent: &TimelineDoc, child: &TimelineDoc, time: TickReal) -> Result<TickReal> {
+    scale_timebase_q64_64(
+        parent.timebase().ticks_per_second,
+        child.timebase().ticks_per_second,
+        time,
+    )
 }
 
 struct Mixer<'a> {
@@ -1562,14 +1600,12 @@ impl ParentTimeMap {
 }
 
 fn scale_timebase(from: &TimelineDoc, to: &TimelineDoc, time: TickReal) -> Option<TickReal> {
-    if from.timebase().ticks_per_second == to.timebase().ticks_per_second {
-        return Some(time);
-    }
-    let ratio = Exact::new(
-        i128::from(to.timebase().ticks_per_second),
-        i128::from(from.timebase().ticks_per_second),
-    );
-    Exact::real(time).mul(ratio).ok()?.quantize().ok()
+    scale_timebase_q64_64(
+        from.timebase().ticks_per_second,
+        to.timebase().ticks_per_second,
+        time,
+    )
+    .ok()
 }
 
 /// Maps a parent timeline timestamp into child source time for linear-warp clips without
@@ -1799,7 +1835,8 @@ fn map_child_to_parent_linear(
     let search_lo = lap_lo.max(anchor_lap.saturating_sub(4));
     let search_hi = lap_hi.min(anchor_lap.saturating_add(4));
 
-    let mut in_bounds_count = 0usize;
+    let mut unique_in_bounds: Option<TickReal> = None;
+    let mut multiple_in_bounds = false;
     let mut best_in_bounds: Option<(u128, TickReal)> = None;
     let mut best_any: Option<(u128, TickReal)> = None;
 
@@ -1814,7 +1851,11 @@ fn map_child_to_parent_linear(
         };
         let dist = parent.0.abs_diff(ref_anchor.0);
         if parent >= clip_start && parent <= clip_end {
-            in_bounds_count += 1;
+            match unique_in_bounds {
+                None => unique_in_bounds = Some(parent),
+                Some(prev) if prev != parent => multiple_in_bounds = true,
+                Some(_) => {}
+            }
             if best_in_bounds.is_none_or(|(best_d, _)| dist < best_d) {
                 best_in_bounds = Some((dist, parent));
             }
@@ -1825,8 +1866,8 @@ fn map_child_to_parent_linear(
     }
 
     if let Some((_, best)) = best_in_bounds {
-        let total_laps = lap_hi.saturating_sub(lap_lo).saturating_add(1);
-        Some(if in_bounds_count == 1 && total_laps <= 1 {
+        let searched_all_laps = search_lo == lap_lo && search_hi == lap_hi;
+        Some(if !multiple_in_bounds && searched_all_laps {
             ParentTimeMap::Unique(best)
         } else {
             ParentTimeMap::NearestBranch(best)
@@ -1840,47 +1881,6 @@ fn map_child_to_parent_linear(
     }
 }
 
-fn cubic_bezier_extrema_t(y0: f64, y1: f64, y2: f64, y3: f64) -> ([f64; 2], usize) {
-    let d0 = y1 - y0;
-    let d1 = y2 - y1;
-    let d2 = y3 - y2;
-    let a = d0 - 2.0 * d1 + d2;
-    let b = 2.0 * (d1 - d0);
-    let c = d0;
-    let mut roots = [0.0; 2];
-    let mut count = 0;
-    if libm::fabs(a) <= 1e-12 {
-        if libm::fabs(b) > 1e-12 {
-            let t = -c / b;
-            if t > 1e-9 && t < 1.0 - 1e-9 {
-                roots[count] = t;
-                count += 1;
-            }
-        }
-    } else {
-        let disc = b * b - 4.0 * a * c;
-        if disc >= 0.0 {
-            let sqrt_d = libm::sqrt(disc);
-            for sign in [-1.0, 1.0] {
-                let t = (-b + sign * sqrt_d) / (2.0 * a);
-                if t > 1e-9 && t < 1.0 - 1e-9 {
-                    roots[count] = t;
-                    count += 1;
-                }
-            }
-        }
-    }
-    if count == 2 && roots[0] > roots[1] {
-        roots.swap(0, 1);
-    }
-    (roots, count)
-}
-
-fn eval_cubic_1d(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
-    let u = 1.0 - t;
-    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
-}
-
 fn collect_monotone_breakpoints(clip: &Clip, curve: &CurveTrack) -> Vec<TickReal> {
     let dur = TickReal::from_tick(clip.duration);
     let mut pts = Vec::new();
@@ -1889,10 +1889,8 @@ fn collect_monotone_breakpoints(clip: &Clip, curve: &CurveTrack) -> Vec<TickReal
 
     let phase = i128::from(clip.warp_phase_offset.0);
     let phase_end = phase + i128::from(clip.duration.0);
-    let times = curve.times();
-    let values = curve.values();
-    let tangents = curve.tangents();
-    let keys = curve.dense_to_key();
+    let samples = curve.samples();
+    let times = samples.times();
 
     for i in 0..times.len() {
         let t_i = i128::from(times[i].0);
@@ -1906,42 +1904,13 @@ fn collect_monotone_breakpoints(clip: &Clip, curve: &CurveTrack) -> Vec<TickReal
         if t_next <= phase || t_i >= phase_end {
             continue;
         }
-        let tan0 = tangents[i];
-        if tan0.interpolation != crate::curve::Interpolation::CubicBezier {
-            continue;
-        }
-        let tan1 = tangents[i + 1];
-        let span_i128 = t_next - t_i;
-        let span = span_i128 as f64;
-        if !(span > 0.0 && span.is_finite()) {
-            continue;
-        }
-        let ((out_dt, out_dv), (in_dt, in_dv)) =
-            crate::curve::monotone_span_handles(span, &tan0, &tan1);
-        let y0 = values[i];
-        let y3 = curve.pre_value_by_key(keys[i + 1]).unwrap_or(values[i + 1]);
-        let y1 = y0 + out_dv;
-        let y2 = y3 + in_dv;
-        let (roots, count) = cubic_bezier_extrema_t(y0, y1, y2, y3);
-        let base_local_ticks = t_i - phase;
-        for &t in &roots[..count] {
-            let dx = eval_cubic_1d(0.0, out_dt, span + in_dt, span, t);
-            if !dx.is_finite() {
-                continue;
-            }
-            let whole = libm::floor(dx);
-            let frac = dx - whole;
-            if let Ok(frac_tr) = TickReal::try_from_f64(frac) {
-                let local_whole = base_local_ticks.saturating_add(whole as i128);
-                if local_whole >= 0
-                    && local_whole <= i128::from(clip.duration.0)
-                    && let Some(local_tr) =
-                        TickReal::from_tick(Tick(local_whole as i64)).checked_add(frac_tr)
-                    && local_tr > TickReal::ZERO
-                    && local_tr < dur
-                {
-                    pts.push(local_tr);
-                }
+        let (turns, count) = super::events::span_turning_times(samples, i);
+        for &t in &turns[..count] {
+            if let Ok(local_tr) = super::events::shift_time(t, -phase)
+                && local_tr > TickReal::ZERO
+                && local_tr < dur
+            {
+                pts.push(local_tr);
             }
         }
     }
@@ -2216,8 +2185,8 @@ pub fn compute_child_active_range_for_child(
     };
 
     let (src_lo, src_hi) = if let Some(media) = clip.loop_range().ok()? {
-        let span_width = u_hi.raw_q64_64().checked_sub(u_lo.raw_q64_64())?;
-        let media_width = i128::from(media.duration().0) << TickReal::FRAC_BITS;
+        let span_width = u_hi.raw_q64_64().abs_diff(u_lo.raw_q64_64());
+        let media_width = (media.duration().0 as u128) << TickReal::FRAC_BITS;
         if span_width >= media_width {
             (
                 TickReal::from_tick(media.start()),
@@ -2647,5 +2616,182 @@ mod mapping_tests {
         pp2.loop_mode = ClipLoopMode::PingPong;
         let pp2_active = compute_child_active_range(&doc, &pp2).unwrap();
         assert_eq!(pp2_active, tr(0, 10));
+    }
+
+    #[test]
+    fn easing_warp_breakpoints_invert_back_bounce_and_elastic_curves() {
+        use crate::curve::{EasingDir, EasingKind, EasingSpec};
+
+        let mut doc = TimelineDoc::new(DocId(11));
+
+        for (idx, spec) in [
+            EasingSpec {
+                kind: EasingKind::Back,
+                dir: EasingDir::In,
+            },
+            EasingSpec {
+                kind: EasingKind::Bounce,
+                dir: EasingDir::Out,
+            },
+            EasingSpec {
+                kind: EasingKind::Elastic,
+                dir: EasingDir::InOut,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let track = doc
+                .add_track(None, TrackKind::Clip(ClipTrack::default()))
+                .unwrap();
+            let mut curve = CurveTrack::default();
+            curve
+                .insert_key(CurveKey::new(
+                    Tick(0),
+                    0.0,
+                    KeyTangent {
+                        interpolation: Interpolation::Easing(spec),
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+            curve
+                .insert_key(CurveKey::new(Tick(1000), 1000.0, KeyTangent::default()))
+                .unwrap();
+            let warp = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+            let mut clip = Clip::new(
+                tr(0, 1000),
+                Tick(0),
+                FrameRate::default(),
+                PayloadId(10 + idx as u64),
+            )
+            .unwrap();
+            clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+            let cid = doc.add_clip(track, clip).unwrap();
+            let clip_ref = doc.clip(cid).unwrap();
+            let bps = collect_monotone_breakpoints(clip_ref, doc.curve_track(warp).unwrap());
+            assert!(
+                bps.len() >= 3,
+                "expected analytic turning breakpoints for {spec:?}, got {bps:?}"
+            );
+
+            // Sample an interior point on a non-monotonic branch and verify round-trip inversion.
+            let sample_t = match spec.kind {
+                EasingKind::Back => TickReal::from_tick(Tick(200)), // negative overshoot branch
+                EasingKind::Bounce => TickReal::from_tick(Tick(500)), // first bounce trough
+                EasingKind::Elastic => TickReal::from_tick(Tick(650)), // post-midpoint oscillation
+                _ => unreachable!(),
+            };
+            let child_t = map_parent_to_child_with_doc(&doc, None, clip_ref, sample_t).unwrap();
+            let inv =
+                map_child_to_parent_detailed(&doc, None, clip_ref, child_t, None, Some(sample_t))
+                    .unwrap();
+            assert!(
+                inv.time().0.abs_diff(sample_t.0) <= (1_u128 << 54),
+                "easing {spec:?} inversion missed branch: sample={sample_t:?} child={child_t:?} inv={inv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_span_looped_active_range_does_not_overflow_signed_diff() {
+        let doc = TimelineDoc::new(DocId(12));
+        // u_lo = -5e18, u_hi = +5e18 -> signed i128 diff in Q64.64 exceeds i128::MAX!
+        let mut clip = Clip::new(
+            TickRange::try_new(Tick(0), Tick(5_000_000_000_000_000_000)).unwrap(),
+            Tick(-5_000_000_000_000_000_000),
+            FrameRate::default(),
+            PayloadId(1),
+        )
+        .unwrap();
+        clip.time_warp = ClipTimeWarp::Linear(2.0);
+        clip.available_range = Some(tr(0, 1_000));
+        clip.loop_mode = ClipLoopMode::Loop;
+        let active = compute_child_active_range(&doc, &clip).unwrap();
+        assert_eq!(active, tr(0, 1_000));
+    }
+
+    #[test]
+    fn euclidean_timebase_scaler_matches_exact_floor_on_negative_subticks() {
+        for (from_tps, to_tps) in [
+            (3, 1),
+            (3, 2),
+            (3, 4),
+            (705_600_000, 48_000),
+            (48_000, 705_600_000),
+        ] {
+            let ratio = Exact::new(i128::from(to_tps), i128::from(from_tps));
+            for raw in [
+                -1_i128,
+                -2,
+                -5,
+                -(1_i128 << 64) - 1,
+                0,
+                1,
+                5,
+                (1_i128 << 64) + 1,
+            ] {
+                let t = TickReal(raw);
+                let scaled = scale_timebase_q64_64(from_tps, to_tps, t).unwrap();
+                let expected = Exact::real(t).mul(ratio).unwrap().quantize().unwrap();
+                assert_eq!(
+                    scaled, expected,
+                    "mismatch for {from_tps}->{to_tps} at raw={raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linear_loop_inverse_classifies_unique_single_period_hits_as_unique() {
+        let doc = TimelineDoc::new(DocId(13));
+        // 1 exact period: clip [0, 100), media [0, 100), speed 1.0.
+        let mut looped =
+            Clip::new(tr(0, 100), Tick(0), FrameRate::default(), PayloadId(1)).unwrap();
+        looped.available_range = Some(tr(0, 100));
+        looped.loop_mode = ClipLoopMode::Loop;
+        let hit = map_child_to_parent_detailed(
+            &doc,
+            None,
+            &looped,
+            TickReal::from_tick(Tick(50)),
+            None,
+            Some(TickReal::from_tick(Tick(10))),
+        )
+        .unwrap();
+        assert_eq!(hit, ParentTimeMap::Unique(TickReal::from_tick(Tick(50))));
+
+        // PingPong turn seam at media.end() = 100 has one distinct parent point (100).
+        let mut pp = Clip::new(tr(0, 100), Tick(0), FrameRate::default(), PayloadId(2)).unwrap();
+        pp.available_range = Some(tr(0, 100));
+        pp.loop_mode = ClipLoopMode::PingPong;
+        let seam = map_child_to_parent_detailed(
+            &doc,
+            None,
+            &pp,
+            TickReal::from_tick(Tick(100)),
+            None,
+            Some(TickReal::from_tick(Tick(50))),
+        )
+        .unwrap();
+        assert_eq!(seam, ParentTimeMap::Unique(TickReal::from_tick(Tick(100))));
+
+        // Multi-period loop [0, 250) hits child 25 at both parent 25 and 125 -> NearestBranch.
+        let mut multi = Clip::new(tr(0, 250), Tick(0), FrameRate::default(), PayloadId(3)).unwrap();
+        multi.available_range = Some(tr(0, 100));
+        multi.loop_mode = ClipLoopMode::Loop;
+        let branch = map_child_to_parent_detailed(
+            &doc,
+            None,
+            &multi,
+            TickReal::from_tick(Tick(25)),
+            None,
+            Some(TickReal::from_tick(Tick(120))),
+        )
+        .unwrap();
+        assert_eq!(
+            branch,
+            ParentTimeMap::NearestBranch(TickReal::from_tick(Tick(125)))
+        );
     }
 }

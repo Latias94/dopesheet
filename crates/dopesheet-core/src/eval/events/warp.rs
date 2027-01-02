@@ -979,6 +979,26 @@ fn step_toward(origin: TickReal, target: TickReal, step: u128) -> TickReal {
     }
 }
 
+pub(in crate::eval) fn span_turning_times(
+    samples: CurveSamples<'_>,
+    index: usize,
+) -> ([TickReal; 12], usize) {
+    let span = WarpSpan::new(samples, index);
+    let turns = turns::parameters(span);
+    let mut out = [TickReal::ZERO; 12];
+    let mut len = 0;
+    let left = TickReal::from_tick(span.left_tick);
+    let right = TickReal::from_tick(span.right_tick);
+    for i in 0..turns.len() {
+        let t = span.time_at(turns.get(i));
+        if t > left && t < right && (len == 0 || t != out[len - 1]) {
+            out[len] = t;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
 #[derive(Clone, Copy)]
 struct WarpSpan<'a> {
     left_tick: Tick,
