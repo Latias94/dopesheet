@@ -296,19 +296,19 @@ impl CompoundEditSession {
     /// [`Self::cancel`].
     pub fn prepare_commit(&mut self, doc: &TimelineDoc) -> Result<Option<CompoundCommitPlan>> {
         doc.validate_stamp(self.stamp)?;
-        let mut any_dirty_changed = false;
+        let mut effective_mask = 0u8;
         let mut needs_insert = false;
         for i in 0..self.track_ids.len() {
             if (self.dirty_mask & (1u8 << i)) != 0
                 && self.current_values[i].to_bits() != self.base_authored_values[i].to_bits()
             {
-                any_dirty_changed = true;
+                effective_mask |= 1u8 << i;
                 if self.existing_key_ids[i].is_none() {
                     needs_insert = true;
                 }
             }
         }
-        if !any_dirty_changed {
+        if effective_mask == 0 {
             return Ok(None);
         }
         if !needs_insert {
@@ -323,11 +323,12 @@ impl CompoundEditSession {
                 }
             };
         }
-        let delta = crate::interaction::plan_set_compound_values(
+        let delta = crate::interaction::plan_set_compound_values_masked(
             doc,
             self.group_id,
             self.tick,
             &self.current_values,
+            effective_mask,
         )?;
         if delta.forward_ops.is_empty() {
             return Ok(None);
@@ -873,7 +874,7 @@ impl InspectorModel {
 
     /// Plans a single atomic batch delta updating (or inserting) keys at `snap.tick` across all
     /// member tracks of a [`CompoundInspectorSnapshot`], delegating to core
-    /// [`crate::interaction::plan_set_compound_values`] to preserve `pre_value`, recalculate
+    /// [`crate::interaction::plan_set_compound_values_masked`] to preserve `pre_value`, recalculate
     /// tangents, and reject locked member tracks atomically.
     pub fn plan_set_compound_values(
         doc: &TimelineDoc,
@@ -884,9 +885,10 @@ impl InspectorModel {
         Self::plan_set_compound_values_masked(doc, snap, values, full_mask)
     }
 
-    /// Plans an atomic compound edit merging only channels selected by `dirty_mask` against
-    /// `snap.authored_values`, so untouched channels never overwrite raw authored keys with
-    /// modifier-clamped outputs.
+    /// Plans an atomic compound edit updating or inserting keys ONLY on channels selected by
+    /// `dirty_mask`, delegating to [`crate::interaction::plan_set_compound_values_masked`] so
+    /// untouched channels are neither overwritten with modifier-clamped outputs nor spuriously
+    /// keyed.
     pub fn plan_set_compound_values_masked(
         doc: &TimelineDoc,
         snap: &CompoundInspectorSnapshot,
@@ -901,25 +903,15 @@ impl InspectorModel {
         }
         let valid_mask = dirty_mask & channel_mask_for_len(snap.track_ids.len());
         if valid_mask == 0 {
-            for &tid in &snap.track_ids {
-                doc.ensure_track_editable(tid)?;
-            }
             return Ok(EditOutcome::NoChange);
         }
-        let mut merged = Vec::with_capacity(snap.track_ids.len());
-        for i in 0..snap.track_ids.len() {
-            if (valid_mask & (1u8 << i)) != 0 {
-                let val = values[i];
-                if !val.is_finite() {
-                    return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
-                }
-                merged.push(val);
-            } else {
-                merged.push(snap.authored_values[i]);
-            }
-        }
-        let delta =
-            crate::interaction::plan_set_compound_values(doc, snap.group_id, snap.tick, &merged)?;
+        let delta = crate::interaction::plan_set_compound_values_masked(
+            doc,
+            snap.group_id,
+            snap.tick,
+            values,
+            valid_mask,
+        )?;
         if delta.forward_ops.is_empty() {
             return Ok(EditOutcome::NoChange);
         }

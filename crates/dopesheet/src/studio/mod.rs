@@ -9,6 +9,7 @@
 mod breadcrumb;
 mod context_menu;
 mod curve_field;
+mod edit_gate;
 mod feedback;
 mod history;
 mod inspector;
@@ -30,6 +31,7 @@ pub use context_menu::{
 pub use curve_field::{
     CurveFieldSpec, drag_speed_for_unit, format_curve_value, parse_curve_value, unit_suffix,
 };
+pub use edit_gate::FrameEditGate;
 pub use feedback::{DragFeedbackCapsule, FeedbackTone, format_drag_feedback};
 pub use history::{HistoryEntryView, HistoryPanelModel};
 pub use inspector::{
@@ -44,7 +46,7 @@ pub use layout::{
     key_allows_repeat,
 };
 pub use outliner::{
-    DropZone, FilterChipState, InlineRenameState, OutlinerController, OutlinerFlag,
+    DropZone, FilterChipState, InlineRenameState, OutlinerAction, OutlinerController, OutlinerFlag,
 };
 pub use palette::{Rgba8, TimelinePalette};
 pub use symmetry::{mirror_track_name, resolve_mirror_target_tracks};

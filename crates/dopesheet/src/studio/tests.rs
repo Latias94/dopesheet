@@ -1574,6 +1574,11 @@ fn inspector_wave3_scoped_text_doc_identity_primary_selection_modifiers_and_comp
         doc_copy.curve_track(tg).unwrap().key(kg).unwrap().value,
         2.5
     );
+    // Untouched channel B (which had no key at Tick(50)) was NOT spuriously keyed!
+    assert_eq!(
+        doc_copy.curve_track(tb).unwrap().times(),
+        &[Tick(0), Tick(100)]
+    );
 
     // 4. CompoundEditSession: Begin -> Live Preview -> Non-Consuming Freeze -> Reject -> Cancel.
     let mut edit = CompoundEditSession::begin(&mut doc, SessionId(11), &snap).unwrap();
@@ -2235,4 +2240,611 @@ fn feedback_and_symmetry_wave3_i128_musical_zero_alloc_and_digit_lr() {
     for non_symmetric in ["Cleft", "Bright", "Fright", "Leftover", "Righteous"] {
         assert_eq!(mirror_track_name(non_symmetric), None);
     }
+}
+
+#[test]
+fn s4_p1_6_compound_masked_commit_never_keys_untouched_channels() {
+    let mut doc = TimelineDoc::new(DocId(601));
+
+    // Three channels in a Vec3 group: R has keys at 0 and 100 (none at 50);
+    // G has keys at 0 and 100 (none at 50); B has keys at 0 and 100 (none at 50).
+    let make_curve = || {
+        let mut c = CurveTrack::default();
+        c.insert_key(sample_key(0, 0.0, Interpolation::Linear, TangentMode::Auto))
+            .unwrap();
+        c.insert_key(sample_key(
+            100,
+            10.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+        c
+    };
+    let tr = doc.add_track(None, TrackKind::Curve(make_curve())).unwrap();
+    let tg = doc.add_track(None, TrackKind::Curve(make_curve())).unwrap();
+    let tb = doc.add_track(None, TrackKind::Curve(make_curve())).unwrap();
+    let _group = doc
+        .add_channel_group(ChannelGroup::Vec3([tr, tg, tb]))
+        .unwrap();
+
+    let sel = SelectionSet {
+        tracks: vec![tr],
+        ..SelectionSet::default()
+    };
+
+    // 1. CompoundEditSession updating ONLY channel 0 (dirty_mask = 0b001) inserts a key ONLY on R;
+    // untouched channels G and B must NOT get spurious keyframes at Tick(50).
+    let snap = InspectorModel::inspect_compound(&doc, &sel, Tick(50)).unwrap();
+    assert_eq!(snap.authored_values, vec![5.0, 5.0, 5.0]);
+    let mut edit = CompoundEditSession::begin(&mut doc, SessionId(77), &snap).unwrap();
+    assert!(edit.update(&mut doc, &[8.0, 5.0, 5.0], 0b001).unwrap());
+    let CompoundCommitPlan::Delta(delta) = edit.prepare_commit(&doc).unwrap().unwrap() else {
+        panic!("expected Delta plan when inserting a new key on channel R");
+    };
+    apply_delta(&mut doc, &delta).unwrap();
+    assert_eq!(
+        doc.curve_track(tr).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(100)]
+    );
+    assert_eq!(doc.curve_track(tr).unwrap().values()[1], 8.0);
+    assert_eq!(doc.curve_track(tg).unwrap().times(), &[Tick(0), Tick(100)]);
+    assert_eq!(doc.curve_track(tb).unwrap().times(), &[Tick(0), Tick(100)]);
+
+    // 2. Mixed case: R already has a key at Tick(50), G is untouched (no key at 50), B gets a new key.
+    // Dirty mask 0b101 updates R and inserts B, leaving G key-free at Tick(50).
+    let snap2 = InspectorModel::inspect_compound(&doc, &sel, Tick(50)).unwrap();
+    let mut edit2 = CompoundEditSession::begin(&mut doc, SessionId(77), &snap2).unwrap();
+    assert!(edit2.update(&mut doc, &[9.0, 5.0, 2.0], 0b101).unwrap());
+    let CompoundCommitPlan::Delta(delta2) = edit2.prepare_commit(&doc).unwrap().unwrap() else {
+        panic!("expected Delta plan when inserting a new key on channel B");
+    };
+    apply_delta(&mut doc, &delta2).unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().values()[1], 9.0);
+    assert_eq!(doc.curve_track(tg).unwrap().times(), &[Tick(0), Tick(100)]);
+    assert_eq!(
+        doc.curve_track(tb).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(100)]
+    );
+    assert_eq!(doc.curve_track(tb).unwrap().values()[1], 2.0);
+
+    // 3. InspectorModel::plan_set_compound_values_masked with bit 0 only NEVER keys untouched G.
+    let snap3 = InspectorModel::inspect_compound(&doc, &sel, Tick(50)).unwrap();
+    let delta3 =
+        InspectorModel::plan_set_compound_values_masked(&doc, &snap3, &[7.5, 99.0, 99.0], 0b001)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+    apply_delta(&mut doc, &delta3).unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().values()[1], 7.5);
+    assert_eq!(doc.curve_track(tg).unwrap().times(), &[Tick(0), Tick(100)]);
+    assert_eq!(doc.curve_track(tb).unwrap().values()[1], 2.0);
+}
+
+#[test]
+fn frame_edit_gate_blocks_double_submit_under_external_and_allows_immediate() {
+    use crate::transaction::EditOp;
+    use crate::{CommitPolicy, DopesheetWorkspace, EditDelta, MultiViewHost};
+
+    // 1. Standalone manual latch semantics.
+    let mut manual = FrameEditGate::new(true);
+    assert!(manual.can_submit());
+    assert!(!manual.is_submitted());
+    assert!(manual.try_consume());
+    assert!(!manual.can_submit());
+    assert!(manual.is_submitted());
+    assert!(!manual.try_consume());
+
+    let mut closed = FrameEditGate::new(false);
+    assert!(!closed.can_submit());
+    assert!(!closed.try_consume());
+
+    // 2. Under CommitPolicy::External, first edit stages pending_transaction and closes the gate
+    // for all remaining widgets in the same frame without triggering EditRejected.
+    let mut host = MultiViewHost::new(DocId(602));
+    host.set_commit_policy(CommitPolicy::External);
+    let mut gate = FrameEditGate::from_host(&host);
+    assert!(gate.can_submit());
+
+    let d1 = EditDelta::new(
+        host.doc(),
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    let first = gate
+        .try_submit_with(&mut host, |h| h.apply_edit(&d1, "Add group 1"))
+        .unwrap();
+    assert!(matches!(first, Some(None)));
+    assert!(host.pending_transaction().is_some());
+    assert!(!gate.can_submit());
+    assert!(gate.is_submitted());
+
+    let mut second_ran = false;
+    let second = gate
+        .try_submit_with(&mut host, |h| {
+            second_ran = true;
+            h.apply_edit(&d1, "Add group 2")
+        })
+        .unwrap();
+    assert!(second.is_none());
+    assert!(!second_ran);
+
+    // Next frame while pending transaction is STILL active starts closed.
+    let next_frame_gate = FrameEditGate::from_host(&host);
+    assert!(!next_frame_gate.can_submit());
+
+    // Once host accepts pending, a new frame gate opens cleanly.
+    host.accept_pending().unwrap().unwrap();
+    let mut after_accept = FrameEditGate::from_host(&host);
+    assert!(after_accept.can_submit());
+
+    // Manual sync_host also closes immediately when a direct apply_edit populates pending.
+    let d2 = EditDelta::new(
+        host.doc(),
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    host.apply_edit(&d2, "Direct external edit").unwrap();
+    after_accept.sync_host(&host);
+    assert!(!after_accept.can_submit());
+    host.reject_pending().unwrap();
+
+    // 3. Under CommitPolicy::Immediate, multiple edits in one frame succeed through try_submit_with.
+    host.set_commit_policy(CommitPolicy::Immediate);
+    let mut imm_gate = FrameEditGate::from_host(&host);
+    let d3 = EditDelta::new(
+        host.doc(),
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    let r1 = imm_gate
+        .try_submit_with(&mut host, |h| h.apply_edit(&d3, "Immediate 1"))
+        .unwrap();
+    assert!(matches!(r1, Some(Some(_))));
+    assert!(imm_gate.can_submit());
+    let d4 = EditDelta::new(
+        host.doc(),
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    let r2 = imm_gate
+        .try_submit_with(&mut host, |h| h.apply_edit(&d4, "Immediate 2"))
+        .unwrap();
+    assert!(matches!(r2, Some(Some(_))));
+    assert!(imm_gate.can_submit());
+
+    // Explicit mark_submitted latches even under Immediate.
+    imm_gate.mark_submitted();
+    assert!(!imm_gate.can_submit());
+    imm_gate.sync_host(&host);
+    assert!(!imm_gate.can_submit());
+
+    // 4. DopesheetWorkspace counterpart behaves identically.
+    let mut ws = DopesheetWorkspace::new(DocId(603), Viewport2D::default());
+    ws.set_commit_policy(CommitPolicy::External);
+    let mut ws_gate = FrameEditGate::from_workspace(&ws);
+    let wd = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::AddTrack {
+            parent: None,
+            kind: TrackKind::Group,
+        }],
+    );
+    assert!(
+        ws_gate
+            .try_submit_workspace_with(&mut ws, |w| w.apply_edit(&wd, "WS 1"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(!ws_gate.can_submit());
+    assert!(
+        ws_gate
+            .try_submit_workspace_with(&mut ws, |w| w.apply_edit(&wd, "WS 2"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn s4_p2_1_toolbar_set_view_mode_cancels_active_drag_and_v08_toolbar_controls() {
+    use crate::MultiViewHost;
+    use crate::interaction::{AutoKeyMode, PointerButton, RetimePivotMode, TimelineInput};
+
+    let mut doc = TimelineDoc::new(DocId(604));
+    let mut c = CurveTrack::default();
+    let k0 = c
+        .insert_key(sample_key(
+            50,
+            0.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let k1 = c
+        .insert_key(sample_key(
+            200,
+            1.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let t = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+
+    let mut session = TimelineSession::new(
+        SessionId(1),
+        Viewport2D {
+            time_spanned: 400.0,
+            canvas_px: (400.0, 200.0),
+            ..Viewport2D::default()
+        },
+    );
+
+    // Start an active RetimeCage drag in DopeSheet mode.
+    session.selection.keys = vec![(t, k0), (t, k1)];
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleRetimeCage).unwrap());
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDown {
+                pointer_px: (200.0, 40.0),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: (240.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.active_gesture(),
+        Some(crate::interaction::GestureKind::RetimeCage)
+    );
+    assert!(doc.preview().active_lease().is_some());
+
+    // Switching ViewMode via apply_toolbar_action MUST cancel active drag and release preview lease.
+    assert!(
+        apply_toolbar_action(
+            &mut session,
+            &mut doc,
+            ToolbarAction::SetViewMode(ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            })
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        session.viewport.mode,
+        ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw
+        }
+    );
+    assert_eq!(session.active_gesture(), None);
+    assert!(doc.preview().active_lease().is_none());
+
+    // v0.8.0 ToolbarState & ToolbarAction controls on session directly.
+    let initial = ToolbarState::from_session(&session);
+    assert_eq!(initial.auto_key_mode, AutoKeyMode::Off);
+    assert_eq!(initial.retime_pivot_mode, RetimePivotMode::OppositeEdge);
+    assert_eq!(initial.secondary_ruler_mode, None);
+
+    assert!(
+        apply_toolbar_action(
+            &mut session,
+            &mut doc,
+            ToolbarAction::SetAutoKeyMode(AutoKeyMode::InsertOrReplace)
+        )
+        .unwrap()
+    );
+    assert!(
+        !apply_toolbar_action(
+            &mut session,
+            &mut doc,
+            ToolbarAction::SetAutoKeyMode(AutoKeyMode::InsertOrReplace)
+        )
+        .unwrap()
+    );
+    assert!(
+        apply_toolbar_action(
+            &mut session,
+            &mut doc,
+            ToolbarAction::SetRetimePivotMode(RetimePivotMode::Playhead)
+        )
+        .unwrap()
+    );
+    assert!(
+        apply_toolbar_action(
+            &mut session,
+            &mut doc,
+            ToolbarAction::SetSecondaryRulerMode(Some(RulerMode::Frames))
+        )
+        .unwrap()
+    );
+    let updated = ToolbarState::from_session(&session);
+    assert_eq!(updated.auto_key_mode, AutoKeyMode::InsertOrReplace);
+    assert_eq!(updated.retime_pivot_mode, RetimePivotMode::Playhead);
+    assert_eq!(updated.secondary_ruler_mode, Some(RulerMode::Frames));
+
+    // ToolbarState::apply against MultiViewHost.
+    let mut host = MultiViewHost::new(DocId(605));
+    let pane = host
+        .create_pane(Viewport2D {
+            time_spanned: 400.0,
+            canvas_px: (400.0, 200.0),
+            ..Viewport2D::default()
+        })
+        .unwrap();
+    assert!(
+        ToolbarState::apply(
+            &mut host,
+            pane,
+            ToolbarAction::SetAutoKeyMode(AutoKeyMode::ReplaceOnly)
+        )
+        .unwrap()
+    );
+    assert!(
+        ToolbarState::apply(
+            &mut host,
+            pane,
+            ToolbarAction::SetRetimePivotMode(RetimePivotMode::SelectionCenter)
+        )
+        .unwrap()
+    );
+    assert!(
+        ToolbarState::apply(
+            &mut host,
+            pane,
+            ToolbarAction::SetSecondaryRulerMode(Some(RulerMode::Musical))
+        )
+        .unwrap()
+    );
+    let host_state = ToolbarState::from_session(host.pane(pane).unwrap().session());
+    assert_eq!(host_state.auto_key_mode, AutoKeyMode::ReplaceOnly);
+    assert_eq!(
+        host_state.retime_pivot_mode,
+        RetimePivotMode::SelectionCenter
+    );
+    assert_eq!(host_state.secondary_ruler_mode, Some(RulerMode::Musical));
+
+    // Clearing secondary ruler mode returns Ok(true), then Ok(false) on repeat.
+    assert!(
+        ToolbarState::apply(&mut host, pane, ToolbarAction::SetSecondaryRulerMode(None)).unwrap()
+    );
+    assert!(
+        !ToolbarState::apply(&mut host, pane, ToolbarAction::SetSecondaryRulerMode(None)).unwrap()
+    );
+}
+
+#[test]
+fn s4_p2_2_multitrack_breakdown_skips_locked_tracks_and_v08_pin_and_time_extend() {
+    use crate::MultiViewHost;
+    use crate::interaction::{TimeExtend, TimeExtendSide};
+
+    fn find_entry(
+        entries: &[MenuEntry],
+        target: StudioContextAction,
+    ) -> Option<(&'static str, bool, bool)> {
+        for e in entries {
+            match e {
+                MenuEntry::Action {
+                    action,
+                    label,
+                    enabled,
+                    checked,
+                    ..
+                } if *action == target => return Some((*label, *enabled, *checked)),
+                MenuEntry::Submenu { entries, .. } => {
+                    if let Some(found) = find_entry(entries, target) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    let mut doc = TimelineDoc::new(DocId(606));
+    let make_curve = |v0: f64, v1: f64, v2: f64| {
+        let mut c = CurveTrack::default();
+        c.insert_key(sample_key(0, v0, Interpolation::Linear, TangentMode::Auto))
+            .unwrap();
+        let mid = c
+            .insert_key(sample_key(50, v1, Interpolation::Linear, TangentMode::Auto))
+            .unwrap();
+        c.insert_key(sample_key(
+            100,
+            v2,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+        (c, mid)
+    };
+    let (c1, k1) = make_curve(0.0, 99.0, 100.0);
+    let (c2, k2) = make_curve(10.0, 99.0, 50.0);
+    let (c3, k3) = make_curve(20.0, 77.0, 60.0);
+    let t1 = doc.add_track(None, TrackKind::Curve(c1)).unwrap();
+    let t2 = doc.add_track(None, TrackKind::Curve(c2)).unwrap();
+    let t3 = doc.add_track(None, TrackKind::Curve(c3)).unwrap();
+
+    // Lock track t3!
+    let mut t3_props = doc.track(t3).unwrap().properties().clone();
+    t3_props.flags.set(TrackFlags::LOCKED, true);
+    doc.set_track_properties(t3, t3_props).unwrap();
+
+    let mut session = TimelineSession::new(
+        SessionId(1),
+        Viewport2D {
+            time_spanned: 400.0,
+            canvas_px: (400.0, 300.0),
+            ..Viewport2D::default()
+        },
+    );
+    // Select keys across ALL three tracks (t1 editable, t2 editable, t3 locked).
+    session.selection.keys = vec![(t1, k1), (t2, k2), (t3, k3)];
+
+    // Right-click the key on locked track t3 (row 2: y=76..100, center y=88, x=50).
+    let mut menu = ContextMenuModel::new();
+    let locked = menu.lock_target(&doc, &session, (50.0, 88.0)).unwrap();
+    assert_eq!(locked.kind, ContextKind::Key);
+    assert_eq!(locked.track, Some(t3));
+    assert_eq!(locked.target_keys.len(), 3);
+
+    // Breakdown menu entry must be enabled because t1 and t2 are editable!
+    let key_entries = menu.build_menu_entries(&doc, &session, ContextKind::Key);
+    assert_eq!(
+        find_entry(&key_entries, StudioContextAction::Breakdown { factor: 0.5 }).map(|x| x.1),
+        Some(true)
+    );
+
+    // Execute Breakdown (factor = 0.25): modifies BOTH t1 (0->100 => 25.0) and t2 (10->50 => 20.0),
+    // skips locked t3 without erroring!
+    let ContextExecutionPlan::Edit { delta, .. } = menu
+        .execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::Breakdown { factor: 0.25 },
+        )
+        .unwrap()
+    else {
+        panic!("expected multi-track Breakdown edit");
+    };
+    apply_delta(&mut doc, &delta).unwrap();
+    assert_eq!(doc.curve_track(t1).unwrap().key(k1).unwrap().value, 25.0);
+    assert_eq!(doc.curve_track(t2).unwrap().key(k2).unwrap().value, 20.0);
+    assert_eq!(doc.curve_track(t3).unwrap().key(k3).unwrap().value, 77.0);
+
+    // Selecting ONLY locked track t3 returns NoChange (no LockedTrack error) and disables entry.
+    session.selection.keys = vec![(t3, k3)];
+    let _ = menu.lock_target(&doc, &session, (50.0, 88.0)).unwrap();
+    let locked_only_entries = menu.build_menu_entries(&doc, &session, ContextKind::Key);
+    assert_eq!(
+        find_entry(
+            &locked_only_entries,
+            StudioContextAction::Breakdown { factor: 0.5 }
+        )
+        .map(|x| x.1),
+        Some(false)
+    );
+    assert!(matches!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::Breakdown { factor: 0.5 },
+        )
+        .unwrap(),
+        ContextExecutionPlan::NoChange
+    ));
+
+    // ContextMenu TrackRow Pin / Unpin Track Row toggles session.is_row_pinned(t1).
+    let locked_row = menu.lock_target(&doc, &session, (250.0, 40.0)).unwrap();
+    assert_eq!(locked_row.kind, ContextKind::TrackRow);
+    assert_eq!(locked_row.track, Some(t1));
+    let row_entries_before = menu.build_menu_entries(&doc, &session, ContextKind::TrackRow);
+    assert_eq!(
+        find_entry(&row_entries_before, StudioContextAction::TogglePinRow(t1)),
+        Some(("Pin Track Row", true, false))
+    );
+    assert!(matches!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::TogglePinRow(t1),
+        )
+        .unwrap(),
+        ContextExecutionPlan::SessionOnly
+    ));
+    assert!(session.is_row_pinned(t1));
+    let row_entries_after = menu.build_menu_entries(&doc, &session, ContextKind::TrackRow);
+    assert_eq!(
+        find_entry(&row_entries_after, StudioContextAction::TogglePinRow(t1)),
+        Some(("Unpin Track Row", true, true))
+    );
+    assert!(matches!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::TogglePinRow(t1),
+        )
+        .unwrap(),
+        ContextExecutionPlan::SessionOnly
+    ));
+    assert!(!session.is_row_pinned(t1));
+
+    // ContextMenu TimeExtend shifts keys strictly right of pivot across visible editable tracks
+    // while leaving locked track t3 untouched.
+    let _ = menu.lock_target(&doc, &session, (350.0, 250.0)).unwrap();
+    let ContextExecutionPlan::Edit {
+        delta: extend_delta,
+        ..
+    } = menu
+        .execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::TimeExtend(TimeExtend::new(
+                Tick(50),
+                TimeExtendSide::Right,
+                Tick(25),
+            )),
+        )
+        .unwrap()
+    else {
+        panic!("expected TimeExtend edit");
+    };
+    apply_delta(&mut doc, &extend_delta).unwrap();
+    assert_eq!(
+        doc.curve_track(t1).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(125)]
+    );
+    assert_eq!(
+        doc.curve_track(t2).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(125)]
+    );
+    assert_eq!(
+        doc.curve_track(t3).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(100)]
+    );
+
+    // OutlinerAction::TogglePinRow & ClearPinnedRows via OutlinerController::apply_action on host.
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let pane = host.create_pane(Viewport2D::default()).unwrap();
+    assert!(!host.pane(pane).unwrap().session().is_row_pinned(t1));
+    assert!(
+        OutlinerController::apply_action(&mut host, pane, OutlinerAction::TogglePinRow(t1))
+            .unwrap()
+    );
+    assert!(host.pane(pane).unwrap().session().is_row_pinned(t1));
+    assert!(
+        OutlinerController::apply_action(&mut host, pane, OutlinerAction::TogglePinRow(t2))
+            .unwrap()
+    );
+    assert!(host.pane(pane).unwrap().session().is_row_pinned(t2));
+    assert!(
+        OutlinerController::apply_action(&mut host, pane, OutlinerAction::ClearPinnedRows).unwrap()
+    );
+    assert!(!host.pane(pane).unwrap().session().is_row_pinned(t1));
+    assert!(!host.pane(pane).unwrap().session().is_row_pinned(t2));
+    assert!(
+        !OutlinerController::apply_action(&mut host, pane, OutlinerAction::ClearPinnedRows)
+            .unwrap()
+    );
 }

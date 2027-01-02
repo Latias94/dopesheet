@@ -4,8 +4,9 @@
 
 use alloc::{string::String, vec::Vec};
 
+use crate::MultiViewHost;
 use crate::error::{CoreError, Result};
-use crate::id::{DocumentStamp, TrackId};
+use crate::id::{DocumentStamp, SessionId, TrackId};
 use crate::interaction::{
     Modifiers, SelectionSet, TimelineSession, plan_move_track, plan_rename_track,
     plan_set_track_ruler_pinned,
@@ -39,6 +40,15 @@ pub enum DropZone {
     Above,
     InsideGroup,
     Below,
+}
+
+/// Declarative session-level Outliner actions shared across frontends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutlinerAction {
+    /// Toggles pane-local sticky top-row pinning for the target track.
+    TogglePinRow(TrackId),
+    /// Clears all pane-local sticky top-row pins in the active pane.
+    ClearPinnedRows,
 }
 
 /// Headless inline track-rename draft bound to a track and document stamp.
@@ -278,6 +288,50 @@ impl OutlinerController {
     /// Toggles pane-local Graph Editor curve pinning for `track`, returning the new pinned state.
     pub fn toggle_curve_pin(session: &mut TimelineSession, track: TrackId) -> bool {
         session.toggle_pin_curve(track)
+    }
+
+    /// Toggles pane-local sticky top-row pinning for `track`, returning the new pinned state.
+    pub fn toggle_row_pin(session: &mut TimelineSession, track: TrackId) -> bool {
+        session.toggle_pin_row(track)
+    }
+
+    /// Clears all pane-local sticky top-row pins, returning `true` if any row was unpinned.
+    pub fn clear_pinned_rows(session: &mut TimelineSession) -> bool {
+        let had = !session.pinned_rows.is_empty();
+        session.clear_pinned_rows();
+        had
+    }
+
+    /// Applies a declarative [`OutlinerAction`] directly to `session`.
+    /// Returns `true` if any visible session state changed.
+    pub fn apply_session_action(session: &mut TimelineSession, action: OutlinerAction) -> bool {
+        match action {
+            OutlinerAction::TogglePinRow(track) => {
+                session.toggle_pin_row(track);
+                true
+            }
+            OutlinerAction::ClearPinnedRows => Self::clear_pinned_rows(session),
+        }
+    }
+
+    /// Applies a declarative [`OutlinerAction`] to `pane` on `host`, reconciling viewport scroll
+    /// bounds after sticky top-row height changes. Returns `Ok(true)` if visible pane state changed.
+    pub fn apply_action(
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        action: OutlinerAction,
+    ) -> Result<bool> {
+        let changed = {
+            let session = host
+                .pane_mut(pane)
+                .ok_or(CoreError::InvalidHandle("timeline pane"))?
+                .session_mut();
+            Self::apply_session_action(session, action)
+        };
+        if changed {
+            host.reconcile_viewport(pane)?;
+        }
+        Ok(changed)
     }
 
     /// Computes the next track selection for a row click, supporting `Shift` range selection

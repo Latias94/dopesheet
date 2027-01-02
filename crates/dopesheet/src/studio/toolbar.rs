@@ -2,11 +2,15 @@
 
 use alloc::vec::Vec;
 
+use crate::MultiViewHost;
 use crate::error::{CoreError, Result};
+use crate::id::SessionId;
 use crate::interaction::{
-    EditCapabilities as Caps, EditToolMode, PlayheadFollowMode, TimelineCommand, TimelineSession,
+    AutoKeyMode, EditCapabilities as Caps, EditToolMode, PlayheadFollowMode, RetimePivotMode,
+    TimelineCommand, TimelineSession,
 };
 use crate::model::{TimelineDoc, TrackKind};
+use crate::time::ruler::RulerMode;
 use crate::time::{Tick, TickRange};
 use crate::view::{CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, ViewMode};
 
@@ -26,6 +30,9 @@ pub struct ToolbarState {
     pub retime_cage_enabled: bool,
     pub view_mode: ViewMode,
     pub pinned_curve_count: usize,
+    pub auto_key_mode: AutoKeyMode,
+    pub retime_pivot_mode: RetimePivotMode,
+    pub secondary_ruler_mode: Option<RulerMode>,
 }
 
 impl ToolbarState {
@@ -45,6 +52,162 @@ impl ToolbarState {
             retime_cage_enabled: session.retime_cage_enabled,
             view_mode: session.viewport.mode,
             pinned_curve_count: session.pinned_curves.len(),
+            auto_key_mode: session.auto_key_mode,
+            retime_pivot_mode: session.retime_pivot_mode,
+            secondary_ruler_mode: session.viewport.secondary_ruler_mode,
+        }
+    }
+
+    /// Applies `action` to `pane` on `host`, routing viewport, transport, gesture, and link
+    /// synchronization through [`MultiViewHost`] invariants. Returns `Ok(true)` if visible pane
+    /// state changed.
+    pub fn apply(host: &mut MultiViewHost, pane: SessionId, action: ToolbarAction) -> Result<bool> {
+        const MISSING_PANE: CoreError = CoreError::InvalidHandle("timeline pane");
+        match action {
+            ToolbarAction::SetToolMode(mode) => {
+                if host.tool_mode(pane)? == mode {
+                    return Ok(false);
+                }
+                host.set_tool_mode(pane, mode)?;
+                Ok(true)
+            }
+            ToolbarAction::ToggleSnap => {
+                let session = host.pane_mut(pane).ok_or(MISSING_PANE)?.session_mut();
+                let next = !(session.snap_config.enabled_time || session.snap_config.enabled_value);
+                session.snap_config.enabled_time = next;
+                session.snap_config.enabled_value = next;
+                Ok(true)
+            }
+            ToolbarAction::CycleExtrapolation => host.mutate_viewport(pane, |vp| {
+                vp.extrapolation_visibility = match vp.extrapolation_visibility {
+                    ExtrapolationVisibility::Always => ExtrapolationVisibility::NonHoldOnly,
+                    ExtrapolationVisibility::NonHoldOnly => ExtrapolationVisibility::Hidden,
+                    ExtrapolationVisibility::Hidden | _ => ExtrapolationVisibility::Always,
+                };
+            }),
+            ToolbarAction::SetQuatGraphMode(mode) => {
+                host.mutate_viewport(pane, |vp| vp.quat_graph_mode = mode)
+            }
+            ToolbarAction::CycleCurveIsolation => {
+                let cur = host
+                    .pane(pane)
+                    .ok_or(MISSING_PANE)?
+                    .session()
+                    .curve_isolation;
+                let next = match cur {
+                    CurveIsolationMode::Off => CurveIsolationMode::SoloPinned,
+                    CurveIsolationMode::SoloPinned => CurveIsolationMode::DimUnpinned,
+                    CurveIsolationMode::DimUnpinned | _ => CurveIsolationMode::Off,
+                };
+                host.set_curve_isolation(pane, next)?;
+                Ok(true)
+            }
+            ToolbarAction::CaptureGhosts => {
+                let tracks = {
+                    let session = host.pane(pane).ok_or(MISSING_PANE)?.session();
+                    collect_ghost_tracks(session, host.doc())
+                };
+                if tracks.is_empty() {
+                    return Ok(false);
+                }
+                let count = host.capture_ghost_curves(pane, &tracks)?;
+                Ok(count > 0)
+            }
+            ToolbarAction::ToggleGhosts => {
+                if host
+                    .pane(pane)
+                    .ok_or(MISSING_PANE)?
+                    .session()
+                    .ghost_curves()
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
+                host.toggle_ghost_curves(pane)?;
+                Ok(true)
+            }
+            ToolbarAction::ClearGhosts => {
+                if host
+                    .pane(pane)
+                    .ok_or(MISSING_PANE)?
+                    .session()
+                    .ghost_curves()
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
+                host.clear_ghost_curves(pane)?;
+                Ok(true)
+            }
+            ToolbarAction::ToggleClipWarpOverlay => {
+                let session = host.pane_mut(pane).ok_or(MISSING_PANE)?.session_mut();
+                session.show_clip_warp_overlay = !session.show_clip_warp_overlay;
+                Ok(true)
+            }
+            ToolbarAction::CycleFollowMode => {
+                let session = host.pane_mut(pane).ok_or(MISSING_PANE)?.session_mut();
+                session.follow_mode = match session.follow_mode {
+                    PlayheadFollowMode::Off => PlayheadFollowMode::Page,
+                    PlayheadFollowMode::Page => PlayheadFollowMode::Continuous,
+                    PlayheadFollowMode::Continuous | _ => PlayheadFollowMode::Off,
+                };
+                Ok(true)
+            }
+            ToolbarAction::ToggleLoop => {
+                let (can_transport, loop_on, loop_sel, fallback) = {
+                    let session = host.pane(pane).ok_or(MISSING_PANE)?.session();
+                    let can_transport = session.edit_capabilities().contains(Caps::TRANSPORT);
+                    let loop_on = session.loop_enabled();
+                    let loop_sel = session.loop_selection();
+                    let fallback = compute_fallback_loop_range(session, host.doc());
+                    (can_transport, loop_on, loop_sel, fallback)
+                };
+                if !can_transport {
+                    return Ok(false);
+                }
+                if loop_on {
+                    host.set_loop_enabled(pane, false)?;
+                    return Ok(true);
+                }
+                if loop_sel.is_none() {
+                    if let Some(range) = fallback {
+                        host.set_loop_range(pane, Some(range))?;
+                        return Ok(host.pane(pane).is_some_and(|p| p.session().loop_enabled()));
+                    }
+                    return Ok(false);
+                }
+                host.set_loop_enabled(pane, true)?;
+                Ok(host.pane(pane).is_some_and(|p| p.session().loop_enabled()))
+            }
+            ToolbarAction::ToggleRetimeCage => {
+                let cur = host
+                    .pane(pane)
+                    .ok_or(MISSING_PANE)?
+                    .session()
+                    .retime_cage_enabled;
+                host.set_retime_cage_enabled(pane, !cur)
+            }
+            ToolbarAction::SetViewMode(mode) => host.set_view_mode(pane, mode),
+            ToolbarAction::SetAutoKeyMode(mode) => {
+                let session = host.pane_mut(pane).ok_or(MISSING_PANE)?.session_mut();
+                if session.auto_key_mode == mode {
+                    return Ok(false);
+                }
+                session.auto_key_mode = mode;
+                Ok(true)
+            }
+            ToolbarAction::SetRetimePivotMode(mode) => {
+                let session = host.pane_mut(pane).ok_or(MISSING_PANE)?.session_mut();
+                if session.retime_pivot_mode == mode {
+                    return Ok(false);
+                }
+                session.retime_pivot_mode = mode;
+                Ok(true)
+            }
+            ToolbarAction::SetSecondaryRulerMode(mode) => {
+                let resolved = mode.map(|m| m.resolve_for_timebase(host.doc().timebase()));
+                host.mutate_viewport(pane, |vp| vp.secondary_ruler_mode = resolved)
+            }
         }
     }
 }
@@ -65,6 +228,9 @@ pub enum ToolbarAction {
     ToggleLoop,
     ToggleRetimeCage,
     SetViewMode(ViewMode),
+    SetAutoKeyMode(AutoKeyMode),
+    SetRetimePivotMode(RetimePivotMode),
+    SetSecondaryRulerMode(Option<RulerMode>),
 }
 
 /// Applies `action` to `session` (validating viewport/document invariants where required).
@@ -119,30 +285,7 @@ pub fn apply_toolbar_action(
             Ok(true)
         }
         ToolbarAction::CaptureGhosts => {
-            let mut tracks = Vec::new();
-            let push_curve = |tracks: &mut Vec<_>, t| {
-                if doc.curve_track(t).is_ok() && !tracks.contains(&t) {
-                    tracks.push(t);
-                }
-            };
-            for &t in &session.selection.tracks {
-                push_curve(&mut tracks, t);
-            }
-            for &(t, _) in &session.selection.keys {
-                push_curve(&mut tracks, t);
-            }
-            if tracks.is_empty() {
-                for &t in session.pinned_curves.iter() {
-                    push_curve(&mut tracks, t);
-                }
-            }
-            if tracks.is_empty() {
-                for (t, entry) in doc.tracks() {
-                    if matches!(entry.kind(), TrackKind::Curve(_)) {
-                        tracks.push(t);
-                    }
-                }
-            }
+            let tracks = collect_ghost_tracks(session, doc);
             if tracks.is_empty() {
                 return Ok(false);
             }
@@ -184,22 +327,7 @@ pub fn apply_toolbar_action(
                 return Ok(true);
             }
             if session.loop_selection().is_none() {
-                let fallback = session.work_range().or_else(|| {
-                    let start = session.viewport.time_min.floor_tick();
-                    let end = session.viewport.time_max().ok().map_or(
-                        Tick(
-                            start
-                                .0
-                                .saturating_add(doc.timebase().ticks_per_second.max(1)),
-                        ),
-                        crate::time::TickReal::floor_tick,
-                    );
-                    let dur = end.0.saturating_sub(start.0);
-                    (dur > 0)
-                        .then(|| TickRange::try_new(start, Tick(dur)).ok())
-                        .flatten()
-                });
-                if let Some(range) = fallback {
+                if let Some(range) = compute_fallback_loop_range(session, doc) {
                     session.set_loop_range(Some(range));
                     return Ok(session.loop_enabled());
                 }
@@ -234,7 +362,88 @@ pub fn apply_toolbar_action(
                 session.viewport.mode = prev_mode;
                 return Err(err);
             }
+            if let Err(err) = session.cancel_if_active(doc) {
+                session.viewport.mode = prev_mode;
+                return Err(err);
+            }
+            Ok(true)
+        }
+        ToolbarAction::SetAutoKeyMode(mode) => {
+            if session.auto_key_mode == mode {
+                return Ok(false);
+            }
+            session.auto_key_mode = mode;
+            Ok(true)
+        }
+        ToolbarAction::SetRetimePivotMode(mode) => {
+            if session.retime_pivot_mode == mode {
+                return Ok(false);
+            }
+            session.retime_pivot_mode = mode;
+            Ok(true)
+        }
+        ToolbarAction::SetSecondaryRulerMode(mode) => {
+            let resolved = mode.map(|m| m.resolve_for_timebase(doc.timebase()));
+            if session.viewport.secondary_ruler_mode == resolved {
+                return Ok(false);
+            }
+            let prev = session.viewport.secondary_ruler_mode;
+            session.viewport.secondary_ruler_mode = resolved;
+            if let Err(err) = session
+                .viewport
+                .validate()
+                .and_then(|()| session.reconcile_viewport(doc))
+            {
+                session.viewport.secondary_ruler_mode = prev;
+                return Err(err);
+            }
             Ok(true)
         }
     }
+}
+
+fn collect_ghost_tracks(session: &TimelineSession, doc: &TimelineDoc) -> Vec<crate::id::TrackId> {
+    let mut tracks = Vec::new();
+    let push_curve = |tracks: &mut Vec<_>, t| {
+        if doc.curve_track(t).is_ok() && !tracks.contains(&t) {
+            tracks.push(t);
+        }
+    };
+    for &t in &session.selection.tracks {
+        push_curve(&mut tracks, t);
+    }
+    for &(t, _) in &session.selection.keys {
+        push_curve(&mut tracks, t);
+    }
+    if tracks.is_empty() {
+        for &t in session.pinned_curves.iter() {
+            push_curve(&mut tracks, t);
+        }
+    }
+    if tracks.is_empty() {
+        for (t, entry) in doc.tracks() {
+            if matches!(entry.kind(), TrackKind::Curve(_)) {
+                tracks.push(t);
+            }
+        }
+    }
+    tracks
+}
+
+fn compute_fallback_loop_range(session: &TimelineSession, doc: &TimelineDoc) -> Option<TickRange> {
+    session.work_range().or_else(|| {
+        let start = session.viewport.time_min.floor_tick();
+        let end = session.viewport.time_max().ok().map_or(
+            Tick(
+                start
+                    .0
+                    .saturating_add(doc.timebase().ticks_per_second.max(1)),
+            ),
+            crate::time::TickReal::floor_tick,
+        );
+        let dur = end.0.saturating_sub(start.0);
+        (dur > 0)
+            .then(|| TickRange::try_new(start, Tick(dur)).ok())
+            .flatten()
+    })
 }
