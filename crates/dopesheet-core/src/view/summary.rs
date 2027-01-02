@@ -1537,6 +1537,7 @@ fn project_row_color_ramps(
         }
         snapshot.scratch_color_times.sort_unstable();
         snapshot.scratch_color_times.dedup();
+        let mut use_tmp_times = false;
         if snapshot.scratch_color_times.len() > MAX_COLOR_RAMP_STOPS {
             let len = snapshot.scratch_color_times.len();
             for i in 0..MAX_COLOR_RAMP_STOPS {
@@ -1583,7 +1584,7 @@ fn project_row_color_ramps(
                     *last = window.max;
                 }
             }
-            core::mem::swap(&mut snapshot.scratch_color_times, tmp);
+            use_tmp_times = true;
         }
 
         let samplers = [
@@ -1599,8 +1600,13 @@ fn project_row_color_ramps(
             EvalCursor::new(),
         ];
         let stop_start = u32::try_from(snapshot.color_ramp_stops.len()).unwrap_or(u32::MAX);
-        let stop_count = snapshot.scratch_color_times.len();
-        for (idx, &t) in snapshot.scratch_color_times.iter().enumerate() {
+        let sampled_times = if use_tmp_times {
+            &snapshot.scratch_color_times_tmp
+        } else {
+            &snapshot.scratch_color_times
+        };
+        let stop_count = sampled_times.len();
+        for (idx, &t) in sampled_times.iter().enumerate() {
             let u_frac = if idx == 0 {
                 0.0
             } else if idx + 1 == stop_count {

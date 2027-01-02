@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_schema_4_hover_and_partial_edit() {
+    fn wasm_schema_5_hover_and_partial_edit() {
         let mut doc = TimelineDoc::new(DocId(62));
         for _ in 0..3 {
             let curve = build_dense_curve_track(3, 10, Extrapolation::Hold);
@@ -1217,7 +1217,8 @@ mod tests {
         }
         let bytes = dopesheet::binary::encode_doc(&doc).unwrap();
         let mut studio = dopesheet_wasm::WasmStudio::new_studio_demo(1200., 400.);
-        assert_eq!(studio.schema_version(), 4);
+        assert_eq!(studio.schema_version(), 5);
+        assert_eq!(studio.buffer_count(), 88);
         studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
         studio.set_view_mode(2.).unwrap();
         studio.update_snapshot().unwrap();
@@ -1240,7 +1241,7 @@ mod tests {
         let before = buffer_sizes(&studio);
         let storage = studio.storage_revision();
         let content = studio.static_content_revision();
-        assert_zero("Schema 4 hover + packing", || {
+        assert_zero("Schema 5 hover + packing", || {
             for x in [600., 640., 600.] {
                 let hover = studio.hover_revision();
                 studio.pointer_move(x, y, false, false, false).unwrap();
@@ -1249,7 +1250,7 @@ mod tests {
                 assert_eq!(studio.static_content_revision(), content);
                 assert_eq!(studio.storage_revision(), storage);
                 assert_eq!(studio.dirty_layers_mask(), (1 << 7) | (1 << 8));
-                // Only tangent controls, dense controls, hover target, and hover time can change.
+                // Only tangent controls, dense controls, hover target, hover time, and razor guide can change.
                 let (patches, tail) = studio.dirty_ranges().as_chunks::<4>();
                 assert_eq!(tail, [] as [u32; 0]);
                 assert!(patches.iter().any(|p| p[0] == 50));
@@ -1257,7 +1258,7 @@ mod tests {
                 assert!(
                     patches
                         .iter()
-                        .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53 | 64 | 65))
+                        .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53 | 64 | 65 | 72 | 73))
                 );
             }
         });
