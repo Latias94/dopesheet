@@ -1,138 +1,219 @@
 use dear_imgui_rs::Color;
-use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
+use dopesheet::TrackId;
+use dopesheet::curve::TangentMode;
+use dopesheet::model::ChannelRole;
+use dopesheet::studio::{Rgba8, TimelinePalette};
+use dopesheet::view::{TimelineViewSnapshot, VisibleTrackKind, VisibleTrackRow};
 
 /// Colors used by the timeline canvas, track tree, and curve preview.
-#[derive(Clone, Copy, Debug)]
+///
+/// Backed by [`dopesheet::studio::TimelinePalette`] so `dopesheet-egui`, `dopesheet-imgui`,
+/// and `dopesheet-wasm` share one single source of truth for semantic studio tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimelineTheme {
+    // Surfaces & typography
     pub canvas: Color,
     pub header: Color,
     pub row: Color,
     pub alternate_row: Color,
     pub group_row: Color,
     pub selected_row: Color,
+    pub hover_row: Color,
     pub border: Color,
     pub grid: Color,
+    pub grid_minor: Color,
     pub text: Color,
     pub muted_text: Color,
-    pub curve_colors: [Color; 6],
-    pub clip: Color,
-    pub marker: Color,
-    pub crossfade: Color,
+
+    // Semantic interaction accents (playhead and selection intentionally split)
     pub playhead: Color,
+    pub selection: Color,
+    pub selection_fill: Color,
+    pub hover_accent: Color,
     pub snap: Color,
+    pub value_snap: Color,
     pub retime: Color,
     pub marquee: Color,
+    pub marquee_stroke: Color,
+    pub constraint_wall: Color,
+    pub loop_active: Color,
+    pub loop_inactive: Color,
+    pub work_range: Color,
+    pub hold_span: Color,
+    pub ghost_key: Color,
+
+    // Track badges & domain entities
+    pub mute_active: Color,
+    pub solo_active: Color,
+    pub lock_active: Color,
+    pub modifier: Color,
+    pub clip: Color,
+    pub clip_fade: Color,
+    pub crossfade: Color,
+    pub marker: Color,
+
+    // All 5 TangentMode handle colors
+    pub tangent_auto_clamped: Color,
+    pub tangent_auto: Color,
+    pub tangent_vector: Color,
+    pub tangent_aligned: Color,
+    pub tangent_free: Color,
+
+    // ChannelRole X/Y/Z/W axis colors + 8-color colorblind-friendly cycle
+    pub axis_x: Color,
+    pub axis_y: Color,
+    pub axis_z: Color,
+    pub axis_w: Color,
+    pub curve_colors: [Color; 8],
 }
 
 impl TimelineTheme {
-    /// Cool paper surfaces with dark, saturated marks for daylight editing.
-    pub const fn light_studio() -> Self {
+    /// Converts a toolkit-agnostic [`TimelinePalette`] into a Dear `ImGui` [`TimelineTheme`].
+    pub const fn from_palette(p: TimelinePalette) -> Self {
         Self {
-            canvas: rgb(0xF7_F9FC),
-            header: rgb(0xE9_EEF5),
-            row: rgb(0xF4_F7FB),
-            alternate_row: rgb(0xEB_F0F7),
-            group_row: rgb(0xDB_E3EE),
-            selected_row: rgb(0xC5_DDF6),
-            border: rgb(0xAC_BACC),
-            grid: rgb(0x69_7A91),
-            text: rgb(0x14_2136),
-            muted_text: rgb(0x40_5066),
-            curve_colors: [
-                rgb(0x00_7057),
-                rgb(0x15_53B0),
-                rgb(0x72_3AAA),
-                rgb(0x8B_5000),
-                rgb(0x31_627B),
-                rgb(0xAE_3149),
-            ],
-            clip: rgb(0x24_59A9),
-            marker: rgb(0x87_348D),
-            crossfade: rgb(0x1F_4886),
-            playhead: rgb(0xAD_4000),
-            snap: rgb(0x00_6464),
-            retime: rgb(0x90_5500),
+            canvas: from_rgba8(p.canvas),
+            header: from_rgba8(p.header),
+            row: from_rgba8(p.row),
+            alternate_row: from_rgba8(p.alternate_row),
+            group_row: from_rgba8(p.group_row),
+            selected_row: from_rgba8(p.selected_row),
+            hover_row: from_rgba8(p.hover_row),
+            border: from_rgba8(p.border),
+            grid: from_rgba8(p.grid),
+            grid_minor: from_rgba8(p.grid_minor),
+            text: from_rgba8(p.text),
+            muted_text: from_rgba8(p.muted_text),
 
-            ..Self::dark_studio()
+            playhead: from_rgba8(p.playhead),
+            selection: from_rgba8(p.selection),
+            selection_fill: from_rgba8(p.selection_fill),
+            hover_accent: from_rgba8(p.hover_accent),
+            snap: from_rgba8(p.snap),
+            value_snap: from_rgba8(p.value_snap),
+            retime: from_rgba8(p.retime),
+            marquee: from_rgba8(p.marquee_fill),
+            marquee_stroke: from_rgba8(p.marquee_stroke),
+            constraint_wall: from_rgba8(p.constraint_wall),
+            loop_active: from_rgba8(p.loop_active),
+            loop_inactive: from_rgba8(p.loop_inactive),
+            work_range: from_rgba8(p.work_range),
+            hold_span: from_rgba8(p.hold_span),
+            ghost_key: from_rgba8(p.ghost_key),
+
+            mute_active: from_rgba8(p.mute_active),
+            solo_active: from_rgba8(p.solo_active),
+            lock_active: from_rgba8(p.lock_active),
+            modifier: from_rgba8(p.modifier),
+            clip: from_rgba8(p.clip),
+            clip_fade: from_rgba8(p.clip_fade),
+            crossfade: from_rgba8(p.crossfade),
+            marker: from_rgba8(p.marker),
+
+            tangent_auto_clamped: from_rgba8(p.tangent_auto_clamped),
+            tangent_auto: from_rgba8(p.tangent_auto),
+            tangent_vector: from_rgba8(p.tangent_vector),
+            tangent_aligned: from_rgba8(p.tangent_aligned),
+            tangent_free: from_rgba8(p.tangent_free),
+
+            axis_x: from_rgba8(p.axis_x),
+            axis_y: from_rgba8(p.axis_y),
+            axis_z: from_rgba8(p.axis_z),
+            axis_w: from_rgba8(p.axis_w),
+            curve_colors: [
+                from_rgba8(p.curve_colors[0]),
+                from_rgba8(p.curve_colors[1]),
+                from_rgba8(p.curve_colors[2]),
+                from_rgba8(p.curve_colors[3]),
+                from_rgba8(p.curve_colors[4]),
+                from_rgba8(p.curve_colors[5]),
+                from_rgba8(p.curve_colors[6]),
+                from_rgba8(p.curve_colors[7]),
+            ],
         }
     }
 
-    /// Bright marks and strong separators on near-black surfaces.
-    pub const fn high_contrast() -> Self {
-        Self {
-            canvas: rgb(0x00_0000),
-            header: rgb(0x0B_0D12),
-            row: rgb(0x08_090C),
-            alternate_row: rgb(0x18_1C24),
-            group_row: rgb(0x28_2D38),
-            selected_row: rgb(0x14_4068),
-            border: rgb(0x78_879B),
-            grid: rgb(0xA2_B0C4),
-            text: rgb(0xFF_FFFF),
-            muted_text: rgb(0xDB_E5F4),
-            curve_colors: [
-                rgb(0x52_FFC5),
-                rgb(0x74_CFFF),
-                rgb(0xD3_B4FF),
-                rgb(0xFF_DE65),
-                rgb(0xBB_E5FF),
-                rgb(0xFF_929C),
-            ],
-            clip: rgb(0x82_BAFF),
-            marker: rgb(0xF8_A9FF),
-            crossfade: rgb(0xDB_F1FF),
-            playhead: rgb(0xFF_B342),
-            snap: rgb(0x4C_FFF6),
-            retime: rgb(0xFF_F46D),
-
-            ..Self::dark_studio()
-        }
-    }
-
-    /// Dark studio palette for both full timelines and inline curve previews.
+    /// Low-glare dark DCC studio palette with warm amber playhead and cool sky selection.
     pub const fn dark_studio() -> Self {
-        Self {
-            canvas: rgb(0x16_181D),
-            header: rgb(0x1E_2128),
-            row: rgb(0x19_1C22),
-            alternate_row: rgb(0x1D_2027),
-            group_row: rgb(0x25_2932),
-            selected_row: rgb(0x2A_3541),
-            border: rgb(0x34_3A46),
-            grid: rgb(0x66_7183),
-            text: rgb(0xEB_EDF2),
-            muted_text: rgb(0xA8_B2C1),
-            curve_colors: [
-                rgb(0x6B_D7B5),
-                rgb(0x7A_AFFF),
-                rgb(0xC0_A4F8),
-                rgb(0xF6_C579),
-                rgb(0x8A_A7BD),
-                rgb(0xF5_9A9B),
-            ],
-            clip: rgb(0x71_9AFE),
-            marker: rgb(0xDE_9CF1),
-            crossfade: rgb(0xA9_C9FF),
-            playhead: rgb(0xFF_9E3D),
-            snap: rgb(0x4C_E0D2),
-            retime: rgb(0xF5_C451),
-            marquee: rgba(111, 161, 250, 42),
+        Self::from_palette(TimelinePalette::dark_studio())
+    }
+
+    /// Cool paper surfaces with crisp high-contrast marks for daylight editing.
+    pub const fn light_studio() -> Self {
+        Self::from_palette(TimelinePalette::light_studio())
+    }
+
+    /// Maximum-legibility palette on pure black surfaces.
+    pub const fn high_contrast() -> Self {
+        Self::from_palette(TimelinePalette::high_contrast())
+    }
+
+    /// Semantic handle color for each of the 5 [`TangentMode`] variants.
+    #[inline]
+    pub const fn tangent_color(self, mode: TangentMode) -> Color {
+        match mode {
+            TangentMode::AutoClamped => self.tangent_auto_clamped,
+            TangentMode::Auto => self.tangent_auto,
+            TangentMode::Vector => self.tangent_vector,
+            TangentMode::Aligned => self.tangent_aligned,
+            TangentMode::Free => self.tangent_free,
         }
     }
 
+    /// Semantic axis or RGB/A channel color derived from [`ChannelRole`].
+    #[inline]
+    pub const fn channel_role_color(self, role: ChannelRole) -> Option<Color> {
+        match role {
+            ChannelRole::AxisX | ChannelRole::ColorR => Some(self.axis_x),
+            ChannelRole::AxisY | ChannelRole::ColorG => Some(self.axis_y),
+            ChannelRole::AxisZ | ChannelRole::ColorB => Some(self.axis_z),
+            ChannelRole::AxisW | ChannelRole::ColorA => Some(self.axis_w),
+        }
+    }
+
+    /// Resolves a track's semantic accent color using [`VisibleTrackRow::channel_role`] first,
+    /// then [`VisibleTrackKind`], then the 8-color deterministic cycle by track slot index.
+    #[inline]
+    pub const fn track_accent(self, row: &VisibleTrackRow) -> Color {
+        if let Some(role) = row.channel_role
+            && let Some(color) = self.channel_role_color(role)
+        {
+            return color;
+        }
+        match row.kind {
+            VisibleTrackKind::Group => self.muted_text,
+            VisibleTrackKind::Clip => self.clip,
+            VisibleTrackKind::Marker => self.marker,
+            VisibleTrackKind::Curve | VisibleTrackKind::Quat | VisibleTrackKind::Discrete => {
+                let idx = (row.track_id.raw().index as usize) % self.curve_colors.len();
+                self.curve_colors[idx]
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn curve(self, token: u32) -> Color {
         self.curve_colors[token as usize % self.curve_colors.len()]
     }
 
-    pub(crate) fn track(self, row: VisibleTrackRow) -> Color {
-        match row.kind {
-            VisibleTrackKind::Clip => self.clip,
-            VisibleTrackKind::Marker => self.marker,
-            VisibleTrackKind::Group => self.muted_text,
-            _ => self.curve(row.color_token),
+    #[inline]
+    pub(crate) fn track_color_in_snapshot(
+        self,
+        snapshot: &TimelineViewSnapshot,
+        track_id: TrackId,
+        fallback_token: u32,
+    ) -> (Color, f32) {
+        if let Some(row) = snapshot
+            .visible_rows
+            .iter()
+            .find(|r| r.track_id == track_id)
+        {
+            (self.track_accent(row), row_dim(row))
+        } else {
+            (self.curve(fallback_token), 1.0)
         }
     }
 
+    #[inline]
     pub(crate) fn row_color(self, row: VisibleTrackRow, selected: bool) -> Color {
         if selected {
             self.selected_row
@@ -152,19 +233,35 @@ impl Default for TimelineTheme {
     }
 }
 
-pub(crate) const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+impl From<TimelinePalette> for TimelineTheme {
+    #[inline]
+    fn from(palette: TimelinePalette) -> Self {
+        Self::from_palette(palette)
+    }
+}
+
+#[inline]
+pub(crate) const fn from_rgba8(c: Rgba8) -> Color {
     Color::new(
-        r as f32 / 255.0,
-        g as f32 / 255.0,
-        b as f32 / 255.0,
-        a as f32 / 255.0,
+        c.r as f32 / 255.0,
+        c.g as f32 / 255.0,
+        c.b as f32 / 255.0,
+        c.a as f32 / 255.0,
     )
 }
 
-pub(crate) const fn rgb(hex: u32) -> Color {
-    rgba((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 255)
+#[inline]
+pub(crate) fn row_dim(row: &VisibleTrackRow) -> f32 {
+    if row.inherited_muted {
+        0.38
+    } else if row.solo_dimmed {
+        0.48
+    } else {
+        1.0
+    }
 }
 
+#[inline]
 pub(crate) fn alpha(color: Color, factor: f32) -> Color {
     Color::new(
         color.r,

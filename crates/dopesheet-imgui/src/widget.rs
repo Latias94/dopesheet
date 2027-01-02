@@ -3,20 +3,19 @@ use dear_imgui_rs::{
     Ui,
 };
 use dopesheet::eval::EvalInterval;
-use dopesheet::interaction::{InputChanges, InputOutcome};
+use dopesheet::interaction::{InputChanges, InputOutcome, RepaintHint};
 use dopesheet::nle::PlanResult;
+use dopesheet::studio::{DEFAULT_SPLIT_RATIO, OutlinerController, SplitLayout};
 use dopesheet::time::TickRange;
 use dopesheet::time::ruler::RulerMode;
-use dopesheet::view::{ViewMode, YAxisMode};
-use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
+use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
+use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId, TimelineEditor};
 
 use crate::context_menu::ContextMenuState;
 use crate::draw::{Canvas, PayloadLabel};
-use crate::input::{CanvasInput, advance_playback};
-use crate::outliner::{header_input, track_headers};
+use crate::input::{CanvasInput, advance_playback, advance_view_only};
+use crate::outliner::{OutlinerAction, header_input, track_headers};
 use crate::{ClipContentPainter, StackLabel, TimelineTheme, format_playhead_readout};
-use dopesheet::TimelineEditor;
-use dopesheet::view::Viewport2D;
 
 /// Chooses who advances a single-view workspace. Multi-view panes always use the host clock.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,7 +45,7 @@ impl Default for TimelineWidgetConfig {
         Self {
             theme: TimelineTheme::default(),
             playback_drive: PlaybackDrive::default(),
-            track_header_width: 220.0,
+            track_header_width: SplitLayout::default().header_width_px,
             loop_range: None,
             payload_label: None,
         }
@@ -58,7 +57,9 @@ impl Default for TimelineWidgetConfig {
 pub struct TimelineWidgetOutput {
     pub canvas_hovered: bool,
     pub needs_redraw: bool,
-    /// True while playing, including when the host supplies the clock.
+    /// Scheduling hint from the session (`Idle`, `Continuous`, or `AfterMs`).
+    pub repaint_hint: RepaintHint,
+    /// Derived from [`Self::repaint_hint`]: true while playing or animating the viewport.
     pub needs_tick: bool,
     /// Latest transport traversal or seek, for hosts that sample on playback.
     pub playback_interval: Option<EvalInterval>,
@@ -119,7 +120,8 @@ impl TimelineWidgetOutput {
 
     pub(crate) fn accept(&mut self, outcome: &InputOutcome) {
         self.needs_redraw |= outcome.needs_redraw;
-        self.needs_tick = outcome.needs_tick;
+        self.repaint_hint = self.repaint_hint.merge(outcome.repaint_hint);
+        self.needs_tick = self.repaint_hint.needs_tick() || outcome.needs_tick;
         self.changes.or_assign(outcome.changes);
         self.captured_button = outcome.captured_button;
         if outcome.committed.is_some() {
@@ -137,11 +139,12 @@ impl TimelineWidgetOutput {
 pub struct TimelineWidget {
     input: CanvasInput,
     context_menu: ContextMenuState,
+    outliner: OutlinerController,
+    split_layout: SplitLayout,
     y_mode: YAxisMode,
     split_ratio: Option<f32>,
     resizing: Option<Divider>,
     configured_width: Option<f32>,
-    header_width: f32,
     filter_scratch: dopesheet::view::TrackFilter,
 }
 
@@ -151,13 +154,19 @@ enum Divider {
     Split(f32),
 }
 
-const SASH_HALF_WIDTH: f32 = 4.0;
+const SPLIT_SASH_HALF_HEIGHT: f32 = 4.0;
 
-fn header_width(width: f32, preferred: f32) -> f32 {
-    let canvas_min = if width >= 120.0 { 64.0 } else { width * 0.5 };
-    preferred
-        .max(0.0)
-        .min((width - canvas_min).min((width * 0.48).max(120.0)))
+fn resolve_split_layout(base: SplitLayout, total_width: f32, enabled: bool) -> (f32, (f32, f32)) {
+    if !enabled {
+        return (0.0, (0.0, 0.0));
+    }
+    let mut layout = base;
+    // Keep at least half the narrowest panel available for the timeline canvas.
+    let narrow_max = (total_width * 0.48).max(120.0);
+    layout.max_header_px = layout.max_header_px.min(narrow_max);
+    layout.min_header_px = layout.min_header_px.min(layout.max_header_px);
+    let regions = layout.resolve(total_width);
+    (regions.header_x.1, regions.sash_x)
 }
 
 fn split_sash_top(view: &Viewport2D) -> Option<f32> {
@@ -340,11 +349,11 @@ impl TimelineWidget {
         let pending = ws.pending_transaction().is_some();
         let disabled = ui.begin_disabled_with_cond(pending);
         out.needs_redraw = !pending && reconcile_modes(&mut ws)?;
-        if !pending
-            && config.playback_drive == PlaybackDrive::Widget
-            && let TimelineEditor::Workspace(workspace) = &mut ws
-        {
-            advance_playback(ui, workspace, out)?;
+        if !pending && let TimelineEditor::Workspace(workspace) = &mut ws {
+            match config.playback_drive {
+                PlaybackDrive::Widget => advance_playback(ui, workspace, out)?,
+                PlaybackDrive::Host => advance_view_only(ui, workspace, out)?,
+            }
         }
         self.toolbar(ui, &mut ws, config, out)?;
         drop(disabled);
@@ -382,7 +391,8 @@ impl TimelineWidget {
         });
         out.finish_capture(&mut ws, start_button);
         out.pending_transaction = ws.pending_transaction().is_some();
-        out.needs_tick = ws.session().repaint_hint().needs_tick();
+        out.repaint_hint = ws.session().repaint_hint();
+        out.needs_tick = out.repaint_hint.needs_tick();
         Ok(())
     }
 
@@ -390,6 +400,8 @@ impl TimelineWidget {
     pub fn cancel_input(&mut self, ws: &mut DopesheetWorkspace) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
+        self.outliner.cancel_flag_paint();
+        self.outliner.cancel_reparent_drag();
         self.input
             .cancel(&mut ws.editor(), &mut TimelineWidgetOutput::default())
     }
@@ -402,6 +414,8 @@ impl TimelineWidget {
     ) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
+        self.outliner.cancel_flag_paint();
+        self.outliner.cancel_reparent_drag();
         self.input.cancel(
             &mut host.editor(pane)?,
             &mut TimelineWidgetOutput::default(),
@@ -594,7 +608,7 @@ impl TimelineWidget {
                     y_mode: self.y_mode,
                 },
                 2 => ViewMode::Split {
-                    split_ratio: self.split_ratio.unwrap_or(0.48),
+                    split_ratio: self.split_ratio.unwrap_or(DEFAULT_SPLIT_RATIO),
                     y_mode: self.y_mode,
                 },
                 _ => ViewMode::DopeSheet,
@@ -640,11 +654,12 @@ impl TimelineWidget {
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         let [width, height] = size.map(|side| if side.is_finite() { side.max(1.0) } else { 1.0 });
+        let header_enabled = config.track_header_width > 0.0;
         if self.configured_width != Some(config.track_header_width) {
             self.configured_width = Some(config.track_header_width);
-            self.header_width = config.track_header_width;
+            self.split_layout.header_width_px = config.track_header_width.max(0.0);
         }
-        let mut headers = header_width(width, self.header_width);
+        let (mut headers, sash_x) = resolve_split_layout(self.split_layout, width, header_enabled);
         let origin = ui.cursor_screen_pos();
         let viewport = &mut ws.session_mut().viewport;
         viewport.canvas_px = (width - headers, height);
@@ -662,23 +677,13 @@ impl TimelineWidget {
         }
         let mut hovered = None;
         if !blocked && ws.captured_button().is_none() && ui.drag_drop_payload().is_none() {
-            let half = SASH_HALF_WIDTH;
-            let header_left = if headers > 0.0 {
-                (headers - half).max(0.0)
-            } else {
-                0.0
-            };
-            let canvas_left = if headers > 0.0 {
-                (headers + half).min(width)
-            } else {
-                0.0
-            };
-            if headers > 0.0 {
+            // Header sash sits strictly inside the Header's trailing edge (never steals canvas px).
+            if headers > 0.0 && sash_x.1 > sash_x.0 {
                 let (over, active) = sash(
                     ui,
                     "##header-sash",
-                    [origin[0] + header_left, origin[1]],
-                    [canvas_left - header_left, height],
+                    [origin[0] + sash_x.0, origin[1]],
+                    [sash_x.1 - sash_x.0, height],
                 );
                 if over || active {
                     hovered = Some(Divider::Header(x - headers));
@@ -688,11 +693,12 @@ impl TimelineWidget {
                 }
             }
             if let Some(top) = split_top {
+                let half = SPLIT_SASH_HALF_HEIGHT;
                 let (over, active) = sash(
                     ui,
                     "##split-sash",
-                    [origin[0] + canvas_left, origin[1] + top - half],
-                    [width - canvas_left, half * 2.0],
+                    [origin[0] + headers, origin[1] + top - half],
+                    [width - headers, half * 2.0],
                 );
                 if over || active {
                     hovered = Some(Divider::Split(y - top));
@@ -708,10 +714,12 @@ impl TimelineWidget {
         {
             match drag {
                 Divider::Header(offset) => {
-                    let next = header_width(width, (x - offset).max(4.0));
+                    let mut candidate = self.split_layout;
+                    candidate.header_width_px = (x - offset).max(4.0);
+                    let (next, _) = resolve_split_layout(candidate, width, header_enabled);
                     if next.to_bits() != headers.to_bits() {
                         headers = next;
-                        self.header_width = next;
+                        self.split_layout.header_width_px = next;
                         out.needs_redraw = true;
                     }
                 }
@@ -721,6 +729,7 @@ impl TimelineWidget {
                         let ratio =
                             Viewport2D::clamp_split_ratio((y - offset - ruler) / (height - ruler));
                         self.split_ratio = Some(ratio);
+                        self.split_layout.vertical_split_ratio = ratio;
                         out.needs_redraw |= ws.mutate_viewport(|view| {
                             if let ViewMode::Split { split_ratio, .. } = &mut view.mode {
                                 *split_ratio = ratio;
@@ -737,11 +746,8 @@ impl TimelineWidget {
         let viewport = &mut ws.session_mut().viewport;
         viewport.canvas_px = (width - headers, height);
         viewport.layout.header_width_px = headers;
-        let left = if headers > 0.0 {
-            (headers + SASH_HALF_WIDTH).min(width)
-        } else {
-            0.0
-        };
+        // Canvas starts at exact `headers` (`canvas_x == (header_w, total)` from SplitLayout).
+        let left = headers.min(width);
         let buttons = InvisibleButtonOptions::new()
             .mouse_buttons(InvisibleButtonMouseButtons::LEFT | InvisibleButtonMouseButtons::MIDDLE);
         let canvas_item = |id, top: f32, bottom: f32| {
@@ -753,8 +759,16 @@ impl TimelineWidget {
             ui.is_item_hovered()
         };
         let canvas_hovered = if let Some(split) = split_sash_top(viewport) {
-            let above = canvas_item("##dopesheet-sheet-canvas", 0.0, split - SASH_HALF_WIDTH);
-            let below = canvas_item("##dopesheet-graph-canvas", split + SASH_HALF_WIDTH, height);
+            let above = canvas_item(
+                "##dopesheet-sheet-canvas",
+                0.0,
+                split - SPLIT_SASH_HALF_HEIGHT,
+            );
+            let below = canvas_item(
+                "##dopesheet-graph-canvas",
+                split + SPLIT_SASH_HALF_HEIGHT,
+                height,
+            );
             above || below
         } else {
             canvas_item("##dopesheet-canvas", 0.0, height)
@@ -804,6 +818,7 @@ impl TimelineWidget {
                         },
                         headers,
                         ws,
+                        &mut self.outliner,
                     )
                 })
             } else {
@@ -811,9 +826,26 @@ impl TimelineWidget {
             };
         let mut changed = false;
         if let Some(action) = row_action {
-            let outcome = ws.execute_outliner_command(action)?;
-            changed |= outcome.needs_redraw;
-            out.accept(&outcome);
+            match action {
+                OutlinerAction::Command(cmd) => {
+                    let outcome = ws.execute_outliner_command(cmd)?;
+                    changed |= outcome.needs_redraw;
+                    out.accept(&outcome);
+                }
+                OutlinerAction::Selection(next) => {
+                    if *ws.session().selection != next {
+                        *ws.session_mut().selection = next;
+                        ws.sync_links()?;
+                        changed = true;
+                        out.changes.selection_changed = true;
+                    }
+                }
+                OutlinerAction::Edit { outcome, label } => {
+                    if ws.apply_outcome(outcome, label)?.is_some() {
+                        changed = true;
+                    }
+                }
+            }
         }
         let stamp = ws.stamp();
         if ws.pending_transaction().is_none() {
@@ -826,6 +858,7 @@ impl TimelineWidget {
             out.project(ws)?;
             out.needs_redraw = true;
         }
+        let drag_feedback = ws.session().active_drag_feedback();
         ui.with_window_draw_list(|draw| {
             let canvas = Canvas {
                 draw,
@@ -841,8 +874,11 @@ impl TimelineWidget {
                 config.payload_label,
                 painter,
             );
+            if let Some(feedback) = drag_feedback {
+                canvas.drag_feedback_hud(ui, viewport, ws.doc(), feedback);
+            }
             if headers > 0.0 {
-                track_headers(ui, Canvas { origin, ..canvas }, headers, ws);
+                track_headers(ui, Canvas { origin, ..canvas }, headers, ws, &self.outliner);
             }
             if let Some(divider) = divider {
                 use dear_imgui_rs::MouseCursor;

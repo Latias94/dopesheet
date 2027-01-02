@@ -4,12 +4,19 @@ use dopesheet::curve::Interpolation;
 use dopesheet::error::Result;
 use dopesheet::interaction::EditCapabilities as Caps;
 use dopesheet::model::{Clip, ClipLoopMode, ClipTimeWarp, CurveKey, TimelineDoc};
+use dopesheet::studio::{
+    ClipInspectorSnapshot, FieldValue, InspectorModel, KeyInspectorSnapshot, SelectionInspection,
+    TextEditOutcome, TextEditState,
+};
 use dopesheet::time::Tick;
-use dopesheet::{ClipFieldEdit, CoalesceKey, KeyFieldEdit, MarkerFieldEdit};
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MarkerId, MultiViewHost, SessionId, TrackId};
+use dopesheet::transaction::EditOutcome;
+use dopesheet::{
+    ClipFieldEdit, ClipId, CoalesceKey, DopesheetWorkspace, KeyFieldEdit, KeyId, MarkerFieldEdit,
+    MarkerId, MultiViewHost, SessionId, TimelineEditor, TrackId,
+};
 
+use crate::StackLabel;
 use crate::context_menu::{INTERPOLATIONS, TANGENT_MODES};
-use dopesheet::TimelineEditor;
 
 /// Reads the canonical key, replaces one field and submits the change under the workspace commit policy.
 pub fn apply_key_field_edit(
@@ -30,12 +37,21 @@ pub fn apply_clip_field_edit(
     Ok(ws.apply_clip_field_edit(id, edit, None)?.is_some())
 }
 
-/// Shows authored fields for the selected scalar key, clip or marker.
-/// Keep an instance per view so an active numeric input can retain its draft across frames.
+/// Shows authored fields for the selected scalar key(s), clip(s), or marker(s),
+/// supporting both single-object rich editing and multi-select `Uniform` / `Mixed` batch editing
+/// backed by [`dopesheet::studio::InspectorModel`] and [`dopesheet::studio::TextEditState`].
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     pending: Option<NumericDraft>,
-    label: Option<LabelDraft>,
+    text_edit: TextEditState,
+    text_scope: Option<TextScope>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextScope {
+    stamp: DocumentStamp,
+    session: SessionId,
+    target_id: u64,
 }
 
 impl TimelineInspector {
@@ -65,6 +81,7 @@ impl TimelineInspector {
         let doc = view.doc();
         let stamp = doc.stamp();
         let session = view.session().id();
+        let ruler_mode = view.session().viewport.ruler_mode;
         let identity = format!(
             "{}/{}/{}",
             doc.instance_id().as_u64(),
@@ -74,15 +91,17 @@ impl TimelineInspector {
         let _identity = ui.push_id(identity.as_str());
         let caps = view.edit_capabilities();
         let cancelled = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
+        if cancelled
+            || self
+                .text_scope
+                .is_some_and(|scope| scope.stamp != stamp || scope.session != session)
+        {
+            self.text_edit.cancel();
+            self.text_scope = None;
+        }
         let selection = &view.session().selection;
-        let key = selection
-            .keys
-            .iter()
-            .find_map(|&(track, id)| Some((track, id, doc.curve_track(track).ok()?.key(id)?)));
-        let clip = selection
-            .clips
-            .iter()
-            .find_map(|&id| Some((doc.clip_owner(id)?, doc.clip(id)?)));
+        let inspection = InspectorModel::inspect(doc, selection);
+
         let mut fields = NumericFields {
             ui,
             stamp,
@@ -97,87 +116,222 @@ impl TimelineInspector {
                 .filter(|draft| !cancelled && draft.stamp == stamp && draft.session == session),
             next: None,
         };
-        let key_edit = key.and_then(|(track, id, key)| {
-            let _track_slot = ui.push_id(track.index() as i32);
-            let _track_generation = ui.push_id(track.generation() as i32);
-            let _key_slot = ui.push_id(id.index() as i32);
-            let _key_generation = ui.push_id(id.generation() as i32);
-            ui.text("Curve Key");
-            let _disabled = ui.begin_disabled_with_cond(doc.ensure_track_editable(track).is_err());
-            fields.target = Some(NumericTarget::Key(track, id));
-            draw_key_fields(&mut fields, key, caps).map(|edit| (track, id, edit))
-        });
-        let clip_edit = clip.and_then(|(track, clip)| {
-            let _clip = ui.push_id("clip");
-            let _slot = ui.push_id(clip.id.index() as i32);
-            let _generation = ui.push_id(clip.id.generation() as i32);
-            ui.text("Clip");
-            fields.target = Some(NumericTarget::Clip(clip.id));
-            fields.editable = caps.contains(Caps::CLIP_EDIT | Caps::HISTORY)
-                && doc.ensure_track_editable(track).is_ok();
-            let _disabled = ui.begin_disabled_with_cond(!fields.editable);
-            draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
-        });
-        let marker = selection.primary_marker().filter(|_| selection.len() == 1);
-        let label_draft = self.label.take();
-        let mut label_edit = None;
+
+        let mut key_edit = None;
+        let mut clip_edit = None;
         let mut marker_edit = None;
-        if let Some(id) = marker
-            && let Some(m) = doc.marker(id)
-            && let Some(track) = doc.marker_owner(id)
-        {
-            let _scope = ui.push_id("marker");
-            let _slot = ui.push_id(id.index() as i32);
-            let _generation = ui.push_id(id.generation() as i32);
-            fields.target = Some(NumericTarget::Marker(id));
-            fields.editable = caps.contains(Caps::MARKER_EDIT | Caps::HISTORY)
-                && doc.ensure_track_editable(track).is_ok();
-            let _disabled = ui.begin_disabled_with_cond(!fields.editable);
-            ui.text("Marker");
-            if m.label.contains('\0') {
-                ui.text_disabled("Label editing unavailable (contains NUL bytes)");
-            } else {
-                let label_id = ui.get_id("Label");
-                let previous = label_draft.filter(|draft| {
-                    !cancelled
-                        && fields.editable
-                        && draft.id == label_id
-                        && draft.marker == id
-                        && draft.session == session
-                        && draft.stamp == stamp
+        let mut label_edit = None;
+        let mut batch_edit: Option<(EditOutcome, &'static str)> = None;
+
+        match inspection {
+            SelectionInspection::Empty => {
+                ui.text_disabled("Select a curve key, clip or marker.");
+            }
+            SelectionInspection::Tracks {
+                count,
+                editable_count,
+            } => {
+                ui.text(format!("Tracks ({count} selected)"));
+                ui.text_disabled(format!("{editable_count} editable"));
+            }
+            SelectionInspection::Keys(snap) if snap.count > 1 => {
+                batch_edit = self.draw_multi_keys(
+                    ui,
+                    doc,
+                    &selection.keys,
+                    snap,
+                    caps,
+                    ruler_mode,
+                    stamp,
+                    session,
+                );
+            }
+            SelectionInspection::Clips(snap) if snap.count > 1 => {
+                batch_edit = self.draw_multi_clips(
+                    ui,
+                    doc,
+                    &selection.clips,
+                    snap,
+                    caps,
+                    ruler_mode,
+                    stamp,
+                    session,
+                );
+            }
+            SelectionInspection::Markers(snap) if snap.count > 1 => {
+                ui.text(format!("Markers ({} selected)", snap.count));
+                draw_readonly_tick_field(ui, doc, ruler_mode, "Start", snap.start);
+                draw_readonly_tick_field(ui, doc, ruler_mode, "Duration", snap.duration);
+            }
+            SelectionInspection::Keys(_)
+            | SelectionInspection::Clips(_)
+            | SelectionInspection::Markers(_)
+            | SelectionInspection::MixedKind { .. } => {
+                if let SelectionInspection::MixedKind {
+                    keys,
+                    clips,
+                    markers,
+                    tracks,
+                } = inspection
+                {
+                    ui.text_disabled(format!(
+                        "Mixed: {keys}K / {clips}C / {markers}M / {tracks}T"
+                    ));
+                }
+                let key = selection.keys.iter().find_map(|&(track, id)| {
+                    Some((track, id, doc.curve_track(track).ok()?.key(id)?))
                 });
-                let had_draft = previous.is_some();
-                let mut text = previous.map_or_else(|| m.label.clone(), |draft| draft.text);
-                let confirmed = ui
-                    .input_text("Label", &mut text)
-                    .enter_returns_true(true)
-                    .build();
-                if fields.editable && !cancelled {
-                    if had_draft && (confirmed || ui.is_item_deactivated_after_edit()) {
-                        if text != m.label {
-                            label_edit = Some((id, MarkerFieldEdit::Label(text)));
-                        }
-                    } else if ui.is_item_active() && (had_draft || ui.is_item_activated()) {
-                        self.label = Some(LabelDraft {
-                            id: label_id,
-                            marker: id,
-                            session,
+                let clip = selection
+                    .clips
+                    .iter()
+                    .find_map(|&id| Some((doc.clip_owner(id)?, doc.clip(id)?)));
+
+                if selection.keys.len() > 1 {
+                    let snap = InspectorModel::inspect_keys(doc, &selection.keys);
+                    batch_edit = self
+                        .draw_multi_keys(
+                            ui,
+                            doc,
+                            &selection.keys,
+                            snap,
+                            caps,
+                            ruler_mode,
                             stamp,
-                            text,
-                        });
+                            session,
+                        )
+                        .or(batch_edit);
+                } else {
+                    key_edit = key.and_then(|(track, id, key)| {
+                        let _track_slot = ui.push_id(track.index() as i32);
+                        let _track_generation = ui.push_id(track.generation() as i32);
+                        let _key_slot = ui.push_id(id.index() as i32);
+                        let _key_generation = ui.push_id(id.generation() as i32);
+                        ui.text("Curve Key");
+                        let _disabled =
+                            ui.begin_disabled_with_cond(doc.ensure_track_editable(track).is_err());
+                        fields.target = Some(NumericTarget::Key(track, id));
+                        draw_key_fields(&mut fields, key, caps).map(|edit| (track, id, edit))
+                    });
+                }
+                if selection.clips.len() > 1 {
+                    let snap = InspectorModel::inspect_clips(doc, &selection.clips);
+                    batch_edit = self
+                        .draw_multi_clips(
+                            ui,
+                            doc,
+                            &selection.clips,
+                            snap,
+                            caps,
+                            ruler_mode,
+                            stamp,
+                            session,
+                        )
+                        .or(batch_edit);
+                } else {
+                    clip_edit = clip.and_then(|(track, clip)| {
+                        let _clip = ui.push_id("clip");
+                        let _slot = ui.push_id(clip.id.index() as i32);
+                        let _generation = ui.push_id(clip.id.generation() as i32);
+                        ui.text("Clip");
+                        fields.target = Some(NumericTarget::Clip(clip.id));
+                        fields.editable = caps.contains(Caps::CLIP_EDIT | Caps::HISTORY)
+                            && doc.ensure_track_editable(track).is_ok();
+                        let _disabled = ui.begin_disabled_with_cond(!fields.editable);
+                        draw_clip_fields(&mut fields, doc, clip).map(|edit| (clip.id, edit))
+                    });
+                }
+                let marker = selection.primary_marker().filter(|_| selection.len() == 1);
+                if let Some(id) = marker
+                    && let Some(m) = doc.marker(id)
+                    && let Some(track) = doc.marker_owner(id)
+                {
+                    let _scope = ui.push_id("marker");
+                    let _slot = ui.push_id(id.index() as i32);
+                    let _generation = ui.push_id(id.generation() as i32);
+                    fields.target = Some(NumericTarget::Marker(id));
+                    fields.editable = caps.contains(Caps::MARKER_EDIT | Caps::HISTORY)
+                        && doc.ensure_track_editable(track).is_ok();
+                    let _disabled = ui.begin_disabled_with_cond(!fields.editable);
+                    ui.text("Marker");
+                    if m.label.contains('\0') {
+                        ui.text_disabled("Label editing unavailable (contains NUL bytes)");
+                    } else {
+                        let label_id = u64::from(ui.get_id("Label").raw());
+                        let scope = TextScope {
+                            stamp,
+                            session,
+                            target_id: label_id,
+                        };
+                        let active_here = self.text_edit.active_field() == Some(label_id)
+                            && self.text_scope == Some(scope)
+                            && fields.editable
+                            && !cancelled;
+                        let mut text = if active_here {
+                            self.text_edit.draft().to_owned()
+                        } else {
+                            m.label.clone()
+                        };
+                        let confirmed = ui
+                            .input_text("Label", &mut text)
+                            .enter_returns_true(true)
+                            .build();
+                        let has_focus = ui.is_item_active();
+                        let activated = ui.is_item_activated();
+                        let deactivated_after_edit = ui.is_item_deactivated_after_edit();
+                        if fields.editable && !cancelled {
+                            if !active_here && (activated || (has_focus && text != m.label)) {
+                                self.text_edit.begin(label_id, &m.label);
+                                self.text_scope = Some(scope);
+                            }
+                            if self.text_edit.active_field() == Some(label_id) {
+                                if text != self.text_edit.draft() {
+                                    let draft = self.text_edit.draft_mut();
+                                    draft.clear();
+                                    draft.push_str(&text);
+                                }
+                                let outcome = self.text_edit.step(
+                                    label_id,
+                                    has_focus && !deactivated_after_edit,
+                                    confirmed || deactivated_after_edit,
+                                    false,
+                                );
+                                match outcome {
+                                    TextEditOutcome::Commit => {
+                                        let next = self.text_edit.draft().to_owned();
+                                        self.text_scope = None;
+                                        if next != m.label {
+                                            label_edit = Some((id, MarkerFieldEdit::Label(next)));
+                                        }
+                                    }
+                                    TextEditOutcome::Cancel | TextEditOutcome::Idle => {
+                                        self.text_scope = None;
+                                    }
+                                    TextEditOutcome::Editing => {}
+                                }
+                            }
+                        }
                     }
+                    if let Some(start) = fields.tick("Start (ticks)", m.range.start()) {
+                        marker_edit = Some((id, MarkerFieldEdit::Start(start), fields.committed));
+                    }
+                    if let Some(duration) = fields.tick("Duration", m.range.duration()) {
+                        marker_edit =
+                            Some((id, MarkerFieldEdit::Duration(duration), fields.committed));
+                    }
+                } else if key.is_none()
+                    && clip.is_none()
+                    && selection.keys.len() <= 1
+                    && selection.clips.len() <= 1
+                {
+                    ui.text_disabled("Select a curve key, clip or marker.");
                 }
             }
-            if let Some(start) = fields.tick("Start (ticks)", m.range.start()) {
-                marker_edit = Some((id, MarkerFieldEdit::Start(start), fields.committed));
-            }
-            if let Some(duration) = fields.tick("Duration", m.range.duration()) {
-                marker_edit = Some((id, MarkerFieldEdit::Duration(duration), fields.committed));
-            }
-        } else if key.is_none() && clip.is_none() {
-            ui.text_disabled("Select a curve key, clip or marker.");
         }
+
         let mut changed = false;
+        if let Some((outcome, label)) = batch_edit {
+            changed |= view.apply_outcome(outcome, label)?.is_some();
+        }
         if let Some((track, id, edit)) = key_edit {
             changed |= view
                 .apply_key_field_edit(track, id, edit, fields.committed)?
@@ -200,15 +354,239 @@ impl TimelineInspector {
         self.pending = fields.next;
         Ok(changed)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_multi_keys(
+        &mut self,
+        ui: &Ui,
+        doc: &TimelineDoc,
+        keys: &[(TrackId, KeyId)],
+        snap: KeyInspectorSnapshot,
+        caps: Caps,
+        ruler_mode: dopesheet::time::ruler::RulerMode,
+        stamp: DocumentStamp,
+        session: SessionId,
+    ) -> Option<(EditOutcome, &'static str)> {
+        let _scope = ui.push_id("multi_keys");
+        ui.text(format!("Curve Keys ({} selected)", snap.count));
+        draw_readonly_tick_field(ui, doc, ruler_mode, "Time", snap.tick);
+        let mut planned = None;
+
+        if snap.curve_key_count > 0 {
+            let can_key = snap.editable_count > 0 && caps.contains(Caps::KEY_EDIT | Caps::HISTORY);
+            let key_dis = ui.begin_disabled_with_cond(!can_key);
+            let val_id = u64::from(ui.get_id("BatchValue").raw());
+            let scope = TextScope {
+                stamp,
+                session,
+                target_id: val_id,
+            };
+            let initial = match snap.value {
+                FieldValue::Uniform(v) => format!("{v:.6}"),
+                FieldValue::Mixed | FieldValue::Empty => String::new(),
+            };
+            if let Some(entered) = self.step_text_field(
+                ui,
+                "Value",
+                val_id,
+                scope,
+                &initial,
+                if snap.value.is_mixed() { "Mixed" } else { "" },
+                can_key,
+            ) && let Ok(parsed) = entered.trim().parse::<f64>()
+                && let Ok(outcome) = InspectorModel::plan_set_curve_key_value(doc, keys, parsed)
+            {
+                planned = Some((outcome, "Set key values"));
+            }
+            drop(key_dis);
+
+            let can_tan =
+                snap.editable_count > 0 && caps.contains(Caps::TANGENT_EDIT | Caps::HISTORY);
+            let _tan_dis = ui.begin_disabled_with_cond(!can_tan);
+            let interp_preview = match snap.interpolation {
+                FieldValue::Uniform(interp) => INTERPOLATIONS
+                    .iter()
+                    .find_map(|&(name, v)| (v == interp).then_some(name))
+                    .unwrap_or("Custom"),
+                FieldValue::Mixed => "Mixed",
+                FieldValue::Empty => "",
+            };
+            if let Some(_combo) = ui.begin_combo("Interpolation", interp_preview) {
+                for &(name, value) in &INTERPOLATIONS {
+                    let selected = snap.interpolation == FieldValue::Uniform(value);
+                    if ui.selectable_config(name).selected(selected).build()
+                        && let Ok(outcome) =
+                            InspectorModel::plan_set_curve_key_tangent(doc, keys, Some(value), None)
+                    {
+                        planned = Some((outcome, "Set key interpolation"));
+                    }
+                }
+            }
+            let tan_preview = match snap.tangent_mode {
+                FieldValue::Uniform(mode) => TANGENT_MODES
+                    .iter()
+                    .find_map(|&(name, v)| (v == mode).then_some(name))
+                    .unwrap_or(""),
+                FieldValue::Mixed => "Mixed",
+                FieldValue::Empty => "",
+            };
+            if let Some(_combo) = ui.begin_combo("Tangent", tan_preview) {
+                for &(name, value) in &TANGENT_MODES {
+                    let selected = snap.tangent_mode == FieldValue::Uniform(value);
+                    if ui.selectable_config(name).selected(selected).build()
+                        && let Ok(outcome) =
+                            InspectorModel::plan_set_curve_key_tangent(doc, keys, None, Some(value))
+                    {
+                        planned = Some((outcome, "Set tangent mode"));
+                    }
+                }
+            }
+        }
+        planned
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_multi_clips(
+        &mut self,
+        ui: &Ui,
+        doc: &TimelineDoc,
+        clips: &[ClipId],
+        snap: ClipInspectorSnapshot,
+        caps: Caps,
+        ruler_mode: dopesheet::time::ruler::RulerMode,
+        stamp: DocumentStamp,
+        session: SessionId,
+    ) -> Option<(EditOutcome, &'static str)> {
+        let _scope = ui.push_id("multi_clips");
+        ui.text(format!("Clips ({} selected)", snap.count));
+        draw_readonly_tick_field(ui, doc, ruler_mode, "Start", snap.start);
+        draw_readonly_tick_field(ui, doc, ruler_mode, "Duration", snap.duration);
+
+        let can_edit = snap.editable_count > 0 && caps.contains(Caps::CLIP_EDIT | Caps::HISTORY);
+        let _dis = ui.begin_disabled_with_cond(!can_edit);
+        let mut planned = None;
+        for (label, field, is_in) in [
+            ("Fade in", snap.fade_in, true),
+            ("Fade out", snap.fade_out, false),
+        ] {
+            let fid = u64::from(ui.get_id(label).raw());
+            let scope = TextScope {
+                stamp,
+                session,
+                target_id: fid,
+            };
+            let mut buf = StackLabel::<64>::new();
+            let initial = match field {
+                FieldValue::Uniform(tick) => {
+                    InspectorModel::format_tick(doc.timebase(), ruler_mode, tick, &mut buf);
+                    buf.as_str()
+                }
+                FieldValue::Mixed | FieldValue::Empty => "",
+            };
+            if let Some(entered) = self.step_text_field(
+                ui,
+                label,
+                fid,
+                scope,
+                initial,
+                if field.is_mixed() { "Mixed" } else { "" },
+                can_edit,
+            ) && let Ok(parsed) =
+                InspectorModel::parse_tick(doc.timebase(), ruler_mode, &entered)
+            {
+                let (fi, fo) = if is_in {
+                    (Some(parsed), None)
+                } else {
+                    (None, Some(parsed))
+                };
+                if let Ok(outcome) =
+                    InspectorModel::plan_set_clips_fade_durations(doc, clips, fi, fo)
+                {
+                    planned = Some((outcome, "Set clip fades"));
+                }
+            }
+        }
+        planned
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_text_field(
+        &mut self,
+        ui: &Ui,
+        label: &str,
+        field_id: u64,
+        scope: TextScope,
+        initial: &str,
+        hint: &str,
+        editable: bool,
+    ) -> Option<String> {
+        let active_here =
+            self.text_edit.active_field() == Some(field_id) && self.text_scope == Some(scope);
+        let mut text = if active_here {
+            self.text_edit.draft().to_owned()
+        } else {
+            initial.to_owned()
+        };
+        let confirmed = ui
+            .input_text(label, &mut text)
+            .hint(hint)
+            .enter_returns_true(true)
+            .build();
+        let has_focus = ui.is_item_active();
+        let activated = ui.is_item_activated();
+        let deactivated_after_edit = ui.is_item_deactivated_after_edit();
+        if !editable {
+            return None;
+        }
+        if !active_here && (activated || (has_focus && text != initial)) {
+            self.text_edit.begin(field_id, initial);
+            self.text_scope = Some(scope);
+        }
+        if self.text_edit.active_field() == Some(field_id) {
+            if text != self.text_edit.draft() {
+                let draft = self.text_edit.draft_mut();
+                draft.clear();
+                draft.push_str(&text);
+            }
+            match self.text_edit.step(
+                field_id,
+                has_focus && !deactivated_after_edit,
+                confirmed || deactivated_after_edit,
+                false,
+            ) {
+                TextEditOutcome::Commit => {
+                    let committed = self.text_edit.draft().to_owned();
+                    self.text_scope = None;
+                    return Some(committed);
+                }
+                TextEditOutcome::Cancel | TextEditOutcome::Idle => {
+                    self.text_scope = None;
+                }
+                TextEditOutcome::Editing => {}
+            }
+        }
+        None
+    }
 }
 
-#[derive(Debug)]
-struct LabelDraft {
-    id: Id,
-    marker: MarkerId,
-    session: SessionId,
-    stamp: DocumentStamp,
-    text: String,
+fn draw_readonly_tick_field(
+    ui: &Ui,
+    doc: &TimelineDoc,
+    mode: dopesheet::time::ruler::RulerMode,
+    label: &str,
+    field: FieldValue<Tick>,
+) {
+    match field {
+        FieldValue::Uniform(tick) => {
+            let mut buf = StackLabel::<64>::new();
+            InspectorModel::format_tick(doc.timebase(), mode, tick, &mut buf);
+            ui.text(format!("{label}: {}", buf.as_str()));
+        }
+        FieldValue::Mixed => {
+            ui.text_disabled(format!("{label}: Mixed"));
+        }
+        FieldValue::Empty => {}
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

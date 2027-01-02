@@ -1,12 +1,14 @@
 use dear_imgui_rs::{Id, Key, MouseButton, MouseCursor, PopupQueryFlags, Ui};
-use dopesheet::interaction::{CursorHint, Modifiers, PointerButton, TimelineInput, TimelineKey};
+use dopesheet::interaction::{
+    CursorHint, Modifiers, PointerButton, TimelineInput, TimelineKey, WheelGranularity,
+};
 use dopesheet::nle::PlanResult;
+use dopesheet::studio::{FocusArbitration, FocusState, key_allows_repeat};
 use dopesheet::time::TickReal;
 use dopesheet::view::{ViewRevisions, Viewport2D};
-use dopesheet::{DocumentStamp, DopesheetWorkspace, LeaseId};
+use dopesheet::{DocumentStamp, DopesheetWorkspace, LeaseId, TimelineEditor};
 
 use crate::TimelineWidgetOutput;
-use dopesheet::TimelineEditor;
 
 const BUTTONS: [(MouseButton, PointerButton); 2] = [
     (MouseButton::Left, PointerButton::Primary),
@@ -143,6 +145,23 @@ impl CanvasInput {
                 continue;
             }
             if hovered && self.grabbed.is_none() {
+                if mouse == MouseButton::Left && ui.is_mouse_double_clicked(mouse) {
+                    let dbl = ws.dispatch_input(TimelineInput::PointerDoubleClick {
+                        button,
+                        pointer_px,
+                        modifiers,
+                    })?;
+                    self.hover_sample = None;
+                    self.last_cursor = Some(dbl.cursor);
+                    out.accept(&dbl);
+                    if dbl.consumed || ws.pending_transaction().is_some() {
+                        pressed_here = true;
+                        if ws.pending_transaction().is_some() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
                 let outcome = ws.dispatch_input(TimelineInput::PointerDown {
                     button,
                     pointer_px,
@@ -181,31 +200,37 @@ impl CanvasInput {
         if ws.pending_transaction().is_some() {
             return Ok(());
         }
+        let owner = self.keyboard == Some(canvas_id)
+            && ui.with_current_state_storage(|storage| {
+                storage.get_int(owner_key, 0) as u32 == canvas_id.raw()
+            });
+        let focus = FocusArbitration::decide(FocusState {
+            active_gesture: self.has_capture(),
+            active_text_input: io.want_text_input()
+                || (!self.has_capture() && ui.is_any_item_active()),
+            open_popup: ui.is_popup_open_with_flags("", PopupQueryFlags::ANY_POPUP),
+            canvas_hovered: hovered,
+            canvas_focused: owner,
+        });
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
-        if hovered && self.grabbed.is_none() && wheel != (0.0, 0.0) {
-            let input =
-                ws.session()
-                    .wheel_input(pointer_px, (-wheel.0 * 40., -wheel.1 * 40.), modifiers);
+        if focus.allow_wheel_zoom && self.grabbed.is_none() && wheel != (0.0, 0.0) {
+            let input = ws.session().wheel_input_with_granularity(
+                pointer_px,
+                (-wheel.0 * 40.0, -wheel.1 * 40.0),
+                modifiers,
+                WheelGranularity::Line,
+            );
             out.accept(&ws.dispatch_input(input)?);
             if ws.pending_transaction().is_some() {
                 return Ok(());
             }
         }
-        let owner = self.keyboard == Some(canvas_id)
-            && ui.with_current_state_storage(|storage| {
-                storage.get_int(owner_key, 0) as u32 == canvas_id.raw()
-            });
-        if owner
-            && !io.want_text_input()
-            && !ui.is_popup_open_with_flags("", PopupQueryFlags::ANY_POPUP)
-            && (self.has_capture() || !ui.is_any_item_active())
-        {
+        // In a shared ImGui window with multiple timelines, require explicit canvas ownership
+        // alongside FocusArbitration so destructive keys never leak to an unfocused hovered canvas.
+        if owner && focus.allow_shortcuts {
             self.shortcuts(ui, ws, modifiers, out)?;
             if ws.pending_transaction().is_some() {
                 return Ok(());
-            }
-            if ui.is_key_pressed(Key::Escape) {
-                self.clear_keyboard(ui, canvas_id);
             }
         }
         if !pressed_here && (hovered || self.grabbed.is_some() || self.hovered) {
@@ -263,6 +288,10 @@ impl CanvasInput {
             (Key::R, TimelineKey::KeyR),
             (Key::K, TimelineKey::KeyK),
             (Key::S, TimelineKey::KeyS),
+            (Key::I, TimelineKey::KeyI),
+            (Key::M, TimelineKey::KeyM),
+            (Key::L, TimelineKey::KeyL),
+            (Key::O, TimelineKey::KeyO),
             (Key::LeftBracket, TimelineKey::BracketLeft),
             (Key::RightBracket, TimelineKey::BracketRight),
             (Key::Comma, TimelineKey::Comma),
@@ -280,11 +309,10 @@ impl CanvasInput {
             (Key::Y, TimelineKey::KeyY),
             (Key::LeftArrow, TimelineKey::Left),
             (Key::RightArrow, TimelineKey::Right),
+            (Key::UpArrow, TimelineKey::Up),
+            (Key::DownArrow, TimelineKey::Down),
         ] {
-            let repeat = matches!(
-                mapped,
-                TimelineKey::Left | TimelineKey::Right | TimelineKey::Plus | TimelineKey::Minus
-            );
+            let repeat = key_allows_repeat(mapped);
             if ui.is_key_pressed_with_repeat(key, repeat) {
                 out.accept(&ws.dispatch_input(TimelineInput::KeyDown {
                     key: mapped,
@@ -317,8 +345,21 @@ pub(crate) fn advance_playback(
     Ok(())
 }
 
-fn set_cursor(ui: &Ui, hint: CursorHint) {
-    let cursor = match hint {
+pub(crate) fn advance_view_only(
+    ui: &Ui,
+    ws: &mut DopesheetWorkspace,
+    out: &mut TimelineWidgetOutput,
+) -> PlanResult<()> {
+    if ws.session().view_repaint_hint().needs_tick() {
+        let dt = f64::from(ui.io().delta_time().max(0.0));
+        let view_out = ws.advance_view(dt)?;
+        out.accept(&view_out);
+    }
+    Ok(())
+}
+
+pub(crate) fn cursor_for_hint(hint: CursorHint) -> MouseCursor {
+    match hint {
         CursorHint::Default | CursorHint::Crosshair => MouseCursor::Arrow,
         CursorHint::Grab | CursorHint::Grabbing => MouseCursor::Hand,
         CursorHint::ResizeEw => MouseCursor::ResizeEW,
@@ -327,6 +368,9 @@ fn set_cursor(ui: &Ui, hint: CursorHint) {
         CursorHint::ResizeNesw => MouseCursor::ResizeNESW,
         CursorHint::Move | CursorHint::AllScroll => MouseCursor::ResizeAll,
         CursorHint::NotAllowed => MouseCursor::NotAllowed,
-    };
-    ui.set_mouse_cursor(Some(cursor));
+    }
+}
+
+fn set_cursor(ui: &Ui, hint: CursorHint) {
+    ui.set_mouse_cursor(Some(cursor_for_hint(hint)));
 }

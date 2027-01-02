@@ -1,17 +1,17 @@
-use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Ui};
+use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Key, MouseButton, Ui};
 use dopesheet::DocumentStamp;
-use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::{EditCapabilities as Caps, SelectionIntent};
+use dopesheet::format::format_unit_suffix as append_unit;
+use dopesheet::interaction::{EditCapabilities as Caps, Modifiers, SelectionSet};
 use dopesheet::model::{TimelineDoc, TrackFlags, UnitTag};
+use dopesheet::studio::{DropZone, OutlinerController, OutlinerFlag};
+use dopesheet::transaction::EditOutcome;
 use dopesheet::view::{VisibleTrackKind, VisibleTrackRow};
-use dopesheet::{OutlinerCommand, TrackId};
+use dopesheet::{OutlinerCommand, TimelineEditor, TrackId};
 
 use crate::StackLabel;
 use crate::draw::Canvas;
 use crate::theme::alpha;
 use crate::widget::tooltip;
-use dopesheet::TimelineEditor;
-use dopesheet::format::format_unit_suffix as append_unit;
 
 const TRACK_PAYLOAD: &str = "dopesheet-track";
 
@@ -21,13 +21,22 @@ struct TrackDrag {
     track: TrackId,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum SiblingPlacement {
-    Before,
-    After,
+pub(crate) enum OutlinerAction {
+    Command(OutlinerCommand),
+    Selection(SelectionSet),
+    Edit {
+        outcome: EditOutcome,
+        label: &'static str,
+    },
 }
 
-pub(crate) fn track_headers(ui: &Ui, panel: Canvas<'_, '_>, width: f32, ws: &TimelineEditor<'_>) {
+pub(crate) fn track_headers(
+    ui: &Ui,
+    panel: Canvas<'_, '_>,
+    width: f32,
+    ws: &TimelineEditor<'_>,
+    controller: &OutlinerController,
+) {
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
     let height = viewport.canvas_px.1;
@@ -65,7 +74,7 @@ pub(crate) fn track_headers(ui: &Ui, panel: Canvas<'_, '_>, width: f32, ws: &Tim
             if let Some(entry) = ws.doc().track(row.track_id) {
                 let layout = RowLayout::new(width, row);
                 panel.row_background(snapshot, index, width);
-                paint_row(ui, panel, width, row, layout, entry);
+                paint_row(ui, panel, width, row, layout, entry, controller);
             }
         }
         if panes.graph.is_some() {
@@ -75,10 +84,10 @@ pub(crate) fn track_headers(ui: &Ui, panel: Canvas<'_, '_>, width: f32, ws: &Tim
     panel.line([width - 0.5, 0.0], [width - 0.5, height], theme.border, 1.0);
 }
 
-const TRACK_FLAGS: [(TrackFlags, &str, &str); 3] = [
-    (TrackFlags::MUTE, "Mute track", "M"),
-    (TrackFlags::SOLO, "Solo track", "S"),
-    (TrackFlags::LOCKED, "Lock track", "L"),
+const TRACK_FLAGS: [(TrackFlags, OutlinerFlag, &str, &str); 3] = [
+    (TrackFlags::MUTE, OutlinerFlag::Muted, "Mute track", "M"),
+    (TrackFlags::SOLO, OutlinerFlag::Solo, "Solo track", "S"),
+    (TrackFlags::LOCKED, OutlinerFlag::Locked, "Lock track", "L"),
 ];
 
 #[derive(Clone, Copy)]
@@ -126,7 +135,8 @@ pub(crate) fn header_input(
     panel: Canvas<'_, '_>,
     width: f32,
     ws: &TimelineEditor<'_>,
-) -> Option<OutlinerCommand> {
+    controller: &mut OutlinerController,
+) -> Option<OutlinerAction> {
     let panes = ws.session().viewport.pane_y_ranges();
     let (top, bottom) = panes.dopesheet.or(panes.graph)?;
     let right = (width - 4.0).max(0.0);
@@ -137,12 +147,57 @@ pub(crate) fn header_input(
     let max = panel.point([right, bottom]);
     let _clip = ui.push_clip_rect(min, max, true);
     let mut action = None;
-    for &row in ws.header_rows() {
+    let rows = ws.header_rows();
+    for &row in rows {
         let layout = RowLayout::new(width, row);
         let row_top = layout.top.max(top);
         let row_bottom = layout.bottom.min(bottom);
         if row_top < row_bottom {
-            action = row_input(ui, panel, row, layout, ws, [right, row_top, row_bottom]).or(action);
+            action = row_input(
+                ui,
+                panel,
+                row,
+                layout,
+                ws,
+                rows,
+                controller,
+                [right, row_top, row_bottom],
+            )
+            .or(action);
+        }
+    }
+    if controller.is_painting_flags() {
+        if !ui.is_window_focused() || ui.is_key_pressed(Key::Escape) {
+            controller.cancel_flag_paint();
+        } else if ui.is_mouse_down(MouseButton::Left) {
+            let [mx, my] = ui.mouse_pos();
+            let local_x = mx - panel.origin[0];
+            let local_y = my - panel.origin[1];
+            if local_x >= 0.0 && local_x <= width && local_y >= top && local_y <= bottom {
+                for &row in rows {
+                    let row_top = row.row_y_px.max(top);
+                    let row_bottom = (row.row_y_px + row.height_px).min(bottom);
+                    if local_y >= row_top && local_y < row_bottom {
+                        let editable = TRACK_FLAGS.iter().any(|&(bit, oflag, _, _)| {
+                            controller
+                                .painted_flag_override(row.track_id, oflag)
+                                .is_some()
+                                || flag_editable(ws, row, bit)
+                        });
+                        if editable {
+                            controller.paint_visit_track(row.track_id);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if let Ok(outcome) = controller.finish_flag_paint(ws.doc())
+            && !matches!(outcome, EditOutcome::NoChange)
+        {
+            action = Some(OutlinerAction::Edit {
+                outcome,
+                label: "Toggle track flag",
+            });
         }
     }
     action
@@ -160,14 +215,17 @@ fn flag_editable(ws: &TimelineEditor<'_>, row: VisibleTrackRow, flag: TrackFlags
                     .is_none_or(|parent| ws.doc().ensure_track_editable(parent).is_ok())))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_input(
     ui: &Ui,
     panel: Canvas<'_, '_>,
     row: VisibleTrackRow,
     layout: RowLayout,
     ws: &TimelineEditor<'_>,
+    visible_rows: &[VisibleTrackRow],
+    controller: &mut OutlinerController,
     [right, row_top, row_bottom]: [f32; 3],
-) -> Option<OutlinerCommand> {
+) -> Option<OutlinerAction> {
     let doc = ws.doc();
     let track = row.track_id;
     let caps = ws.edit_capabilities();
@@ -193,7 +251,9 @@ fn row_input(
             [layout.name_x, row_bottom],
         ) == Some(true)
     {
-        action = Some(OutlinerCommand::ToggleCollapsed(track));
+        action = Some(OutlinerAction::Command(OutlinerCommand::ToggleCollapsed(
+            track,
+        )));
     }
     if let Some(clicked) = button(
         "##select",
@@ -202,14 +262,15 @@ fn row_input(
     ) {
         if clicked && caps.contains(Caps::SELECTION) {
             let io = ui.io();
-            let intent = if io.key_ctrl() || io.key_super() {
-                SelectionIntent::Toggle
-            } else if io.key_shift() {
-                SelectionIntent::Extend
-            } else {
-                SelectionIntent::Replace
+            let modifiers = Modifiers {
+                shift: io.key_shift(),
+                ctrl: io.key_ctrl(),
+                alt: io.key_alt(),
+                command: io.key_super(),
             };
-            action = Some(OutlinerCommand::SelectTrack { track, intent });
+            let next =
+                controller.click_track(visible_rows, &ws.session().selection, track, modifiers);
+            action = Some(OutlinerAction::Selection(next));
         }
         if let Some(_menu) = ui.begin_popup_context_item() {
             let list = siblings(doc, entry.parent());
@@ -223,16 +284,22 @@ fn row_input(
                     false,
                     editable && !row.effective_locked && available,
                 ) {
-                    action = Some(OutlinerCommand::MoveSibling { track, forward });
+                    action = Some(OutlinerAction::Command(OutlinerCommand::MoveSibling {
+                        track,
+                        forward,
+                    }));
                 }
             }
-            for (flag, label, _) in TRACK_FLAGS {
+            for (flag, _, label, _) in TRACK_FLAGS {
                 if ui.menu_item_enabled_selected_no_shortcut(
                     label,
                     entry.properties().flags.contains(flag),
                     flag_editable(ws, row, flag),
                 ) {
-                    action = Some(OutlinerCommand::ToggleFlag { track, flag });
+                    action = Some(OutlinerAction::Command(OutlinerCommand::ToggleFlag {
+                        track,
+                        flag,
+                    }));
                 }
             }
         }
@@ -256,17 +323,19 @@ fn row_input(
                 target.accept_payload::<TrackDrag, _>(TRACK_PAYLOAD, DragDropTargetFlags::PEEK_ONLY)
         {
             let source = drop.data.track;
-            let after = ui.mouse_pos()[1] >= panel.origin[1] + layout.center;
-            let placement = if after {
-                SiblingPlacement::After
-            } else {
-                SiblingPlacement::Before
-            };
+            let pointer_y = ui.mouse_pos()[1] - panel.origin[1];
+            let zone = OutlinerController::compute_drop_zone(
+                layout.top,
+                row.height_px,
+                pointer_y,
+                row.kind,
+            );
             if editable
+                && source != track
                 && doc.validate_stamp(drop.data.stamp).is_ok()
-                && let Ok(Some((parent, index))) = sibling_anchor(doc, source, track, placement)
+                && let Ok(outcome) = preview_reparent(doc, source, track, zone)
+                && !matches!(outcome, EditOutcome::NoChange)
             {
-                let y = if after { row_bottom } else { row_top };
                 {
                     let draw = ui.get_foreground_draw_list();
                     let _clip = draw.push_clip_rect(
@@ -274,37 +343,77 @@ fn row_input(
                         panel.point([right, row_bottom]),
                         true,
                     );
-                    draw.add_line(
-                        panel.point([layout.name_x, y]),
-                        panel.point([right, y]),
-                        panel.theme.snap,
-                    )
-                    .thickness(2.0)
-                    .build();
+                    match zone {
+                        DropZone::Above => {
+                            draw.add_line(
+                                panel.point([layout.name_x, row_top]),
+                                panel.point([right, row_top]),
+                                panel.theme.snap,
+                            )
+                            .thickness(2.0)
+                            .build();
+                        }
+                        DropZone::Below => {
+                            draw.add_line(
+                                panel.point([layout.name_x, row_bottom]),
+                                panel.point([right, row_bottom]),
+                                panel.theme.snap,
+                            )
+                            .thickness(2.0)
+                            .build();
+                        }
+                        DropZone::InsideGroup => {
+                            draw.add_rect(
+                                panel.point([layout.name_x, row_top + 1.0]),
+                                panel.point([right - 1.0, row_bottom - 1.0]),
+                                panel.theme.snap,
+                            )
+                            .rounding(3.0)
+                            .thickness(1.5)
+                            .build();
+                        }
+                    }
                 }
                 if drop.delivery {
-                    action = Some(OutlinerCommand::MoveTrack {
-                        track: source,
-                        parent,
-                        index,
-                    });
+                    controller.begin_reparent_drag(source);
+                    if let Ok(committed) = controller.finish_reparent_drop(doc, track, zone)
+                        && !matches!(committed, EditOutcome::NoChange)
+                    {
+                        action = Some(OutlinerAction::Edit {
+                            outcome: committed,
+                            label: "Move track",
+                        });
+                    }
                 }
             }
         }
     }
     if layout.buttons {
-        for (index, (flag, hint, label)) in TRACK_FLAGS.into_iter().enumerate() {
-            let _disabled = ui.begin_disabled_with_cond(!flag_editable(ws, row, flag));
+        for (index, (flag, oflag, hint, label)) in TRACK_FLAGS.into_iter().enumerate() {
+            let can_edit = flag_editable(ws, row, flag);
+            let _disabled = ui.begin_disabled_with_cond(!can_edit);
             let (min, max) = layout.flag_rect(index, row.height_px);
-            if let Some(clicked) = button(label, min, max) {
-                if clicked {
-                    action = Some(OutlinerCommand::ToggleFlag { track, flag });
+            if button(label, min, max).is_some() {
+                if can_edit && ui.is_item_activated() && !controller.is_painting_flags() {
+                    let current = entry.properties().flags.contains(flag);
+                    controller.begin_flag_paint(track, oflag, !current);
                 }
                 tooltip(ui, hint);
             }
         }
     }
     action
+}
+
+fn preview_reparent(
+    doc: &TimelineDoc,
+    source: TrackId,
+    target: TrackId,
+    zone: DropZone,
+) -> dopesheet::error::Result<EditOutcome> {
+    let mut probe = OutlinerController::new();
+    probe.begin_reparent_drag(source);
+    probe.finish_reparent_drop(doc, target, zone)
 }
 
 fn paint_row(
@@ -314,6 +423,7 @@ fn paint_row(
     row: VisibleTrackRow,
     layout: RowLayout,
     entry: &dopesheet::model::TrackEntry,
+    controller: &OutlinerController,
 ) {
     let RowLayout {
         top,
@@ -331,6 +441,9 @@ fn paint_row(
         panel
             .draw
             .push_clip_rect(panel.point([0.0, top]), panel.point([width, bottom]), true);
+    let accent = theme.track_accent(&row);
+    // Left 3px channel accent stripe (follows ChannelRole X/Y/Z/W or 8-color curve cycle).
+    panel.fill([0.0, top + 1.0], [3.0, bottom - 1.0], accent, 0.0);
     if group {
         let x = content_x + 8.0;
         let points = if row.collapsed {
@@ -346,15 +459,12 @@ fn paint_row(
     }
     let text_height = ui.text_line_height();
     let y = center - text_height * 0.5;
-    let color = if row.muted {
-        theme.muted_text
-    } else {
-        theme.text
-    };
+    let dimmed = row.inherited_muted || row.solo_dimmed;
+    let color = if dimmed { theme.muted_text } else { theme.text };
     panel.fill(
         [start + 1.0, center - 3.0],
         [start + 7.0, center + 3.0],
-        theme.track(row),
+        if dimmed { alpha(accent, 0.55) } else { accent },
         2.0,
     );
     let mut unit = StackLabel::<32>::new();
@@ -378,11 +488,9 @@ fn paint_row(
         panel.text([name_right - unit_width + 5.0, y], theme.muted_text, &unit);
         name_right -= unit_width + 5.0;
     }
-    if matches!(entry.kind(), dopesheet::model::TrackKind::Curve(curve) if !curve.modifiers().is_empty())
-        && name_right - name_left > 26.0
-    {
+    if row.has_modifiers && name_right - name_left > 26.0 {
         name_right -= ui.calc_text_size("fx")[0];
-        panel.text([name_right, y], theme.curve(2), "fx");
+        panel.text([name_right, y], theme.modifier, "fx");
         name_right -= 4.0;
     }
     if name_right > name_left {
@@ -399,9 +507,21 @@ fn paint_row(
         panel.text([name_left, y], color, name);
     }
     if buttons {
-        for (index, (flag, _, label)) in TRACK_FLAGS.into_iter().enumerate() {
+        for (index, (flag, oflag, _, label)) in TRACK_FLAGS.into_iter().enumerate() {
             let (min, max) = layout.flag_rect(index, row.height_px);
-            let enabled = props.flags.contains(flag);
+            let direct = controller
+                .painted_flag_override(row.track_id, oflag)
+                .unwrap_or_else(|| props.flags.contains(flag));
+            let inherited = match oflag {
+                OutlinerFlag::Muted => row.inherited_muted && !direct,
+                OutlinerFlag::Locked => row.effective_locked && !direct,
+                OutlinerFlag::Solo => false,
+            };
+            let badge_color = match oflag {
+                OutlinerFlag::Muted => theme.mute_active,
+                OutlinerFlag::Solo => theme.solo_active,
+                OutlinerFlag::Locked => theme.lock_active,
+            };
             let [mx, my] = ui.mouse_pos();
             let [x, top] = panel.point(min);
             let [right, bottom] = panel.point(max);
@@ -410,25 +530,33 @@ fn paint_row(
             let hovered = ui.is_window_hovered()
                 && (x.max(clip_left)..right.min(clip_right)).contains(&mx)
                 && (top.max(clip_top)..bottom.min(clip_bottom)).contains(&my);
-            if enabled || hovered {
+            if direct || inherited || hovered {
+                let bg = if hovered {
+                    alpha(theme.hover_accent, 0.18)
+                } else if direct {
+                    alpha(badge_color, 0.24)
+                } else {
+                    alpha(badge_color, 0.10)
+                };
                 panel.fill(
                     [min[0] + 1.0, min[1] + 1.0],
                     [max[0] - 1.0, max[1] - 1.0],
-                    if hovered {
-                        alpha(theme.snap, 0.16)
-                    } else {
-                        theme.selected_row
-                    },
+                    bg,
                     6.0,
                 );
             }
+            let text_color = if direct {
+                badge_color
+            } else if inherited {
+                alpha(badge_color, 0.65)
+            } else if hovered {
+                theme.hover_accent
+            } else {
+                theme.muted_text
+            };
             panel.text(
                 [min[0] + (22.0 - ui.calc_text_size(label)[0]) * 0.5, y],
-                if enabled {
-                    theme.snap
-                } else {
-                    theme.muted_text
-                },
+                text_color,
                 label,
             );
         }
@@ -440,40 +568,4 @@ fn siblings(doc: &TimelineDoc, parent: Option<TrackId>) -> &[TrackId] {
         || doc.root_tracks(),
         |id| doc.children_of(id).unwrap_or_default(),
     )
-}
-
-fn sibling_anchor(
-    doc: &TimelineDoc,
-    track: TrackId,
-    sibling: TrackId,
-    placement: SiblingPlacement,
-) -> Result<Option<(Option<TrackId>, usize)>> {
-    doc.ensure_track_editable(track)?;
-    let parent = doc
-        .track(track)
-        .ok_or(CoreError::InvalidHandle("track"))?
-        .parent();
-    let sibling_entry = doc
-        .track(sibling)
-        .ok_or(CoreError::InvalidHandle("sibling track"))?;
-    if track == sibling || parent != sibling_entry.parent() {
-        return Ok(None);
-    }
-    let siblings = siblings(doc, parent);
-    let index = siblings
-        .iter()
-        .position(|&id| id == track)
-        .ok_or(CoreError::InvalidHandle("track"))?;
-    let neighbor = siblings
-        .iter()
-        .position(|&id| id == sibling)
-        .ok_or(CoreError::InvalidHandle("sibling track"))?;
-    let anchor = match placement {
-        SiblingPlacement::Before => neighbor,
-        SiblingPlacement::After => neighbor + 1,
-    };
-    if anchor == index || anchor == index + 1 {
-        return Ok(None);
-    }
-    Ok(Some((parent, anchor - usize::from(index < anchor))))
 }
