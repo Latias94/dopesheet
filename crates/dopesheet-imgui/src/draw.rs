@@ -4,14 +4,12 @@ use dear_imgui_rs::{Color, DrawFlags, DrawListMut, ImColor32, Ui};
 use dopesheet::PayloadId;
 use dopesheet::curve::Interpolation;
 use dopesheet::format::{
-    format_axis_value_with_step, format_grid_label, format_ruler_tick,
-    format_unit_suffix as append_unit,
+    format_axis_value_with_step, format_grid_label, format_unit_suffix as append_unit,
 };
-use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind, TimeExtendSide};
+use dopesheet::interaction::ActiveDragFeedback;
 use dopesheet::model::{KeyframeType, TimelineDoc};
 use dopesheet::nle::FadeSide;
 use dopesheet::studio::{FeedbackTone, format_drag_feedback};
-use dopesheet::time::Tick;
 use dopesheet::time::ruler::TickTier;
 use dopesheet::view::{
     CurveVisualFlags, GraphSeriesKind, HoverTarget, QuatDiscontinuityKind, SegmentEndpointFlags,
@@ -2415,57 +2413,19 @@ impl Canvas<'_, '_> {
         if w <= 16.0 || h <= 16.0 {
             return;
         }
+        let capsule = format_drag_feedback(doc, viewport, feedback);
+        let title = capsule.title.as_str();
+        let detail = capsule.detail.as_str();
         let mut combined = StackLabel::<196>::new();
-        let (anchor_px, tone) = match feedback.kind {
-            DragFeedbackKind::WorkRange { start, end } => {
-                let mut a = StackLabel::<48>::new();
-                let mut b = StackLabel::<48>::new();
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
-                let _ = write!(combined, "Work Range  {} - {}", a.as_str(), b.as_str());
-                (feedback.anchor_px, FeedbackTone::Accent)
-            }
-            DragFeedbackKind::TimeExtend { pivot, side, delta } => {
-                let side_label = match side {
-                    TimeExtendSide::Left => "Time Extend L",
-                    TimeExtendSide::Right => "Time Extend R",
-                };
-                let sign = match delta.0.cmp(&0) {
-                    core::cmp::Ordering::Greater => "+",
-                    core::cmp::Ordering::Less => "-",
-                    core::cmp::Ordering::Equal => "",
-                };
-                let mut mag = StackLabel::<48>::new();
-                let abs_u64 = delta.0.unsigned_abs();
-                if let Ok(abs_i64) = i64::try_from(abs_u64) {
-                    format_ruler_tick(doc.timebase(), viewport.ruler_mode, Tick(abs_i64), &mut mag);
-                } else {
-                    let _ = write!(mag, "{abs_u64}t");
-                }
-                let mut piv = StackLabel::<48>::new();
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, pivot, &mut piv);
-                let _ = write!(
-                    combined,
-                    "{side_label}  {sign}{} @ {}",
-                    mag.as_str(),
-                    piv.as_str()
-                );
-                (feedback.anchor_px, FeedbackTone::Accent)
-            }
-            _ => {
-                let capsule = format_drag_feedback(doc, viewport, feedback);
-                let title = capsule.title.as_str();
-                let detail = capsule.detail.as_str();
-                if !title.is_empty() && !detail.is_empty() {
-                    let _ = write!(combined, "{title}  {detail}");
-                } else if !title.is_empty() {
-                    let _ = combined.write_str(title);
-                } else {
-                    let _ = combined.write_str(detail);
-                }
-                (capsule.anchor_px, capsule.tone)
-            }
-        };
+        if !title.is_empty() && !detail.is_empty() {
+            let _ = write!(combined, "{title}  {detail}");
+        } else if !title.is_empty() {
+            let _ = combined.write_str(title);
+        } else {
+            let _ = combined.write_str(detail);
+        }
+        let anchor_px = capsule.anchor_px;
+        let tone = capsule.tone;
         if combined.as_str().is_empty() {
             return;
         }

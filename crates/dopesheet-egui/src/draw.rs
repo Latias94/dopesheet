@@ -7,7 +7,7 @@ use dopesheet::format::{
     StackLabel, format_axis_value_with_step, format_grid_label, format_ruler_tick,
     format_unit_suffix,
 };
-use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind, TimeExtendSide};
+use dopesheet::interaction::ActiveDragFeedback;
 use dopesheet::model::{ClipLoopMode, KeyframeType, TimelineDoc, UnitTag};
 use dopesheet::nle::FadeSide;
 use dopesheet::studio::{FeedbackTone, OutlinerController, OutlinerFlag, format_drag_feedback};
@@ -94,45 +94,7 @@ pub fn render_drag_feedback(
     if !canvas_rect.is_finite() || !canvas_rect.is_positive() {
         return;
     }
-    let mut capsule = format_drag_feedback(doc, viewport, feedback);
-    if capsule.title.as_str().is_empty() && capsule.detail.as_str().is_empty() {
-        match feedback.kind {
-            DragFeedbackKind::WorkRange { start, end } => {
-                let _ = capsule.title.write_str("Work Range");
-                let mut a = StackLabel::<40>::new();
-                let mut b = StackLabel::<40>::new();
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
-                let _ = write!(capsule.detail, "{} – {}", a.as_str(), b.as_str());
-                capsule.tone = FeedbackTone::Accent;
-            }
-            DragFeedbackKind::TimeExtend { pivot, side, delta } => {
-                let title = match side {
-                    TimeExtendSide::Left => "Time Extend Left",
-                    TimeExtendSide::Right => "Time Extend Right",
-                };
-                let _ = capsule.title.write_str(title);
-                let mut piv = StackLabel::<40>::new();
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, pivot, &mut piv);
-                let sign = match delta.0.cmp(&0) {
-                    Ordering::Greater => "+",
-                    Ordering::Less => "-",
-                    Ordering::Equal => "",
-                };
-                let _ = capsule.detail.write_str("Δt ");
-                format_signed_delta_ticks(
-                    doc,
-                    viewport,
-                    sign,
-                    u128::from(delta.0.unsigned_abs()),
-                    &mut capsule.detail,
-                );
-                let _ = write!(capsule.detail, "  @ {}", piv.as_str());
-                capsule.tone = FeedbackTone::Accent;
-            }
-            _ => {}
-        }
-    }
+    let capsule = format_drag_feedback(doc, viewport, feedback);
     if capsule.title.as_str().is_empty() && capsule.detail.as_str().is_empty() {
         return;
     }
@@ -3209,52 +3171,6 @@ fn is_row_index_pinned(snapshot: &TimelineViewSnapshot, row_index: u32) -> bool 
             .visible_rows
             .iter()
             .any(|r| r.row_pinned && r.row_index == row_index)
-}
-
-fn format_signed_delta_ticks<const N: usize>(
-    doc: &TimelineDoc,
-    viewport: &Viewport2D,
-    sign: &str,
-    abs_ticks: u128,
-    out: &mut StackLabel<N>,
-) {
-    let timebase = doc.timebase();
-    let rate = timebase.ticks_per_second;
-    if rate <= 0 {
-        let _ = write!(out, "{sign}{abs_ticks}t");
-        return;
-    }
-    let rate_u = rate as u128;
-    if viewport.ruler_mode.resolve_for_timebase(timebase) == RulerMode::Frames {
-        let num = u128::from(timebase.frame_rate.num());
-        let den = u128::from(timebase.frame_rate.den());
-        if let Some(denom) = rate_u.checked_mul(den)
-            && let Some(prod) = abs_ticks.checked_mul(num)
-        {
-            let frames = prod.saturating_add(denom / 2) / denom;
-            let _ = write!(out, "{sign}{frames}f");
-            return;
-        }
-        let _ = write!(out, "{sign}{abs_ticks}t");
-    } else {
-        let mut whole = abs_ticks / rate_u;
-        let rem = abs_ticks % rate_u;
-        let mut fraction = ((rem * 1_000_000_000) + (rate_u / 2)) / rate_u;
-        if fraction == 1_000_000_000 {
-            whole += 1;
-            fraction = 0;
-        }
-        if fraction == 0 {
-            let _ = write!(out, "{sign}{whole}s");
-        } else {
-            let mut digits = 9usize;
-            while fraction.is_multiple_of(10) {
-                fraction /= 10;
-                digits -= 1;
-            }
-            let _ = write!(out, "{sign}{whole}.{fraction:0digits$}s");
-        }
-    }
 }
 
 #[test]
