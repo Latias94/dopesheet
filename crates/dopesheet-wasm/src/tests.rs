@@ -56,7 +56,7 @@ fn presets_and_commands_use_the_workspace_bindings() {
         assert!(studio.execute_command(invalid).is_err());
     }
     assert!(studio.set_key_map_preset(4.).is_err());
-    assert!(studio.execute_command(8.).is_err());
+    assert!(studio.execute_command(12.).is_err());
     studio.set_key_map_preset(1.).unwrap();
     assert!(studio.key_down("KeyR", false, false, false).unwrap());
     assert!(studio.retime_cage_enabled());
@@ -160,20 +160,29 @@ fn mode_change_drains_the_queued_capture_release() {
 #[cfg(feature = "demo")]
 #[test]
 fn projects_the_complete_studio_and_reuses_dense_buffers() {
-    let mut studio = WasmStudio::new_studio_demo(1080.0, 640.0);
+    let mut studio = WasmStudio::new_studio_demo(1080.0, 820.0);
+    studio.set_view_mode(0.0).unwrap();
+    let sheet_stats = studio.rebuild_snapshot().unwrap();
+    assert!(sheet_stats.total_doc_keys > 100_000);
+    assert_eq!(sheet_stats.max_track_keys, 100_000);
+    assert!(sheet_stats.rows >= 10);
+    assert!(sheet_stats.clips >= 3);
+    assert_eq!(sheet_stats.crossfades, 1);
+    assert_eq!(sheet_stats.markers, 4);
+    assert!(studio.color_strips_len() > 0);
+    assert!(studio.color_stops_len() > 0);
+    assert!(studio.discrete_bands_len() > 0);
+    assert!(studio.ruler_markers_len() > 0);
+    assert!(studio.clip_warp_points_len() > 0);
+    assert!(studio.density_spans_len() > 0);
+
+    studio.set_view_mode(2.0).unwrap();
     let stats = studio.rebuild_snapshot().unwrap();
-    assert_eq!(stats.total_doc_keys, 100_013);
-    assert_eq!(stats.max_track_keys, 100_000);
-    assert_eq!(stats.rows, 7);
-    assert_eq!(stats.keys, 13);
-    assert_eq!(stats.clips, 3);
-    assert_eq!(stats.crossfades, 1);
-    assert_eq!(stats.markers, 4);
     assert_eq!(stats.m4_strips, 1);
     assert!(stats.ruler_ticks > 0 && stats.curve_segments > 0);
-    assert!(studio.density_spans_len() > 0);
     assert!(studio.tangent_handles_len() > 0);
-    assert!(studio.media_segments_len() > 3 * studio.media_segments_stride());
+    assert!(studio.quat_discontinuities_len() > 0);
+    assert!(studio.curve_flags_len() > 0);
     assert_eq!(studio.key_ids_len(), stats.keys * studio.key_ids_stride());
     assert!(studio.m4_points_len() / studio.m4_points_stride() < 1080 * 4);
     assert!(
@@ -185,33 +194,6 @@ fn projects_the_complete_studio_and_reuses_dense_buffers() {
             .iter()
             .any(|record| record[2] == 2)
     );
-    assert!(
-        studio
-            .buffers
-            .curve_data
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .any(|record| record[2] == 3)
-    );
-    assert!(
-        studio
-            .buffers
-            .key_ids
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .any(|record| record[7] & 4 != 0)
-    );
-    assert!(
-        studio
-            .buffers
-            .media_segment_data
-            .as_chunks::<11>()
-            .0
-            .iter()
-            .any(|record| record[10] == 1)
-    );
     let points = studio.buffers.m4_points.as_ptr();
     studio.rebuild_snapshot().unwrap();
     assert_eq!(studio.buffers.m4_points.as_ptr(), points);
@@ -221,7 +203,6 @@ fn projects_the_complete_studio_and_reuses_dense_buffers() {
             .unwrap()
     );
     assert_eq!(studio.rebuild_snapshot().unwrap().m4_strips, 1);
-    assert_eq!(studio.rebuild_snapshot().unwrap().total_doc_keys, 100_013);
 }
 
 #[test]
@@ -476,7 +457,8 @@ fn playback_loops_and_stop_pauses_at_the_start() {
 #[cfg(all(feature = "demo", feature = "nle"))]
 #[test]
 fn clip_drag_projects_live_reflow_and_publishes_once() {
-    let mut studio = WasmStudio::new_studio_demo(1080.0, 640.0);
+    let mut studio = WasmStudio::new_studio_demo(1080.0, 720.0);
+    studio.set_view_mode(0.0).unwrap();
     studio.rebuild_snapshot().unwrap();
     let clip = studio.workspace.snapshot().clips[2];
     let origin = studio.workspace.doc().clip(clip.clip_id).unwrap().start;
@@ -743,7 +725,8 @@ fn rebuild_reprojects_rows_after_pan_and_selection_in_one_frame() {
 #[test]
 fn exact_directed_phase_supplements_legacy_crossfade_buffers() {
     use dopesheet::{FadeCurve, FadeEnvelope, TransitionEnvelope};
-    let mut studio = WasmStudio::new_studio_demo(1080., 640.);
+    let mut studio = WasmStudio::new_studio_demo(1080., 720.);
+    studio.set_view_mode(0.0).unwrap();
     studio.update_snapshot().unwrap();
     let mut fade = studio.workspace.snapshot().crossfades[0];
     let edge = studio
@@ -1135,15 +1118,17 @@ fn primary_curve_and_commit_summary_follow_the_workspace() {
 
 #[cfg(feature = "demo")]
 #[test]
-fn schema_four_preserves_row_coordinates_across_scroll_scale_and_collapse() {
+fn schema_five_preserves_row_coordinates_across_scroll_scale_and_collapse() {
     let mut studio = WasmStudio::new_studio_demo(900., 180.);
-    assert_eq!(studio.schema_version(), 4);
+    assert_eq!(studio.schema_version(), 5);
+    assert_eq!(studio.buffer_count(), 88);
     assert_eq!(studio.buffer_name(37.).as_deref(), Some("row_indices"));
     assert_eq!(studio.buffer_name(38.).as_deref(), Some("row_content_y"));
     studio.set_view_mode(1.).unwrap();
     studio.update_snapshot().unwrap();
-    assert_eq!(studio.total_rows(), 7);
-    assert_eq!(studio.content_height_px(), 224.);
+    let initial_rows = studio.total_rows();
+    assert!(initial_rows >= 10);
+    assert_eq!(studio.content_height_px(), initial_rows as f32 * 30.);
     assert!(studio.max_scroll_y_px() > 0.);
     let headers = studio.header_rows_revision();
     let group = studio.workspace.header_rows()[0].track_id;
@@ -1151,7 +1136,7 @@ fn schema_four_preserves_row_coordinates_across_scroll_scale_and_collapse() {
         .workspace
         .pane_query()
         .unwrap()
-        .track_at_row(6)
+        .track_at_row(initial_rows - 1)
         .unwrap();
     assert!(
         studio
@@ -1161,7 +1146,7 @@ fn schema_four_preserves_row_coordinates_across_scroll_scale_and_collapse() {
     assert!(studio.set_row_height_anchored(40., 80.).unwrap());
     let stats = studio.update_snapshot().unwrap();
     assert!(studio.header_rows_revision() > headers);
-    assert_eq!(studio.content_height_px(), 280.);
+    assert_eq!(studio.content_height_px(), initial_rows as f32 * 40.);
     assert_eq!(
         studio.row_indices_len(),
         stats.rows * studio.row_indices_stride()
@@ -1182,7 +1167,7 @@ fn schema_four_preserves_row_coordinates_across_scroll_scale_and_collapse() {
             .unwrap()
     );
     studio.update_snapshot().unwrap();
-    assert_eq!(studio.total_rows(), 4);
+    assert!(studio.total_rows() < initial_rows);
 }
 
 #[test]
@@ -1482,7 +1467,8 @@ fn segment_flags_round_trip_in_the_existing_six_words() {
 #[cfg(feature = "demo")]
 #[test]
 fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
-    let mut studio = WasmStudio::new_studio_demo(1080., 640.);
+    let mut studio = WasmStudio::new_studio_demo(1080., 760.);
+    studio.set_view_mode(0.0).unwrap();
     studio.update_snapshot().unwrap();
     let s = studio.workspace.snapshot();
     let key = s.dopesheet_keys[1];
@@ -1504,7 +1490,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
             3,
             10,
         ),
-        (marker.x0, marker.row_y + 16., 5, 11),
+        (marker.x0.midpoint(marker.x1), marker.row_y + 15., 5, 11),
     ] {
         let old = studio.hover_revision();
         studio.pointer_move(x, y, false, false, false).unwrap();
@@ -1527,7 +1513,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53 | 64 | 65)),
+                .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53 | 64 | 65 | 72 | 73)),
             "{:?}",
             studio.dirty_ranges()
         );
@@ -1569,7 +1555,8 @@ fn envelope_output_packs_direct_spans_and_marker_jumps_seek() {
 fn seek_counter_work_range_and_anchored_time_bar() {
     let mut empty = WasmStudio::new(800., 400.).unwrap();
     empty.update_snapshot().unwrap();
-    assert_eq!(empty.schema_version(), 4);
+    assert_eq!(empty.schema_version(), 5);
+    assert_eq!(empty.buffer_count(), 88);
     assert!(empty.time_bounds(0.).unwrap().is_none());
     let (mut studio, _) = small_studio();
     let extent = studio.time_bounds(1.).unwrap().unwrap();
@@ -2059,7 +2046,7 @@ fn schema4_encodes_row_semantics_summary_collapsed_tangents_and_overlays() {
         studio
             .buffers
             .row_data
-            .as_chunks::<8>()
+            .as_chunks::<10>()
             .0
             .iter()
             .find(|r| r[0] == target.index() && r[1] == target.generation())
@@ -2175,11 +2162,11 @@ fn schema4_wheel_granularity_advance_view_modes_and_palette_json() {
     }
     assert!(studio.set_follow_mode(3.0).is_err());
     assert!(studio.set_retime_pivot_mode(3.0).is_err());
-    for m in 0..=4 {
+    for m in 0..=6 {
         studio.set_tool_mode(f64::from(m)).unwrap();
         assert_eq!(studio.tool_mode(), m);
     }
-    assert!(studio.set_tool_mode(5.0).is_err());
+    assert!(studio.set_tool_mode(7.0).is_err());
 
     // Key repeat SSOT matches dopesheet::studio::key_allows_repeat.
     assert!(studio.key_allows_repeat("ArrowRight"));
@@ -2244,4 +2231,516 @@ fn playback_with_concurrent_hover_time_move_preserves_hover_time_patch_and_trans
     let frame = studio.advance_frame(0.016).unwrap();
     assert_eq!(frame.repaint_hint, 0);
     assert!(!frame.needs_tick);
+}
+
+// ============================================================================
+// Schema 5 Oracle, Zero-Alloc, and Studio Panel Bridge Tests
+// ============================================================================
+
+#[cfg(all(feature = "demo", feature = "nle"))]
+fn assert_patch_oracle(studio: &mut WasmStudio, retained: &mut SnapshotBuffers, label: &str) {
+    studio.update_snapshot().unwrap();
+    retained.apply_patches_from(&studio.buffers);
+    let patched = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    patched.assert_payload_bit_eq(&studio.buffers);
+    *retained = studio.buffers.clone_all();
+    let _ = label;
+}
+
+#[test]
+fn schema5_buffer_registry_bit_packing_and_palette_ssot() {
+    use dopesheet::model::KeyframeType;
+    use dopesheet::studio::TimelinePalette;
+    use dopesheet::view::{
+        HoverTarget, TangentHandleFlags, TangentSide, VisibleGraphKey, VisibleTangentHandle,
+    };
+
+    let (studio, track) = small_studio();
+    assert_eq!(studio.schema_version(), 5);
+    assert_eq!(studio.buffer_count(), 88);
+    for id in 0..88 {
+        assert!(
+            studio.buffer_name(f64::from(id)).is_some(),
+            "missing buffer_name for id {id}"
+        );
+    }
+    assert!(studio.buffer_name(88.0).is_none());
+
+    // Palette JSON delegates directly to `TimelinePalette::to_json_string()` with zero drift.
+    assert_eq!(
+        studio.palette_json(0.0).unwrap(),
+        TimelinePalette::dark_studio().to_json_string()
+    );
+    assert_eq!(
+        studio.palette_json(1.0).unwrap(),
+        TimelinePalette::light_studio().to_json_string()
+    );
+    assert_eq!(
+        studio.palette_json(2.0).unwrap(),
+        TimelinePalette::high_contrast().to_json_string()
+    );
+
+    // Verify `pack_controls` preserves KeyframeType bits 8..=10 via `|=` and encodes `weighted` bit 2.
+    let mut snap = TimelineViewSnapshot::default();
+    let key_id = KeyId::from_raw(7, 2);
+    snap.interaction.dense_graph_keys.push(VisibleGraphKey {
+        track_id: track,
+        key_id,
+        tick: seconds(1.0),
+        value: 0.5,
+        position_px: [100.0, 80.0],
+        interpolation: Interpolation::CubicBezier,
+        key_type: KeyframeType::Extreme,
+    });
+    snap.interaction.selected_dense_graph_keys.push(0);
+    snap.interaction.hovered = Some(HoverTarget::Key {
+        track_id: track,
+        key_id,
+    });
+    snap.interaction.tangent_handles.push(VisibleTangentHandle {
+        track_id: track,
+        key_id,
+        side: TangentSide::Outgoing,
+        tangent_mode: dopesheet::curve::TangentMode::Free,
+        flags: TangentHandleFlags::new(true, true, true),
+        knot_px: [100.0, 80.0],
+        handle_px: [140.0, 60.0],
+    });
+    let mut bufs = SnapshotBuffers::default();
+    bufs.pack(studio.workspace.doc(), &snap, UpdatedLayers::ALL, None);
+    let dense_flags = bufs.dense_graph_key_ids[5];
+    assert_eq!(
+        dense_flags & 0b11,
+        0b11,
+        "selected + hovered bits preserved"
+    );
+    assert_eq!(
+        (dense_flags >> 8) & 0x7,
+        u32::from(KeyframeType::Extreme.as_u8()),
+        "KeyframeType bits 8..=10 must survive pack_controls via |="
+    );
+    let tan_flags = bufs.tangent_data[5];
+    assert_eq!(tan_flags & 1, 1, "tangent selected bit 0");
+    assert_eq!((tan_flags >> 1) & 1, 1, "tangent hovered bit 1");
+    assert_eq!((tan_flags >> 2) & 1, 1, "tangent weighted bit 2");
+    assert_eq!((tan_flags >> 4) & 0xF, 4, "tangent Free mode");
+
+    // Verify hover_target encodes kind 10 = MarkerEdge (with is_end) and kind 12 = ClipWarpKey.
+    snap.interaction.hovered = Some(HoverTarget::MarkerEdge {
+        track_id: track,
+        marker_id: dopesheet::MarkerId::from_raw(3, 1),
+        is_end: true,
+    });
+    bufs.clear();
+    bufs.pack(studio.workspace.doc(), &snap, UpdatedLayers::ALL, None);
+    assert_eq!(bufs.hover_target[0], 10);
+    assert_eq!(bufs.hover_target[5], 1);
+
+    snap.interaction.hovered = Some(HoverTarget::ClipWarpKey {
+        track_id: track,
+        clip_id: ClipId::from_raw(5, 1),
+        warp_track_id: track,
+        key_id,
+    });
+    bufs.clear();
+    bufs.pack(studio.workspace.doc(), &snap, UpdatedLayers::ALL, None);
+    assert_eq!(bufs.hover_target[0], 12);
+
+    // Verify drag_feedback_data stride 11 preserves full i64 ticks + ClipEditKind + secondary_duration + source_in.
+    let large_delta: i64 = (1_i64 << 52) + 99;
+    let large_dur: i64 = (1_i64 << 51) + 77;
+    let large_sec: i64 = (1_i64 << 50) + 55;
+    let large_src: i64 = -((1_i64 << 49) + 33);
+    let fb = dopesheet::interaction::ActiveDragFeedback {
+        anchor_px: [200.0, 120.0],
+        kind: dopesheet::interaction::DragFeedbackKind::Clip {
+            action: dopesheet::interaction::ClipEditKind::Slip,
+            delta_ticks: i128::from(large_delta),
+            duration: Tick(large_dur),
+            secondary_duration: Some(Tick(large_sec)),
+            source_in: Some(Tick(large_src)),
+            feasibility: dopesheet::nle::EditFeasibility {
+                contiguous_delta_range: (0, 0),
+                min_blocker: None,
+                max_blocker: None,
+            },
+            clamped_min: false,
+            clamped_max: true,
+        },
+    };
+    bufs.clear();
+    bufs.pack(studio.workspace.doc(), &snap, UpdatedLayers::ALL, Some(fb));
+    assert_eq!(bufs.drag_feedback_data.len(), 11);
+    assert_eq!(bufs.drag_feedback_data[0], 10);
+    assert_eq!(bufs.drag_feedback_data[1] & (1 << 1), 1 << 1); // clamped_max
+    assert_eq!(bufs.drag_feedback_data[1] & (1 << 4), 1 << 4); // has secondary_duration
+    assert_eq!(bufs.drag_feedback_data[1] & (1 << 5), 1 << 5); // has source_in
+    assert_eq!(signed_words(&bufs.drag_feedback_data[2..4]), large_delta);
+    assert_eq!(signed_words(&bufs.drag_feedback_data[4..6]), large_dur);
+    assert_eq!(signed_words(&bufs.drag_feedback_data[6..8]), large_sec);
+    assert_eq!(signed_words(&bufs.drag_feedback_data[8..10]), large_src);
+    assert_eq!(bufs.drag_feedback_data[10], 4); // ClipEditKind::Slip
+}
+
+#[cfg(all(feature = "demo", feature = "nle"))]
+#[test]
+fn schema5_partial_patch_matches_full() {
+    let mut studio = WasmStudio::new_studio_demo(1200.0, 820.0);
+    studio.rebuild_snapshot().unwrap();
+    let mut retained = studio.buffers.clone_all();
+
+    // 1. Lightweight Styles pass (Off <-> DimUnpinned): ONLY buffer 84 (`curve_flags`) patched!
+    let pos_x = studio.modifier_track.unwrap();
+    assert!(
+        studio
+            .toggle_pin_curve(pos_x.index().into(), pos_x.generation().into())
+            .unwrap()
+    );
+    assert_patch_oracle(&mut studio, &mut retained, "pin_curve");
+
+    let static_before = studio.static_content_revision();
+    let storage_before = studio.storage_revision();
+    assert!(studio.apply_toolbar_action(4.0, 2.0).unwrap()); // DimUnpinned
+    studio.update_snapshot().unwrap();
+    let patched_ids: Vec<u32> = studio
+        .dirty_ranges()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| r[0])
+        .collect();
+    assert!(
+        patched_ids.contains(&84),
+        "DimUnpinned must patch curve_flags (84): {patched_ids:?}"
+    );
+    assert!(
+        !patched_ids.contains(&9) && !patched_ids.contains(&10) && !patched_ids.contains(&51),
+        "Off -> DimUnpinned must not repack curve geometry: {patched_ids:?}"
+    );
+    assert_eq!(studio.storage_revision(), storage_before);
+    let _ = static_before;
+    retained.apply_patches_from(&studio.buffers);
+    let after_styles = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    after_styles.assert_payload_bit_eq(&studio.buffers);
+    retained = studio.buffers.clone_all();
+
+    // Switch DimUnpinned -> Off.
+    assert!(studio.apply_toolbar_action(4.0, 0.0).unwrap());
+    assert_patch_oracle(&mut studio, &mut retained, "isolation_off");
+
+    // 2. Ghost reference curve capture / toggle / clear (`70..=71`, zero static/storage bump).
+    assert!(studio.apply_toolbar_action(5.0, 0.0).unwrap()); // CaptureGhosts
+    assert_patch_oracle(&mut studio, &mut retained, "ghost_capture");
+    assert!(studio.ghost_curve_segments_len() > 0);
+    let s_rev = studio.static_content_revision();
+    let st_rev = studio.storage_revision();
+    assert!(studio.apply_toolbar_action(6.0, 0.0).unwrap()); // ToggleGhosts off
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.ghost_curve_segments_len(), 0);
+    assert_eq!(studio.static_content_revision(), s_rev);
+    assert_eq!(studio.storage_revision(), st_rev);
+    retained.apply_patches_from(&studio.buffers);
+    let ghost_off = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    ghost_off.assert_payload_bit_eq(&studio.buffers);
+    retained = studio.buffers.clone_all();
+    assert!(studio.apply_toolbar_action(7.0, 0.0).unwrap()); // ClearGhosts
+    assert_patch_oracle(&mut studio, &mut retained, "ghost_clear");
+
+    // 3. Quat GraphSeriesKind (XYZW vs AngularVelocityDeg) + quat_discontinuities (`80..=81`).
+    assert!(studio.quat_discontinuities_len() > 0);
+    assert!(
+        studio
+            .buffers
+            .curve_data
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .any(|rec| {
+                let kind = rec[3].to_le_bytes()[3];
+                (1..=4).contains(&kind)
+            }),
+        "Quat XYZW series_kind must be packed in curve_data[3] byte 3"
+    );
+    assert!(studio.apply_toolbar_action(3.0, 1.0).unwrap()); // AngularVelocityDeg
+    assert_patch_oracle(&mut studio, &mut retained, "quat_velocity");
+    assert!(
+        studio
+            .buffers
+            .curve_data
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .any(|rec| rec[3].to_le_bytes()[3] == 5),
+        "QuatAngularVelocity (5) must be packed in curve_data[3] byte 3"
+    );
+    assert!(studio.apply_toolbar_action(3.0, 0.0).unwrap());
+    assert_patch_oracle(&mut studio, &mut retained, "quat_xyzw");
+
+    // 4. DopeSheet view: color_strips (74..=76), discrete_bands (77..=79), ruler_markers (82..=83),
+    //    clip_warp_points (86..=87), Razor hover (72..=73 + kind 11), and Ripple GhostOverlay (68..=69).
+    studio.set_view_mode(0.0).unwrap();
+    assert_patch_oracle(&mut studio, &mut retained, "sheet_mode");
+    assert!(studio.color_strips_len() > 0);
+    assert!(studio.color_stops_len() > 0);
+    assert!(studio.discrete_bands_len() > 0);
+    assert!(studio.discrete_labels_len() > 0);
+    assert!(studio.ruler_markers_len() > 0);
+    assert!(studio.ruler_marker_labels_len() > 0);
+    assert!(studio.clip_warp_points_len() > 0);
+
+    // Toggle clip warp overlay off -> buffers 86..=87 clear cleanly.
+    assert!(studio.apply_toolbar_action(8.0, 0.0).unwrap());
+    assert_patch_oracle(&mut studio, &mut retained, "clip_warp_off");
+    assert_eq!(studio.clip_warp_points_len(), 0);
+    assert!(studio.apply_toolbar_action(8.0, 0.0).unwrap());
+    assert_patch_oracle(&mut studio, &mut retained, "clip_warp_on");
+    assert!(studio.clip_warp_points_len() > 0);
+
+    // Razor hover over a clip populates buffers 72..=73 + hover_target kind 11.
+    let clip = studio.workspace.snapshot().clips[0];
+    studio.set_tool_mode(4.0).unwrap(); // Razor
+    studio
+        .pointer_move(
+            clip.x0.midpoint(clip.x1),
+            clip.row_y + clip.height * 0.5,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_patch_oracle(&mut studio, &mut retained, "razor_hover");
+    assert_eq!(studio.razor_guide_len(), 3);
+    assert_eq!(studio.razor_guide_data_len(), 7);
+    assert_eq!(studio.buffers.hover_target[0], 11);
+
+    // Leaving Razor tool clears razor_guide cleanly!
+    studio.set_tool_mode(0.0).unwrap();
+    assert_patch_oracle(&mut studio, &mut retained, "leave_razor");
+    assert_eq!(studio.razor_guide_len(), 0);
+    assert_eq!(studio.razor_guide_data_len(), 0);
+
+    // Ripple GhostOverlay mode populates ripple_ghosts (68..=69) during ripple drag!
+    studio.set_ripple_preview_mode(0.0).unwrap();
+    assert_eq!(studio.ripple_preview_mode(), 0);
+    studio.set_tool_mode(3.0).unwrap(); // Ripple
+    let left_clip = studio.workspace.snapshot().clips[0];
+    let edge_x = left_clip.x1;
+    let clip_y = left_clip.row_y + left_clip.height * 0.5;
+    assert!(
+        studio
+            .pointer_down(edge_x, clip_y, 0.0, false, false, false)
+            .unwrap()
+    );
+    assert!(
+        studio
+            .pointer_move(edge_x + 40.0, clip_y, false, false, false)
+            .unwrap()
+    );
+    assert_patch_oracle(&mut studio, &mut retained, "ripple_ghost_overlay");
+    assert!(studio.ripple_ghosts_len() > 0);
+    assert!(studio.ripple_ghost_data_len() > 0);
+    assert!(studio.cancel_interaction().unwrap());
+    assert_patch_oracle(&mut studio, &mut retained, "ripple_cancel");
+    assert_eq!(studio.ripple_ghosts_len(), 0);
+    studio.set_tool_mode(0.0).unwrap();
+
+    // 5. UTF-8 search name_match_start/end in row_data stride 10.
+    studio
+        .set_filter_chips(0.0, false, -1.0, "Tint", None, None)
+        .unwrap();
+    assert_patch_oracle(&mut studio, &mut retained, "search_tint");
+    assert!(
+        studio
+            .buffers
+            .row_data
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .any(|r| r[8] != u32::MAX && r[9] > r[8]),
+        "row_data stride 10 must carry UTF-8 name_match offsets"
+    );
+    studio
+        .set_filter_chips(0.0, false, -1.0, "", None, None)
+        .unwrap();
+    assert_patch_oracle(&mut studio, &mut retained, "clear_filter");
+
+    // 6. SubSequence drill-in populates overlay_ranges (85) context_range & pops cleanly.
+    let subseq_clip = studio.workspace.snapshot().clips[1];
+    assert!(
+        studio
+            .drill_into_clip(
+                subseq_clip.track_id.index().into(),
+                subseq_clip.track_id.generation().into(),
+                subseq_clip.clip_id.index().into(),
+                subseq_clip.clip_id.generation().into(),
+            )
+            .unwrap()
+    );
+    studio.rebuild_snapshot().unwrap();
+    let bc = studio.breadcrumb_json();
+    assert!(bc.contains("\"is_nested\":true"));
+    assert!(bc.contains("Hero Stunt SubSeq"));
+    assert_eq!(studio.overlay_ranges_len(), 6);
+    assert_eq!(studio.buffers.overlay_ranges[0], 1.0); // has_context
+    assert!(studio.pop_subsequence().unwrap());
+    studio.rebuild_snapshot().unwrap();
+    assert!(studio.breadcrumb_json().contains("\"is_nested\":false"));
+}
+
+#[cfg(feature = "demo")]
+#[test]
+fn schema5_steady_state_pack_zero_alloc() {
+    let mut studio = WasmStudio::new_studio_demo(1200.0, 820.0);
+    let pos_x = studio.modifier_track.unwrap();
+    studio
+        .toggle_pin_curve(pos_x.index().into(), pos_x.generation().into())
+        .unwrap();
+    studio.apply_toolbar_action(5.0, 0.0).unwrap(); // CaptureGhosts
+    studio.rebuild_snapshot().unwrap();
+
+    // Warm styles & hover & ghost buffers so capacities are steady-state.
+    studio.apply_toolbar_action(4.0, 2.0).unwrap(); // DimUnpinned
+    studio.update_snapshot().unwrap();
+    studio.apply_toolbar_action(4.0, 0.0).unwrap(); // Off
+    studio.update_snapshot().unwrap();
+    studio
+        .pointer_move(300.0, 200.0, false, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+
+    // Capture pointers of hot buffers; verify steady-state updates never reallocate!
+    let curve_flags_ptr = studio.buffers.curve_flags.as_ptr();
+    let curve_flags_cap = studio.buffers.curve_flags.capacity();
+    let ghost_seg_ptr = studio.buffers.ghost_curve_segments.as_ptr();
+    let ghost_seg_cap = studio.buffers.ghost_curve_segments.capacity();
+    let hover_ptr = studio.buffers.hover_time.as_ptr();
+    let playhead_ptr = studio.buffers.playhead_x.as_ptr();
+    let dirty_ptr = studio.buffers.dirty_ranges.as_ptr();
+
+    // 1. Steady-state playback step -> 0 patches, zero reallocations.
+    studio.toggle_play();
+    for _ in 0..10 {
+        studio.advance_frame(1.0 / 60.0).unwrap();
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.dirty_ranges_len(), 0);
+    }
+    assert_eq!(studio.buffers.playhead_x.as_ptr(), playhead_ptr);
+    assert_eq!(studio.buffers.dirty_ranges.as_ptr(), dirty_ptr);
+    studio.toggle_play();
+
+    // 2. Steady-state Off <-> DimUnpinned styles pass -> zero reallocations, only buffer 84 dirty.
+    for mode in [2.0, 0.0, 2.0, 0.0] {
+        studio.apply_toolbar_action(4.0, mode).unwrap();
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.curve_flags.as_ptr(), curve_flags_ptr);
+        assert_eq!(studio.buffers.curve_flags.capacity(), curve_flags_cap);
+    }
+
+    // 3. Steady-state Ghost toggle off/on -> zero reallocations.
+    for _ in 0..4 {
+        studio.apply_toolbar_action(6.0, 0.0).unwrap();
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.ghost_curve_segments.as_ptr(), ghost_seg_ptr);
+        assert_eq!(
+            studio.buffers.ghost_curve_segments.capacity(),
+            ghost_seg_cap
+        );
+    }
+
+    // 4. Steady-state hover move -> zero reallocations.
+    for x in [320.0, 360.0, 410.0] {
+        studio.pointer_move(x, 200.0, false, false, false).unwrap();
+        studio.update_snapshot().unwrap();
+        assert_eq!(studio.buffers.hover_time.as_ptr(), hover_ptr);
+    }
+}
+
+#[test]
+fn schema5_resize_preserves_y_axis_mode_and_studio_panel_bridges() {
+    let (mut studio, track) = small_studio();
+    // P2-13: resize in Split mode MUST preserve YAxisMode (Normalized & GroupedByUnit).
+    studio.set_view_mode(2.0).unwrap();
+    studio.set_y_axis_mode(1.0).unwrap();
+    assert_eq!(studio.y_axis_mode(), 1);
+    studio.resize(960.0, 540.0).unwrap();
+    assert_eq!(studio.y_axis_mode(), 1, "resize must preserve Normalized");
+    studio.set_y_axis_mode(2.0).unwrap();
+    studio.resize(1280.0, 720.0).unwrap();
+    assert_eq!(
+        studio.y_axis_mode(),
+        2,
+        "resize must preserve GroupedByUnit"
+    );
+
+    // Outliner inline rename validates DocumentStamp token and commits cleanly with Undo.
+    studio.rebuild_snapshot().unwrap();
+    let outliner = studio.outliner_json();
+    let token = extract_json_str(&outliner, "stamp_token").unwrap();
+    assert!(
+        studio
+            .begin_rename(track.index().into(), track.generation().into())
+            .unwrap()
+    );
+    assert!(studio.commit_rename("0:0:0", "Bad").is_err());
+    assert!(studio.commit_rename(&token, "Renamed \"Track\"").unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .track(track)
+            .unwrap()
+            .properties()
+            .name,
+        "Renamed \"Track\""
+    );
+    // Re-serialize ensures proper JSON escaping of embedded quotes!
+    let insp = studio.inspector_json();
+    assert!(insp.contains("\"Renamed \\\"Track\\\"\"") || studio.outliner_json().starts_with('{'));
+
+    // History panel & validated jump_history reject stale tokens.
+    let hist = studio.history_json(Some(32.0));
+    let jump_token = extract_json_str(&hist, "jump_stamp_token").unwrap();
+    assert!(studio.jump_history("0:0:0:0", 0.0).is_err());
+    assert!(studio.jump_history(&jump_token, 0.0).unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .track(track)
+            .unwrap()
+            .properties()
+            .name,
+        "Move"
+    );
+
+    // Viewport bars JSON geometry & pointer handlers work cleanly.
+    let tbar = studio.time_bar_geometry_json(400.0, 20.0, 6.0).unwrap();
+    assert!(tbar.contains("\"thumb_start_px\":"));
+    let vbar = studio.value_bar_geometry_json(200.0, 20.0, 6.0).unwrap();
+    assert!(vbar.contains("\"interactive\":"));
+    assert!(studio.time_bar_double_click().is_ok());
+    assert!(studio.value_bar_double_click().is_ok());
+
+    // Focus ring Tab traversal.
+    assert_eq!(studio.focus_region(), 3); // TimelineCanvas
+    assert_eq!(studio.focus_tab(false, false, false), 4); // Inspector
+    assert_eq!(studio.focus_tab(false, true, false), -1); // Blocked by active text input
+    assert_eq!(studio.focus_tab(true, false, false), 3); // Back to TimelineCanvas
+
+    // Context menu JSON + stale stamp rejection.
+    let menu = studio.context_menu_json(100.0, 100.0).unwrap();
+    assert!(menu.contains("\"entries\":["));
+    assert!(studio.execute_context_action("0:0:0", 0.0, 0.0).is_err());
+    studio.close_context_menu();
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
 }

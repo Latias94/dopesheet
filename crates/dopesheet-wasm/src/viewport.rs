@@ -1,16 +1,48 @@
 use super::{
     WasmStudio,
     abi::{checked_u8, js_error},
+    json::JsonWriter,
 };
 use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind};
+use dopesheet::studio::ViewportBarsController;
 use dopesheet::time::ruler::RulerMode;
-use dopesheet::view::{ViewMode, Viewport2D, YAxisMode};
+use dopesheet::view::{TimeRangeBar, ValueRangeBar, ViewMode, Viewport2D, YAxisMode};
 use dopesheet::{
-    CoreError, DenseCurveOutput, RangeBarConfig, Tick, TimeBounds, TimeRangeDrag, ValueRangeDrag,
+    CoreError, DenseCurveOutput, RangeBarConfig, RangeBarGeometry, Tick, TickReal, TimeBounds,
+    TimeRangeDrag, ValueRangeDrag,
 };
 use wasm_bindgen::prelude::*;
+
+/// Wrapper over [`ViewportBarsController`] that computes domains/interactivity via the canonical
+/// headless controller and routes active drag mutations cleanly through `MultiViewHost`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StudioViewportBars {
+    controller: ViewportBarsController,
+    time_drag: Option<(TimeRangeDrag, TickReal)>,
+    value_drag: Option<(ValueRangeDrag, f64)>,
+}
+
+impl StudioViewportBars {
+    pub(super) const fn new() -> Self {
+        Self {
+            controller: ViewportBarsController::new(),
+            time_drag: None,
+            value_drag: None,
+        }
+    }
+
+    pub(super) fn pointer_up_time_bar(&mut self) -> bool {
+        self.time_drag.take().is_some()
+    }
+
+    pub(super) fn pointer_up_value_bar(&mut self) -> bool {
+        self.value_drag.take().is_some()
+    }
+}
+
 #[wasm_bindgen]
 impl WasmStudio {
+    /// Resizes the canvas in logical CSS pixels while preserving the active `YAxisMode` (P2-13).
     pub fn resize(&mut self, width_px: f32, height_px: f32) -> Result<(), JsValue> {
         self.mutate(|studio| {
             if ![width_px, height_px]
@@ -31,6 +63,7 @@ impl WasmStudio {
             Ok(())
         })
     }
+
     pub fn fit_all(&mut self) -> Result<(), JsValue> {
         self.mutate(|studio| {
             studio.cancel_interaction()?;
@@ -46,21 +79,51 @@ impl WasmStudio {
         })
     }
 
-    /// Sets Dope Sheet (0), Graph (1), or Split (2) mode.
+    /// Sets Dope Sheet (0), Graph (1), or Split (2) mode, preserving the current `YAxisMode`.
     pub fn set_view_mode(&mut self, mode: f64) -> Result<(), JsValue> {
         self.mutate(|studio| {
             let viewport = studio.workspace.session().viewport;
+            let y_mode = current_y_axis_mode(viewport.mode);
             let mode = match checked_u8(mode)? {
                 0 => ViewMode::DopeSheet,
-                1 => ViewMode::GraphEditor {
-                    y_mode: YAxisMode::Raw,
-                },
+                1 => ViewMode::GraphEditor { y_mode },
                 2 => split_mode(viewport),
                 _ => return Err(js_error(CoreError::NonFiniteOrOutOfDomain("view mode"))),
             };
             studio.workspace.set_view_mode(mode).map_err(js_error)?;
             Ok(())
         })
+    }
+
+    /// Sets Graph Editor Y-axis mode: `0` = Raw, `1` = Normalized, `2` = `GroupedByUnit`.
+    pub fn set_y_axis_mode(&mut self, mode: f64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let y_mode = match checked_u8(mode)? {
+                0 => YAxisMode::Raw,
+                1 => YAxisMode::Normalized,
+                2 => YAxisMode::GroupedByUnit,
+                _ => return Err(js_error(CoreError::NonFiniteOrOutOfDomain("y axis mode"))),
+            };
+            let current = studio.workspace.session().viewport.mode;
+            let next = match current {
+                ViewMode::GraphEditor { .. } => ViewMode::GraphEditor { y_mode },
+                ViewMode::Split { split_ratio, .. } => ViewMode::Split {
+                    split_ratio,
+                    y_mode,
+                },
+                ViewMode::DopeSheet | _ => return Ok(false),
+            };
+            studio.workspace.set_view_mode(next).map_err(js_error)
+        })
+    }
+
+    /// Returns Graph Editor Y-axis mode: `0` = Raw, `1` = Normalized, `2` = `GroupedByUnit`.
+    pub fn y_axis_mode(&self) -> u8 {
+        match current_y_axis_mode(self.workspace.session().viewport.mode) {
+            YAxisMode::Normalized => 1,
+            YAxisMode::GroupedByUnit => 2,
+            YAxisMode::Raw | _ => 0,
+        }
     }
 
     /// Sets Seconds (0), Frames (1), SMPTE (2), or Musical (3) ruler labels.
@@ -85,6 +148,7 @@ impl WasmStudio {
             Ok(())
         })
     }
+
     pub fn ruler_height_px(&self) -> f32 {
         self.workspace.session().viewport.layout.ruler_height_px
     }
@@ -115,6 +179,7 @@ impl WasmStudio {
         self.workspace.session().viewport.value_max
     }
 }
+
 impl WasmStudio {
     pub(super) fn fit_document(&mut self) -> dopesheet::Result<()> {
         let viewport = fit_values(self.workspace.doc(), self.workspace.session().viewport)?;
@@ -126,6 +191,14 @@ impl WasmStudio {
         Ok(())
     }
 }
+
+pub(super) const fn current_y_axis_mode(mode: ViewMode) -> YAxisMode {
+    match mode {
+        ViewMode::GraphEditor { y_mode } | ViewMode::Split { y_mode, .. } => y_mode,
+        ViewMode::DopeSheet | _ => YAxisMode::Raw,
+    }
+}
+
 pub(super) fn fit_values(
     doc: &TimelineDoc,
     mut viewport: Viewport2D,
@@ -153,11 +226,12 @@ pub(super) fn fit_values(
     viewport.validate_for_projection()?;
     Ok(viewport)
 }
+
 pub(super) fn split_mode(viewport: Viewport2D) -> ViewMode {
     let body_height = (viewport.canvas_px.1 - viewport.layout.ruler_height_px).max(1.0);
     ViewMode::Split {
         split_ratio: (viewport.layout.row_height_px * 7.5 / body_height).clamp(0.25, 0.68),
-        y_mode: YAxisMode::Raw,
+        y_mode: current_y_axis_mode(viewport.mode),
     }
 }
 
@@ -170,6 +244,32 @@ pub struct WasmTimeRangeDrag(TimeRangeDrag);
 #[derive(Debug)]
 #[wasm_bindgen]
 pub struct WasmValueRangeDrag(ValueRangeDrag);
+
+fn encode_bar_geometry_json(geom: RangeBarGeometry, interactive: bool, dragging: bool) -> String {
+    let mut w = JsonWriter::with_capacity(220);
+    w.begin_object();
+    w.field_bool("interactive", interactive);
+    w.field_bool("dragging", dragging);
+    w.field_f32("thumb_start_px", geom.thumb_start_px);
+    w.field_f32("thumb_end_px", geom.thumb_end_px);
+    w.key("left_hit");
+    w.begin_array();
+    w.f32_val(geom.left_hit.0);
+    w.f32_val(geom.left_hit.1);
+    w.end_array();
+    w.key("right_hit");
+    w.begin_array();
+    w.f32_val(geom.right_hit.0);
+    w.f32_val(geom.right_hit.1);
+    w.end_array();
+    w.key("body_hit");
+    w.begin_array();
+    w.f32_val(geom.body_hit.0);
+    w.f32_val(geom.body_hit.1);
+    w.end_array();
+    w.end_object();
+    w.into_string()
+}
 
 #[wasm_bindgen]
 impl WasmStudio {
@@ -188,6 +288,294 @@ impl WasmStudio {
                 .map_err(js_error)
         })
     }
+
+    // --- Headless `ViewportBarsController` JSON & Pointer Handlers ---
+
+    pub fn time_bar_geometry_json(
+        &self,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+    ) -> Result<String, JsValue> {
+        let cfg = RangeBarConfig {
+            track_px,
+            min_thumb_px,
+            handle_hit_px,
+        };
+        let session = self.workspace.session();
+        let doc = self.workspace.doc();
+        let geom = if let Some((drag, _)) = self.viewport_bars.time_drag {
+            let vp = &session.viewport;
+            let window = TimeBounds::new(vp.time_min, vp.time_max().map_err(js_error)?);
+            TimeRangeBar::project(drag.domain(), window, cfg).map_err(js_error)?
+        } else {
+            self.viewport_bars
+                .controller
+                .time_bar_geometry(session, doc, cfg)
+                .map_err(js_error)?
+        };
+        Ok(encode_bar_geometry_json(
+            geom,
+            true,
+            self.viewport_bars.time_drag.is_some(),
+        ))
+    }
+
+    pub fn value_bar_geometry_json(
+        &self,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+    ) -> Result<String, JsValue> {
+        let cfg = RangeBarConfig {
+            track_px,
+            min_thumb_px,
+            handle_hit_px,
+        };
+        let session = self.workspace.session();
+        let doc = self.workspace.doc();
+        let interactive = self
+            .viewport_bars
+            .controller
+            .value_bar_interactive(session, doc);
+        let geom = if let Some((drag, _)) = self.viewport_bars.value_drag {
+            let vp = &session.viewport;
+            ValueRangeBar::project(drag.domain(), [vp.value_min, vp.value_max], cfg)
+                .map_err(js_error)?
+        } else {
+            self.viewport_bars
+                .controller
+                .value_bar_geometry(session, doc, cfg)
+                .map_err(js_error)?
+        };
+        Ok(encode_bar_geometry_json(
+            geom,
+            interactive,
+            self.viewport_bars.value_drag.is_some(),
+        ))
+    }
+
+    pub fn time_bar_pointer_down(
+        &mut self,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        pointer_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let cfg = RangeBarConfig {
+                track_px,
+                min_thumb_px,
+                handle_hit_px,
+            };
+            let domain = studio
+                .viewport_bars
+                .controller
+                .time_bar_domain(studio.workspace.session(), studio.workspace.doc())
+                .map_err(js_error)?;
+            let tps = studio.workspace.doc().timebase().ticks_per_second.max(1);
+            if let Some(drag) = studio
+                .workspace
+                .begin_time_range_drag(domain, cfg, pointer_px)
+                .map_err(js_error)?
+            {
+                let base_min = TickReal::from(Tick((tps / 1000).max(1))).0 as u128;
+                let start_window = TimeRangeBar::cancel_drag(&drag);
+                let start_span = start_window.max.0.abs_diff(start_window.min.0);
+                let domain_span = drag.domain().max.0.abs_diff(drag.domain().min.0);
+                let clamped = base_min
+                    .min(start_span)
+                    .min(domain_span / 2)
+                    .max(1)
+                    .min(domain_span)
+                    .min(i128::MAX as u128);
+                studio.viewport_bars.time_drag = Some((drag, TickReal(clamped as i128)));
+                Ok(true)
+            } else {
+                studio
+                    .workspace
+                    .jump_time_range_bar(domain, cfg, pointer_px)
+                    .map_err(js_error)
+            }
+        })
+    }
+
+    pub fn time_bar_pointer_move(&mut self, pointer_px: f32) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let Some((drag, min_span)) = studio.viewport_bars.time_drag else {
+                return Ok(false);
+            };
+            let domain_span = drag.domain().max.0.abs_diff(drag.domain().min.0);
+            let clamped_min = TickReal(
+                (min_span.0.max(1) as u128)
+                    .min(domain_span.max(1))
+                    .min(i128::MAX as u128) as i128,
+            );
+            studio
+                .workspace
+                .apply_time_range_drag(&drag, pointer_px, clamped_min)
+                .map_err(js_error)
+        })
+    }
+
+    pub fn time_bar_pointer_up(&mut self) -> bool {
+        self.viewport_bars.pointer_up_time_bar()
+    }
+
+    pub fn time_bar_cancel(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let Some((drag, _)) = studio.viewport_bars.time_drag.take() else {
+                return Ok(false);
+            };
+            let orig = TimeRangeBar::cancel_drag(&drag);
+            let (host, pane) = studio.workspace.parts_mut();
+            host.set_time_window(pane, orig).map_err(js_error)
+        })
+    }
+
+    pub fn time_bar_double_click(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio.viewport_bars.time_drag = None;
+            if studio.workspace.frame_all().map_err(js_error)? {
+                return Ok(true);
+            }
+            if let Some(work) = studio.workspace.session().work_range() {
+                let mut changed = false;
+                studio
+                    .workspace
+                    .mutate_viewport(|vp| {
+                        let before = *vp;
+                        let _ = vp.frame_ticks(work.start(), work.end(), true);
+                        changed = *vp != before;
+                    })
+                    .map_err(js_error)?;
+                return Ok(changed);
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn value_bar_pointer_down(
+        &mut self,
+        track_px: f32,
+        min_thumb_px: f32,
+        handle_hit_px: f32,
+        pointer_px: f32,
+    ) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            if !studio
+                .viewport_bars
+                .controller
+                .value_bar_interactive(studio.workspace.session(), studio.workspace.doc())
+            {
+                studio.viewport_bars.value_drag = None;
+                return Ok(false);
+            }
+            let cfg = RangeBarConfig {
+                track_px,
+                min_thumb_px,
+                handle_hit_px,
+            };
+            let domain = studio
+                .viewport_bars
+                .controller
+                .value_bar_domain(studio.workspace.session(), studio.workspace.doc());
+            if let Some(drag) = studio
+                .workspace
+                .begin_value_range_drag(domain, cfg, pointer_px)
+                .map_err(js_error)?
+            {
+                let start_window = ValueRangeBar::cancel_drag(&drag);
+                let start_span = (start_window[1] - start_window[0]).abs();
+                let domain_span = (drag.domain()[1] - drag.domain()[0]).abs();
+                let scale = start_span
+                    .max(start_window[0].abs())
+                    .max(start_window[1].abs());
+                let floor = (f64::EPSILON * scale.max(1e-18)).max(f64::MIN_POSITIVE);
+                let min_span = (domain_span * 1e-4)
+                    .min(start_span)
+                    .min(domain_span * 0.5)
+                    .max(floor)
+                    .min(start_span)
+                    .min(domain_span);
+                studio.viewport_bars.value_drag = Some((drag, min_span));
+                Ok(true)
+            } else {
+                studio
+                    .workspace
+                    .jump_value_range_bar(domain, cfg, pointer_px)
+                    .map_err(js_error)
+            }
+        })
+    }
+
+    pub fn value_bar_pointer_move(&mut self, pointer_px: f32) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            if matches!(
+                studio.workspace.session().viewport.mode,
+                ViewMode::GraphEditor {
+                    y_mode: YAxisMode::Normalized
+                } | ViewMode::Split {
+                    y_mode: YAxisMode::Normalized,
+                    ..
+                }
+            ) {
+                studio.viewport_bars.value_drag = None;
+                return Ok(false);
+            }
+            let Some((drag, min_span)) = studio.viewport_bars.value_drag else {
+                return Ok(false);
+            };
+            studio
+                .workspace
+                .apply_value_range_drag(&drag, pointer_px, min_span)
+                .map_err(js_error)
+        })
+    }
+
+    pub fn value_bar_pointer_up(&mut self) -> bool {
+        self.viewport_bars.pointer_up_value_bar()
+    }
+
+    pub fn value_bar_cancel(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let Some((drag, _)) = studio.viewport_bars.value_drag.take() else {
+                return Ok(false);
+            };
+            let orig = ValueRangeBar::cancel_drag(&drag);
+            studio
+                .workspace
+                .mutate_viewport(|vp| {
+                    vp.value_min = orig[0];
+                    vp.value_max = orig[1];
+                })
+                .map_err(js_error)
+        })
+    }
+
+    pub fn value_bar_double_click(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio.viewport_bars.value_drag = None;
+            if !studio
+                .viewport_bars
+                .controller
+                .value_bar_interactive(studio.workspace.session(), studio.workspace.doc())
+            {
+                return Ok(false);
+            }
+            let fitted = fit_values(studio.workspace.doc(), studio.workspace.session().viewport)
+                .map_err(js_error)?;
+            studio
+                .workspace
+                .mutate_viewport(|vp| {
+                    vp.value_min = fitted.value_min;
+                    vp.value_max = fitted.value_max;
+                })
+                .map_err(js_error)
+        })
+    }
+
+    // --- Direct Range-Bar Primitives ---
 
     /// Pixel pairs for thumb, left handle, right handle, and body hit regions.
     pub fn time_range_bar(

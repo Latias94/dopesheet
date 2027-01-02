@@ -7,6 +7,7 @@ use dopesheet::model::TrackFlags;
 use dopesheet::view::{RowHeightPolicy, TrackFilter, TrackKindHeights};
 use dopesheet::{OutlinerCommand, ScrollAlignment};
 use wasm_bindgen::prelude::*;
+
 #[wasm_bindgen]
 impl WasmStudio {
     pub fn set_track_filter(
@@ -18,18 +19,22 @@ impl WasmStudio {
         self.mutate(|studio| {
             studio.cancel_interaction()?;
             studio.workspace.session_mut().viewport.scroll_y_px = 0.0;
+            let prev = studio.workspace.session().track_filter.clone();
             studio
                 .workspace
                 .set_track_filter(TrackFilter {
                     name_query: query.trim().into(),
                     animated_only,
                     selected_only,
-                    ..TrackFilter::default()
+                    has_modifiers_only: prev.has_modifiers_only,
+                    locked_filter: prev.locked_filter,
+                    kind_mask: prev.kind_mask,
                 })
                 .map_err(js_error)?;
             Ok(())
         })
     }
+
     pub fn scroll_tracks(&mut self, delta: f32) -> Result<bool, JsValue> {
         self.mutate(|studio| studio.workspace.scroll_tracks(delta).map_err(js_error))
     }
@@ -127,9 +132,11 @@ impl WasmStudio {
     pub fn total_rows(&self) -> usize {
         self.workspace.header_row_metrics().total_rows
     }
+
     pub fn content_height_px(&self) -> f32 {
         self.workspace.header_row_metrics().content_height_px
     }
+
     pub fn max_scroll_y_px(&self) -> f32 {
         self.workspace.header_row_metrics().max_scroll_y_px
     }

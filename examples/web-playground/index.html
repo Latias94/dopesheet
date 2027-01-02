@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>Dopesheet Studio</title>
+  <title>Dopesheet Studio — Schema 5</title>
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
   <main class="studio">
     <header class="masthead">
-      <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio</span></h1>
+      <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio v0.8</span></h1>
       <div class="masthead-actions">
         <select id="theme-preset" aria-label="Color theme" title="Studio color palette">
           <option value="0" selected>Dark Studio</option>
@@ -26,7 +26,7 @@
       </div>
     </header>
 
-    <fieldset id="toolbar" class="toolbar" disabled aria-label="Timeline controls">
+    <fieldset id="toolbar" class="toolbar" data-region="0" tabindex="-1" disabled aria-label="Timeline controls">
       <div class="control-group transport">
         <button id="play" class="play" type="button" title="Play or pause (Space)" aria-pressed="false">
           <span class="play-icon" aria-hidden="true"></span><span id="play-label">Play</span>
@@ -47,33 +47,76 @@
         <button id="undo" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
         <button id="redo" type="button" title="Redo (Ctrl+Y)" disabled>Redo</button>
       </div>
-      <div class="control-group view-controls">
-        <div id="view-modes" class="segmented" role="group" aria-label="Editor view">
-          <button type="button" data-mode="0" aria-pressed="false">Dope Sheet</button>
-          <button type="button" data-mode="1" aria-pressed="false">Graph</button>
-          <button type="button" data-mode="2" aria-pressed="true">Split</button>
-        </div>
-        <select id="ruler-mode" aria-label="Ruler format">
-          <option value="0">Seconds</option>
-          <option value="1">Frames</option>
-          <option value="2">SMPTE</option>
-          <option value="3" selected>Musical</option>
-        </select>
-        <button id="fit" type="button" title="Fit the document (F)">Fit All</button>
-      </div>
-      <div class="control-group curve-controls">
+      <div class="control-group nle-tools">
         <select id="tool-mode" aria-label="Edit tool" title="Active timeline edit tool">
           <option value="0" selected>Tool: Select</option>
           <option value="1">Tool: Trim</option>
           <option value="2">Tool: Roll</option>
           <option value="3">Tool: Ripple</option>
           <option value="4">Tool: Razor</option>
+          <option value="5">Tool: Slip</option>
+          <option value="6">Tool: Slide</option>
         </select>
+        <button id="snap-toggle" type="button" title="Toggle magnetic snapping" aria-pressed="true">Snap</button>
+        <select id="ripple-preview" aria-label="Ripple preview mode" title="Ripple drag preview style">
+          <option value="1" selected>Ripple: Reflow</option>
+          <option value="0">Ripple: Ghosts</option>
+        </select>
+        <button id="clip-warp-toggle" type="button" title="Toggle on-clip TimeWarp overlay" aria-pressed="true">Warp</button>
+      </div>
+      <div class="control-group view-controls">
+        <div id="view-modes" class="segmented" role="group" aria-label="Editor view">
+          <button type="button" data-mode="0" aria-pressed="false">Sheet</button>
+          <button type="button" data-mode="1" aria-pressed="false">Graph</button>
+          <button type="button" data-mode="2" aria-pressed="true">Split</button>
+        </div>
+        <select id="y-axis-mode" aria-label="Graph Y-axis mode" title="Graph value axis">
+          <option value="0" selected>Y: Raw</option>
+          <option value="1">Y: Norm</option>
+          <option value="2">Y: Unit</option>
+        </select>
+        <select id="ruler-mode" aria-label="Ruler format">
+          <option value="0">Seconds</option>
+          <option value="1">Frames</option>
+          <option value="2">SMPTE</option>
+          <option value="3" selected>Musical</option>
+        </select>
+        <button id="fit" type="button" title="Fit the document (F)">Fit</button>
+      </div>
+      <div class="control-group graph-tools">
+        <select id="extrap-mode" aria-label="Extrapolation visibility" title="Pre/post-infinity curves">
+          <option value="0">Inf: Hidden</option>
+          <option value="1" selected>Inf: Non-Hold</option>
+          <option value="2">Inf: Always</option>
+        </select>
+        <select id="quat-mode" aria-label="Quaternion graph mode" title="Quaternion display mode">
+          <option value="0" selected>Quat: XYZW</option>
+          <option value="1">Quat: °/s</option>
+          <option value="2">Quat: rad/s</option>
+        </select>
+        <select id="isolation-mode" aria-label="Curve isolation mode" title="Pinned curve isolation">
+          <option value="0" selected>Iso: Off</option>
+          <option value="1">Iso: Solo Pin</option>
+          <option value="2">Iso: Dim Unpin</option>
+        </select>
+        <button id="ghost-capture" type="button" title="Capture reference ghost curves">Ghost+</button>
+        <button id="ghost-toggle" type="button" title="Toggle reference ghost visibility" aria-pressed="false" disabled>Ghost</button>
+        <button id="ghost-clear" type="button" title="Clear reference ghosts" disabled>×G</button>
         <button id="retime" type="button" title="Show retime handles for selected keys" aria-pressed="false">Retime</button>
-        <button id="simplify" type="button" title="Simplify the selected curve with 0.01 value tolerance">Simplify</button>
-        <button id="bake" type="button" title="Bake the selected curve at the document frame rate">Bake</button>
+        <button id="euler-filter" type="button" title="Run coupled Euler discontinuity filter">Euler Fix</button>
+        <div class="sculpt-control" title="Interactive Curve Sculpt (drag slider)">
+          <select id="sculpt-mode" aria-label="Curve sculpt mode">
+            <option value="0">Breakdown</option>
+            <option value="1">Neighbor</option>
+            <option value="2" selected>Push/Pull</option>
+            <option value="3">Default</option>
+          </select>
+          <input id="sculpt-slider" type="range" min="-1" max="1" step="0.02" value="0" aria-label="Curve sculpt factor">
+        </div>
+        <button id="simplify" type="button" title="Simplify the selected curve">Simplify</button>
+        <button id="bake" type="button" title="Bake the selected curve at frame rate">Bake</button>
         <select id="modifiers" aria-label="Pos.X curve modifiers" title="Pos.X curve modifiers">
-          <option value="0">Pos.X modifiers</option>
+          <option value="0">Pos.X fx</option>
           <option value="1">Stepped</option>
           <option value="2">Wave</option>
           <option value="3">Stepped + Wave</option>
@@ -81,26 +124,70 @@
       </div>
     </fieldset>
 
-    <section class="editor" aria-label="Timeline editor">
-      <aside class="outliner" aria-label="Track outliner">
+    <nav id="breadcrumb-bar" class="breadcrumb-bar" data-region="1" tabindex="-1" hidden aria-label="SubSequence breadcrumb navigation">
+      <button id="breadcrumb-pop" type="button" class="breadcrumb-pop" title="Pop out one sequence level (Escape)">← Up</button>
+      <ol id="breadcrumb-list" class="breadcrumb-list"></ol>
+    </nav>
+
+    <section class="editor" aria-label="3-Column Timeline Studio">
+      <aside id="outliner-panel" class="outliner" data-region="2" tabindex="-1" aria-label="Track outliner">
         <fieldset id="track-controls" class="track-controls" disabled aria-label="Track filters">
-          <label class="search"><input id="track-search" type="search" placeholder="Find tracks…" aria-label="Find tracks" autocomplete="off"></label>
-          <select id="track-filter" aria-label="Track visibility">
-            <option value="all">All</option>
-            <option value="animated">Animated</option>
-            <option value="selected">Selected</option>
-            <option value="both">Both</option>
-          </select>
+          <div class="search-row">
+            <label class="search"><input id="track-search" type="search" placeholder="Find tracks… (UTF-8)" aria-label="Find tracks" autocomplete="off"></label>
+            <select id="track-filter" aria-label="Track activity">
+              <option value="all">All</option>
+              <option value="animated">Anim</option>
+              <option value="selected">Sel</option>
+              <option value="both">Both</option>
+            </select>
+          </div>
+          <div id="filter-chips" class="filter-chips" role="group" aria-label="Track kind and property filters">
+            <button type="button" class="chip" data-kind="0" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-kind="2" aria-pressed="false">Curves</button>
+            <button type="button" class="chip" data-kind="4" aria-pressed="false">Quat</button>
+            <button type="button" class="chip" data-kind="8" aria-pressed="false">Disc</button>
+            <button type="button" class="chip" data-kind="16" aria-pressed="false">Clips</button>
+            <button type="button" class="chip" data-kind="32" aria-pressed="false">Mark</button>
+            <button type="button" class="chip" id="chip-modifiers" aria-pressed="false">fx</button>
+            <button type="button" class="chip" id="chip-locked" data-locked="-1" aria-pressed="false">Lock:Any</button>
+          </div>
         </fieldset>
-        <div id="track-rows" class="track-rows"></div>
+        <div id="track-rows" class="track-rows" role="listbox" aria-label="Tracks"></div>
         <p id="empty-tracks" class="empty-tracks" hidden>No matching tracks</p>
       </aside>
 
-      <div class="canvas-panel">
-        <canvas id="timeline" tabindex="0" aria-label="Timeline canvas. Drag to edit or scrub, middle-drag to pan, Ctrl+wheel to zoom time, Alt+wheel to zoom values."></canvas>
-        <p id="loading" class="loading" role="status">Loading timeline…</p>
+      <div class="center-column">
+        <div class="canvas-stage">
+          <div class="canvas-panel">
+            <canvas id="timeline" data-region="3" tabindex="0" aria-label="Timeline canvas. Drag to edit or scrub, middle-drag to pan, Ctrl+wheel to zoom time, Alt+wheel to zoom values, Right-click for context menu."></canvas>
+            <p id="loading" class="loading" role="status">Loading timeline…</p>
+          </div>
+          <div id="value-bar" class="range-bar value-bar" title="Graph value range bar (drag thumb/handles, double-click to fit)" aria-label="Graph value range bar">
+            <div id="value-bar-thumb" class="range-thumb">
+              <span class="range-handle top"></span>
+              <span class="range-handle bottom"></span>
+            </div>
+          </div>
+        </div>
+        <div id="time-bar" class="range-bar time-bar" title="Timeline horizontal range bar (drag thumb/handles, double-click to fit)" aria-label="Timeline range bar">
+          <div id="time-bar-thumb" class="range-thumb">
+            <span class="range-handle left"></span>
+            <span class="range-handle right"></span>
+          </div>
+        </div>
       </div>
+
+      <aside id="inspector-panel" class="inspector-drawer" data-region="4" tabindex="-1" aria-label="Inspector and History">
+        <div class="drawer-tabs" role="tablist">
+          <button type="button" class="drawer-tab" data-tab="inspector" role="tab" aria-selected="true">Inspector</button>
+          <button type="button" class="drawer-tab" data-tab="history" role="tab" aria-selected="false">History <span id="history-count" class="badge">0</span></button>
+        </div>
+        <div id="inspector-body" class="drawer-body"></div>
+        <div id="history-body" class="drawer-body" hidden></div>
+      </aside>
     </section>
+
+    <div id="context-menu" class="context-menu" role="menu" hidden></div>
 
     <footer class="studio-footer">
       <div class="telemetry" aria-label="Performance telemetry">
@@ -108,13 +195,15 @@
         <span id="m4-count" hidden></span>
         <span id="rebuild-time">Rebuild: — ms</span>
         <span id="fps">Idle (0 Hz)</span>
+        <span id="schema-badge">Schema 5 · 88 bufs</span>
       </div>
       <p id="status" class="status" role="status" hidden></p>
       <div class="shortcuts" aria-label="Canvas shortcuts">
-        <span><kbd>Ctrl</kbd>+wheel Time zoom</span>
-        <span><kbd>Alt</kbd>+wheel Value zoom</span>
-        <span><kbd>Alt</kbd>+drag Duplicate keys</span>
-        <span><kbd>DblClick</kbd> Curve Insert key</span>
+        <span><kbd>Tab</kbd> Panel</span>
+        <span><kbd>F2</kbd> Rename</span>
+        <span><kbd>RightClick</kbd> Menu</span>
+        <span><kbd>DblClick</kbd> Key / SubSeq</span>
+        <span><kbd>Ctrl</kbd>+wheel Zoom</span>
       </div>
     </footer>
   </main>

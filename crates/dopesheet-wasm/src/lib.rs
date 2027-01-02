@@ -1,31 +1,37 @@
-//! Browser bindings for a Dopesheet workspace and its renderer-independent Schema 4 snapshot.
+//! Browser bindings for a Dopesheet studio workspace and its renderer-independent Schema 5 snapshot.
 //!
 //! # Optional Cargo Features
 //!
-//! - `nle` *(default)*: Enables clip planning, drag gestures, and `LiveReflow`.
+//! - `nle` *(default)*: Enables clip planning, drag gestures, `LiveReflow`, and `GhostOverlay`.
 //! - `binary` *(default)*: Enables `.dsbin` v2/v1 import and export (`load_dsbin`, `export_dsbin`).
-//! - `demo` *(default)*: Enables the built-in studio showcase scene (`WasmStudio::new_studio_demo`).
+//! - `demo` *(default)*: Enables the built-in v0.8 flagship showcase scene (`WasmStudio::new_studio_demo`).
 //!
 //! Curve-only browser editors can disable all default features (`default-features = false`) and
-//! construct an empty workspace via `new WasmStudio(width, height)`.
+//! construct an empty workspace via `new WasmStudio(width, height)` with zero `serde` dependency.
 //!
-//! # Schema 4 Retained Contract
+//! # Schema 5 Retained Contract
 //!
-//! [`SCHEMA_VERSION`] is `4` (68 typed-array buffers `0..=67`):
-//! - Static geometry buffers (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`, `54..=58`) are
-//!   decoupled from dynamic interaction (`16..=17`, `41..=50`, `53`, `64..=65`) and overlay
-//!   (`32..=35`, `39`, `59..=63`, `66..=67`) buffers so hover, selection, and drag overlays never
-//!   invalidate cached static layers.
+//! [`SCHEMA_VERSION`] is `5` and [`BUFFER_COUNT`] is `88` (typed-array buffers `0..=87`):
+//! - Static geometry (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`, `54..=58`, `74..=84`,
+//!   `86..=87`) is decoupled from dynamic interaction (`16..=17`, `41..=50`, `53`, `64..=65`,
+//!   `72..=73`) and overlay (`32..=35`, `39`, `59..=63`, `66..=71`, `85`) buffers so hover,
+//!   selection, and drag overlays never invalidate cached static layers.
 //! - `dirty_ranges` (buffer `52`) emits 4-word sub-range patches
 //!   `[buffer_id, first_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, covering
-//!   all 8 `RowPrimitiveRanges` slots (including `hold_spans` and `clip_fades`) plus per-curve
-//!   `curve_key_lod_alpha`, while pure playback emits zero patches.
-//! - `row_data` word 4 packs `inherited_muted`, `solo_dimmed`, `has_modifiers`, and `channel_role`.
-//! - `summary_data` word 5 bit 0 packs `collapsed`; `tangent_data` word 5 bits 4..7 pack
-//!   `TangentMode` (`0..=4`).
-//! - `advance_view(dt_secs)` / `advance_frame(dt_secs)` and `repaint_hint_code()` /
-//!   `repaint_after_ms()` drive on-demand `requestAnimationFrame` scheduling without idle 60 Hz
-//!   spinning.
+//!   all 12 `RowPrimitiveRanges` slots, multi-series `QuatTrack` curves, and lightweight
+//!   `ProjectionDamage::Styles` updates to `curve_flags` (buffer `84`) without curve
+//!   re-tessellation. Pure playback emits zero patches.
+//! - `row_data` (buffer `1`) uses stride `10` (`name_match_start: u32`, `name_match_end: u32`,
+//!   plus `curve_pinned` bit 9 and `ruler_pinned` bit 10 in row flags).
+//! - `key_ids` word 7 and `graph_key_ids` / `dense_graph_key_ids` word 5 pack `KeyframeType`
+//!   in bits `8..=10`; `tangent_data` word 5 bit 2 packs `weighted`; `curve_data` word 3 byte 3
+//!   packs `GraphSeriesKind`; `hover_target` adds kinds `10 = MarkerEdge`, `11 = RazorCut`, and
+//!   `12 = ClipWarpKey`; `drag_feedback_data` uses stride `11` preserving all ticks as full `i64`
+//!   dual words `(lo, hi)`.
+//! - Low-frequency Studio panel bridges (`toolbar_state_json`, `breadcrumb_json`, `outliner_json`,
+//!   `inspector_json`, `context_menu_json`, `history_json`, `time_bar_geometry_json`,
+//!   `value_bar_geometry_json`) delegate directly to `dopesheet::studio` with zero `serde`
+//!   dependency and validate `DocumentStamp` / `HistoryJumpStamp` tokens on every panel mutation.
 //!
 //! Snapshot extractors copy into caller-owned typed arrays (lengths and strides are in elements).
 //! See the crate `README.md` for full buffer layouts and the
@@ -42,39 +48,50 @@ mod buffers;
 #[cfg(feature = "demo")]
 mod demo;
 mod input;
+mod json;
 mod metrics;
 mod outliner;
 mod pack;
 mod playback;
 mod profile;
 mod projection;
+mod studio_bridge;
 mod transport;
 mod viewport;
+mod workspace_bridge;
 
 use buffers::SnapshotBuffers;
 use dopesheet::interaction::PointerButton;
 use dopesheet::model::TimelineDoc;
-
+use dopesheet::studio::{
+    CompoundEditSession, ContextMenuModel, InlineRenameState, OutlinerController,
+    StudioContextAction, StudioFocusRing,
+};
 use dopesheet::view::Viewport2D;
-use dopesheet::{CaptureEffect, CoreError, DopesheetWorkspace, TickRange, TrackId, UpdatedLayers};
+use dopesheet::{CaptureEffect, CoreError, SequenceWorkspace, TickRange, TrackId, UpdatedLayers};
 use metrics::DocumentMetrics;
 pub use playback::WasmCurvePlan;
 pub use projection::SnapshotStats;
 pub use transport::{WasmFrameOutcome, WasmTimeBounds, WasmTransportRevisions};
+use viewport::StudioViewportBars;
 pub use viewport::{WasmTimeRangeDrag, WasmValueRangeDrag};
 use wasm_bindgen::prelude::*;
+use workspace_bridge::ActiveWorkspace;
 
 /// Version of the typed-array record layouts exported by this crate.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
+
+/// Total number of typed-array snapshot buffers exported under [`SCHEMA_VERSION`] (`0..=87`).
+pub const BUFFER_COUNT: u32 = 88;
 
 /// Rust alias for the studio exported to JavaScript as `WasmStudio`.
 pub use WasmStudio as DopesheetStudio;
 
-/// Single-view timeline editor and reusable snapshot bridge for JavaScript.
+/// Multi-sequence timeline editor and reusable Schema 5 snapshot bridge for JavaScript.
 #[derive(Debug)]
 #[wasm_bindgen]
 pub struct WasmStudio {
-    workspace: DopesheetWorkspace,
+    workspace: ActiveWorkspace,
     buffers: SnapshotBuffers,
     dirty: UpdatedLayers,
     metrics: DocumentMetrics,
@@ -83,6 +100,13 @@ pub struct WasmStudio {
     last_capture: CaptureEffect,
     modifier_track: Option<TrackId>,
     demo_loop: Option<TickRange>,
+    outliner: OutlinerController,
+    inline_rename: InlineRenameState,
+    context_menu: ContextMenuModel,
+    context_menu_actions: Vec<StudioContextAction>,
+    compound_edit: Option<CompoundEditSession>,
+    viewport_bars: StudioViewportBars,
+    focus_ring: StudioFocusRing,
 }
 
 #[wasm_bindgen]
@@ -99,13 +123,25 @@ impl WasmStudio {
     pub fn schema_version(&self) -> u32 {
         SCHEMA_VERSION
     }
+
+    pub fn buffer_count(&self) -> u32 {
+        BUFFER_COUNT
+    }
 }
 
 impl WasmStudio {
     fn from_doc(doc: TimelineDoc, viewport: Viewport2D) -> Self {
+        let sequences = studio_sequence_workspace(doc, "Main", viewport);
+        Self::from_sequence_workspace(sequences)
+    }
+
+    fn from_sequence_workspace(sequences: SequenceWorkspace) -> Self {
+        let workspace = ActiveWorkspace::from_sequence_workspace(sequences);
+        let metrics = DocumentMetrics::read(workspace.doc());
+        let has_breadcrumb = workspace.sequences().depth() > 0;
         Self {
-            metrics: DocumentMetrics::read(&doc),
-            workspace: studio_workspace(doc, viewport),
+            metrics,
+            workspace,
             buffers: SnapshotBuffers::default(),
             dirty: UpdatedLayers::default(),
             initialization_error: None,
@@ -113,7 +149,29 @@ impl WasmStudio {
             last_capture: CaptureEffect::NoChange,
             modifier_track: None,
             demo_loop: None,
+            outliner: OutlinerController::new(),
+            inline_rename: InlineRenameState::new(),
+            context_menu: ContextMenuModel::new(),
+            context_menu_actions: Vec::new(),
+            compound_edit: None,
+            viewport_bars: StudioViewportBars::new(),
+            focus_ring: StudioFocusRing::new(has_breadcrumb),
         }
+    }
+
+    pub(crate) fn reset_transient_panels(&mut self) {
+        self.inline_rename.cancel();
+        self.context_menu.clear();
+        self.context_menu_actions.clear();
+        let _ = self.outliner.cancel_flag_paint();
+        let _ = self.outliner.cancel_reparent_drag();
+        if let Some(session) = self.compound_edit.take() {
+            let _ = session.cancel(self.workspace.doc_mut());
+        }
+        let _ = self.viewport_bars.pointer_up_time_bar();
+        let _ = self.viewport_bars.pointer_up_value_bar();
+        self.focus_ring
+            .set_has_breadcrumb(self.workspace.sequences().depth() > 0);
     }
 
     // Each exported mutation reports the net transition, even on early returns,
@@ -128,21 +186,30 @@ impl WasmStudio {
         }
         self.active_button = self.workspace.captured_button();
         self.last_capture = CaptureEffect::from_transition(before, self.active_button);
+        self.focus_ring
+            .set_has_breadcrumb(self.workspace.sequences().depth() > 0);
         result
     }
 }
 
-fn studio_workspace(doc: TimelineDoc, viewport: Viewport2D) -> DopesheetWorkspace {
-    let workspace = DopesheetWorkspace::from_doc(doc, viewport)
+fn studio_sequence_workspace(
+    doc: TimelineDoc,
+    name: &str,
+    viewport: Viewport2D,
+) -> SequenceWorkspace {
+    let sequences = SequenceWorkspace::with_name(doc, name, viewport)
         .expect("validated studio viewport and fresh document");
     #[cfg(feature = "nle")]
-    let workspace = {
-        let mut workspace = workspace;
-        workspace.session_mut().ripple_options.preview =
-            dopesheet::nle::RipplePreviewMode::LiveReflow;
-        workspace
+    let sequences = {
+        let mut sequences = sequences;
+        if let Some(pane) = sequences.active_primary_pane()
+            && let Some(p) = sequences.active_host_mut().pane_mut(pane)
+        {
+            p.session_mut().ripple_options.preview = dopesheet::nle::RipplePreviewMode::LiveReflow;
+        }
+        sequences
     };
-    workspace
+    sequences
 }
 
 #[cfg(test)]
