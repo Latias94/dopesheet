@@ -83,7 +83,7 @@ pub fn apply_toolbar_action(
                 session.tool_mode == EditToolMode::Razor && mode != EditToolMode::Razor;
             session.tool_mode = mode;
             if leaving_razor {
-                session.clear_hover();
+                session.clear_razor_preview();
             }
             Ok(true)
         }
