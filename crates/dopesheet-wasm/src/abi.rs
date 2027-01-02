@@ -1,4 +1,6 @@
-use dopesheet::id::{ChannelGroupId, ClipId, DocumentStamp, HistoryHeadId, InstanceId};
+use dopesheet::id::{ChannelGroupId, ClipId, DocumentStamp, HistoryHeadId, InstanceId, MarkerId};
+use dopesheet::interaction::SelectionSet;
+use dopesheet::model::TimelineDoc;
 use dopesheet::{DocId, HistoryJumpStamp, TrackId};
 use std::fmt::{Display, Write as _};
 use wasm_bindgen::JsValue;
@@ -46,6 +48,13 @@ pub(super) fn clip_id(index: f64, generation: f64) -> Result<ClipId, JsValue> {
     ))
 }
 
+pub(super) fn marker_id(index: f64, generation: f64) -> Result<MarkerId, JsValue> {
+    Ok(MarkerId::from_raw(
+        checked_u32(index)?,
+        checked_u32(generation)?,
+    ))
+}
+
 pub(super) fn channel_group_id(index: f64, generation: f64) -> Result<ChannelGroupId, JsValue> {
     Ok(ChannelGroupId::from_raw(
         checked_u32(index)?,
@@ -65,7 +74,10 @@ pub(super) fn format_stamp_token(stamp: DocumentStamp) -> String {
     out
 }
 
-pub(super) fn validate_stamp_token(token: &str, actual: DocumentStamp) -> Result<(), JsValue> {
+pub(super) fn parse_document_stamp_token(
+    token: &str,
+    actual: DocumentStamp,
+) -> Result<DocumentStamp, JsValue> {
     let mut parts = token.split(':');
     let Some(inst) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
         return Err(js_error("invalid document stamp token"));
@@ -79,11 +91,57 @@ pub(super) fn validate_stamp_token(token: &str, actual: DocumentStamp) -> Result
     if parts.next().is_some() {
         return Err(js_error("invalid document stamp token"));
     }
-    if actual.instance_id.as_u64() != inst
-        || actual.doc_id != DocId(doc_id)
-        || actual.history_head != HistoryHeadId(head)
-    {
-        return Err(js_error("stale document stamp token"));
+    Ok(DocumentStamp {
+        instance_id: InstanceId::from_raw_check(actual.instance_id, inst),
+        doc_id: DocId(doc_id),
+        history_head: HistoryHeadId(head),
+    })
+}
+
+pub(super) fn validate_doc_stamp_token(token: &str, doc: &TimelineDoc) -> Result<(), JsValue> {
+    let parsed = parse_document_stamp_token(token, doc.stamp())?;
+    doc.validate_stamp(parsed).map_err(js_error)
+}
+
+pub(super) fn format_selection_token(selection: &SelectionSet) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(selection.tracks.len() as u64);
+    for &t in &selection.tracks {
+        let r = t.raw();
+        mix((u64::from(r.generation) << 32) | u64::from(r.index));
+    }
+    mix(selection.keys.len() as u64);
+    for &(t, k) in &selection.keys {
+        let tr = t.raw();
+        let kr = k.raw();
+        mix((u64::from(tr.generation) << 32) | u64::from(tr.index));
+        mix((u64::from(kr.generation) << 32) | u64::from(kr.index));
+    }
+    mix(selection.clips.len() as u64);
+    for &c in &selection.clips {
+        let r = c.raw();
+        mix((u64::from(r.generation) << 32) | u64::from(r.index));
+    }
+    mix(selection.markers.len() as u64);
+    for &m in &selection.markers {
+        let r = m.raw();
+        mix((u64::from(r.generation) << 32) | u64::from(r.index));
+    }
+    let mut out = String::with_capacity(20);
+    let _ = write!(out, "{h:016x}");
+    out
+}
+
+pub(super) fn validate_selection_token(
+    token: &str,
+    selection: &SelectionSet,
+) -> Result<(), JsValue> {
+    if token != format_selection_token(selection) {
+        return Err(js_error("stale selection token"));
     }
     Ok(())
 }

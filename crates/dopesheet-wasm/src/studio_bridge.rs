@@ -11,8 +11,9 @@ use super::{
     WasmStudio,
     abi::{
         channel_group_id, checked_i32, checked_u8, checked_u32, checked_usize, clip_id,
-        format_history_jump_stamp_token, format_stamp_token, js_error, track_id,
-        validate_history_jump_stamp_token, validate_stamp_token,
+        format_history_jump_stamp_token, format_selection_token, format_stamp_token, js_error,
+        marker_id, track_id, validate_doc_stamp_token, validate_history_jump_stamp_token,
+        validate_selection_token,
     },
     json::JsonWriter,
     profile::{decode_tool_mode, encode_tool_mode},
@@ -20,20 +21,18 @@ use super::{
 };
 use dopesheet::curve::{Interpolation, QuatInterp, TangentMode};
 use dopesheet::format::StackLabel;
-#[cfg(feature = "nle")]
-use dopesheet::interaction::TimelineCommand;
 use dopesheet::interaction::{
-    CurveSculptMode, EditCapabilities as Caps, EulerFilterOptions, PlayheadFollowMode,
-    TimeWarpConvertPolicy, plan_align_quat_hemispheres, plan_break_tangents,
-    plan_enable_clip_time_warp_curve, plan_euler_filter, plan_flatten_tangents,
-    plan_set_key_tangents, plan_set_key_types, plan_set_tangent_weighted, plan_unify_tangents,
+    CurveSculptMode, EulerFilterOptions, PlayheadFollowMode, TimeWarpConvertPolicy,
+    plan_align_quat_hemispheres, plan_break_tangents, plan_enable_clip_time_warp_curve,
+    plan_euler_filter, plan_flatten_tangents, plan_set_key_tangents, plan_set_key_types,
+    plan_set_tangent_weighted, plan_unify_tangents,
 };
 use dopesheet::model::{ChannelGroup, DiscreteKind, KeyframeType, PayloadMetaKey, TrackKind};
 use dopesheet::studio::{
-    BreadcrumbBarModel, CompoundCommitPlan, CompoundEditSession, ContextActionPlan, DropZone,
-    FieldValue, FilterChipState, FocusArbitration, FocusState, HistoryPanelModel, InspectorModel,
-    MenuEntry, OutlinerController, OutlinerFlag, SelectionInspection, StudioContextAction,
-    StudioRegion, ToolbarState, format_drag_feedback,
+    BreadcrumbBarModel, ContextExecutionPlan, DropZone, FieldValue, FilterChipState,
+    FocusArbitration, FocusState, HistoryPanelModel, InspectorModel, MenuEntry, OutlinerController,
+    OutlinerFlag, SelectionInspection, StudioContextAction, StudioRegion, ToolbarState,
+    format_drag_feedback,
 };
 use dopesheet::time::{Tick, TickRange};
 use dopesheet::transaction::{EditDelta, EditOp};
@@ -41,7 +40,7 @@ use dopesheet::view::{
     CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, TrackFilter, TrackKindFilter,
     ViewMode,
 };
-use dopesheet::{CoreError, PayloadId, TrackId};
+use dopesheet::{PayloadId, TrackId};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -314,6 +313,7 @@ impl WasmStudio {
         self.mutate(|studio| {
             let track = track_id(track_index, track_gen)?;
             let clip = clip_id(clip_index, clip_gen)?;
+            let _ = studio.workspace.cancel_compound_edit();
             studio
                 .workspace
                 .drill_into_clip(track, clip)
@@ -325,6 +325,7 @@ impl WasmStudio {
 
     pub fn pop_subsequence(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            let _ = studio.workspace.cancel_compound_edit();
             let popped = studio.workspace.pop_subsequence().map_err(js_error)?;
             if popped.is_some() {
                 studio.on_sequence_switched();
@@ -338,6 +339,7 @@ impl WasmStudio {
     pub fn pop_to_depth(&mut self, depth: f64) -> Result<usize, JsValue> {
         self.mutate(|studio| {
             let depth = checked_usize(depth)?;
+            let _ = studio.workspace.cancel_compound_edit();
             let popped = studio.workspace.pop_to_depth(depth).map_err(js_error)?;
             if popped > 0 {
                 studio.on_sequence_switched();
@@ -438,12 +440,18 @@ impl WasmStudio {
 
     pub fn commit_rename(&mut self, stamp_token: &str, name: &str) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            if let Err(err) = validate_doc_stamp_token(stamp_token, studio.workspace.doc()) {
+                studio.inline_rename.cancel();
+                return Err(err);
+            }
             studio.inline_rename.set_buffer(name);
-            let delta = studio
-                .inline_rename
-                .commit(studio.workspace.doc())
-                .map_err(js_error)?;
+            let delta = match studio.inline_rename.commit(studio.workspace.doc()) {
+                Ok(delta) => delta,
+                Err(err) => {
+                    studio.inline_rename.cancel();
+                    return Err(js_error(err));
+                }
+            };
             if let Some(delta) = delta {
                 Ok(studio
                     .workspace
@@ -468,8 +476,14 @@ impl WasmStudio {
         })
     }
 
-    pub fn toggle_ruler_pinned(&mut self, index: f64, generation: f64) -> Result<bool, JsValue> {
+    pub fn toggle_ruler_pinned(
+        &mut self,
+        stamp_token: &str,
+        index: f64,
+        generation: f64,
+    ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let track = track_id(index, generation)?;
             let delta = OutlinerController::plan_toggle_ruler_pinned(studio.workspace.doc(), track)
                 .map_err(js_error)?;
@@ -545,7 +559,7 @@ impl WasmStudio {
         zone: f64,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let target = track_id(target_index, target_gen)?;
             let zone = match checked_u8(zone)? {
                 0 => DropZone::Above,
@@ -587,13 +601,18 @@ impl WasmStudio {
         let discrete = primary_track.and_then(|t| InspectorModel::inspect_discrete_track(doc, t));
         let quat = primary_track.and_then(|t| InspectorModel::inspect_quat_track(doc, t));
         let stamp_token = format_stamp_token(self.workspace.stamp());
+        let selection_token = format_selection_token(selection);
         let timebase = doc.timebase();
         let ruler_mode = session.viewport.ruler_mode;
 
         let mut w = JsonWriter::with_capacity(1024);
         w.begin_object();
         w.field_str("stamp_token", &stamp_token);
-        w.field_bool("compound_edit_active", self.compound_edit.is_some());
+        w.field_str("selection_token", &selection_token);
+        w.field_bool(
+            "compound_edit_active",
+            self.workspace.active_compound_edit(),
+        );
 
         // Drag feedback capsule text (formatted via canonical `dopesheet::studio::format_drag_feedback`)
         w.key("drag_feedback_hud");
@@ -722,6 +741,9 @@ impl WasmStudio {
                 if let Some(&mid) = selection.markers.first()
                     && let Some(marker) = doc.marker(mid)
                 {
+                    let mraw = mid.raw();
+                    w.field_u32("primary_marker_index", mraw.index);
+                    w.field_u32("primary_marker_gen", mraw.generation);
                     w.field_str("label", &marker.label);
                 }
             }
@@ -757,6 +779,7 @@ impl WasmStudio {
             w.field_u32("group_gen", graw.generation);
             w.field_str("kind_label", cmp.kind_label);
             w.field_i64_str("tick", cmp.tick.0);
+            w.field_bool("uses_fallback_tick", selection.primary_key().is_none());
             w.field_bool("is_color_rgba", cmp.is_color_rgba);
             w.field_bool("is_euler", cmp.is_euler);
             w.key("authored_values");
@@ -827,6 +850,10 @@ impl WasmStudio {
             w.field_u32("track_index", raw.index);
             w.field_u32("track_gen", raw.generation);
             w.field_usize("discontinuity_count", q.discontinuity_count);
+            w.field_bool(
+                "has_cubic_hermite_opposite_hemisphere",
+                q.has_cubic_hermite_opposite_hemisphere,
+            );
             w.end_object();
         } else {
             w.null();
@@ -846,7 +873,7 @@ impl WasmStudio {
         dirty_mask: f64,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let group_id = channel_group_id(group_index, group_gen)?;
             let mask = checked_u8(dirty_mask)?;
             let fallback_tick = studio
@@ -877,7 +904,8 @@ impl WasmStudio {
         })
     }
 
-    /// Begins a live-preview compound edit session (RGBA picker / XYZ scrubber: Begin -> Live -> 1 Undo!).
+    /// Begins a host-managed live-preview compound edit session (RGBA picker / XYZ scrubber:
+    /// Begin -> Live -> 1 Undo!).
     pub fn begin_compound_edit(
         &mut self,
         stamp_token: &str,
@@ -885,12 +913,8 @@ impl WasmStudio {
         group_gen: f64,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let group_id = channel_group_id(group_index, group_gen)?;
-            if let Some(prev) = studio.compound_edit.take() {
-                let _ = prev.cancel(studio.workspace.doc_mut());
-            }
-            let owner = studio.workspace.active_pane();
             let fallback_tick = studio
                 .workspace
                 .session()
@@ -904,9 +928,10 @@ impl WasmStudio {
             )
             .filter(|s| s.group_id == group_id)
             .ok_or_else(|| js_error("compound group not active"))?;
-            let session = CompoundEditSession::begin(studio.workspace.doc_mut(), owner, &snap)
+            studio
+                .workspace
+                .begin_compound_edit(&snap)
                 .map_err(js_error)?;
-            studio.compound_edit = Some(session);
             Ok(true)
         })
     }
@@ -918,60 +943,41 @@ impl WasmStudio {
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
             let mask = checked_u8(dirty_mask)?;
-            let Some(session) = studio.compound_edit.as_mut() else {
+            if !studio.workspace.active_compound_edit() {
                 return Ok(false);
-            };
-            session
-                .update(studio.workspace.doc_mut(), values, mask)
+            }
+            studio
+                .workspace
+                .update_compound_edit(values, mask)
                 .map_err(js_error)
         })
     }
 
     pub fn commit_compound_edit(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            let Some(mut session) = studio.compound_edit.take() else {
+            if !studio.workspace.active_compound_edit() {
                 return Ok(false);
-            };
-            let plan = match session.prepare_commit(studio.workspace.doc()) {
-                Ok(plan) => plan,
-                Err(err) => {
-                    let _ = session.cancel(studio.workspace.doc_mut());
-                    return Err(js_error(err));
-                }
-            };
-            match plan {
-                None => {
-                    let _ = session.cancel(studio.workspace.doc_mut());
-                    Ok(false)
-                }
-                Some(CompoundCommitPlan::Prepared(prepared)) => Ok(studio
-                    .workspace
-                    .apply_prepared(prepared, "Edit compound channel")
-                    .map_err(js_error)?
-                    .is_some()),
-                Some(CompoundCommitPlan::Delta(delta)) => {
-                    let _ = session.cancel(studio.workspace.doc_mut());
-                    Ok(studio
-                        .workspace
-                        .apply_edit(&delta, "Edit compound channel")
-                        .map_err(js_error)?
-                        .is_some())
-                }
             }
+            Ok(studio
+                .workspace
+                .commit_compound_edit("Edit compound channel")
+                .map_err(js_error)?
+                .is_some())
         })
     }
 
     pub fn cancel_compound_edit(&mut self) -> Result<bool, JsValue> {
-        self.mutate(|studio| {
-            let Some(session) = studio.compound_edit.take() else {
-                return Ok(false);
-            };
-            session.cancel(studio.workspace.doc_mut()).map_err(js_error)
-        })
+        self.mutate(|studio| studio.workspace.cancel_compound_edit().map_err(js_error))
     }
 
-    pub fn align_quat_hemispheres(&mut self, index: f64, generation: f64) -> Result<bool, JsValue> {
+    pub fn align_quat_hemispheres(
+        &mut self,
+        stamp_token: &str,
+        index: f64,
+        generation: f64,
+    ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let track = track_id(index, generation)?;
             let delta =
                 plan_align_quat_hemispheres(studio.workspace.doc(), track).map_err(js_error)?;
@@ -986,27 +992,40 @@ impl WasmStudio {
         })
     }
 
-    pub fn euler_filter(&mut self, coupled: bool) -> Result<bool, JsValue> {
+    pub fn euler_filter(
+        &mut self,
+        stamp_token: &str,
+        group_index: Option<f64>,
+        group_gen: Option<f64>,
+        coupled: bool,
+    ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let doc = studio.workspace.doc();
-            let sel = &studio.workspace.session().selection;
-            let primary = sel
-                .primary_key()
-                .map(|(t, _)| t)
-                .or_else(|| sel.primary_track());
-            let euler = primary
-                .and_then(|t| find_euler_group(doc, t))
-                .or_else(|| {
-                    doc.channel_groups().find_map(|(_, g)| match *g {
-                        ChannelGroup::Euler {
+            let euler = match (group_index, group_gen) {
+                (Some(gi), Some(gg)) => {
+                    let gid = channel_group_id(gi, gg)?;
+                    match doc.channel_group(gid) {
+                        Some(&ChannelGroup::Euler {
                             tracks,
                             order,
                             unit,
-                        } => Some((tracks, order, unit)),
-                        _ => None,
-                    })
-                })
-                .ok_or_else(|| js_error("no Euler channel group found"))?;
+                        }) => (tracks, order, unit),
+                        _ => return Err(js_error("channel group is not an Euler group")),
+                    }
+                }
+                (None, None) => {
+                    let sel = &studio.workspace.session().selection;
+                    let primary = sel
+                        .primary_key()
+                        .map(|(t, _)| t)
+                        .or_else(|| sel.primary_track());
+                    primary
+                        .and_then(|t| find_euler_group(doc, t))
+                        .ok_or_else(|| js_error("selected track is not an Euler channel group"))?
+                }
+                _ => return Err(js_error("expected both group_index and group_gen")),
+            };
             let delta = plan_euler_filter(
                 doc,
                 euler.0,
@@ -1028,8 +1047,9 @@ impl WasmStudio {
         })
     }
 
-    pub fn set_key_type(&mut self, key_type: f64) -> Result<bool, JsValue> {
+    pub fn set_key_type(&mut self, stamp_token: &str, key_type: f64) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let kt = KeyframeType::from_u8(checked_u8(key_type)?)
                 .ok_or_else(|| js_error("invalid keyframe type"))?;
             let keys = studio.workspace.session().selection.keys.clone();
@@ -1055,8 +1075,15 @@ impl WasmStudio {
     /// - `3`: `SetTangentWeighted` (`arg0 != 0` = weighted, `arg1 != 0` = mirrored)
     /// - `4`: `SetTangentMode` (`arg0`: `0..=4` = AutoClamped/Auto/Vector/Aligned/Free)
     /// - `5`: `SetInterpolation` (`arg0`: `0` = Constant, `1` = Linear, `2` = `CubicBezier`)
-    pub fn tangent_op(&mut self, op_code: f64, arg0: f64, arg1: f64) -> Result<bool, JsValue> {
+    pub fn tangent_op(
+        &mut self,
+        stamp_token: &str,
+        op_code: f64,
+        arg0: f64,
+        arg1: f64,
+    ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let keys = studio.workspace.session().selection.keys.clone();
             if keys.is_empty() {
                 return Ok(false);
@@ -1123,10 +1150,12 @@ impl WasmStudio {
 
     pub fn enable_clip_warp_curve(
         &mut self,
+        stamp_token: &str,
         clip_index: f64,
         clip_gen: f64,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let cid = clip_id(clip_index, clip_gen)?;
             let delta = plan_enable_clip_time_warp_curve(
                 studio.workspace.doc(),
@@ -1138,14 +1167,20 @@ impl WasmStudio {
         })
     }
 
-    /// Updates discrete payload IDs on all currently selected discrete keys (encoded as decimal string).
+    /// Updates discrete payload IDs on selected discrete keys bound to `(track_index, track_gen)`
+    /// and the rendered `selection_token` (encoded as decimal string).
     pub fn set_discrete_payload(
         &mut self,
         stamp_token: &str,
+        selection_token: &str,
+        track_index: f64,
+        track_gen: f64,
         payload_str: &str,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
+            validate_selection_token(selection_token, &studio.workspace.session().selection)?;
+            let target_track = track_id(track_index, track_gen)?;
             let payload = PayloadId(
                 payload_str
                     .trim()
@@ -1154,9 +1189,13 @@ impl WasmStudio {
             );
             let doc = studio.workspace.doc();
             let keys = studio.workspace.session().selection.keys.clone();
+            let mut matched_target = false;
             let mut ops = Vec::new();
             let mut dirty = Vec::new();
             for (tid, kid) in keys {
+                if tid != target_track {
+                    continue;
+                }
                 let Some(entry) = doc.track(tid) else {
                     continue;
                 };
@@ -1167,6 +1206,7 @@ impl WasmStudio {
                 let Some(idx) = disc.dense_index(kid) else {
                     continue;
                 };
+                matched_target = true;
                 if disc.payloads()[idx] == payload {
                     continue;
                 }
@@ -1181,6 +1221,11 @@ impl WasmStudio {
                     dirty.push(tid);
                 }
             }
+            if !matched_target {
+                return Err(js_error(
+                    "discrete target no longer matches active selection",
+                ));
+            }
             if ops.is_empty() {
                 return Ok(false);
             }
@@ -1191,15 +1236,24 @@ impl WasmStudio {
     }
 
     /// Updates duration (decimal ticks string, or empty to leave unchanged) and color token on
-    /// selected markers.
+    /// selected markers bound to `(marker_index, marker_gen)` and the rendered `selection_token`.
     pub fn set_marker_properties(
         &mut self,
         stamp_token: &str,
+        selection_token: &str,
+        marker_index: f64,
+        marker_gen: f64,
         duration_ticks_str: &str,
         color_token: f64,
     ) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
+            validate_selection_token(selection_token, &studio.workspace.session().selection)?;
+            let target_marker = marker_id(marker_index, marker_gen)?;
+            let markers = studio.workspace.session().selection.markers.clone();
+            if !markers.contains(&target_marker) {
+                return Err(js_error("marker target no longer matches active selection"));
+            }
             let new_dur = if duration_ticks_str.trim().is_empty() {
                 None
             } else {
@@ -1218,7 +1272,6 @@ impl WasmStudio {
                 None
             };
             let doc = studio.workspace.doc();
-            let markers = studio.workspace.session().selection.markers.clone();
             let mut ops = Vec::new();
             let mut dirty = Vec::new();
             for mid in markers {
@@ -1350,73 +1403,58 @@ impl WasmStudio {
         _arg: f64,
     ) -> Result<String, JsValue> {
         self.mutate(|studio| {
-            validate_stamp_token(stamp_token, studio.workspace.stamp())?;
+            validate_doc_stamp_token(stamp_token, studio.workspace.doc())?;
             let idx = checked_usize(action_id)?;
             let action = *studio
                 .context_menu_actions
                 .get(idx)
                 .ok_or_else(|| js_error("unknown context menu action_id"))?;
-            let caps = studio.workspace.edit_capabilities();
-            let target_track = studio.context_menu.locked().and_then(|l| l.track);
+            let clipboard = studio.workspace.clipboard().cloned();
+            let plan = {
+                let menu = &studio.context_menu;
+                studio
+                    .workspace
+                    .with_session_and_doc(|session, doc| {
+                        menu.execute_action(doc, session, clipboard.as_ref(), action)
+                    })
+                    .map_err(js_error)?
+            };
 
             let mut w = JsonWriter::with_capacity(128);
             w.begin_object();
-            match action {
-                StudioContextAction::CaptureGhostCurves => {
-                    let tracks = collect_ghost_capture_tracks_with_fallback(studio, target_track);
-                    if !tracks.is_empty() {
-                        let (host, pane) = studio.workspace.parts_mut();
-                        host.capture_ghost_curves(pane, &tracks).map_err(js_error)?;
-                    }
+            match plan {
+                ContextExecutionPlan::NoChange => {
+                    w.field_str("kind", "no_change");
+                }
+                ContextExecutionPlan::SessionOnly => {
+                    let _ = studio.workspace.with_session_and_doc(
+                        dopesheet::interaction::TimelineSession::reconcile_viewport,
+                    );
                     w.field_str("kind", "session");
                 }
-                StudioContextAction::ToggleGhostCurves => {
-                    let (host, pane) = studio.workspace.parts_mut();
-                    host.toggle_ghost_curves(pane).map_err(js_error)?;
-                    w.field_str("kind", "session");
+                ContextExecutionPlan::Copied(clip) => {
+                    studio.workspace.set_clipboard(Some(clip));
+                    w.field_str("kind", "copied");
                 }
-                StudioContextAction::ClearGhostCurves => {
-                    let (host, pane) = studio.workspace.parts_mut();
-                    host.clear_ghost_curves(pane).map_err(js_error)?;
-                    w.field_str("kind", "session");
-                }
-                StudioContextAction::RestoreGhostCurve(track) => {
-                    if !caps.contains(Caps::KEY_EDIT) {
-                        return Err(js_error(CoreError::EditRejected("missing edit capability")));
-                    }
-                    let (host, pane) = studio.workspace.parts_mut();
-                    let restored = host
-                        .restore_ghost_curve(pane, track)
+                ContextExecutionPlan::Edit { delta, label } => {
+                    let _ = studio.workspace.cancel_compound_edit();
+                    let applied = studio
+                        .workspace
+                        .apply_edit(&delta, label)
                         .map_err(js_error)?
                         .is_some();
-                    w.field_str("kind", if restored { "edit" } else { "no_change" });
+                    w.field_str("kind", if applied { "edit" } else { "no_change" });
+                    w.field_str("label", label);
                 }
-                StudioContextAction::TogglePinCurve(track) => {
-                    let (host, pane) = studio.workspace.parts_mut();
-                    host.toggle_pin_curve(pane, track).map_err(js_error)?;
-                    w.field_str("kind", "session");
-                }
-                StudioContextAction::SetCurveIsolation(mode) => {
-                    let (host, pane) = studio.workspace.parts_mut();
-                    host.set_curve_isolation(pane, mode).map_err(js_error)?;
-                    w.field_str("kind", "session");
-                }
-                StudioContextAction::RenameTrack(track) => {
-                    if !caps.contains(Caps::TRACK_PROPERTIES) {
-                        return Err(js_error(CoreError::EditRejected("missing edit capability")));
-                    }
-                    studio
-                        .workspace
-                        .doc()
-                        .ensure_track_editable(track)
-                        .map_err(js_error)?;
+                ContextExecutionPlan::BeginRename(track) => {
                     studio.inline_rename.begin(studio.workspace.doc(), track);
                     let raw = track.raw();
                     w.field_str("kind", "begin_rename");
                     w.field_u32("track_index", raw.index);
                     w.field_u32("track_gen", raw.generation);
                 }
-                StudioContextAction::DrillIntoSubSequence(cid) => {
+                ContextExecutionPlan::DrillIntoClip(cid) => {
+                    let _ = studio.workspace.cancel_compound_edit();
                     let track = studio
                         .workspace
                         .doc()
@@ -1428,70 +1466,6 @@ impl WasmStudio {
                         .map_err(js_error)?;
                     studio.on_sequence_switched();
                     w.field_str("kind", "drill_into_clip");
-                }
-                #[cfg(feature = "nle")]
-                StudioContextAction::RippleDeleteSelection => {
-                    let outcome = studio
-                        .workspace
-                        .execute_command(TimelineCommand::RippleDeleteSelection)
-                        .map_err(js_error)?;
-                    w.field_str(
-                        "kind",
-                        if outcome.input.committed.is_some() {
-                            "edit"
-                        } else {
-                            "no_change"
-                        },
-                    );
-                }
-                #[cfg(feature = "nle")]
-                StudioContextAction::InsertGapAtPlayhead => {
-                    let outcome = studio
-                        .workspace
-                        .execute_command(TimelineCommand::InsertGapAtPlayhead)
-                        .map_err(js_error)?;
-                    w.field_str(
-                        "kind",
-                        if outcome.input.committed.is_some() {
-                            "edit"
-                        } else {
-                            "no_change"
-                        },
-                    );
-                }
-                #[cfg(not(feature = "nle"))]
-                StudioContextAction::RippleDeleteSelection
-                | StudioContextAction::InsertGapAtPlayhead => {
-                    w.field_str("kind", "no_change");
-                }
-                other => {
-                    let plan = studio
-                        .context_menu
-                        .plan_action(studio.workspace.doc(), studio.workspace.clipboard(), other)
-                        .map_err(js_error)?;
-                    match plan {
-                        ContextActionPlan::NoChange => {
-                            w.field_str("kind", "no_change");
-                        }
-                        ContextActionPlan::Copied(clip) => {
-                            studio.workspace.set_clipboard(Some(clip));
-                            w.field_str("kind", "copied");
-                        }
-                        ContextActionPlan::Edit { delta, label } => {
-                            if !caps.allows_delta(studio.workspace.doc(), &delta) {
-                                return Err(js_error(CoreError::EditRejected(
-                                    "missing edit capability",
-                                )));
-                            }
-                            let applied = studio
-                                .workspace
-                                .apply_edit(&delta, label)
-                                .map_err(js_error)?
-                                .is_some();
-                            w.field_str("kind", if applied { "edit" } else { "no_change" });
-                            w.field_str("label", label);
-                        }
-                    }
                 }
             }
             w.end_object();
@@ -1689,7 +1663,8 @@ fn find_euler_group(
     dopesheet::curve::EulerOrder,
     dopesheet::curve::AngleUnit,
 )> {
-    doc.channel_groups_for_track(track)
+    let direct = doc
+        .channel_groups_for_track(track)
         .find_map(|(_, g)| match *g {
             ChannelGroup::Euler {
                 tracks,
@@ -1697,7 +1672,32 @@ fn find_euler_group(
                 unit,
             } => Some((tracks, order, unit)),
             _ => None,
-        })
+        });
+    if direct.is_some() {
+        return direct;
+    }
+    if doc
+        .track(track)
+        .is_some_and(|e| matches!(e.kind(), TrackKind::Group))
+        && let Some(children) = doc.children_of(track)
+    {
+        for &child in children {
+            if let Some(found) = doc
+                .channel_groups_for_track(child)
+                .find_map(|(_, g)| match *g {
+                    ChannelGroup::Euler {
+                        tracks,
+                        order,
+                        unit,
+                    } => Some((tracks, order, unit)),
+                    _ => None,
+                })
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn write_menu_entries(

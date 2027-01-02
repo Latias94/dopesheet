@@ -134,6 +134,7 @@ let lastPlayheadRev;
 let lastOverlayRev;
 let lastInteractionRev;
 let lastSelectionRev;
+let lastSeekRev;
 let rafId = null;
 let delayTimerId = null;
 let lastFrame = 0;
@@ -145,6 +146,13 @@ let ticksPerSecond = 705_600_000;
 let activeDrawerTab = "inspector";
 let lastPanelsSignature = "";
 let contextMenuStamp = null;
+let lastOutlinerStampToken = "";
+let lastInspectorStampToken = "";
+let inspectorUsesFallbackTick = false;
+let inspectorRenderedTick = null;
+
+const REGION_NAMES = ["toolbar", "breadcrumb", "outliner", "canvas", "inspector"];
+let activeStudioRegion = "canvas";
 
 // Outliner filter chip & inline rename & M/S/L drag-paint state (P2-14 unified pointer owner)
 let chipKindMask = 0;
@@ -155,7 +163,7 @@ let suppressOutlinerClick = false;
 let renameState = null; // { trackIdx, trackGen, stampToken }
 
 // Active live compound RGBA edit session & sculpt session
-let activeCompoundDrag = null; // { groupIdx, groupGen, values }
+let activeCompoundDrag = null; // { groupIdx, groupGen, values, pointerId, target }
 let sculptActive = false;
 
 // Active range bar drag pointers
@@ -286,8 +294,7 @@ function resolveMarkerColor(token) {
     return "#" + (token & 0xffffff).toString(16).padStart(6, "0");
   }
   const arr = palette.marker_palette ?? palette.curve_colors;
-  if (token <= 64) return arr[(token - 1) % arr.length];
-  return "#" + (token & 0xffffff).toString(16).padStart(6, "0");
+  return arr[(token - 1) % arr.length];
 }
 
 function resolveKeyframeTypeColor(keyType, fallback) {
@@ -1001,18 +1008,26 @@ function drawGraph(top) {
   drawValueGrid(ticks);
   context.lineJoin = "round";
   context.lineCap = "round";
-  for (let i = 0; i < strips.length; i += strips.stride) {
-    const trackIdx = strips.data[i];
-    const dim = isTrackDimmed(trackIdx) ? 0.35 : 1;
-    context.strokeStyle = trackColor(trackIdx);
-    context.beginPath();
-    tracePoints(points, strips.data[i + 2], strips.data[i + 3]);
-    context.globalAlpha = 0.13 * dim;
-    context.lineWidth = 4;
-    context.stroke();
-    context.globalAlpha = 0.9 * dim;
-    context.lineWidth = 1.15;
-    context.stroke();
+  for (let c = 0, r = 0; r < ranges.length; c++, r += ranges.stride) {
+    const cf = c < cflags.length ? cflags.data[c] : 0;
+    const pinned = (cf & 1) !== 0;
+    const stripStart = ranges.data[r + 6];
+    const stripEnd = stripStart + ranges.data[r + 7];
+    for (let s = stripStart; s < stripEnd; s++) {
+      const i = s * strips.stride;
+      const trackIdx = strips.data[i];
+      const dimmed = isTrackDimmed(trackIdx) || (cf & (2 | 4 | 8)) !== 0;
+      const dim = dimmed ? 0.25 : 1;
+      context.strokeStyle = trackColor(trackIdx);
+      context.beginPath();
+      tracePoints(points, strips.data[i + 2], strips.data[i + 3]);
+      context.globalAlpha = 0.13 * dim;
+      context.lineWidth = pinned ? 4.8 : 4;
+      context.stroke();
+      context.globalAlpha = (pinned ? 1 : 0.9) * dim;
+      context.lineWidth = pinned ? 1.8 : 1.15;
+      context.stroke();
+    }
   }
   const spans = buffers.m4_spans;
   for (let c = 0, r = 0; r < ranges.length; c++, r += ranges.stride) {
@@ -1818,9 +1833,14 @@ function renderSnapshot() {
     if (staticChanged || fresh) updateRangeBars();
     lastInteractionRev = interaction;
     lastSelectionRev = selection;
+    const seekRev = studio.playhead_seek_revision();
+    const pausedJustNow = playing && !stats.is_playing;
+    const seekChanged = lastSeekRev !== undefined && seekRev !== lastSeekRev;
+    const fallbackNeedsRefresh = inspectorUsesFallbackTick && (seekChanged || pausedJustNow);
+    lastSeekRev = seekRev;
     updateToolbar(stats, fresh || dirty);
     const panelsSig = `${instance}:${content}:${selection}:${stats.can_undo}:${stats.can_redo}`;
-    if (fresh || panelsSig !== lastPanelsSignature) {
+    if (fresh || panelsSig !== lastPanelsSignature || fallbackNeedsRefresh) {
       lastPanelsSignature = panelsSig;
       syncStudioPanels();
     }
@@ -1988,15 +2008,21 @@ function updateTracks(count) {
 }
 
 function startInlineRename(trackIdx, trackGen) {
-  const outliner = JSON.parse(studio.outliner_json());
-  if (!perform(() => studio.begin_rename(trackIdx, trackGen))) return;
-  const fresh = JSON.parse(studio.outliner_json());
-  if (!fresh.rename.active) return;
-  renameState = { trackIdx, trackGen, stampToken: fresh.stamp_token || outliner.stamp_token };
   const row = [...tracks.children].find(
     (el) => !el.hidden && Number(el.dataset.track) === trackIdx && Number(el.dataset.generation) === trackGen,
   );
-  if (!row) return;
+  if (!row) {
+    studio?.cancel_rename();
+    return;
+  }
+  const outliner = JSON.parse(studio.outliner_json());
+  let started = false;
+  if (!perform(() => { started = studio.begin_rename(trackIdx, trackGen) === true; }) || !started) {
+    return;
+  }
+  const fresh = JSON.parse(studio.outliner_json());
+  if (!fresh.rename.active) return;
+  renameState = { trackIdx, trackGen, stampToken: fresh.stamp_token || outliner.stamp_token };
   const nameEl = row.children[3];
   nameEl.textContent = "";
   const input = document.createElement("input");
@@ -2077,7 +2103,56 @@ function updateToolbar(stats, refresh) {
   m4.textContent = `${integers.format(buffers.m4_points.length / buffers.m4_points.stride)} M4 pts`;
 }
 
+function cancelActiveCompoundDrag() {
+  if (!activeCompoundDrag) return;
+  const drag = activeCompoundDrag;
+  activeCompoundDrag = null;
+  if (drag.target && drag.pointerId !== null && drag.target.hasPointerCapture?.(drag.pointerId)) {
+    try { drag.target.releasePointerCapture(drag.pointerId); } catch { /* ignore */ }
+  }
+  try {
+    mutate(() => studio.cancel_compound_edit());
+  } catch (error) {
+    status(error);
+  }
+  lastPanelsSignature = "";
+  requestRender();
+}
+
+function endFlagPaint(cancel, immediateClickClear = false) {
+  if (!outlinerPaint) return;
+  const pid = outlinerPaint.pointerId;
+  outlinerPaint = null;
+  if (tracks.hasPointerCapture(pid)) {
+    try { tracks.releasePointerCapture(pid); } catch { /* ignore */ }
+  }
+  perform(() => cancel ? studio.cancel_flag_paint() : studio.finish_flag_paint());
+  if (immediateClickClear) {
+    suppressOutlinerClick = false;
+  } else {
+    setTimeout(() => { suppressOutlinerClick = false; }, 0);
+  }
+}
+
+function cancelTransientPanelDrags() {
+  cancelActiveCompoundDrag();
+  endFlagPaint(true, true);
+}
+
+function makeInspRow(labelText, valueText) {
+  const row = document.createElement("div");
+  row.className = "insp-row";
+  const lbl = document.createElement("label");
+  lbl.textContent = labelText;
+  const val = document.createElement("span");
+  val.className = "insp-val";
+  val.textContent = valueText;
+  row.append(lbl, val);
+  return row;
+}
+
 function syncStudioPanels() {
+  lastOutlinerStampToken = JSON.parse(studio.outliner_json()).stamp_token;
   renderBreadcrumb();
   renderInspector();
   renderHistory();
@@ -2100,10 +2175,13 @@ function renderBreadcrumb() {
     if (i === bc.items.length - 1) {
       btn.setAttribute("aria-current", "page");
     } else {
-      btn.addEventListener("click", () => perform(() => {
-        studio.pop_to_depth(item.depth);
-        fullResyncRequired = true;
-      }));
+      btn.addEventListener("click", () => {
+        cancelTransientPanelDrags();
+        perform(() => {
+          studio.pop_to_depth(item.depth);
+          fullResyncRequired = true;
+        });
+      });
     }
     li.append(btn);
     list.append(li);
@@ -2124,6 +2202,9 @@ function renderInspector() {
   const container = element("inspector-body");
   if (activeCompoundDrag) return; // Don't rebuild DOM sliders mid-drag!
   const data = JSON.parse(studio.inspector_json());
+  lastInspectorStampToken = data.stamp_token;
+  inspectorUsesFallbackTick = Boolean(data.compound?.uses_fallback_tick);
+  inspectorRenderedTick = studio.playhead_tick();
   container.textContent = "";
 
   // 1. Compound Channel Group card (RGBA Color Picker / Vec3 / Euler)
@@ -2148,22 +2229,45 @@ function renderInspector() {
       const picker = document.createElement("input");
       picker.type = "color";
       picker.value = rgbFloatToHex(vals[0], vals[1], vals[2]);
-      picker.addEventListener("input", () => {
-        const [r, g, b] = hexToRgbFloats(picker.value);
-        vals[0] = r; vals[1] = g; vals[2] = b;
-        if (!activeCompoundDrag) {
-          perform(() => studio.begin_compound_edit(data.stamp_token, cmp.group_index, cmp.group_gen));
-          activeCompoundDrag = { groupIdx: cmp.group_index, groupGen: cmp.group_gen, values: vals };
-        }
-        perform(() => studio.update_compound_edit(new Float64Array(vals), 0b0111));
-      });
-      picker.addEventListener("change", () => {
-        activeCompoundDrag = null;
-        perform(() => studio.commit_compound_edit());
-      });
       const hexLabel = document.createElement("span");
       hexLabel.className = "insp-val";
       hexLabel.textContent = picker.value.toUpperCase();
+      picker.addEventListener("input", () => {
+        if (!activeCompoundDrag && inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
+          renderInspector();
+          return;
+        }
+        const [r, g, b] = hexToRgbFloats(picker.value);
+        vals[0] = r; vals[1] = g; vals[2] = b;
+        hexLabel.textContent = picker.value.toUpperCase();
+        if (!activeCompoundDrag) {
+          let began = false;
+          if (perform(() => {
+            began = studio.begin_compound_edit(data.stamp_token, cmp.group_index, cmp.group_gen) === true;
+          }) && began) {
+            activeCompoundDrag = {
+              groupIdx: cmp.group_index, groupGen: cmp.group_gen, values: vals, pointerId: null, target: picker,
+            };
+          } else {
+            return;
+          }
+        }
+        if (!perform(() => studio.update_compound_edit(new Float64Array(vals), 0b0111))) {
+          cancelActiveCompoundDrag();
+        }
+      });
+      picker.addEventListener("change", () => {
+        if (activeCompoundDrag) {
+          activeCompoundDrag = null;
+          perform(() => studio.commit_compound_edit());
+        } else {
+          const [r, g, b] = hexToRgbFloats(picker.value);
+          vals[0] = r; vals[1] = g; vals[2] = b;
+          perform(() => studio.apply_inspector_compound(
+            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), 0b0111,
+          ));
+        }
+      });
       swatchRow.append(picker, hexLabel);
       card.append(swatchRow);
     }
@@ -2183,28 +2287,75 @@ function renderInspector() {
       const out = document.createElement("output");
       out.textContent = vals[i].toFixed(2);
       const maskBit = 1 << i;
-      slider.addEventListener("pointerdown", () => {
-        if (!activeCompoundDrag) {
-          const fresh = JSON.parse(studio.inspector_json());
-          if (perform(() => studio.begin_compound_edit(fresh.stamp_token, cmp.group_index, cmp.group_gen))) {
-            activeCompoundDrag = { groupIdx: cmp.group_index, groupGen: cmp.group_gen, values: vals };
-          }
+      let lastAppliedValue = vals[i];
+      slider.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || activeCompoundDrag) return;
+        if (inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
+          renderInspector();
+          return;
+        }
+        let began = false;
+        if (perform(() => {
+          began = studio.begin_compound_edit(data.stamp_token, cmp.group_index, cmp.group_gen) === true;
+        }) && began) {
+          activeCompoundDrag = {
+            groupIdx: cmp.group_index,
+            groupGen: cmp.group_gen,
+            values: vals,
+            pointerId: ev.pointerId,
+            target: slider,
+          };
+          try { slider.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
         }
       });
       slider.addEventListener("input", () => {
-        vals[i] = Number(slider.value);
-        out.textContent = vals[i].toFixed(2);
+        const nextVal = Number(slider.value);
+        vals[i] = nextVal;
+        out.textContent = nextVal.toFixed(2);
         if (activeCompoundDrag) {
-          perform(() => studio.update_compound_edit(new Float64Array(vals), maskBit));
+          if (!perform(() => studio.update_compound_edit(new Float64Array(vals), maskBit))) {
+            cancelActiveCompoundDrag();
+          }
+        } else if (nextVal !== lastAppliedValue) {
+          lastAppliedValue = nextVal;
+          perform(() => studio.apply_inspector_compound(
+            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
+          ));
         }
       });
-      const finish = () => {
-        if (!activeCompoundDrag) return;
+      const finishPointerDrag = (ev) => {
+        if (!activeCompoundDrag || activeCompoundDrag.target !== slider) return;
+        const pid = activeCompoundDrag.pointerId;
         activeCompoundDrag = null;
+        if (pid !== null && slider.hasPointerCapture?.(pid)) {
+          try { slider.releasePointerCapture(pid); } catch { /* ignore */ }
+        }
+        lastAppliedValue = vals[i];
         perform(() => studio.commit_compound_edit());
+        if (ev) ev.stopPropagation();
       };
-      slider.addEventListener("pointerup", finish);
-      slider.addEventListener("change", finish);
+      slider.addEventListener("pointerup", finishPointerDrag);
+      slider.addEventListener("pointercancel", () => {
+        if (activeCompoundDrag?.target === slider) cancelActiveCompoundDrag();
+      });
+      slider.addEventListener("lostpointercapture", () => {
+        if (activeCompoundDrag?.target === slider) cancelActiveCompoundDrag();
+      });
+      slider.addEventListener("change", () => {
+        if (activeCompoundDrag?.target === slider) {
+          finishPointerDrag();
+          return;
+        }
+        const nextVal = Number(slider.value);
+        if (nextVal !== lastAppliedValue) {
+          vals[i] = nextVal;
+          out.textContent = nextVal.toFixed(2);
+          lastAppliedValue = nextVal;
+          perform(() => studio.apply_inspector_compound(
+            data.stamp_token, cmp.group_index, cmp.group_gen, new Float64Array(vals), maskBit,
+          ));
+        }
+      });
       row.append(lbl, slider, out);
       card.append(row);
     }
@@ -2213,7 +2364,9 @@ function renderInspector() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.textContent = "Run Coupled Euler Filter";
-      btn.addEventListener("click", () => perform(() => studio.euler_filter(true)));
+      btn.addEventListener("click", () => perform(() => studio.euler_filter(
+        data.stamp_token, cmp.group_index, cmp.group_gen, true,
+      )));
       card.append(btn);
     }
     container.append(card);
@@ -2228,16 +2381,10 @@ function renderInspector() {
   selCard.append(sh);
 
   if (sel.kind === "keys") {
-    const infoRow = (k, v) => {
-      const r = document.createElement("div");
-      r.className = "insp-row";
-      r.innerHTML = `<label>${k}</label><span class="insp-val">${v}</span>`;
-      selCard.append(r);
-    };
-    infoRow("Count", `${sel.count} (${sel.editable_count} editable)`);
-    if (sel.tick.state === "uniform") infoRow("Time", sel.tick.formatted);
-    else if (sel.tick.state === "mixed") infoRow("Time", "Mixed");
-    if (sel.value.state === "uniform") infoRow("Value", sel.value.value.toFixed(4));
+    selCard.append(makeInspRow("Count", `${sel.count} (${sel.editable_count} editable)`));
+    if (sel.tick.state === "uniform") selCard.append(makeInspRow("Time", sel.tick.formatted));
+    else if (sel.tick.state === "mixed") selCard.append(makeInspRow("Time", "Mixed"));
+    if (sel.value.state === "uniform") selCard.append(makeInspRow("Value", sel.value.value.toFixed(4)));
 
     // KeyframeType selector
     const ktRow = document.createElement("div");
@@ -2252,7 +2399,7 @@ function renderInspector() {
       ktSel.append(opt);
     }
     if (sel.key_type.state === "uniform") ktSel.value = String(sel.key_type.value);
-    ktSel.addEventListener("change", () => perform(() => studio.set_key_type(Number(ktSel.value))));
+    ktSel.addEventListener("change", () => perform(() => studio.set_key_type(data.stamp_token, Number(ktSel.value))));
     ktRow.append(ktLbl, ktSel);
     selCard.append(ktRow);
 
@@ -2272,7 +2419,7 @@ function renderInspector() {
       if (sel.interpolation.state === "uniform" && sel.interpolation.value <= 2) {
         iSel.value = String(sel.interpolation.value);
       }
-      iSel.addEventListener("change", () => perform(() => studio.tangent_op(5, Number(iSel.value), 0)));
+      iSel.addEventListener("change", () => perform(() => studio.tangent_op(data.stamp_token, 5, Number(iSel.value), 0)));
       iRow.append(iLbl, iSel);
       selCard.append(iRow);
 
@@ -2288,7 +2435,7 @@ function renderInspector() {
         tSel.append(o);
       }
       if (sel.tangent_mode.state === "uniform") tSel.value = String(sel.tangent_mode.value);
-      tSel.addEventListener("change", () => perform(() => studio.tangent_op(4, Number(tSel.value), 0)));
+      tSel.addEventListener("change", () => perform(() => studio.tangent_op(data.stamp_token, 4, Number(tSel.value), 0)));
       tRow.append(tLbl, tSel);
       selCard.append(tRow);
 
@@ -2303,51 +2450,44 @@ function renderInspector() {
       };
       const isWeighted = sel.weighted.state === "uniform" && sel.weighted.value;
       ops.append(
-        mkBtn("Break", () => studio.tangent_op(0, 0, 0)),
-        mkBtn("Unify", () => studio.tangent_op(1, 0, 0)),
-        mkBtn("Flatten", () => studio.tangent_op(2, 0, 0)),
-        mkBtn(isWeighted ? "Unweight" : "Weight", () => studio.tangent_op(3, isWeighted ? 0 : 1, 0)),
+        mkBtn("Break", () => studio.tangent_op(data.stamp_token, 0, 0, 0)),
+        mkBtn("Unify", () => studio.tangent_op(data.stamp_token, 1, 0, 0)),
+        mkBtn("Flatten", () => studio.tangent_op(data.stamp_token, 2, 0, 0)),
+        mkBtn(isWeighted ? "Unweight" : "Weight", () => studio.tangent_op(data.stamp_token, 3, isWeighted ? 0 : 1, 0)),
       );
       selCard.append(ops);
     }
   } else if (sel.kind === "clips") {
-    const addStat = (k, v) => {
-      const r = document.createElement("div");
-      r.className = "insp-row";
-      r.innerHTML = `<label>${k}</label><span class="insp-val">${v}</span>`;
-      selCard.append(r);
-    };
-    addStat("Clips", String(sel.count));
-    if (sel.start.state === "uniform") addStat("Start", sel.start.formatted);
-    if (sel.duration.state === "uniform") addStat("Duration", sel.duration.formatted);
-    if (sel.source_in.state === "uniform") addStat("Source In", sel.source_in.formatted);
+    selCard.append(makeInspRow("Clips", String(sel.count)));
+    if (sel.start.state === "uniform") selCard.append(makeInspRow("Start", sel.start.formatted));
+    if (sel.duration.state === "uniform") selCard.append(makeInspRow("Duration", sel.duration.formatted));
+    if (sel.source_in.state === "uniform") selCard.append(makeInspRow("Source In", sel.source_in.formatted));
     if (sel.primary_clip_index !== undefined && !sel.has_curve_warp) {
       const wb = document.createElement("button");
       wb.type = "button";
       wb.textContent = "Enable TimeWarp Curve";
-      wb.addEventListener("click", () => perform(() => studio.enable_clip_warp_curve(sel.primary_clip_index, sel.primary_clip_gen)));
+      wb.addEventListener("click", () => perform(() => studio.enable_clip_warp_curve(
+        data.stamp_token, sel.primary_clip_index, sel.primary_clip_gen,
+      )));
       selCard.append(wb);
     }
     if (sel.is_subsequence && sel.primary_track_index !== undefined) {
       const db = document.createElement("button");
       db.type = "button";
       db.textContent = "Drill Into Sub-Sequence →";
-      db.addEventListener("click", () => perform(() => {
-        studio.drill_into_clip(sel.primary_track_index, sel.primary_track_gen, sel.primary_clip_index, sel.primary_clip_gen);
-        fullResyncRequired = true;
-      }));
+      db.addEventListener("click", () => {
+        cancelTransientPanelDrags();
+        perform(() => {
+          studio.drill_into_clip(sel.primary_track_index, sel.primary_track_gen, sel.primary_clip_index, sel.primary_clip_gen);
+          fullResyncRequired = true;
+        });
+      });
       selCard.append(db);
     }
   } else if (sel.kind === "markers") {
-    const r = document.createElement("div");
-    r.className = "insp-row";
-    r.innerHTML = `<label>Marker</label><span class="insp-val">${sel.label ?? `${sel.count} selected`}</span>`;
-    selCard.append(r);
+    selCard.append(makeInspRow("Marker", sel.label ?? `${sel.count} selected`));
     if (sel.duration.state === "uniform") {
-      const dRow = document.createElement("div");
-      dRow.className = "insp-row";
-      dRow.innerHTML = `<label>Duration</label><span class="insp-val">${sel.duration.formatted}</span>`;
-      selCard.append(dRow);
+      selCard.append(makeInspRow("Duration", sel.duration.formatted));
     }
     const sw = document.createElement("div");
     sw.className = "palette-swatches";
@@ -2358,15 +2498,19 @@ function renderInspector() {
       btn.className = "swatch-btn";
       btn.style.background = mPal[c];
       btn.title = `Marker color ${c + 1}`;
-      btn.addEventListener("click", () => perform(() => studio.set_marker_properties(data.stamp_token, "", c + 1)));
+      btn.addEventListener("click", () => perform(() => studio.set_marker_properties(
+        data.stamp_token,
+        data.selection_token,
+        sel.primary_marker_index,
+        sel.primary_marker_gen,
+        "",
+        c + 1,
+      )));
       sw.append(btn);
     }
     selCard.append(sw);
   } else if (sel.kind === "tracks" && data.primary_track) {
-    const r = document.createElement("div");
-    r.className = "insp-row";
-    r.innerHTML = `<label>Track</label><span class="insp-val">${data.primary_track.name}</span>`;
-    selCard.append(r);
+    selCard.append(makeInspRow("Track", data.primary_track.name));
     const renameBtn = document.createElement("button");
     renameBtn.type = "button";
     renameBtn.textContent = "Rename Track (F2)";
@@ -2400,7 +2544,13 @@ function renderInspector() {
       if (sel.kind === "keys" && sel.discrete_payload?.state === "uniform") {
         selEl.value = sel.discrete_payload.value;
       }
-      selEl.addEventListener("change", () => perform(() => studio.set_discrete_payload(data.stamp_token, selEl.value)));
+      selEl.addEventListener("change", () => perform(() => studio.set_discrete_payload(
+        data.stamp_token,
+        data.selection_token,
+        disc.track_index,
+        disc.track_gen,
+        selEl.value,
+      )));
       dCard.append(selEl);
     }
     container.append(dCard);
@@ -2414,16 +2564,27 @@ function renderInspector() {
     const qh = document.createElement("h3");
     qh.textContent = "Quaternion Track";
     qCard.append(qh);
-    if (q.discontinuity_count > 0) {
+    if (q.has_cubic_hermite_opposite_hemisphere) {
       const warn = document.createElement("div");
       warn.className = "warn-banner";
-      warn.textContent = `${q.discontinuity_count} opposite-hemisphere (±q) seam(s) detected.`;
+      warn.textContent =
+        `${q.discontinuity_count} opposite-hemisphere (±q) seam(s) affect CubicHermite interpolation. ` +
+        "Aligning hemispheres modifies the CubicHermite trajectory (Undoable), unlike lossless Slerp/Squad alignment.";
+      qCard.append(warn);
+    } else if (q.discontinuity_count > 0) {
+      const warn = document.createElement("div");
+      warn.className = "warn-banner";
+      warn.textContent = `${q.discontinuity_count} opposite-hemisphere (±q) seam(s) detected (lossless Slerp/Squad sign fixup).`;
       qCard.append(warn);
     }
     const alignBtn = document.createElement("button");
     alignBtn.type = "button";
-    alignBtn.textContent = "Align Quaternion Hemispheres";
-    alignBtn.addEventListener("click", () => perform(() => studio.align_quat_hemispheres(q.track_index, q.track_gen)));
+    alignBtn.textContent = q.has_cubic_hermite_opposite_hemisphere
+      ? "Align Hemispheres (Changes CubicHermite Path · Undoable)"
+      : "Align Quaternion Hemispheres";
+    alignBtn.addEventListener("click", () => perform(() => studio.align_quat_hemispheres(
+      data.stamp_token, q.track_index, q.track_gen,
+    )));
     qCard.append(alignBtn);
     container.append(qCard);
   }
@@ -2445,6 +2606,7 @@ function renderHistory() {
     btn.textContent = `${entry.index}. ${entry.label}`;
     btn.addEventListener("click", () => {
       if (!hist.jump_stamp_token) return;
+      cancelTransientPanelDrags();
       perform(() => studio.jump_history(hist.jump_stamp_token, entry.index));
     });
     list.append(btn);
@@ -2474,7 +2636,11 @@ function buildMenuDom(entries, container) {
       const trig = document.createElement("button");
       trig.type = "button";
       trig.className = "ctx-submenu-trigger";
-      trig.innerHTML = `<span>${item.label}</span><span>▸</span>`;
+      const lblSpan = document.createElement("span");
+      lblSpan.textContent = item.label;
+      const arrowSpan = document.createElement("span");
+      arrowSpan.textContent = "▸";
+      trig.append(lblSpan, arrowSpan);
       const sub = document.createElement("div");
       sub.className = "ctx-submenu-list";
       buildMenuDom(item.entries, sub);
@@ -2496,14 +2662,27 @@ function buildMenuDom(entries, container) {
       }
       btn.addEventListener("click", () => {
         const stamp = contextMenuStamp;
-        closeContextMenu();
-        if (!stamp) return;
+        if (!stamp) {
+          closeContextMenu();
+          return;
+        }
         let resultJson;
-        if (!perform(() => { resultJson = studio.execute_context_action(stamp, item.action_id, 0); })) return;
-        if (resultJson) {
+        let ok = false;
+        try {
+          ok = perform(() => {
+            resultJson = studio.execute_context_action(stamp, item.action_id, 0);
+          });
+        } finally {
+          closeContextMenu();
+        }
+        if (ok && resultJson) {
           const res = JSON.parse(resultJson);
           if (res.kind === "begin_rename") startInlineRename(res.track_index, res.track_gen);
-          else if (res.kind === "drill_into_clip") { fullResyncRequired = true; requestRender(); }
+          else if (res.kind === "drill_into_clip") {
+            cancelTransientPanelDrags();
+            fullResyncRequired = true;
+            requestRender();
+          }
         }
       });
       container.append(btn);
@@ -2535,12 +2714,17 @@ function openContextMenu(clientX, clientY, localX, localY) {
 
 // --- Focus Ring Highlighting ---
 
-function applyFocusRegion(regionCode) {
+function syncFocusRegionState(regionCode, focusTarget = false) {
+  activeStudioRegion = REGION_NAMES[regionCode] ?? "canvas";
   for (const el of document.querySelectorAll("[data-region]")) {
     const active = Number(el.dataset.region) === regionCode;
     el.dataset.focused = String(active);
-    if (active) el.focus({ preventScroll: true });
+    if (active && focusTarget) el.focus({ preventScroll: true });
   }
+}
+
+function applyFocusRegion(regionCode) {
+  syncFocusRegionState(regionCode, true);
 }
 
 // --- Core Loop & Idle 0 Hz rAF Scheduler ---
@@ -2754,10 +2938,18 @@ function bindCanvas() {
   });
   window.addEventListener("pointerdown", (event) => {
     if (!event.target.closest?.("#context-menu")) closeContextMenu();
+    const regionEl = event.target?.closest?.("[data-region]");
+    if (!regionEl) return;
+    const code = Number(regionEl.dataset.region);
+    if (Number.isInteger(code) && code !== 3) {
+      studio?.set_focus_region(code);
+      syncFocusRegionState(code, false);
+    }
   });
   canvas.addEventListener("pointerdown", (event) => {
     if (pointer !== null || (event.button !== 0 && event.button !== 1)) return;
     event.preventDefault();
+    cancelTransientPanelDrags();
     studio.set_focus_region(3);
     applyFocusRegion(3);
     const sample = rememberPointer(event);
@@ -2770,6 +2962,7 @@ function bindCanvas() {
   canvas.addEventListener("dblclick", (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    cancelTransientPanelDrags();
     const sample = rememberPointer(event);
     const [x, y] = canvasPoint(sample);
     perform(() => {
@@ -2826,14 +3019,44 @@ function bindCanvas() {
       granularity,
     ));
   }, { passive: false });
-  window.addEventListener("blur", cancelPointer);
+  document.addEventListener("focusin", (event) => {
+    const regionEl = event.target?.closest?.("[data-region]");
+    if (!regionEl) return;
+    const code = Number(regionEl.dataset.region);
+    if (!Number.isInteger(code)) return;
+    studio?.set_focus_region(code);
+    syncFocusRegionState(code, false);
+  });
+  window.addEventListener("blur", () => {
+    cancelPointer();
+    cancelTransientPanelDrags();
+  });
   window.addEventListener("keydown", (event) => {
     const inText = Boolean(event.target.matches?.("input, textarea, [contenteditable]"));
     const menuOpen = !element("context-menu").hidden;
-    if (event.code === "Escape" && menuOpen) {
-      event.preventDefault();
-      closeContextMenu();
-      return;
+    if (event.code === "Escape") {
+      if (menuOpen) {
+        event.preventDefault();
+        closeContextMenu();
+        return;
+      }
+      if (activeCompoundDrag) {
+        event.preventDefault();
+        cancelActiveCompoundDrag();
+        return;
+      }
+      if (outlinerPaint) {
+        event.preventDefault();
+        endFlagPaint(true, true);
+        return;
+      }
+      if (sculptActive) {
+        event.preventDefault();
+        sculptActive = false;
+        perform(() => studio.cancel_curve_sculpt());
+        element("sculpt-slider").value = "0";
+        return;
+      }
     }
     // Canonical StudioFocusRing Tab / Shift+Tab traversal without hijacking text inputs!
     if (event.code === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -2857,6 +3080,16 @@ function bindCanvas() {
     if (event.code !== "Escape" || !activeGesture) {
       if (inText || event.target.matches?.("select")) return;
       if (event.target.matches?.("button, a, [role='button'], [role='menuitem']")) return;
+      const activeEl = document.activeElement;
+      const targetEl = event.target;
+      const insideNonCanvasRegion = Boolean(
+        activeEl?.closest?.("#outliner-panel, #inspector-panel, #toolbar, #breadcrumb-bar")
+        || targetEl?.closest?.("#outliner-panel, #inspector-panel, #toolbar, #breadcrumb-bar"),
+      );
+      const canvasOwnsFocus = activeStudioRegion === "canvas"
+        && !insideNonCanvasRegion
+        && (activeEl === canvas || activeEl === document.body || activeEl === document.documentElement || activeEl === null);
+      if (!canvasOwnsFocus) return;
     }
     if (event.repeat && !studio.key_allows_repeat(event.code)) return;
     try {
@@ -2958,10 +3191,10 @@ function bindControls() {
     "ghost-capture": () => studio.apply_toolbar_action(5, 0),
     "ghost-toggle": () => studio.apply_toolbar_action(6, 0),
     "ghost-clear": () => studio.apply_toolbar_action(7, 0),
-    "euler-filter": () => studio.euler_filter(true),
-    "breadcrumb-pop": () => { studio.pop_subsequence(); fullResyncRequired = true; },
-    undo: () => studio.undo(),
-    redo: () => studio.redo(),
+    "euler-filter": () => studio.euler_filter(lastInspectorStampToken, undefined, undefined, true),
+    "breadcrumb-pop": () => { cancelTransientPanelDrags(); studio.pop_subsequence(); fullResyncRequired = true; },
+    undo: () => { cancelTransientPanelDrags(); studio.undo(); },
+    redo: () => { cancelTransientPanelDrags(); studio.redo(); },
     fit: () => studio.fit_all(),
     simplify: () => studio.simplify_selected_track(0.01),
     bake: () => studio.bake_selected_track(),
@@ -3050,7 +3283,7 @@ function bindControls() {
   // Outliner unified pointer owner for M/S/L Drag-Paint (suppresses synthetic post-drag click — P2-14!)
   tracks.addEventListener("pointerdown", (event) => {
     const flagBtn = event.target.closest(".flag-btn");
-    if (!flagBtn || event.button !== 0) return;
+    if (!flagBtn || event.button !== 0 || outlinerPaint !== null) return;
     const row = flagBtn.closest(".track-row");
     if (!row) return;
     event.preventDefault();
@@ -3058,10 +3291,13 @@ function bindControls() {
     const gen = Number(row.dataset.generation);
     const flag = Number(flagBtn.dataset.flag);
     const current = flagBtn.getAttribute("aria-pressed") === "true";
+    let started = false;
+    if (!perform(() => { started = studio.begin_flag_paint(index, gen, flag, !current) === true; }) || !started) {
+      return;
+    }
     suppressOutlinerClick = true;
     outlinerPaint = { pointerId: event.pointerId, flag };
     try { tracks.setPointerCapture(event.pointerId); } catch { /* ignore */ }
-    perform(() => studio.begin_flag_paint(index, gen, flag, !current));
   });
   tracks.addEventListener("pointermove", (event) => {
     if (!outlinerPaint || outlinerPaint.pointerId !== event.pointerId) return;
@@ -3072,22 +3308,14 @@ function bindControls() {
     const gen = Number(row.dataset.generation);
     perform(() => studio.paint_visit_track(index, gen));
   });
-  const endFlagPaint = (cancel) => {
-    if (!outlinerPaint) return;
-    const pid = outlinerPaint.pointerId;
-    outlinerPaint = null;
-    if (tracks.hasPointerCapture(pid)) {
-      try { tracks.releasePointerCapture(pid); } catch { /* ignore */ }
-    }
-    perform(() => cancel ? studio.cancel_flag_paint() : studio.finish_flag_paint());
-    // Clear synthetic post-drag click guard on next microtask/frame
-    setTimeout(() => { suppressOutlinerClick = false; }, 0);
-  };
   tracks.addEventListener("pointerup", (e) => {
     if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(false);
   });
   tracks.addEventListener("pointercancel", (e) => {
-    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(true);
+    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(true, true);
+  });
+  tracks.addEventListener("lostpointercapture", (e) => {
+    if (outlinerPaint?.pointerId === e.pointerId) endFlagPaint(true, true);
   });
 
   tracks.addEventListener("dblclick", (event) => {
@@ -3120,11 +3348,15 @@ function bindControls() {
     }
     const pinBtn = event.target.closest(".pin-btn");
     if (pinBtn) {
-      if (pinBtn.dataset.pinKind === "ruler") perform(() => studio.toggle_ruler_pinned(index, gen));
-      else perform(() => studio.toggle_pin_curve(index, gen));
+      if (pinBtn.dataset.pinKind === "ruler") {
+        perform(() => studio.toggle_ruler_pinned(lastOutlinerStampToken, index, gen));
+      } else {
+        perform(() => studio.toggle_pin_curve(index, gen));
+      }
       return;
     }
     studio.set_focus_region(2);
+    syncFocusRegionState(2, false);
     perform(() => studio.select_track(index, gen, event.shiftKey, control(event)));
   });
 
@@ -3150,6 +3382,7 @@ function bindControls() {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (request !== importRequest) return;
+      cancelTransientPanelDrags();
       perform(() => {
         studio.load_dsbin(bytes, maxImportBytes);
         syncTimebase();

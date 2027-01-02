@@ -55,7 +55,7 @@ impl WasmStudio {
 
                 let mut studio = Self::from_sequence_workspace(sequences);
                 studio.modifier_track = Some(demo.position);
-                studio.demo_loop = Some(demo.loop_range);
+                studio.demo_loop = Some((studio.workspace.doc().doc_id(), demo.loop_range));
                 let session = studio.workspace.session_mut();
                 session.collapsed_tracks.push(demo.rot_group);
                 session.collapsed_tracks.push(demo.tint_group);
