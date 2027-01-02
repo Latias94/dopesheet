@@ -14,8 +14,8 @@ use crate::time::{Tick, TickRange};
 use super::draft::{Draft, MarkerEdit, expand_members, owner_of, require_nonempty};
 use super::geometry::MotionKind;
 use super::{
-    ConstraintBlocker, EditFeasibility, MarkerRipplePolicy, NleEditOptions, PlanOutcome,
-    PlanResult, RippleOptions, SpanningClipPolicy, SplitRecord,
+    ConstraintBlocker, EditFeasibility, LinkEditPolicy, MarkerRipplePolicy, NleEditOptions,
+    PlanOutcome, PlanResult, RippleOptions, SpanningClipPolicy, SplitRecord,
 };
 
 /// Clones a warp [`CurveTrack`] and its [`TrackProperties`] (marking it [`TrackFlags::HIDDEN`])
@@ -430,7 +430,14 @@ pub fn check_ripple_delete_with_options(
     markers: MarkerRipplePolicy,
     edit_options: NleEditOptions,
 ) -> PlanResult<()> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, markers, edit_options)?;
+    let (draft, shift) = ripple_delete(
+        doc,
+        tracks,
+        range,
+        SpanningClipPolicy::AutoSplit,
+        markers,
+        edit_options,
+    )?;
     Ok(draft.validate_span(shift, shift)?)
 }
 
@@ -453,11 +460,19 @@ pub fn plan_ripple_delete_with_options(
     markers: MarkerRipplePolicy,
     edit_options: NleEditOptions,
 ) -> PlanResult<PlanOutcome> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, markers, edit_options)?;
+    let (draft, shift) = ripple_delete(
+        doc,
+        tracks,
+        range,
+        SpanningClipPolicy::AutoSplit,
+        markers,
+        edit_options,
+    )?;
     draft.plan(shift)
 }
 
-/// Checks whether excising `range` across `tracks` and closing the gap succeeds.
+/// Checks whether excising `range` across `tracks` and closing the gap succeeds,
+/// respecting `options.spanning` and `options.markers`.
 pub fn check_ripple_delete_range(
     doc: &TimelineDoc,
     tracks: &[TrackId],
@@ -465,12 +480,13 @@ pub fn check_ripple_delete_range(
     options: RippleOptions,
     edit: NleEditOptions,
 ) -> PlanResult<()> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, options.markers, edit)?;
+    let (draft, shift) =
+        ripple_delete(doc, tracks, range, options.spanning, options.markers, edit)?;
     Ok(draft.validate_span(shift, shift)?)
 }
 
-/// Splits spanning clips at `range.start()` and `range.end()`, removes clips/fragments inside
-/// `range`, and closes the gap cleanly.
+/// Excises `range` across `tracks` and closes the gap cleanly, respecting `options.spanning`
+/// (`AutoSplit`, `Block`, or `ShiftDownstreamOnly`) and `options.markers`.
 pub fn plan_ripple_delete_range(
     doc: &TimelineDoc,
     tracks: &[TrackId],
@@ -478,7 +494,8 @@ pub fn plan_ripple_delete_range(
     options: RippleOptions,
     edit: NleEditOptions,
 ) -> PlanResult<PlanOutcome> {
-    let (draft, shift) = ripple_delete(doc, tracks, range, options.markers, edit)?;
+    let (draft, shift) =
+        ripple_delete(doc, tracks, range, options.spanning, options.markers, edit)?;
     draft.plan(shift)
 }
 
@@ -571,21 +588,54 @@ fn merge_disjoint_spans(mut raw: Vec<(Tick, Tick)>) -> PlanResult<Vec<TickRange>
         .collect()
 }
 
-fn cumulative_closed_shift(tick: Tick, spans: &[TickRange]) -> PlanResult<i64> {
+fn span_bucket(tick: Tick, spans: &[TickRange]) -> usize {
+    spans.partition_point(|span| span.end() <= tick)
+}
+
+fn shift_for_bucket(bucket: usize, spans: &[TickRange]) -> PlanResult<i64> {
     let mut closed = 0_i128;
-    for span in spans {
-        if span.end() <= tick {
-            closed = closed
-                .checked_add(i128::from(span.duration().0))
-                .ok_or(ConstraintBlocker::TimelineFloor)?;
-        } else {
-            break;
-        }
+    for span in &spans[..bucket] {
+        closed = closed
+            .checked_add(i128::from(span.duration().0))
+            .ok_or(ConstraintBlocker::TimelineFloor)?;
     }
     let neg = closed
         .checked_neg()
         .ok_or(ConstraintBlocker::TimelineFloor)?;
     i64::try_from(neg).map_err(|_| ConstraintBlocker::TimelineFloor.into())
+}
+
+fn cumulative_closed_shift(tick: Tick, spans: &[TickRange]) -> PlanResult<i64> {
+    shift_for_bucket(span_bucket(tick, spans), spans)
+}
+
+#[derive(Default)]
+struct MultiSpanGroupInfo {
+    cuts_group: bool,
+    min_bucket: Option<usize>,
+    max_bucket: Option<usize>,
+}
+
+impl MultiSpanGroupInfo {
+    fn record_bucket(&mut self, bucket: usize) {
+        self.min_bucket = Some(self.min_bucket.map_or(bucket, |cur| cur.min(bucket)));
+        self.max_bucket = Some(self.max_bucket.map_or(bucket, |cur| cur.max(bucket)));
+    }
+}
+
+fn finish_multi_groups(
+    draft: &mut Draft<'_>,
+    right_groups: BTreeMap<(LinkGroupId, usize), Vec<ClipId>>,
+    split_keys: &[(usize, LinkGroupId, usize)],
+) -> Result<()> {
+    let mut ids = BTreeMap::new();
+    for (key, clips) in right_groups {
+        ids.insert(key, draft.link_right_fragments(clips)?);
+    }
+    for &(split_idx, old_group, bucket) in split_keys {
+        draft.splits[split_idx].right_link_group = ids.get(&(old_group, bucket)).copied();
+    }
+    Ok(())
 }
 
 fn subtract_spans(clip_range: TickRange, spans: &[TickRange]) -> Vec<(Tick, Tick)> {
@@ -668,7 +718,39 @@ fn ripple_delete_clips<'a>(
         }
     }
     let participants = expand_members(doc, seeds, edit.link_policy)?;
-    let mut right_groups = RightGroups::new();
+    let mut group_info = BTreeMap::<LinkGroupId, MultiSpanGroupInfo>::new();
+    if edit.link_policy == LinkEditPolicy::FollowLinks {
+        for &id in &participants {
+            if delete_set.contains(&id) {
+                continue;
+            }
+            let clip = draft.clip(id)?;
+            let Some(group) = clip.link_group else {
+                continue;
+            };
+            let placement = clip.range()?;
+            let overlaps_any = spans.iter().any(|&span| placement.overlaps(span));
+            let info = group_info.entry(group).or_default();
+            if overlaps_any {
+                info.cuts_group = true;
+                match options.spanning {
+                    SpanningClipPolicy::AutoSplit => {
+                        for (piece_s, _) in subtract_spans(placement, &spans) {
+                            info.record_bucket(span_bucket(piece_s, &spans));
+                        }
+                    }
+                    SpanningClipPolicy::ShiftDownstreamOnly | SpanningClipPolicy::Block => {
+                        info.record_bucket(span_bucket(placement.start(), &spans));
+                    }
+                }
+            } else {
+                info.record_bucket(span_bucket(placement.start(), &spans));
+            }
+        }
+    }
+
+    let mut right_groups = BTreeMap::<(LinkGroupId, usize), Vec<ClipId>>::new();
+    let mut split_group_keys = Vec::<(usize, LinkGroupId, usize)>::new();
     for id in participants {
         if delete_set.contains(&id) {
             continue;
@@ -677,10 +759,45 @@ fn ripple_delete_clips<'a>(
         let owner = owner_of(doc, id)?;
         let placement = clip.range()?;
         let overlaps_any = spans.iter().any(|&span| placement.overlaps(span));
+        let info = clip
+            .link_group
+            .filter(|_| edit.link_policy == LinkEditPolicy::FollowLinks)
+            .and_then(|group| group_info.get(&group));
         if !overlaps_any {
-            let shift = cumulative_closed_shift(placement.start(), &spans)?;
-            if shift != 0 {
-                draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+            if let Some(info) = info {
+                if info.cuts_group {
+                    let bucket = span_bucket(placement.start(), &spans);
+                    let shift = shift_for_bucket(bucket, &spans)?;
+                    if options.spanning == SpanningClipPolicy::AutoSplit
+                        && info.min_bucket != info.max_bucket
+                        && Some(bucket) != info.min_bucket
+                    {
+                        let group = clip.link_group.expect("grouped clip");
+                        let motion = if shift == 0 {
+                            MotionKind::Fixed
+                        } else {
+                            MotionKind::FixedShift(shift)
+                        };
+                        let mut moved = clip.clone();
+                        moved.link_group = None;
+                        right_groups.entry((group, bucket)).or_default().push(id);
+                        draft.put(owner, moved, motion)?;
+                    } else if shift != 0 {
+                        draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                    }
+                } else {
+                    // Uncut link group moves rigidly together (mirroring `ripple_delete`).
+                    let group_bucket = info.max_bucket.unwrap_or(0);
+                    let shift = shift_for_bucket(group_bucket, &spans)?;
+                    if shift != 0 {
+                        draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                    }
+                }
+            } else {
+                let shift = cumulative_closed_shift(placement.start(), &spans)?;
+                if shift != 0 {
+                    draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                }
             }
             continue;
         }
@@ -689,9 +806,13 @@ fn ripple_delete_clips<'a>(
                 draft.block(ConstraintBlocker::SpanningClipBlocked(id));
             }
             SpanningClipPolicy::ShiftDownstreamOnly => {
-                let shift = cumulative_closed_shift(placement.start(), &spans)?;
-                if shift != 0 {
-                    draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                if info.is_some_and(|info| info.min_bucket != info.max_bucket) {
+                    draft.block(ConstraintBlocker::SpanningClipBlocked(id));
+                } else {
+                    let shift = cumulative_closed_shift(placement.start(), &spans)?;
+                    if shift != 0 {
+                        draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                    }
                 }
             }
             SpanningClipPolicy::AutoSplit => {
@@ -700,18 +821,33 @@ fn ripple_delete_clips<'a>(
                     draft.remove(owner, id)?;
                 } else {
                     let (first_s, first_e) = pieces[0];
-                    let first_frag = draft.fragment(clip, first_s, first_e)?;
-                    let first_shift = cumulative_closed_shift(first_s, &spans)?;
+                    let mut first_frag = draft.fragment(clip, first_s, first_e)?;
+                    let first_bucket = span_bucket(first_s, &spans);
+                    let first_shift = shift_for_bucket(first_bucket, &spans)?;
                     let first_motion = if first_shift == 0 {
                         MotionKind::Fixed
                     } else {
                         MotionKind::FixedShift(first_shift)
                     };
+                    if let Some(group) = clip.link_group
+                        && info.is_some_and(|info| {
+                            info.min_bucket != info.max_bucket
+                                && Some(first_bucket) != info.min_bucket
+                        })
+                    {
+                        first_frag.link_group = None;
+                        right_groups
+                            .entry((group, first_bucket))
+                            .or_default()
+                            .push(clip.id);
+                    }
                     draft.put(owner, first_frag, first_motion)?;
-                    for &(piece_s, piece_e) in &pieces[1..] {
+                    for (prev_idx, &(piece_s, piece_e)) in pieces[1..].iter().enumerate() {
+                        let cut_tick = pieces[prev_idx].1;
+                        let piece_bucket = span_bucket(piece_s, &spans);
                         let mut right = draft.fragment(clip, piece_s, piece_e)?;
                         right.link_group = None;
-                        let shift = cumulative_closed_shift(piece_s, &spans)?;
+                        let shift = shift_for_bucket(piece_bucket, &spans)?;
                         let motion = if shift == 0 {
                             MotionKind::Fixed
                         } else {
@@ -721,14 +857,19 @@ fn ripple_delete_clips<'a>(
                         if let ClipTimeWarp::Curve(ScalarCurveRef(warp_track)) = clip.time_warp {
                             draft.clone_warp_curve_for_clip(right_id, warp_track)?;
                         }
+                        let split_idx = draft.splits.len();
                         if let Some(group) = clip.link_group {
-                            right_groups.entry(group).or_default().push(right_id);
+                            right_groups
+                                .entry((group, piece_bucket))
+                                .or_default()
+                                .push(right_id);
+                            split_group_keys.push((split_idx, group, piece_bucket));
                         }
                         draft.splits.push(SplitRecord {
                             original: clip.id,
                             left: clip.id,
                             right: right_id,
-                            cut_tick: first_e,
+                            cut_tick,
                             original_local_offset: piece_s
                                 .checked_sub(clip.start)
                                 .ok_or(ConstraintBlocker::MinClipDuration)?,
@@ -740,7 +881,7 @@ fn ripple_delete_clips<'a>(
             }
         }
     }
-    finish_groups(&mut draft, right_groups)?;
+    finish_multi_groups(&mut draft, right_groups, &split_group_keys)?;
 
     if options.markers != MarkerRipplePolicy::Fixed {
         for (track_id, entry) in doc.tracks() {
@@ -772,10 +913,16 @@ fn ripple_delete_clips<'a>(
     Ok(Some(draft))
 }
 
+fn spans_range(placement: TickRange, range: TickRange) -> bool {
+    placement.overlaps(range)
+        && (placement.start() < range.start() || placement.end() > range.end())
+}
+
 fn ripple_delete<'a>(
     doc: &'a TimelineDoc,
     tracks: &[TrackId],
     range: TickRange,
+    spanning: SpanningClipPolicy,
     markers: MarkerRipplePolicy,
     edit_options: NleEditOptions,
 ) -> PlanResult<(Draft<'a>, i64)> {
@@ -787,11 +934,30 @@ fn ripple_delete<'a>(
     }
     let mut seeds = BTreeSet::new();
     for id in scope.selected_clips() {
-        if draft.clip(id)?.range()?.end() > range.start() {
-            seeds.insert(id);
+        let placement = draft.clip(id)?.range()?;
+        if placement.end() <= range.start() {
+            continue;
         }
+        if spans_range(placement, range) {
+            match spanning {
+                SpanningClipPolicy::Block => {
+                    draft.block(ConstraintBlocker::SpanningClipBlocked(id));
+                    continue;
+                }
+                SpanningClipPolicy::ShiftDownstreamOnly => continue,
+                SpanningClipPolicy::AutoSplit => {}
+            }
+        }
+        seeds.insert(id);
     }
     let participants = expand_members(doc, seeds, edit_options.link_policy)?;
+    if spanning != SpanningClipPolicy::AutoSplit {
+        for &id in &participants {
+            if spans_range(draft.clip(id)?.range()?, range) {
+                draft.block(ConstraintBlocker::SpanningClipBlocked(id));
+            }
+        }
+    }
     let mut group_sides = BTreeMap::<LinkGroupId, (bool, bool, bool)>::new();
     for &id in &participants {
         let clip = draft.clip(id)?;
@@ -807,6 +973,9 @@ fn ripple_delete<'a>(
     for id in participants {
         let clip = draft.clip(id)?;
         let placement = clip.range()?;
+        if spanning != SpanningClipPolicy::AutoSplit && spans_range(placement, range) {
+            continue;
+        }
         let owner = owner_of(doc, id)?;
         let (left, right, cuts_group) = clip
             .link_group

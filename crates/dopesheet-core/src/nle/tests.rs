@@ -256,7 +256,7 @@ fn slip_and_trim_use_interior_warp_extrema_and_reverse_media_handles() {
         slip_feasibility(&doc, reverse)
             .unwrap()
             .contiguous_delta_range,
-        (-2, 4)
+        (-2, 1)
     );
     let trim = trim_feasibility(&doc, reverse, TrimEdge::Tail).unwrap();
     assert_eq!(trim.contiguous_delta_range, (-5, 1));
@@ -264,7 +264,7 @@ fn slip_and_trim_use_interior_warp_extrema_and_reverse_media_handles() {
         trim.max_blocker,
         Some(ConstraintBlocker::MediaHandleExhausted(reverse))
     );
-    let moved = plan_slip(&doc, reverse, -2).unwrap().into_inner().unwrap();
+    let moved = plan_slip(&doc, reverse, 1).unwrap().into_inner().unwrap();
     apply_plan(&mut doc, &moved).unwrap().into_inner().unwrap();
     assert_eq!(doc.clip(reverse).unwrap().range().unwrap(), range(22, 28));
     assert_eq!(doc.clip(reverse).unwrap().source_in, Tick(14));
@@ -1398,12 +1398,29 @@ fn ripple_delete_range_and_insert_gap_handle_spanning_clips_and_markers() {
         .is_err()
     );
 
-    // Ripple delete range [10, 45): trims span_clip to [0, 10), trims right_frag to [10, 30), shifts tail_clip to [30, 50) and marker to 40.
+    // Ripple delete range [10, 45) with default `Block` rejects spanning clips.
+    assert_eq!(
+        check_ripple_delete_range(
+            &doc,
+            &[v, m],
+            range(10, 45),
+            RippleOptions {
+                markers: MarkerRipplePolicy::RippleWithTrack,
+                ..RippleOptions::default()
+            },
+            NleEditOptions::default(),
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(span_clip))
+    );
+
+    // With AutoSplit: trims span_clip to [0, 10), trims right_frag to [10, 30), shifts tail_clip to [30, 50) and marker to 40.
     let del_plan = plan_ripple_delete_range(
         &doc,
         &[v, m],
         range(10, 45),
         RippleOptions {
+            spanning: SpanningClipPolicy::AutoSplit,
             markers: MarkerRipplePolicy::RippleWithTrack,
             ..RippleOptions::default()
         },
@@ -1423,4 +1440,391 @@ fn ripple_delete_range_and_insert_gap_handle_spanning_clips_and_markers() {
     );
     assert_eq!(doc.clip(tail_clip).unwrap().range().unwrap(), range(30, 50));
     assert_eq!(doc.marker(marker).unwrap().range.start(), Tick(40));
+}
+
+#[test]
+fn ripple_delete_range_honors_spanning_policies() {
+    let mut doc = TimelineDoc::new(DocId(308));
+    let t_span = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t_other = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let spanning = add(&mut doc, t_span, 0, 50);
+    let inside = add(&mut doc, t_other, 15, 25);
+    let downstream = add(&mut doc, t_other, 40, 50);
+    let cut = range(10, 30);
+
+    // Block: rejects when any clip extends outside `range` while overlapping `range`.
+    let block_opts = RippleOptions {
+        spanning: SpanningClipPolicy::Block,
+        ..RippleOptions::default()
+    };
+    assert_eq!(
+        check_ripple_delete_range(
+            &doc,
+            &[t_span, t_other],
+            cut,
+            block_opts,
+            NleEditOptions::default()
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(spanning))
+    );
+    assert_eq!(
+        plan_ripple_delete_range(
+            &doc,
+            &[t_span, t_other],
+            cut,
+            block_opts,
+            NleEditOptions::default()
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(spanning))
+    );
+    // Block succeeds on `t_other` alone where `inside` is fully contained in `cut`.
+    assert!(
+        check_ripple_delete_range(&doc, &[t_other], cut, block_opts, NleEditOptions::default())
+            .is_ok()
+    );
+
+    // ShiftDownstreamOnly: leaves `spanning` untouched, deletes `inside`, shifts `downstream` left by 20.
+    let shift_opts = RippleOptions {
+        spanning: SpanningClipPolicy::ShiftDownstreamOnly,
+        ..RippleOptions::default()
+    };
+    assert!(
+        check_ripple_delete_range(
+            &doc,
+            &[t_span, t_other],
+            cut,
+            shift_opts,
+            NleEditOptions::default()
+        )
+        .is_ok()
+    );
+    let mut shift_doc = doc.clone();
+    let shift_plan = plan_ripple_delete_range(
+        &shift_doc,
+        &[t_span, t_other],
+        cut,
+        shift_opts,
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    apply_plan(&mut shift_doc, &shift_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(
+        shift_doc.clip(spanning).unwrap().range().unwrap(),
+        range(0, 50)
+    );
+    assert!(shift_doc.clip(inside).is_none());
+    assert_eq!(
+        shift_doc.clip(downstream).unwrap().range().unwrap(),
+        range(20, 30)
+    );
+
+    // ShiftDownstreamOnly blocks if a linked spanning clip has a downstream peer that moves.
+    let mut linked_doc = doc.clone();
+    linked_doc.add_link_group(&[spanning, downstream]).unwrap();
+    assert_eq!(
+        plan_ripple_delete_range(
+            &linked_doc,
+            &[t_span, t_other],
+            cut,
+            shift_opts,
+            NleEditOptions::default(),
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(spanning))
+    );
+
+    // AutoSplit: splits `spanning` into [0, 10) + [10, 30), deletes `inside`, shifts `downstream` to [20, 30).
+    let auto_opts = RippleOptions {
+        spanning: SpanningClipPolicy::AutoSplit,
+        ..RippleOptions::default()
+    };
+    let auto_plan = plan_ripple_delete_range(
+        &doc,
+        &[t_span, t_other],
+        cut,
+        auto_opts,
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    let right_id = auto_plan.splits[0].right;
+    apply_plan(&mut doc, &auto_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.clip(spanning).unwrap().range().unwrap(), range(0, 10));
+    assert_eq!(doc.clip(right_id).unwrap().range().unwrap(), range(10, 30));
+    assert!(doc.clip(inside).is_none());
+    assert_eq!(
+        doc.clip(downstream).unwrap().range().unwrap(),
+        range(20, 30)
+    );
+}
+
+#[test]
+fn ripple_delete_clips_preserves_straddling_link_group_sync() {
+    // Case A: B [0, 50) linked to C [250, 350) while V [100, 200) is deleted.
+    // Must not silently shift C by -100 while leaving B at 0 in the same link group.
+    let mut doc = TimelineDoc::new(DocId(309));
+    let v = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let a = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let v_del = add(&mut doc, v, 100, 200);
+    let b = add(&mut doc, a, 0, 50);
+    let c = add(&mut doc, a, 250, 350);
+    doc.add_link_group(&[b, c]).unwrap();
+    assert_eq!(
+        plan_ripple_delete_clips(
+            &doc,
+            &[v_del],
+            &[v, a],
+            RippleOptions::default(),
+            NleEditOptions::default(),
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::TimelineFloor)
+    );
+
+    // Case B: When upstream B has headroom (B [120, 150), V [200, 300), C [350, 450)),
+    // the uncut link group moves rigidly together by -100, mirroring `ripple_delete`.
+    let mut doc2 = TimelineDoc::new(DocId(310));
+    let v2 = track(&mut doc2, ClipPlacementPolicy::StrictNonOverlapping);
+    let a2 = track(&mut doc2, ClipPlacementPolicy::StrictNonOverlapping);
+    let v_del2 = add(&mut doc2, v2, 200, 300);
+    let b2 = add(&mut doc2, a2, 120, 150);
+    let c2 = add(&mut doc2, a2, 350, 450);
+    let group = doc2.add_link_group(&[b2, c2]).unwrap();
+    let plan = plan_ripple_delete_clips(
+        &doc2,
+        &[v_del2],
+        &[v2, a2],
+        RippleOptions::default(),
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    apply_plan(&mut doc2, &plan).unwrap().into_inner().unwrap();
+    assert_eq!(doc2.clip(b2).unwrap().range().unwrap(), range(20, 50));
+    assert_eq!(doc2.clip(c2).unwrap().range().unwrap(), range(250, 350));
+    assert_eq!(doc2.clip(b2).unwrap().link_group, Some(group));
+    assert_eq!(doc2.clip(c2).unwrap().link_group, Some(group));
+
+    // Case C: ShiftDownstreamOnly with spanning clip S [50, 150) linked to C [250, 350) blocks
+    // instead of shifting C independently out of sync.
+    let mut doc3 = TimelineDoc::new(DocId(311));
+    let v3 = track(&mut doc3, ClipPlacementPolicy::StrictNonOverlapping);
+    let a3 = track(&mut doc3, ClipPlacementPolicy::StrictNonOverlapping);
+    let v_del3 = add(&mut doc3, v3, 100, 200);
+    let s3 = add(&mut doc3, a3, 50, 150);
+    let c3 = add(&mut doc3, a3, 250, 350);
+    doc3.add_link_group(&[s3, c3]).unwrap();
+    assert_eq!(
+        plan_ripple_delete_clips(
+            &doc3,
+            &[v_del3],
+            &[v3, a3],
+            RippleOptions {
+                spanning: SpanningClipPolicy::ShiftDownstreamOnly,
+                ..RippleOptions::default()
+            },
+            NleEditOptions::default(),
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(s3))
+    );
+}
+
+#[test]
+fn ripple_delete_clips_multi_span_autosplit_groups_fragments_per_segment_and_records_cut_ticks() {
+    let mut doc = TimelineDoc::new(DocId(312));
+    let driver = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t_x = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t_y = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t_z = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+
+    let d1 = add(&mut doc, driver, 50, 100); // span 0 (dur 50)
+    let d2 = add(&mut doc, driver, 150, 200); // span 1 (dur 50)
+    let x = add(&mut doc, t_x, 0, 300);
+    let y = add(&mut doc, t_y, 0, 300);
+    let z = add(&mut doc, t_z, 120, 300); // staggered start in bucket 1
+    let orig_group = doc.add_link_group(&[x, y, z]).unwrap();
+
+    let before = clip_image(&doc);
+    let opts = RippleOptions {
+        spanning: SpanningClipPolicy::AutoSplit,
+        ..RippleOptions::default()
+    };
+    let plan = plan_ripple_delete_clips(
+        &doc,
+        &[d1, d2],
+        &[driver, t_x, t_y, t_z],
+        opts,
+        NleEditOptions::default(),
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+
+    // X produces 2 splits (cut at 50 and 150), Y produces 2 splits (50 and 150), Z produces 1 split (150).
+    assert_eq!(plan.splits.len(), 5);
+    let x_splits: Vec<_> = plan.splits.iter().filter(|s| s.original == x).collect();
+    let y_splits: Vec<_> = plan.splits.iter().filter(|s| s.original == y).collect();
+    let z_splits: Vec<_> = plan.splits.iter().filter(|s| s.original == z).collect();
+    assert_eq!(x_splits.len(), 2);
+    assert_eq!(y_splits.len(), 2);
+    assert_eq!(z_splits.len(), 1);
+
+    assert_eq!(x_splits[0].cut_tick, Tick(50));
+    assert_eq!(x_splits[0].original_local_offset, Tick(100));
+    assert_eq!(x_splits[1].cut_tick, Tick(150));
+    assert_eq!(x_splits[1].original_local_offset, Tick(200));
+
+    assert_eq!(y_splits[0].cut_tick, Tick(50));
+    assert_eq!(y_splits[1].cut_tick, Tick(150));
+
+    assert_eq!(z_splits[0].cut_tick, Tick(150));
+    assert_eq!(z_splits[0].original_local_offset, Tick(80));
+
+    // Bucket-1 fragments share one new link group; bucket-2 fragments share a distinct new link group.
+    let g1 = x_splits[0].right_link_group.unwrap();
+    let g2 = x_splits[1].right_link_group.unwrap();
+    assert_ne!(g1, orig_group);
+    assert_ne!(g2, orig_group);
+    assert_ne!(g1, g2);
+    assert_eq!(y_splits[0].right_link_group, Some(g1));
+    assert_eq!(y_splits[1].right_link_group, Some(g2));
+    assert_eq!(z_splits[0].right_link_group, Some(g2));
+
+    let mut history = HistoryStack::default();
+    history
+        .record(
+            apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap(),
+            "Multi-span AutoSplit",
+        )
+        .unwrap();
+
+    // Verify positions and link-group membership across all three segments.
+    assert_eq!(doc.clip(x).unwrap().range().unwrap(), range(0, 50));
+    assert_eq!(doc.clip(y).unwrap().range().unwrap(), range(0, 50));
+    assert_eq!(
+        doc.clip(x_splits[0].right).unwrap().range().unwrap(),
+        range(50, 100)
+    );
+    assert_eq!(
+        doc.clip(y_splits[0].right).unwrap().range().unwrap(),
+        range(50, 100)
+    );
+    assert_eq!(doc.clip(z).unwrap().range().unwrap(), range(70, 100));
+    assert_eq!(
+        doc.clip(x_splits[1].right).unwrap().range().unwrap(),
+        range(100, 200)
+    );
+    assert_eq!(
+        doc.clip(y_splits[1].right).unwrap().range().unwrap(),
+        range(100, 200)
+    );
+    assert_eq!(
+        doc.clip(z_splits[0].right).unwrap().range().unwrap(),
+        range(100, 200)
+    );
+
+    let mut expected_g0 = alloc::vec![x, y];
+    expected_g0.sort_unstable();
+    let mut expected_g1 = alloc::vec![x_splits[0].right, y_splits[0].right, z];
+    expected_g1.sort_unstable();
+    let mut expected_g2 = alloc::vec![x_splits[1].right, y_splits[1].right, z_splits[0].right];
+    expected_g2.sort_unstable();
+    assert_eq!(doc.link_group(orig_group).unwrap().clips(), expected_g0);
+    assert_eq!(doc.link_group(g1).unwrap().clips(), expected_g1);
+    assert_eq!(doc.link_group(g2).unwrap().clips(), expected_g2);
+
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(clip_image(&doc), before);
+}
+
+#[test]
+fn slip_uses_timeline_ticks_across_speeds_and_frozen_linked_primary() {
+    let mut doc = TimelineDoc::new(DocId(313));
+    let t1 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t2 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+
+    // 2.0x clip: [0, 20), source_in=20, avail=[0, 100) -> source window [20, 60]
+    // Timeline slack: [-10, +20] (source_in shifts by 2x timeline ticks).
+    let mut fast = media(0, 20);
+    fast.time_warp = ClipTimeWarp::Linear(2.0);
+    fast.source_in = Tick(20);
+    fast.available_range = Some(range(0, 100));
+    let fast_id = doc.add_clip(t1, fast).unwrap();
+    assert_eq!(
+        slip_feasibility(&doc, fast_id)
+            .unwrap()
+            .contiguous_delta_range,
+        (-10, 20)
+    );
+
+    // 0.5x clip: [30, 50), source_in=10, avail=[0, 30) -> source window [10, 20]
+    // Timeline slack: [-20, +20] (source_in shifts by round(0.5 * delta)).
+    let mut slow = media(30, 50);
+    slow.time_warp = ClipTimeWarp::Linear(0.5);
+    slow.source_in = Tick(10);
+    slow.available_range = Some(range(0, 30));
+    let slow_id = doc.add_clip(t1, slow).unwrap();
+    assert_eq!(
+        slip_feasibility(&doc, slow_id)
+            .unwrap()
+            .contiguous_delta_range,
+        (-20, 20)
+    );
+
+    // Symmetric linked slip: grabbing the 2.0x clip OR the 1.0x clip moves both identically.
+    let mut unit = media(0, 20);
+    unit.source_in = Tick(20);
+    unit.available_range = Some(range(0, 100));
+    let unit_id = doc.add_clip(t2, unit).unwrap();
+    doc.add_link_group(&[fast_id, unit_id]).unwrap();
+
+    assert_eq!(
+        slip_feasibility(&doc, fast_id)
+            .unwrap()
+            .contiguous_delta_range,
+        slip_feasibility(&doc, unit_id)
+            .unwrap()
+            .contiguous_delta_range
+    );
+    let plan = plan_slip(&doc, fast_id, 5).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip(fast_id).unwrap().source_in, Tick(30)); // 20 + 5 * 2
+    assert_eq!(doc.clip(unit_id).unwrap().source_in, Tick(25)); // 20 + 5 * 1
+
+    // Frozen primary (Linear(0.0)) linked with 1.0x peer must NOT fail with WarpBoundsExceeded.
+    let mut frozen = media(60, 80);
+    frozen.time_warp = ClipTimeWarp::Linear(0.0);
+    frozen.source_in = Tick(15);
+    frozen.available_range = Some(range(0, 50));
+    let frozen_id = doc.add_clip(t1, frozen).unwrap();
+
+    let mut peer = media(60, 80);
+    peer.time_warp = ClipTimeWarp::Linear(1.0);
+    peer.source_in = Tick(10);
+    peer.available_range = Some(range(0, 40));
+    let peer_id = doc.add_clip(t2, peer).unwrap();
+    doc.add_link_group(&[frozen_id, peer_id]).unwrap();
+
+    let f = slip_feasibility(&doc, frozen_id).unwrap();
+    assert_eq!(f.contiguous_delta_range, (-10, 10));
+    let frozen_plan = plan_slip(&doc, frozen_id, 4).unwrap().into_inner().unwrap();
+    apply_plan(&mut doc, &frozen_plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(doc.clip(frozen_id).unwrap().source_in, Tick(19));
+    assert_eq!(doc.clip(peer_id).unwrap().source_in, Tick(14));
 }

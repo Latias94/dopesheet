@@ -21,7 +21,7 @@ mod draft;
 #[cfg(feature = "nle")]
 mod geometry;
 #[cfg(feature = "nle")]
-pub(crate) use geometry::transition_translation;
+pub(crate) use geometry::{scale_slip_delta, slip_rate, transition_translation};
 #[cfg(feature = "nle")]
 mod operations;
 #[cfg(feature = "nle")]

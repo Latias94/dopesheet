@@ -272,36 +272,23 @@ impl ClipDrag {
             for op in &plan.delta.forward_ops {
                 match op {
                     EditOp::AddClip { track, clip } | EditOp::ReplaceClip { track, clip, .. } => {
-                        if let ClipAction::Slip(slip_primary) = drag.action {
+                        if let ClipAction::Slip(_) = drag.action {
                             // Reconstruct directly from the committed clip (or undo `sample`) so
-                            // zero-delta identity and linked linear speed ratios stay exact.
+                            // zero-delta identity and per-clip linear slip rates stay exact.
                             let base_clip = if let Some(original) = doc.clip(clip.id) {
                                 original.clone()
                             } else {
                                 let mut fallback = clip.clone();
+                                let rate = crate::nle::slip_rate(fallback.time_warp).unwrap_or(1.0);
+                                let sd = crate::nle::scale_slip_delta(rate, sample)
+                                    .ok_or(CoreError::ArithmeticOverflow)?;
                                 fallback.source_in = clip
                                     .source_in
-                                    .checked_sub(Tick(sample))
+                                    .checked_sub(Tick(sd))
                                     .ok_or(CoreError::ArithmeticOverflow)?;
                                 fallback
                             };
-                            let ratio = if clip.id == slip_primary {
-                                1.0
-                            } else {
-                                match (primary_linear_speed, base_clip.time_warp) {
-                                    (Some(p), ClipTimeWarp::Linear(s))
-                                        if s.to_bits() == p.to_bits() || (s == 0.0 && p == 0.0) =>
-                                    {
-                                        1.0
-                                    }
-                                    (Some(p), ClipTimeWarp::Linear(s))
-                                        if p != 0.0 && (s / p).is_finite() =>
-                                    {
-                                        s / p
-                                    }
-                                    _ => 1.0,
-                                }
-                            };
+                            let ratio = crate::nle::slip_rate(base_clip.time_warp).unwrap_or(1.0);
                             let range = base_clip.range()?;
                             drag.motions.push(PlacementMotion {
                                 track: *track,
@@ -315,6 +302,20 @@ impl ClipDrag {
                         let moves = drag.action.edges(doc, clip.id, &plan);
                         let range = shift_edges(clip.range()?, moves, -sample)?;
                         let mut base_clip = clip.clone();
+                        // Probe plans for Ripple `AutoSplit` allocate a future cloned warp track
+                        // ID that is not committed in `doc` yet. Fall back to the split source's
+                        // committed warp track during LiveReflow preview; `finish()` still builds
+                        // and commits the cloned hidden warp track cleanly.
+                        if let ClipTimeWarp::Curve(warp_ref) = base_clip.time_warp
+                            && doc.track(warp_ref.track_id()).is_none()
+                            && let Some(source_clip) = plan
+                                .splits
+                                .iter()
+                                .find(|s| s.right == clip.id)
+                                .and_then(|s| doc.clip(s.original))
+                        {
+                            base_clip.time_warp = source_clip.time_warp;
+                        }
                         if moves == (true, false) {
                             // Reverse the sample head trim so each update starts at the same phase.
                             base_clip.warp_phase_offset = clip
@@ -417,13 +418,13 @@ impl ClipDrag {
         let avail = clip.available_range?;
         let clip_range = clip.range().ok()?;
         let (start, end) = match clip.time_warp {
-            ClipTimeWarp::Linear(speed) => {
-                let eff_speed = if speed == 0.0 { 1.0 } else { speed };
-                if !eff_speed.is_finite() {
-                    return None;
-                }
+            ClipTimeWarp::Linear(_) => {
+                let eff_speed = crate::nle::slip_rate(clip.time_warp)?;
                 let current_source_in = match self.action {
-                    ClipAction::Slip(_) => i128::from(clip.source_in.0) + i128::from(self.delta),
+                    ClipAction::Slip(_) => {
+                        let sd = crate::nle::scale_slip_delta(eff_speed, self.delta)?;
+                        i128::from(clip.source_in.0) + i128::from(sd)
+                    }
                     _ => i128::from(clip.source_in.0),
                 };
                 // Anchor `start - warp_phase_offset` is invariant across Head trims / Rolls.
@@ -504,9 +505,14 @@ impl ClipDrag {
             shift_edges(range, moves, self.delta).map_or(range.duration(), TickRange::duration)
         });
         let source_in = match self.action {
-            ClipAction::Slip(_) => self
-                .primary_source_in
-                .and_then(|src| src.checked_add(Tick(self.delta))),
+            ClipAction::Slip(_) => self.primary_source_in.and_then(|src| {
+                let rate = self
+                    .primary_linear_speed
+                    .and_then(|s| crate::nle::slip_rate(ClipTimeWarp::Linear(s)))
+                    .unwrap_or(1.0);
+                let sd = crate::nle::scale_slip_delta(rate, self.delta)?;
+                src.checked_add(Tick(sd))
+            }),
             ClipAction::Trim(_, TrimEdge::Head) => self.primary_source_in.and_then(|src| {
                 let Some(speed) = self.primary_linear_speed else {
                     return Some(src);
@@ -624,18 +630,8 @@ impl ClipDrag {
                         });
                         if self.mode == RipplePreviewMode::LiveReflow {
                             let mut clip = motion.clip.clone();
-                            let slip_delta = if ratio.to_bits() == 1.0_f64.to_bits() {
-                                delta
-                            } else {
-                                let scaled = libm::round(delta as f64 * ratio);
-                                if !scaled.is_finite()
-                                    || scaled < -9_223_372_036_854_775_808.0
-                                    || scaled >= 9_223_372_036_854_775_808.0
-                                {
-                                    return Err(CoreError::ArithmeticOverflow);
-                                }
-                                scaled as i64
-                            };
+                            let slip_delta = crate::nle::scale_slip_delta(ratio, delta)
+                                .ok_or(CoreError::ArithmeticOverflow)?;
                             clip.source_in = clip
                                 .source_in
                                 .checked_add(Tick(slip_delta))
@@ -918,5 +914,230 @@ mod tests {
             }
             other => panic!("unexpected feedback: {other:?}"),
         }
+    }
+
+    #[test]
+    fn slip_drag_agrees_across_feasibility_live_reflow_media_bounds_and_commit_for_linear_speeds() {
+        // (speed, source_in, avail, expected_feas, expected_bounds_0, test_delta, expected_src_after)
+        let cases = [
+            (
+                1.0_f64,
+                10_i64,
+                (0_i64, 50_i64),
+                (-10_i64, 20_i64),
+                (90_i64, 140_i64),
+                6_i64,
+                16_i64,
+            ),
+            (
+                2.0_f64,
+                20_i64,
+                (0_i64, 100_i64),
+                (-10_i64, 20_i64),
+                (90_i64, 140_i64),
+                6_i64,
+                32_i64,
+            ),
+            (
+                0.5_f64,
+                10_i64,
+                (0_i64, 30_i64),
+                (-20_i64, 20_i64),
+                (80_i64, 140_i64),
+                6_i64,
+                13_i64,
+            ),
+            (
+                -1.0_f64,
+                30_i64,
+                (0_i64, 50_i64),
+                (-20_i64, 10_i64),
+                (80_i64, 130_i64),
+                6_i64,
+                24_i64,
+            ),
+        ];
+        for (idx, (speed, src_in, avail, expected_feas, bounds0, delta, expected_src)) in
+            cases.into_iter().enumerate()
+        {
+            let mut doc = TimelineDoc::new(DocId(910 + idx as u64));
+            let track = doc
+                .add_track(
+                    None,
+                    TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::StrictNonOverlapping)),
+                )
+                .unwrap();
+            let mut clip = make_clip(100, 120, src_in, Some(avail));
+            clip.time_warp = ClipTimeWarp::Linear(speed);
+            let clip_id = doc.add_clip(track, clip).unwrap();
+
+            let mut drag = ClipDrag::new(
+                &doc,
+                ClipAction::Slip(clip_id),
+                Tick(110),
+                clip_id,
+                tr(100, 120),
+                RipplePreviewMode::LiveReflow,
+                NleEditOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                drag.feasibility.contiguous_delta_range, expected_feas,
+                "speed {speed}"
+            );
+            assert_eq!(
+                drag.media_bounds(&doc),
+                Some(ClipMediaBounds {
+                    track_id: track,
+                    clip_id,
+                    start: Tick(bounds0.0),
+                    end: Tick(bounds0.1),
+                }),
+                "speed {speed} initial bounds"
+            );
+
+            // At min_delta the left media wall meets clip.start (100); at max_delta the right wall meets clip.end (120).
+            drag.update(i128::from(expected_feas.0), None).unwrap();
+            assert_eq!(drag.media_bounds(&doc).unwrap().start, Tick(100));
+            drag.update(i128::from(expected_feas.1), None).unwrap();
+            assert_eq!(drag.media_bounds(&doc).unwrap().end, Tick(120));
+
+            // At `delta`: LiveReflow, media_bounds, feedback, and commit all agree bit-for-bit.
+            drag.update(i128::from(delta), None).unwrap();
+            assert_eq!(drag.clip_data[0].source_in, Tick(expected_src));
+            assert_eq!(
+                drag.media_bounds(&doc),
+                Some(ClipMediaBounds {
+                    track_id: track,
+                    clip_id,
+                    start: Tick(bounds0.0 - delta),
+                    end: Tick(bounds0.1 - delta),
+                }),
+                "speed {speed} shifted bounds"
+            );
+            match drag.feedback() {
+                DragFeedbackKind::Clip {
+                    action: ClipEditKind::Slip,
+                    delta_ticks,
+                    source_in,
+                    ..
+                } => {
+                    assert_eq!(delta_ticks, i128::from(delta));
+                    assert_eq!(source_in, Some(Tick(expected_src)));
+                }
+                other => panic!("unexpected feedback for speed {speed}: {other:?}"),
+            }
+
+            let plan = drag.finish(&doc).unwrap().unwrap();
+            apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+            assert_eq!(doc.clip(clip_id).unwrap().source_in, Tick(expected_src));
+        }
+    }
+
+    #[test]
+    fn live_reflow_autosplit_curve_warp_falls_back_to_committed_warp_track_and_commits_clone() {
+        use crate::ReadView;
+        use crate::curve::{Interpolation, KeyTangent};
+        use crate::id::{ScalarCurveRef, SessionId};
+        use crate::model::{CurveKey, CurveTrack, TrackFlags};
+        use crate::nle::SpanningClipPolicy;
+        use crate::view::{
+            TimelineViewSnapshot, ViewOverlayInput, Viewport2D, build_view_snapshot,
+        };
+
+        let mut doc = TimelineDoc::new(DocId(920));
+        let mut curve = CurveTrack::default();
+        let linear = KeyTangent {
+            interpolation: Interpolation::Linear,
+            ..KeyTangent::default()
+        };
+        curve
+            .insert_key(CurveKey::new(Tick(0), 0.0, linear))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(Tick(100), 100.0, linear))
+            .unwrap();
+        let orig_warp = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let track = doc
+            .add_track(
+                None,
+                TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::StrictNonOverlapping)),
+            )
+            .unwrap();
+        let mut clip = make_clip(0, 40, 0, Some((0, 100)));
+        clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(orig_warp));
+        let clip_id = doc.add_clip(track, clip).unwrap();
+
+        let options = RippleOptions {
+            spanning: SpanningClipPolicy::AutoSplit,
+            preview: RipplePreviewMode::LiveReflow,
+            ..RippleOptions::default()
+        };
+        let mut drag = ClipDrag::new(
+            &doc,
+            ClipAction::Ripple {
+                tracks: alloc::vec![track],
+                pivot: Tick(20),
+                options,
+            },
+            Tick(20),
+            clip_id,
+            tr(0, 40),
+            RipplePreviewMode::LiveReflow,
+            NleEditOptions::default(),
+        )
+        .unwrap();
+        drag.begin_reflow(&mut doc, SessionId(7)).unwrap();
+        let lease = drag.lease.expect("live reflow lease");
+        drag.update(10, None).unwrap();
+
+        // Every LiveReflow clip (including the AutoSplit right fragment) must reference
+        // an existing committed warp TrackId and pass source bounds validation.
+        assert_eq!(drag.clip_data.len(), 2);
+        for preview_clip in &drag.clip_data {
+            let ClipTimeWarp::Curve(warp_ref) = preview_clip.time_warp else {
+                panic!("expected curve warp on preview clip");
+            };
+            assert_eq!(warp_ref.track_id(), orig_warp);
+            let warp_curve = doc.curve_track(warp_ref.track_id()).unwrap();
+            preview_clip
+                .validate_clip_source_bounds(Some(warp_curve))
+                .unwrap();
+        }
+
+        // Publishing reflow and building a view snapshot must succeed with both fragments visible.
+        drag.publish_reflow(&mut doc, lease).unwrap();
+        let mut snapshot = TimelineViewSnapshot::default();
+        let viewport = Viewport2D {
+            time_spanned: 80.0,
+            ..Viewport2D::default()
+        };
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Preview(lease),
+            &viewport,
+            &ViewOverlayInput::default(),
+            &mut snapshot,
+        )
+        .unwrap();
+        assert_eq!(snapshot.clips.len(), 2);
+
+        // Ending the preview lease and committing still emits the cloned independent hidden warp track.
+        doc.cancel_lease(lease).unwrap();
+        let plan = drag.finish(&doc).unwrap().unwrap();
+        let right_id = plan.splits[0].right;
+        apply_plan(&mut doc, &plan).unwrap().into_inner().unwrap();
+        let ClipTimeWarp::Curve(right_warp) = doc.clip(right_id).unwrap().time_warp else {
+            panic!("expected cloned curve warp on committed right fragment");
+        };
+        assert_ne!(right_warp.track_id(), orig_warp);
+        assert!(
+            doc.track(right_warp.track_id())
+                .unwrap()
+                .properties()
+                .flags
+                .contains(TrackFlags::HIDDEN)
+        );
     }
 }

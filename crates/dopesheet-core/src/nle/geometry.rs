@@ -133,6 +133,43 @@ pub fn project_transition_envelope_for_placement(
     Ok(TransitionEnvelope { phase, rising_clip })
 }
 
+/// Effective linear slip rate for converting timeline ticks into `source_in` ticks.
+/// Freeze-frame (`Linear(0.0)`) falls back to `1.0` so slipping a frozen clip scrubs
+/// its held frame 1:1 with timeline ticks and never falsely blocks linked peers.
+/// Non-linear `Curve` warps return `None` (handled 1:1 for single-clip slip or blocked
+/// for multi-clip linked slip).
+pub(crate) fn slip_rate(warp: ClipTimeWarp) -> Option<f64> {
+    match warp {
+        ClipTimeWarp::Linear(speed) => {
+            let eff = if speed == 0.0 { 1.0 } else { speed };
+            eff.is_finite().then_some(eff)
+        }
+        ClipTimeWarp::Curve(_) => None,
+    }
+}
+
+/// Converts a timeline-tick slip `delta` into `source_in` ticks using `rate`.
+pub(crate) fn scale_slip_delta(rate: f64, delta: i64) -> Option<i64> {
+    if delta == 0 {
+        return Some(0);
+    }
+    if rate.to_bits() == 1.0_f64.to_bits() {
+        return Some(delta);
+    }
+    if rate.to_bits() == (-1.0_f64).to_bits() {
+        return delta.checked_neg();
+    }
+    let scaled = libm::round(delta as f64 * rate);
+    // 9_223_372_036_854_775_808.0 == 2^63; strict `<` keeps `as i64` in range.
+    if !scaled.is_finite()
+        || scaled < -9_223_372_036_854_775_808.0
+        || scaled >= 9_223_372_036_854_775_808.0
+    {
+        return None;
+    }
+    Some(scaled as i64)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum MotionKind {
     #[default]
@@ -143,7 +180,7 @@ pub(super) enum MotionKind {
     Head,
     Tail,
     Slip,
-    /// Linked peer slip scaled by `f64::from_bits(bits)` (`peer_speed / primary_speed`).
+    /// Slip scaled from timeline ticks to `source_in` ticks by `f64::from_bits(bits)`.
     SlipScaled(u64),
 }
 
@@ -207,21 +244,8 @@ impl Motion {
     fn slip_delta(&self, delta: i64) -> GeometryResult<i64> {
         match self.kind {
             MotionKind::Slip => Ok(delta),
-            MotionKind::SlipScaled(bits) => {
-                if delta == 0 {
-                    return Ok(0);
-                }
-                let ratio = f64::from_bits(bits);
-                let scaled = libm::round(delta as f64 * ratio);
-                // 9_223_372_036_854_775_808.0 == 2^63; strict `<` keeps `as i64` in range.
-                if !scaled.is_finite()
-                    || scaled < -9_223_372_036_854_775_808.0
-                    || scaled >= 9_223_372_036_854_775_808.0
-                {
-                    return Err(ConstraintBlocker::WarpBoundsExceeded(self.clip.id));
-                }
-                Ok(scaled as i64)
-            }
+            MotionKind::SlipScaled(bits) => scale_slip_delta(f64::from_bits(bits), delta)
+                .ok_or(ConstraintBlocker::WarpBoundsExceeded(self.clip.id)),
             _ => Ok(0),
         }
     }
