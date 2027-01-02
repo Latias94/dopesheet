@@ -45,6 +45,11 @@ impl TimelineSession {
                 tracks.retain(|&track| doc.track(track).is_some());
                 before != tracks.len()
             });
+            self.pinned_curves.update(|tracks| {
+                let before = tracks.len();
+                tracks.retain(|&track| doc.track(track).is_some());
+                before != tracks.len()
+            });
         }
         if changed || self.checked_ripple_tracks != self.ripple_tracks.version {
             self.ripple_tracks.value.retain(|&id| {

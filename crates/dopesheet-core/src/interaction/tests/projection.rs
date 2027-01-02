@@ -1860,6 +1860,14 @@ fn thousand_pointer_changes_leave_static_projection_untouched() {
         ),
         (
             (140., 88.),
+            H::MarkerEdge {
+                track_id: cues,
+                marker_id,
+                is_end: false,
+            },
+        ),
+        (
+            (150., 88.),
             H::Marker {
                 track_id: cues,
                 marker_id,

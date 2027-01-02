@@ -557,9 +557,112 @@ impl CurveDrag {
                 }
                 return Err(error);
             }
+            if !self.validate_preview_warp_dependents(doc)? {
+                // Roll back the preview to the last valid transform when an interior Bézier
+                // overshoot violates dependent clip source bounds or crossfade handle margins.
+                let rollback = self.last;
+                let _ = if self.full_skew {
+                    doc.update_lease_curves(self.lease, |id, key, _| {
+                        let index = self
+                            .tracks
+                            .binary_search_by_key(&id, |track| track.id)
+                            .expect("leased track");
+                        self.tracks[index].apply(key, rollback)
+                    })
+                } else if let Transform::ScaleTime { pivot, factor } = rollback {
+                    doc.scale_multi_key_lease(self.lease, pivot, factor)
+                } else {
+                    doc.update_multi_key_lease(
+                        self.lease,
+                        |id, key| {
+                            let index = self
+                                .tracks
+                                .binary_search_by_key(&id, |track| track.id)
+                                .expect("leased motion track");
+                            self.tracks[index].apply(key, rollback)
+                        },
+                        |track, _, tick| {
+                            let delta = match rollback {
+                                Transform::Translate { ticks, .. } => ticks,
+                                Transform::SkewTime { ticks, .. } => {
+                                    let i = self
+                                        .tracks
+                                        .binary_search_by_key(&track, |m| m.id)
+                                        .expect("leased track");
+                                    scale_ticks(ticks, self.tracks[i].row_fraction)?
+                                }
+                                _ => 0,
+                            };
+                            offset_tick(tick, delta)
+                        },
+                    )
+                };
+                snap.reset();
+                return Ok(None);
+            }
             self.last = transform;
         }
         Ok(guide)
+    }
+
+    fn validate_preview_warp_dependents(&self, doc: &TimelineDoc) -> Result<bool> {
+        for motion in &self.tracks {
+            let track = motion.id;
+            let mut dependents = doc.warp_dependents(track);
+            let Some(first_clip) = dependents.next() else {
+                continue;
+            };
+            let crate::model::preview::ResolvedCurveTrack::Preview(preview) =
+                doc.resolve_curve_track(track, ReadView::Preview(self.lease))?
+            else {
+                continue;
+            };
+            let samples = preview.projected().samples();
+            let default_value = doc.curve_track(track)?.default_value();
+            for clip_id in core::iter::once(first_clip).chain(dependents) {
+                let Some(clip) = doc.clip(clip_id) else {
+                    continue;
+                };
+                let mut min_local = Tick::ZERO;
+                let mut max_local = clip.duration;
+                if let Some(owner) = doc.clip_owner(clip_id)
+                    && let Ok(clip_track) = doc.clip_track(owner)
+                {
+                    for pair in clip_track.clips().windows(2) {
+                        let [left_id, right_id] = *pair else {
+                            continue;
+                        };
+                        let Some(tr) = doc.crossfade(owner, left_id, right_id) else {
+                            continue;
+                        };
+                        if tr.left_clip == clip_id {
+                            let overlap = tr.envelope.phase.duration;
+                            if let Some(tail) = clip.duration.checked_add(overlap) {
+                                max_local = max_local.max(tail);
+                            }
+                        } else if tr.right_clip == clip_id {
+                            let overlap = tr.envelope.phase.duration;
+                            min_local = min_local.min(Tick(-overlap.0));
+                        }
+                    }
+                }
+                let Some(start) = clip.warp_phase_offset.checked_add(min_local) else {
+                    return Ok(false);
+                };
+                let Some(end) = clip.warp_phase_offset.checked_add(max_local) else {
+                    return Ok(false);
+                };
+                let Some(bounds) =
+                    samples.held_range_bounds(start.into(), end.into(), default_value)
+                else {
+                    return Ok(false);
+                };
+                if clip.validate_precomputed_curve_bounds(bounds).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

@@ -290,6 +290,14 @@ enum Gesture {
         changed: bool,
         factor: f64,
     },
+    CurveSculpt {
+        lease: LeaseId,
+        mode: super::CurveSculptMode,
+        factor: f64,
+        keys: Vec<(TrackId, KeyId)>,
+        tracks: Vec<TrackId>,
+        changed: bool,
+    },
     #[cfg(feature = "nle")]
     Clip {
         drag: ClipDrag,
@@ -362,6 +370,96 @@ impl TimelineSession {
             list.clear();
             had
         });
+    }
+
+    /// Captures immutable Ghost reference snapshots of the requested scalar curve tracks
+    /// (deduplicated; ignores non-curve tracks), enforcing `MAX_TRACKS` (64) and `MAX_TOTAL_KEYS` (200k).
+    pub fn capture_ghost_curves(&mut self, doc: &TimelineDoc, tracks: &[TrackId]) -> Result<usize> {
+        self.check_document(doc)?;
+        let mut captured = Vec::new();
+        let mut seen = alloc::collections::BTreeSet::new();
+        for &track in tracks {
+            if !seen.insert(track) {
+                continue;
+            }
+            let Ok(curve) = doc.curve_track(track) else {
+                continue;
+            };
+            let mut pre_values = Vec::new();
+            for (dense, &key_id) in curve.dense_to_key().iter().enumerate() {
+                if let Some(pv) = curve.pre_value_by_key(key_id) {
+                    pre_values.push((dense, pv));
+                }
+            }
+            captured.push(GhostCurveSnapshot {
+                track_id: track,
+                source_doc_id: doc.doc_id(),
+                source_instance: doc.instance_id(),
+                key_ids: curve.dense_to_key().to_vec(),
+                times: curve.times().to_vec(),
+                values: curve.values().to_vec(),
+                tangents: curve.tangents().to_vec(),
+                pre_values,
+                default_value: curve.default_value(),
+                pre_extrapolation: curve.pre_extrapolation,
+                post_extrapolation: curve.post_extrapolation,
+                modifiers: curve.modifiers().to_vec(),
+            });
+        }
+        let count = captured.len();
+        self.set_ghost_curves(captured)?;
+        self.ghost_curves_visible = true;
+        Ok(count)
+    }
+
+    /// Toggles visibility of captured ghost reference curves without clearing them.
+    pub fn toggle_ghost_curves(&mut self) -> bool {
+        self.ghost_curves_visible = !self.ghost_curves_visible;
+        self.ghost_curves_visible
+    }
+
+    /// Plans a one-way atomic `EditDelta` restoring `track` from its captured ghost snapshot, if present.
+    pub fn restore_ghost_curve_plan(
+        &self,
+        doc: &TimelineDoc,
+        track: TrackId,
+    ) -> Result<Option<EditDelta>> {
+        self.check_document(doc)?;
+        let Some(ghost) = self.ghost_curves.iter().find(|g| g.track_id == track) else {
+            return Ok(None);
+        };
+        super::ops::plan_restore_ghost_curve(doc, ghost).map(Some)
+    }
+
+    /// Toggles whether `track` is pinned in this pane's Graph Editor pin list.
+    /// Returns `true` if the track is now pinned.
+    pub fn toggle_pin_curve(&mut self, track: TrackId) -> bool {
+        let mut now_pinned = false;
+        self.pinned_curves.update(|list| {
+            if let Some(pos) = list.iter().position(|&id| id == track) {
+                list.remove(pos);
+                now_pinned = false;
+            } else {
+                list.push(track);
+                now_pinned = true;
+            }
+            true
+        });
+        now_pinned
+    }
+
+    /// Clears all pane-local pinned curves.
+    pub fn clear_pinned_curves(&mut self) {
+        self.pinned_curves.update(|list| {
+            let had = !list.is_empty();
+            list.clear();
+            had
+        });
+    }
+
+    /// Updates this pane's Graph Editor curve isolation mode.
+    pub fn set_curve_isolation(&mut self, mode: CurveIsolationMode) {
+        self.curve_isolation = mode;
     }
 
     /// Active parent subsequence window in child-local ticks, when drilled into a subsequence.
@@ -890,6 +988,19 @@ impl TimelineSession {
         Ok(Some(delta))
     }
 
+    /// Plans the atomic clip `EditPlan` from an active `Clip` gesture without consuming the
+    /// frozen reflow/overlay state (for `CommitPolicy::External` host approval).
+    #[cfg(feature = "nle")]
+    pub fn plan_clip_commit(&self, doc: &TimelineDoc) -> PlanResult<Option<EditPlan>> {
+        let Some(Gesture::Clip { drag, .. }) = &self.gesture else {
+            return Ok(None);
+        };
+        if !self.capabilities.contains(Caps::CLIP_EDIT) {
+            return Err(CoreError::EditRejected("clip edits disabled").into());
+        }
+        drag.finish(doc)
+    }
+
     /// Zero-allocation query returning real-time drag HUD feedback during active edits.
     pub fn active_drag_feedback(&self) -> Option<ActiveDragFeedback> {
         let anchor = self.last_pointer.unwrap_or((0.0, 0.0));
@@ -900,6 +1011,10 @@ impl TimelineSession {
             Gesture::ClipFade(drag) => drag.feedback(),
             Gesture::LoopRange(drag) => drag.feedback(),
             Gesture::Breakdown { factor, .. } => DragFeedbackKind::Breakdown { factor: *factor },
+            Gesture::CurveSculpt { mode, factor, .. } => DragFeedbackKind::CurveSculpt {
+                mode: *mode,
+                factor: *factor,
+            },
             #[cfg(feature = "nle")]
             Gesture::Clip { drag, .. } => drag.feedback(),
             Gesture::Pending(_) | Gesture::Scrub | Gesture::Pan | Gesture::Marquee(_) => {
@@ -921,7 +1036,7 @@ impl Gesture {
             Self::ClipFade(drag) => drag.lease,
             #[cfg(feature = "nle")]
             Self::Clip { drag, .. } => drag.lease,
-            Self::Breakdown { lease, .. } => Some(*lease),
+            Self::Breakdown { lease, .. } | Self::CurveSculpt { lease, .. } => Some(*lease),
             _ => None,
         }
     }
@@ -968,7 +1083,7 @@ impl Gesture {
                 }
             }
             Self::Pan => CursorHint::AllScroll,
-            Self::Scrub | Self::Breakdown { .. } => CursorHint::Grabbing,
+            Self::Scrub | Self::Breakdown { .. } | Self::CurveSculpt { .. } => CursorHint::Grabbing,
         }
     }
 }

@@ -24,9 +24,7 @@ pub(super) enum ClipAction {
         left: ClipId,
         right: ClipId,
     },
-    #[allow(dead_code)] // Constructed in Wave 2-Glue session/press.rs
     Slip(ClipId),
-    #[allow(dead_code)] // Constructed in Wave 2-Glue session/press.rs
     Slide(ClipId),
     Ripple {
         tracks: Vec<TrackId>,

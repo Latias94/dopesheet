@@ -32,7 +32,7 @@ impl TimelineSession {
         }
         self.try_refresh_rows(doc)?;
         match self.gesture {
-            Some(Gesture::Breakdown { .. } | Gesture::Pending(_)) => {
+            Some(Gesture::Breakdown { .. } | Gesture::CurveSculpt { .. } | Gesture::Pending(_)) => {
                 self.last_pointer = Some(pointer);
                 self.last_modifiers = modifiers;
                 return Ok(());
@@ -810,12 +810,13 @@ impl TimelineSession {
             pointer.0,
             profile.drag_scale(modifiers),
         )?;
+        let is_slip = matches!(drag.action, ClipAction::Slip(_));
         let rows = self.rows.borrow();
         let visibility = rows.query(&self.viewport, false);
         let policy = profile.policy(&config, &self.snap_overrides);
         let source = |anchor: crate::Tick| (anchor, drag_x.shift(anchor.into()));
         let mut anchors = [source(drag.anchor); 2];
-        let count = if drag_x.is_zero() {
+        let count = if is_slip || drag_x.is_zero() {
             0
         } else if let Some(second) = drag.second_anchor {
             anchors[1] = source(second);
@@ -858,10 +859,13 @@ impl TimelineSession {
         let anchor = TickReal::from_tick(drag.anchor);
         let guide = best.map(|(guide, _)| guide);
         let previous_delta = drag.delta;
-        let used = drag.update(
-            rounded_delta(drag_x.shift(anchor), anchor),
-            best.map(|(_, delta)| delta),
-        )?;
+        let raw_delta = rounded_delta(drag_x.shift(anchor), anchor);
+        let effective_raw = if is_slip && profile.slip_invert_direction {
+            raw_delta.saturating_neg()
+        } else {
+            raw_delta
+        };
+        let used = drag.update(effective_raw, best.map(|(_, delta)| delta))?;
         if let Some(lease) = drag.lease
             && drag.delta != previous_delta
         {
@@ -871,6 +875,7 @@ impl TimelineSession {
             }
             outcome.lease_event = Some(LeaseEvent::Updated(lease));
         }
+        self.clip_media_bounds = drag.media_bounds(doc);
         self.guide = if used {
             guide
         } else {
@@ -892,11 +897,13 @@ impl TimelineSession {
         if !self.contains(pointer) {
             let changed = self.hovered.is_some()
                 || self.hover_time.is_some()
+                || self.razor_preview.is_some()
                 || self.cursor != CursorHint::Default;
             outcome.cursor = CursorHint::Default;
             outcome.needs_redraw |= changed;
             self.hovered = None;
             self.hover_time = None;
+            self.razor_preview = None;
             self.cursor = CursorHint::Default;
             return;
         }
@@ -950,19 +957,84 @@ impl TimelineSession {
             HitTarget::Marker {
                 track: track_id,
                 marker: marker_id,
-            }
-            | HitTarget::MarkerEdge {
-                track: track_id,
-                marker: marker_id,
-                ..
             } => Some(Hover::Marker {
                 track_id,
                 marker_id,
             }),
+            HitTarget::MarkerEdge {
+                track: track_id,
+                marker: marker_id,
+                edge,
+            } => Some(Hover::MarkerEdge {
+                track_id,
+                marker_id,
+                is_end: edge == crate::interaction::MarkerEdge::End,
+            }),
             HitTarget::TrackRow { track: track_id } => Some(Hover::Row { track_id }),
             _ => None,
         };
-        let next_cursor = hint(hit);
+        #[cfg(feature = "nle")]
+        let next_razor_preview = if self.tool_mode == super::EditToolMode::Razor
+            && self
+                .viewport
+                .pane_y_ranges()
+                .dopesheet
+                .is_some_and(|pane| in_pane(pointer.1, pane))
+        {
+            self.snapped_razor_tick(doc, pointer, self.last_modifiers)
+                .ok()
+                .map(|tick| {
+                    let all_tracks = self.last_modifiers.shift;
+                    let (track_id, clip_id) = match hit {
+                        HitTarget::ClipBody { track, clip }
+                        | HitTarget::ClipEdge { track, clip, .. }
+                        | HitTarget::ClipFadeHandle { track, clip, .. } => {
+                            (Some(track), Some(clip))
+                        }
+                        HitTarget::TrackRow { track } => (Some(track), None),
+                        _ => (None, None),
+                    };
+                    let can_edit = self.capabilities.contains(super::Caps::CLIP_EDIT);
+                    let allowed = can_edit
+                        && if all_tracks {
+                            self.geometry(doc).rows().any(|(t, entry)| {
+                                matches!(entry.kind(), crate::model::TrackKind::Clip(_))
+                                    && super::editable(doc, t)
+                                    && doc.clip_track(t).is_ok_and(|ct| {
+                                        ct.clips().iter().any(|&cid| {
+                                            doc.clip(cid)
+                                                .and_then(|c| c.range().ok())
+                                                .is_some_and(|r| tick > r.start() && tick < r.end())
+                                        })
+                                    })
+                            })
+                        } else if let (Some(t), Some(c)) = (track_id, clip_id) {
+                            super::editable(doc, t)
+                                && doc
+                                    .clip(c)
+                                    .and_then(|data| data.range().ok())
+                                    .is_some_and(|r| tick > r.start() && tick < r.end())
+                        } else {
+                            false
+                        };
+                    crate::view::RazorPreview {
+                        tick,
+                        all_tracks,
+                        track_id,
+                        clip_id,
+                        allowed,
+                    }
+                })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "nle"))]
+        let next_razor_preview = None;
+        let next_cursor = if next_razor_preview.is_some() {
+            CursorHint::Crosshair
+        } else {
+            hint(hit)
+        };
         let next_hover_time = self
             .viewport
             .x_to_tick_real(f64::from(pointer.0))
@@ -971,9 +1043,11 @@ impl TimelineSession {
         outcome.cursor = next_cursor;
         outcome.needs_redraw |= self.hovered != hovered
             || self.hover_time != next_hover_time
+            || self.razor_preview != next_razor_preview
             || self.cursor != next_cursor;
         self.hovered = hovered;
         self.hover_time = next_hover_time;
+        self.razor_preview = next_razor_preview;
         self.cursor = next_cursor;
     }
 
@@ -1023,6 +1097,19 @@ impl TimelineSession {
                         proposal,
                         kind: CommitKind::Breakdown,
                         label: "Breakdown tween",
+                    });
+                outcome.lease_event = Some(if changed {
+                    LeaseEvent::ProposedCommit(lease)
+                } else {
+                    LeaseEvent::Cancelled(lease)
+                });
+            }
+            Gesture::CurveSculpt { lease, changed, .. } => {
+                outcome.pending_action =
+                    finish_breakdown(doc, lease, changed)?.map(|proposal| PendingAction::Curve {
+                        proposal,
+                        kind: CommitKind::Edited,
+                        label: "Curve sculpt",
                     });
                 outcome.lease_event = Some(if changed {
                     LeaseEvent::ProposedCommit(lease)
@@ -1230,6 +1317,8 @@ impl TimelineSession {
         self.guide = None;
         self.value_guide = None;
         self.selection_rect = None;
+        self.clip_media_bounds = None;
+        self.razor_preview = None;
         self.last_pointer = None;
         self.last_drag_direction = core::cmp::Ordering::Equal;
         self.last_drag_viewport = None;

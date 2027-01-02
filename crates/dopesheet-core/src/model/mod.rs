@@ -200,6 +200,7 @@ impl PayloadMetaTable {
         Self { entries }
     }
 
+    #[cfg(feature = "edit")]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<(PayloadMetaKey, PayloadMeta)>()
             + self

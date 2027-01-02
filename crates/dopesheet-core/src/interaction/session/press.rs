@@ -73,9 +73,19 @@ impl TimelineSession {
                 self.start_loop_range(doc, pointer, None)?;
             }
             HitTarget::TrackRow { track } => {
+                #[cfg(feature = "nle")]
+                if self.tool_mode == EditToolMode::Razor && modifiers.shift {
+                    self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
+                    return Ok(());
+                }
                 self.start_marquee(doc, pointer, Some(track), modifiers);
             }
             HitTarget::Empty | HitTarget::CurveSegment { .. } => {
+                #[cfg(feature = "nle")]
+                if self.tool_mode == EditToolMode::Razor && modifiers.shift {
+                    self.try_razor_split(doc, None, pointer, modifiers, outcome)?;
+                    return Ok(());
+                }
                 self.start_marquee(doc, pointer, None, modifiers);
             }
             _ => {
@@ -104,36 +114,13 @@ impl TimelineSession {
                     HitTarget::ClipFadeHandle { track, clip, side } => {
                         #[cfg(feature = "nle")]
                         if self.tool_mode == EditToolMode::Razor {
-                            if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, track)
-                            {
-                                return Ok(());
-                            }
-                            let at = crate::interaction::geometry::round_tick(
-                                self.viewport.x_to_tick_real(f64::from(pointer.0))?,
-                            );
-                            let Some(clip_range) =
-                                doc.clip(clip).and_then(|data| data.range().ok())
-                            else {
-                                return Ok(());
-                            };
-                            if at <= clip_range.start() || at >= clip_range.end() {
-                                return Ok(());
-                            }
-                            if let crate::nle::PlanOutcome::Changed(plan) =
-                                crate::nle::plan_split_with_options(
-                                    doc,
-                                    clip,
-                                    at,
-                                    self.profile.nle_options,
-                                )?
-                            {
-                                outcome.pending_action = Some(PendingAction::Timeline {
-                                    plan,
-                                    required_capabilities: Caps::CLIP_EDIT,
-                                    kind: super::CommitKind::Edited,
-                                    label: "Razor split clip",
-                                });
-                            }
+                            self.try_razor_split(
+                                doc,
+                                Some((track, clip)),
+                                pointer,
+                                modifiers,
+                                outcome,
+                            )?;
                             return Ok(());
                         }
                         let intent = self.intent(modifiers);
@@ -190,36 +177,13 @@ impl TimelineSession {
                         };
                         #[cfg(feature = "nle")]
                         if self.tool_mode == EditToolMode::Razor {
-                            if !self.capabilities.contains(Caps::CLIP_EDIT) || !editable(doc, track)
-                            {
-                                return Ok(());
-                            }
-                            let at = crate::interaction::geometry::round_tick(
-                                self.viewport.x_to_tick_real(f64::from(pointer.0))?,
-                            );
-                            let Some(clip_range) =
-                                doc.clip(clip).and_then(|data| data.range().ok())
-                            else {
-                                return Ok(());
-                            };
-                            if at <= clip_range.start() || at >= clip_range.end() {
-                                return Ok(());
-                            }
-                            if let crate::nle::PlanOutcome::Changed(plan) =
-                                crate::nle::plan_split_with_options(
-                                    doc,
-                                    clip,
-                                    at,
-                                    self.profile.nle_options,
-                                )?
-                            {
-                                outcome.pending_action = Some(PendingAction::Timeline {
-                                    plan,
-                                    required_capabilities: Caps::CLIP_EDIT,
-                                    kind: super::CommitKind::Edited,
-                                    label: "Razor split clip",
-                                });
-                            }
+                            self.try_razor_split(
+                                doc,
+                                Some((track, clip)),
+                                pointer,
+                                modifiers,
+                                outcome,
+                            )?;
                             return Ok(());
                         }
                         let intent = self.intent(modifiers);
@@ -256,6 +220,8 @@ impl TimelineSession {
                                 });
                             }
                             let is_ripple = tool_mode == EditToolMode::Ripple;
+                            let is_slip = tool_mode == EditToolMode::Slip;
+                            let is_slide = tool_mode == EditToolMode::Slide;
                             let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
                             let roll_check = if let (true, Some(clip_edge)) = (is_roll, edge) {
                                 ClipAction::roll(doc, track, clip, clip_edge).map(|_| ())
@@ -267,6 +233,10 @@ impl TimelineSession {
                             } else if self.profile.drag_threshold_px > 0.0 {
                                 let kind = if is_ripple {
                                     super::GestureKind::Ripple
+                                } else if is_slip {
+                                    super::GestureKind::Slip
+                                } else if is_slide {
+                                    super::GestureKind::Slide
                                 } else if is_roll {
                                     super::GestureKind::Roll
                                 } else if edge.is_some() {
@@ -274,11 +244,12 @@ impl TimelineSession {
                                 } else {
                                     super::GestureKind::MoveClips
                                 };
-                                let cursor = if edge.is_some() && !is_ripple {
-                                    CursorHint::ResizeEw
-                                } else {
-                                    CursorHint::Grabbing
-                                };
+                                let cursor =
+                                    if edge.is_some() && !is_ripple && !is_slip && !is_slide {
+                                        CursorHint::ResizeEw
+                                    } else {
+                                        CursorHint::Grabbing
+                                    };
                                 let origin_tick =
                                     self.viewport.x_to_tick_real(f64::from(pointer.0))?;
                                 self.gesture = Some(Gesture::Pending(PendingDrag {
@@ -955,8 +926,10 @@ impl TimelineSession {
             .ok_or(CoreError::InvalidHandle("clip"))?
             .range()?;
         let is_ripple = tool_mode == EditToolMode::Ripple;
+        let is_slip = tool_mode == EditToolMode::Slip;
+        let is_slide = tool_mode == EditToolMode::Slide;
         let is_roll = edge.is_some() && tool_mode == EditToolMode::Roll;
-        let cursor = if edge.is_some() && !is_ripple {
+        let cursor = if edge.is_some() && !is_ripple && !is_slip && !is_slide {
             CursorHint::ResizeEw
         } else {
             CursorHint::Grabbing
@@ -975,6 +948,10 @@ impl TimelineSession {
                 },
                 range.start(),
             )
+        } else if is_slip {
+            (ClipAction::Slip(clip), range.start())
+        } else if is_slide {
+            (ClipAction::Slide(clip), range.start())
         } else if let Some(edge) = edge {
             let (edge_kind, anchor) = match edge {
                 ClipEdge::Start => (TrimEdge::Head, range.start()),
@@ -1038,6 +1015,7 @@ impl TimelineSession {
         }
         drag.begin_reflow(doc, self.id)?;
         drag.second_anchor = second_anchor;
+        self.clip_media_bounds = drag.media_bounds(doc);
         self.gesture_token = state::token();
         self.gesture = Some(Gesture::Clip {
             drag,
@@ -1046,6 +1024,132 @@ impl TimelineSession {
             begin_viewport,
             cursor,
         });
+        Ok(())
+    }
+
+    #[cfg(feature = "nle")]
+    pub(super) fn snapped_razor_tick(
+        &self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        modifiers: Modifiers,
+    ) -> Result<super::Tick> {
+        let raw_real = self.viewport.x_to_tick_real(f64::from(pointer.0))?;
+        let raw_tick = crate::interaction::geometry::round_tick(raw_real);
+        let config = self.profile.drag_config(self.snap_config, modifiers);
+        if !config.enabled_time {
+            return Ok(raw_tick);
+        }
+        let rows = self.rows.borrow();
+        let visibility = rows.query(&self.viewport, false);
+        let policy = self.profile.policy(&config, &self.snap_overrides);
+        let mut snap = super::SnapEngine::new();
+        let result = snap.snap_time_with_policy_and_filter(
+            &config,
+            raw_real,
+            super::SnapContext {
+                doc,
+                viewport: &self.viewport,
+                read_view: super::ReadView::Committed,
+                playhead: self.playback.playhead(),
+                exclusions: super::SnapExclusions::default(),
+            },
+            &policy,
+            super::SnapScope {
+                tracks: self.profile.snap_scope.into(),
+                ..Default::default()
+            },
+            Some(&visibility),
+            |_| true,
+        );
+        Ok(crate::interaction::geometry::round_tick(result.time))
+    }
+
+    #[cfg(feature = "nle")]
+    fn try_razor_split(
+        &self,
+        doc: &TimelineDoc,
+        target: Option<(TrackId, ClipId)>,
+        pointer: Point,
+        modifiers: Modifiers,
+        outcome: &mut InputOutcome,
+    ) -> PlanResult<()> {
+        if !self.capabilities.contains(Caps::CLIP_EDIT) {
+            return Ok(());
+        }
+        let at = self.snapped_razor_tick(doc, pointer, modifiers)?;
+        if modifiers.shift {
+            let mut merged_ops = Vec::new();
+            let mut merged_tracks = Vec::new();
+            let mut merged_splits = Vec::new();
+            let clip_tracks: Vec<TrackId> = self
+                .geometry(doc)
+                .rows()
+                .filter_map(|(t, entry)| {
+                    (matches!(entry.kind(), TrackKind::Clip(_)) && editable(doc, t)).then_some(t)
+                })
+                .collect();
+            for track in clip_tracks {
+                let Ok(clips) = doc.clip_track(track) else {
+                    continue;
+                };
+                for &cid in clips.clips() {
+                    let Some(range) = doc.clip(cid).and_then(|c| c.range().ok()) else {
+                        continue;
+                    };
+                    if at <= range.start() || at >= range.end() {
+                        continue;
+                    }
+                    if let crate::nle::PlanOutcome::Changed(plan) =
+                        crate::nle::plan_split_with_options(doc, cid, at, self.profile.nle_options)?
+                    {
+                        merged_ops.extend(plan.delta.forward_ops);
+                        merged_tracks.extend(plan.affected_tracks);
+                        merged_splits.extend(plan.splits);
+                    }
+                }
+            }
+            if !merged_ops.is_empty() {
+                merged_tracks.sort_unstable();
+                merged_tracks.dedup();
+                let mut delta = crate::transaction::EditDelta::new(doc, merged_ops);
+                delta.dirty_tracks.clone_from(&merged_tracks);
+                outcome.pending_action = Some(PendingAction::Timeline {
+                    plan: crate::nle::EditPlan {
+                        stamp: delta.stamp,
+                        affected_tracks: merged_tracks,
+                        delta,
+                        splits: merged_splits,
+                    },
+                    required_capabilities: Caps::CLIP_EDIT,
+                    kind: super::CommitKind::Edited,
+                    label: "Razor split all tracks",
+                });
+            }
+            return Ok(());
+        }
+        let Some((track, clip)) = target else {
+            return Ok(());
+        };
+        if !editable(doc, track) {
+            return Ok(());
+        }
+        let Some(clip_range) = doc.clip(clip).and_then(|data| data.range().ok()) else {
+            return Ok(());
+        };
+        if at <= clip_range.start() || at >= clip_range.end() {
+            return Ok(());
+        }
+        if let crate::nle::PlanOutcome::Changed(plan) =
+            crate::nle::plan_split_with_options(doc, clip, at, self.profile.nle_options)?
+        {
+            outcome.pending_action = Some(PendingAction::Timeline {
+                plan,
+                required_capabilities: Caps::CLIP_EDIT,
+                kind: super::CommitKind::Edited,
+                label: "Razor split clip",
+            });
+        }
         Ok(())
     }
 }

@@ -90,7 +90,14 @@ impl TimelineSession {
                 && self.contains(pointer_px) =>
             {
                 let hit = self.hit_test(doc, pointer_px);
-                if let super::HitTarget::CurveSegment {
+                if self.tool_mode != super::EditToolMode::Razor
+                    && let super::HitTarget::ClipBody { track, clip } = hit
+                    && let Some(data) = doc.clip(clip)
+                {
+                    outcome.activated_clip = Some((track, clip, data.payload));
+                    outcome.consumed = true;
+                    outcome.needs_redraw = true;
+                } else if let super::HitTarget::CurveSegment {
                     track,
                     left_key,
                     right_key,
@@ -269,6 +276,9 @@ impl TimelineSession {
         let commit = match &self.gesture {
             Some(Gesture::Curve(drag)) => Some((drag.lease, drag.action.commit_intent())),
             Some(Gesture::Marker(drag)) => Some((drag.lease, drag.intent())),
+            Some(Gesture::CurveSculpt { lease, .. }) => {
+                Some((*lease, (CommitKind::Edited, "Curve sculpt")))
+            }
             _ => None,
         };
         if let Some((lease, (kind, label))) = commit {

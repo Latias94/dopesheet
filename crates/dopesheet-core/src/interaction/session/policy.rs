@@ -107,6 +107,7 @@ impl TimelineSession {
             Gesture::Pan => GestureKind::Pan,
             Gesture::Marquee(_) => GestureKind::Marquee,
             Gesture::Breakdown { .. } => GestureKind::Breakdown,
+            Gesture::CurveSculpt { .. } => GestureKind::CurveSculpt,
             Gesture::Pending(pending) => match &pending.kind {
                 PendingKind::Curve { action, .. } => match action {
                     CurveAction::Move { .. } => GestureKind::MoveKeys,
@@ -169,7 +170,7 @@ impl TimelineSession {
         }
         match self.gesture {
             Some(Gesture::Pan) => Some(PointerButton::Middle),
-            None | Some(Gesture::Breakdown { .. }) => None,
+            None | Some(Gesture::Breakdown { .. } | Gesture::CurveSculpt { .. }) => None,
             _ => Some(PointerButton::Primary),
         }
     }

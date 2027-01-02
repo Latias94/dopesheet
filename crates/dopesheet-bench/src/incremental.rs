@@ -396,9 +396,10 @@ impl HoverScene {
             ),
             (
                 (140., 88.),
-                HoverTarget::Marker {
+                HoverTarget::MarkerEdge {
                     track_id: cues,
                     marker_id,
+                    is_end: false,
                 },
             ),
         ];

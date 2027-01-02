@@ -770,6 +770,13 @@ impl<'a> HitTest<'a> {
             .or_else(|| nearest.map(|(_, target)| target))
     }
 
+    #[inline]
+    fn is_curve_interactive(&self, track: TrackId) -> bool {
+        self.overlay.curve_isolation != crate::view::CurveIsolationMode::DimUnpinned
+            || self.overlay.pinned_curves.is_empty()
+            || self.overlay.pinned_curves.contains(&track)
+    }
+
     fn graph_curve_segment(&self, (x, y): Point, pane: Pane) -> Option<HitTarget> {
         let time_real = self.viewport.x_to_tick_real(f64::from(x)).ok()?;
         let tick = super::geometry::round_tick(time_real);
@@ -783,10 +790,9 @@ impl<'a> HitTest<'a> {
         let (disp_min, disp_max) = geometry.display_bounds();
         let disp_span = disp_max - disp_min;
         let mut closest = None;
-        for (track, entry) in geometry
-            .rows()
-            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
-        {
+        for (track, entry) in geometry.rows().filter(|&(track, entry)| {
+            matches!(entry.kind(), TrackKind::Curve(_)) && self.is_curve_interactive(track)
+        }) {
             let TrackKind::Curve(committed) = entry.kind() else {
                 continue;
             };
@@ -902,10 +908,9 @@ impl<'a> HitTest<'a> {
         let radius = f64::from(self.radii.key_px);
         let (min, max) = tick_bounds(self.viewport, x - radius, x + radius);
         let mut closest = None;
-        for (track, entry) in geometry
-            .rows()
-            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
-        {
+        for (track, entry) in geometry.rows().filter(|&(track, entry)| {
+            matches!(entry.kind(), TrackKind::Curve(_)) && self.is_curve_interactive(track)
+        }) {
             let axis = geometry.axis(
                 track,
                 self.overlay
@@ -943,10 +948,9 @@ impl<'a> HitTest<'a> {
         let (x, y) = (f64::from(x), f64::from(y));
         let mut closest = None;
         let (min, max) = tick_bounds(self.viewport, 0.0, f64::from(self.viewport.canvas_px.0));
-        for (track, _) in geometry
-            .rows()
-            .filter(|(_, entry)| matches!(entry.kind(), TrackKind::Curve(_)))
-        {
+        for (track, _) in geometry.rows().filter(|&(track, entry)| {
+            matches!(entry.kind(), TrackKind::Curve(_)) && self.is_curve_interactive(track)
+        }) {
             let hovered = self
                 .overlay
                 .hovered_key()

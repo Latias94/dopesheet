@@ -364,13 +364,136 @@ impl TimelineSession {
                     label: "Add marker",
                 });
             }
-            // Wave 2 will wire these NLE / SubSequence commands to their respective ops.
-            TimelineCommand::RippleDeleteSelection
-            | TimelineCommand::RippleDeleteLoopRange
-            | TimelineCommand::InsertGapAtPlayhead
-            | TimelineCommand::PopSubSequence => {}
+            TimelineCommand::RippleDeleteSelection => {
+                #[cfg(feature = "nle")]
+                {
+                    if !self.capabilities.contains(Caps::CLIP_EDIT)
+                        || self.selection.clips.is_empty()
+                    {
+                        return Ok(());
+                    }
+                    let mut tracks = self.ripple_tracks.clone();
+                    for &cid in &self.selection.clips {
+                        if let Some(owner) = doc.clip_owner(cid) {
+                            tracks.push(owner);
+                        }
+                    }
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    if let crate::nle::PlanOutcome::Changed(plan) =
+                        crate::nle::plan_ripple_delete_clips(
+                            doc,
+                            &self.selection.clips,
+                            &tracks,
+                            self.ripple_options,
+                            self.profile.nle_options,
+                        )?
+                    {
+                        let required =
+                            Caps::required_for_delta(doc, &plan.delta).unwrap_or(Caps::CLIP_EDIT);
+                        if self.capabilities.contains(required) {
+                            outcome.pending_action = Some(PendingAction::Timeline {
+                                plan,
+                                required_capabilities: required,
+                                kind: CommitKind::Rippled,
+                                label: "Ripple delete selection",
+                            });
+                        }
+                    }
+                }
+            }
+            TimelineCommand::RippleDeleteLoopRange => {
+                #[cfg(feature = "nle")]
+                {
+                    if !self.capabilities.contains(Caps::CLIP_EDIT) {
+                        return Ok(());
+                    }
+                    let Some(range) = self.effective_loop_selection().filter(|r| !r.is_empty())
+                    else {
+                        return Ok(());
+                    };
+                    let mut tracks = self.ripple_tracks.clone();
+                    for (t, entry) in self.geometry(doc).rows() {
+                        if matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                            && editable(doc, t)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    if !tracks.is_empty()
+                        && let crate::nle::PlanOutcome::Changed(plan) =
+                            crate::nle::plan_ripple_delete_range(
+                                doc,
+                                &tracks,
+                                range,
+                                self.ripple_options,
+                                self.profile.nle_options,
+                            )?
+                    {
+                        let required =
+                            Caps::required_for_delta(doc, &plan.delta).unwrap_or(Caps::CLIP_EDIT);
+                        if self.capabilities.contains(required) {
+                            outcome.pending_action = Some(PendingAction::Timeline {
+                                plan,
+                                required_capabilities: required,
+                                kind: CommitKind::Rippled,
+                                label: "Ripple delete loop range",
+                            });
+                        }
+                    }
+                }
+            }
+            TimelineCommand::InsertGapAtPlayhead => {
+                #[cfg(feature = "nle")]
+                {
+                    if !self.capabilities.contains(Caps::CLIP_EDIT) {
+                        return Ok(());
+                    }
+                    let at = self.playback.playhead().floor_tick();
+                    let duration = Tick(doc.timebase().ticks_per_second.max(1));
+                    let mut tracks = self.ripple_tracks.clone();
+                    for (t, entry) in self.geometry(doc).rows() {
+                        if matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                            && editable(doc, t)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                    tracks.sort_unstable();
+                    tracks.dedup();
+                    if !tracks.is_empty()
+                        && let crate::nle::PlanOutcome::Changed(plan) = crate::nle::plan_insert_gap(
+                            doc,
+                            &tracks,
+                            at,
+                            duration,
+                            self.ripple_options,
+                            self.profile.nle_options,
+                        )?
+                    {
+                        let required =
+                            Caps::required_for_delta(doc, &plan.delta).unwrap_or(Caps::CLIP_EDIT);
+                        if self.capabilities.contains(required) {
+                            outcome.pending_action = Some(PendingAction::Timeline {
+                                plan,
+                                required_capabilities: required,
+                                kind: CommitKind::Rippled,
+                                label: "Insert gap",
+                            });
+                        }
+                    }
+                }
+            }
+            TimelineCommand::PopSubSequence => {}
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
-            TimelineCommand::JumpPrevKeyOfType(_) | TimelineCommand::JumpNextKeyOfType(_) => {}
+            TimelineCommand::JumpPrevKeyOfType(kt) | TimelineCommand::JumpNextKeyOfType(kt) => {
+                let forward = matches!(cmd, TimelineCommand::JumpNextKeyOfType(_));
+                let target = self.adjacent_key_of_type(doc, kt, forward);
+                outcome.playback_interval =
+                    Some(self.playback.seek_with_cause(target, SeekCause::KeyJump));
+            }
             JumpPrevKey | JumpNextKey => {
                 let target = self.adjacent_key(doc, cmd == JumpNextKey);
                 outcome.playback_interval =
@@ -495,6 +618,41 @@ impl TimelineSession {
             .map(TickReal::from_tick)
             .min_by_key(|&time| time.diff_signed_u128(now).1)
             .unwrap_or(now)
+    }
+
+    fn adjacent_key_of_type(
+        &self,
+        doc: &TimelineDoc,
+        kind: crate::model::KeyframeType,
+        forward: bool,
+    ) -> TickReal {
+        let now = self.playback.playhead();
+        let geometry = self.geometry(doc);
+        let mut best: Option<(u128, TickReal)> = None;
+        for (track_id, entry) in geometry.rows() {
+            let keys = geometry.keys(track_id, entry);
+            let matching_tick = if forward {
+                keys.within(now.floor_tick(), Tick::MAX)
+                    .find(|k| {
+                        TickReal::from_tick(k.tick) > now && doc.key_type(track_id, k.id) == kind
+                    })
+                    .map(|k| TickReal::from_tick(k.tick))
+            } else {
+                keys.within(Tick::MIN, now.ceil_tick().unwrap_or(Tick::MAX))
+                    .filter(|k| {
+                        TickReal::from_tick(k.tick) < now && doc.key_type(track_id, k.id) == kind
+                    })
+                    .last()
+                    .map(|k| TickReal::from_tick(k.tick))
+            };
+            if let Some(time) = matching_tick {
+                let dist = time.diff_signed_u128(now).1;
+                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    best = Some((dist, time));
+                }
+            }
+        }
+        best.map_or(now, |(_, t)| t)
     }
 
     fn visible_selection(&self, doc: &TimelineDoc) -> SelectionSet {

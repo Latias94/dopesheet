@@ -170,23 +170,44 @@ pub use time::{
     TimeSigChange, TimeSigMap, Timebase,
 };
 
+pub use eval::{
+    MappedChildTime, MotionPathSample, ParentTimeMap, compute_child_active_range,
+    compute_child_active_range_for_child, map_child_to_parent, map_child_to_parent_detailed,
+    map_child_to_parent_with_doc, map_parent_to_child, map_parent_to_child_detailed,
+    map_parent_to_child_with_doc, sample_motion_path_2d,
+};
 #[cfg(feature = "edit")]
 pub use interaction::{
-    ActiveDragFeedback, BoundsScope, CaptureEffect, ClipEditKind, ClipFieldEdit, ClipboardCommand,
-    CurveSculptMode, DragFeedbackKind, EdgeAutoPanConfig, EditCapabilities, EditToolMode,
-    HistoryCommand, InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, LoopEdge,
-    MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery, PendingAction, PlaybackController,
-    PlayheadFollowMode, RepaintHint, RetimePivotMode, SeekCause, SessionPreferences, SnapPolicy,
-    SnapScope, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
-    WheelGranularity, plan_clip_field_edit, plan_key_field_edit, plan_marker_field_edit,
+    ActiveDragFeedback, BoundsScope, BreadcrumbItem, CaptureEffect, ClipEditKind, ClipFieldEdit,
+    ClipboardCommand, CurveSculptMode, DragFeedbackKind, EdgeAutoPanConfig, EditCapabilities,
+    EditToolMode, EulerFilterOptions, HistoryCommand, InteractionProfile, KeyBinding, KeyFieldEdit,
+    KeyMap, LoopEdge, MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery, PendingAction,
+    PlaybackController, PlayheadFollowMode, RepaintHint, RetimePivotMode, SeekCause,
+    SessionPreferences, SnapPolicy, SnapScope, SubSequenceFrame, SubSequenceNavStack,
+    TimeWarpConvertPolicy, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
+    WheelGranularity, plan_align_quat_hemispheres, plan_break_tangents, plan_clip_field_edit,
+    plan_curve_sculpt, plan_enable_clip_time_warp_curve, plan_euler_filter, plan_flatten_tangents,
+    plan_insert_speed_ramp_point, plan_key_field_edit, plan_marker_field_edit,
+    plan_remove_payload_meta, plan_rename_track, plan_restore_ghost_curve,
+    plan_set_compound_values, plan_set_discrete_key_payload, plan_set_discrete_kind,
+    plan_set_key_types, plan_set_tangent_weighted, plan_set_track_ruler_pinned,
+    plan_unify_tangents, plan_upsert_payload_meta, sculpt_curve_keys_into,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
 #[cfg(feature = "edit")]
 pub use nle::{
     ConstraintBlocker, CrossfadeEditPolicy, EditFeasibility, EditPlan, FadePlacement, FadeSide,
-    FadeSplitPolicy, MarkerRipplePolicy, NleEditOptions, PlanError, PlanOutcome, PlanResult,
-    RippleOptions, RipplePreviewMode, SpanningClipPolicy, SplitMap, SplitRecord,
+    FadeSplitPolicy, LinkEditPolicy, LinkPolicy, MarkerRipplePolicy, NleEditOptions, PlanError,
+    PlanOutcome, PlanResult, RippleOptions, RipplePreviewMode, SpanningClipPolicy, SplitMap,
+    SplitRecord,
+};
+#[cfg(feature = "nle")]
+pub use nle::{
+    check_insert_gap, check_ripple_delete_clips, check_ripple_delete_range, plan_insert_gap,
+    plan_ripple_delete_clips, plan_ripple_delete_range, plan_slide, plan_slide_with_options,
+    plan_slip, plan_slip_with_options, slide_feasibility, slide_feasibility_with_options,
+    slip_feasibility, slip_feasibility_with_options,
 };
 #[cfg(feature = "edit")]
 pub use transaction::{

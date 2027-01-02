@@ -45,10 +45,13 @@ pub use rotation_eval::{
 };
 pub use subsequence::{
     ChannelSelector, CompiledSubSequencePlan, InstancePathId, InstanceSelector,
-    LogicalSubSequenceBinding, SubSequenceBinding, SubSequenceBudgets, SubSequenceClipSample,
-    SubSequenceConfig, SubSequenceEventHit, SubSequenceRef, SubSequenceResolver,
-    SubSequenceWorkspace, evaluate_logical_subsequence_curves, evaluate_subsequence_curves,
-    sample_subsequence_clips, sample_subsequence_events,
+    LogicalSubSequenceBinding, MappedChildTime, ParentTimeMap, SubSequenceBinding,
+    SubSequenceBudgets, SubSequenceClipSample, SubSequenceConfig, SubSequenceEventHit,
+    SubSequenceRef, SubSequenceResolver, SubSequenceWorkspace, compute_child_active_range,
+    compute_child_active_range_for_child, evaluate_logical_subsequence_curves,
+    evaluate_subsequence_curves, map_child_to_parent, map_child_to_parent_detailed,
+    map_child_to_parent_with_doc, map_parent_to_child, map_parent_to_child_detailed,
+    map_parent_to_child_with_doc, sample_subsequence_clips, sample_subsequence_events,
 };
 
 use alloc::vec::Vec;

@@ -995,9 +995,35 @@ fn failed_warp_release_cancels_the_pointer_and_lease() {
     begin(&mut view, &mut doc, (x, y));
     let mut history = HistoryStack::default();
     let stamp = doc.stamp();
+    // Live warp-curve drag rejects out-of-bounds overshoot immediately during drag, keeping
+    // preview valid and leaving committed document unchanged on release.
     view.handle_input(&mut doc, motion((x, 30.))).unwrap();
+    view.handle_input_uncontrolled(&mut doc, &mut history, up((x, 30.)))
+        .unwrap();
+    assert_eq!(view.captured_button(), None);
+    assert_eq!(doc.active_preview_stamp(), None);
+    assert_eq!(doc.stamp(), stamp);
+
+    // Also verify a release-time commit failure (e.g. stale history head) cancels capture & lease.
+    let mut stale_history = HistoryStack::default();
+    let mut other_doc = setup(607);
+    let _ = add_curve(&mut other_doc, None, [key(0, 0.)]);
+    let applied = other_doc
+        .apply_owned(EditDelta::new(
+            &other_doc,
+            vec![EditOp::AddTrack {
+                parent: None,
+                kind: TrackKind::Group,
+            }],
+        ))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    stale_history.record(applied, "Advance head").unwrap();
+    begin(&mut view, &mut doc, (x, y));
+    view.handle_input(&mut doc, motion((x, y + 4.))).unwrap();
     assert!(
-        view.handle_input_uncontrolled(&mut doc, &mut history, up((x, 30.)))
+        view.handle_input_uncontrolled(&mut doc, &mut stale_history, up((x, y + 4.)))
             .is_err()
     );
     assert_eq!(view.captured_button(), None);

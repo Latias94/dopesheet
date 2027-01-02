@@ -108,6 +108,17 @@ impl TimelineSession {
         {
             return Ok(());
         }
+        // Alt+dragging a point marker (duration == 0) promotes it into a range marker.
+        let edge = if edge.is_none()
+            && modifiers.alt
+            && !modifiers.shift
+            && !modifiers.toggle()
+            && doc.marker(marker).is_some_and(|m| m.range.is_empty())
+        {
+            Some(MarkerEdge::End)
+        } else {
+            edge
+        };
         let origin_tick = self.viewport.x_to_tick_real(f64::from(origin.0))?;
         if self.profile.drag_threshold_px > 0.0 {
             self.gesture = Some(Gesture::Pending(super::PendingDrag {
