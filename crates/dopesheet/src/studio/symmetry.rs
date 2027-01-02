@@ -137,7 +137,9 @@ fn match_left_right_word(s: &str, i: usize) -> Option<(usize, &'static str)> {
         true
     } else {
         let prev = bytes[i - 1];
-        is_separator(prev) || (is_upper_first && !is_all_upper && prev.is_ascii_lowercase())
+        is_separator(prev)
+            || prev.is_ascii_digit()
+            || (is_upper_first && !is_all_upper && prev.is_ascii_lowercase())
     };
     let end = i + token_len;
     let next_ok = if end == bytes.len() {

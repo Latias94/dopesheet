@@ -2,21 +2,28 @@
 //! / discrete / quaternion inspection, `RulerMode` timecode formatting/parsing, selection-scoped
 //! blur-commit / Escape-cancel text edit state, and atomic multi-select batch transaction planners.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 
-use crate::curve::{Interpolation, KeyTangent, QuatInterp, TangentFlags, TangentMode, quat_dot};
+use crate::curve::{
+    Extrapolation, Interpolation, QuatInterp, TangentFlags, TangentMode, eval_span_at_real,
+    extrapolation_endpoint_slope, map_extrapolation, quat_dot,
+};
 use crate::error::{CoreError, Result};
 use crate::eval::evaluate_curve_at;
 use crate::format::{StackLabel, format_ruler_tick};
-use crate::id::{ChannelGroupId, ClipId, KeyId, MarkerId, PayloadId, TrackId};
+use crate::id::{
+    ChannelGroupId, ClipId, DocId, DocumentStamp, InstanceId, KeyId, LeaseId, MarkerId, PayloadId,
+    SessionId, TrackId,
+};
 use crate::interaction::{SelectionSet, plan_set_key_tangents};
 use crate::model::{
-    ChannelGroup, ClipFades, ClipTimeWarp, CurveKey, DiscreteKind, FadeEnvelope, KeyframeType,
+    ChannelGroup, ClipFades, ClipTimeWarp, CurveTrack, DiscreteKind, FadeEnvelope, KeyframeType,
     PayloadMeta, PayloadMetaKey, TimelineDoc, TrackKind,
+    preview::{KeyCollisionPolicy, LocalEditIntent},
 };
 use crate::time::ruler::RulerMode;
 use crate::time::{SmpteTimecode, Tick, TickReal, Timebase};
-use crate::transaction::{EditDelta, EditOp, EditOutcome};
+use crate::transaction::{EditDelta, EditOp, EditOutcome, PreparedEdit};
 
 /// Identifier for an editable inspector field.
 pub type FieldId = u64;
@@ -76,13 +83,266 @@ pub struct KeyInspectorSnapshot {
 /// Aggregated inspector snapshot for a [`ChannelGroup`] (`Vec2`, `Vec3`, `Vec4`, `ColorRgba`, `Euler`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompoundInspectorSnapshot {
+    pub stamp: DocumentStamp,
     pub group_id: ChannelGroupId,
     pub kind_label: &'static str,
     pub track_ids: Vec<TrackId>,
     pub tick: Tick,
-    pub values: Vec<f64>,
+    /// Raw authored curve values at `tick` (exact key value if a key exists at `tick`, otherwise
+    /// base spline evaluation without curve modifiers).
+    pub authored_values: Vec<f64>,
+    /// Fully evaluated curve values at `tick` including curve modifiers (for display).
+    pub evaluated_values: Vec<f64>,
     pub is_color_rgba: bool,
     pub is_euler: bool,
+}
+
+/// Non-consuming commit artifact prepared by [`CompoundEditSession::prepare_commit`].
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum CompoundCommitPlan {
+    /// All dirty channels are existing keys covered by the active preview lease (bound to exact
+    /// [`crate::id::PreviewStamp`]). Commit via [`TimelineDoc::publish_prepared`].
+    Prepared(PreparedEdit),
+    /// At least one dirty channel inserts a new key at `tick`. Commit atomically via
+    /// [`crate::transaction::apply_delta`] / [`TimelineDoc::apply_owned`].
+    Delta(EditDelta),
+}
+
+/// Live-preview compound inspector editing session (`Begin -> Live Update -> Non-Consuming
+/// Freeze/Prepare -> Single Commit / Cancel`) so multi-pane observers see live curve previews
+/// while dragging color pickers, sliders, or vector scrubbers.
+#[derive(Clone, Debug)]
+pub struct CompoundEditSession {
+    stamp: DocumentStamp,
+    owner: SessionId,
+    group_id: ChannelGroupId,
+    tick: Tick,
+    track_ids: Vec<TrackId>,
+    existing_key_ids: Vec<Option<KeyId>>,
+    base_authored_values: Vec<f64>,
+    current_values: Vec<f64>,
+    dirty_mask: u8,
+    lease: Option<LeaseId>,
+    frozen: bool,
+}
+
+impl CompoundEditSession {
+    /// Starts a live compound edit from `snapshot`. Validates `snapshot.stamp`, group structure,
+    /// and editability of every member track atomically before opening a multi-key preview lease
+    /// for all member tracks that already have a key at `snapshot.tick`.
+    pub fn begin(
+        doc: &mut TimelineDoc,
+        owner: SessionId,
+        snapshot: &CompoundInspectorSnapshot,
+    ) -> Result<Self> {
+        validate_compound_snapshot(doc, snapshot)?;
+        for &tid in &snapshot.track_ids {
+            doc.ensure_track_editable(tid)?;
+        }
+
+        let mut existing_key_ids = Vec::with_capacity(snapshot.track_ids.len());
+        let mut existing_curves = Vec::new();
+        for &tid in &snapshot.track_ids {
+            let curve = doc.curve_track(tid)?;
+            if let Ok(dense) = curve.times().binary_search(&snapshot.tick) {
+                let key_id = curve.dense_to_key()[dense];
+                existing_key_ids.push(Some(key_id));
+                existing_curves.push((tid, vec![key_id]));
+            } else {
+                existing_key_ids.push(None);
+            }
+        }
+
+        let lease = if existing_curves.is_empty() {
+            None
+        } else {
+            Some(doc.begin_multi_key_lease(
+                owner,
+                &existing_curves,
+                &[],
+                &[],
+                KeyCollisionPolicy::OverwriteExisting,
+                LocalEditIntent {
+                    collision_policy: KeyCollisionPolicy::OverwriteExisting,
+                    recalculate_tangents: true,
+                },
+            )?)
+        };
+
+        Ok(Self {
+            stamp: snapshot.stamp,
+            owner,
+            group_id: snapshot.group_id,
+            tick: snapshot.tick,
+            track_ids: snapshot.track_ids.clone(),
+            existing_key_ids,
+            base_authored_values: snapshot.authored_values.clone(),
+            current_values: snapshot.authored_values.clone(),
+            dirty_mask: 0,
+            lease,
+            frozen: false,
+        })
+    }
+
+    #[inline]
+    pub const fn stamp(&self) -> DocumentStamp {
+        self.stamp
+    }
+
+    #[inline]
+    pub const fn owner(&self) -> SessionId {
+        self.owner
+    }
+
+    #[inline]
+    pub const fn group_id(&self) -> ChannelGroupId {
+        self.group_id
+    }
+
+    #[inline]
+    pub const fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    #[inline]
+    pub const fn lease(&self) -> Option<LeaseId> {
+        self.lease
+    }
+
+    #[inline]
+    pub const fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    #[inline]
+    pub const fn dirty_mask(&self) -> u8 {
+        self.dirty_mask
+    }
+
+    #[inline]
+    pub fn current_values(&self) -> &[f64] {
+        &self.current_values
+    }
+
+    /// Applies live preview updates for the channels indicated by `dirty_mask`.
+    /// Untouched channels keep their raw authored base values and are never overwritten.
+    pub fn update(
+        &mut self,
+        doc: &mut TimelineDoc,
+        values: &[f64],
+        dirty_mask: u8,
+    ) -> Result<bool> {
+        if self.frozen {
+            return Err(CoreError::EditRejected("compound edit awaiting commit"));
+        }
+        doc.validate_stamp(self.stamp)?;
+        if values.len() != self.track_ids.len() {
+            return Err(CoreError::EditRejected(
+                "compound value count does not match group arity",
+            ));
+        }
+        let valid_bits = channel_mask_for_len(self.track_ids.len());
+        let applied_mask = dirty_mask & valid_bits;
+        let mut next_values = self.current_values.clone();
+        let mut any_changed = false;
+        for (i, &val) in values.iter().enumerate() {
+            if (applied_mask & (1u8 << i)) != 0 {
+                if !val.is_finite() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
+                }
+                if next_values[i].to_bits() != val.to_bits() {
+                    next_values[i] = val;
+                    any_changed = true;
+                }
+            }
+        }
+        let next_mask = self.dirty_mask | applied_mask;
+        if let Some(lease) = self.lease {
+            let track_ids = &self.track_ids;
+            doc.update_local_lease(lease, |track, key| {
+                let Some(idx) = track_ids.iter().position(|&t| t == track) else {
+                    return Ok(key.begin);
+                };
+                if (next_mask & (1u8 << idx)) == 0 {
+                    return Ok(key.begin);
+                }
+                let new_val = next_values[idx];
+                let delta_v = new_val - key.begin.value;
+                if !delta_v.is_finite() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("compound channel delta"));
+                }
+                let mut updated = key.begin;
+                updated.value = new_val;
+                if let Some(pre) = updated.pre_value.as_mut() {
+                    let shifted = *pre + delta_v;
+                    if !shifted.is_finite() {
+                        return Err(CoreError::NonFiniteOrOutOfDomain(
+                            "compound channel pre_value",
+                        ));
+                    }
+                    *pre = shifted;
+                }
+                Ok(updated)
+            })?;
+        }
+        self.current_values = next_values;
+        self.dirty_mask = next_mask;
+        Ok(any_changed)
+    }
+
+    /// Prepares a non-consuming commit artifact without releasing any open preview lease,
+    /// freezing the session against further live updates until the host accepts or calls
+    /// [`Self::cancel`].
+    pub fn prepare_commit(&mut self, doc: &TimelineDoc) -> Result<Option<CompoundCommitPlan>> {
+        doc.validate_stamp(self.stamp)?;
+        let mut any_dirty_changed = false;
+        let mut needs_insert = false;
+        for i in 0..self.track_ids.len() {
+            if (self.dirty_mask & (1u8 << i)) != 0
+                && self.current_values[i].to_bits() != self.base_authored_values[i].to_bits()
+            {
+                any_dirty_changed = true;
+                if self.existing_key_ids[i].is_none() {
+                    needs_insert = true;
+                }
+            }
+        }
+        if !any_dirty_changed {
+            return Ok(None);
+        }
+        if !needs_insert {
+            let lease = self
+                .lease
+                .ok_or(CoreError::EditRejected("missing compound preview lease"))?;
+            return match doc.prepare_lease(lease)? {
+                EditOutcome::NoChange => Ok(None),
+                EditOutcome::Changed(prepared) => {
+                    self.frozen = true;
+                    Ok(Some(CompoundCommitPlan::Prepared(prepared)))
+                }
+            };
+        }
+        let delta = crate::interaction::plan_set_compound_values(
+            doc,
+            self.group_id,
+            self.tick,
+            &self.current_values,
+        )?;
+        if delta.forward_ops.is_empty() {
+            return Ok(None);
+        }
+        self.frozen = true;
+        Ok(Some(CompoundCommitPlan::Delta(delta)))
+    }
+
+    /// Cancels the active preview lease (if still active), restoring exact Begin state.
+    pub fn cancel(self, doc: &mut TimelineDoc) -> Result<bool> {
+        if let Some(lease) = self.lease {
+            return doc.cancel_lease(lease);
+        }
+        Ok(false)
+    }
 }
 
 /// Inspector snapshot for a [`TrackKind::Discrete`] track and its relevant payload metadata entries.
@@ -307,10 +567,12 @@ impl SelectionKey {
     }
 }
 
-/// Wrapper around [`TextEditState`] bound to `(SelectionKey, FieldId)` so switching selection
-/// automatically discards stale text drafts instead of committing them to the wrong target.
+/// Wrapper around [`TextEditState`] bound to `((InstanceId, DocId), SelectionKey, FieldId)` so
+/// switching documents or selections automatically discards stale text drafts instead of
+/// committing them to the wrong target.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ScopedTextEdit {
+    doc_identity: Option<(InstanceId, DocId)>,
     scope: Option<(SelectionKey, FieldId)>,
     inner: TextEditState,
 }
@@ -318,9 +580,14 @@ pub struct ScopedTextEdit {
 impl ScopedTextEdit {
     pub const fn new() -> Self {
         Self {
+            doc_identity: None,
             scope: None,
             inner: TextEditState::new(),
         }
+    }
+
+    pub const fn active_doc_identity(&self) -> Option<(InstanceId, DocId)> {
+        self.doc_identity
     }
 
     pub const fn active_scope(&self) -> Option<(SelectionKey, FieldId)> {
@@ -343,11 +610,12 @@ impl ScopedTextEdit {
         &self.inner
     }
 
-    /// Cancels and clears the active draft if `selection` differs from the bound selection scope.
-    /// Returns `true` if a stale draft was cleared.
-    pub fn sync_selection(&mut self, selection: SelectionKey) -> bool {
+    /// Cancels and clears the active draft if `doc`'s `(InstanceId, DocId)` or `selection`
+    /// differs from the bound scope. Returns `true` if a stale draft was cleared.
+    pub fn sync_selection(&mut self, doc: &TimelineDoc, selection: SelectionKey) -> bool {
+        let identity = (doc.instance_id(), doc.doc_id());
         if let Some((bound, _)) = self.scope
-            && bound != selection
+            && (self.doc_identity != Some(identity) || bound != selection)
         {
             self.cancel();
             return true;
@@ -355,51 +623,64 @@ impl ScopedTextEdit {
         false
     }
 
-    pub fn begin(&mut self, selection: SelectionKey, field_id: FieldId, initial: &str) {
+    pub fn begin(
+        &mut self,
+        doc: &TimelineDoc,
+        selection: SelectionKey,
+        field_id: FieldId,
+        initial: &str,
+    ) {
+        self.doc_identity = Some((doc.instance_id(), doc.doc_id()));
         self.scope = Some((selection, field_id));
         self.inner.begin(field_id, initial);
     }
 
-    /// Begins editing `(selection, field_id)`. Only flushes a prior dirty draft if the
-    /// `selection` scope is unchanged; switching selection silently discards stale drafts.
+    /// Begins editing `(doc, selection, field_id)`. Only flushes a prior dirty draft if both the
+    /// document identity and `selection` scope are unchanged; switching document or selection
+    /// silently discards stale drafts.
     pub fn begin_or_flush(
         &mut self,
+        doc: &TimelineDoc,
         selection: SelectionKey,
         field_id: FieldId,
         initial: &str,
     ) -> Option<(SelectionKey, FieldId, String)> {
-        if self.sync_selection(selection) {
-            self.begin(selection, field_id, initial);
+        if self.sync_selection(doc, selection) {
+            self.begin(doc, selection, field_id, initial);
             return None;
         }
         let flushed = self
             .inner
             .begin_or_flush(field_id, initial)
             .map(|(prev_field, draft)| (selection, prev_field, draft));
+        self.doc_identity = Some((doc.instance_id(), doc.doc_id()));
         self.scope = Some((selection, field_id));
         flushed
     }
 
     pub fn cancel(&mut self) -> bool {
+        self.doc_identity = None;
         self.scope = None;
         self.inner.cancel()
     }
 
-    /// Evaluates Enter / Escape / focus-loss transitions for `(selection, field_id)`.
-    /// If the selection changed while a draft was open, cancels immediately and returns
-    /// [`TextEditOutcome::Cancel`].
+    /// Evaluates Enter / Escape / focus-loss transitions for `(doc, selection, field_id)`.
+    /// If the document identity or selection changed while a draft was open, cancels immediately
+    /// and returns [`TextEditOutcome::Cancel`].
     pub fn step(
         &mut self,
+        doc: &TimelineDoc,
         selection: SelectionKey,
         field_id: FieldId,
         has_focus: bool,
         enter_pressed: bool,
         escape_pressed: bool,
     ) -> TextEditOutcome {
-        if self.sync_selection(selection) {
+        if self.sync_selection(doc, selection) {
             return TextEditOutcome::Cancel;
         }
-        if self.scope != Some((selection, field_id)) {
+        let identity = (doc.instance_id(), doc.doc_id());
+        if self.doc_identity != Some(identity) || self.scope != Some((selection, field_id)) {
             return TextEditOutcome::Idle;
         }
         let outcome = self
@@ -410,6 +691,7 @@ impl ScopedTextEdit {
             TextEditOutcome::Commit | TextEditOutcome::Cancel | TextEditOutcome::Idle
         ) && !self.inner.is_active()
         {
+            self.doc_identity = None;
             self.scope = None;
         }
         outcome
@@ -516,123 +798,127 @@ impl InspectorModel {
         out
     }
 
-    /// Inspects a [`ChannelGroup`] when all selected keys or tracks belong to a common group
-    /// (falling back to the primary selected track's first group), evaluating all member channels
-    /// at the selected key's timestamp or `fallback_tick`.
+    /// Inspects a [`ChannelGroup`] deterministically anchored to `selection.primary_key()` or
+    /// `selection.primary_track()`, preferring a group containing every selected track and falling
+    /// back to the primary track's first group. Records both raw authored values (without curve
+    /// modifiers) and fully evaluated display values at the primary key's tick or `fallback_tick`.
     pub fn inspect_compound(
         doc: &TimelineDoc,
         selection: &SelectionSet,
         fallback_tick: Tick,
     ) -> Option<CompoundInspectorSnapshot> {
         let mut selected_tracks = Vec::new();
-        let mut tick = fallback_tick;
-
-        if !selection.keys.is_empty() {
-            for &(t, k) in &selection.keys {
+        let (primary, tick) = if let Some((primary_track, primary_key)) = selection.primary_key() {
+            for &(t, _) in &selection.keys {
                 if !selected_tracks.contains(&t) {
                     selected_tracks.push(t);
                 }
-                if selected_tracks.len() == 1
-                    && let Ok(curve) = doc.curve_track(t)
-                    && let Some(key) = curve.key(k)
-                {
-                    tick = key.tick;
-                }
             }
-        } else if !selection.tracks.is_empty() {
+            let key_tick = doc
+                .track(primary_track)
+                .and_then(|entry| match entry.kind() {
+                    TrackKind::Curve(c) => c.key(primary_key).map(|k| k.tick),
+                    TrackKind::Quat(q) => q.dense_index(primary_key).map(|i| q.times()[i]),
+                    TrackKind::Discrete(d) => d.dense_index(primary_key).map(|i| d.times()[i]),
+                    _ => None,
+                })
+                .unwrap_or(fallback_tick);
+            (primary_track, key_tick)
+        } else {
+            let primary_track = selection.primary_track()?;
             for &t in &selection.tracks {
                 if !selected_tracks.contains(&t) {
                     selected_tracks.push(t);
                 }
             }
-        } else {
-            return None;
-        }
+            (primary_track, fallback_tick)
+        };
 
-        let primary = *selected_tracks.first()?;
         // Prefer a group containing every selected track; otherwise take the first group containing `primary`.
         let (group_id, group) = doc
             .channel_groups_for_track(primary)
             .find(|(_, g)| selected_tracks.iter().all(|t| g.tracks().contains(t)))
             .or_else(|| doc.channel_groups_for_track(primary).next())?;
 
-        let (kind_label, is_color_rgba, is_euler) = match group {
-            ChannelGroup::Vec2(_) => ("Vec2", false, false),
-            ChannelGroup::Vec3(_) => ("Vec3", false, false),
-            ChannelGroup::Vec4(_) => ("Vec4", false, false),
-            ChannelGroup::ColorRgba(_) => ("Color RGBA", true, false),
-            ChannelGroup::Euler { .. } => ("Euler", false, true),
-        };
+        let (kind_label, is_color_rgba, is_euler) = group_kind_meta(group);
         let track_ids = group.tracks().to_vec();
-        let mut values = Vec::with_capacity(track_ids.len());
+        let mut authored_values = Vec::with_capacity(track_ids.len());
+        let mut evaluated_values = Vec::with_capacity(track_ids.len());
         let eval_time = TickReal::from_tick(tick);
         for &tid in &track_ids {
-            let v = evaluate_curve_at(doc, tid, eval_time, None).unwrap_or(0.0);
-            values.push(v);
+            let authored = doc
+                .curve_track(tid)
+                .map_or(0.0, |curve| evaluate_curve_authored_at(curve, tick));
+            let evaluated = evaluate_curve_at(doc, tid, eval_time, None).unwrap_or(authored);
+            authored_values.push(authored);
+            evaluated_values.push(evaluated);
         }
 
         Some(CompoundInspectorSnapshot {
+            stamp: doc.stamp(),
             group_id,
             kind_label,
             track_ids,
             tick,
-            values,
+            authored_values,
+            evaluated_values,
             is_color_rgba,
             is_euler,
         })
     }
 
     /// Plans a single atomic batch delta updating (or inserting) keys at `snap.tick` across all
-    /// editable member tracks of a [`CompoundInspectorSnapshot`].
+    /// member tracks of a [`CompoundInspectorSnapshot`], delegating to core
+    /// [`crate::interaction::plan_set_compound_values`] to preserve `pre_value`, recalculate
+    /// tangents, and reject locked member tracks atomically.
     pub fn plan_set_compound_values(
         doc: &TimelineDoc,
         snap: &CompoundInspectorSnapshot,
         values: &[f64],
     ) -> Result<EditOutcome> {
+        let full_mask = channel_mask_for_len(snap.track_ids.len());
+        Self::plan_set_compound_values_masked(doc, snap, values, full_mask)
+    }
+
+    /// Plans an atomic compound edit merging only channels selected by `dirty_mask` against
+    /// `snap.authored_values`, so untouched channels never overwrite raw authored keys with
+    /// modifier-clamped outputs.
+    pub fn plan_set_compound_values_masked(
+        doc: &TimelineDoc,
+        snap: &CompoundInspectorSnapshot,
+        values: &[f64],
+        dirty_mask: u8,
+    ) -> Result<EditOutcome> {
+        validate_compound_snapshot(doc, snap)?;
         if values.len() != snap.track_ids.len() {
             return Err(CoreError::EditRejected(
                 "compound value count does not match group arity",
             ));
         }
-        let mut ops = Vec::new();
-        let mut dirty = Vec::new();
-        for (&track_id, &val) in snap.track_ids.iter().zip(values.iter()) {
-            if !val.is_finite() {
-                return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
+        let valid_mask = dirty_mask & channel_mask_for_len(snap.track_ids.len());
+        if valid_mask == 0 {
+            for &tid in &snap.track_ids {
+                doc.ensure_track_editable(tid)?;
             }
-            if doc.ensure_track_editable(track_id).is_err() {
-                continue;
-            }
-            let Ok(curve) = doc.curve_track(track_id) else {
-                continue;
-            };
-            if let Ok(dense) = curve.times().binary_search(&snap.tick) {
-                let key_id = curve.dense_to_key()[dense];
-                if let Some(mut key) = curve.key(key_id) {
-                    if key.value.to_bits() == val.to_bits() {
-                        continue;
-                    }
-                    key.value = val;
-                    ops.push(EditOp::UpdateCurveKey {
-                        track: track_id,
-                        id: key_id,
-                        key,
-                    });
-                    dirty.push(track_id);
-                }
-            } else {
-                ops.push(EditOp::InsertCurveKey {
-                    track: track_id,
-                    key: CurveKey::new(snap.tick, val, KeyTangent::default()),
-                });
-                dirty.push(track_id);
-            }
-        }
-        if ops.is_empty() {
             return Ok(EditOutcome::NoChange);
         }
-        let mut delta = EditDelta::new(doc, ops);
-        delta.dirty_tracks = dirty;
+        let mut merged = Vec::with_capacity(snap.track_ids.len());
+        for i in 0..snap.track_ids.len() {
+            if (valid_mask & (1u8 << i)) != 0 {
+                let val = values[i];
+                if !val.is_finite() {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("compound channel value"));
+                }
+                merged.push(val);
+            } else {
+                merged.push(snap.authored_values[i]);
+            }
+        }
+        let delta =
+            crate::interaction::plan_set_compound_values(doc, snap.group_id, snap.tick, &merged)?;
+        if delta.forward_ops.is_empty() {
+            return Ok(EditOutcome::NoChange);
+        }
         Ok(EditOutcome::Changed(delta))
     }
 
@@ -1141,4 +1427,154 @@ fn parse_colon_seconds(s: &str) -> Result<f64> {
         return Err(CoreError::NonFiniteOrOutOfDomain("non-finite time"));
     }
     Ok(if negative { -total } else { total })
+}
+
+const fn group_kind_meta(group: &ChannelGroup) -> (&'static str, bool, bool) {
+    match group {
+        ChannelGroup::Vec2(_) => ("Vec2", false, false),
+        ChannelGroup::Vec3(_) => ("Vec3", false, false),
+        ChannelGroup::Vec4(_) => ("Vec4", false, false),
+        ChannelGroup::ColorRgba(_) => ("Color RGBA", true, false),
+        ChannelGroup::Euler { .. } => ("Euler", false, true),
+    }
+}
+
+const fn channel_mask_for_len(len: usize) -> u8 {
+    if len >= 8 { u8::MAX } else { (1u8 << len) - 1 }
+}
+
+fn validate_compound_snapshot(doc: &TimelineDoc, snap: &CompoundInspectorSnapshot) -> Result<()> {
+    doc.validate_stamp(snap.stamp)?;
+    let group = doc
+        .channel_group(snap.group_id)
+        .ok_or(CoreError::InvalidHandle("channel group"))?;
+    let (expected_label, expected_rgba, expected_euler) = group_kind_meta(group);
+    let tracks = group.tracks();
+    if snap.kind_label != expected_label
+        || snap.is_color_rgba != expected_rgba
+        || snap.is_euler != expected_euler
+        || snap.track_ids.as_slice() != tracks
+        || snap.authored_values.len() != tracks.len()
+    {
+        return Err(CoreError::EditRejected(
+            "compound snapshot does not match current channel group",
+        ));
+    }
+    for &tid in tracks {
+        doc.curve_track(tid)?;
+    }
+    Ok(())
+}
+
+/// Evaluates `curve` at `tick` using only its raw authored keys and extrapolation
+/// (strictly without curve modifiers), matching `dopesheet-core`'s authored base evaluation.
+fn evaluate_curve_authored_at(curve: &CurveTrack, tick: Tick) -> f64 {
+    let times = curve.times();
+    let values = curve.values();
+    let len = times.len();
+    if len == 0 {
+        return curve.default_value();
+    }
+    if len == 1 {
+        return values[0];
+    }
+    if let Ok(idx) = times.binary_search(&tick) {
+        return values[idx];
+    }
+
+    let samples = curve.samples();
+    let tangents = curve.tangents();
+    let time = TickReal::from_tick(tick);
+    let first = times[0];
+    let last_idx = len - 1;
+    let last = times[last_idx];
+
+    let eval_in_span = |sample_time: TickReal| -> f64 {
+        if sample_time == TickReal::from_tick(last) {
+            return values[last_idx];
+        }
+        let right = times
+            .partition_point(|&t| TickReal::from_tick(t) <= sample_time)
+            .clamp(1, last_idx);
+        let left = right - 1;
+        let t0 = times[left];
+        let v0 = values[left];
+        if sample_time == TickReal::from_tick(t0) {
+            return v0;
+        }
+        let v1 = samples.right_in_value(right).unwrap_or(values[right]);
+        eval_span_at_real(
+            t0,
+            v0,
+            &tangents[left],
+            times[right],
+            v1,
+            &tangents[right],
+            sample_time,
+        )
+    };
+
+    if tick < first || tick > last {
+        let before = tick < first;
+        let mode = if before {
+            curve.pre_extrapolation
+        } else {
+            curve.post_extrapolation
+        };
+        let delta = if mode == Extrapolation::CycleWithOffset {
+            values[last_idx] - values[0]
+        } else {
+            0.0
+        };
+        let slopes = if mode == Extrapolation::Linear {
+            if before {
+                let tan = tangents[0];
+                let v1 = samples.right_in_value(1).unwrap_or(values[1]);
+                let slope = extrapolation_endpoint_slope(
+                    Some((tan.in_dt, tan.in_dv)),
+                    (times[0], values[0]),
+                    (times[1], v1),
+                );
+                [slope, 0.0]
+            } else {
+                let tan = tangents[last_idx];
+                let v1 = samples.right_in_value(last_idx).unwrap_or(values[last_idx]);
+                let slope = extrapolation_endpoint_slope(
+                    Some((tan.out_dt, tan.out_dv)),
+                    (times[last_idx - 1], values[last_idx - 1]),
+                    (times[last_idx], v1),
+                );
+                [0.0, slope]
+            }
+        } else {
+            [0.0; 2]
+        };
+        let map = map_extrapolation(
+            time,
+            first,
+            last,
+            curve.pre_extrapolation,
+            curve.post_extrapolation,
+            delta,
+            slopes,
+        );
+        if matches!(mode, Extrapolation::Hold | Extrapolation::Linear) {
+            let endpoint = if before {
+                samples.right_in_value(0).unwrap_or(values[0])
+            } else {
+                values[last_idx]
+            };
+            return map.linear_slope.map_or(endpoint, |slope| {
+                endpoint + slope * time.diff_f64(map.mapped_time)
+            });
+        }
+        let value = eval_in_span(map.mapped_time);
+        return if map.value_offset == 0.0 {
+            value
+        } else {
+            value + map.value_offset
+        };
+    }
+
+    eval_in_span(time)
 }

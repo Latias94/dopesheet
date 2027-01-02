@@ -2,8 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::error::Result;
-use crate::interaction::{EditToolMode, PlayheadFollowMode, TimelineSession};
+use crate::error::{CoreError, Result};
+use crate::interaction::{
+    EditCapabilities as Caps, EditToolMode, PlayheadFollowMode, TimelineCommand, TimelineSession,
+};
 use crate::model::{TimelineDoc, TrackKind};
 use crate::time::{Tick, TickRange};
 use crate::view::{CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, ViewMode};
@@ -69,7 +71,7 @@ pub enum ToolbarAction {
 /// Returns `Ok(true)` if any visible session state changed.
 pub fn apply_toolbar_action(
     session: &mut TimelineSession,
-    doc: &TimelineDoc,
+    doc: &mut TimelineDoc,
     action: ToolbarAction,
 ) -> Result<bool> {
     match action {
@@ -77,7 +79,12 @@ pub fn apply_toolbar_action(
             if session.tool_mode == mode {
                 return Ok(false);
             }
+            let leaving_razor =
+                session.tool_mode == EditToolMode::Razor && mode != EditToolMode::Razor;
             session.tool_mode = mode;
+            if leaving_razor {
+                session.clear_hover();
+            }
             Ok(true)
         }
         ToolbarAction::ToggleSnap => {
@@ -169,6 +176,9 @@ pub fn apply_toolbar_action(
             Ok(true)
         }
         ToolbarAction::ToggleLoop => {
+            if !session.edit_capabilities().contains(Caps::TRANSPORT) {
+                return Ok(false);
+            }
             if session.loop_enabled() {
                 session.set_loop_enabled(false);
                 return Ok(true);
@@ -199,8 +209,17 @@ pub fn apply_toolbar_action(
             Ok(session.loop_enabled())
         }
         ToolbarAction::ToggleRetimeCage => {
-            session.retime_cage_enabled = !session.retime_cage_enabled;
-            Ok(true)
+            let before = session.retime_cage_enabled;
+            let before_gesture = session.active_gesture();
+            session
+                .execute_command(doc, TimelineCommand::ToggleRetimeCage)
+                .map_err(|err| match err {
+                    crate::nle::PlanError::Core(e) => e,
+                    crate::nle::PlanError::Blocked(_) => {
+                        CoreError::EditRejected("retime cage toggle blocked")
+                    }
+                })?;
+            Ok(session.retime_cage_enabled != before || session.active_gesture() != before_gesture)
         }
         ToolbarAction::SetViewMode(mode) => {
             let mut candidate = session.viewport;
@@ -209,8 +228,12 @@ pub fn apply_toolbar_action(
             if session.viewport.mode == mode {
                 return Ok(false);
             }
+            let prev_mode = session.viewport.mode;
             session.viewport.mode = mode;
-            session.reconcile_viewport(doc)?;
+            if let Err(err) = session.reconcile_viewport(doc) {
+                session.viewport.mode = prev_mode;
+                return Err(err);
+            }
             Ok(true)
         }
     }
