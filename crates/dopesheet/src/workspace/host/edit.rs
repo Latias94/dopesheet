@@ -2,8 +2,9 @@ use super::{
     ApplyReceipt, CoalesceKey, CommitKind, CoreError, DocumentStamp, EditCapabilities, EditDelta,
     EditOutcome, HistoryCommand, HistoryJumpStamp, KeyClipboard, MISSING_PANE, MultiViewHost,
     PaneLinkPolicy, Result, SessionId, String, TrackId, Vec, plan_move_sibling, plan_move_track,
-    transactions::Payload,
+    transactions::{Payload, PendingPreviewOwnership},
 };
+use crate::PreviewStamp;
 
 impl MultiViewHost {
     /// Finish all interrupted gestures first, then replay replacements in order.
@@ -36,6 +37,9 @@ impl MultiViewHost {
             viewport.ruler_mode = viewport
                 .ruler_mode
                 .resolve_for_timebase(self.doc.timebase());
+            viewport.secondary_ruler_mode = viewport
+                .secondary_ruler_mode
+                .map(|mode| mode.resolve_for_timebase(self.doc.timebase()));
             pane.session
                 .reconcile_publication(&mut self.doc, receipts, origin == Some(id))?;
         }
@@ -214,22 +218,39 @@ impl MultiViewHost {
                 return Err(err);
             }
         };
+        let active_compound_preview = self
+            .compound_edit
+            .as_ref()
+            .and_then(|(_, session)| session.lease())
+            .and_then(|lease| {
+                self.doc
+                    .active_preview_stamp()
+                    .filter(|&(active, _)| active == lease)
+                    .map(|(lease, preview_seq)| PreviewStamp { lease, preview_seq })
+            });
         let stage_res = match plan {
-            crate::studio::CompoundCommitPlan::Prepared(prepared) => self.stage(
-                Some(id),
-                Payload::Prepared(alloc::boxed::Box::new(prepared)),
-                CommitKind::Edited,
-                label,
-                EditCapabilities::KEY_EDIT,
-                None,
-            ),
-            crate::studio::CompoundCommitPlan::Delta(delta) => self.stage(
+            crate::studio::CompoundCommitPlan::Prepared(prepared) => {
+                let preview = prepared.preview_stamp().or(active_compound_preview);
+                self.stage_with_ownership(
+                    Some(id),
+                    Payload::Prepared(alloc::boxed::Box::new(prepared)),
+                    CommitKind::Edited,
+                    label,
+                    EditCapabilities::KEY_EDIT,
+                    None,
+                    PendingPreviewOwnership::CompoundEdit { preview },
+                )
+            }
+            crate::studio::CompoundCommitPlan::Delta(delta) => self.stage_with_ownership(
                 Some(id),
                 Payload::Delta(delta),
                 CommitKind::Edited,
                 label,
                 EditCapabilities::KEY_EDIT,
                 None,
+                PendingPreviewOwnership::CompoundEdit {
+                    preview: active_compound_preview,
+                },
             ),
         };
         if let Err(err) = stage_res {
@@ -248,13 +269,14 @@ impl MultiViewHost {
         let lease = session.lease();
         let was_frozen = session.is_frozen();
         let cancelled = session.cancel(&mut self.doc)?;
+        self.observe_preview();
+        self.clear_stale_frozen_pending(owner);
         if self.pending.as_ref().is_some_and(|tx| {
             tx.origin() == Some(owner)
                 && ((lease.is_some() && tx.preview_stamp().map(|s| s.lease) == lease) || was_frozen)
         }) {
             self.pending = None;
         }
-        self.observe_preview();
         Ok(cancelled || lease.is_none())
     }
 
@@ -357,6 +379,31 @@ impl MultiViewHost {
             return Err(CoreError::EditRejected("missing edit capability"));
         }
         Ok(())
+    }
+
+    /// Applies Auto-Key changes at pane `id`'s current playhead according to its
+    /// [`crate::AutoKeyMode`], respecting [`EditCapabilities::KEY_EDIT`], `CommitPolicy`, and
+    /// `HistoryPolicy`.
+    pub fn apply_auto_key(
+        &mut self,
+        id: SessionId,
+        changes: &[crate::AutoKeyChange],
+    ) -> Result<Option<ApplyReceipt>> {
+        let (mode, tick) = {
+            let (_, pane) = self.sync_pane(id)?;
+            (
+                pane.session.auto_key_mode,
+                pane.session.playback().playhead().floor_tick(),
+            )
+        };
+        if mode == crate::AutoKeyMode::Off || changes.is_empty() {
+            return Ok(None);
+        }
+        self.require_capabilities(id, EditCapabilities::KEY_EDIT)?;
+        let Some(delta) = crate::plan_auto_key(&self.doc, mode, tick, changes)? else {
+            return Ok(None);
+        };
+        self.apply_outcome_from(Some(id), EditOutcome::Changed(delta), "Auto-key")
     }
 
     pub fn apply_key_field_edit(

@@ -7,7 +7,11 @@ use super::{
     Viewport2D, delta_from_commit_proposal, plan_move_sibling, plan_move_track,
     plan_toggle_track_flag,
 };
-use super::{CommitDecision, PendingTransaction, PublishedTransaction, transactions::Payload};
+use super::{
+    CommitDecision, PendingTransaction, PublishedTransaction,
+    transactions::{Payload, PendingPreviewOwnership},
+};
+use crate::PreviewStamp;
 use alloc::boxed::Box;
 
 struct InputState {
@@ -354,14 +358,18 @@ impl MultiViewHost {
                         .session
                         .enter_awaiting_commit();
                     let token = self.panes[&id].session.active_gesture_token();
-                    if let Err(err) = self.stage_with_gesture(
+                    if let Err(err) = self.stage_with_ownership(
                         Some(id),
                         Payload::Plan(plan),
                         kind,
                         label,
                         EditCapabilities::CLIP_EDIT,
                         None,
-                        Some((token, lease_stamp)),
+                        PendingPreviewOwnership::FrozenGesture {
+                            token,
+                            preview: lease_stamp
+                                .map(|(lease, preview_seq)| PreviewStamp { lease, preview_seq }),
+                        },
                     ) {
                         out.lease_event = self.cancel_release(id)?;
                         return Err(err.into());
@@ -405,14 +413,18 @@ impl MultiViewHost {
                         splits: crate::nle::SplitMap::default(),
                         delta,
                     };
-                    if let Err(err) = self.stage_with_gesture(
+                    if let Err(err) = self.stage_with_ownership(
                         Some(id),
                         Payload::Plan(plan),
                         kind,
                         label,
                         EditCapabilities::CLIP_EDIT,
                         None,
-                        Some((token, lease_stamp)),
+                        PendingPreviewOwnership::FrozenGesture {
+                            token,
+                            preview: lease_stamp
+                                .map(|(lease, preview_seq)| PreviewStamp { lease, preview_seq }),
+                        },
                     ) {
                         out.lease_event = self.cancel_release(id)?;
                         return Err(err.into());
@@ -442,21 +454,22 @@ impl MultiViewHost {
                 .prepare_curve_sculpt_commit(&self.doc)
             {
                 Ok(Some(prepared)) => {
-                    let lease = prepared.preview_stamp().map(|s| s.lease);
+                    let preview = prepared.preview_stamp();
+                    let lease = preview.map(|s| s.lease);
                     self.panes
                         .get_mut(&id)
                         .unwrap()
                         .session
                         .enter_awaiting_commit();
                     let token = self.panes[&id].session.active_gesture_token();
-                    if let Err(err) = self.stage_with_gesture(
+                    if let Err(err) = self.stage_with_ownership(
                         Some(id),
                         Payload::Prepared(Box::new(prepared)),
                         kind,
                         label,
                         EditCapabilities::KEY_EDIT,
                         None,
-                        Some((token, None)),
+                        PendingPreviewOwnership::FrozenGesture { token, preview },
                     ) {
                         out.lease_event = self.cancel_release(id)?;
                         return Err(err.into());
@@ -482,12 +495,8 @@ impl MultiViewHost {
                 out.lease_event = self.cancel_release(id)?;
             }
             if staged? {
-                self.panes
-                    .get_mut(&id)
-                    .unwrap()
-                    .session
-                    .enter_awaiting_commit();
                 out.lease_event = Some(LeaseEvent::ProposedCommit(lease));
+                out.proposal_id = self.panes[&id].session.active_gesture_token();
             }
         } else if self.panes[&id].session.active_gesture() == Some(GestureKind::DuplicateKeys) {
             match self.panes[&id].session.plan_duplicate_commit(&self.doc) {
@@ -543,18 +552,35 @@ impl MultiViewHost {
         kind: CommitKind,
         label: &str,
     ) -> Result<bool> {
+        self.ensure_available()?;
         let Some(edit) = self.doc.prepare_lease(lease)?.into_inner() else {
             return Ok(false);
         };
-        self.stage(
+        if !self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .edit_capabilities()
+            .allows_delta(&self.doc, edit.delta())
+        {
+            return Err(CoreError::EditRejected("missing edit capability"));
+        }
+        let preview = edit.preview_stamp();
+        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        if !session.is_awaiting_commit() {
+            session.enter_awaiting_commit();
+        }
+        let token = session.active_gesture_token();
+        self.stage_with_ownership(
             Some(id),
             Payload::Prepared(Box::new(edit)),
             kind,
             label,
             EditCapabilities::empty(),
             None,
+            PendingPreviewOwnership::FrozenGesture { token, preview },
         )?;
-        Ok(true)
+        Ok(self.pending.is_some())
     }
     pub fn stop(&mut self, id: SessionId) -> PlanResult<InputOutcome> {
         let before = self.before_input(id)?;
@@ -758,18 +784,22 @@ impl MultiViewHost {
                 else {
                     unreachable!("validated timeline action")
                 };
-                let frozen = self.panes[&id]
-                    .session
-                    .is_awaiting_commit()
-                    .then(|| (self.panes[&id].session.active_gesture_token(), None));
-                self.stage_with_gesture(
+                let ownership = if self.panes[&id].session.is_awaiting_commit() {
+                    PendingPreviewOwnership::FrozenGesture {
+                        token: self.panes[&id].session.active_gesture_token(),
+                        preview: None,
+                    }
+                } else {
+                    PendingPreviewOwnership::None
+                };
+                self.stage_with_ownership(
                     Some(id),
                     Payload::Plan(plan),
                     kind,
                     label,
                     required_capabilities,
                     None,
-                    frozen,
+                    ownership,
                 )?;
             }
             _ => return Err(CoreError::EditRejected("unsupported pending action")),
@@ -812,16 +842,14 @@ impl MultiViewHost {
                 self.cancel_gesture(id)?;
             }
             if staged? {
-                self.panes
-                    .get_mut(&id)
-                    .unwrap()
-                    .session
-                    .enter_awaiting_commit();
                 return self.route_pending();
             }
         }
         if active == Some(GestureKind::CurveSculpt) {
             return self.commit_curve_sculpt(id);
+        }
+        if active == Some(GestureKind::TimeExtend) {
+            return self.commit_time_extend(id);
         }
         Ok(None)
     }
@@ -891,20 +919,21 @@ impl MultiViewHost {
             .prepare_curve_sculpt_commit(&self.doc)
         {
             Ok(Some(prepared)) => {
+                let preview = prepared.preview_stamp();
                 self.panes
                     .get_mut(&id)
                     .unwrap()
                     .session
                     .enter_awaiting_commit();
                 let token = self.panes[&id].session.active_gesture_token();
-                if let Err(err) = self.stage_with_gesture(
+                if let Err(err) = self.stage_with_ownership(
                     Some(id),
                     Payload::Prepared(Box::new(prepared)),
                     CommitKind::Edited,
                     "Curve sculpt",
                     EditCapabilities::KEY_EDIT,
                     None,
-                    Some((token, None)),
+                    PendingPreviewOwnership::FrozenGesture { token, preview },
                 ) {
                     self.cancel_gesture(id)?;
                     return Err(err);
@@ -937,6 +966,98 @@ impl MultiViewHost {
         }
         let cancelled = self.cancel_gesture(id)?;
         Ok(cancelled.gesture == Some(GestureKind::CurveSculpt))
+    }
+
+    /// Begins a live keyframe `TimeExtend` gesture on pane `id` across all visible editable
+    /// `Curve`, `Quat`, and `Discrete` tracks, capturing keys strictly on `side` of `pivot`.
+    pub fn begin_time_extend(
+        &mut self,
+        id: SessionId,
+        side: crate::TimeExtendSide,
+        pivot: crate::Tick,
+    ) -> Result<bool> {
+        self.ensure_available()?;
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane.session.begin_time_extend(doc, side, pivot);
+        self.observe_preview();
+        result
+    }
+
+    /// Updates an active `TimeExtend` gesture live at `0 B` heap allocation on pane `id`.
+    pub fn update_time_extend(&mut self, id: SessionId, delta_ticks: i64) -> Result<bool> {
+        if self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .is_awaiting_commit()
+        {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane.session.update_time_extend(doc, delta_ticks);
+        self.observe_preview();
+        result
+    }
+
+    /// Commits (or freezes non-consumingly under [`CommitPolicy::External`](crate::CommitPolicy::External))
+    /// an active `TimeExtend` gesture on pane `id`.
+    pub fn commit_time_extend(&mut self, id: SessionId) -> Result<Option<ApplyReceipt>> {
+        let (_, pane) = self.sync_pane(id)?;
+        if pane.session.active_gesture() != Some(GestureKind::TimeExtend) {
+            return Ok(None);
+        }
+        self.ensure_available()?;
+        match self.panes[&id].session.prepare_time_extend(&self.doc) {
+            Ok(Some(prepared)) => {
+                let preview = prepared.preview_stamp();
+                self.panes
+                    .get_mut(&id)
+                    .unwrap()
+                    .session
+                    .enter_awaiting_commit();
+                let token = self.panes[&id].session.active_gesture_token();
+                if let Err(err) = self.stage_with_ownership(
+                    Some(id),
+                    Payload::Prepared(Box::new(prepared)),
+                    CommitKind::Retimed,
+                    "Time extend",
+                    EditCapabilities::KEY_EDIT,
+                    None,
+                    PendingPreviewOwnership::FrozenGesture { token, preview },
+                ) {
+                    self.cancel_gesture(id)?;
+                    return Err(err);
+                }
+                if self.pending.is_none() {
+                    self.cancel_gesture(id)?;
+                    return Ok(None);
+                }
+                self.route_pending()
+            }
+            Ok(None) => {
+                self.cancel_gesture(id)?;
+                Ok(None)
+            }
+            Err(err) => {
+                self.cancel_gesture(id)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Cancels an active or frozen `TimeExtend` gesture on pane `id` and releases its lease.
+    pub fn cancel_time_extend(&mut self, id: SessionId) -> Result<bool> {
+        self.reconcile_external_doc_edit()?;
+        let active = self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .active_gesture();
+        if active != Some(GestureKind::TimeExtend) {
+            return Ok(false);
+        }
+        let cancelled = self.cancel_gesture(id)?;
+        Ok(cancelled.gesture == Some(GestureKind::TimeExtend))
     }
     /// Drain a pending release once. A closed pane has no pending capture.
     pub fn take_pending_capture_release(&mut self, id: SessionId) -> CaptureEffect {
@@ -975,6 +1096,14 @@ impl MultiViewHost {
         policy: EditPolicy,
     ) -> Result<GestureCancellation> {
         self.reconcile_external_doc_edit()?;
+        if policy == EditPolicy::ReadOnly
+            && self
+                .compound_edit
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+        {
+            let _ = self.cancel_compound_edit();
+        }
         let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
         // Read-only still allows future selections. End an in-flight marquee
         // at this policy boundary so all linked views restore its baseline.
@@ -1001,6 +1130,14 @@ impl MultiViewHost {
         capabilities: EditCapabilities,
     ) -> Result<GestureCancellation> {
         self.reconcile_external_doc_edit()?;
+        if !capabilities.contains(EditCapabilities::KEY_EDIT)
+            && self
+                .compound_edit
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+        {
+            let _ = self.cancel_compound_edit();
+        }
         let cancelled = self
             .panes
             .get_mut(&id)

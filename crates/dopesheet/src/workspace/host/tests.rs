@@ -2357,3 +2357,591 @@ fn host_readonly_pane_rejects_compound_edit_and_stamped_history_jump() {
     assert_eq!(host.history().current_position(), 0);
     assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn s4_p1_1_advance_view_observes_edge_auto_pan_preview_and_syncs_links() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::interaction::{Modifiers, PointerButton};
+    use crate::model::{CurveKey, CurveTrack, TrackKind};
+    use crate::{LinkGroupId, PaneLinkPolicy};
+
+    let mut doc = TimelineDoc::new(DocId(8101));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(100), 0.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 200.0,
+        canvas_px: (200.0, 200.0),
+        ..Default::default()
+    };
+    let mut host = MultiViewHost::from_doc(doc.clone()).unwrap();
+    let a = host.create_pane(vp).unwrap();
+    let b = host.create_pane(vp).unwrap();
+    let group = LinkGroupId::from_raw(1, 0);
+    host.set_pane_link(a, Some(group), PaneLinkPolicy::TIME_WINDOW)
+        .unwrap();
+    host.set_pane_link(b, Some(group), PaneLinkPolicy::TIME_WINDOW)
+        .unwrap();
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .snap_config
+        .enabled_time = false;
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .profile
+        .drag_threshold_px = 0.0;
+
+    let snap = host.rebuild_snapshot(a).unwrap();
+    let key_px = (snap.dopesheet_keys[0].x_px, snap.dopesheet_keys[0].row_y_px);
+    host.dispatch_input(
+        a,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: key_px,
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    // Move pointer into the right edge-auto-pan hot zone.
+    host.dispatch_input(
+        a,
+        TimelineInput::PointerMove {
+            pointer_px: (198.0, key_px.1),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    let stamp_before = host.doc().active_preview_stamp().unwrap();
+    let min_before = host.pane(a).unwrap().session().viewport.time_min;
+
+    // Advance view via host.advance_view -> must observe preview mutation AND sync linked pane b.
+    let out = host.advance_view(a, 0.25).unwrap();
+    assert!(out.changes.viewport_changed);
+    let stamp_after = host.doc().active_preview_stamp().unwrap();
+    assert!(stamp_after.1 > stamp_before.1);
+    let min_after = host.pane(a).unwrap().session().viewport.time_min;
+    assert!(min_after > min_before);
+    assert_eq!(host.pane(b).unwrap().session().viewport.time_min, min_after);
+
+    // Next frame reconcile + snapshot must NOT silently cancel the active drag!
+    host.reconcile_external_doc_edit().unwrap();
+    assert_eq!(
+        host.pane(a).unwrap().session().active_gesture(),
+        Some(GestureKind::MoveKeys)
+    );
+    assert_eq!(host.doc().active_preview_stamp(), Some(stamp_after));
+    host.update_snapshot(a).unwrap();
+    assert_eq!(
+        host.pane(a).unwrap().session().active_gesture(),
+        Some(GestureKind::MoveKeys)
+    );
+
+    // Also verify DopesheetWorkspace::advance_view delegates cleanly and keeps drag alive.
+    let mut ws = crate::DopesheetWorkspace::from_doc(doc, vp).unwrap();
+    ws.session_mut().snap_config.enabled_time = false;
+    ws.session_mut().profile.drag_threshold_px = 0.0;
+    let snap = ws.rebuild_snapshot().unwrap();
+    let key_px = (snap.dopesheet_keys[0].x_px, snap.dopesheet_keys[0].row_y_px);
+    ws.dispatch_input(TimelineInput::PointerDown {
+        button: PointerButton::Primary,
+        pointer_px: key_px,
+        modifiers: Modifiers::default(),
+    })
+    .unwrap();
+    ws.dispatch_input(TimelineInput::PointerMove {
+        pointer_px: (198.0, key_px.1),
+        modifiers: Modifiers::default(),
+    })
+    .unwrap();
+    ws.advance_view(0.25).unwrap();
+    ws.reconcile_external_doc_edit().unwrap();
+    assert_eq!(ws.active_gesture(), Some(GestureKind::MoveKeys));
+    assert!(ws.doc().active_preview_stamp().is_some());
+    let _ = (track, k0);
+}
+
+#[test]
+fn s4_p1_2_reload_doc_clears_pending_compound_and_transient_state() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::{CurveKey, CurveTrack, TrackKind};
+    use crate::transaction::EditOp;
+    use alloc::vec;
+
+    let mut doc = TimelineDoc::new(DocId(8102));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(50), 1.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let mut ws = crate::DopesheetWorkspace::from_doc(doc.clone(), Viewport2D::default()).unwrap();
+    ws.set_commit_policy(CommitPolicy::External);
+
+    // Stage a pending external transaction before reload_doc.
+    let delta = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track,
+            id: k0,
+            key: CurveKey::new(Tick(50), 9.0, linear),
+        }],
+    );
+    assert!(
+        ws.apply_edit(&delta, "Pending before reload")
+            .unwrap()
+            .is_none()
+    );
+    assert!(ws.pending_transaction().is_some());
+
+    // reload_doc MUST clear pending_transaction so the host is never wedged!
+    ws.reload_doc(doc).unwrap();
+    assert!(ws.pending_transaction().is_none());
+    assert!(ws.active_compound_edit().is_none());
+    assert!(ws.last_commit().is_none());
+
+    // A new edit on the reloaded doc can immediately stage & accept.
+    let next_track = ws.doc().tracks().next().unwrap().0;
+    let next_key = ws.doc().curve_track(next_track).unwrap().dense_to_key()[0];
+    let next_delta = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track: next_track,
+            id: next_key,
+            key: CurveKey::new(Tick(50), 5.0, linear),
+        }],
+    );
+    assert!(
+        ws.apply_edit(&next_delta, "Fresh edit after reload")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ws.pending_transaction().unwrap().label(),
+        "Fresh edit after reload"
+    );
+    ws.accept_pending().unwrap().unwrap();
+    assert!(
+        (ws.doc()
+            .curve_track(next_track)
+            .unwrap()
+            .key(next_key)
+            .unwrap()
+            .value
+            - 5.0)
+            .abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn s4_p1_3_stage_lease_and_close_pane_never_wedge_pending() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::interaction::{Modifiers, PointerButton};
+    use crate::model::{ChannelGroup, CurveKey, CurveTrack, TrackKind};
+    use crate::studio::InspectorModel;
+    use crate::transaction::EditOp;
+    use crate::view::{ViewMode, YAxisMode};
+    use alloc::vec;
+
+    let mut doc = TimelineDoc::new(DocId(8103));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut cx = CurveTrack::default();
+    let kx = cx
+        .insert_key(CurveKey::new(Tick(100), 1.0, linear))
+        .unwrap();
+    let _kx2 = cx
+        .insert_key(CurveKey::new(Tick(160), 3.0, linear))
+        .unwrap();
+    let tx = doc.add_track(None, TrackKind::Curve(cx)).unwrap();
+    let mut cy = CurveTrack::default();
+    let _ky = cy
+        .insert_key(CurveKey::new(Tick(100), 2.0, linear))
+        .unwrap();
+    let ty = doc.add_track(None, TrackKind::Curve(cy)).unwrap();
+    doc.add_channel_group(ChannelGroup::Vec2([tx, ty])).unwrap();
+
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 200.0,
+        canvas_px: (200.0, 200.0),
+        ..Default::default()
+    };
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    host.set_commit_policy(CommitPolicy::External);
+    let a = host.create_pane(vp).unwrap();
+    let b = host.create_pane(vp).unwrap();
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .snap_config
+        .enabled_time = false;
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .profile
+        .drag_threshold_px = 0.0;
+
+    let stage_drag = |host: &mut MultiViewHost, pane: SessionId| {
+        let snap = host.rebuild_snapshot(pane).unwrap();
+        let key_px = (snap.dopesheet_keys[0].x_px, snap.dopesheet_keys[0].row_y_px);
+        host.dispatch_input(
+            pane,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: key_px,
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+        host.dispatch_input(
+            pane,
+            TimelineInput::PointerUp {
+                button: PointerButton::Primary,
+                pointer_px: (key_px.0 + 15.0, key_px.1),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+        assert!(host.pending_transaction().is_some());
+        assert!(host.pane(pane).unwrap().session().is_awaiting_commit());
+    };
+
+    // 1. stage_lease cleared on cancel_gesture
+    stage_drag(&mut host, a);
+    host.cancel_gesture(a).unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+
+    // 2. stage_lease cleared on set_edit_policy(ReadOnly)
+    stage_drag(&mut host, a);
+    host.set_edit_policy(a, EditPolicy::ReadOnly).unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    host.set_edit_policy(a, EditPolicy::Editable).unwrap();
+
+    // 3. stage_lease cleared on mutate_viewport view-mode switch
+    stage_drag(&mut host, a);
+    host.mutate_viewport(a, |v| {
+        v.mode = ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        }
+    })
+    .unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    host.set_view_mode(a, ViewMode::DopeSheet).unwrap();
+
+    // 4. Breakdown (stage_lease) cleared on set_edit_policy(ReadOnly)
+    host.begin_breakdown_scrub(a, &[tx], Tick(120), None)
+        .unwrap();
+    host.update_breakdown_scrub(a, 0.5).unwrap();
+    assert!(host.commit_active_gesture(a).unwrap().is_none());
+    assert!(host.pending_transaction().is_some());
+    host.set_edit_policy(a, EditPolicy::ReadOnly).unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    host.set_edit_policy(a, EditPolicy::Editable).unwrap();
+
+    // 5. close_pane clears frozen CompoundEditSession + pending_transaction!
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .push((tx, kx));
+    let sel = host.pane(a).unwrap().session().selection.clone();
+    let snap = InspectorModel::inspect_compound(host.doc(), &sel, Tick(100)).unwrap();
+    host.begin_compound_edit(a, &snap).unwrap();
+    host.update_compound_edit(a, &[4.0, 5.0], 0b11).unwrap();
+    assert!(
+        host.commit_compound_edit(a, "Frozen compound")
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.pending_transaction().is_some());
+    assert!(host.active_compound_edit().is_some());
+    assert!(host.close_pane(a).unwrap());
+    assert!(host.pending_transaction().is_none());
+    assert!(host.active_compound_edit().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+
+    // 6. close_pane clears non-gesture pending_transaction owned by that pane too!
+    let c = host.create_pane(vp).unwrap();
+    let delta = EditDelta::new(
+        host.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track: tx,
+            id: kx,
+            key: CurveKey::new(Tick(100), 8.0, linear),
+        }],
+    );
+    assert!(
+        host.apply_edit_from(Some(c), &delta, "Pane-c delta")
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.pending_transaction().is_some());
+    assert!(host.close_pane(c).unwrap());
+    assert!(host.pending_transaction().is_none());
+
+    // Remaining pane b is completely unblocked and can edit immediately!
+    assert!(
+        host.apply_edit_from(Some(b), &delta, "Pane-b delta")
+            .unwrap()
+            .is_none()
+    );
+    host.accept_pending().unwrap().unwrap();
+    assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 8.0).abs() < 1e-9);
+}
+
+#[test]
+fn s4_p1_4_workspace_and_editor_play_and_toggle_resume_follow() {
+    use crate::PlayheadFollowMode;
+
+    let mut ws = crate::DopesheetWorkspace::new(DocId(8104), Viewport2D::default());
+    ws.session_mut().follow_mode = PlayheadFollowMode::Page;
+
+    // Suspend follow while playing via manual viewport pan; calling ws.play() again while
+    // already playing does not bump playback state revision, so only delegating through
+    // MultiViewHost::play (which calls session.resume_follow()) clears the suspension!
+    ws.play();
+    ws.session_mut().suspend_follow_if_playing();
+    assert!(ws.session().is_follow_suspended());
+    ws.play();
+    assert!(!ws.session().is_follow_suspended());
+
+    // toggle_playback() pausing and resuming playback also leaves follow active.
+    ws.session_mut().suspend_follow_if_playing();
+    assert!(ws.session().is_follow_suspended());
+    ws.toggle_playback(); // Playing -> Paused
+    assert!(!ws.session().is_follow_suspended());
+    ws.toggle_playback(); // Paused -> Playing
+    assert!(!ws.session().is_follow_suspended());
+
+    // Same through borrowed TimelineEditor::Pane.
+    let mut host = MultiViewHost::new(DocId(8105));
+    let p = host.create_pane(Viewport2D::default()).unwrap();
+    host.pane_mut(p).unwrap().session_mut().follow_mode = PlayheadFollowMode::Page;
+    {
+        let mut ed = host.editor(p).unwrap();
+        ed.play();
+        ed.session_mut().suspend_follow_if_playing();
+        assert!(ed.session().is_follow_suspended());
+        ed.play();
+        assert!(!ed.session().is_follow_suspended());
+    }
+}
+
+#[test]
+fn s4_p1_5_pin_and_ruler_controls_handle_zero_canvas_without_panicking() {
+    use crate::CurveIsolationMode;
+    use crate::model::{CurveTrack, TrackKind};
+    use crate::time::ruler::RulerMode;
+
+    let mut doc = TimelineDoc::new(DocId(8106));
+    let t0 = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let t1 = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+
+    let mut ws = crate::DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    // Simulate uninitialized / minimized zero-sized canvas.
+    ws.session_mut().viewport.canvas_px = (0.0, 0.0);
+
+    // None of these may panic on (0.0, 0.0) canvas!
+    assert!(ws.toggle_pin_curve(t0));
+    ws.set_curve_isolation(CurveIsolationMode::DimUnpinned);
+    ws.clear_pinned_curves();
+    assert!(ws.toggle_pin_row(t0));
+    assert!(ws.is_row_pinned(t0));
+    ws.set_pinned_rows(&[t0, t1, t0]);
+    assert!(ws.is_row_pinned(t1));
+    ws.clear_pinned_rows();
+    assert!(!ws.is_row_pinned(t0));
+
+    // set_secondary_ruler_mode returns Result cleanly (no panic) on zero canvas.
+    assert!(
+        ws.set_secondary_ruler_mode(Some(RulerMode::Frames))
+            .is_err()
+    );
+
+    // Once canvas has valid size, set_secondary_ruler_mode succeeds and updates projection.
+    ws.session_mut().viewport.canvas_px = (800.0, 300.0);
+    assert!(
+        ws.set_secondary_ruler_mode(Some(RulerMode::Frames))
+            .unwrap()
+    );
+    assert_eq!(
+        ws.session().viewport.secondary_ruler_mode,
+        Some(RulerMode::Frames)
+    );
+    let snap = ws.rebuild_snapshot().unwrap();
+    assert_ne!(snap.secondary_ruler_ticks.len(), 0);
+    assert!(ws.set_secondary_ruler_mode(None).unwrap());
+    assert_eq!(
+        ws.rebuild_snapshot().unwrap().secondary_ruler_ticks.len(),
+        0
+    );
+}
+
+#[test]
+fn v08_host_workspace_auto_key_pin_row_retime_pivot_and_time_extend() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::{CurveKey, CurveTrack, TrackKind};
+    use crate::{AutoKeyChange, AutoKeyMode, AutoKeyValue, RetimePivotMode, TimeExtendSide};
+
+    let mut doc = TimelineDoc::new(DocId(8107));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(100), 1.0, linear))
+        .unwrap();
+    let k1 = curve
+        .insert_key(CurveKey::new(Tick(200), 2.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let mut ws = crate::DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+
+    // 1. Retime pivot mode getter/setter.
+    assert_eq!(ws.retime_pivot_mode(), RetimePivotMode::OppositeEdge);
+    ws.set_retime_pivot_mode(RetimePivotMode::Playhead);
+    assert_eq!(ws.retime_pivot_mode(), RetimePivotMode::Playhead);
+    ws.editor()
+        .set_retime_pivot_mode(RetimePivotMode::Custom(Tick(150)));
+    assert_eq!(ws.retime_pivot_mode(), RetimePivotMode::Custom(Tick(150)));
+
+    // 2. Sticky row pinning & projection.
+    assert!(!ws.is_row_pinned(track));
+    assert!(ws.toggle_pin_row(track));
+    assert!(ws.is_row_pinned(track));
+    ws.clear_pinned_rows();
+    assert!(!ws.is_row_pinned(track));
+    ws.set_pinned_rows(&[track, track]);
+    assert!(ws.is_row_pinned(track));
+    assert_eq!(ws.session().pinned_rows.len(), 1);
+
+    // 3. Auto-Key: Off, ReplaceOnly, InsertOrReplace, External Commit/History, ReadOnly rejection.
+    assert_eq!(ws.auto_key_mode(), AutoKeyMode::Off);
+    ws.seek(TickReal::from_tick(Tick(150)));
+    let changes = [AutoKeyChange {
+        track,
+        value: AutoKeyValue::Scalar(5.0),
+    }];
+    assert!(ws.apply_auto_key(&changes).unwrap().is_none());
+    assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 2);
+
+    ws.set_auto_key_mode(AutoKeyMode::ReplaceOnly);
+    // No key at 150 -> ReplaceOnly is a no-op.
+    assert!(ws.apply_auto_key(&changes).unwrap().is_none());
+    assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 2);
+    // Seek to existing key at 100 -> ReplaceOnly updates k0.
+    ws.seek(TickReal::from_tick(Tick(100)));
+    assert!(ws.apply_auto_key(&changes).unwrap().is_some());
+    assert!((ws.doc().curve_track(track).unwrap().key(k0).unwrap().value - 5.0).abs() < 1e-9);
+
+    // InsertOrReplace under CommitPolicy::External + HistoryPolicy::External.
+    ws.set_auto_key_mode(AutoKeyMode::InsertOrReplace);
+    ws.set_commit_policy(CommitPolicy::External);
+    ws.set_history_policy(HistoryPolicy::External);
+    ws.seek(TickReal::from_tick(Tick(150)));
+    assert!(ws.apply_auto_key(&changes).unwrap().is_none());
+    assert_eq!(ws.pending_transaction().unwrap().label(), "Auto-key");
+    let pub_tx = ws.accept_pending().unwrap().unwrap();
+    assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 3);
+    // Undo via external record restores 2 keys cleanly.
+    let undo_rec = pub_tx.undo.expect("external undo record");
+    ws.replay_undo(undo_rec).unwrap();
+    assert_eq!(ws.doc().curve_track(track).unwrap().times().len(), 2);
+
+    // ReadOnly capability blocks apply_auto_key.
+    ws.set_edit_capabilities(EditCapabilities::SELECTION)
+        .unwrap();
+    assert!(matches!(
+        ws.apply_auto_key(&changes),
+        Err(CoreError::EditRejected("missing edit capability"))
+    ));
+    ws.set_edit_capabilities(EditCapabilities::full()).unwrap();
+
+    // 4. Live TimeExtend: External freeze, reject, cancel, mode-switch cleanup, and accept!
+    assert!(
+        ws.begin_time_extend(TimeExtendSide::Right, Tick(150))
+            .unwrap()
+    );
+    assert_eq!(ws.active_gesture(), Some(GestureKind::TimeExtend));
+    assert!(ws.update_time_extend(40).unwrap());
+    // Freeze non-consumingly under CommitPolicy::External.
+    assert!(ws.commit_time_extend().unwrap().is_none());
+    assert!(ws.session().is_awaiting_commit());
+    assert!(ws.pending_transaction().is_some());
+    assert!(ws.pending_transaction().unwrap().preview_stamp().is_some());
+    assert!(matches!(
+        ws.update_time_extend(60),
+        Err(CoreError::EditRejected("gesture awaiting commit"))
+    ));
+    // Committed doc still has original k1 at 200 before approval.
+    assert_eq!(
+        ws.doc().curve_track(track).unwrap().key(k1).unwrap().tick,
+        Tick(200)
+    );
+
+    // Reject restores Begin state and clears pending.
+    ws.reject_pending().unwrap();
+    assert!(ws.pending_transaction().is_none());
+    assert!(ws.active_gesture().is_none());
+    assert!(ws.doc().active_preview_stamp().is_none());
+    assert_eq!(
+        ws.doc().curve_track(track).unwrap().key(k1).unwrap().tick,
+        Tick(200)
+    );
+
+    // Re-begin, update, cancel_time_extend clears gesture & lease cleanly.
+    assert!(
+        ws.begin_time_extend(TimeExtendSide::Right, Tick(150))
+            .unwrap()
+    );
+    assert!(ws.update_time_extend(30).unwrap());
+    assert!(ws.cancel_time_extend().unwrap());
+    assert!(ws.active_gesture().is_none());
+    assert!(ws.doc().active_preview_stamp().is_none());
+
+    // Re-begin, freeze via commit_active_gesture, then accept -> commits + returns external undo!
+    assert!(
+        ws.begin_time_extend(TimeExtendSide::Right, Tick(150))
+            .unwrap()
+    );
+    assert!(ws.update_time_extend(50).unwrap());
+    assert!(ws.commit_active_gesture().unwrap().is_none());
+    let ext_pub = ws.accept_pending().unwrap().unwrap();
+    assert_eq!(
+        ws.doc().curve_track(track).unwrap().key(k1).unwrap().tick,
+        Tick(250)
+    );
+    ws.replay_undo(ext_pub.undo.unwrap()).unwrap();
+    assert_eq!(
+        ws.doc().curve_track(track).unwrap().key(k1).unwrap().tick,
+        Tick(200)
+    );
+}

@@ -447,6 +447,99 @@ impl SequenceWorkspace {
         }
     }
 
+    /// Advances clockless wall-clock UI view motion on `pane` in the active host.
+    pub fn advance_view(&mut self, pane: SessionId, dt_secs: f64) -> PlanResult<InputOutcome> {
+        self.active_host_mut().advance_view(pane, dt_secs)
+    }
+
+    /// Toggles sticky top-row pinning for `track` on `pane` in the active host.
+    pub fn toggle_pin_row(&mut self, pane: SessionId, track: TrackId) -> Result<bool> {
+        self.active_host_mut().toggle_pin_row(pane, track)
+    }
+
+    /// Replaces `pane`'s sticky top-row pin list in the active host.
+    pub fn set_pinned_rows(&mut self, pane: SessionId, tracks: &[TrackId]) -> Result<()> {
+        self.active_host_mut().set_pinned_rows(pane, tracks)
+    }
+
+    /// Clears all sticky top-row pins on `pane` in the active host.
+    pub fn clear_pinned_rows(&mut self, pane: SessionId) -> Result<()> {
+        self.active_host_mut().clear_pinned_rows(pane)
+    }
+
+    /// Returns `true` when `track` is pinned in `pane`'s sticky top-row band in the active host.
+    pub fn is_row_pinned(&self, pane: SessionId, track: TrackId) -> Result<bool> {
+        self.active_host().is_row_pinned(pane, track)
+    }
+
+    /// Sets or clears the optional secondary ruler band on `pane` in the active host.
+    pub fn set_secondary_ruler_mode(
+        &mut self,
+        pane: SessionId,
+        mode: Option<crate::time::ruler::RulerMode>,
+    ) -> Result<bool> {
+        self.active_host_mut().set_secondary_ruler_mode(pane, mode)
+    }
+
+    /// Returns `pane`'s current Auto-Key mode in the active host.
+    pub fn auto_key_mode(&self, pane: SessionId) -> Result<crate::AutoKeyMode> {
+        self.active_host().auto_key_mode(pane)
+    }
+
+    /// Updates `pane`'s Auto-Key mode in the active host.
+    pub fn set_auto_key_mode(&mut self, pane: SessionId, mode: crate::AutoKeyMode) -> Result<()> {
+        self.active_host_mut().set_auto_key_mode(pane, mode)
+    }
+
+    /// Applies Auto-Key changes at `pane`'s current playhead in the active host.
+    pub fn apply_auto_key(
+        &mut self,
+        pane: SessionId,
+        changes: &[crate::AutoKeyChange],
+    ) -> Result<Option<crate::ApplyReceipt>> {
+        self.active_host_mut().apply_auto_key(pane, changes)
+    }
+
+    /// Returns `pane`'s current Retime Cage pivot mode in the active host.
+    pub fn retime_pivot_mode(&self, pane: SessionId) -> Result<crate::RetimePivotMode> {
+        self.active_host().retime_pivot_mode(pane)
+    }
+
+    /// Updates `pane`'s Retime Cage pivot mode in the active host.
+    pub fn set_retime_pivot_mode(
+        &mut self,
+        pane: SessionId,
+        mode: crate::RetimePivotMode,
+    ) -> Result<()> {
+        self.active_host_mut().set_retime_pivot_mode(pane, mode)
+    }
+
+    /// Begins a live keyframe `TimeExtend` gesture on `pane` in the active host.
+    pub fn begin_time_extend(
+        &mut self,
+        pane: SessionId,
+        side: crate::TimeExtendSide,
+        pivot: Tick,
+    ) -> Result<bool> {
+        self.active_host_mut().begin_time_extend(pane, side, pivot)
+    }
+
+    /// Updates an active `TimeExtend` gesture live on `pane` in the active host.
+    pub fn update_time_extend(&mut self, pane: SessionId, delta_ticks: i64) -> Result<bool> {
+        self.active_host_mut().update_time_extend(pane, delta_ticks)
+    }
+
+    /// Commits (or freezes under `CommitPolicy::External`) an active `TimeExtend` gesture on
+    /// `pane` in the active host.
+    pub fn commit_time_extend(&mut self, pane: SessionId) -> Result<Option<crate::ApplyReceipt>> {
+        self.active_host_mut().commit_time_extend(pane)
+    }
+
+    /// Cancels an active or frozen `TimeExtend` gesture on `pane` in the active host.
+    pub fn cancel_time_extend(&mut self, pane: SessionId) -> Result<bool> {
+        self.active_host_mut().cancel_time_extend(pane)
+    }
+
     fn validate_frame_binding(
         &self,
         frame: &SubSequenceFrame,
@@ -2106,6 +2199,118 @@ mod tests {
                 .playback()
                 .playhead(),
             TickReal::from_tick(Tick(5_200))
+        );
+    }
+
+    #[test]
+    fn subsequence_forwards_v08_controls_to_active_host() {
+        use crate::time::ruler::RulerMode;
+        use crate::{AutoKeyChange, AutoKeyMode, AutoKeyValue, RetimePivotMode, TimeExtendSide};
+
+        let mut fx = build_three_level_fixture(
+            CommitPolicy::Immediate,
+            HistoryPolicy::Internal(HistoryLimits::default()),
+        );
+        let root_pane = fx.ws.active_primary_pane().unwrap();
+        fx.ws
+            .drill_into_clip(root_pane, fx.root_track, fx.root_clip)
+            .unwrap();
+        let mid_pane = fx.ws.active_primary_pane().unwrap();
+        fx.ws
+            .drill_into_clip(mid_pane, fx.mid_clip_track, fx.mid_clip)
+            .unwrap();
+        let leaf_pane = fx.ws.active_primary_pane().unwrap();
+
+        // Sticky rows
+        assert!(!fx.ws.is_row_pinned(leaf_pane, fx.leaf_curve_track).unwrap());
+        assert!(
+            fx.ws
+                .toggle_pin_row(leaf_pane, fx.leaf_curve_track)
+                .unwrap()
+        );
+        assert!(fx.ws.is_row_pinned(leaf_pane, fx.leaf_curve_track).unwrap());
+        fx.ws.clear_pinned_rows(leaf_pane).unwrap();
+        assert!(!fx.ws.is_row_pinned(leaf_pane, fx.leaf_curve_track).unwrap());
+        fx.ws
+            .set_pinned_rows(leaf_pane, &[fx.leaf_curve_track])
+            .unwrap();
+        assert!(fx.ws.is_row_pinned(leaf_pane, fx.leaf_curve_track).unwrap());
+
+        // Secondary ruler & retime pivot
+        assert!(
+            fx.ws
+                .set_secondary_ruler_mode(leaf_pane, Some(RulerMode::Frames))
+                .unwrap()
+        );
+        assert_eq!(
+            fx.ws
+                .active_host()
+                .pane(leaf_pane)
+                .unwrap()
+                .session()
+                .viewport
+                .secondary_ruler_mode,
+            Some(RulerMode::Frames)
+        );
+        fx.ws
+            .set_retime_pivot_mode(leaf_pane, RetimePivotMode::SelectionCenter)
+            .unwrap();
+        assert_eq!(
+            fx.ws.retime_pivot_mode(leaf_pane).unwrap(),
+            RetimePivotMode::SelectionCenter
+        );
+
+        // Auto-Key on drilled-in Leaf host
+        fx.ws
+            .set_auto_key_mode(leaf_pane, AutoKeyMode::InsertOrReplace)
+            .unwrap();
+        assert_eq!(
+            fx.ws.auto_key_mode(leaf_pane).unwrap(),
+            AutoKeyMode::InsertOrReplace
+        );
+        fx.ws
+            .active_host_mut()
+            .seek(leaf_pane, TickReal::from_tick(Tick(15_000)))
+            .unwrap();
+        assert!(
+            fx.ws
+                .apply_auto_key(
+                    leaf_pane,
+                    &[AutoKeyChange {
+                        track: fx.leaf_curve_track,
+                        value: AutoKeyValue::Scalar(3.25),
+                    }],
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            fx.ws
+                .active_host()
+                .doc()
+                .curve_track(fx.leaf_curve_track)
+                .unwrap()
+                .times()
+                .len(),
+            2
+        );
+
+        // Live TimeExtend on drilled-in Leaf host
+        assert!(
+            fx.ws
+                .begin_time_extend(leaf_pane, TimeExtendSide::Right, Tick(12_000))
+                .unwrap()
+        );
+        assert!(fx.ws.update_time_extend(leaf_pane, 2_000).unwrap());
+        assert!(fx.ws.commit_time_extend(leaf_pane).unwrap().is_some());
+        assert_eq!(
+            fx.ws
+                .active_host()
+                .doc()
+                .curve_track(fx.leaf_curve_track)
+                .unwrap()
+                .times(),
+            &[Tick(10_000), Tick(17_000)]
         );
     }
 }

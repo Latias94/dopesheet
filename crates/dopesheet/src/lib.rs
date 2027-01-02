@@ -238,4 +238,31 @@ mod tests {
         assert_eq!(FLICKS_PER_SECOND, 705_600_000);
         assert_eq!(Tick::ZERO.as_i64(), 0);
     }
+
+    #[cfg(feature = "edit")]
+    #[test]
+    fn facade_reexports_v08_symbols() {
+        let mode = AutoKeyMode::default();
+        let val = AutoKeyValue::Scalar(1.0);
+        let change = AutoKeyChange {
+            track: TrackId::from_raw(0, 0),
+            value: val,
+        };
+        let idx = GraphSpatialIndex::default();
+        let sticky = StickyRowLayout::default();
+        let slot: Option<PinnedRowSlot> = None;
+        let ext = TimeExtend::new(Tick::ZERO, TimeExtendSide::Right, Tick(10));
+        assert_eq!(mode, AutoKeyMode::Off);
+        assert_eq!(change.value, AutoKeyValue::Scalar(1.0));
+        assert!(slot.is_none());
+        assert_eq!(ext.delta, Tick(10));
+        let _ = (
+            idx,
+            sticky,
+            plan_auto_key as fn(&_, _, _, _) -> _,
+            plan_insert_keys_at_tick as fn(&_, _, _) -> _,
+            plan_set_compound_values_masked as fn(&_, _, _, _, _) -> _,
+            plan_time_extend as fn(&_, _, _) -> _,
+        );
+    }
 }

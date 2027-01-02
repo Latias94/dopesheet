@@ -103,19 +103,24 @@ fn deferred_drag_checks_preview_sequence_owner_and_liveness() {
     assert!(esc.consumed && host.pending_transaction().is_none());
     assert!(host.doc().active_preview_stamp().is_none());
 
-    // Re-stage on pane a, then cancel directly and start a newer lease on pane b.
+    // Re-stage on pane a, then cancel directly: stale frozen pending clears cleanly without
+    // interfering with a newer lease started on pane b.
     host.dispatch_input(a, down(90.)).unwrap();
     host.dispatch_input(a, up(94.)).unwrap();
+    assert!(host.pending_transaction().is_some());
     host.cancel_gesture(a).unwrap();
+    assert!(host.pending_transaction().is_none());
     host.dispatch_input(b, down(90.)).unwrap();
     let newer = host.doc().active_preview_stamp().unwrap();
-    assert!(host.accept_pending().is_err());
+    assert!(host.accept_pending().unwrap().is_none());
     assert!(host.reject_pending().unwrap().lease_event.is_none());
     assert_eq!(host.doc().active_preview_stamp(), Some(newer));
     host.dispatch_input(b, up(97.)).unwrap();
+    assert!(host.pending_transaction().is_some());
     host.close_pane(b).unwrap();
-    assert!(host.accept_pending().is_err());
-    host.reject_pending().unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    assert!(host.accept_pending().unwrap().is_none());
     assert_eq!(host.stamp(), initial);
     host.dispatch_input(c, down(90.)).unwrap();
     host.dispatch_input(c, up(96.)).unwrap();

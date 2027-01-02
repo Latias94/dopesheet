@@ -68,6 +68,36 @@ pub(super) enum Payload {
     History(HistoryCommand, HistoryJumpStamp, usize),
 }
 
+/// Explicit ownership of live gesture or preview state bound to a [`PendingTransaction`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PendingPreviewOwnership {
+    #[default]
+    None,
+    /// Bound to a frozen session gesture token on `origin`, optionally tied to a live preview.
+    FrozenGesture {
+        token: u64,
+        preview: Option<PreviewStamp>,
+    },
+    /// Bound to a frozen host-managed [`crate::studio::CompoundEditSession`] on `origin`.
+    CompoundEdit { preview: Option<PreviewStamp> },
+}
+
+impl PendingPreviewOwnership {
+    pub(super) const fn frozen_gesture_token(self) -> Option<u64> {
+        match self {
+            Self::FrozenGesture { token, .. } => Some(token),
+            Self::None | Self::CompoundEdit { .. } => None,
+        }
+    }
+
+    pub(super) const fn preview_stamp(self) -> Option<PreviewStamp> {
+        match self {
+            Self::FrozenGesture { preview, .. } | Self::CompoundEdit { preview } => preview,
+            Self::None => None,
+        }
+    }
+}
+
 /// Read-only proposal bound to a publication and, for live edits, a preview sequence.
 #[derive(Debug)]
 pub struct PendingTransaction {
@@ -77,7 +107,7 @@ pub struct PendingTransaction {
     label: String,
     required: Caps,
     coalesce: Option<CoalesceKey>,
-    frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
+    ownership: PendingPreviewOwnership,
     payload: Payload,
 }
 impl PendingTransaction {
@@ -123,15 +153,13 @@ impl PendingTransaction {
     }
     pub fn preview_stamp(&self) -> Option<PreviewStamp> {
         if let Payload::Prepared(e) = &self.payload {
-            e.preview_stamp()
-        } else if let Some((_, Some((lease, preview_seq)))) = self.frozen_gesture {
-            Some(PreviewStamp { lease, preview_seq })
+            e.preview_stamp().or_else(|| self.ownership.preview_stamp())
         } else {
-            None
+            self.ownership.preview_stamp()
         }
     }
     pub(super) fn frozen_gesture_token(&self) -> Option<u64> {
-        self.frozen_gesture.map(|(token, _)| token)
+        self.ownership.frozen_gesture_token()
     }
     pub(super) fn matches_paste(
         &self,
@@ -167,11 +195,24 @@ impl PendingTransaction {
             {
                 return Err(CoreError::EditRejected("stale preview"));
             }
-            if let Some((token, _)) = self.frozen_gesture
-                && (!host.panes[&id].session.is_awaiting_commit()
-                    || host.panes[&id].session.active_gesture_token() != token)
-            {
-                return Err(CoreError::EditRejected("stale frozen gesture"));
+            match self.ownership {
+                PendingPreviewOwnership::FrozenGesture { token, .. } => {
+                    if !host.panes[&id].session.is_awaiting_commit()
+                        || host.panes[&id].session.active_gesture_token() != token
+                    {
+                        return Err(CoreError::EditRejected("stale frozen gesture"));
+                    }
+                }
+                PendingPreviewOwnership::CompoundEdit { .. } => {
+                    let valid = host
+                        .compound_edit
+                        .as_ref()
+                        .is_some_and(|(owner, session)| *owner == id && session.is_frozen());
+                    if !valid {
+                        return Err(CoreError::EditRejected("stale compound edit"));
+                    }
+                }
+                PendingPreviewOwnership::None => {}
             }
         }
         if let Some(plan) = self.edit_plan() {
@@ -271,10 +312,18 @@ impl MultiViewHost {
         required: Caps,
         coalesce: Option<CoalesceKey>,
     ) -> Result<()> {
-        self.stage_with_gesture(origin, payload, kind, label, required, coalesce, None)
+        self.stage_with_ownership(
+            origin,
+            payload,
+            kind,
+            label,
+            required,
+            coalesce,
+            PendingPreviewOwnership::None,
+        )
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stage_with_gesture(
+    pub(super) fn stage_with_ownership(
         &mut self,
         origin: Option<SessionId>,
         payload: Payload,
@@ -282,7 +331,7 @@ impl MultiViewHost {
         label: &str,
         required: Caps,
         coalesce: Option<CoalesceKey>,
-        frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
+        ownership: PendingPreviewOwnership,
     ) -> Result<()> {
         self.ensure_available()?;
         self.reconcile_external_doc_edit()?;
@@ -293,7 +342,7 @@ impl MultiViewHost {
             label: label.into(),
             required,
             coalesce,
-            frozen_gesture,
+            ownership,
             payload,
         };
         if let Some(delta) = tx.delta()
@@ -309,13 +358,29 @@ impl MultiViewHost {
     }
     pub(super) fn clear_stale_frozen_pending(&mut self, id: SessionId) {
         let stale = self.pending.as_ref().is_some_and(|tx| {
-            tx.origin == Some(id)
-                && tx.frozen_gesture.is_some_and(|(token, _)| {
-                    self.panes.get(&id).is_none_or(|pane| {
-                        !pane.session.is_awaiting_commit()
-                            || pane.session.active_gesture_token() != token
-                    })
-                })
+            if tx.origin != Some(id) {
+                return false;
+            }
+            let preview_stale = tx.preview_stamp().is_some_and(|stamp| {
+                self.doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq))
+            });
+            match tx.ownership {
+                PendingPreviewOwnership::FrozenGesture { token, .. } => {
+                    preview_stale
+                        || self.panes.get(&id).is_none_or(|pane| {
+                            !pane.session.is_awaiting_commit()
+                                || pane.session.active_gesture_token() != token
+                        })
+                }
+                PendingPreviewOwnership::CompoundEdit { .. } => {
+                    preview_stale
+                        || self
+                            .compound_edit
+                            .as_ref()
+                            .is_none_or(|(owner, session)| *owner != id || !session.is_frozen())
+                }
+                PendingPreviewOwnership::None => preview_stale,
+            }
         });
         if stale {
             self.pending = None;
@@ -406,7 +471,7 @@ impl MultiViewHost {
             kind,
             label,
             coalesce,
-            frozen_gesture,
+            ownership,
             payload,
             ..
         } = self.pending.take().expect("staged transaction");
@@ -416,7 +481,7 @@ impl MultiViewHost {
                 if let Some(edit) = outcome.into_inner() {
                     edit
                 } else {
-                    self.cleanup_no_change_pending(origin, frozen_gesture, None)?;
+                    self.cleanup_no_change_pending(origin, ownership, None)?;
                     return Ok(None);
                 }
             }
@@ -424,11 +489,13 @@ impl MultiViewHost {
             _ => unreachable!("prepared payload"),
         };
         let preview_lease = edit.preview_stamp().map(|stamp| stamp.lease);
-        if let Some((_, Some((lease, _)))) = frozen_gesture {
-            let _ = self.doc.cancel_lease(lease);
-        }
-        if !is_prepared && let Some((_, session)) = self.compound_edit.take() {
-            let _ = session.cancel(&mut self.doc);
+        if !is_prepared {
+            if let Some(stamp) = ownership.preview_stamp() {
+                let _ = self.doc.cancel_lease(stamp.lease);
+            }
+            if let Some((_, session)) = self.compound_edit.take() {
+                let _ = session.cancel(&mut self.doc);
+            }
         }
         let applied = self.doc.publish_prepared(edit)?;
         if let Some(edit) = applied.into_inner() {
@@ -436,14 +503,14 @@ impl MultiViewHost {
             self.publish_applied(origin, edit, kind, &label, coalesce)
                 .map(Some)
         } else {
-            self.cleanup_no_change_pending(origin, frozen_gesture, preview_lease)?;
+            self.cleanup_no_change_pending(origin, ownership, preview_lease)?;
             Ok(None)
         }
     }
     fn cleanup_no_change_pending(
         &mut self,
         origin: Option<SessionId>,
-        frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
+        ownership: PendingPreviewOwnership,
         preview_lease: Option<crate::LeaseId>,
     ) -> Result<()> {
         if let Some((_, session)) = self.compound_edit.take() {
@@ -458,8 +525,8 @@ impl MultiViewHost {
                 self.sync_known_fields(id, PaneLinkPolicy::SELECTION);
             }
         }
-        if let Some((_, Some((lease, _)))) = frozen_gesture {
-            let _ = self.doc.cancel_lease(lease);
+        if let Some(stamp) = ownership.preview_stamp() {
+            let _ = self.doc.cancel_lease(stamp.lease);
         }
         if let Some(lease) = preview_lease {
             let _ = self.doc.cancel_lease(lease);
