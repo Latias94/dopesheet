@@ -13,9 +13,11 @@ pub use range_bar::{
 };
 mod rows;
 mod snapshot;
+mod sticky;
 pub(crate) mod summary;
 mod text_pool;
 mod value_axis;
+pub use sticky::{PinnedRowSlot, StickyRowLayout};
 pub use text_pool::SnapshotTextPool;
 pub use value_axis::{TrackValueAxis, ValueAxis, ValueTick, ValueTickIter, ValueTickSolver};
 

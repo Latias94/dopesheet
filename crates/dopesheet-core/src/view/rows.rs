@@ -722,7 +722,7 @@ impl RowAxis<'static> {
     /// index or pane query for per-track heights.
     pub fn from_viewport(viewport: &Viewport2D) -> Result<Self> {
         viewport.validate_for_projection()?;
-        let top = viewport.layout.ruler_height_px;
+        let top = viewport.effective_ruler_height_px();
         let pane = viewport
             .pane_y_ranges()
             .dopesheet

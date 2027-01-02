@@ -506,6 +506,7 @@ impl Viewport2D {
             || self.layout.row_height_px < 1.0
             || !self.layout.ruler_height_px.is_finite()
             || self.layout.ruler_height_px < 0.0
+            || !self.effective_ruler_height_px().is_finite()
             || matches!(
                 self.mode,
                 ViewMode::Split { split_ratio, .. }
@@ -632,7 +633,7 @@ impl Viewport2D {
     /// Updates `layout.row_height_px` while keeping the logical row at canvas-local `anchor_y_px`
     /// stationary on screen (useful for 2x text scaling or density toggles).
     ///
-    /// Pass `self.layout.ruler_height_px` to anchor the top visible row of the dopesheet pane.
+    /// Pass `self.effective_ruler_height_px()` to anchor the top visible row of the dopesheet pane.
     /// Callers with document row metrics should clamp `scroll_y_px` afterward (or use
     /// `TimelineSession::set_row_height_anchored`).
     pub fn set_row_height_anchored(
@@ -672,8 +673,9 @@ impl Viewport2D {
                 "by-kind heights require TimelineSession::set_layout_anchored",
             ));
         }
-        let old_top = f64::from(self.layout.ruler_height_px);
-        let new_top = f64::from(new_layout.ruler_height_px);
+        let secondary_h = f64::from(self.secondary_ruler_height_px());
+        let old_top = f64::from(self.layout.ruler_height_px) + secondary_h;
+        let new_top = f64::from(new_layout.ruler_height_px) + secondary_h;
         let old_offset = (f64::from(anchor_y_px) - old_top).max(0.0);
         let new_offset = (f64::from(anchor_y_px) - new_top).max(0.0);
         let anchor_row =
