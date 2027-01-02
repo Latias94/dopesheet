@@ -124,10 +124,9 @@ pub fn format_drag_feedback(
             duration,
         } => {
             let _ = title.write_str("Trim Marker");
-            write_delta_ticks(doc, viewport, delta_ticks, &mut detail);
-            let mut dur = StackLabel::<48>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(detail, "  len {}", dur.as_str());
+            write_signed_delta_ticks(doc, viewport, delta_ticks, &mut detail);
+            let _ = detail.write_str("  len ");
+            write_duration_ticks(doc, viewport, duration, &mut detail);
         }
         DragFeedbackKind::Clip {
             action,
@@ -159,16 +158,14 @@ pub fn format_drag_feedback(
                 _ => "Edit Clip",
             };
             let _ = title.write_str(action_label);
-            write_delta_ticks(doc, viewport, delta_ticks, &mut detail);
+            write_signed_delta_ticks(doc, viewport, delta_ticks, &mut detail);
 
-            let mut dur = StackLabel::<40>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(detail, " · len {}", dur.as_str());
+            let _ = detail.write_str(" · len ");
+            write_duration_ticks(doc, viewport, duration, &mut detail);
 
             if let Some(sec) = secondary_duration {
-                let mut sec_buf = StackLabel::<40>::new();
-                format_ruler_tick(doc.timebase(), viewport.ruler_mode, sec, &mut sec_buf);
-                let _ = write!(detail, " / {}", sec_buf.as_str());
+                let _ = detail.write_str(" / ");
+                write_duration_ticks(doc, viewport, sec, &mut detail);
             }
             if let Some(src_in) = source_in {
                 let mut src_buf = StackLabel::<40>::new();
@@ -197,9 +194,8 @@ pub fn format_drag_feedback(
                 FadeCurve::CubicBezier { .. } => "Bezier",
                 FadeCurve::Exponential { .. } => "Exp",
             };
-            let mut dur = StackLabel::<48>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(detail, "{} · {curve_name}", dur.as_str());
+            write_duration_ticks(doc, viewport, duration, &mut detail);
+            let _ = write!(detail, " · {curve_name}");
         }
         DragFeedbackKind::LoopRange { start, end } => {
             let _ = title.write_str("Loop Range");
@@ -228,13 +224,154 @@ fn write_delta_ticks<const N: usize>(
     ticks: i128,
     out: &mut StackLabel<N>,
 ) {
+    write_signed_delta_ticks(doc, viewport, ticks, out);
+}
+
+fn write_signed_delta_ticks<const N: usize>(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    ticks: i128,
+    out: &mut StackLabel<N>,
+) {
     let sign = match ticks.cmp(&0) {
         Ordering::Greater => "+",
         Ordering::Less => "-",
         Ordering::Equal => "",
     };
-    let abs = Tick(ticks.unsigned_abs().min(i64::MAX as u128) as i64);
-    let mut tmp = StackLabel::<48>::new();
-    format_ruler_tick(doc.timebase(), viewport.ruler_mode, abs, &mut tmp);
-    let _ = write!(out, "{sign}{}", tmp.as_str());
+    write_relative_ticks(doc, viewport, sign, ticks.unsigned_abs(), out);
+}
+
+fn write_duration_ticks<const N: usize>(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    duration: Tick,
+    out: &mut StackLabel<N>,
+) {
+    let sign = if duration.0 < 0 { "-" } else { "" };
+    write_relative_ticks(
+        doc,
+        viewport,
+        sign,
+        u128::from(duration.0.unsigned_abs()),
+        out,
+    );
+}
+
+fn write_relative_ticks<const N: usize>(
+    doc: &TimelineDoc,
+    viewport: &Viewport2D,
+    sign: &str,
+    abs_ticks: u128,
+    out: &mut StackLabel<N>,
+) {
+    use crate::time::ruler::RulerMode;
+
+    let timebase = doc.timebase();
+    let rate = timebase.ticks_per_second;
+    if rate <= 0 {
+        let _ = write!(out, "{sign}{abs_ticks}t");
+        return;
+    }
+    let rate_u = rate as u128;
+
+    match viewport.ruler_mode.resolve_for_timebase(timebase) {
+        RulerMode::Seconds => write_seconds_u128(sign, abs_ticks, rate_u, out),
+        RulerMode::Frames => {
+            if let Some(frames) = ticks_to_frames_u128(abs_ticks, rate_u, timebase.frame_rate) {
+                let _ = write!(out, "{sign}{frames}");
+            } else {
+                let _ = write!(out, "{sign}{abs_ticks}t");
+            }
+        }
+        RulerMode::Smpte { drop_frame } => {
+            if abs_ticks <= i64::MAX as u128 {
+                let mut tmp = StackLabel::<48>::new();
+                format_ruler_tick(
+                    timebase,
+                    RulerMode::Smpte { drop_frame },
+                    Tick(abs_ticks as i64),
+                    &mut tmp,
+                );
+                if tmp.as_str() != "--" {
+                    let _ = write!(out, "{sign}{}", tmp.as_str());
+                    return;
+                }
+            }
+            if let Some(frames) = ticks_to_frames_u128(abs_ticks, rate_u, timebase.frame_rate) {
+                let _ = write!(out, "{sign}{frames}f");
+            } else {
+                write_seconds_u128(sign, abs_ticks, rate_u, out);
+            }
+        }
+        RulerMode::Musical => {
+            // Musical deltas/durations are strictly 0-based (never 1-based `Bar 1:1`).
+            let points = timebase.tempo_map.points();
+            if points.len() == 1 {
+                let bpm = points[0].bpm;
+                if abs_ticks == 0 {
+                    let _ = out.write_str("0b");
+                    return;
+                }
+                let beats = (abs_ticks as f64) * (bpm / 60.0) / (rate_u as f64);
+                if beats.is_finite() {
+                    let rounded = libm::round(beats);
+                    if (beats - rounded).abs() < 1e-6 && rounded < 1e12 {
+                        let _ = write!(out, "{sign}{rounded:.0}b");
+                    } else {
+                        let _ = write!(out, "{sign}{beats:.2}b");
+                    }
+                    return;
+                }
+            }
+            // Variable tempo: origin is unknown for a standalone delta, so format exact signed seconds.
+            write_seconds_u128(sign, abs_ticks, rate_u, out);
+        }
+    }
+}
+
+fn write_seconds_u128<const N: usize>(
+    sign: &str,
+    abs_ticks: u128,
+    rate_u: u128,
+    out: &mut StackLabel<N>,
+) {
+    let mut whole = abs_ticks / rate_u;
+    let rem = abs_ticks % rate_u;
+    let mut fraction = ((rem * 1_000_000_000) + (rate_u / 2)) / rate_u;
+    if fraction == 1_000_000_000 {
+        whole += 1;
+        fraction = 0;
+    }
+    if fraction == 0 {
+        let _ = write!(out, "{sign}{whole}s");
+    } else {
+        let mut digits = 9usize;
+        while fraction.is_multiple_of(10) {
+            fraction /= 10;
+            digits -= 1;
+        }
+        let _ = write!(out, "{sign}{whole}.{fraction:0digits$}s");
+    }
+}
+
+fn ticks_to_frames_u128(
+    abs_ticks: u128,
+    rate_u: u128,
+    frame_rate: crate::time::FrameRate,
+) -> Option<u128> {
+    let num = u128::from(frame_rate.num());
+    let den = u128::from(frame_rate.den());
+    let denom = rate_u.checked_mul(den)?;
+    if let Some(prod) = abs_ticks.checked_mul(num) {
+        return Some(prod.saturating_add(denom / 2) / denom);
+    }
+    let q = abs_ticks / denom;
+    let r = abs_ticks % denom;
+    let hi = q.checked_mul(num)?;
+    let lo = if let Some(prod) = r.checked_mul(num) {
+        prod.saturating_add(denom / 2) / denom
+    } else {
+        libm::round((r as f64) * (num as f64) / (denom as f64)) as u128
+    };
+    hi.checked_add(lo)
 }

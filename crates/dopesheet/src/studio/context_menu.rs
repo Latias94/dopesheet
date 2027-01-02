@@ -278,14 +278,17 @@ impl ContextMenuModel {
                     fallback_tick,
                 )
             }
-            HitTarget::SummaryKey { group_track, tick } => (
-                ContextKind::SummaryKey,
-                Some(group_track),
-                None,
-                None,
-                None,
-                tick,
-            ),
+            HitTarget::SummaryKey { group_track, tick } => {
+                collect_summary_keys_at_tick(doc, session, group_track, tick, &mut target_keys);
+                (
+                    ContextKind::SummaryKey,
+                    Some(group_track),
+                    None,
+                    None,
+                    None,
+                    tick,
+                )
+            }
             HitTarget::TrackRow { track } => (
                 ContextKind::TrackRow,
                 Some(track),
@@ -542,6 +545,15 @@ impl ContextMenuModel {
                     false,
                 ));
                 let playhead = session.playback().playhead().floor_tick();
+                let all_curve_keys = locked.is_some_and(|l| {
+                    !l.target_keys.is_empty()
+                        && l.target_keys.iter().all(|&(t, _)| {
+                            matches!(
+                                doc.track(t).map(crate::model::TrackEntry::kind),
+                                Some(TrackKind::Curve(_))
+                            )
+                        })
+                });
                 entries.push(MenuEntry::Submenu {
                     label: "Transform Keys",
                     entries: vec![
@@ -556,14 +568,14 @@ impl ContextMenuModel {
                             StudioContextAction::MirrorKeys(MirrorAxis::Value(0.0)),
                             "Mirror Across Value 0",
                             None,
-                            can_edit_keys,
+                            can_edit_keys && all_curve_keys,
                             false,
                         ),
                         action_item(
                             StudioContextAction::Breakdown { factor: 0.5 },
                             "Breakdown Tween (50%)",
                             None,
-                            can_edit_keys,
+                            can_edit_keys && all_curve_keys,
                             false,
                         ),
                         action_item(
@@ -791,18 +803,26 @@ impl ContextMenuModel {
                 ));
             }
             ContextKind::SummaryKey => {
+                let has_keys = locked.is_some_and(|l| !l.target_keys.is_empty());
+                let any_editable_key = locked.is_some_and(|l| {
+                    l.target_keys
+                        .iter()
+                        .any(|&(t, _)| doc.ensure_track_editable(t).is_ok())
+                });
                 entries.push(action_item(
                     StudioContextAction::CopyKeys,
                     "Copy Keys",
                     Some("Ctrl+C"),
-                    can_clipboard,
+                    can_clipboard && has_keys,
                     false,
                 ));
                 entries.push(action_item(
                     StudioContextAction::PasteKeys,
                     "Paste Keys",
                     Some("Ctrl+V"),
-                    can_clipboard && can_edit_keys,
+                    can_clipboard
+                        && caps.contains(Caps::KEY_EDIT)
+                        && (track_editable || any_editable_key),
                     false,
                 ));
                 entries.push(MenuEntry::Separator);
@@ -810,7 +830,7 @@ impl ContextMenuModel {
                     StudioContextAction::DeleteTarget,
                     "Delete Keys",
                     Some("Del"),
-                    can_edit_keys,
+                    caps.contains(Caps::KEY_EDIT) && any_editable_key,
                     false,
                 ));
             }
@@ -844,10 +864,15 @@ impl ContextMenuModel {
                                 }
                             }
                             TrackKind::Quat(_) => {
+                                let label = if quat_has_cubic_hermite_flip(doc, track) {
+                                    "Align Quaternion Hemispheres (Fixup: may alter CubicHermite path)"
+                                } else {
+                                    "Align Quaternion Hemispheres"
+                                };
                                 entries.push(MenuEntry::Separator);
                                 entries.push(action_item(
                                     StudioContextAction::AlignQuatHemispheres(track),
-                                    "Align Quaternion Hemispheres",
+                                    label,
                                     None,
                                     can_edit_keys,
                                     false,
@@ -911,6 +936,8 @@ impl ContextMenuModel {
             .locked
             .as_ref()
             .ok_or(CoreError::EditRejected("no locked context target"))?;
+        doc.validate_stamp(target.stamp)?;
+        let caps = session.edit_capabilities();
 
         match action {
             StudioContextAction::CaptureGhostCurves => {
@@ -930,12 +957,17 @@ impl ContextMenuModel {
                 return Ok(ContextExecutionPlan::SessionOnly);
             }
             StudioContextAction::RestoreGhostCurve(track) => {
-                doc.validate_stamp(target.stamp)?;
+                if !caps.contains(Caps::KEY_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
                 let Some(delta) = session.restore_ghost_curve_plan(doc, track)? else {
                     return Ok(ContextExecutionPlan::NoChange);
                 };
                 if delta.forward_ops.is_empty() {
                     return Ok(ContextExecutionPlan::NoChange);
+                }
+                if !caps.allows_delta(doc, &delta) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
                 }
                 return Ok(ContextExecutionPlan::Edit {
                     delta,
@@ -951,17 +983,30 @@ impl ContextMenuModel {
                 return Ok(ContextExecutionPlan::SessionOnly);
             }
             StudioContextAction::RenameTrack(track) => {
-                doc.validate_stamp(target.stamp)?;
+                if !caps.contains(Caps::TRACK_PROPERTIES) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
                 doc.ensure_track_editable(track)?;
                 return Ok(ContextExecutionPlan::BeginRename(track));
             }
             StudioContextAction::DrillIntoSubSequence(clip) => {
-                doc.validate_stamp(target.stamp)?;
                 doc.clip(clip).ok_or(CoreError::InvalidHandle("clip"))?;
                 return Ok(ContextExecutionPlan::DrillIntoClip(clip));
             }
+            StudioContextAction::CopyKeys => {
+                if !caps.contains(Caps::CLIPBOARD) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+            }
+            StudioContextAction::PasteKeys => {
+                if !caps.contains(Caps::CLIPBOARD | Caps::KEY_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+            }
             StudioContextAction::RippleDeleteSelection => {
-                doc.validate_stamp(target.stamp)?;
+                if !caps.contains(Caps::CLIP_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
                 #[cfg(feature = "nle")]
                 {
                     let clips = if target.target_clips.is_empty() {
@@ -988,6 +1033,9 @@ impl ContextMenuModel {
                         session.profile.nle_options,
                     ) {
                         Ok(crate::nle::PlanOutcome::Changed(plan)) => {
+                            if !caps.allows_delta(doc, &plan.delta) {
+                                return Err(CoreError::EditRejected("missing edit capability"));
+                            }
                             Ok(ContextExecutionPlan::Edit {
                                 delta: plan.delta,
                                 label: "Ripple delete selection",
@@ -1006,19 +1054,33 @@ impl ContextMenuModel {
                 }
             }
             StudioContextAction::InsertGapAtPlayhead => {
-                doc.validate_stamp(target.stamp)?;
+                if !caps.contains(Caps::CLIP_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
                 #[cfg(feature = "nle")]
                 {
                     let at = session.playback().playhead().floor_tick();
                     let duration = Tick(doc.timebase().ticks_per_second.max(1));
                     let mut tracks = if session.ripple_tracks.is_empty() {
-                        doc.tracks()
-                            .filter_map(|(t, entry)| {
-                                (matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
-                                    && doc.ensure_track_editable(t).is_ok())
-                                .then_some(t)
-                            })
-                            .collect()
+                        let query = session.pane_query(doc)?;
+                        let mut visible = Vec::new();
+                        for row in 0..query.row_count() {
+                            let Some(t) = query.track_at_row(row) else {
+                                continue;
+                            };
+                            let Some(entry) = doc.track(t) else {
+                                continue;
+                            };
+                            let kind_allowed = match entry.kind() {
+                                TrackKind::Clip(_) => caps.contains(Caps::CLIP_EDIT),
+                                TrackKind::Marker(_) => caps.contains(Caps::MARKER_EDIT),
+                                _ => false,
+                            };
+                            if kind_allowed && doc.ensure_track_editable(t).is_ok() {
+                                visible.push(t);
+                            }
+                        }
+                        visible
                     } else {
                         session.ripple_tracks.clone()
                     };
@@ -1036,6 +1098,9 @@ impl ContextMenuModel {
                         session.profile.nle_options,
                     ) {
                         Ok(crate::nle::PlanOutcome::Changed(plan)) => {
+                            if !caps.allows_delta(doc, &plan.delta) {
+                                return Err(CoreError::EditRejected("missing edit capability"));
+                            }
                             Ok(ContextExecutionPlan::Edit {
                                 delta: plan.delta,
                                 label: "Insert gap",
@@ -1060,6 +1125,9 @@ impl ContextMenuModel {
             ContextActionPlan::NoChange => Ok(ContextExecutionPlan::NoChange),
             ContextActionPlan::Copied(clip) => Ok(ContextExecutionPlan::Copied(clip)),
             ContextActionPlan::Edit { delta, label } => {
+                if !caps.allows_delta(doc, &delta) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
                 Ok(ContextExecutionPlan::Edit { delta, label })
             }
         }
@@ -1166,8 +1234,13 @@ impl ContextMenuModel {
                 ))
             }
             StudioContextAction::AlignQuatHemispheres(track) => {
+                let label = if quat_has_cubic_hermite_flip(doc, track) {
+                    "Align quaternion hemispheres (CubicHermite fixup)"
+                } else {
+                    "Align quaternion hemispheres"
+                };
                 let delta = plan_align_quat_hemispheres(doc, track)?;
-                Ok(delta_plan(delta, "Align quaternion hemispheres"))
+                Ok(delta_plan(delta, label))
             }
             StudioContextAction::EnableClipTimeWarpCurve => {
                 let clip = target
@@ -1603,4 +1676,120 @@ fn collect_ghost_capture_tracks(
         }
     }
     tracks
+}
+
+fn quat_has_cubic_hermite_flip(doc: &TimelineDoc, track: TrackId) -> bool {
+    let Some(entry) = doc.track(track) else {
+        return false;
+    };
+    let TrackKind::Quat(quat) = entry.kind() else {
+        return false;
+    };
+    let qs = quat.quats();
+    let interps = quat.interps();
+    for i in 0..qs.len().saturating_sub(1) {
+        if interps[i] == crate::curve::QuatInterp::CubicHermite
+            && crate::curve::quat_dot(qs[i], qs[i + 1]) < 0.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn summary_track_matches_filter(
+    session: &TimelineSession,
+    track: TrackId,
+    entry: &crate::model::TrackEntry,
+) -> bool {
+    let is_pinned = session.pinned_curves.contains(&track);
+    if session.curve_isolation == CurveIsolationMode::SoloPinned
+        && matches!(entry.kind(), TrackKind::Curve(_) | TrackKind::Quat(_))
+        && !is_pinned
+    {
+        return false;
+    }
+    let filter = &*session.track_filter;
+    if !filter.is_active() {
+        return true;
+    }
+    if filter.has_modifiers_only
+        && !matches!(entry.kind(), TrackKind::Curve(c) if !c.modifiers().is_empty())
+    {
+        return false;
+    }
+    let locked = entry.properties().flags.contains(TrackFlags::LOCKED);
+    if let Some(want_locked) = filter.locked_filter
+        && locked != want_locked
+    {
+        return false;
+    }
+    if !filter.kind_mask.is_empty() {
+        let bit = match entry.kind() {
+            TrackKind::Curve(_) => Some(crate::view::TrackKindFilter::CURVE),
+            TrackKind::Quat(_) => Some(crate::view::TrackKindFilter::QUAT),
+            TrackKind::Clip(_) => Some(crate::view::TrackKindFilter::CLIP),
+            TrackKind::Discrete(_) => Some(crate::view::TrackKindFilter::DISCRETE),
+            TrackKind::Marker(_) => Some(crate::view::TrackKindFilter::MARKER),
+            TrackKind::Group => None,
+        };
+        if let Some(bit) = bit
+            && !filter.kind_mask.contains(bit)
+        {
+            return false;
+        }
+    }
+    if filter.selected_only && !is_pinned {
+        let has_sel = session.selection.tracks.contains(&track)
+            || session.selection.keys.iter().any(|&(t, _)| t == track);
+        if !has_sel {
+            return false;
+        }
+    }
+    filter.name_query.is_empty() || filter.name_match_range(&entry.properties().name).is_some()
+}
+
+fn collect_summary_keys_at_tick(
+    doc: &TimelineDoc,
+    session: &TimelineSession,
+    group_track: TrackId,
+    tick: Tick,
+    out: &mut Vec<(TrackId, KeyId)>,
+) {
+    let mut stack = Vec::new();
+    if let Some(children) = doc.children_of(group_track) {
+        for &child in children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    while let Some(tid) = stack.pop() {
+        let Some(entry) = doc.track(tid) else {
+            continue;
+        };
+        if summary_track_matches_filter(session, tid, entry) {
+            match entry.kind() {
+                TrackKind::Curve(c) => {
+                    if let Ok(dense) = c.times().binary_search(&tick) {
+                        out.push((tid, c.dense_to_key()[dense]));
+                    }
+                }
+                TrackKind::Quat(q) => {
+                    if let Ok(dense) = q.times().binary_search(&tick) {
+                        out.push((tid, q.dense_to_key()[dense]));
+                    }
+                }
+                TrackKind::Discrete(d) => {
+                    if let Ok(dense) = d.times().binary_search(&tick) {
+                        out.push((tid, d.dense_to_key()[dense]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(children) = doc.children_of(tid) {
+            for &child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
 }

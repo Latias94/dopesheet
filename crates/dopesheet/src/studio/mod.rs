@@ -33,10 +33,10 @@ pub use curve_field::{
 pub use feedback::{DragFeedbackCapsule, FeedbackTone, format_drag_feedback};
 pub use history::{HistoryEntryView, HistoryPanelModel};
 pub use inspector::{
-    ClipInspectorSnapshot, CompoundInspectorSnapshot, DiscreteTrackInspectorSnapshot, FieldId,
-    FieldValue, InspectorModel, KeyInspectorSnapshot, MarkerInspectorSnapshot,
-    QuatTrackInspectorSnapshot, ScopedTextEdit, SelectionInspection, SelectionKey, TextEditOutcome,
-    TextEditState,
+    ClipInspectorSnapshot, CompoundCommitPlan, CompoundEditSession, CompoundInspectorSnapshot,
+    DiscreteTrackInspectorSnapshot, FieldId, FieldValue, InspectorModel, KeyInspectorSnapshot,
+    MarkerInspectorSnapshot, QuatTrackInspectorSnapshot, ScopedTextEdit, SelectionInspection,
+    SelectionKey, TextEditOutcome, TextEditState,
 };
 pub use layout::{
     DEFAULT_SPLIT_RATIO, FocusArbitration, FocusDecision, FocusOwner, FocusState,

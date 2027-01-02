@@ -322,7 +322,8 @@ fn inspector_v08_fields_compound_discrete_quat_and_scoped_text_edit() {
     assert_eq!(comp_delta.forward_ops.len(), 4);
     apply_delta(&mut doc, &comp_delta).unwrap();
     let comp_after = InspectorModel::inspect_compound(&doc, &color_sel, Tick(50)).unwrap();
-    assert_eq!(comp_after.values, vec![1.0, 0.5, 0.25, 1.0]);
+    assert_eq!(comp_after.authored_values, vec![1.0, 0.5, 0.25, 1.0]);
+    assert_eq!(comp_after.evaluated_values, vec![1.0, 0.5, 0.25, 1.0]);
 
     // Discrete track + key inspection.
     let mut dt = DiscreteTrack::default();
@@ -436,22 +437,22 @@ fn inspector_v08_fields_compound_discrete_quat_and_scoped_text_edit() {
             .is_err()
     );
 
-    // ScopedTextEdit discards stale drafts automatically when selection changes.
+    // ScopedTextEdit discards stale drafts automatically when selection or document changes.
     let s1 = SelectionKey::from_selection(&sel);
     let s2 = SelectionKey::from_selection(&color_sel);
     assert_ne!(s1, s2);
     let mut scoped = ScopedTextEdit::new();
-    scoped.begin(s1, 10, "3.25");
+    scoped.begin(&doc, s1, 10, "3.25");
     scoped.draft_mut().push('9');
     assert_eq!(
-        scoped.step(s2, 10, false, false, false),
+        scoped.step(&doc, s2, 10, false, false, false),
         TextEditOutcome::Cancel
     );
     assert!(!scoped.is_active());
-    scoped.begin(s2, 10, "1.0");
+    scoped.begin(&doc, s2, 10, "1.0");
     scoped.draft_mut().push('5');
     assert_eq!(
-        scoped.step(s2, 10, false, false, false),
+        scoped.step(&doc, s2, 10, false, false, false),
         TextEditOutcome::Commit
     );
 }
@@ -790,34 +791,38 @@ fn toolbar_breadcrumb_curve_field_and_history_models() {
     assert!(
         apply_toolbar_action(
             &mut session,
-            &doc,
+            &mut doc,
             ToolbarAction::SetToolMode(EditToolMode::Razor)
         )
         .unwrap()
     );
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::ToggleSnap).unwrap());
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::CycleExtrapolation).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleSnap).unwrap());
+    assert!(
+        apply_toolbar_action(&mut session, &mut doc, ToolbarAction::CycleExtrapolation).unwrap()
+    );
     assert!(
         apply_toolbar_action(
             &mut session,
-            &doc,
+            &mut doc,
             ToolbarAction::SetQuatGraphMode(QuatGraphMode::AngularVelocityDeg)
         )
         .unwrap()
     );
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::CycleCurveIsolation).unwrap());
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::CaptureGhosts).unwrap());
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::ToggleGhosts).unwrap());
     assert!(
-        apply_toolbar_action(&mut session, &doc, ToolbarAction::ToggleClipWarpOverlay).unwrap()
+        apply_toolbar_action(&mut session, &mut doc, ToolbarAction::CycleCurveIsolation).unwrap()
     );
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::CycleFollowMode).unwrap());
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::ToggleLoop).unwrap());
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::ToggleRetimeCage).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::CaptureGhosts).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleGhosts).unwrap());
+    assert!(
+        apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleClipWarpOverlay).unwrap()
+    );
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::CycleFollowMode).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleLoop).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleRetimeCage).unwrap());
     assert!(
         apply_toolbar_action(
             &mut session,
-            &doc,
+            &mut doc,
             ToolbarAction::SetViewMode(ViewMode::GraphEditor {
                 y_mode: YAxisMode::Raw,
             })
@@ -839,7 +844,7 @@ fn toolbar_breadcrumb_curve_field_and_history_models() {
     assert_eq!(state.follow_mode, PlayheadFollowMode::Page);
     assert!(state.loop_enabled);
     assert!(state.retime_cage_enabled);
-    assert!(apply_toolbar_action(&mut session, &doc, ToolbarAction::ClearGhosts).unwrap());
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ClearGhosts).unwrap());
     assert!(!ToolbarState::from_session(&session).has_ghost_curves);
 
     // BreadcrumbBarModel.
@@ -1148,4 +1153,1084 @@ fn symmetry_mirrors_naming_conventions_bidirectionally_and_resolves_targets() {
 
     let resolved = resolve_mirror_target_tracks(&doc, &[rx_l, spine]);
     assert_eq!(resolved, vec![rx_r, spine]);
+}
+
+#[test]
+fn viewport_bars_wave3_timebase_zero_jump_small_scale_extreme_and_normalized() {
+    let cfg = RangeBarConfig {
+        track_px: 400.0,
+        min_thumb_px: 20.0,
+        handle_hit_px: 6.0,
+    };
+
+    // 1. Deeply zoomed Flicks document: zero-displacement drag MUST NOT jump/zoom out.
+    let mut flicks_doc = TimelineDoc::new(DocId(101));
+    let mut c = CurveTrack::default();
+    c.insert_key(sample_key(0, 0.0, Interpolation::Linear, TangentMode::Auto))
+        .unwrap();
+    c.insert_key(sample_key(
+        FLICKS_PER_SECOND * 10,
+        1.0,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    flicks_doc.add_track(None, TrackKind::Curve(c)).unwrap();
+    let mut flicks_session = TimelineSession::new(
+        SessionId(1),
+        Viewport2D {
+            time_min: Tick(FLICKS_PER_SECOND).into(),
+            time_spanned: 100.0, // Much smaller than FLICKS_PER_SECOND / 1000 (705_600)
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        },
+    );
+    let mut bars = ViewportBarsController::new();
+    let geom = bars
+        .time_bar_geometry(&flicks_session, &flicks_doc, cfg)
+        .unwrap();
+    let mid_x = f32::midpoint(geom.thumb_start_px, geom.thumb_end_px);
+    let before = flicks_session.viewport;
+    assert!(
+        bars.pointer_down_time_bar(&mut flicks_session, &flicks_doc, cfg, mid_x)
+            .unwrap()
+    );
+    assert!(
+        !bars
+            .pointer_move_time_bar(&mut flicks_session, mid_x)
+            .unwrap()
+    );
+    assert_eq!(flicks_session.viewport, before);
+    assert!(bars.pointer_up_time_bar());
+
+    // 2. 48 kHz timebase document: zero-displacement drag preserves exact narrow window.
+    let mut audio_doc = TimelineDoc::new(DocId(102));
+    let audio_tb = Timebase {
+        ticks_per_second: 48_000,
+        frame_rate: FrameRate::FPS_24,
+        tempo_map: crate::time::TempoMap::try_new(
+            48_000,
+            vec![
+                crate::time::TempoPoint::try_new(0.0, 120.0, crate::time::TempoCurve::Constant)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+        ..Timebase::default()
+    };
+    audio_doc.set_timebase(audio_tb).unwrap();
+    let mut ac = CurveTrack::default();
+    ac.insert_key(sample_key(0, 0.0, Interpolation::Linear, TangentMode::Auto))
+        .unwrap();
+    ac.insert_key(sample_key(
+        48_000 * 5,
+        1.0,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    audio_doc.add_track(None, TrackKind::Curve(ac)).unwrap();
+    let mut audio_session = TimelineSession::new(
+        SessionId(2),
+        Viewport2D {
+            time_min: Tick(1000).into(),
+            time_spanned: 20.0, // Smaller than 48_000 / 1000 = 48
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        },
+    );
+    let a_geom = bars
+        .time_bar_geometry(&audio_session, &audio_doc, cfg)
+        .unwrap();
+    let a_mid = f32::midpoint(a_geom.thumb_start_px, a_geom.thumb_end_px);
+    let a_before = audio_session.viewport;
+    assert!(
+        bars.pointer_down_time_bar(&mut audio_session, &audio_doc, cfg, a_mid)
+            .unwrap()
+    );
+    assert!(
+        !bars
+            .pointer_move_time_bar(&mut audio_session, a_mid)
+            .unwrap()
+    );
+    assert_eq!(audio_session.viewport, a_before);
+    assert!(bars.pointer_up_time_bar());
+
+    // 3. Sub-1e-9 curve value range bar: zero-jump drag & tight double-click fit.
+    let mut tiny_doc = TimelineDoc::new(DocId(103));
+    let mut tc = CurveTrack::default();
+    tc.insert_key(sample_key(
+        0,
+        1e-12,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    tc.insert_key(sample_key(
+        100,
+        2e-12,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    tiny_doc.add_track(None, TrackKind::Curve(tc)).unwrap();
+    let mut tiny_session = TimelineSession::new(
+        SessionId(3),
+        Viewport2D {
+            value_min: 1.1e-12,
+            value_max: 1.5e-12,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        },
+    );
+    let t_vgeom = bars
+        .value_bar_geometry(&tiny_session, &tiny_doc, cfg)
+        .unwrap();
+    let t_vmid = f32::midpoint(t_vgeom.thumb_start_px, t_vgeom.thumb_end_px);
+    let t_before = tiny_session.viewport;
+    assert!(
+        bars.pointer_down_value_bar(&mut tiny_session, &tiny_doc, cfg, t_vmid)
+            .unwrap()
+    );
+    assert!(
+        !bars
+            .pointer_move_value_bar(&mut tiny_session, t_vmid)
+            .unwrap()
+    );
+    assert_eq!(tiny_session.viewport, t_before);
+    assert!(
+        bars.pointer_move_value_bar(&mut tiny_session, t_vmid + 20.0)
+            .unwrap()
+    );
+    assert!(tiny_session.viewport.value_min > t_before.value_min);
+    assert!(bars.pointer_up_value_bar());
+    assert!(
+        bars.double_click_value_bar(&mut tiny_session, &tiny_doc)
+            .unwrap()
+    );
+    assert!(tiny_session.viewport.value_min < 1e-12 && tiny_session.viewport.value_min > 0.0);
+    assert!(tiny_session.viewport.value_max > 2e-12 && tiny_session.viewport.value_max < 3e-12);
+
+    // 4. Extreme values (±1e308) stay strictly finite without ±inf overflow.
+    let mut huge_doc = TimelineDoc::new(DocId(104));
+    let mut hc = CurveTrack::default();
+    hc.insert_key(sample_key(
+        0,
+        -1e308,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    hc.insert_key(sample_key(
+        100,
+        1e308,
+        Interpolation::Linear,
+        TangentMode::Auto,
+    ))
+    .unwrap();
+    huge_doc.add_track(None, TrackKind::Curve(hc)).unwrap();
+    let mut huge_session = TimelineSession::new(
+        SessionId(4),
+        Viewport2D {
+            value_min: -1.0,
+            value_max: 1.0,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        },
+    );
+    let h_dom = bars.value_bar_domain(&huge_session, &huge_doc);
+    assert!(
+        h_dom[0].is_finite()
+            && h_dom[1].is_finite()
+            && (h_dom[1] - h_dom[0]).is_finite()
+            && h_dom[0] < h_dom[1]
+    );
+    assert!(
+        bars.double_click_value_bar(&mut huge_session, &huge_doc)
+            .unwrap()
+    );
+    assert!(
+        huge_session.viewport.value_min.is_finite()
+            && huge_session.viewport.value_max.is_finite()
+            && (huge_session.viewport.value_max - huge_session.viewport.value_min).is_finite()
+            && huge_session.viewport.value_min < huge_session.viewport.value_max
+    );
+
+    // 5. Normalized YAxisMode and mixed-unit GroupedByUnit disable value bar mutations.
+    let mut unit_doc = TimelineDoc::new(DocId(105));
+    let u1 = unit_doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let u2 = unit_doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let mut p1 = unit_doc.track(u1).unwrap().properties().clone();
+    p1.unit = UnitTag::Meters;
+    unit_doc.set_track_properties(u1, p1).unwrap();
+    let mut p2 = unit_doc.track(u2).unwrap().properties().clone();
+    p2.unit = UnitTag::Degrees;
+    unit_doc.set_track_properties(u2, p2).unwrap();
+
+    let mut norm_session = TimelineSession::new(
+        SessionId(5),
+        Viewport2D {
+            value_min: -3.0,
+            value_max: 3.0,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Normalized,
+            },
+            ..Viewport2D::default()
+        },
+    );
+    assert!(!bars.value_bar_interactive(&norm_session, &unit_doc));
+    assert!(
+        !bars
+            .pointer_down_value_bar(&mut norm_session, &unit_doc, cfg, 200.0)
+            .unwrap()
+    );
+    assert!(
+        !bars
+            .pointer_move_value_bar(&mut norm_session, 240.0)
+            .unwrap()
+    );
+    assert!(
+        !bars
+            .double_click_value_bar(&mut norm_session, &unit_doc)
+            .unwrap()
+    );
+    assert_eq!(
+        (
+            norm_session.viewport.value_min,
+            norm_session.viewport.value_max
+        ),
+        (-3.0, 3.0)
+    );
+
+    // Mixed units under GroupedByUnit also resolve to Normalized.
+    norm_session.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::GroupedByUnit,
+    };
+    assert!(!bars.value_bar_interactive(&norm_session, &unit_doc));
+    assert!(
+        !bars
+            .double_click_value_bar(&mut norm_session, &unit_doc)
+            .unwrap()
+    );
+
+    // Homogeneous units under GroupedByUnit stay interactive.
+    let mut p2_same = unit_doc.track(u2).unwrap().properties().clone();
+    p2_same.unit = UnitTag::Meters;
+    unit_doc.set_track_properties(u2, p2_same).unwrap();
+    assert!(bars.value_bar_interactive(&norm_session, &unit_doc));
+}
+
+#[test]
+fn inspector_wave3_scoped_text_doc_identity_primary_selection_modifiers_and_compound_session() {
+    use crate::curve::CurveModifier;
+    use crate::eval::evaluate_curve_at_view;
+    use crate::model::preview::ReadView;
+
+    // 1. ScopedTextEdit rejects stale drafts across distinct TimelineDoc instances with same DocId.
+    let doc_a = TimelineDoc::new(DocId(201));
+    let doc_b = TimelineDoc::new(DocId(201));
+    let sk = SelectionKey::from_selection(&SelectionSet::default());
+    let mut scoped = ScopedTextEdit::new();
+    scoped.begin(&doc_a, sk, 7, "12.5");
+    scoped.draft_mut().push('9');
+    assert_eq!(
+        scoped.step(&doc_b, sk, 7, false, false, false),
+        TextEditOutcome::Cancel
+    );
+    assert!(!scoped.is_active());
+
+    // 2. Primary key / track deterministic selection + authored vs evaluated separation.
+    let mut doc = TimelineDoc::new(DocId(202));
+    let mut r_curve = CurveTrack::default();
+    r_curve
+        .insert_key(sample_key(
+            0,
+            0.0,
+            Interpolation::CubicBezier,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let mut r_mid = sample_key(50, 1.0, Interpolation::CubicBezier, TangentMode::Auto);
+    r_mid.pre_value = Some(0.4); // step delta = -0.6
+    let kr = r_curve.insert_key(r_mid).unwrap();
+    r_curve
+        .insert_key(sample_key(
+            100,
+            2.0,
+            Interpolation::CubicBezier,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let tr = doc.add_track(None, TrackKind::Curve(r_curve)).unwrap();
+
+    // Channel G has a Clamp modifier clamping evaluated value to [0.0, 1.0], while authored key is 2.5.
+    let mut g_curve = CurveTrack::default();
+    let kg = g_curve
+        .insert_key(sample_key(
+            50,
+            2.5,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    g_curve
+        .add_modifier(CurveModifier::Limits {
+            min_v: Some(0.0),
+            max_v: Some(1.0),
+            range: None,
+        })
+        .unwrap();
+    let tg = doc.add_track(None, TrackKind::Curve(g_curve)).unwrap();
+
+    // Channel B has NO key at Tick(50) (interpolated base value = 0.5).
+    let mut b_curve = CurveTrack::default();
+    b_curve
+        .insert_key(sample_key(0, 0.0, Interpolation::Linear, TangentMode::Auto))
+        .unwrap();
+    b_curve
+        .insert_key(sample_key(
+            100,
+            1.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let tb = doc.add_track(None, TrackKind::Curve(b_curve)).unwrap();
+
+    // Second group on a separate track to verify primary_key() (last selected) wins over first().
+    let other_x = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let mut other_y_c = CurveTrack::default();
+    let k_other = other_y_c
+        .insert_key(sample_key(
+            10,
+            9.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let other_y = doc.add_track(None, TrackKind::Curve(other_y_c)).unwrap();
+    let g_other = doc
+        .add_channel_group(ChannelGroup::Vec2([other_x, other_y]))
+        .unwrap();
+    let g_rgb = doc
+        .add_channel_group(ChannelGroup::Vec3([tr, tg, tb]))
+        .unwrap();
+
+    let mixed_sel = SelectionSet {
+        keys: vec![(other_y, k_other), (tr, kr)],
+        ..SelectionSet::default()
+    };
+    let snap = InspectorModel::inspect_compound(&doc, &mixed_sel, Tick(999)).unwrap();
+    assert_eq!(snap.group_id, g_rgb);
+    assert_eq!(snap.stamp, doc.stamp());
+    assert_eq!(snap.tick, Tick(50));
+    assert_eq!(snap.authored_values, vec![1.0, 2.5, 0.5]);
+    assert_eq!(snap.evaluated_values, vec![1.0, 1.0, 0.5]);
+
+    // Reverse selection order -> primary_key() is now (other_y, k_other) -> selects g_other @ Tick(10).
+    let rev_sel = SelectionSet {
+        keys: vec![(tr, kr), (other_y, k_other)],
+        ..SelectionSet::default()
+    };
+    let snap_other = InspectorModel::inspect_compound(&doc, &rev_sel, Tick(999)).unwrap();
+    assert_eq!(snap_other.group_id, g_other);
+    assert_eq!(snap_other.tick, Tick(10));
+
+    // 3. plan_set_compound_values_masked preserves untouched modified channel's raw authored value
+    // and preserves pre_value on updated channel.
+    let mut doc_copy = doc.clone();
+    let snap_copy = InspectorModel::inspect_compound(&doc_copy, &mixed_sel, Tick(999)).unwrap();
+    let masked_delta = InspectorModel::plan_set_compound_values_masked(
+        &doc_copy,
+        &snap_copy,
+        &[3.0, 1.0, 0.5], // channel 1 passes clamped 1.0, but mask only sets bit 0!
+        0b001,
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    apply_delta(&mut doc_copy, &masked_delta).unwrap();
+    let updated_r = doc_copy.curve_track(tr).unwrap().key(kr).unwrap();
+    assert_eq!(updated_r.value, 3.0);
+    assert_eq!(updated_r.pre_value, Some(2.4)); // 0.4 + (3.0 - 1.0)
+    // Untouched channel G keeps raw authored 2.5 (NOT overwritten by clamped 1.0)!
+    assert_eq!(
+        doc_copy.curve_track(tg).unwrap().key(kg).unwrap().value,
+        2.5
+    );
+
+    // 4. CompoundEditSession: Begin -> Live Preview -> Non-Consuming Freeze -> Reject -> Cancel.
+    let mut edit = CompoundEditSession::begin(&mut doc, SessionId(11), &snap).unwrap();
+    assert!(edit.lease().is_some());
+    assert!(edit.update(&mut doc, &[4.0, 1.0, 0.5], 0b001).unwrap());
+    // Live preview immediately visible to all panes reading ActivePreview!
+    let preview_val =
+        evaluate_curve_at_view(&doc, tr, ReadView::ActivePreview, Tick(50).into(), None).unwrap();
+    assert_eq!(preview_val, 4.0);
+    // Untouched channel G stays at raw authored 2.5 in preview (clamped to 1.0 when evaluated).
+    let plan = edit.prepare_commit(&doc).unwrap().unwrap();
+    assert!(matches!(plan, CompoundCommitPlan::Prepared(_)));
+    assert!(edit.is_frozen());
+    // Updates rejected while frozen awaiting commit decision.
+    assert!(edit.update(&mut doc, &[5.0, 1.0, 0.5], 0b001).is_err());
+    // Rejecting and cancelling restores exact Begin state.
+    assert!(edit.cancel(&mut doc).unwrap());
+    assert_eq!(doc.curve_track(tr).unwrap().key(kr).unwrap().value, 1.0);
+
+    // 5. CompoundEditSession: Begin -> Live -> Accept Prepared -> Single Undo.
+    let mut history = HistoryStack::default();
+    history.reset_to_document(&doc);
+    let mut edit2 = CompoundEditSession::begin(&mut doc, SessionId(11), &snap).unwrap();
+    assert!(edit2.update(&mut doc, &[4.0, 1.0, 0.5], 0b001).unwrap());
+    let CompoundCommitPlan::Prepared(prepared) = edit2.prepare_commit(&doc).unwrap().unwrap()
+    else {
+        panic!("expected Prepared plan for existing-key-only edit");
+    };
+    let applied = doc
+        .publish_prepared(prepared)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    history.record(applied, "Edit compound R").unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().key(kr).unwrap().value, 4.0);
+    assert_eq!(
+        doc.curve_track(tr).unwrap().key(kr).unwrap().pre_value,
+        Some(3.4)
+    );
+    assert_eq!(doc.curve_track(tg).unwrap().key(kg).unwrap().value, 2.5);
+    // Untouched missing channel B was NOT spuriously inserted!
+    assert_eq!(doc.curve_track(tb).unwrap().times(), &[Tick(0), Tick(100)]);
+    // Stale snapshot is now rejected.
+    assert!(InspectorModel::plan_set_compound_values(&doc, &snap, &[1.0, 2.5, 0.5]).is_err());
+    assert!(CompoundEditSession::begin(&mut doc, SessionId(11), &snap).is_err());
+    // Single undo restores Begin state.
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().key(kr).unwrap().value, 1.0);
+
+    // 6. Mixed existing + missing channel insertion -> Delta commit + single Undo.
+    let snap2 = InspectorModel::inspect_compound(&doc, &mixed_sel, Tick(999)).unwrap();
+    let mut edit3 = CompoundEditSession::begin(&mut doc, SessionId(11), &snap2).unwrap();
+    assert!(edit3.update(&mut doc, &[2.0, 1.0, 0.75], 0b101).unwrap());
+    let CompoundCommitPlan::Delta(delta) = edit3.prepare_commit(&doc).unwrap().unwrap() else {
+        panic!("expected Delta plan when inserting into missing channel");
+    };
+    let applied3 = apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+    history.record(applied3, "Edit compound R+B").unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().key(kr).unwrap().value, 2.0);
+    assert_eq!(doc.curve_track(tg).unwrap().key(kg).unwrap().value, 2.5);
+    assert_eq!(
+        doc.curve_track(tb).unwrap().times(),
+        &[Tick(0), Tick(50), Tick(100)]
+    );
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.curve_track(tr).unwrap().key(kr).unwrap().value, 1.0);
+    assert_eq!(doc.curve_track(tb).unwrap().times(), &[Tick(0), Tick(100)]);
+
+    // 7. Locked member track rejects both plan and CompoundEditSession atomically.
+    let snap3 = InspectorModel::inspect_compound(&doc, &mixed_sel, Tick(999)).unwrap();
+    let mut locked_props = doc.track(tg).unwrap().properties().clone();
+    locked_props.flags.set(TrackFlags::LOCKED, true);
+    doc.set_track_properties(tg, locked_props).unwrap();
+    let snap_locked = InspectorModel::inspect_compound(&doc, &mixed_sel, Tick(999)).unwrap();
+    assert!(
+        InspectorModel::plan_set_compound_values(&doc, &snap_locked, &[9.0, 2.5, 0.5]).is_err()
+    );
+    assert!(CompoundEditSession::begin(&mut doc, SessionId(11), &snap_locked).is_err());
+    assert!(CompoundEditSession::begin(&mut doc, SessionId(11), &snap3).is_err());
+}
+
+#[test]
+fn context_menu_wave3_stamp_capabilities_visible_gap_summary_nonscalar_and_hermite() {
+    use crate::interaction::EditCapabilities as Caps;
+
+    fn find_entry(
+        entries: &[MenuEntry],
+        target: StudioContextAction,
+    ) -> Option<(&'static str, bool)> {
+        for e in entries {
+            match e {
+                MenuEntry::Action {
+                    action,
+                    label,
+                    enabled,
+                    ..
+                } if *action == target => return Some((*label, *enabled)),
+                MenuEntry::Submenu { entries, .. } => {
+                    if let Some(found) = find_entry(entries, target) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    let mut doc = TimelineDoc::new(DocId(301));
+    let grp = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut curve = CurveTrack::default();
+    let k_child = curve
+        .insert_key(sample_key(
+            50,
+            1.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let t_child = doc.add_track(Some(grp), TrackKind::Curve(curve)).unwrap();
+
+    // Quat track with a CubicHermite opposite-hemisphere seam.
+    let mut qt_hermite = QuatTrack::default();
+    let qk0 = qt_hermite
+        .insert_key(Tick(50), [0.0, 0.0, 0.0, 1.0], QuatInterp::CubicHermite)
+        .unwrap();
+    qt_hermite
+        .insert_key(Tick(150), [0.0, 0.0, 0.0, -1.0], QuatInterp::Slerp)
+        .unwrap();
+    let t_quat_h = doc.add_track(None, TrackKind::Quat(qt_hermite)).unwrap();
+
+    // Quat track with a Slerp opposite-hemisphere seam (no CubicHermite).
+    let mut qt_slerp = QuatTrack::default();
+    qt_slerp
+        .insert_key(Tick(50), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    qt_slerp
+        .insert_key(Tick(150), [0.0, 0.0, 0.0, -1.0], QuatInterp::Slerp)
+        .unwrap();
+    let t_quat_s = doc.add_track(None, TrackKind::Quat(qt_slerp)).unwrap();
+
+    let mut session = TimelineSession::new(
+        SessionId(1),
+        Viewport2D {
+            time_spanned: 400.0,
+            canvas_px: (400.0, 300.0),
+            ..Viewport2D::default()
+        },
+    );
+
+    // 1. SummaryKey resolves descendant keys when group is collapsed; empty menu disables Copy/Delete.
+    let empty_menu = ContextMenuModel::new();
+    let empty_summary = empty_menu.build_menu_entries(&doc, &session, ContextKind::SummaryKey);
+    assert_eq!(
+        find_entry(&empty_summary, StudioContextAction::CopyKeys).map(|x| x.1),
+        Some(false)
+    );
+    assert_eq!(
+        find_entry(&empty_summary, StudioContextAction::DeleteTarget).map(|x| x.1),
+        Some(false)
+    );
+
+    session.toggle_collapsed(&doc, grp).unwrap();
+    let mut menu = ContextMenuModel::new();
+    // Row 0 is collapsed group `grp` (y=28..52), summary key at x=50, y=40.
+    let locked_sum = menu.lock_target(&doc, &session, (50.0, 40.0)).unwrap();
+    assert_eq!(locked_sum.kind, ContextKind::SummaryKey);
+    assert_eq!(locked_sum.target_keys, vec![(t_child, k_child)]);
+    let sum_entries = menu.build_menu_entries(&doc, &session, ContextKind::SummaryKey);
+    assert_eq!(
+        find_entry(&sum_entries, StudioContextAction::CopyKeys).map(|x| x.1),
+        Some(true)
+    );
+    assert_eq!(
+        find_entry(&sum_entries, StudioContextAction::DeleteTarget).map(|x| x.1),
+        Some(true)
+    );
+    assert!(matches!(
+        menu.execute_action(&doc, &mut session, None, StudioContextAction::CopyKeys)
+            .unwrap(),
+        ContextExecutionPlan::Copied(_)
+    ));
+
+    // 2. Non-scalar key (Quat) disables Mirror Across Value 0 & Breakdown Tween.
+    // With `grp` collapsed: Row 0 = grp, Row 1 = t_quat_h (y=52..76), key qk0 at x=50, y=64.
+    let locked_q = menu.lock_target(&doc, &session, (50.0, 64.0)).unwrap();
+    assert_eq!(locked_q.kind, ContextKind::Key);
+    assert_eq!(locked_q.primary_key, Some(qk0));
+    let q_entries = menu.build_menu_entries(&doc, &session, ContextKind::Key);
+    assert_eq!(
+        find_entry(
+            &q_entries,
+            StudioContextAction::MirrorKeys(crate::interaction::MirrorAxis::Value(0.0))
+        )
+        .map(|x| x.1),
+        Some(false)
+    );
+    assert_eq!(
+        find_entry(&q_entries, StudioContextAction::Breakdown { factor: 0.5 }).map(|x| x.1),
+        Some(false)
+    );
+
+    // 3. CubicHermite Quat track warning label vs Slerp normal label.
+    // Row 1 empty space (x=250, y=64) -> TrackRow for t_quat_h.
+    let locked_row_h = menu.lock_target(&doc, &session, (250.0, 64.0)).unwrap();
+    assert_eq!(locked_row_h.kind, ContextKind::TrackRow);
+    assert_eq!(locked_row_h.track, Some(t_quat_h));
+    let h_entries = menu.build_menu_entries(&doc, &session, ContextKind::TrackRow);
+    assert_eq!(
+        find_entry(
+            &h_entries,
+            StudioContextAction::AlignQuatHemispheres(t_quat_h)
+        ),
+        Some((
+            "Align Quaternion Hemispheres (Fixup: may alter CubicHermite path)",
+            true
+        ))
+    );
+    let ContextActionPlan::Edit { label: h_label, .. } = menu
+        .plan_action(
+            &doc,
+            None,
+            StudioContextAction::AlignQuatHemispheres(t_quat_h),
+        )
+        .unwrap()
+    else {
+        panic!("expected AlignQuatHemispheres edit");
+    };
+    assert_eq!(h_label, "Align quaternion hemispheres (CubicHermite fixup)");
+
+    // Row 2 empty space (x=250, y=88) -> TrackRow for t_quat_s.
+    let locked_row_s = menu.lock_target(&doc, &session, (250.0, 88.0)).unwrap();
+    assert_eq!(locked_row_s.track, Some(t_quat_s));
+    let s_entries = menu.build_menu_entries(&doc, &session, ContextKind::TrackRow);
+    assert_eq!(
+        find_entry(
+            &s_entries,
+            StudioContextAction::AlignQuatHemispheres(t_quat_s)
+        ),
+        Some(("Align Quaternion Hemispheres", true))
+    );
+
+    // 4. Capability checks at execution time in execute_action.
+    session
+        .set_edit_capabilities(&mut doc, Caps::empty())
+        .unwrap();
+    let _ = menu.lock_target(&doc, &session, (50.0, 40.0)).unwrap();
+    assert!(
+        menu.execute_action(&doc, &mut session, None, StudioContextAction::CopyKeys)
+            .is_err()
+    );
+    assert!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::RenameTrack(t_child)
+        )
+        .is_err()
+    );
+    assert!(
+        menu.execute_action(&doc, &mut session, None, StudioContextAction::DeleteTarget)
+            .is_err()
+    );
+    session
+        .set_edit_capabilities(&mut doc, Caps::full())
+        .unwrap();
+
+    // 5. Unconditional DocumentStamp validation rejects stale menus even for session-only actions.
+    let _ = menu.lock_target(&doc, &session, (50.0, 40.0)).unwrap();
+    let mut dummy_doc_delta =
+        crate::interaction::plan_rename_track(&doc, t_child, String::from("Renamed")).unwrap();
+    dummy_doc_delta.dirty_tracks.push(t_child);
+    apply_delta(&mut doc, &dummy_doc_delta).unwrap();
+    assert!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::CaptureGhostCurves
+        )
+        .is_err()
+    );
+    assert!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::TogglePinCurve(t_child)
+        )
+        .is_err()
+    );
+    assert!(
+        menu.execute_action(
+            &doc,
+            &mut session,
+            None,
+            StudioContextAction::SetCurveIsolation(CurveIsolationMode::SoloPinned)
+        )
+        .is_err()
+    );
+
+    // 6. InsertGapAtPlayhead respects visible rows only AND MARKER_EDIT capability.
+    #[cfg(feature = "nle")]
+    {
+        let mut gap_doc = TimelineDoc::new(DocId(302));
+        let hidden_grp = gap_doc.add_track(None, TrackKind::Group).unwrap();
+        let hidden_clip_t = gap_doc
+            .add_track(Some(hidden_grp), TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let hidden_clip = gap_doc
+            .add_clip(
+                hidden_clip_t,
+                Clip::new(
+                    TickRange::try_new(Tick(FLICKS_PER_SECOND), Tick(FLICKS_PER_SECOND)).unwrap(),
+                    Tick(0),
+                    FrameRate::default(),
+                    PayloadId(1),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let vis_clip_t = gap_doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let vis_clip = gap_doc
+            .add_clip(
+                vis_clip_t,
+                Clip::new(
+                    TickRange::try_new(Tick(FLICKS_PER_SECOND), Tick(FLICKS_PER_SECOND)).unwrap(),
+                    Tick(0),
+                    FrameRate::default(),
+                    PayloadId(2),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let vis_marker_t = gap_doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        let vis_marker = gap_doc
+            .add_marker(
+                vis_marker_t,
+                Marker::new(
+                    TickRange::try_new(Tick(FLICKS_PER_SECOND), Tick(0)).unwrap(),
+                    PayloadId(3),
+                    String::from("M"),
+                ),
+            )
+            .unwrap();
+
+        let mut gap_session = TimelineSession::new(
+            SessionId(2),
+            Viewport2D {
+                time_spanned: (FLICKS_PER_SECOND * 4) as f64,
+                canvas_px: (400.0, 200.0),
+                ..Viewport2D::default()
+            },
+        );
+        gap_session.toggle_collapsed(&gap_doc, hidden_grp).unwrap();
+        // Grant CLIP_EDIT without MARKER_EDIT: visible clip shifts, hidden clip & marker do NOT.
+        gap_session
+            .set_edit_capabilities(&mut gap_doc, Caps::CLIP_EDIT)
+            .unwrap();
+        let mut gap_menu = ContextMenuModel::new();
+        let _ = gap_menu
+            .lock_target(&gap_doc, &gap_session, (350.0, 180.0))
+            .unwrap();
+        let ContextExecutionPlan::Edit { delta, .. } = gap_menu
+            .execute_action(
+                &gap_doc,
+                &mut gap_session,
+                None,
+                StudioContextAction::InsertGapAtPlayhead,
+            )
+            .unwrap()
+        else {
+            panic!("expected InsertGapAtPlayhead edit");
+        };
+        apply_delta(&mut gap_doc, &delta).unwrap();
+        assert_eq!(
+            gap_doc.clip(vis_clip).unwrap().start,
+            Tick(FLICKS_PER_SECOND * 2)
+        );
+        assert_eq!(
+            gap_doc.clip(hidden_clip).unwrap().start,
+            Tick(FLICKS_PER_SECOND)
+        );
+        assert_eq!(
+            gap_doc.marker(vis_marker).unwrap().range.start(),
+            Tick(FLICKS_PER_SECOND)
+        );
+    }
+}
+
+#[test]
+fn toolbar_wave3_capabilities_rollback_retime_cage_and_razor_clear() {
+    use crate::interaction::{EditCapabilities as Caps, PointerButton, TimelineInput};
+
+    let mut doc = TimelineDoc::new(DocId(401));
+    let mut c = CurveTrack::default();
+    let k0 = c
+        .insert_key(sample_key(
+            50,
+            0.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let k1 = c
+        .insert_key(sample_key(
+            200,
+            1.0,
+            Interpolation::Linear,
+            TangentMode::Auto,
+        ))
+        .unwrap();
+    let t = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+    let mut session = TimelineSession::new(
+        SessionId(1),
+        Viewport2D {
+            time_spanned: 400.0,
+            canvas_px: (400.0, 200.0),
+            ..Viewport2D::default()
+        },
+    );
+
+    // 1. ToggleLoop requires Caps::TRANSPORT.
+    session
+        .set_edit_capabilities(&mut doc, Caps::SELECTION | Caps::KEY_EDIT)
+        .unwrap();
+    assert!(!apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleLoop).unwrap());
+    assert!(!session.loop_enabled());
+    session
+        .set_edit_capabilities(&mut doc, Caps::full())
+        .unwrap();
+
+    // 2. ToggleRetimeCage refreshes cage immediately AND cancels active RetimeCage gesture cleanly.
+    session.selection.keys = vec![(t, k0), (t, k1)];
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleRetimeCage).unwrap());
+    assert!(session.retime_cage_enabled);
+    assert!(session.overlay_input().retime_cage.is_some());
+    // Start a real RetimeCage gesture by pressing on the right edge (x=200, y=40) and dragging.
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDown {
+                pointer_px: (200.0, 40.0),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    session
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerMove {
+                pointer_px: (240.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.active_gesture(),
+        Some(crate::interaction::GestureKind::RetimeCage)
+    );
+    assert!(apply_toolbar_action(&mut session, &mut doc, ToolbarAction::ToggleRetimeCage).unwrap());
+    assert!(!session.retime_cage_enabled);
+    assert_eq!(session.active_gesture(), None);
+    assert!(session.overlay_input().retime_cage.is_none());
+
+    // 3. SetToolMode leaving Razor clears stale razor_preview.
+    #[cfg(feature = "nle")]
+    {
+        let ct = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        doc.add_clip(
+            ct,
+            Clip::new(
+                TickRange::try_new(Tick(20), Tick(200)).unwrap(),
+                Tick(0),
+                FrameRate::default(),
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            apply_toolbar_action(
+                &mut session,
+                &mut doc,
+                ToolbarAction::SetToolMode(EditToolMode::Razor)
+            )
+            .unwrap()
+        );
+        // Hover over clip track (row 1: y=52..76) at x=100 to populate razor_preview.
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (100.0, 64.0),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        assert!(session.razor_preview().is_some());
+        assert!(
+            apply_toolbar_action(
+                &mut session,
+                &mut doc,
+                ToolbarAction::SetToolMode(EditToolMode::Select)
+            )
+            .unwrap()
+        );
+        assert!(session.razor_preview().is_none());
+    }
+
+    // 4. SetViewMode rolls back viewport.mode if reconcile_viewport fails (wrong bound document).
+    let mut wrong_doc = TimelineDoc::new(DocId(999));
+    let before_mode = session.viewport.mode;
+    assert!(
+        apply_toolbar_action(
+            &mut session,
+            &mut wrong_doc,
+            ToolbarAction::SetViewMode(ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            })
+        )
+        .is_err()
+    );
+    assert_eq!(session.viewport.mode, before_mode);
+}
+
+#[test]
+fn feedback_and_symmetry_wave3_i128_musical_zero_alloc_and_digit_lr() {
+    use crate::time::{TempoCurve, TempoMap, TempoPoint};
+
+    let doc = TimelineDoc::new(DocId(501));
+    let mut var_doc = TimelineDoc::new(DocId(502));
+    let var_tb = Timebase {
+        tempo_map: TempoMap::try_new(
+            FLICKS_PER_SECOND,
+            vec![
+                TempoPoint::try_new(0.0, 120.0, TempoCurve::Constant).unwrap(),
+                TempoPoint::try_new(4.0, 140.0, TempoCurve::Constant).unwrap(),
+            ],
+        )
+        .unwrap(),
+        ..Timebase::default()
+    };
+    var_doc.set_timebase(var_tb).unwrap();
+
+    let sec_vp = Viewport2D {
+        ruler_mode: RulerMode::Seconds,
+        ..Viewport2D::default()
+    };
+    let mus_vp = Viewport2D {
+        ruler_mode: RulerMode::Musical,
+        ..Viewport2D::default()
+    };
+
+    let alloc = allocation_counter::measure(|| {
+        // 1. i128 delta exceeding i64::MAX does NOT truncate to i64::MAX.
+        let cap_max = format_drag_feedback(
+            &doc,
+            &sec_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::MoveKeys {
+                    delta_ticks: i128::from(i64::MAX),
+                    delta_value: None,
+                },
+            },
+        );
+        let cap_over = format_drag_feedback(
+            &doc,
+            &sec_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::MoveKeys {
+                    delta_ticks: i128::from(i64::MAX) + i128::from(FLICKS_PER_SECOND),
+                    delta_value: None,
+                },
+            },
+        );
+        assert_ne!(cap_max.detail.as_str(), cap_over.detail.as_str());
+
+        // 2. Musical zero delta & duration format as 0-based "0b", NEVER 1-based "1:1".
+        let cap_zero = format_drag_feedback(
+            &doc,
+            &mus_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::MoveKeys {
+                    delta_ticks: 0,
+                    delta_value: None,
+                },
+            },
+        );
+        assert_eq!(cap_zero.detail.as_str(), "Δt 0b");
+        assert!(!cap_zero.detail.as_str().contains("1:1"));
+
+        // 120 BPM => 1 beat = 0.5s => +2.5 beats = 1.25s.
+        let cap_beats = format_drag_feedback(
+            &doc,
+            &mus_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::MoveKeys {
+                    delta_ticks: i128::from(FLICKS_PER_SECOND) * 5 / 4,
+                    delta_value: None,
+                },
+            },
+        );
+        assert_eq!(cap_beats.detail.as_str(), "Δt +2.50b");
+
+        let cap_fade = format_drag_feedback(
+            &doc,
+            &mus_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::ClipFade {
+                    side: FadeSide::Incoming,
+                    duration: Tick::ZERO,
+                    curve: FadeCurve::Linear,
+                },
+            },
+        );
+        assert_eq!(cap_fade.detail.as_str(), "0b · Linear");
+
+        // Variable tempo falls back to exact signed seconds (never 1-based Bar 1:1).
+        let cap_var = format_drag_feedback(
+            &var_doc,
+            &mus_vp,
+            ActiveDragFeedback {
+                anchor_px: [0.0, 0.0],
+                kind: DragFeedbackKind::MoveKeys {
+                    delta_ticks: i128::from(FLICKS_PER_SECOND) / 2,
+                    delta_value: None,
+                },
+            },
+        );
+        assert_eq!(cap_var.detail.as_str(), "Δt +0.5s");
+    });
+    assert_eq!(alloc.bytes_total, 0);
+
+    // 3. Symmetry supports digit-preceded Left/Right tokens while avoiding false positives.
+    for (left, right) in [
+        ("Bone01Left", "Bone01Right"),
+        ("bone01left", "bone01right"),
+        ("BONE01LEFT", "BONE01RIGHT"),
+        ("Bone01LeftHand", "Bone01RightHand"),
+        ("01Left", "01Right"),
+    ] {
+        assert_eq!(mirror_track_name(left).as_deref(), Some(right));
+        assert_eq!(mirror_track_name(right).as_deref(), Some(left));
+    }
+    for non_symmetric in ["Cleft", "Bright", "Fright", "Leftover", "Righteous"] {
+        assert_eq!(mirror_track_name(non_symmetric), None);
+    }
 }
