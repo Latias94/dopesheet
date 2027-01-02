@@ -22,6 +22,36 @@ impl SnapshotTextPool {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+    /// Appends a UTF-8 slice into the retained byte buffer and returns its `(start, end)` byte range.
+    pub fn push_str(&mut self, s: &str) -> (u32, u32) {
+        let start = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        self.bytes.extend_from_slice(s.as_bytes());
+        let end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        (start, end)
+    }
+    /// Formats a decimal `u64` directly into the retained byte buffer without heap allocation.
+    pub fn push_u64(&mut self, mut value: u64) -> (u32, u32) {
+        let mut buf = [0u8; 20];
+        let mut pos = buf.len();
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let start = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        self.bytes.extend_from_slice(&buf[pos..]);
+        let end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        (start, end)
+    }
+    /// Resolves a `(start, end)` UTF-8 byte range previously returned by [`Self::push_str`] or [`Self::push_u64`].
+    pub fn slice(&self, range: (u32, u32)) -> Option<&str> {
+        let start = range.0 as usize;
+        let end = range.1 as usize;
+        core::str::from_utf8(self.bytes.get(start..end)?).ok()
+    }
     /// Replace all labels. Missing document entries retain an empty label at their index.
     pub fn pack(&mut self, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot) {
         self.clear();

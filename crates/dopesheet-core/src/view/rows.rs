@@ -212,7 +212,7 @@ impl<'a> TrackVisibility<'a> {
     fn matches(self, row: TrackRow<'_>) -> bool {
         let is_pinned = self.pinned_curves.contains(&row.id);
         if self.curve_isolation == super::CurveIsolationMode::SoloPinned
-            && matches!(row.entry.kind(), TrackKind::Curve(_))
+            && matches!(row.entry.kind(), TrackKind::Curve(_) | TrackKind::Quat(_))
             && !is_pinned
         {
             return false;
@@ -301,6 +301,7 @@ pub struct FilterWorkspace {
     collapsed: Bits,
     temp_filter_expanded: Bits,
     visible_curves: Vec<TrackId>,
+    visible_quats: Vec<TrackId>,
 }
 
 impl FilterWorkspace {
@@ -353,7 +354,7 @@ impl FilterWorkspace {
             let entry = doc.track(node.track).expect("current topology");
             let is_pinned = input.pinned_curves.contains(&node.track);
             let solo_ok = input.curve_isolation != super::CurveIsolationMode::SoloPinned
-                || !matches!(entry.kind(), TrackKind::Curve(_))
+                || !matches!(entry.kind(), TrackKind::Curve(_) | TrackKind::Quat(_))
                 || is_pinned;
             if solo_ok
                 && input.filter.is_none_or(|filter| {
@@ -377,6 +378,8 @@ impl FilterWorkspace {
 
         self.visible_curves.clear();
         self.visible_curves.reserve(nodes.len());
+        self.visible_quats.clear();
+        self.visible_quats.reserve(nodes.len());
         rows.row_tops.clear();
         rows.uniform_height = None;
         rows.min_height = 0.0;
@@ -389,18 +392,20 @@ impl FilterWorkspace {
                 i = node.subtree_end;
                 continue;
             }
-            let curve = matches!(
-                doc.track(node.track).expect("current topology").kind(),
-                TrackKind::Curve(_)
-            );
+            let kind = doc.track(node.track).expect("current topology").kind();
+            let curve = matches!(kind, TrackKind::Curve(_));
+            let quat = matches!(kind, TrackKind::Quat(_));
             rows.by_slot[node.track.index() as usize] = RowSlot::Visible {
                 row: rows.rows.len(),
                 curve,
+                quat,
                 matched: self.self_match.get(i),
             };
             rows.rows.push(node.track);
             if curve {
                 self.visible_curves.push(node.track);
+            } else if quat {
+                self.visible_quats.push(node.track);
             }
             i = if self.is_collapsed(i) {
                 node.subtree_end
@@ -458,6 +463,10 @@ impl FilterWorkspace {
         &self.visible_curves
     }
 
+    pub fn visible_quats(&self) -> &[TrackId] {
+        &self.visible_quats
+    }
+
     pub fn is_collapsed(&self, preorder: usize) -> bool {
         self.collapsed.get(preorder) && !self.temp_filter_expanded.get(preorder)
     }
@@ -484,6 +493,7 @@ enum RowSlot {
     Visible {
         row: usize,
         curve: bool,
+        quat: bool,
         matched: bool,
     },
 }
@@ -512,6 +522,10 @@ impl ExpandedRowIndex {
 
     pub(crate) fn is_visible_curve(&self, track: TrackId) -> bool {
         matches!(self.by_slot.get(track.index() as usize), Some(RowSlot::Visible { row, curve: true, .. }) if self.rows[*row] == track)
+    }
+
+    pub(crate) fn is_visible_quat(&self, track: TrackId) -> bool {
+        matches!(self.by_slot.get(track.index() as usize), Some(RowSlot::Visible { row, quat: true, .. }) if self.rows[*row] == track)
     }
 
     pub(crate) fn matches_summary(&self, track: TrackId) -> bool {
