@@ -263,6 +263,7 @@ impl StudioState {
                         in_dv,
                         out_dt,
                         out_dv,
+                        flags: dopesheet::TangentFlags::empty(),
                     },
                 ))
                 .unwrap();
@@ -354,6 +355,7 @@ impl StudioState {
                     in_dv: 0.0,
                     out_dt,
                     out_dv: 0.0,
+                    flags: dopesheet::TangentFlags::empty(),
                 },
             ))
             .unwrap();

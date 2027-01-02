@@ -617,10 +617,11 @@ impl EditCapabilities {
     ) -> Option<Self> {
         use EditOp::{
             AddChannelGroup, AddClip, AddLinkGroup, AddMarker, AddTrack, MoveTrack,
-            RemoveChannelGroup, RemoveClip, RemoveLinkGroup, RemoveMarker, RemoveTrack,
-            ReparentTrack, ReplaceClip, ReplaceLinkGroup, ReplaceMarker, Restore, SetClipFades,
-            SetClipPolicy, SetCrossfadeCurve, SetTimebase, SetTrackProperties, SetTransitionCurve,
-            SetTransitionEnvelope, UpdateCurveKey, UpdateCurveKeys,
+            RemoveChannelGroup, RemoveClip, RemoveLinkGroup, RemoveMarker, RemovePayloadMeta,
+            RemoveTrack, ReparentTrack, ReplaceClip, ReplaceLinkGroup, ReplaceMarker, Restore,
+            SetClipFades, SetClipPolicy, SetCrossfadeCurve, SetDiscreteKind, SetTimebase,
+            SetTrackProperties, SetTransitionCurve, SetTransitionEnvelope, UpdateCurveKey,
+            UpdateCurveKeys, UpsertPayloadMeta,
         };
         let curve_edit = |track, id, key: &crate::model::CurveKey| {
             let Some(old) = doc.curve_track(track).ok().and_then(|curve| curve.key(id)) else {
@@ -659,7 +660,11 @@ impl EditCapabilities {
                 | MoveTrack { .. }
                 | AddChannelGroup { .. }
                 | RemoveChannelGroup { .. } => Self::HIERARCHY,
-                SetTrackProperties { .. } | SetTimebase { .. } => Self::TRACK_PROPERTIES,
+                SetTrackProperties { .. }
+                | SetTimebase { .. }
+                | SetDiscreteKind { .. }
+                | UpsertPayloadMeta { .. }
+                | RemovePayloadMeta { .. } => Self::TRACK_PROPERTIES,
                 Restore(_) => Self::HISTORY,
                 UpdateCurveKey { track, id, key } => curve_edit(*track, *id, key),
                 EditOp::SetCurveTrackKeys { track, keys } => {

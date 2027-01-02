@@ -299,6 +299,20 @@ pub struct TimelineDocDto {
         )
     )]
     pub explicit_layer_order: Option<Vec<TrackId>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )
+    )]
+    pub tangent_flags_explicit: Option<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub payload_meta: Vec<(super::PayloadMetaKey, super::PayloadMeta)>,
 
     pub doc_id: DocId,
     pub history_head: HistoryHeadId,
@@ -366,6 +380,11 @@ pub struct CurveTrackDto {
     pub values: Vec<f64>,
     pub tangents: Vec<KeyTangent>,
     pub pre_values: Vec<(KeyId, f64)>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub key_types: Vec<(KeyId, super::KeyframeType)>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -389,6 +408,11 @@ pub struct QuatTrackDto {
     pub in_tangents: Vec<[f64; 4]>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub out_tangents: Vec<[f64; 4]>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub key_types: Vec<(KeyId, super::KeyframeType)>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -400,6 +424,13 @@ pub struct QuatTrackDto {
 pub struct DiscreteTrackDto {
     pub times: Vec<Tick>,
     pub payloads: Vec<PayloadId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kind: super::DiscreteKind,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub key_types: Vec<(KeyId, super::KeyframeType)>,
     pub dense_to_key: Vec<KeyId>,
     pub vacant_keys: Vec<KeyId>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -431,6 +462,50 @@ impl TimelineDoc {
                 "layer order cannot be encoded in v1",
             ));
         }
+        if !self.payload_meta.is_empty() {
+            return Err(CoreError::EditRejected(
+                "payload metadata cannot be encoded in v1",
+            ));
+        }
+        for (_, entry) in self.tracks.iter() {
+            match entry.kind() {
+                TrackKind::Curve(c) => {
+                    if !c.key_types().is_empty() {
+                        return Err(CoreError::EditRejected(
+                            "keyframe types cannot be encoded in v1",
+                        ));
+                    }
+                    for t in c.tangents() {
+                        let v1_inferred = if matches!(
+                            t.tangent_mode,
+                            crate::curve::TangentMode::Aligned | crate::curve::TangentMode::Free
+                        ) {
+                            crate::curve::TangentFlags::WEIGHTED
+                        } else {
+                            crate::curve::TangentFlags::empty()
+                        };
+                        if t.flags != v1_inferred {
+                            return Err(CoreError::EditRejected(
+                                "tangent flags cannot be encoded losslessly in v1",
+                            ));
+                        }
+                    }
+                }
+                TrackKind::Quat(q) if !q.key_types().is_empty() => {
+                    return Err(CoreError::EditRejected(
+                        "keyframe types cannot be encoded in v1",
+                    ));
+                }
+                TrackKind::Discrete(d)
+                    if d.kind() != super::DiscreteKind::Opaque || !d.key_types().is_empty() =>
+                {
+                    return Err(CoreError::EditRejected(
+                        "discrete metadata or keyframe types cannot be encoded in v1",
+                    ));
+                }
+                _ => {}
+            }
+        }
         for (_, clip) in self.clips.iter() {
             if !clip.has_legacy_fades() {
                 return Err(CoreError::EditRejected(
@@ -456,6 +531,8 @@ impl From<&TimelineDoc> for TimelineDocDto {
             layer_order_policy: Some(doc.layer_order_policy()),
             layer_stack_direction: Some(doc.layer_stack_direction()),
             explicit_layer_order: Some(doc.explicit_layer_order().to_vec()),
+            tangent_flags_explicit: Some(true),
+            payload_meta: doc.payload_meta.entries().to_vec(),
             doc_id: doc.doc_id,
             history_head: doc.history_head,
             publish_rev: doc.publish_rev,
@@ -572,19 +649,37 @@ pub(crate) fn try_from_dto_with_work_budget(
     for (_, members) in &dto.link_groups.live {
         charge(members.len() as u64)?;
     }
+    let explicit_tangent_flags = dto.tangent_flags_explicit == Some(true);
+    let payload_meta_entries = dto.payload_meta;
     doc.root_tracks = dto.root_tracks;
     (doc.tracks, doc.vacancies.tracks) = dto
         .tracks
-        .try_map(|track| {
+        .try_map(|mut track| {
+            if !explicit_tangent_flags && let TrackKindDto::Curve(ref mut c) = track.kind {
+                for tan in &mut c.tangents {
+                    if matches!(
+                        tan.tangent_mode,
+                        crate::curve::TangentMode::Aligned | crate::curve::TangentMode::Free
+                    ) && tan.flags.is_empty()
+                    {
+                        tan.flags = crate::curve::TangentFlags::WEIGHTED;
+                    }
+                }
+            }
             let units = match &track.kind {
                 TrackKindDto::Group => 1,
                 TrackKindDto::Curve(c) => (c.times.len() as u64)
                     .saturating_add(c.pre_values.len() as u64)
+                    .saturating_add(c.key_types.len() as u64)
                     .saturating_add(c.modifiers.len() as u64)
                     .max(1),
-                TrackKindDto::Quat(q) => (q.times.len() as u64).max(1),
+                TrackKindDto::Quat(q) => (q.times.len() as u64)
+                    .saturating_add(q.key_types.len() as u64)
+                    .max(1),
                 TrackKindDto::Clip { clips, .. } => (clips.len() as u64).max(1),
-                TrackKindDto::Discrete(d) => (d.times.len() as u64).max(1),
+                TrackKindDto::Discrete(d) => (d.times.len() as u64)
+                    .saturating_add(d.key_types.len() as u64)
+                    .max(1),
                 TrackKindDto::Marker { markers } => (markers.len() as u64).max(1),
             };
             let vacant = match &track.kind {
@@ -726,6 +821,22 @@ pub(crate) fn try_from_dto_with_work_budget(
         .restore(|| ChannelGroup::Vec2([TrackId::from_raw(0, 0); 2]))?;
     charge(doc.tracks.len() as u64)?;
     validate_hierarchy(&doc)?;
+    charge(payload_meta_entries.len() as u64)?;
+    ensure(
+        payload_meta_entries
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0),
+        "unordered or duplicate payload metadata",
+    )?;
+    for (key, _) in &payload_meta_entries {
+        if let super::PayloadMetaKey::Track(tid, _) = *key {
+            validated(
+                doc.require_track(tid),
+                "payload metadata references missing track",
+            )?;
+        }
+    }
+    doc.payload_meta = super::PayloadMetaTable::from_sorted_unique(payload_meta_entries);
     rebuild_document_indices(&mut doc, &mut charge)?;
     doc.recompute_solo_track_count();
 
@@ -834,6 +945,7 @@ impl From<&TrackKind> for TrackKindDto {
                 values: track.values.clone(),
                 tangents: track.tangents.clone(),
                 pre_values: track.pre_values.clone(),
+                key_types: track.key_types.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
                 key_high_water: track.keys.key_slots.capture_high_water(),
@@ -850,6 +962,7 @@ impl From<&TrackKind> for TrackKindDto {
                 interps: track.interps.clone(),
                 in_tangents: track.in_tangents.clone(),
                 out_tangents: track.out_tangents.clone(),
+                key_types: track.key_types.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
                 key_high_water: track.keys.key_slots.capture_high_water(),
@@ -861,6 +974,8 @@ impl From<&TrackKind> for TrackKindDto {
             TrackKind::Discrete(track) => Self::Discrete(DiscreteTrackDto {
                 times: track.times.clone(),
                 payloads: track.payloads.clone(),
+                kind: track.kind,
+                key_types: track.key_types.clone(),
                 dense_to_key: track.keys.dense_to_key.clone(),
                 vacant_keys: track.keys.key_slots.vacant_keys().collect(),
                 key_high_water: track.keys.key_slots.capture_high_water(),
@@ -920,6 +1035,7 @@ impl TryFrom<CurveTrackDto> for CurveTrack {
             tangents: dto.tangents,
             keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
             pre_values: dto.pre_values,
+            key_types: dto.key_types,
             default_value: dto.default_value,
             modifiers: dto.modifiers,
             smooth_mode: dto.smooth_mode,
@@ -929,6 +1045,7 @@ impl TryFrom<CurveTrackDto> for CurveTrack {
             #[cfg(feature = "edit")]
             envelope: super::envelope::CurveEnvelopeTree::default(),
         };
+        validate_key_types(&curve.key_types, |id| curve.dense_index(id).is_some())?;
         ensure(
             curve
                 .pre_values
@@ -992,14 +1109,17 @@ impl TryFrom<QuatTrackDto> for QuatTrack {
                 "invalid unit quaternion",
             )?;
         }
-        Ok(Self {
+        let quat = Self {
             times: dto.times,
             quats: dto.quats,
             interps: dto.interps,
             in_tangents: dto.in_tangents,
             out_tangents: dto.out_tangents,
             keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
-        })
+            key_types: dto.key_types,
+        };
+        validate_key_types(&quat.key_types, |id| quat.dense_index(id).is_some())?;
+        Ok(quat)
     }
 }
 
@@ -1008,12 +1128,34 @@ impl TryFrom<DiscreteTrackDto> for DiscreteTrack {
 
     fn try_from(dto: DiscreteTrackDto) -> Result<Self> {
         validate_soa(&dto.times, &[dto.payloads.len(), dto.dense_to_key.len()])?;
-        Ok(Self {
+        let disc = Self {
             times: dto.times,
             payloads: dto.payloads,
             keys: restore_keys(dto.dense_to_key, dto.vacant_keys, dto.key_high_water)?,
-        })
+            kind: dto.kind,
+            key_types: dto.key_types,
+        };
+        validate_key_types(&disc.key_types, |id| disc.dense_index(id).is_some())?;
+        Ok(disc)
     }
+}
+
+fn validate_key_types(
+    entries: &[(KeyId, super::KeyframeType)],
+    has_key: impl Fn(KeyId) -> bool,
+) -> Result<()> {
+    ensure(
+        entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "unordered or duplicate key_types",
+    )?;
+    for &(id, kt) in entries {
+        ensure(
+            kt != super::KeyframeType::Keyframe,
+            "default keyframe type must be omitted from sparse key_types",
+        )?;
+        ensure(has_key(id), "key_types references a missing key")?;
+    }
+    Ok(())
 }
 
 fn restore_keys(

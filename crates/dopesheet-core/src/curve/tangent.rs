@@ -4,7 +4,7 @@ use crate::error::{CoreError, Result};
 use crate::time::Tick;
 
 use super::extrap::secant;
-use super::{CurveSmoothMode, KeyTangent, TangentMode, correct_bezpart_span};
+use super::{CurveSmoothMode, KeyTangent, TangentFlags, TangentMode, monotone_span_handles};
 
 /// Reusable storage for local tangent recalculation and continuous acceleration.
 #[derive(Debug, Default)]
@@ -210,7 +210,7 @@ pub fn recalc_tangents_with_scratch(
             && after.ticks > 0.0;
         init_knot(
             &mut knots[i],
-            mode,
+            &tangents[i],
             before,
             after,
             discontinuous,
@@ -384,6 +384,20 @@ fn try_recalc_local_in_place(
 }
 
 #[inline]
+fn renorm_non_weighted_side(dt: &mut f64, dv: &mut f64, span_ticks: f64, sign: f64) {
+    if span_ticks <= 0.0 || *dt == 0.0 {
+        return;
+    }
+    let slope = *dv / *dt;
+    let next_dt = sign * (span_ticks / 3.0);
+    let next_dv = next_dt * slope;
+    if slope.is_finite() && next_dt.is_finite() && next_dv.is_finite() {
+        *dt = next_dt;
+        *dv = next_dv;
+    }
+}
+
+#[inline]
 fn init_tangent_local(
     tangent: &mut KeyTangent,
     before: Span,
@@ -395,6 +409,10 @@ fn init_tangent_local(
         tangent.tangent_mode,
         TangentMode::Aligned | TangentMode::Free
     ) {
+        if !tangent.flags.contains(TangentFlags::WEIGHTED) {
+            renorm_non_weighted_side(&mut tangent.in_dt, &mut tangent.in_dv, before.ticks, -1.0);
+            renorm_non_weighted_side(&mut tangent.out_dt, &mut tangent.out_dv, after.ticks, 1.0);
+        }
         return;
     }
     let left = if before.ticks == 0.0 { after } else { before };
@@ -431,15 +449,21 @@ fn is_auto(mode: TangentMode) -> bool {
 
 fn init_knot(
     knot: &mut Knot,
-    mode: TangentMode,
+    tangent: &KeyTangent,
     before: Span,
     after: Span,
     discontinuous: bool,
     clamped: bool,
     can_smooth: bool,
 ) {
+    let mode = tangent.tangent_mode;
+    let flags = tangent.flags;
     knot.set_fixed();
     if matches!(mode, TangentMode::Aligned | TangentMode::Free) {
+        if !flags.contains(TangentFlags::WEIGHTED) {
+            renorm_non_weighted_side(&mut knot.in_dt, &mut knot.in_dv, before.ticks, -1.0);
+            renorm_non_weighted_side(&mut knot.out_dt, &mut knot.out_dv, after.ticks, 1.0);
+        }
         return;
     }
     let left = if before.ticks == 0.0 { after } else { before };
@@ -677,8 +701,17 @@ fn smoothing_coeffs(knots: &[Knot], i: usize) -> (f64, f64, f64, f64) {
         lower = weight_l / 3.0;
         diagonal += 2.0 * lower;
     } else {
-        let ((dt, dv), _) =
-            correct_bezpart_span(before.ticks, (previous.out_dt, previous.out_dv), (0.0, 0.0));
+        let prev_t = KeyTangent {
+            out_dt: previous.out_dt,
+            out_dv: previous.out_dv,
+            ..KeyTangent::default()
+        };
+        let cur_t = KeyTangent {
+            in_dt: -before.ticks / 3.0,
+            in_dv: 0.0,
+            ..KeyTangent::default()
+        };
+        let ((dt, dv), _) = monotone_span_handles(before.ticks, &prev_t, &cur_t);
         diagonal += weight_l * ((before.ticks - dt) / before.ticks);
         rhs -= weight_l * (dv / before.ticks);
     }
@@ -686,7 +719,17 @@ fn smoothing_coeffs(knots: &[Knot], i: usize) -> (f64, f64, f64, f64) {
         upper = weight_r / 3.0;
         diagonal += 2.0 * upper;
     } else {
-        let (_, (dt, dv)) = correct_bezpart_span(after.ticks, (0.0, 0.0), (next.in_dt, next.in_dv));
+        let cur_t = KeyTangent {
+            out_dt: after.ticks / 3.0,
+            out_dv: 0.0,
+            ..KeyTangent::default()
+        };
+        let next_t = KeyTangent {
+            in_dt: next.in_dt,
+            in_dv: next.in_dv,
+            ..KeyTangent::default()
+        };
+        let (_, (dt, dv)) = monotone_span_handles(after.ticks, &cur_t, &next_t);
         diagonal += weight_r * ((after.ticks + dt) / after.ticks);
         rhs += weight_r * (dv / after.ticks);
     }

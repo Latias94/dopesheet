@@ -445,6 +445,7 @@ fn hover_only_tangent_selects_parent_and_obeys_shift_and_read_only() {
         out_dv: 0.5,
         tangent_mode: TangentMode::Free,
         interpolation: Interpolation::CubicBezier,
+        flags: crate::curve::TangentFlags::WEIGHTED,
     };
     let (track, [a, b, _]) = add_curve(
         &mut doc,
@@ -1285,6 +1286,7 @@ fn wave2_alt_drag_tangent_breaks_to_free() {
         in_dv: -0.5,
         out_dt: 10.0,
         out_dv: 0.5,
+        flags: crate::curve::TangentFlags::WEIGHTED,
     };
     let (track, [_, b, _]) = add_curve(&mut doc, None, [key(60, 0.0), mid, key(140, 4.0)]);
     let mut view = session(1);

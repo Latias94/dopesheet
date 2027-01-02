@@ -329,6 +329,7 @@ fn cage_tangent_and_breakdown_record_distinct_intents() {
         out_dv: 0.5,
         tangent_mode: TangentMode::Free,
         interpolation: Interpolation::CubicBezier,
+        flags: crate::curve::TangentFlags::WEIGHTED,
     };
     let (track, [a, b, _]) = add_curve(&mut doc, None, [key(60, 0.), mid, key(140, 4.)]);
     let mut history = HistoryStack::default();

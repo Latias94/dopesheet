@@ -107,8 +107,89 @@ pub struct EasingSpec {
     pub dir: EasingDir,
 }
 
+/// Bitflags controlling per-key Bezier handle length constraints (`0 B` growth inside
+/// [`KeyTangent`]'s existing 4-byte tail padding).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct TangentFlags(u8);
+
+impl TangentFlags {
+    /// Allows independent horizontal handle lengths (`in_dt` / `out_dt`).
+    /// When clear (default), handles are non-weighted (`dt = ±span / 3`) and re-normalize
+    /// horizontally while preserving slope when neighbors move.
+    pub const WEIGHTED: Self = Self(1 << 0);
+    /// When combined with [`TangentMode::Aligned`] and [`Self::WEIGHTED`], dragging one handle
+    /// mirrors its length onto the opposite handle.
+    pub const MIRRORED_WEIGHT: Self = Self(1 << 1);
+    /// Mask of all defined bits.
+    pub const ALL: Self = Self(Self::WEIGHTED.0 | Self::MIRRORED_WEIGHT.0);
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !Self::ALL.0 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub fn set(&mut self, other: Self, enabled: bool) {
+        if enabled {
+            self.0 |= other.0;
+        } else {
+            self.0 &= !other.0;
+        }
+    }
+}
+
+impl core::ops::BitOr for TangentFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for TangentFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for TangentFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
 /// Key-relative Bezier handles (`f64` ticks for lossless De Casteljau splits, ADR-0002)
-/// paired with orthogonal [`Interpolation`] and [`TangentMode`].
+/// paired with orthogonal [`Interpolation`], [`TangentMode`], and [`TangentFlags`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyTangent {
@@ -122,7 +203,11 @@ pub struct KeyTangent {
     pub out_dv: f64,
     pub interpolation: Interpolation,
     pub tangent_mode: TangentMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub flags: TangentFlags,
 }
+
+const _: () = assert!(core::mem::size_of::<KeyTangent>() == 40);
 
 impl Default for KeyTangent {
     fn default() -> Self {
@@ -133,12 +218,40 @@ impl Default for KeyTangent {
             out_dv: 0.0,
             interpolation: Interpolation::CubicBezier,
             tangent_mode: TangentMode::AutoClamped,
+            flags: TangentFlags::empty(),
         }
     }
 }
 
 impl KeyTangent {
-    /// Validates handle invariants (`in_dt <= 0`, `out_dt >= 0`, all finite).
+    #[inline]
+    pub const fn is_weighted(self) -> bool {
+        self.flags.contains(TangentFlags::WEIGHTED)
+    }
+
+    #[inline]
+    pub const fn is_mirrored_weight(self) -> bool {
+        self.flags.contains(TangentFlags::MIRRORED_WEIGHT)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_flags(mut self, flags: TangentFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_weighted(mut self, weighted: bool) -> Self {
+        self.flags.set(TangentFlags::WEIGHTED, weighted);
+        if !weighted {
+            self.flags.set(TangentFlags::MIRRORED_WEIGHT, false);
+        }
+        self
+    }
+
+    /// Validates handle invariants (`in_dt <= 0`, `out_dt >= 0`, all finite, known flags).
     #[inline]
     pub fn validate(&self) -> Result<()> {
         if !self.in_dt.is_finite()
@@ -147,6 +260,9 @@ impl KeyTangent {
             || !self.out_dv.is_finite()
             || self.in_dt > 0.0
             || self.out_dt < 0.0
+            || (self.flags.bits() & !TangentFlags::ALL.bits()) != 0
+            || (self.flags.contains(TangentFlags::MIRRORED_WEIGHT)
+                && !self.flags.contains(TangentFlags::WEIGHTED))
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("KeyTangent"));
         }

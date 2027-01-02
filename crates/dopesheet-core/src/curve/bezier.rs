@@ -777,6 +777,7 @@ mod tests {
             out_dv: -1.342_600_472_169_202_2,
             interpolation: Interpolation::CubicBezier,
             tangent_mode: super::super::TangentMode::Free,
+            flags: super::super::TangentFlags::WEIGHTED,
         };
         let right = KeyTangent {
             in_dt: 0.0,
@@ -785,6 +786,7 @@ mod tests {
             out_dv: 0.0,
             interpolation: Interpolation::Linear,
             tangent_mode: super::super::TangentMode::AutoClamped,
+            flags: super::super::TangentFlags::empty(),
         };
         let eval_t = TickReal::from_tick(Tick(90));
         let value = eval_span_at_real(Tick(0), 6.0507, &left, Tick(91), 12.75, &right, eval_t);

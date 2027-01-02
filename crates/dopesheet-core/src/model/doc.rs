@@ -19,8 +19,9 @@ use super::preview::PreviewWorkspace;
 pub(crate) mod edit;
 use super::{
     ChannelGroup, ChannelRole, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge,
-    CurveTrack, DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackFlags, TrackKind,
-    TrackProperties, TrackTree, TransitionCurve, TransitionEnvelope, arena::Vacancies,
+    CurveTrack, DiscreteTrack, LinkGroup, Marker, PayloadMeta, PayloadMetaKey, PayloadMetaTable,
+    QuatTrack, TrackEntry, TrackFlags, TrackKind, TrackProperties, TrackTree, TransitionCurve,
+    TransitionEnvelope, arena::Vacancies,
 };
 
 pub(super) type TransitionPair = (TrackId, ClipId, ClipId);
@@ -154,6 +155,7 @@ pub struct TimelineDoc {
     pub(super) markers: SlotArena<MarkerId, Marker>,
     pub(super) link_groups: SlotArena<LinkGroupId, LinkGroup>,
     pub(super) channel_groups: SlotArena<ChannelGroupId, ChannelGroup>,
+    pub(super) payload_meta: PayloadMetaTable,
     pub(super) warp_dependents: BTreeMap<TrackId, BTreeSet<ClipId>>,
     pub(super) transitions_by_pair: BTreeMap<TransitionPair, TransitionId>,
     pub(super) vacancies: DocVacancies,
@@ -197,6 +199,7 @@ impl Clone for TimelineDoc {
             markers: self.markers.clone(),
             link_groups: self.link_groups.clone(),
             channel_groups: self.channel_groups.clone(),
+            payload_meta: self.payload_meta.clone(),
             warp_dependents: self.warp_dependents.clone(),
             transitions_by_pair: self.transitions_by_pair.clone(),
             vacancies: self.vacancies.clone(),
@@ -232,6 +235,7 @@ impl TimelineDoc {
             markers: SlotArena::new(),
             link_groups: SlotArena::new(),
             channel_groups: SlotArena::new(),
+            payload_meta: PayloadMetaTable::new(),
             warp_dependents: BTreeMap::new(),
             transitions_by_pair: BTreeMap::new(),
             vacancies: DocVacancies::default(),
@@ -468,6 +472,7 @@ impl TimelineDoc {
         self.publish(Effects::STRUCTURE)?;
         self.siblings_mut(parent).retain(|&child| child != id);
         self.explicit_layer_order.retain(|&track| track != id);
+        self.payload_meta.remove_track(id);
         if was_solo {
             self.solo_track_count = self.solo_track_count.saturating_sub(1);
         }
@@ -916,6 +921,60 @@ impl TimelineDoc {
 
     pub fn channel_group(&self, id: ChannelGroupId) -> Option<&ChannelGroup> {
         self.channel_groups.get(id)
+    }
+
+    /// Iterates all live `(ChannelGroupId, &ChannelGroup)` pairs in this document.
+    pub fn channel_groups(&self) -> impl Iterator<Item = (ChannelGroupId, &ChannelGroup)> + '_ {
+        self.channel_groups.iter()
+    }
+
+    /// Iterates every live channel group that references `track`.
+    pub fn channel_groups_for_track(
+        &self,
+        track: TrackId,
+    ) -> impl Iterator<Item = (ChannelGroupId, &ChannelGroup)> + '_ {
+        self.channel_groups
+            .iter()
+            .filter(move |(_, group)| group.tracks().contains(&track))
+    }
+
+    /// Document-level discrete payload display metadata table.
+    pub fn payload_meta(&self) -> &PayloadMetaTable {
+        &self.payload_meta
+    }
+
+    /// Resolves track-scoped payload metadata first, falling back to document-global metadata.
+    pub fn resolve_payload_meta(
+        &self,
+        track: TrackId,
+        payload: crate::id::PayloadId,
+    ) -> Option<&PayloadMeta> {
+        self.payload_meta.resolve(track, payload)
+    }
+
+    /// Inserts or updates a discrete payload metadata entry and publishes a data revision.
+    pub fn upsert_payload_meta(
+        &mut self,
+        key: PayloadMetaKey,
+        meta: PayloadMeta,
+    ) -> Result<Option<PayloadMeta>> {
+        if let PayloadMetaKey::Track(track, _) = key {
+            self.require_track(track)?;
+        }
+        if self.payload_meta.get(key) == Some(&meta) {
+            return Ok(Some(meta));
+        }
+        self.publish(Effects::DATA)?;
+        Ok(self.payload_meta.upsert(key, meta))
+    }
+
+    /// Removes a discrete payload metadata entry if present and publishes a data revision.
+    pub fn remove_payload_meta(&mut self, key: PayloadMetaKey) -> Result<Option<PayloadMeta>> {
+        if self.payload_meta.get(key).is_none() {
+            return Ok(None);
+        }
+        self.publish(Effects::DATA)?;
+        Ok(self.payload_meta.remove(key))
     }
 
     /// Returns the unambiguous semantic [`ChannelRole`] of `track` if it belongs to channel

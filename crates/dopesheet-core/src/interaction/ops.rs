@@ -570,12 +570,26 @@ pub fn plan_insert_bezier_key_on_span(
         TangentMode::Free | TangentMode::Vector => TangentMode::Free,
         _ => TangentMode::Aligned,
     };
+    left.tangent
+        .flags
+        .set(crate::curve::TangentFlags::WEIGHTED, true);
+    left.tangent
+        .flags
+        .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
     right.tangent.in_dt = split.right_in_handle.0;
     right.tangent.in_dv = split.right_in_handle.1;
     right.tangent.tangent_mode = match right.tangent.tangent_mode {
         TangentMode::Free | TangentMode::Vector => TangentMode::Free,
         _ => TangentMode::Aligned,
     };
+    right
+        .tangent
+        .flags
+        .set(crate::curve::TangentFlags::WEIGHTED, true);
+    right
+        .tangent
+        .flags
+        .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
     let inserted = CurveKey::new(
         at,
         split.value,
@@ -586,6 +600,7 @@ pub fn plan_insert_bezier_key_on_span(
             out_dv: split.out_handle.1,
             interpolation: crate::curve::Interpolation::CubicBezier,
             tangent_mode: TangentMode::Aligned,
+            flags: crate::curve::TangentFlags::WEIGHTED,
         },
     );
     let mut delta = EditDelta::new(

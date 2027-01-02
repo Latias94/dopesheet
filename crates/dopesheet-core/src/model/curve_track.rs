@@ -9,7 +9,10 @@ use crate::time::Tick;
 
 #[cfg(feature = "edit")]
 use super::envelope::CurveEnvelopeTree;
-use super::{CurveSamples, PreValues, arena::KeyIndex, insertion_index, update_index};
+use super::{
+    CurveSamples, KeyframeType, PreValues, arena::KeyIndex, insertion_index, read_key_type,
+    update_index, write_key_type,
+};
 
 /// The authored data at one scalar key. The exact value is also its outgoing value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +57,7 @@ pub struct CurveTrack {
     pub(super) tangents: Vec<KeyTangent>,
     pub(super) keys: KeyIndex,
     pub(super) pre_values: Vec<(KeyId, f64)>,
+    pub(super) key_types: Vec<(KeyId, KeyframeType)>,
     pub(super) default_value: f64,
     pub(super) modifiers: Vec<CurveModifier>,
     pub smooth_mode: CurveSmoothMode,
@@ -88,6 +92,23 @@ impl CurveTrack {
 
     pub fn pre_values(&self) -> PreValues<'_> {
         PreValues::new(self.dense_to_key(), &self.pre_values)
+    }
+
+    /// Sparse sorted table of non-default keyframe semantic types.
+    pub fn key_types(&self) -> &[(KeyId, KeyframeType)] {
+        &self.key_types
+    }
+
+    /// Returns the semantic [`KeyframeType`] of `key` (defaults to [`KeyframeType::Keyframe`]).
+    pub fn key_type(&self, key: KeyId) -> KeyframeType {
+        read_key_type(&self.key_types, key)
+    }
+
+    /// Sets the semantic [`KeyframeType`] of an existing live key.
+    pub fn set_key_type(&mut self, key: KeyId, kind: KeyframeType) -> Result<()> {
+        self.keys.require(key)?;
+        write_key_type(&mut self.key_types, key, kind);
+        Ok(())
     }
 
     pub fn samples(&self) -> CurveSamples<'_> {
@@ -250,6 +271,7 @@ impl CurveTrack {
         self.values.remove(index);
         self.tangents.remove(index);
         self.write_pre_value(key, None);
+        write_key_type(&mut self.key_types, key, KeyframeType::Keyframe);
         #[cfg(feature = "edit")]
         self.envelope.invalidate_from(index.saturating_sub(1));
         Ok(sample)
@@ -367,6 +389,7 @@ impl CurveTrack {
                 let id = self.keys.dense_to_key[lo + offset];
                 self.keys.vacancies.remove(&mut self.keys.key_slots, id);
                 self.write_pre_value(id, None);
+                write_key_type(&mut self.key_types, id, KeyframeType::Keyframe);
             }
         }
 

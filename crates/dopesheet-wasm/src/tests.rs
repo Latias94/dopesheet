@@ -1978,6 +1978,7 @@ fn schema4_encodes_row_semantics_summary_collapsed_tangents_and_overlays() {
                     out_dt: 0.2 * dopesheet::FLICKS_PER_SECOND as f64,
                     in_dv: 0.0,
                     out_dv: 0.0,
+                    flags: dopesheet::TangentFlags::WEIGHTED,
                 },
             ))
             .unwrap();

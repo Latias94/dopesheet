@@ -17,10 +17,13 @@ use crate::model::{
 use crate::time::{TempoCurve, TempoPoint, Tick, TickRange, TimeSigChange};
 
 use super::{
-    COMPOSITION, CORE, DSBIN_HEADER_LEN, DSBIN_MAGIC, FADES, HAS_COMPOSITION, HAS_FADES,
-    HAS_TRANSITIONS, REQUIRED, TRANSITIONS, crc32,
+    COMPOSITION, CORE, DISCRETE_META, DSBIN_HEADER_LEN, DSBIN_MAGIC, FADES, HAS_COMPOSITION,
+    HAS_DISCRETE_META, HAS_FADES, HAS_KEY_TYPES, HAS_TANGENT_FLAGS, HAS_TRANSITIONS, KEY_TYPES,
+    REQUIRED, TANGENT_FLAGS, TRANSITIONS, crc32,
 };
-use crate::model::{FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection};
+use crate::model::{
+    DiscreteKind, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection, PayloadMetaKey,
+};
 
 pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>, version: u16) -> Result<()> {
     let legacy = version == 1;
@@ -40,6 +43,35 @@ pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>, version: u16
         || doc.layer_stack_direction() != LayerStackDirection::TopDown
     {
         mask |= HAS_COMPOSITION;
+    }
+    let has_key_types = dto.tracks.live.iter().any(|(_, t)| match &t.kind {
+        TrackKindDto::Curve(c) => !c.key_types.is_empty(),
+        TrackKindDto::Quat(q) => !q.key_types.is_empty(),
+        TrackKindDto::Discrete(d) => !d.key_types.is_empty(),
+        _ => false,
+    });
+    if has_key_types {
+        mask |= HAS_KEY_TYPES;
+    }
+    // Emit TANGENT_FLAGS whenever any key has non-zero flags OR any Aligned/Free key is
+    // non-weighted, so decoding unambiguously distinguishes explicit v0.8 flags from legacy files.
+    let has_tangent_flags = dto.tracks.live.iter().any(|(_, t)| match &t.kind {
+        TrackKindDto::Curve(c) => c.tangents.iter().any(|tan| {
+            !tan.flags.is_empty()
+                || (matches!(tan.tangent_mode, TangentMode::Aligned | TangentMode::Free)
+                    && !tan.is_weighted())
+        }),
+        _ => false,
+    });
+    if has_tangent_flags {
+        mask |= HAS_TANGENT_FLAGS;
+    }
+    let has_discrete_meta = !dto.payload_meta.is_empty()
+        || dto.tracks.live.iter().any(
+            |(_, t)| matches!(&t.kind, TrackKindDto::Discrete(d) if d.kind != DiscreteKind::Opaque),
+        );
+    if has_discrete_meta {
+        mask |= HAS_DISCRETE_META;
     }
     let core = if legacy {
         None
@@ -110,6 +142,108 @@ pub(super) fn encode_doc_into(doc: &TimelineDoc, out: &mut Vec<u8>, version: u16
             });
             w.write_bool(doc.layer_stack_direction() == LayerStackDirection::BottomUp);
             write_slot_slice(&mut w, doc.explicit_layer_order())?;
+            w.finish(start)?;
+        }
+        if mask & HAS_KEY_TYPES != 0 {
+            let start = w.begin(KEY_TYPES);
+            let tracks_with_types = dto
+                .tracks
+                .live
+                .iter()
+                .filter(|(_, t)| match &t.kind {
+                    TrackKindDto::Curve(c) => !c.key_types.is_empty(),
+                    TrackKindDto::Quat(q) => !q.key_types.is_empty(),
+                    TrackKindDto::Discrete(d) => !d.key_types.is_empty(),
+                    _ => false,
+                })
+                .count();
+            w.write_len(tracks_with_types)?;
+            for (tid, track) in &dto.tracks.live {
+                let slice: &[(crate::id::KeyId, crate::model::KeyframeType)] = match &track.kind {
+                    TrackKindDto::Curve(c) if !c.key_types.is_empty() => &c.key_types,
+                    TrackKindDto::Quat(q) if !q.key_types.is_empty() => &q.key_types,
+                    TrackKindDto::Discrete(d) if !d.key_types.is_empty() => &d.key_types,
+                    _ => continue,
+                };
+                w.write_slot(*tid);
+                w.write_len(slice.len())?;
+                for &(kid, kt) in slice {
+                    w.write_slot(kid);
+                    w.write_u8(kt.as_u8());
+                }
+            }
+            w.finish(start)?;
+        }
+        if mask & HAS_TANGENT_FLAGS != 0 {
+            let start = w.begin(TANGENT_FLAGS);
+            let tracks_with_flags = dto
+                .tracks
+                .live
+                .iter()
+                .filter(|(_, t)| match &t.kind {
+                    TrackKindDto::Curve(c) => c.tangents.iter().any(|tan| !tan.flags.is_empty()),
+                    _ => false,
+                })
+                .count();
+            w.write_len(tracks_with_flags)?;
+            for (tid, track) in &dto.tracks.live {
+                let TrackKindDto::Curve(c) = &track.kind else {
+                    continue;
+                };
+                let count = c
+                    .tangents
+                    .iter()
+                    .filter(|tan| !tan.flags.is_empty())
+                    .count();
+                if count == 0 {
+                    continue;
+                }
+                w.write_slot(*tid);
+                w.write_len(count)?;
+                for (dense_idx, tan) in c.tangents.iter().enumerate() {
+                    if !tan.flags.is_empty() {
+                        w.write_len(dense_idx)?;
+                        w.write_u8(tan.flags.bits());
+                    }
+                }
+            }
+            w.finish(start)?;
+        }
+        if mask & HAS_DISCRETE_META != 0 {
+            let start = w.begin(DISCRETE_META);
+            let kind_count = dto
+                .tracks
+                .live
+                .iter()
+                .filter(|(_, t)| {
+                    matches!(&t.kind, TrackKindDto::Discrete(d) if d.kind != DiscreteKind::Opaque)
+                })
+                .count();
+            w.write_len(kind_count)?;
+            for (tid, track) in &dto.tracks.live {
+                if let TrackKindDto::Discrete(d) = &track.kind
+                    && d.kind != DiscreteKind::Opaque
+                {
+                    w.write_slot(*tid);
+                    w.write_u8(d.kind.as_u8());
+                }
+            }
+            w.write_len(dto.payload_meta.len())?;
+            for (key, meta) in &dto.payload_meta {
+                match *key {
+                    PayloadMetaKey::Global(pid) => {
+                        w.write_u8(0);
+                        w.write_u64(pid.0);
+                    }
+                    PayloadMetaKey::Track(tid, pid) => {
+                        w.write_u8(1);
+                        w.write_slot(tid);
+                        w.write_u64(pid.0);
+                    }
+                }
+                w.write_u32(meta.color_token);
+                w.write_str(&meta.label)?;
+            }
             w.finish(start)?;
         }
     }

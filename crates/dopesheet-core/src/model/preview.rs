@@ -6,8 +6,8 @@ use alloc::{
 };
 
 use crate::curve::{
-    CurveSmoothMode, EasingDir, Interpolation, KeyTangent, SpanValueBounds, TangentMode,
-    TangentScratch, lerp, range_bounds_with_modifiers, recalc_tangents_with_scratch,
+    CurveSmoothMode, EasingDir, Interpolation, KeyTangent, SpanValueBounds, TangentFlags,
+    TangentMode, TangentScratch, lerp, range_bounds_with_modifiers, recalc_tangents_with_scratch,
 };
 use crate::error::{CoreError, Result};
 use crate::id::{DocumentStamp, InstanceId, KeyId, LeaseId, PreviewStamp, SessionId, TrackId};
@@ -1607,6 +1607,7 @@ pub(crate) fn reverse_curve_key(mut key: CurveKey, previous: Option<CurveKey>) -
         out_dv: original.in_dv,
         interpolation: reverse_interpolation(interpolation),
         tangent_mode: original.tangent_mode,
+        flags: original.flags,
     };
     key
 }
@@ -1797,6 +1798,7 @@ impl TangentRecalc {
             let tangent = match sides {
                 RecalcSides::None => KeyTangent {
                     tangent_mode: TangentMode::Free,
+                    flags: TangentFlags::WEIGHTED,
                     ..key.tangent
                 },
                 RecalcSides::In | RecalcSides::Out
@@ -1819,11 +1821,33 @@ impl TangentRecalc {
             &mut self.scratch,
         )?;
         for (i, key) in keys.iter_mut().enumerate() {
-            if self.affected[i] != RecalcSides::None {
-                key.tangent = KeyTangent {
-                    tangent_mode: key.tangent.tangent_mode,
-                    ..self.tangents[i]
-                };
+            match self.affected[i] {
+                RecalcSides::None => {}
+                RecalcSides::In
+                    if matches!(
+                        key.tangent.tangent_mode,
+                        TangentMode::Aligned | TangentMode::Free
+                    ) =>
+                {
+                    key.tangent.in_dt = self.tangents[i].in_dt;
+                    key.tangent.in_dv = self.tangents[i].in_dv;
+                }
+                RecalcSides::Out
+                    if matches!(
+                        key.tangent.tangent_mode,
+                        TangentMode::Aligned | TangentMode::Free
+                    ) =>
+                {
+                    key.tangent.out_dt = self.tangents[i].out_dt;
+                    key.tangent.out_dv = self.tangents[i].out_dv;
+                }
+                _ => {
+                    key.tangent = KeyTangent {
+                        tangent_mode: key.tangent.tangent_mode,
+                        flags: key.tangent.flags,
+                        ..self.tangents[i]
+                    };
+                }
             }
             key.validate()?;
         }
@@ -1843,6 +1867,7 @@ impl TangentRecalc {
         let local = usize::from(incoming);
         let mut handles = [keys[from].tangent, keys[from + 1].tangent];
         handles[1 - local].tangent_mode = TangentMode::Free;
+        handles[1 - local].flags |= TangentFlags::WEIGHTED;
         recalc_tangents_with_scratch(
             &self.times[from..=from + 1],
             &self.values[from..=from + 1],
@@ -1861,6 +1886,7 @@ impl TangentRecalc {
             tangent.out_dv = handles[local].out_dv;
         }
         tangent.tangent_mode = TangentMode::Free;
+        tangent.flags |= TangentFlags::WEIGHTED;
         Ok(tangent)
     }
 

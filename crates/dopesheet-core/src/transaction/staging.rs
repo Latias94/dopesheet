@@ -87,7 +87,11 @@ fn publication_effects(ops: &[EditOp], hierarchy_changed: bool) -> Effects {
             | EditOp::ReplaceLinkGroup { .. }
             | EditOp::RemoveLinkGroup { .. }
             | EditOp::AddChannelGroup { .. }
-            | EditOp::RemoveChannelGroup { .. } => effects.data = true,
+            | EditOp::RemoveChannelGroup { .. }
+            | EditOp::SetKeyTypes { .. }
+            | EditOp::SetDiscreteKind { .. }
+            | EditOp::UpsertPayloadMeta { .. }
+            | EditOp::RemovePayloadMeta { .. } => effects.data = true,
         }
     }
     effects
@@ -392,6 +396,7 @@ enum Domain {
     Modifiers(TrackId),
     Quat(TrackId),
     Discrete(TrackId),
+    KeyMetadata(TrackId),
     Properties(TrackId),
     ClipMarker,
     Hierarchy,
@@ -420,7 +425,9 @@ impl Domain {
             | EditOp::RemoveQuatKey { track, .. } => Self::Quat(*track),
             EditOp::InsertDiscreteKey { track, .. }
             | EditOp::UpdateDiscreteKey { track, .. }
-            | EditOp::RemoveDiscreteKey { track, .. } => Self::Discrete(*track),
+            | EditOp::RemoveDiscreteKey { track, .. }
+            | EditOp::SetDiscreteKind { track, .. } => Self::Discrete(*track),
+            EditOp::SetKeyTypes { track, .. } => Self::KeyMetadata(*track),
             EditOp::SetTrackProperties { track, .. } => Self::Properties(*track),
             EditOp::AddMarker { .. }
             | EditOp::ReplaceMarker { .. }
@@ -443,6 +450,8 @@ impl Domain {
             | EditOp::SetTimebase { .. }
             | EditOp::AddChannelGroup { .. }
             | EditOp::RemoveChannelGroup { .. }
+            | EditOp::UpsertPayloadMeta { .. }
+            | EditOp::RemovePayloadMeta { .. }
             | EditOp::Restore(_) => Self::Hierarchy,
         }
     }
@@ -453,6 +462,7 @@ impl Domain {
             | Self::Modifiers(t)
             | Self::Quat(t)
             | Self::Discrete(t)
+            | Self::KeyMetadata(t)
             | Self::Properties(t) => Some(t),
             Self::ClipMarker | Self::Hierarchy => None,
         }
@@ -507,8 +517,34 @@ fn run_key_op(domain: Domain, track: TrackId, kind: &mut TrackKind, op: &EditOp)
         (Domain::Modifiers(_), TrackKind::Curve(curve)) => apply_modifier_op(curve, op),
         (Domain::Quat(_), TrackKind::Quat(quat)) => run_quat_op(quat, op),
         (Domain::Discrete(_), TrackKind::Discrete(keys)) => run_discrete_op(keys, op),
+        (Domain::KeyMetadata(_), kind) => run_key_metadata_op(track, kind, op),
         _ => Err(CoreError::TrackKindMismatch { track }),
     }
+}
+
+fn run_key_metadata_op(track: TrackId, kind: &mut TrackKind, op: &EditOp) -> Result<()> {
+    let EditOp::SetKeyTypes { entries, .. } = op else {
+        unreachable!("classified key metadata operation");
+    };
+    match kind {
+        TrackKind::Curve(c) => {
+            for &(id, kt) in entries {
+                c.set_key_type(id, kt)?;
+            }
+        }
+        TrackKind::Quat(q) => {
+            for &(id, kt) in entries {
+                q.set_key_type(id, kt)?;
+            }
+        }
+        TrackKind::Discrete(d) => {
+            for &(id, kt) in entries {
+                d.set_key_type(id, kt)?;
+            }
+        }
+        _ => return Err(CoreError::TrackKindMismatch { track }),
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -615,6 +651,9 @@ fn run_discrete_op(discrete: &mut DiscreteTrack, op: &EditOp) -> Result<()> {
         EditOp::RemoveDiscreteKey { id, .. } => {
             discrete.remove_key(*id)?;
         }
+        EditOp::SetDiscreteKind { kind, .. } => {
+            discrete.set_kind(*kind);
+        }
         _ => unreachable!("classified key operation"),
     }
     Ok(())
@@ -643,6 +682,7 @@ impl<'a> Staging<'a> {
         let mut needs_full_track_arena = false;
         let mut needs_markers = false;
         let mut needs_channels = false;
+        let mut needs_payload_meta = false;
         let mut needs_timebase = false;
         let mut needed_key_tracks = BTreeSet::new();
 
@@ -652,8 +692,12 @@ impl<'a> Staging<'a> {
                 continue;
             }
             match op {
+                EditOp::RemoveTrack { .. } => {
+                    needs_full_track_arena = true;
+                    needs_channels = true;
+                    needs_payload_meta = true;
+                }
                 EditOp::AddTrack { .. }
-                | EditOp::RemoveTrack { .. }
                 | EditOp::ReparentTrack { .. }
                 | EditOp::MoveTrack { .. } => {
                     if let EditOp::MoveTrack { track, .. } | EditOp::ReparentTrack { track, .. } =
@@ -663,6 +707,9 @@ impl<'a> Staging<'a> {
                     }
                     needs_full_track_arena = true;
                     needs_channels = true;
+                }
+                EditOp::UpsertPayloadMeta { .. } | EditOp::RemovePayloadMeta { .. } => {
+                    needs_payload_meta = true;
                 }
                 EditOp::SetTimebase { .. } => {
                     needs_timebase = true;
@@ -758,6 +805,11 @@ impl<'a> Staging<'a> {
                 } else {
                     SlotArena::new()
                 },
+                payload_meta: if needs_payload_meta {
+                    doc.payload_meta.clone()
+                } else {
+                    crate::model::PayloadMetaTable::new()
+                },
                 warp_dependents: doc.warp_dependents.clone(),
                 transitions_by_pair: doc.transitions_by_pair.clone(),
                 vacancies: doc.vacancies.clone(),
@@ -781,7 +833,8 @@ impl<'a> Staging<'a> {
             Domain::Curve(track)
             | Domain::Modifiers(track)
             | Domain::Quat(track)
-            | Domain::Discrete(track) => {
+            | Domain::Discrete(track)
+            | Domain::KeyMetadata(track) => {
                 if matches!(domain, Domain::Curve(_)) {
                     self.edited_warps.insert(track);
                 }
@@ -871,7 +924,13 @@ impl<'a> Staging<'a> {
                 if self.clip_indexes.remove(track) {
                     self.rebuild_clip_index(*track)?;
                 }
+                let had_meta = self.doc.payload_meta.entries().iter().any(
+                    |(k, _)| matches!(k, crate::model::PayloadMetaKey::Track(t, _) if t == track),
+                );
                 let removed = self.doc.remove_track(*track)?;
+                if had_meta {
+                    self.changes.payload_meta = true;
+                }
                 self.mark_hierarchy(*track, removed.parent(), true);
             }
             EditOp::ReparentTrack { track, parent } => {
@@ -915,6 +974,43 @@ impl<'a> Staging<'a> {
                 let group = self.doc.remove_channel_group(*id)?;
                 self.changes.channels = true;
                 self.dirty.extend(group.tracks());
+            }
+            EditOp::UpsertPayloadMeta { key, meta } => {
+                if self.doc.payload_meta.get(*key) != Some(meta) {
+                    self.doc.upsert_payload_meta(*key, meta.clone())?;
+                    self.changes.payload_meta = true;
+                    match *key {
+                        crate::model::PayloadMetaKey::Track(track, _) => {
+                            self.dirty.insert(track);
+                        }
+                        crate::model::PayloadMetaKey::Global(_) => {
+                            for (tid, entry) in self.doc.tracks() {
+                                if matches!(entry.kind(), TrackKind::Discrete(_)) {
+                                    self.dirty.insert(tid);
+                                }
+                            }
+                        }
+                    }
+                } else if let crate::model::PayloadMetaKey::Track(track, _) = *key {
+                    self.doc.require_track(track)?;
+                }
+            }
+            EditOp::RemovePayloadMeta { key } => {
+                if self.doc.remove_payload_meta(*key)?.is_some() {
+                    self.changes.payload_meta = true;
+                    match *key {
+                        crate::model::PayloadMetaKey::Track(track, _) => {
+                            self.dirty.insert(track);
+                        }
+                        crate::model::PayloadMetaKey::Global(_) => {
+                            for (tid, entry) in self.doc.tracks() {
+                                if matches!(entry.kind(), TrackKind::Discrete(_)) {
+                                    self.dirty.insert(tid);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             EditOp::Restore(_) => {
                 return Err(CoreError::EditRejected("restore must be a standalone edit"));
@@ -1370,17 +1466,23 @@ fn same_track(a: &TrackEntry, b: &TrackEntry) -> bool {
         (TrackKind::Curve(x), TrackKind::Curve(y)) => {
             x.dense_to_key() == y.dense_to_key()
                 && x.default_value.to_bits() == y.default_value.to_bits()
+                && x.key_types() == y.key_types()
                 && same_settings(x) == same_settings(y)
                 && same_modifiers(&x.modifiers, &y.modifiers)
                 && (0..x.times.len()).all(|i| same_key(x.key_at(i), y.key_at(i)))
         }
         (TrackKind::Quat(x), TrackKind::Quat(y)) => {
             x.dense_to_key() == y.dense_to_key()
+                && x.key_types() == y.key_types()
                 && (0..x.times.len())
                     .all(|i| same_quat(QuatPoint::read(x, i), QuatPoint::read(y, i)))
         }
         (TrackKind::Discrete(x), TrackKind::Discrete(y)) => {
-            x.dense_to_key() == y.dense_to_key() && x.times == y.times && x.payloads == y.payloads
+            x.dense_to_key() == y.dense_to_key()
+                && x.kind() == y.kind()
+                && x.key_types() == y.key_types()
+                && x.times == y.times
+                && x.payloads == y.payloads
         }
         (TrackKind::Group, TrackKind::Group) => true,
         (TrackKind::Marker(x), TrackKind::Marker(y)) => x.markers == y.markers,
@@ -1517,6 +1619,9 @@ fn stage_sparse(
             Domain::Quat(track) | Domain::Discrete(track) => {
                 keyed.insert(track) && stage_sparse_timed(doc, op, patch, dirty)?
             }
+            Domain::KeyMetadata(track) => {
+                keyed.insert(track) && stage_sparse_key_metadata(doc, op, patch, dirty)?
+            }
             Domain::ClipMarker if ops.len() == 1 => {
                 stage_sparse_clip_marker(doc, op, patch, dirty)?
             }
@@ -1635,6 +1740,51 @@ fn stage_sparse_curve(
 }
 
 #[inline(never)]
+fn stage_sparse_key_metadata(
+    doc: &TimelineDoc,
+    op: &EditOp,
+    patch: &mut Vec<RestoreBatch>,
+    dirty: &mut BTreeSet<TrackId>,
+) -> Result<bool> {
+    let EditOp::SetKeyTypes { track, entries } = op else {
+        return Ok(false);
+    };
+    let kind = doc.require_track(*track)?.kind();
+    let mut changed = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &(id, next) in entries {
+        let current = match kind {
+            TrackKind::Curve(c) => {
+                c.keys.require(id)?;
+                c.key_type(id)
+            }
+            TrackKind::Quat(q) => {
+                q.keys.require(id)?;
+                q.key_type(id)
+            }
+            TrackKind::Discrete(d) => {
+                d.keys.require(id)?;
+                d.key_type(id)
+            }
+            _ => return Err(CoreError::TrackKindMismatch { track: *track }),
+        };
+        if !seen.insert(id) {
+            return Err(CoreError::EditRejected("duplicate key in SetKeyTypes"));
+        }
+        if current != next {
+            changed.push((id, next));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    changed.sort_unstable_by_key(|&(id, _)| id);
+    dirty.insert(*track);
+    patch.push(RestoreBatch::KeyTypes(*track, changed));
+    Ok(true)
+}
+
+#[inline(never)]
 fn stage_sparse_timed(
     doc: &TimelineDoc,
     op: &EditOp,
@@ -1658,6 +1808,15 @@ fn stage_sparse_timed(
                 return Ok(true);
             }
             (*track, Batch::DiscretePoints(*track, *id, *tick, *payload))
+        }
+        EditOp::SetDiscreteKind { track, kind } => {
+            let TrackKind::Discrete(d) = doc.require_track(*track)?.kind() else {
+                return Err(CoreError::TrackKindMismatch { track: *track });
+            };
+            if d.kind() == *kind {
+                return Ok(true);
+            }
+            (*track, Batch::DiscreteKind(*track, *kind))
         }
         EditOp::UpdateQuatKey { track, id, .. }
         | EditOp::UpdateQuatHermiteKey { track, id, .. } => {
@@ -1841,6 +2000,47 @@ fn stage_sparse_hierarchy(
                 .ok_or(CoreError::InvalidHandle("channel group"))?;
             dirty.extend(group.tracks());
             patch.push(Batch::ChannelGroupSlot(*id, None));
+            return Ok(true);
+        }
+        EditOp::UpsertPayloadMeta { key, meta } => {
+            if let crate::model::PayloadMetaKey::Track(track, _) = *key {
+                doc.require_track(track)?;
+            }
+            if doc.payload_meta.get(*key) == Some(meta) {
+                return Ok(true);
+            }
+            match *key {
+                crate::model::PayloadMetaKey::Track(track, _) => {
+                    dirty.insert(track);
+                }
+                crate::model::PayloadMetaKey::Global(_) => {
+                    for (tid, entry) in doc.tracks() {
+                        if matches!(entry.kind(), TrackKind::Discrete(_)) {
+                            dirty.insert(tid);
+                        }
+                    }
+                }
+            }
+            patch.push(Batch::PayloadMetaEntry(*key, Some(meta.clone())));
+            return Ok(true);
+        }
+        EditOp::RemovePayloadMeta { key } => {
+            if doc.payload_meta.get(*key).is_none() {
+                return Ok(true);
+            }
+            match *key {
+                crate::model::PayloadMetaKey::Track(track, _) => {
+                    dirty.insert(track);
+                }
+                crate::model::PayloadMetaKey::Global(_) => {
+                    for (tid, entry) in doc.tracks() {
+                        if matches!(entry.kind(), TrackKind::Discrete(_)) {
+                            dirty.insert(tid);
+                        }
+                    }
+                }
+            }
+            patch.push(Batch::PayloadMetaEntry(*key, None));
             return Ok(true);
         }
         _ => return Ok(false),

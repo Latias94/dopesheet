@@ -22,6 +22,8 @@ impl TrackFlags {
     pub const SOLO: Self = Self(1 << 1);
     pub const LOCKED: Self = Self(1 << 2);
     pub const HIDDEN: Self = Self(1 << 3);
+    /// Pins a [`TrackKind::Marker`] track's range sections onto the ruler header ribbon.
+    pub const RULER_PINNED: Self = Self(1 << 4);
 
     pub const fn from_bits(bits: u32) -> Self {
         Self(bits)

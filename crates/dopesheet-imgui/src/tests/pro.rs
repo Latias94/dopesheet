@@ -84,6 +84,7 @@ fn authored_keys() -> (DopesheetWorkspace, TrackId, TrackId, KeyId, KeyId) {
         out_dt: 1.25,
         in_dv: -0.125,
         out_dv: 0.25,
+        flags: dopesheet::TangentFlags::WEIGHTED,
     };
     let a = curve
         .insert_key(CurveKey {

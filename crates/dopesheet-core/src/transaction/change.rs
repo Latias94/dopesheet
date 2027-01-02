@@ -29,7 +29,8 @@ impl TrackChangeMask {
     pub const LINK_MEMBERSHIP: Self = Self(1 << 13);
     pub const CHANNEL_GROUP: Self = Self(1 << 14);
     pub const BINDING: Self = Self(1 << 15);
-    pub const ALL: Self = Self((1 << 16) - 1);
+    pub const KEY_METADATA: Self = Self(1 << 16);
+    pub const ALL: Self = Self((1 << 17) - 1);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -101,6 +102,7 @@ pub struct ChangeSet {
     pub rows: Vec<RowDelta>,
     pub selection: SelectionRemap,
     pub timebase_changed: bool,
+    pub payload_meta_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +155,7 @@ impl TrackChange {
             mask |= Mask::KEY_VALUE;
         }
         if old.tangent.tangent_mode != next.tangent.tangent_mode
+            || old.tangent.flags != next.tangent.flags
             || super::tangent_bits(old) != super::tangent_bits(next)
         {
             mask |= Mask::TANGENT;
@@ -184,6 +187,7 @@ impl ChangeSet {
     /// Compose inverse damage from a newer publication back to the first edit.
     pub(crate) fn prepend(&mut self, newer: Self) {
         self.timebase_changed |= newer.timebase_changed;
+        self.payload_meta_changed |= newer.payload_meta_changed;
         for change in newer.tracks {
             match self.tracks.binary_search_by_key(&change.track, |c| c.track) {
                 Ok(i) => self.tracks[i].merge(change.mask, change.before, change.after),
@@ -213,6 +217,7 @@ impl ChangeSet {
         let keys = Mask::KEY_TIME | Mask::KEY_VALUE | Mask::TANGENT | Mask::INTERPOLATION;
         let mut tracks = BTreeMap::<TrackId, TrackChange>::new();
         let mut hierarchy = false;
+        let mut payload_meta_changed = false;
         let mut add = |track, mask, before, after| {
             tracks
                 .entry(track)
@@ -546,12 +551,51 @@ impl ChangeSet {
                     }
                     continue;
                 }
+                EditOp::SetKeyTypes { track, entries } => {
+                    let mut damage = TimeDamage::None;
+                    if let Some(entry) = doc.track(*track) {
+                        for &(id, _) in entries {
+                            let tick = match entry.kind() {
+                                TrackKind::Curve(c) => c.key(id).map(|k| k.tick),
+                                TrackKind::Quat(q) => q.dense_index(id).map(|i| q.times()[i]),
+                                TrackKind::Discrete(d) => d.dense_index(id).map(|i| d.times()[i]),
+                                _ => None,
+                            };
+                            if let Some(t) = tick {
+                                damage.include(Point(t));
+                            }
+                        }
+                    }
+                    add(*track, Mask::KEY_METADATA, damage, damage);
+                    continue;
+                }
+                EditOp::SetDiscreteKind { track, .. } => {
+                    add(*track, Mask::KEY_METADATA, WholeTrack, WholeTrack);
+                    continue;
+                }
+                EditOp::UpsertPayloadMeta { key, .. } | EditOp::RemovePayloadMeta { key } => {
+                    payload_meta_changed = true;
+                    match *key {
+                        crate::model::PayloadMetaKey::Track(track, _) => {
+                            add(track, Mask::KEY_METADATA, WholeTrack, WholeTrack);
+                        }
+                        crate::model::PayloadMetaKey::Global(_) => {
+                            for (tid, entry) in doc.tracks() {
+                                if matches!(entry.kind(), TrackKind::Discrete(_)) {
+                                    add(tid, Mask::KEY_METADATA, WholeTrack, WholeTrack);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 EditOp::SetTimebase { .. } | EditOp::Restore(_) => continue,
             };
             add(track, mask, WholeTrack, WholeTrack);
         }
         let mut changes = Self {
             timebase_changed,
+            payload_meta_changed,
             ..Self::default()
         };
         for &track in dirty {

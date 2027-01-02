@@ -337,6 +337,7 @@ fn zero_and_vector_clamped_tangent_drags_skip_publication() {
             out_dv: 0.5,
             tangent_mode: TangentMode::Vector,
             interpolation: Interpolation::CubicBezier,
+            flags: crate::curve::TangentFlags::empty(),
         },
     );
     let (t, [_, id, _]) = add_curve(&mut doc, None, [key(60, 0.0), middle, key(140, 4.0)]);

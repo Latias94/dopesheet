@@ -87,6 +87,7 @@ fn build_rich_doc() -> (TimelineDoc, TrackId, TrackId) {
                 out_dv: 0.4,
                 interpolation: Interpolation::CubicBezier,
                 tangent_mode: TangentMode::Free,
+                flags: crate::curve::TangentFlags::WEIGHTED,
             },
             pre_value: None,
         })
@@ -105,6 +106,7 @@ fn build_rich_doc() -> (TimelineDoc, TrackId, TrackId) {
                     dir: EasingDir::InOut,
                 }),
                 tangent_mode: TangentMode::Aligned,
+                flags: crate::curve::TangentFlags::empty(),
             },
             pre_value: Some(-1.0),
         })
@@ -818,4 +820,176 @@ fn all_envelope_domains_and_explicit_composition_round_trip() {
         }
         offset = end;
     }
+}
+
+#[test]
+fn dsbin_v2_tags_5_6_7_round_trip_and_strict_v1_rejection() {
+    use crate::binary::encode_doc_v1_compatible;
+    use crate::curve::{QuatInterp, TangentFlags};
+    use crate::model::{DiscreteKind, KeyframeType, LayerOrderPolicy, PayloadMeta, PayloadMetaKey};
+
+    let mut doc = TimelineDoc::new(DocId(801));
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(
+            Tick(0),
+            0.0,
+            KeyTangent {
+                in_dt: -10.0,
+                in_dv: -2.0,
+                out_dt: 10.0,
+                out_dv: 2.0,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Aligned,
+                flags: TangentFlags::empty(), // explicitly non-weighted Aligned!
+            },
+        ))
+        .unwrap();
+    let k1 = curve
+        .insert_key(CurveKey::new(
+            Tick(60),
+            5.0,
+            KeyTangent {
+                in_dt: -12.0,
+                in_dv: -1.0,
+                out_dt: 12.0,
+                out_dv: 1.0,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Aligned,
+                flags: TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT,
+            },
+        ))
+        .unwrap();
+    curve.set_key_type(k0, KeyframeType::Extreme).unwrap();
+    curve.set_key_type(k1, KeyframeType::Breakdown).unwrap();
+    let t_curve = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let mut quat = QuatTrack::default();
+    let q0 = quat
+        .insert_key(Tick(0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+        .unwrap();
+    quat.set_key_type(q0, KeyframeType::MovingHold).unwrap();
+    let t_quat = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Enum);
+    let d0 = disc.insert_key(Tick(10), PayloadId(7)).unwrap();
+    disc.set_key_type(d0, KeyframeType::Jitter).unwrap();
+    let t_disc = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Global(PayloadId(7)),
+        PayloadMeta {
+            label: "Walk".into(),
+            color_token: 3,
+        },
+    )
+    .unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(t_disc, PayloadId(7)),
+        PayloadMeta {
+            label: "Sprint".into(),
+            color_token: 5,
+        },
+    )
+    .unwrap();
+
+    // v2 round-trip preserves Tags 5, 6, and 7 bit-for-bit (including explicit non-weighted Aligned).
+    let bytes = encode_doc(&doc).unwrap();
+    let decoded = decode_doc(&bytes).unwrap();
+    assert_eq!(
+        decoded.curve_track(t_curve).unwrap().key_type(k0),
+        KeyframeType::Extreme
+    );
+    assert_eq!(
+        decoded.curve_track(t_curve).unwrap().key_type(k1),
+        KeyframeType::Breakdown
+    );
+    assert_eq!(
+        decoded.curve_track(t_curve).unwrap().tangents()[0].flags,
+        TangentFlags::empty()
+    );
+    assert_eq!(
+        decoded.curve_track(t_curve).unwrap().tangents()[1].flags,
+        TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT
+    );
+    let TrackKind::Quat(dq) = decoded.track(t_quat).unwrap().kind() else {
+        unreachable!();
+    };
+    assert_eq!(dq.key_type(q0), KeyframeType::MovingHold);
+    let TrackKind::Discrete(dd) = decoded.track(t_disc).unwrap().kind() else {
+        unreachable!();
+    };
+    assert_eq!(dd.kind(), DiscreteKind::Enum);
+    assert_eq!(dd.key_type(d0), KeyframeType::Jitter);
+    assert_eq!(
+        decoded
+            .resolve_payload_meta(t_disc, PayloadId(7))
+            .unwrap()
+            .label,
+        "Sprint"
+    );
+    assert_eq!(encode_doc(&decoded).unwrap(), bytes);
+
+    // Strict v1 downgrade rejection for every new v0.8 semantic feature.
+    let mut base = TimelineDoc::new(DocId(802));
+    base.set_layer_order_policy(LayerOrderPolicy::LegacySlotOrder)
+        .unwrap();
+    let mut c = CurveTrack::default();
+    let ck = c
+        .insert_key(CurveKey::new(
+            Tick(0),
+            1.0,
+            KeyTangent {
+                tangent_mode: TangentMode::Aligned,
+                flags: TangentFlags::WEIGHTED,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+    let tc = base.add_track(None, TrackKind::Curve(c)).unwrap();
+    // Baseline legacy-compatible doc succeeds.
+    assert!(encode_doc_v1_compatible(&base).is_ok());
+
+    // 1. Non-weighted Aligned cannot round-trip v1 losslessly.
+    let mut non_weighted = base.clone();
+    non_weighted
+        .edit_curve_track(tc, |track| {
+            let mut k = track.key(ck).unwrap();
+            k.tangent.flags = TangentFlags::empty();
+            track.update_key(ck, k)
+        })
+        .unwrap();
+    assert!(encode_doc_v1_compatible(&non_weighted).is_err());
+
+    // 2. MIRRORED_WEIGHT cannot round-trip v1 losslessly.
+    let mut mirrored = base.clone();
+    mirrored
+        .edit_curve_track(tc, |track| {
+            let mut k = track.key(ck).unwrap();
+            k.tangent.flags = TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT;
+            track.update_key(ck, k)
+        })
+        .unwrap();
+    assert!(encode_doc_v1_compatible(&mirrored).is_err());
+
+    // 3. KeyframeType cannot round-trip v1 losslessly.
+    let mut typed = base.clone();
+    typed
+        .edit_curve_track(tc, |track| track.set_key_type(ck, KeyframeType::Extreme))
+        .unwrap();
+    assert!(encode_doc_v1_compatible(&typed).is_err());
+
+    // 4. PayloadMetaTable cannot round-trip v1 losslessly.
+    let mut with_meta = base.clone();
+    with_meta
+        .upsert_payload_meta(
+            PayloadMetaKey::Global(PayloadId(1)),
+            PayloadMeta {
+                label: "Idle".into(),
+                color_token: 1,
+            },
+        )
+        .unwrap();
+    assert!(encode_doc_v1_compatible(&with_meta).is_err());
 }

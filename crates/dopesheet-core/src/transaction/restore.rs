@@ -7,7 +7,10 @@ use core::mem;
 use crate::id::{
     ChannelGroupId, ClipId, LinkGroupId, MarkerId, SlotArena, SlotKey, TrackId, TransitionId,
 };
-use crate::model::{ChannelGroup, Clip, CrossfadeEdge, LinkGroup, Marker, TrackEntry, TrackFlags};
+use crate::model::{
+    ChannelGroup, Clip, CrossfadeEdge, DiscreteKind, KeyframeType, LinkGroup, Marker, PayloadMeta,
+    PayloadMetaKey, PayloadMetaTable, TrackEntry, TrackFlags,
+};
 use crate::time::Timebase;
 
 use super::super::{TimelineDoc, TransitionPair, Vacancies};
@@ -21,6 +24,7 @@ pub(super) struct Changes {
     pub transitions: bool,
     pub links: bool,
     pub channels: bool,
+    pub payload_meta: bool,
     pub timebase: bool,
 }
 
@@ -53,6 +57,7 @@ pub(super) struct StatePatch {
     transitions: Option<Transitions>,
     links: Option<Arena<LinkGroupId, LinkGroup>>,
     channels: Option<Arena<ChannelGroupId, ChannelGroup>>,
+    payload_meta: Option<PayloadMetaTable>,
     timebase: Option<Timebase>,
 }
 
@@ -70,6 +75,7 @@ impl StatePatch {
             && self.transitions.is_some() == next.transitions.is_some()
             && self.links.is_some() == next.links.is_some()
             && self.channels.is_some() == next.channels.is_some()
+            && self.payload_meta.is_some() == next.payload_meta.is_some()
             && self.timebase.is_some() == next.timebase.is_some()
     }
 
@@ -83,6 +89,7 @@ impl StatePatch {
             transitions: None,
             links: None,
             channels: None,
+            payload_meta: None,
             timebase: None,
         }
     }
@@ -119,6 +126,7 @@ impl StatePatch {
             channels: changes
                 .channels
                 .then_some((doc.channel_groups, doc.vacancies.channel_groups)),
+            payload_meta: changes.payload_meta.then_some(doc.payload_meta),
             timebase: changes.timebase.then_some(doc.timebase),
         }
     }
@@ -185,6 +193,9 @@ impl StatePatch {
                 &mut doc.channel_groups,
                 &mut doc.vacancies.channel_groups,
             );
+        }
+        if let Some(meta) = &mut self.payload_meta {
+            mem::swap(meta, &mut doc.payload_meta);
         }
         if let Some(timebase) = &mut self.timebase {
             mem::swap(timebase, &mut doc.timebase);
@@ -310,6 +321,9 @@ pub(super) enum RestoreBatch {
     ModifierSplice(TrackId, usize, usize, Vec<CurveModifier>),
     QuatPoints(TrackId, KeyId, QuatPoint),
     DiscretePoints(TrackId, KeyId, Tick, PayloadId),
+    KeyTypes(TrackId, Vec<(KeyId, KeyframeType)>),
+    DiscreteKind(TrackId, DiscreteKind),
+    PayloadMetaEntry(PayloadMetaKey, Option<PayloadMeta>),
     TrackProperties(TrackId, TrackProperties),
     TrackFlags(TrackId, TrackFlags),
     SiblingMove(Option<TrackId>, usize, usize),
@@ -423,8 +437,20 @@ impl RestoreBatch {
                 | (B::TrackProperties(a, _), B::TrackProperties(b, _))
                 | (B::CurveDefault(a, _), B::CurveDefault(b, _))
                 | (B::CurveSettings(a, _), B::CurveSettings(b, _))
+                | (B::DiscreteKind(a, _), B::DiscreteKind(b, _))
                     if a == b =>
                 {
+                    return;
+                }
+                (B::KeyTypes(a, next_entries), B::KeyTypes(b, saved)) if a == b => {
+                    next_entries.retain(|&(k, _)| saved.binary_search_by_key(&k, |s| s.0).is_err());
+                    if !next_entries.is_empty() {
+                        saved.append(next_entries);
+                        saved.sort_unstable_by_key(|s| s.0);
+                    }
+                    return;
+                }
+                (B::PayloadMetaEntry(a, _), B::PayloadMetaEntry(b, _)) if a == b => {
                     return;
                 }
                 (B::TrackProperties(a, props), B::TrackFlags(b, flags)) if a == b => {
@@ -517,6 +543,43 @@ impl RestoreBatch {
                     d.keys.move_key(*id, i, to);
                 }
                 (*tick, *payload) = old;
+            }
+            Self::KeyTypes(track, entries) => {
+                let kind = &mut entry(doc, *track).kind;
+                for (id, next) in entries {
+                    let prev = match kind {
+                        TrackKind::Curve(c) => {
+                            let old = c.key_type(*id);
+                            c.set_key_type(*id, *next).expect("validated key");
+                            old
+                        }
+                        TrackKind::Quat(q) => {
+                            let old = q.key_type(*id);
+                            q.set_key_type(*id, *next).expect("validated key");
+                            old
+                        }
+                        TrackKind::Discrete(d) => {
+                            let old = d.key_type(*id);
+                            d.set_key_type(*id, *next).expect("validated key");
+                            old
+                        }
+                        _ => unreachable!("validated keyed track"),
+                    };
+                    *next = prev;
+                }
+            }
+            Self::DiscreteKind(track, kind) => {
+                let TrackKind::Discrete(d) = &mut entry(doc, *track).kind else {
+                    unreachable!("validated discrete track")
+                };
+                mem::swap(&mut d.kind, kind);
+            }
+            Self::PayloadMetaEntry(key, value) => {
+                let prev = match value.take() {
+                    Some(next) => doc.payload_meta.upsert(*key, next),
+                    None => doc.payload_meta.remove(*key),
+                };
+                *value = prev;
             }
             Self::TrackFlags(track, _) | Self::TrackProperties(track, _) => {
                 let props = &mut entry(doc, *track).properties;
@@ -651,6 +714,7 @@ impl HeapFootprint for TrackEntry {
                         + c.values.heap_bytes()
                         + c.tangents.heap_bytes()
                         + c.pre_values.heap_bytes()
+                        + c.key_types.heap_bytes()
                         + c.modifiers.heap_bytes()
                         + c.envelope.retained_bytes()
                 }
@@ -661,9 +725,13 @@ impl HeapFootprint for TrackEntry {
                         + q.interps.heap_bytes()
                         + q.in_tangents.heap_bytes()
                         + q.out_tangents.heap_bytes()
+                        + q.key_types.heap_bytes()
                 }
                 TrackKind::Discrete(d) => {
-                    d.keys.heap_bytes() + d.times.heap_bytes() + d.payloads.heap_bytes()
+                    d.keys.heap_bytes()
+                        + d.times.heap_bytes()
+                        + d.payloads.heap_bytes()
+                        + d.key_types.heap_bytes()
                 }
                 TrackKind::Clip(c) => {
                     c.clips.heap_bytes()
@@ -735,6 +803,13 @@ impl HeapFootprint for StatePatch {
         }
         bytes
             + self.channels.as_ref().map_or(0, HeapFootprint::heap_bytes)
+            + self.payload_meta.as_ref().map_or(0, |t| {
+                size_of_val(t.entries())
+                    + t.entries()
+                        .iter()
+                        .map(|(_, m)| m.label.capacity())
+                        .sum::<usize>()
+            })
             + self.timebase.as_ref().map_or(0, HeapFootprint::heap_bytes)
     }
 }
@@ -743,6 +818,8 @@ impl HeapFootprint for RestoreBatch {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::CurvePoints(_, points) => points.heap_bytes(),
+            Self::KeyTypes(_, entries) => entries.heap_bytes(),
+            Self::PayloadMetaEntry(_, Some(meta)) => meta.label.capacity(),
             Self::ModifierSplice(_, _, _, values) => values.heap_bytes(),
             Self::TrackProperties(_, properties) => properties.name.capacity(),
             Self::MarkerValue(marker) | Self::MarkerPlacement(_, marker) => marker.label.capacity(),

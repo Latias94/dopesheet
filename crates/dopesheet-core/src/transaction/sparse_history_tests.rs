@@ -688,3 +688,162 @@ fn only_contiguous_host_records_coalesce_and_jump_buffers_clear_on_rejection() {
     );
     assert_eq!(out, []);
 }
+
+#[test]
+fn key_metadata_tangent_flags_discrete_kind_and_payload_meta_commit_and_undo() {
+    use crate::curve::{KeyTangent, TangentFlags, TangentMode};
+    use crate::interaction::EditCapabilities;
+    use crate::model::{
+        DiscreteKind, DiscreteTrack, KeyframeType, PayloadMeta, PayloadMetaKey, TrackKind,
+    };
+    use crate::transaction::TrackChangeMask;
+
+    let mut doc = TimelineDoc::new(DocId(310));
+    let tc = curve(&mut doc);
+    let kc = doc
+        .edit_curve_track(tc, |c| {
+            c.insert_key(CurveKey::new(
+                Tick(10),
+                2.0,
+                KeyTangent {
+                    tangent_mode: TangentMode::Aligned,
+                    in_dt: -10.0,
+                    out_dt: 10.0,
+                    flags: TangentFlags::empty(),
+                    ..KeyTangent::default()
+                },
+            ))
+        })
+        .unwrap();
+    let mut disc = DiscreteTrack::default();
+    let kd = disc.insert_key(Tick(20), PayloadId(1)).unwrap();
+    let td = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    let mut history = HistoryStack::default();
+
+    // 1. Flag-only tangent change must NOT collapse to NoChange and must require TANGENT_EDIT.
+    let mut weighted_key = doc.curve_track(tc).unwrap().key(kc).unwrap();
+    weighted_key.tangent.flags = TangentFlags::WEIGHTED;
+    let delta_flag = EditDelta::new(
+        &doc,
+        vec![EditOp::UpdateCurveKey {
+            track: tc,
+            id: kc,
+            key: weighted_key,
+        }],
+    );
+    assert!(EditCapabilities::TANGENT_EDIT.allows_delta(&doc, &delta_flag));
+    assert!(!EditCapabilities::KEY_EDIT.allows_delta(&doc, &delta_flag));
+    let applied = doc.apply_owned(delta_flag).unwrap().into_inner().unwrap();
+    assert!(
+        applied.receipt.changes.tracks[0]
+            .mask
+            .contains(TrackChangeMask::TANGENT)
+    );
+    history.record(applied, "Weight tangent").unwrap();
+    assert!(
+        doc.curve_track(tc)
+            .unwrap()
+            .key(kc)
+            .unwrap()
+            .tangent
+            .is_weighted()
+    );
+
+    // 2. SetKeyTypes commits sparsely with KEY_METADATA and round-trips Undo/Redo.
+    let delta_kt = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::SetKeyTypes {
+                track: tc,
+                entries: vec![(kc, KeyframeType::Extreme)],
+            },
+            EditOp::SetKeyTypes {
+                track: td,
+                entries: vec![(kd, KeyframeType::Breakdown)],
+            },
+        ],
+    );
+    assert!(EditCapabilities::KEY_EDIT.allows_delta(&doc, &delta_kt));
+    let applied_kt = doc.apply_owned(delta_kt).unwrap().into_inner().unwrap();
+    assert!(
+        applied_kt
+            .receipt
+            .changes
+            .tracks
+            .iter()
+            .all(|t| t.mask == TrackChangeMask::KEY_METADATA)
+    );
+    history.record(applied_kt, "Set key types").unwrap();
+    assert_eq!(
+        doc.curve_track(tc).unwrap().key_type(kc),
+        KeyframeType::Extreme
+    );
+
+    // 3. SetDiscreteKind + UpsertPayloadMeta + RemovePayloadMeta set payload_meta_changed and undo cleanly.
+    let delta_disc = EditDelta::new(
+        &doc,
+        vec![EditOp::SetDiscreteKind {
+            track: td,
+            kind: DiscreteKind::Bool,
+        }],
+    );
+    let applied_disc = doc.apply_owned(delta_disc).unwrap().into_inner().unwrap();
+    history.record(applied_disc, "Set discrete kind").unwrap();
+
+    let meta_key = PayloadMetaKey::Track(td, PayloadId(1));
+    let delta_meta = EditDelta::new(
+        &doc,
+        vec![EditOp::UpsertPayloadMeta {
+            key: meta_key,
+            meta: PayloadMeta {
+                label: "Active".into(),
+                color_token: 2,
+            },
+        }],
+    );
+    let applied_meta = doc.apply_owned(delta_meta).unwrap().into_inner().unwrap();
+    assert!(applied_meta.receipt.changes.payload_meta_changed);
+    history.record(applied_meta, "Set payload meta").unwrap();
+    assert_eq!(
+        doc.resolve_payload_meta(td, PayloadId(1)).unwrap().label,
+        "Active"
+    );
+
+    // Undo all 4 steps and Redo all 4 steps.
+    for _ in 0..4 {
+        history.undo(&mut doc).unwrap().unwrap();
+    }
+    assert!(doc.resolve_payload_meta(td, PayloadId(1)).is_none());
+    assert_eq!(
+        doc.curve_track(tc).unwrap().key_type(kc),
+        KeyframeType::Keyframe
+    );
+    assert!(
+        !doc.curve_track(tc)
+            .unwrap()
+            .key(kc)
+            .unwrap()
+            .tangent
+            .is_weighted()
+    );
+
+    for _ in 0..4 {
+        history.redo(&mut doc).unwrap().unwrap();
+    }
+    assert_eq!(
+        doc.resolve_payload_meta(td, PayloadId(1)).unwrap().label,
+        "Active"
+    );
+    assert_eq!(
+        doc.curve_track(tc).unwrap().key_type(kc),
+        KeyframeType::Extreme
+    );
+    assert!(
+        doc.curve_track(tc)
+            .unwrap()
+            .key(kc)
+            .unwrap()
+            .tangent
+            .is_weighted()
+    );
+}

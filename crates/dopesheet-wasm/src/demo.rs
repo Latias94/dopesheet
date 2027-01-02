@@ -117,6 +117,7 @@ fn studio_demo() -> dopesheet::Result<Demo> {
                 out_dt: 0.74 * FLICKS_PER_SECOND as f64,
                 in_dv,
                 out_dv,
+                flags: dopesheet::TangentFlags::WEIGHTED,
             },
         ))?;
     }
@@ -188,6 +189,7 @@ fn studio_demo() -> dopesheet::Result<Demo> {
                 out_dt: 0.8 * FLICKS_PER_SECOND as f64,
                 in_dv,
                 out_dv,
+                flags: dopesheet::TangentFlags::WEIGHTED,
             },
         ))?;
     }

@@ -151,6 +151,7 @@ pub mod transaction;
 #[cfg(feature = "edit")]
 pub mod view;
 
+pub use curve::TangentFlags;
 pub use error::{CoreError, CoreError as DopesheetError, Result};
 pub use id::{
     BindingSlotId, ChannelGroupId, ChannelPathId, ChannelSelector, ClipId, DocId, DocumentStamp,
@@ -160,8 +161,9 @@ pub use id::{
     SubSequenceResolver, TrackId, TransitionId,
 };
 pub use model::{
-    ChannelRole, ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy,
-    LayerStackDirection, ReadView, TimeBounds, TopologyIndex, TopologyNode, TransitionEnvelope,
+    ChannelRole, ClipFades, DiscreteKind, DocumentRevisions, FadeCurve, FadeEnvelope, KeyframeType,
+    LayerOrderPolicy, LayerStackDirection, PayloadMeta, PayloadMetaKey, PayloadMetaTable, ReadView,
+    TimeBounds, TopologyIndex, TopologyNode, TransitionEnvelope,
 };
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,

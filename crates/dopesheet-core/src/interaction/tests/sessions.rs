@@ -401,6 +401,7 @@ fn tangent_drag_preserves_mode_and_locks_the_normalized_axis() {
             out_dv: 0.5,
             tangent_mode: mode,
             interpolation: Interpolation::CubicBezier,
+            flags: crate::curve::TangentFlags::WEIGHTED,
         };
         let (track, [_, id, _]) = add_curve(
             &mut doc,

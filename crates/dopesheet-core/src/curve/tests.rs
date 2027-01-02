@@ -610,6 +610,7 @@ fn tangent_modes_do_not_depend_on_interpolation() {
             in_dv: -0.5,
             out_dt: 8.0,
             out_dv: 2.0,
+            flags: TangentFlags::WEIGHTED,
             ..KeyTangent::default()
         },
         KeyTangent {
@@ -618,6 +619,7 @@ fn tangent_modes_do_not_depend_on_interpolation() {
             in_dv: 2.0,
             out_dt: 6.0,
             out_dv: 3.0,
+            flags: TangentFlags::WEIGHTED,
             ..KeyTangent::default()
         },
     ];
@@ -696,6 +698,7 @@ fn continuous_acceleration_is_c2_at_free_knots_between_manual_and_discontinuous_
         in_dv: 0.15,
         out_dt: 1.1,
         out_dv: -0.9,
+        flags: TangentFlags::WEIGHTED,
         ..KeyTangent::default()
     };
     let manual = keys[3];
@@ -744,6 +747,99 @@ fn continuous_acceleration_is_c2_at_free_knots_between_manual_and_discontinuous_
     assert_ne!(keys[6].out_dv, original[6].out_dv);
 }
 
+#[test]
+fn non_weighted_aligned_and_free_handles_renormalize_and_continuous_accel_matches_monotone_handles()
+{
+    // Non-weighted Aligned/Free keys re-normalize dt to ±span/3 preserving slope,
+    // while vertical handles (dt == 0) and WEIGHTED keys remain untouched.
+    let mut keys = [
+        KeyTangent {
+            tangent_mode: TangentMode::Aligned,
+            out_dt: 1.0,
+            out_dv: 2.0, // slope = 2.0
+            flags: TangentFlags::empty(),
+            ..KeyTangent::default()
+        },
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            in_dt: -1.0,
+            in_dv: -0.5, // slope = 0.5
+            out_dt: 0.0, // vertical handle -> untouched
+            out_dv: 4.0,
+            flags: TangentFlags::empty(),
+            ..KeyTangent::default()
+        },
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            in_dt: -5.0,
+            in_dv: -1.0,
+            flags: TangentFlags::WEIGHTED,
+            ..KeyTangent::default()
+        },
+    ];
+    recalc(
+        [0, 9, 21],
+        [0.0, 3.0, 6.0],
+        [None; 3],
+        &mut keys,
+        CurveSmoothMode::LocalAuto,
+        false,
+    );
+    near(keys[0].out_dt, 3.0, 1e-12);
+    near(keys[0].out_dv, 6.0, 1e-12);
+    near(keys[1].in_dt, -3.0, 1e-12);
+    near(keys[1].in_dv, -1.5, 1e-12);
+    assert_eq!((keys[1].out_dt, keys[1].out_dv), (0.0, 4.0));
+    assert_eq!((keys[2].in_dt, keys[2].in_dv), (-5.0, -1.0));
+
+    // ContinuousAccel shares monotone_span_handles with Bezier evaluation even when a
+    // weighted neighbor reaches past 1.0*span (up to 4/3*span monotone limit).
+    let mut c2_keys = [
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            out_dt: 11.0, // 1.1 * span(10), legal with in_dt = -10/3!
+            out_dv: 1.0,
+            flags: TangentFlags::WEIGHTED,
+            ..KeyTangent::default()
+        },
+        KeyTangent {
+            tangent_mode: TangentMode::Auto,
+            ..KeyTangent::default()
+        },
+        KeyTangent {
+            tangent_mode: TangentMode::Auto,
+            ..KeyTangent::default()
+        },
+    ];
+    recalc(
+        [0, 10, 20],
+        [0.0, 2.0, 6.0],
+        [None; 3],
+        &mut c2_keys,
+        CurveSmoothMode::ContinuousAccel,
+        false,
+    );
+    // Verify acceleration matches using exact monotone_span_handles (same as eval).
+    let eval_acc = |h: f64, y0: f64, y1: f64, l: KeyTangent, r: KeyTangent| {
+        let (out, inc) = super::monotone_span_handles(h, &l, &r);
+        let p = [
+            [0.0, y0],
+            [out.0, y0 + out.1],
+            [h + inc.0, y1 + inc.1],
+            [h, y1],
+        ];
+        let acc = |q: [[f64; 2]; 4]| {
+            let [dx, dy] = core::array::from_fn(|a| 3.0 * (q[1][a] - q[0][a]));
+            let [ddx, ddy] = core::array::from_fn(|a| 6.0 * (q[2][a] - 2.0 * q[1][a] + q[0][a]));
+            (ddy * dx - ddx * dy) / (dx * dx * dx)
+        };
+        [acc(p), acc([p[3], p[2], p[1], p[0]])]
+    };
+    let left_acc = eval_acc(10.0, 0.0, 2.0, c2_keys[0], c2_keys[1]);
+    let right_acc = eval_acc(10.0, 2.0, 6.0, c2_keys[1], c2_keys[2]);
+    near(left_acc[1], right_acc[0], 1e-12);
+}
+
 fn check_periodic<const N: usize>(times: [i64; N], values: [f64; N], fixed: Option<usize>) {
     let mut keys = [KeyTangent {
         tangent_mode: TangentMode::Auto,
@@ -756,6 +852,7 @@ fn check_periodic<const N: usize>(times: [i64; N], values: [f64; N], fixed: Opti
             in_dv: -0.5,
             out_dt: 4.5,
             out_dv: 1.5,
+            flags: TangentFlags::WEIGHTED,
             ..KeyTangent::default()
         };
     }

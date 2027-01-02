@@ -33,10 +33,16 @@ const CORE: u16 = 1;
 const FADES: u16 = 2;
 const TRANSITIONS: u16 = 3;
 const COMPOSITION: u16 = 4;
+const KEY_TYPES: u16 = 5;
+const TANGENT_FLAGS: u16 = 6;
+const DISCRETE_META: u16 = 7;
 const REQUIRED: u16 = 1;
 const HAS_FADES: u8 = 1;
 const HAS_TRANSITIONS: u8 = 2;
 const HAS_COMPOSITION: u8 = 4;
+const HAS_KEY_TYPES: u8 = 8;
+const HAS_TANGENT_FLAGS: u8 = 16;
+const HAS_DISCRETE_META: u8 = 32;
 
 /// Fixed byte length of the `.dsbin` envelope header.
 pub const DSBIN_HEADER_LEN: usize = 16;

@@ -3,7 +3,8 @@ use core::mem::size_of;
 
 use crate::curve::{
     AngleUnit, CurveModifier, CurveSmoothMode, EasingDir, EasingKind, EasingSpec, EulerOrder,
-    Extrapolation, Interpolation, KeyTangent, QuatInterp, TangentMode, WaveBlend, WaveShape,
+    Extrapolation, Interpolation, KeyTangent, QuatInterp, TangentFlags, TangentMode, WaveBlend,
+    WaveShape,
 };
 use crate::error::{CoreError, Result};
 use crate::id::{
@@ -23,11 +24,13 @@ use crate::time::{
 };
 
 use super::{
-    COMPOSITION, CORE, DSBIN_HEADER_LEN, DecodeLimits, FADES, HAS_COMPOSITION, HAS_FADES,
-    HAS_TRANSITIONS, REQUIRED, TRANSITIONS, inspect_header,
+    COMPOSITION, CORE, DISCRETE_META, DSBIN_HEADER_LEN, DecodeLimits, FADES, HAS_COMPOSITION,
+    HAS_DISCRETE_META, HAS_FADES, HAS_KEY_TYPES, HAS_TANGENT_FLAGS, HAS_TRANSITIONS, KEY_TYPES,
+    REQUIRED, TANGENT_FLAGS, TRANSITIONS, inspect_header,
 };
 use crate::model::{
-    ClipFades, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection, TransitionEnvelope,
+    ClipFades, DiscreteKind, FadeCurve, FadeEnvelope, KeyframeType, LayerOrderPolicy,
+    LayerStackDirection, PayloadMeta, PayloadMetaKey, TransitionEnvelope,
 };
 
 pub(super) fn decode_doc_with_limits(bytes: &[u8], limits: DecodeLimits) -> Result<TimelineDoc> {
@@ -63,6 +66,9 @@ struct Sections<'a> {
     fades: Option<&'a [u8]>,
     transitions: Option<&'a [u8]>,
     composition: Option<&'a [u8]>,
+    key_types: Option<&'a [u8]>,
+    tangent_flags: Option<&'a [u8]>,
+    discrete_meta: Option<&'a [u8]>,
 }
 
 fn read_sections(mut r: Reader<'_>) -> Result<TimelineDoc> {
@@ -93,6 +99,9 @@ fn read_sections(mut r: Reader<'_>) -> Result<TimelineDoc> {
             FADES => &mut sections.fades,
             TRANSITIONS => &mut sections.transitions,
             COMPOSITION => &mut sections.composition,
+            KEY_TYPES => &mut sections.key_types,
+            TANGENT_FLAGS => &mut sections.tangent_flags,
+            DISCRETE_META => &mut sections.discrete_meta,
             _ if flags == 0 => {
                 spend(&mut r.limits, len)?;
                 continue;
@@ -118,7 +127,10 @@ fn read_core<'a>(mut r: Reader<'a>, sections: Option<Sections<'a>>) -> Result<Ti
     if let Some(ref sections) = sections {
         let expected = (u8::from(sections.fades.is_some()) * HAS_FADES)
             | (u8::from(sections.transitions.is_some()) * HAS_TRANSITIONS)
-            | (u8::from(sections.composition.is_some()) * HAS_COMPOSITION);
+            | (u8::from(sections.composition.is_some()) * HAS_COMPOSITION)
+            | (u8::from(sections.key_types.is_some()) * HAS_KEY_TYPES)
+            | (u8::from(sections.tangent_flags.is_some()) * HAS_TANGENT_FLAGS)
+            | (u8::from(sections.discrete_meta.is_some()) * HAS_DISCRETE_META);
         if r.read_u8()? != expected {
             return Err(CoreError::InvariantViolation(
                 "dsbin section manifest mismatch",
@@ -155,6 +167,8 @@ fn read_core<'a>(mut r: Reader<'a>, sections: Option<Sections<'a>>) -> Result<Ti
         layer_order_policy: None,
         layer_stack_direction: None,
         explicit_layer_order: None,
+        tangent_flags_explicit: None,
+        payload_meta: Vec::new(),
         doc_id,
         history_head,
         publish_rev,
@@ -205,11 +219,241 @@ fn read_core<'a>(mut r: Reader<'a>, sections: Option<Sections<'a>>) -> Result<Ti
             });
             Ok(())
         })?;
+        if let Some(data) = sections.key_types {
+            r.window(data)?;
+            read_key_types_section(&mut r, &mut dto.tracks.live)?;
+        }
+        if let Some(data) = sections.tangent_flags {
+            r.window(data)?;
+            read_tangent_flags_section(&mut r, &mut dto.tracks.live)?;
+            dto.tangent_flags_explicit = Some(true);
+        }
+        if let Some(data) = sections.discrete_meta {
+            r.window(data)?;
+            dto.payload_meta = read_discrete_meta_section(&mut r, &mut dto.tracks.live)?;
+        }
         if !r.is_eof() {
             return Err(CoreError::InvariantViolation("trailing section bytes"));
         }
     }
     try_from_dto_with_work_budget(dto, Some(r.limits.max_validation_work_units))
+}
+
+fn read_key_types_section(
+    r: &mut Reader<'_>,
+    live_tracks: &mut [(TrackId, TrackDto)],
+) -> Result<()> {
+    let track_count = r.read_len()?;
+    if track_count > live_tracks.len() {
+        return Err(CoreError::InvariantViolation(
+            "key_types track count exceeds live tracks",
+        ));
+    }
+    spend(&mut r.limits, track_count)?;
+    let mut cursor = 0_usize;
+    let mut total_entries = 0_usize;
+    for _ in 0..track_count {
+        let tid: TrackId = r.read_slot()?;
+        let rel = live_tracks[cursor..]
+            .iter()
+            .position(|(id, _)| *id == tid)
+            .ok_or(CoreError::InvariantViolation(
+                "key_types track out of order or missing",
+            ))?;
+        let idx = cursor + rel;
+        cursor = idx + 1;
+
+        let count = r.read_len()?;
+        if count == 0 {
+            return Err(CoreError::InvariantViolation("empty key_types track entry"));
+        }
+        total_entries = total_entries
+            .checked_add(count)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        if total_entries > r.limits.max_total_keys {
+            return Err(CoreError::CapacityExceeded {
+                required: total_entries,
+                available: r.limits.max_total_keys,
+            });
+        }
+        let max_track_keys = match &live_tracks[idx].1.kind {
+            TrackKindDto::Curve(c) => c.times.len(),
+            TrackKindDto::Quat(q) => q.times.len(),
+            TrackKindDto::Discrete(d) => d.times.len(),
+            _ => {
+                return Err(CoreError::InvariantViolation(
+                    "key_types targets non-keyed track",
+                ));
+            }
+        };
+        if count > max_track_keys {
+            return Err(CoreError::InvariantViolation(
+                "key_types count exceeds track key count",
+            ));
+        }
+        spend(&mut r.limits, count)?;
+        let mut entries = r.alloc_vec(count, 9, 0)?;
+        for _ in 0..count {
+            let kid = r.read_slot()?;
+            let kt = KeyframeType::from_u8(r.read_u8()?)
+                .ok_or(CoreError::InvariantViolation("invalid keyframe type tag"))?;
+            if kt == KeyframeType::Keyframe {
+                return Err(CoreError::InvariantViolation(
+                    "default keyframe type in sparse key_types section",
+                ));
+            }
+            entries.push((kid, kt));
+        }
+        match &mut live_tracks[idx].1.kind {
+            TrackKindDto::Curve(c) => c.key_types = entries,
+            TrackKindDto::Quat(q) => q.key_types = entries,
+            TrackKindDto::Discrete(d) => d.key_types = entries,
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn read_tangent_flags_section(
+    r: &mut Reader<'_>,
+    live_tracks: &mut [(TrackId, TrackDto)],
+) -> Result<()> {
+    let track_count = r.read_len()?;
+    if track_count > live_tracks.len() {
+        return Err(CoreError::InvariantViolation(
+            "tangent_flags track count exceeds live tracks",
+        ));
+    }
+    spend(&mut r.limits, track_count)?;
+    let mut cursor = 0_usize;
+    let mut total_entries = 0_usize;
+    for _ in 0..track_count {
+        let tid: TrackId = r.read_slot()?;
+        let rel = live_tracks[cursor..]
+            .iter()
+            .position(|(id, _)| *id == tid)
+            .ok_or(CoreError::InvariantViolation(
+                "tangent_flags track out of order or missing",
+            ))?;
+        let idx = cursor + rel;
+        cursor = idx + 1;
+
+        let TrackKindDto::Curve(ref mut curve) = live_tracks[idx].1.kind else {
+            return Err(CoreError::InvariantViolation(
+                "tangent_flags targets non-curve track",
+            ));
+        };
+        let count = r.read_len()?;
+        if count == 0 || count > curve.tangents.len() {
+            return Err(CoreError::InvariantViolation(
+                "invalid tangent_flags entry count",
+            ));
+        }
+        total_entries = total_entries
+            .checked_add(count)
+            .ok_or(CoreError::ArithmeticOverflow)?;
+        if total_entries > r.limits.max_total_keys {
+            return Err(CoreError::CapacityExceeded {
+                required: total_entries,
+                available: r.limits.max_total_keys,
+            });
+        }
+        let min_wire = count.checked_mul(5).ok_or(CoreError::ArithmeticOverflow)?;
+        if min_wire > r.remaining() {
+            return Err(CoreError::InvariantViolation(
+                "tangent_flags exceeds remaining section bytes",
+            ));
+        }
+        spend(&mut r.limits, count)?;
+        let mut prev_dense: Option<usize> = None;
+        for _ in 0..count {
+            let dense_idx = r.read_len()?;
+            if dense_idx >= curve.tangents.len() || prev_dense.is_some_and(|prev| dense_idx <= prev)
+            {
+                return Err(CoreError::InvariantViolation(
+                    "tangent_flags dense index invalid or unordered",
+                ));
+            }
+            prev_dense = Some(dense_idx);
+            let bits = r.read_u8()?;
+            let flags = TangentFlags::from_bits(bits)
+                .ok_or(CoreError::InvariantViolation("invalid tangent_flags bits"))?;
+            if flags.is_empty()
+                || (flags.contains(TangentFlags::MIRRORED_WEIGHT)
+                    && !flags.contains(TangentFlags::WEIGHTED))
+            {
+                return Err(CoreError::InvariantViolation(
+                    "zero or invalid tangent_flags combination",
+                ));
+            }
+            curve.tangents[dense_idx].flags = flags;
+        }
+    }
+    Ok(())
+}
+
+fn read_discrete_meta_section(
+    r: &mut Reader<'_>,
+    live_tracks: &mut [(TrackId, TrackDto)],
+) -> Result<Vec<(PayloadMetaKey, PayloadMeta)>> {
+    let kind_count = r.read_len()?;
+    if kind_count > live_tracks.len() {
+        return Err(CoreError::InvariantViolation(
+            "discrete_meta kind count exceeds live tracks",
+        ));
+    }
+    spend(&mut r.limits, kind_count)?;
+    let mut cursor = 0_usize;
+    for _ in 0..kind_count {
+        let tid: TrackId = r.read_slot()?;
+        let rel = live_tracks[cursor..]
+            .iter()
+            .position(|(id, _)| *id == tid)
+            .ok_or(CoreError::InvariantViolation(
+                "discrete_meta track out of order or missing",
+            ))?;
+        let idx = cursor + rel;
+        cursor = idx + 1;
+        let TrackKindDto::Discrete(ref mut disc) = live_tracks[idx].1.kind else {
+            return Err(CoreError::InvariantViolation(
+                "discrete_meta kind targets non-discrete track",
+            ));
+        };
+        let kind = DiscreteKind::from_u8(r.read_u8()?)
+            .ok_or(CoreError::InvariantViolation("invalid discrete kind tag"))?;
+        if kind == DiscreteKind::Opaque {
+            return Err(CoreError::InvariantViolation(
+                "default discrete kind in sparse discrete_meta section",
+            ));
+        }
+        disc.kind = kind;
+    }
+
+    let meta_count = r.read_len()?;
+    if meta_count > r.limits.max_total_keys {
+        return Err(CoreError::CapacityExceeded {
+            required: meta_count,
+            available: r.limits.max_total_keys,
+        });
+    }
+    spend(&mut r.limits, meta_count)?;
+    // Minimum wire per entry: scope(1) + payload(8) + color(4) + label_len(4) = 17 B.
+    let mut entries = r.alloc_vec(meta_count, 17, 0)?;
+    for _ in 0..meta_count {
+        let key = match r.read_u8()? {
+            0 => PayloadMetaKey::Global(PayloadId(r.read_u64()?)),
+            1 => PayloadMetaKey::Track(r.read_slot()?, PayloadId(r.read_u64()?)),
+            _ => {
+                return Err(CoreError::InvariantViolation(
+                    "invalid payload_meta scope tag",
+                ));
+            }
+        };
+        let color_token = r.read_u32()?;
+        let label = r.read_str()?;
+        entries.push((key, PayloadMeta { label, color_token }));
+    }
+    Ok(entries)
 }
 
 #[derive(Clone, Copy)]
@@ -815,6 +1059,7 @@ fn read_curve_track(r: &mut Reader<'_>) -> Result<CurveTrackDto> {
         values,
         tangents,
         pre_values,
+        key_types: Vec::new(),
         dense_to_key,
         vacant_keys,
         key_high_water,
@@ -875,6 +1120,7 @@ fn read_key_tangent(r: &mut Reader<'_>) -> Result<KeyTangent> {
         out_dv,
         interpolation,
         tangent_mode,
+        flags: TangentFlags::empty(),
     })
 }
 
@@ -1003,6 +1249,7 @@ fn read_quat_track(r: &mut Reader<'_>) -> Result<QuatTrackDto> {
         interps,
         in_tangents,
         out_tangents,
+        key_types: Vec::new(),
         dense_to_key,
         vacant_keys,
         key_high_water,
@@ -1050,6 +1297,8 @@ fn read_discrete_track(r: &mut Reader<'_>) -> Result<DiscreteTrackDto> {
     Ok(DiscreteTrackDto {
         times,
         payloads,
+        kind: DiscreteKind::Opaque,
+        key_types: Vec::new(),
         dense_to_key,
         vacant_keys,
         key_high_water,

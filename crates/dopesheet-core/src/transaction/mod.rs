@@ -190,9 +190,25 @@ impl CommitSummary {
                 | EditOp::RemoveCurveModifier { track, .. }
                 | EditOp::ReorderCurveModifiers { track, .. }
                 | EditOp::SetCurveModifiers { track, .. }
-                | EditOp::SetClipPolicy { track, .. } => {
+                | EditOp::SetClipPolicy { track, .. }
+                | EditOp::SetDiscreteKind { track, .. } => {
                     counts.tracks += 1;
                     Some(Primary::Track(*track))
+                }
+                EditOp::SetKeyTypes { track, entries } => {
+                    counts.keys += entries.len();
+                    entries
+                        .first()
+                        .map(|&(key, _)| Primary::Key { track: *track, key })
+                }
+                EditOp::UpsertPayloadMeta { key, .. } | EditOp::RemovePayloadMeta { key } => {
+                    match *key {
+                        crate::model::PayloadMetaKey::Track(track, _) => {
+                            counts.tracks += 1;
+                            Some(Primary::Track(track))
+                        }
+                        crate::model::PayloadMetaKey::Global(_) => None,
+                    }
                 }
                 EditOp::SetTransitionEnvelope { .. }
                 | EditOp::SetTransitionCurve { .. }
@@ -485,6 +501,25 @@ pub enum EditOp {
     RemoveChannelGroup {
         id: ChannelGroupId,
     },
+    /// Updates semantic [`crate::model::KeyframeType`] metadata on live keys of a Curve, Quat, or Discrete track.
+    SetKeyTypes {
+        track: TrackId,
+        entries: Vec<(KeyId, crate::model::KeyframeType)>,
+    },
+    /// Sets the semantic [`crate::model::DiscreteKind`] hint on a Discrete track.
+    SetDiscreteKind {
+        track: TrackId,
+        kind: crate::model::DiscreteKind,
+    },
+    /// Inserts or updates a document-level or track-scoped discrete payload metadata entry.
+    UpsertPayloadMeta {
+        key: crate::model::PayloadMetaKey,
+        meta: crate::model::PayloadMeta,
+    },
+    /// Removes a discrete payload metadata entry if present.
+    RemovePayloadMeta {
+        key: crate::model::PayloadMetaKey,
+    },
     /// An exact inverse issued by [`apply_delta`]. It is replayed as a standalone operation.
     Restore(RestoreEdit),
 }
@@ -740,6 +775,7 @@ pub(crate) fn same_key(a: CurveKey, b: CurveKey) -> bool {
 pub(crate) fn same_tangent(a: CurveKey, b: CurveKey) -> bool {
     a.tangent.interpolation == b.tangent.interpolation
         && a.tangent.tangent_mode == b.tangent.tangent_mode
+        && a.tangent.flags == b.tangent.flags
         && tangent_bits(a) == tangent_bits(b)
 }
 

@@ -7,7 +7,9 @@ use crate::error::{CoreError, Result};
 use crate::id::KeyId;
 use crate::time::Tick;
 
-use super::{arena::KeyIndex, insertion_index, update_index};
+use super::{
+    KeyframeType, arena::KeyIndex, insertion_index, read_key_type, update_index, write_key_type,
+};
 
 /// A quaternion track, with segment interpolation owned by the left key.
 #[derive(Clone, Debug, Default)]
@@ -18,6 +20,7 @@ pub struct QuatTrack {
     pub(super) in_tangents: Vec<[f64; 4]>,
     pub(super) out_tangents: Vec<[f64; 4]>,
     pub(super) keys: KeyIndex,
+    pub(super) key_types: Vec<(KeyId, KeyframeType)>,
 }
 
 impl QuatTrack {
@@ -54,6 +57,23 @@ impl QuatTrack {
 
     pub fn dense_index(&self, id: KeyId) -> Option<usize> {
         self.keys.dense_index(id)
+    }
+
+    /// Sparse sorted table of non-default keyframe semantic types.
+    pub fn key_types(&self) -> &[(KeyId, KeyframeType)] {
+        &self.key_types
+    }
+
+    /// Returns the semantic [`KeyframeType`] of `key` (defaults to [`KeyframeType::Keyframe`]).
+    pub fn key_type(&self, key: KeyId) -> KeyframeType {
+        read_key_type(&self.key_types, key)
+    }
+
+    /// Sets the semantic [`KeyframeType`] of an existing live key.
+    pub fn set_key_type(&mut self, key: KeyId, kind: KeyframeType) -> Result<()> {
+        self.keys.require(key)?;
+        write_key_type(&mut self.key_types, key, kind);
+        Ok(())
     }
 
     pub fn insert_key(&mut self, tick: Tick, quat: [f64; 4], interp: QuatInterp) -> Result<KeyId> {
@@ -146,6 +166,7 @@ impl QuatTrack {
     pub fn remove_key(&mut self, key: KeyId) -> Result<(Tick, [f64; 4], QuatInterp)> {
         let index = self.keys.require(key)?;
         self.keys.remove(key, index);
+        write_key_type(&mut self.key_types, key, KeyframeType::Keyframe);
         let had_derivatives = if self.in_tangents.is_empty() {
             false
         } else {
