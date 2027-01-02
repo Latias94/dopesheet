@@ -1,21 +1,25 @@
 use super::{
-    CurvePrimitiveRanges, SegmentEndpointFlags as End, SegmentEndpoints,
-    SegmentOriginFlags as Origin, VisibleM4Span, VisibleM4Strip,
+    CurveIsolationMode, CurvePrimitiveRanges, CurveVisualFlags, ExtrapolationVisibility,
+    GhostCurveSnapshot, GraphSeriesKind, QuatDiscontinuityKind, QuatGraphMode,
+    SegmentEndpointFlags as End, SegmentEndpoints, SegmentOriginFlags as Origin, VisibleM4Span,
+    VisibleM4Strip, VisibleQuatDiscontinuity,
 };
 use alloc::vec::Vec;
+use core::f64::consts::PI;
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use crate::curve::{
-    CurveModifier, Extrapolation, Interpolation, KeyTangent, SpanValueBounds,
-    bezier_parameter_at_real, de_casteljau_split_at_u, eval_easing, map_extrapolation,
-    modifier::next_range_boundary, monotone_span_handles,
+    CurveModifier, Extrapolation, Interpolation, KeyTangent, QuatInterp, SpanValueBounds,
+    bezier_parameter_at_real, de_casteljau_split_at_u, eval_easing, eval_modifier_time,
+    eval_modifier_value, eval_span_at_real, extrapolation_endpoint_slope, map_extrapolation,
+    modifier::next_range_boundary, monotone_span_handles, quat_conj, quat_dot, quat_mul,
 };
 use crate::error::{CoreError, Result};
-use crate::eval::evaluate_curve_at_view;
+use crate::eval::{EvalCursor, evaluate_curve_at_view, evaluate_quat_at_view};
 use crate::id::{KeyId, TrackId};
 use crate::model::{
-    CurveSamples, TimelineDoc, UnitTag,
+    CurveSamples, QuatTrack, TimelineDoc, UnitTag,
     preview::{ReadView, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickReal};
@@ -30,6 +34,7 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CurveRange {
     track: TrackId,
+    series_kind: GraphSeriesKind,
     unit: UnitTag,
     // Segment, polyline point, strip, M4 point, key and envelope lengths in flat output order.
     sizes: [usize; 6],
@@ -37,6 +42,50 @@ pub(super) struct CurveRange {
     dense: bool,
     key_lod_alpha: u8,
     selection: [usize; 2],
+}
+
+#[inline]
+fn show_extrapolation(vis: ExtrapolationVisibility, mode: Extrapolation) -> bool {
+    match vis {
+        ExtrapolationVisibility::Hidden => false,
+        ExtrapolationVisibility::NonHoldOnly => mode != Extrapolation::Hold,
+        ExtrapolationVisibility::Always => true,
+    }
+}
+
+#[inline]
+fn quat_interpolation(interp: QuatInterp) -> Interpolation {
+    match interp {
+        QuatInterp::Constant => Interpolation::Constant,
+        QuatInterp::Slerp => Interpolation::Linear,
+        QuatInterp::Squad | QuatInterp::CubicHermite => Interpolation::CubicBezier,
+    }
+}
+
+pub(super) fn refresh_curve_flags(input: ProjectionInput<'_>, out: &mut TimelineViewSnapshot) {
+    out.curve_flags.clear();
+    let dim_unpinned = input.overlay.curve_isolation == CurveIsolationMode::DimUnpinned
+        && !input.overlay.pinned_curves.is_empty();
+    let has_effective_solo = input.rows.topology.has_effective_solo();
+    for range in &out.curve_offsets {
+        let track_id = range.track_id;
+        let is_pinned = input.overlay.pinned_curves.contains(&track_id);
+        let mut flags = CurveVisualFlags::empty();
+        if is_pinned {
+            flags |= CurveVisualFlags::PINNED;
+        }
+        if dim_unpinned && !is_pinned {
+            flags |= CurveVisualFlags::ISOLATION_DIMMED;
+        }
+        if let Some(node) = input.rows.topology.get(track_id) {
+            if node.inherited_muted {
+                flags |= CurveVisualFlags::MUTED;
+            } else if has_effective_solo && !node.solo_eligible {
+                flags |= CurveVisualFlags::SOLO_DIMMED;
+            }
+        }
+        out.curve_flags.push(flags);
+    }
 }
 
 pub(super) fn project(
@@ -58,6 +107,7 @@ pub(super) fn project(
                     .iter()
                     .map(|&track| CurveRange {
                         track,
+                        series_kind: GraphSeriesKind::ScalarCurve,
                         unit: doc.track(track).expect("indexed curve").properties().unit,
                         sizes: [0; 6],
                         tail: None,
@@ -66,6 +116,48 @@ pub(super) fn project(
                         selection: [0; 2],
                     }),
             );
+        for &track in input.rows.filter.visible_quats() {
+            match input.quat_graph_mode {
+                QuatGraphMode::ComponentsXyzw => {
+                    for comp in 0..4u8 {
+                        out.scratch_curve_ranges.push(CurveRange {
+                            track,
+                            series_kind: GraphSeriesKind::QuatComponent(comp),
+                            unit: UnitTag::Unitless,
+                            sizes: [0; 6],
+                            tail: None,
+                            dense: false,
+                            key_lod_alpha: 255,
+                            selection: [0; 2],
+                        });
+                    }
+                }
+                QuatGraphMode::AngularVelocityDeg => {
+                    out.scratch_curve_ranges.push(CurveRange {
+                        track,
+                        series_kind: GraphSeriesKind::QuatAngularVelocity,
+                        unit: UnitTag::Degrees,
+                        sizes: [0; 6],
+                        tail: None,
+                        dense: false,
+                        key_lod_alpha: 255,
+                        selection: [0; 2],
+                    });
+                }
+                QuatGraphMode::AngularVelocityRad => {
+                    out.scratch_curve_ranges.push(CurveRange {
+                        track,
+                        series_kind: GraphSeriesKind::QuatAngularVelocity,
+                        unit: UnitTag::Radians,
+                        sizes: [0; 6],
+                        tail: None,
+                        dense: false,
+                        key_lod_alpha: 255,
+                        selection: [0; 2],
+                    });
+                }
+            }
+        }
     }
     let unit = out.scratch_curve_ranges.first().map(|curve| curve.unit);
     let mixed = !partial
@@ -110,22 +202,13 @@ pub(super) fn project(
     let mut storage_rebased = !partial;
     let mut resized = 0;
     let mut last = 0;
-    let count = if partial {
-        out.dirty_tracks.len()
-    } else {
-        out.scratch_curve_ranges.len()
-    };
-    for n in 0..count {
-        let index = if partial {
-            let Some(i) = out.curve_index(out.dirty_tracks[n]) else {
-                continue;
-            };
-            i
-        } else {
-            n
-        };
+    let mut project_series = |doc: &mut TimelineDoc,
+                              out: &mut TimelineViewSnapshot,
+                              index: usize|
+     -> Result<()> {
         let CurveRange {
             track: track_id,
+            series_kind,
             sizes: old,
             ..
         } = out.scratch_curve_ranges[index];
@@ -135,7 +218,18 @@ pub(super) fn project(
             } else if let Some(bounds) = lock {
                 bounds
             } else {
-                normalization_range(doc, input, track_id)?
+                match series_kind {
+                    GraphSeriesKind::ScalarCurve => normalization_range(doc, input, track_id)?,
+                    GraphSeriesKind::QuatComponent(comp) => {
+                        quat_component_normalization_range(doc, input, track_id, comp)?
+                    }
+                    GraphSeriesKind::QuatAngularVelocity => quat_velocity_normalization_range(
+                        doc,
+                        input,
+                        track_id,
+                        input.quat_graph_mode == QuatGraphMode::AngularVelocityDeg,
+                    )?,
+                }
             };
             let record = TrackNormalizationRange {
                 track_id,
@@ -159,16 +253,21 @@ pub(super) fn project(
                 || input.overlay.track_extremum_lock(track_id).is_some());
         #[cfg(test)]
         let cull = cull && !out.disable_culling;
-        let (dense, key_lod_alpha) = project_curve(
-            doc,
-            GraphCurve {
-                input,
-                axis: scale,
-                style,
-            },
-            out,
-            cull,
-        )?;
+        let graph = GraphCurve {
+            input,
+            axis: scale,
+            style,
+        };
+        let (dense, key_lod_alpha) = match series_kind {
+            GraphSeriesKind::ScalarCurve => project_curve(doc, graph, out, cull)?,
+            GraphSeriesKind::QuatComponent(comp) => project_quat_component(doc, graph, comp, out)?,
+            GraphSeriesKind::QuatAngularVelocity => project_quat_angular_velocity(
+                doc,
+                graph,
+                input.quat_graph_mode == QuatGraphMode::AngularVelocityDeg,
+                out,
+            )?,
+        };
         out.segment_spans.resize(out.curve_segments.len(), None);
         let after = out.graph_sizes();
         let added = core::array::from_fn(|i| after[i] - before[i]);
@@ -189,6 +288,25 @@ pub(super) fn project(
                 storage_rebased = true;
             }
         }
+        Ok(())
+    };
+    if partial {
+        for n in 0..out.dirty_tracks.len() {
+            let dirty_track = out.dirty_tracks[n];
+            let Some(mut index) = out.curve_index(dirty_track) else {
+                continue;
+            };
+            while index < out.scratch_curve_ranges.len()
+                && out.scratch_curve_ranges[index].track == dirty_track
+            {
+                project_series(doc, out, index)?;
+                index += 1;
+            }
+        }
+    } else {
+        for index in 0..out.scratch_curve_ranges.len() {
+            project_series(doc, out, index)?;
+        }
     }
     if storage_rebased {
         if resized == 1 {
@@ -200,6 +318,9 @@ pub(super) fn project(
         out.curve_key_lod_alpha.clear();
         out.curve_key_lod_alpha
             .extend(out.scratch_curve_ranges.iter().map(|c| c.key_lod_alpha));
+    }
+    if !input.rows.filter.visible_quats().is_empty() || !out.quat_discontinuities.is_empty() {
+        refresh_quat_discontinuities(doc, input, out)?;
     }
     Ok((axis, storage_rebased))
 }
@@ -607,6 +728,7 @@ fn project_curve(
         // The first incoming value is outside the authored span tree. A linear
         // tail can cross the viewport at the jump even when its last sample misses.
         let first_jump_visible = committed.modifiers().is_empty()
+            && show_extrapolation(input.extrapolation_visibility, committed.pre_extrapolation)
             && window.min < times[0].into()
             && window.max >= times[0].into()
             && matches!(
@@ -632,13 +754,47 @@ fn project_curve(
         return Ok((dense, key_lod_alpha));
     }
     if times.len() < 2 {
-        let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
-        bezier_clip::emit_line(
-            [[0., y], [window.width_px, y]],
-            graph.rect(),
-            style.exterior(false, false),
-            &mut out.curve_segments,
-        );
+        let vis = input.extrapolation_visibility;
+        let show_pre = show_extrapolation(vis, committed.pre_extrapolation);
+        let show_post = show_extrapolation(vis, committed.post_extrapolation);
+        if times.is_empty() {
+            if show_pre || show_post {
+                let y = axis.value_to_y(curve.default_value());
+                bezier_clip::emit_line(
+                    [[0., y], [window.width_px, y]],
+                    graph.rect(),
+                    style.exterior(false, false),
+                    &mut out.curve_segments,
+                );
+            }
+        } else {
+            let t0 = TickReal::from_tick(times[0]);
+            let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
+            if show_pre && show_post {
+                bezier_clip::emit_line(
+                    [[0., y], [window.width_px, y]],
+                    graph.rect(),
+                    style.exterior(false, false),
+                    &mut out.curve_segments,
+                );
+            } else if show_pre && window.min < t0 {
+                let end = window.max.min(t0);
+                bezier_clip::emit_line(
+                    [[0., y], [window.x(end), y]],
+                    graph.rect(),
+                    style.exterior(false, end == t0),
+                    &mut out.curve_segments,
+                );
+            } else if show_post && window.max > t0 {
+                let start = window.min.max(t0);
+                bezier_clip::emit_line(
+                    [[window.x(start), y], [window.width_px, y]],
+                    graph.rect(),
+                    style.exterior(start == t0, false),
+                    &mut out.curve_segments,
+                );
+            }
+        }
         return Ok((dense, key_lod_alpha));
     }
     project_exterior(doc, graph, samples, out)?;
@@ -671,6 +827,8 @@ fn project_modified_curve(
     out: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let window = graph.input.window;
+    let vis = graph.input.extrapolation_visibility;
+    let committed = doc.curve_track(graph.style.track_id)?;
     let times = doc
         .resolve_curve_track(graph.style.track_id, graph.input.read_view)?
         .samples()
@@ -682,13 +840,25 @@ fn project_modified_curve(
         if end <= start || end > window.max {
             continue;
         }
+        let is_pre = first.is_some_and(|f| end <= f);
+        let is_post = last.is_some_and(|l| start >= l);
+        let is_empty = first.is_none();
+        if (is_pre && !show_extrapolation(vis, committed.pre_extrapolation))
+            || (is_post && !show_extrapolation(vis, committed.post_extrapolation))
+            || (is_empty
+                && !show_extrapolation(vis, committed.pre_extrapolation)
+                && !show_extrapolation(vis, committed.post_extrapolation))
+        {
+            start = end;
+            continue;
+        }
         let knot = |t: TickReal| {
             times
                 .binary_search_by_key(&t, |time| TickReal::from_tick(*time))
                 .is_ok()
         };
         let mut style = graph.style.trimmed(!knot(start), !knot(end));
-        if first.is_none_or(|t| start < t) || last.is_none_or(|t| end > t) {
+        if is_empty || is_pre || is_post {
             style.origin |= Origin::EXTRAPOLATED;
         }
         project_modified_interval(doc, graph, modifiers, out, style, start, end)?;
@@ -772,13 +942,14 @@ fn project_exterior(
     out: &mut TimelineViewSnapshot,
 ) -> Result<()> {
     let window = graph.input.window;
+    let vis = graph.input.extrapolation_visibility;
     let id = graph.style.track_id;
     let committed = doc.curve_track(id)?;
     let times = samples.times();
     let first = TickReal::from_tick(times[0]);
     let last = TickReal::from_tick(times[times.len() - 1]);
     let sample = |t| evaluate_curve_at_view(doc, id, graph.input.read_view, t, None);
-    if window.min < first {
+    if window.min < first && show_extrapolation(vis, committed.pre_extrapolation) {
         let end = window.max.min(first);
         match committed.pre_extrapolation {
             Extrapolation::Hold | Extrapolation::Linear => {
@@ -808,7 +979,7 @@ fn project_exterior(
             mode => project_exterior_cyclic(doc, graph, samples, mode, window.min, end, out)?,
         }
     }
-    if window.max > last {
+    if window.max > last && show_extrapolation(vis, committed.post_extrapolation) {
         let start = window.min.max(last);
         match committed.post_extrapolation {
             Extrapolation::Hold | Extrapolation::Linear => {
@@ -1463,6 +1634,22 @@ pub(super) fn select(
         let Some(i) = out.curve_index(track) else {
             continue;
         };
+        if out.curve_offsets[i].series_kind != GraphSeriesKind::ScalarCurve {
+            let mut series_idx = i;
+            while series_idx < out.curve_offsets.len()
+                && out.curve_offsets[series_idx].track_id == track
+            {
+                let range = out.curve_offsets[series_idx].graph_keys.clone();
+                for j in range {
+                    let key_id = out.graph_keys[j].key_id;
+                    if group.binary_search(&(track, key_id)).is_ok() {
+                        out.interaction.selected_graph_keys.push(j as u32);
+                    }
+                }
+                series_idx += 1;
+            }
+            continue;
+        }
         let curve = doc.resolve_curve_track(track, input.read_view)?;
         out.active_keys.extend(
             group
@@ -1473,11 +1660,16 @@ pub(super) fn select(
     out.active_keys.sort_unstable();
     out.active_keys.dedup();
     for &track in input.overlay.selected_tracks {
-        if let Some(r) = out.curve_ranges_for_track(track) {
-            let range = r.curve_segments.clone();
-            out.interaction
-                .selected_curve_segments
-                .extend(range.map(|j| j as u32));
+        if let Some(mut series_idx) = out.curve_index(track) {
+            while series_idx < out.curve_offsets.len()
+                && out.curve_offsets[series_idx].track_id == track
+            {
+                let range = out.curve_offsets[series_idx].curve_segments.clone();
+                out.interaction
+                    .selected_curve_segments
+                    .extend(range.map(|j| j as u32));
+                series_idx += 1;
+            }
         }
     }
     let mut offset = 0;
@@ -1501,6 +1693,8 @@ pub(super) fn select(
             }
         }
     }
+    out.interaction.selected_graph_keys.sort_unstable();
+    out.interaction.selected_graph_keys.dedup();
     out.interaction.selected_curve_segments.sort_unstable();
     out.interaction.selected_curve_segments.dedup();
     Ok(())
@@ -1519,6 +1713,9 @@ fn append_controls(
     };
     let state = &mut out.interaction;
     let range = &out.scratch_curve_ranges[i];
+    if range.series_kind != GraphSeriesKind::ScalarCurve {
+        return Ok(());
+    }
     let track_id = range.track;
     let axis = out
         .y_axis_info
@@ -1607,6 +1804,9 @@ fn apply_hover(
     let Some(i) = out.curve_index(track) else {
         return Ok(result);
     };
+    if out.scratch_curve_ranges[i].series_kind != GraphSeriesKind::ScalarCurve {
+        return Ok(result);
+    }
     let Some(index) = dense_index(doc.resolve_curve_track(track, input.read_view)?, key) else {
         return Ok(result);
     };
@@ -1813,6 +2013,7 @@ fn changed_tracks<T: PartialEq>(
 impl TimelineViewSnapshot {
     fn refresh_curve_offsets(&mut self, slots: usize) {
         self.curve_offsets.clear();
+        self.curve_by_slot.clear();
         self.curve_by_slot.resize(slots, usize::MAX);
         let mut offsets = [0; 6];
         for curve in &self.scratch_curve_ranges {
@@ -1829,10 +2030,13 @@ impl TimelineViewSnapshot {
                 graph_keys,
                 m4_spans,
             ] = ranges;
-            self.curve_by_slot[curve.track.index() as usize] = self.curve_offsets.len();
+            let slot = curve.track.index() as usize;
+            if self.curve_by_slot[slot] == usize::MAX {
+                self.curve_by_slot[slot] = self.curve_offsets.len();
+            }
             self.curve_offsets.push(super::CurvePrimitiveRanges {
                 track_id: curve.track,
-                series_kind: super::GraphSeriesKind::ScalarCurve,
+                series_kind: curve.series_kind,
                 unit: curve.unit,
                 curve_segments,
                 polyline_points,
@@ -1841,6 +2045,1056 @@ impl TimelineViewSnapshot {
                 graph_keys,
                 m4_spans,
             });
+        }
+    }
+}
+
+fn quat_component_normalization_range(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    track_id: TrackId,
+    comp: u8,
+) -> Result<[f64; 2]> {
+    let c = usize::from(comp.min(3));
+    let window = input.window;
+    let first = evaluate_quat_at_view(doc, track_id, window.min, input.read_view, None)?[c];
+    let last = evaluate_quat_at_view(doc, track_id, window.max, input.read_view, None)?[c];
+    let mut lo = first.min(last);
+    let mut hi = first.max(last);
+    let track = doc.resolve_quat_track(track_id, input.read_view)?;
+    let visible = window.key_indices(track.times());
+    for i in visible {
+        let v = track.quats()[i][c];
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Ok([lo, hi])
+}
+
+#[inline]
+fn quat_angle_between(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let rel = quat_mul(quat_conj(a), b);
+    let v_norm = libm::hypot(libm::hypot(rel[0], rel[1]), rel[2]);
+    2.0 * libm::atan2(v_norm, rel[3].abs())
+}
+
+fn quat_hermite_angular_speed_rad_s(
+    track: &QuatTrack,
+    index: usize,
+    u: f64,
+    dt_ticks: f64,
+    ticks_per_sec: f64,
+) -> f64 {
+    if dt_ticks <= 0.0 || ticks_per_sec <= 0.0 {
+        return 0.0;
+    }
+    let u = u.clamp(0.0, 1.0);
+    let v = 1.0 - u;
+    let q0 = track.quats()[index];
+    let q1 = track.quats()[index + 1];
+    let out_t0 = track.out_tangents()[index];
+    let in_t1 = track.in_tangents()[index + 1];
+    let h00 = (1.0 + 2.0 * u) * v * v;
+    let h01 = (1.0 + 2.0 * v) * u * u;
+    let h10 = u * v * v;
+    let h11 = -u * u * v;
+    let dh00 = -6.0 * u * v;
+    let dh01 = 6.0 * u * v;
+    let dh10 = v * (1.0 - 3.0 * u);
+    let dh11 = u * (3.0 * u - 2.0);
+    let p: [f64; 4] = core::array::from_fn(|i| {
+        h00 * q0[i] + h01 * q1[i] + dt_ticks * (h10 * out_t0[i] + h11 * in_t1[i])
+    });
+    let dp: [f64; 4] = core::array::from_fn(|i| {
+        dh00 * q0[i] + dh01 * q1[i] + dt_ticks * (dh10 * out_t0[i] + dh11 * in_t1[i])
+    });
+    let norm_sq = quat_dot(p, p);
+    let dt_sec = dt_ticks / ticks_per_sec;
+    if norm_sq >= 1e-24 && norm_sq.is_finite() {
+        let dot_p_dp = quat_dot(p, dp);
+        let proj = dot_p_dp / norm_sq;
+        let inv_norm = 1.0 / libm::sqrt(norm_sq);
+        let dq: [f64; 4] = core::array::from_fn(|i| (dp[i] - proj * p[i]) * inv_norm);
+        let dq_norm = libm::sqrt(quat_dot(dq, dq).max(0.0));
+        let speed = 2.0 * dq_norm / dt_sec;
+        if speed.is_finite() {
+            return speed;
+        }
+    }
+    quat_angle_between(q0, q1) / dt_sec
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quat_angular_speed_at(
+    doc: &TimelineDoc,
+    track: &QuatTrack,
+    track_id: TrackId,
+    read_view: ReadView,
+    time: TickReal,
+    ticks_per_sec: f64,
+    degrees: bool,
+    cursor: &mut EvalCursor,
+) -> Result<f64> {
+    let times = track.times();
+    if times.len() < 2 || ticks_per_sec <= 0.0 {
+        return Ok(0.0);
+    }
+    let first = TickReal::from_tick(times[0]);
+    let last = TickReal::from_tick(times[times.len() - 1]);
+    if time < first || time > last {
+        return Ok(0.0);
+    }
+    let idx = if time == last {
+        times.len() - 2
+    } else {
+        times
+            .partition_point(|&t| TickReal::from_tick(t) <= time)
+            .saturating_sub(1)
+            .min(times.len() - 2)
+    };
+    let t0 = times[idx];
+    let t1 = times[idx + 1];
+    let dt_ticks = t1.diff_i128(t0) as f64;
+    if dt_ticks <= 0.0 {
+        return Ok(0.0);
+    }
+    let rad_s = match track.interps()[idx] {
+        QuatInterp::Constant => 0.0,
+        QuatInterp::Slerp => {
+            let dt_sec = dt_ticks / ticks_per_sec;
+            quat_angle_between(track.quats()[idx], track.quats()[idx + 1]) / dt_sec
+        }
+        QuatInterp::CubicHermite => {
+            let u = time.ratio_in_span(t0, t1);
+            quat_hermite_angular_speed_rad_s(track, idx, u, dt_ticks, ticks_per_sec)
+        }
+        QuatInterp::Squad => {
+            let eps_ticks = (dt_ticks * 1e-4).clamp(1.0, dt_ticks * 0.25);
+            let eps = TickReal::try_from_f64(eps_ticks).unwrap_or(TickReal::from_tick(Tick(1)));
+            let r0 = TickReal::from_tick(t0);
+            let r1 = TickReal::from_tick(t1);
+            let (ta, tb) = if let Some(next) = time.checked_add(eps)
+                && next <= r1
+            {
+                (time, next)
+            } else if let Some(prev) = time.checked_sub(eps)
+                && prev >= r0
+            {
+                (prev, time)
+            } else {
+                (r0, r1)
+            };
+            let actual_dt = tb.diff_f64(ta);
+            if actual_dt <= 0.0 {
+                0.0
+            } else {
+                let qa = evaluate_quat_at_view(doc, track_id, ta, read_view, Some(cursor))?;
+                let qb = evaluate_quat_at_view(doc, track_id, tb, read_view, Some(cursor))?;
+                quat_angle_between(qa, qb) / (actual_dt / ticks_per_sec)
+            }
+        }
+    };
+    let value = if degrees { rad_s * (180.0 / PI) } else { rad_s };
+    Ok(if value.is_finite() { value } else { 0.0 })
+}
+
+fn quat_velocity_normalization_range(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    track_id: TrackId,
+    degrees: bool,
+) -> Result<[f64; 2]> {
+    let track = doc.resolve_quat_track(track_id, input.read_view)?;
+    let ticks_per_sec = doc.timebase().ticks_per_second as f64;
+    let window = input.window;
+    let mut cursor = EvalCursor::new();
+    let mut lo = 0.0_f64;
+    let mut hi = 0.0_f64;
+    let steps = 32usize;
+    let extent = window.max.0.abs_diff(window.min.0);
+    let whole = extent / steps as u128;
+    let rem = extent % steps as u128;
+    for step in 0..=steps {
+        let offset = whole * step as u128 + rem * step as u128 / steps as u128;
+        let t = TickReal(window.min.0.wrapping_add(offset as i128));
+        let v = quat_angular_speed_at(
+            doc,
+            track,
+            track_id,
+            input.read_view,
+            t,
+            ticks_per_sec,
+            degrees,
+            &mut cursor,
+        )?;
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    Ok([lo, hi])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sampled_polyline_interval(
+    graph: GraphCurve<'_>,
+    style: CurveStyle,
+    start: TickReal,
+    end: TickReal,
+    steps: u128,
+    mut sample_fn: impl FnMut(TickReal) -> Result<f64>,
+    out_segments: &mut Vec<VisibleCurveSegment>,
+    out_points: &mut Vec<[f32; 2]>,
+) -> Result<()> {
+    if start >= end || steps == 0 {
+        return Ok(());
+    }
+    let extent = end.0.abs_diff(start.0);
+    let whole = extent / steps;
+    let rem = extent % steps;
+    let mut writer = PolylineWriter::new(out_points, graph.rect(), style.endpoints);
+    let mut prev: Option<Point> = None;
+    for step in 0..=steps {
+        let t = if step == 0 {
+            start
+        } else if step == steps {
+            end
+        } else {
+            let offset = whole * step + rem * step / steps;
+            TickReal(start.0.wrapping_add(offset as i128))
+        };
+        let value = sample_fn(t)?;
+        let point = graph.point(t, value);
+        if let Some(a) = prev
+            && let Some((range, endpoints)) = writer.line(a, point)
+        {
+            out_segments.push(VisibleCurveSegment::Polyline {
+                track_id: style.track_id,
+                color_token: style.color_token,
+                point_start: range.start,
+                point_len: range.len(),
+                endpoints,
+                origin: style.origin | Origin::SAMPLED,
+            });
+        }
+        prev = Some(point);
+    }
+    if let Some((range, endpoints)) = writer.finish() {
+        out_segments.push(VisibleCurveSegment::Polyline {
+            track_id: style.track_id,
+            color_token: style.color_token,
+            point_start: range.start,
+            point_len: range.len(),
+            endpoints,
+            origin: style.origin | Origin::SAMPLED,
+        });
+    }
+    Ok(())
+}
+
+fn project_quat_component(
+    doc: &TimelineDoc,
+    graph: GraphCurve<'_>,
+    comp: u8,
+    out: &mut TimelineViewSnapshot,
+) -> Result<(bool, u8)> {
+    let c = usize::from(comp.min(3));
+    let track_id = graph.style.track_id;
+    let window = graph.input.window;
+    let vis = graph.input.extrapolation_visibility;
+    let track = doc.resolve_quat_track(track_id, graph.input.read_view)?;
+    let times = track.times();
+    let quats = track.quats();
+    let interps = track.interps();
+    let ids = track.dense_to_key();
+    let spans = span_indices(times, window.min, window.max);
+    let dense = spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX;
+    let key_lod_alpha = curve_key_lod_alpha(spans.len(), window.width_px, dense);
+
+    if !dense {
+        for i in window.key_indices(times) {
+            let tick = times[i];
+            let value = quats[i][c];
+            let p = graph.point(tick.into(), value);
+            if graph.rect().contains(p) {
+                let key_id = ids[i];
+                out.graph_keys.push(VisibleGraphKey {
+                    track_id,
+                    key_id,
+                    tick,
+                    value,
+                    position_px: p.map(finite_pixel),
+                    interpolation: quat_interpolation(interps[i]),
+                    key_type: track.key_type(key_id),
+                });
+            }
+        }
+    }
+
+    if times.is_empty() {
+        if show_extrapolation(vis, Extrapolation::Hold) {
+            let y = graph.axis.value_to_y(if c == 3 { 1.0 } else { 0.0 });
+            bezier_clip::emit_line(
+                [[0., y], [window.width_px, y]],
+                graph.rect(),
+                graph.style.exterior(false, false),
+                &mut out.curve_segments,
+            );
+        }
+        return Ok((dense, key_lod_alpha));
+    }
+    if times.len() == 1 {
+        if show_extrapolation(vis, Extrapolation::Hold) {
+            let y = graph.axis.value_to_y(quats[0][c]);
+            bezier_clip::emit_line(
+                [[0., y], [window.width_px, y]],
+                graph.rect(),
+                graph.style.exterior(false, false),
+                &mut out.curve_segments,
+            );
+        }
+        return Ok((dense, key_lod_alpha));
+    }
+
+    let first = TickReal::from_tick(times[0]);
+    let last = TickReal::from_tick(times[times.len() - 1]);
+    if show_extrapolation(vis, Extrapolation::Hold) {
+        if window.min < first {
+            let end = window.max.min(first);
+            let y = graph.axis.value_to_y(quats[0][c]);
+            bezier_clip::emit_line(
+                [[0., y], [window.x(end), y]],
+                graph.rect(),
+                graph.style.exterior(false, end == first),
+                &mut out.curve_segments,
+            );
+        }
+        if window.max > last {
+            let start = window.min.max(last);
+            let y = graph.axis.value_to_y(quats[times.len() - 1][c]);
+            bezier_clip::emit_line(
+                [[window.x(start), y], [window.width_px, y]],
+                graph.rect(),
+                graph.style.exterior(start == last, false),
+                &mut out.curve_segments,
+            );
+        }
+    }
+
+    let mut cursor = EvalCursor::new();
+    if dense {
+        let lo = window.min.max(first);
+        let hi = window.max.min(last);
+        if lo < hi {
+            let steps = libm::ceil(window.x(hi) - window.x(lo)).clamp(2.0, 1024.0) as u128;
+            let style = graph.style.trimmed(lo > first, hi < last);
+            emit_sampled_polyline_interval(
+                graph,
+                style,
+                lo,
+                hi,
+                steps,
+                |t| {
+                    Ok(evaluate_quat_at_view(
+                        doc,
+                        track_id,
+                        t,
+                        graph.input.read_view,
+                        Some(&mut cursor),
+                    )?[c])
+                },
+                &mut out.curve_segments,
+                &mut out.polyline_points,
+            )?;
+        }
+        return Ok((true, 0));
+    }
+
+    for idx in spans {
+        let left = TickReal::from_tick(times[idx]);
+        let right = TickReal::from_tick(times[idx + 1]);
+        let style = graph.style.trimmed(left < window.min, right > window.max);
+        if interps[idx] == QuatInterp::Constant {
+            let p0 = graph.point(left, quats[idx][c]);
+            let p2 = graph.point(right, quats[idx + 1][c]);
+            bezier_clip::emit_step(p0, p2, graph.rect(), style, &mut out.curve_segments);
+        } else {
+            let lo = left.max(window.min);
+            let hi = right.min(window.max);
+            if lo < hi {
+                let steps =
+                    libm::ceil((window.x(hi) - window.x(lo)) * 0.5).clamp(2.0, 128.0) as u128;
+                emit_sampled_polyline_interval(
+                    graph,
+                    style,
+                    lo,
+                    hi,
+                    steps,
+                    |t| {
+                        Ok(evaluate_quat_at_view(
+                            doc,
+                            track_id,
+                            t,
+                            graph.input.read_view,
+                            Some(&mut cursor),
+                        )?[c])
+                    },
+                    &mut out.curve_segments,
+                    &mut out.polyline_points,
+                )?;
+            }
+        }
+    }
+    Ok((false, key_lod_alpha))
+}
+
+fn project_quat_angular_velocity(
+    doc: &TimelineDoc,
+    graph: GraphCurve<'_>,
+    degrees: bool,
+    out: &mut TimelineViewSnapshot,
+) -> Result<(bool, u8)> {
+    let track_id = graph.style.track_id;
+    let window = graph.input.window;
+    let vis = graph.input.extrapolation_visibility;
+    let track = doc.resolve_quat_track(track_id, graph.input.read_view)?;
+    let times = track.times();
+    let interps = track.interps();
+    let ids = track.dense_to_key();
+    let ticks_per_sec = doc.timebase().ticks_per_second as f64;
+    let spans = span_indices(times, window.min, window.max);
+    let dense = spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX;
+    let key_lod_alpha = curve_key_lod_alpha(spans.len(), window.width_px, dense);
+    let mut cursor = EvalCursor::new();
+
+    if !dense {
+        for i in window.key_indices(times) {
+            let tick = times[i];
+            let value = quat_angular_speed_at(
+                doc,
+                track,
+                track_id,
+                graph.input.read_view,
+                tick.into(),
+                ticks_per_sec,
+                degrees,
+                &mut cursor,
+            )?;
+            let p = graph.point(tick.into(), value);
+            if graph.rect().contains(p) {
+                let key_id = ids[i];
+                out.graph_keys.push(VisibleGraphKey {
+                    track_id,
+                    key_id,
+                    tick,
+                    value,
+                    position_px: p.map(finite_pixel),
+                    interpolation: quat_interpolation(interps[i]),
+                    key_type: track.key_type(key_id),
+                });
+            }
+        }
+    }
+
+    if times.len() < 2 {
+        if show_extrapolation(vis, Extrapolation::Hold) {
+            let y = graph.axis.value_to_y(0.0);
+            bezier_clip::emit_line(
+                [[0., y], [window.width_px, y]],
+                graph.rect(),
+                graph.style.exterior(false, false),
+                &mut out.curve_segments,
+            );
+        }
+        return Ok((dense, key_lod_alpha));
+    }
+
+    let first = TickReal::from_tick(times[0]);
+    let last = TickReal::from_tick(times[times.len() - 1]);
+    if show_extrapolation(vis, Extrapolation::Hold) {
+        let y0 = graph.axis.value_to_y(0.0);
+        if window.min < first {
+            let end = window.max.min(first);
+            bezier_clip::emit_line(
+                [[0., y0], [window.x(end), y0]],
+                graph.rect(),
+                graph.style.exterior(false, end == first),
+                &mut out.curve_segments,
+            );
+        }
+        if window.max > last {
+            let start = window.min.max(last);
+            bezier_clip::emit_line(
+                [[window.x(start), y0], [window.width_px, y0]],
+                graph.rect(),
+                graph.style.exterior(start == last, false),
+                &mut out.curve_segments,
+            );
+        }
+    }
+
+    let lo = window.min.max(first);
+    let hi = window.max.min(last);
+    if lo < hi {
+        if dense {
+            let steps = libm::ceil(window.x(hi) - window.x(lo)).clamp(2.0, 1024.0) as u128;
+            let style = graph.style.trimmed(lo > first, hi < last);
+            emit_sampled_polyline_interval(
+                graph,
+                style,
+                lo,
+                hi,
+                steps,
+                |t| {
+                    quat_angular_speed_at(
+                        doc,
+                        track,
+                        track_id,
+                        graph.input.read_view,
+                        t,
+                        ticks_per_sec,
+                        degrees,
+                        &mut cursor,
+                    )
+                },
+                &mut out.curve_segments,
+                &mut out.polyline_points,
+            )?;
+            return Ok((true, 0));
+        }
+        for idx in spans {
+            let left = TickReal::from_tick(times[idx]);
+            let right = TickReal::from_tick(times[idx + 1]);
+            let s_lo = left.max(window.min);
+            let s_hi = right.min(window.max);
+            if s_lo >= s_hi {
+                continue;
+            }
+            let style = graph.style.trimmed(left < window.min, right > window.max);
+            match interps[idx] {
+                QuatInterp::Constant => {
+                    let y = graph.axis.value_to_y(0.0);
+                    bezier_clip::emit_line(
+                        [[window.x(s_lo), y], [window.x(s_hi), y]],
+                        graph.rect(),
+                        style,
+                        &mut out.curve_segments,
+                    );
+                }
+                QuatInterp::Slerp => {
+                    let dt_sec = times[idx + 1].diff_i128(times[idx]) as f64 / ticks_per_sec;
+                    let rad_s = if dt_sec > 0.0 {
+                        quat_angle_between(track.quats()[idx], track.quats()[idx + 1]) / dt_sec
+                    } else {
+                        0.0
+                    };
+                    let val = if degrees { rad_s * (180.0 / PI) } else { rad_s };
+                    let y = graph.axis.value_to_y(val);
+                    bezier_clip::emit_line(
+                        [[window.x(s_lo), y], [window.x(s_hi), y]],
+                        graph.rect(),
+                        style,
+                        &mut out.curve_segments,
+                    );
+                }
+                QuatInterp::Squad | QuatInterp::CubicHermite => {
+                    let steps = libm::ceil((window.x(s_hi) - window.x(s_lo)) * 0.5)
+                        .clamp(2.0, 128.0) as u128;
+                    emit_sampled_polyline_interval(
+                        graph,
+                        style,
+                        s_lo,
+                        s_hi,
+                        steps,
+                        |t| {
+                            quat_angular_speed_at(
+                                doc,
+                                track,
+                                track_id,
+                                graph.input.read_view,
+                                t,
+                                ticks_per_sec,
+                                degrees,
+                                &mut cursor,
+                            )
+                        },
+                        &mut out.curve_segments,
+                        &mut out.polyline_points,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok((false, key_lod_alpha))
+}
+
+fn refresh_quat_discontinuities(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    out: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    out.quat_discontinuities.clear();
+    let window = input.window;
+    for &track_id in input.rows.filter.visible_quats() {
+        let track = doc.resolve_quat_track(track_id, input.read_view)?;
+        let times = track.times();
+        let quats = track.quats();
+        let interps = track.interps();
+        let ids = track.dense_to_key();
+        let visible = window.key_indices(times);
+        for i in visible.start.max(1)..visible.end {
+            if quat_dot(quats[i - 1], quats[i]) < 0.0 {
+                let kind = if interps[i - 1] == QuatInterp::CubicHermite {
+                    QuatDiscontinuityKind::DoubleCoverHermiteFlip
+                } else {
+                    QuatDiscontinuityKind::DoubleCoverAutoAligned
+                };
+                out.quat_discontinuities.push(VisibleQuatDiscontinuity {
+                    track_id,
+                    key_id: ids[i],
+                    x_px: window.visible_x(times[i].into()),
+                    kind,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn ghost_pre_value(ghost: &GhostCurveSnapshot, index: usize) -> Option<f64> {
+    ghost
+        .pre_values
+        .binary_search_by_key(&index, |&(i, _)| i)
+        .ok()
+        .map(|pos| ghost.pre_values[pos].1)
+}
+
+#[inline]
+fn ghost_incoming(ghost: &GhostCurveSnapshot, index: usize) -> f64 {
+    ghost_pre_value(ghost, index).unwrap_or(ghost.values[index])
+}
+
+fn sample_ghost_base(ghost: &GhostCurveSnapshot, time: TickReal) -> f64 {
+    let times = &ghost.times;
+    let len = times.len();
+    if len == 0 {
+        return ghost.default_value;
+    }
+    if len == 1 {
+        return if time < TickReal::from_tick(times[0]) {
+            ghost_incoming(ghost, 0)
+        } else {
+            ghost.values[0]
+        };
+    }
+    let first = times[0];
+    let last_idx = len - 1;
+    let last = times[last_idx];
+    if time < TickReal::from_tick(first) || time > TickReal::from_tick(last) {
+        let before = time < TickReal::from_tick(first);
+        let mode = if before {
+            ghost.pre_extrapolation
+        } else {
+            ghost.post_extrapolation
+        };
+        let slopes = if mode == Extrapolation::Linear {
+            if before {
+                let t = ghost.tangents[0];
+                [
+                    extrapolation_endpoint_slope(
+                        Some((t.in_dt, t.in_dv)),
+                        (first, ghost.values[0]),
+                        (times[1], ghost_incoming(ghost, 1)),
+                    ),
+                    0.0,
+                ]
+            } else {
+                let t = ghost.tangents[last_idx];
+                [
+                    0.0,
+                    extrapolation_endpoint_slope(
+                        Some((t.out_dt, t.out_dv)),
+                        (times[last_idx - 1], ghost.values[last_idx - 1]),
+                        (last, ghost_incoming(ghost, last_idx)),
+                    ),
+                ]
+            }
+        } else {
+            [0.0; 2]
+        };
+        let mapped = map_extrapolation(
+            time,
+            first,
+            last,
+            ghost.pre_extrapolation,
+            ghost.post_extrapolation,
+            ghost.values[last_idx] - ghost.values[0],
+            slopes,
+        );
+        if mode == Extrapolation::Hold || mode == Extrapolation::Linear {
+            let anchor = if before {
+                ghost_incoming(ghost, 0)
+            } else {
+                ghost.values[last_idx]
+            };
+            return mapped.linear_slope.map_or(anchor, |slope| {
+                anchor + slope * time.diff_f64(mapped.mapped_time)
+            });
+        }
+        return sample_ghost_authored(ghost, mapped.mapped_time) + mapped.value_offset;
+    }
+    sample_ghost_authored(ghost, time)
+}
+
+fn sample_ghost_authored(ghost: &GhostCurveSnapshot, time: TickReal) -> f64 {
+    let times = &ghost.times;
+    let last_idx = times.len() - 1;
+    if time <= TickReal::from_tick(times[0]) {
+        return ghost.values[0];
+    }
+    if time >= TickReal::from_tick(times[last_idx]) {
+        return ghost.values[last_idx];
+    }
+    let left = times
+        .partition_point(|&t| TickReal::from_tick(t) <= time)
+        .saturating_sub(1)
+        .min(last_idx - 1);
+    let right = left + 1;
+    if time == TickReal::from_tick(times[left]) {
+        return ghost.values[left];
+    }
+    eval_span_at_real(
+        times[left],
+        ghost.values[left],
+        &ghost.tangents[left],
+        times[right],
+        ghost_incoming(ghost, right),
+        &ghost.tangents[right],
+        time,
+    )
+}
+
+fn sample_ghost(ghost: &GhostCurveSnapshot, time: TickReal) -> f64 {
+    if ghost.modifiers.is_empty() {
+        return sample_ghost_base(ghost, time);
+    }
+    let mapped = eval_modifier_time(&ghost.modifiers, time);
+    let base = sample_ghost_base(ghost, mapped);
+    eval_modifier_value(&ghost.modifiers, time, base)
+}
+
+/// Projects one ephemeral [`GhostCurveSnapshot`] in the Overlay pass without heap allocations.
+pub(super) fn project_ghost_curve(
+    ghost: &GhostCurveSnapshot,
+    input: ProjectionInput<'_>,
+    axis: ValueAxis,
+    out_segments: &mut Vec<VisibleCurveSegment>,
+    out_points: &mut Vec<[f32; 2]>,
+) {
+    let n = ghost.times.len();
+    if ghost.values.len() != n || ghost.tangents.len() != n {
+        return;
+    }
+    let mut style = CurveStyle::authored(ghost.track_id);
+    style.origin |= Origin::GHOST_REFERENCE;
+    let graph = GraphCurve { input, axis, style };
+    let window = input.window;
+    let vis = input.extrapolation_visibility;
+    let rect = graph.rect();
+
+    if !ghost.modifiers.is_empty() {
+        let first = ghost.times.first().copied().map(TickReal::from_tick);
+        let last = ghost.times.last().copied().map(TickReal::from_tick);
+        let mut start = window.min;
+        for end in [first, last, Some(window.max)].into_iter().flatten() {
+            if end <= start || end > window.max {
+                continue;
+            }
+            let is_pre = first.is_some_and(|f| end <= f);
+            let is_post = last.is_some_and(|l| start >= l);
+            let is_empty = first.is_none();
+            if (is_pre && !show_extrapolation(vis, ghost.pre_extrapolation))
+                || (is_post && !show_extrapolation(vis, ghost.post_extrapolation))
+                || (is_empty
+                    && !show_extrapolation(vis, ghost.pre_extrapolation)
+                    && !show_extrapolation(vis, ghost.post_extrapolation))
+            {
+                start = end;
+                continue;
+            }
+            let mut seg_style = style.trimmed(start == window.min, end == window.max);
+            if is_empty || is_pre || is_post {
+                seg_style.origin |= Origin::EXTRAPOLATED;
+            }
+            let steps =
+                libm::ceil((window.x(end) - window.x(start)) * 2.0).clamp(2.0, 2048.0) as u128;
+            let _ = emit_sampled_polyline_interval(
+                graph,
+                seg_style,
+                start,
+                end,
+                steps,
+                |t| Ok(sample_ghost(ghost, t)),
+                out_segments,
+                out_points,
+            );
+            start = end;
+        }
+        return;
+    }
+
+    if n < 2 {
+        let show_pre = show_extrapolation(vis, ghost.pre_extrapolation);
+        let show_post = show_extrapolation(vis, ghost.post_extrapolation);
+        if n == 0 {
+            if show_pre || show_post {
+                let y = axis.value_to_y(ghost.default_value);
+                bezier_clip::emit_line(
+                    [[0., y], [window.width_px, y]],
+                    rect,
+                    style.exterior(false, false),
+                    out_segments,
+                );
+            }
+        } else {
+            let t0 = TickReal::from_tick(ghost.times[0]);
+            let y = axis.value_to_y(sample_ghost_base(ghost, window.min));
+            if show_pre && show_post {
+                bezier_clip::emit_line(
+                    [[0., y], [window.width_px, y]],
+                    rect,
+                    style.exterior(false, false),
+                    out_segments,
+                );
+            } else if show_pre && window.min < t0 {
+                let end = window.max.min(t0);
+                bezier_clip::emit_line(
+                    [[0., y], [window.x(end), y]],
+                    rect,
+                    style.exterior(false, end == t0),
+                    out_segments,
+                );
+            } else if show_post && window.max > t0 {
+                let start = window.min.max(t0);
+                bezier_clip::emit_line(
+                    [[window.x(start), y], [window.width_px, y]],
+                    rect,
+                    style.exterior(start == t0, false),
+                    out_segments,
+                );
+            }
+        }
+        return;
+    }
+
+    let first = TickReal::from_tick(ghost.times[0]);
+    let last = TickReal::from_tick(ghost.times[n - 1]);
+    if window.min < first && show_extrapolation(vis, ghost.pre_extrapolation) {
+        let end = window.max.min(first);
+        match ghost.pre_extrapolation {
+            Extrapolation::Hold | Extrapolation::Linear => {
+                let incoming = ghost_incoming(ghost, 0);
+                let val_end = if end == first {
+                    incoming
+                } else {
+                    sample_ghost_base(ghost, end)
+                };
+                bezier_clip::emit_line(
+                    [
+                        graph.point(window.min, sample_ghost_base(ghost, window.min)),
+                        graph.point(end, val_end),
+                    ],
+                    rect,
+                    style.exterior(false, end == first),
+                    out_segments,
+                );
+                if window.contains(first) && incoming.to_bits() != ghost.values[0].to_bits() {
+                    bezier_clip::emit_line(
+                        [
+                            graph.point(first, incoming),
+                            graph.point(first, ghost.values[0]),
+                        ],
+                        rect,
+                        style.exterior(true, true).jump(End::AUTHORED_KNOT),
+                        out_segments,
+                    );
+                }
+            }
+            _ => {
+                let steps = libm::ceil(window.x(end)).clamp(2.0, 1024.0) as u128;
+                let _ = emit_sampled_polyline_interval(
+                    graph,
+                    style.exterior(false, end == first),
+                    window.min,
+                    end,
+                    steps,
+                    |t| Ok(sample_ghost_base(ghost, t)),
+                    out_segments,
+                    out_points,
+                );
+            }
+        }
+    }
+    if window.max > last && show_extrapolation(vis, ghost.post_extrapolation) {
+        let start = window.min.max(last);
+        match ghost.post_extrapolation {
+            Extrapolation::Hold | Extrapolation::Linear => {
+                bezier_clip::emit_line(
+                    [
+                        graph.point(start, sample_ghost_base(ghost, start)),
+                        graph.point(window.max, sample_ghost_base(ghost, window.max)),
+                    ],
+                    rect,
+                    style.exterior(start == last, false),
+                    out_segments,
+                );
+            }
+            _ => {
+                let steps =
+                    libm::ceil(window.width_px - window.x(start)).clamp(2.0, 1024.0) as u128;
+                let _ = emit_sampled_polyline_interval(
+                    graph,
+                    style.exterior(start == last, false),
+                    start,
+                    window.max,
+                    steps,
+                    |t| Ok(sample_ghost_base(ghost, t)),
+                    out_segments,
+                    out_points,
+                );
+            }
+        }
+    }
+
+    let spans = span_indices(&ghost.times, window.min, window.max);
+    if spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX {
+        let lo = window.min.max(first);
+        let hi = window.max.min(last);
+        if lo < hi {
+            let steps = libm::ceil(window.x(hi) - window.x(lo)).clamp(2.0, 1024.0) as u128;
+            let _ = emit_sampled_polyline_interval(
+                graph,
+                style.trimmed(lo > first, hi < last),
+                lo,
+                hi,
+                steps,
+                |t| Ok(sample_ghost_base(ghost, t)),
+                out_segments,
+                out_points,
+            );
+        }
+        return;
+    }
+
+    for idx in spans {
+        let right = idx + 1;
+        let span = CurveSpan {
+            times: [ghost.times[idx], ghost.times[right]],
+            values: [ghost.values[idx], ghost_incoming(ghost, right)],
+            exact_right: ghost.values[right],
+            tangents: [ghost.tangents[idx], ghost.tangents[right]],
+        };
+        let [left_t, right_t] = span.times.map(TickReal::from_tick);
+        let [v0, v1] = span.values;
+        let mut span_style = style;
+        if span.discontinuous() {
+            span_style.endpoints.end |= End::DISCONTINUITY;
+        }
+        let span_style = span_style.trimmed(left_t < window.min, right_t > window.max);
+        let p0 = graph.point(left_t, v0);
+        let p1 = graph.point(right_t, v1);
+        let exact = graph.point(right_t, span.exact_right);
+        match span.tangents[0].interpolation {
+            Interpolation::Constant => {
+                bezier_clip::emit_step(p0, exact, rect, span_style, out_segments);
+                continue;
+            }
+            Interpolation::Linear => {
+                let at = |time: TickReal| {
+                    let d0 = time.diff_f64(left_t);
+                    let d1 = right_t.diff_f64(time);
+                    let diff = v1 - v0;
+                    let y = if !diff.is_finite() {
+                        axis.value_to_y(v0 * (d1 / span.len()) + v1 * (d0 / span.len()))
+                    } else if d0 <= d1 {
+                        axis.value_to_y_offset(v0, diff * (d0 / span.len()))
+                    } else {
+                        axis.value_to_y_offset(v1, -diff * (d1 / span.len()))
+                    };
+                    [window.x(time), y]
+                };
+                bezier_clip::emit_line(
+                    [at(left_t.max(window.min)), at(right_t.min(window.max))],
+                    rect,
+                    span_style,
+                    out_segments,
+                );
+            }
+            Interpolation::CubicBezier => {
+                bezier_clip::emit_cubic(span.controls(graph), rect, span_style, out_segments);
+            }
+            Interpolation::Easing(spec) => {
+                let start = left_t.max(window.min);
+                let end = right_t.min(window.max);
+                let lo = start.ratio_in_span(span.times[0], span.times[1]);
+                let hi = end.ratio_in_span(span.times[0], span.times[1]);
+                let x0 = window.x(start);
+                let x1 = window.x(end);
+                let mut writer = PolylineWriter::new(out_points, rect, span_style.endpoints);
+                let mut emit = |range: Range<usize>, endpoints: SegmentEndpoints| {
+                    out_segments.push(VisibleCurveSegment::Polyline {
+                        track_id: span_style.track_id,
+                        color_token: span_style.color_token,
+                        point_start: range.start,
+                        point_len: range.len(),
+                        endpoints,
+                        origin: span_style.origin | Origin::SAMPLED,
+                    });
+                };
+                let dv = v1 - v0;
+                if lo < hi {
+                    bezier_clip::easing_polyline(
+                        spec,
+                        [lo, hi],
+                        |u, factor| {
+                            let f = (u - lo) / (hi - lo);
+                            let y = if dv.is_finite() {
+                                axis.value_to_y_offset(v0, dv * factor)
+                            } else {
+                                axis.value_to_y((1.0 - factor) * v0 + factor * v1)
+                            };
+                            [x0 + f * (x1 - x0), y]
+                        },
+                        |a, b| {
+                            if let Some((range, endpoints)) = writer.line(a, b) {
+                                emit(range, endpoints);
+                            }
+                        },
+                    );
+                } else if start < end {
+                    let factor = eval_easing(spec, lo);
+                    let y = if dv.is_finite() {
+                        axis.value_to_y_offset(v0, dv * factor)
+                    } else {
+                        axis.value_to_y((1.0 - factor) * v0 + factor * v1)
+                    };
+                    if let Some((range, endpoints)) = writer.line([x0, y], [x1, y]) {
+                        emit(range, endpoints);
+                    }
+                }
+                if let Some((range, endpoints)) = writer.finish() {
+                    emit(range, endpoints);
+                }
+            }
+        }
+        if window.contains(right_t)
+            && (p1[0].to_bits() != exact[0].to_bits() || p1[1].to_bits() != exact[1].to_bits())
+        {
+            bezier_clip::emit_line(
+                [p1, exact],
+                rect,
+                span_style.jump(End::AUTHORED_KNOT),
+                out_segments,
+            );
         }
     }
 }

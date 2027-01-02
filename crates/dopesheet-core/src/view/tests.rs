@@ -1332,3 +1332,908 @@ fn all_core_budget_types_form_monotonic_meet_semilattices() {
 }
 
 mod wave2a;
+
+mod wave2c {
+    use super::*;
+    use crate::ScalarCurveRef;
+    use crate::curve::{CurveModifier, Extrapolation, QuatInterp, WaveBlend, WaveShape};
+    use crate::interaction::TimelineSession;
+    use crate::model::{
+        ChannelGroup, ClipTimeWarp, DiscreteKind, DiscreteTrack, KeyframeType, PayloadMeta,
+        PayloadMetaKey, QuatTrack, TrackFlags,
+    };
+    use crate::transaction::{EditDelta, EditOp, EditOutcome, apply_delta};
+    use crate::view::{
+        ClipMediaBounds, CurveIsolationMode, CurveVisualFlags, ExtrapolationVisibility,
+        GhostCurveSnapshot, GraphSeriesKind, ProjectionDamage, QuatDiscontinuityKind,
+        QuatGraphMode, RazorPreview, SegmentOriginFlags, TrackFilter,
+        update_view_snapshot_detailed, update_view_snapshot_with_changes,
+    };
+    use core::f64::consts::PI;
+
+    #[test]
+    fn extrapolation_visibility_controls_standard_single_key_and_modified_curves() {
+        let mut doc = TimelineDoc::new(DocId(801));
+
+        // 1) Standard 2-key curve: pre = Hold, post = Cycle.
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(sec(1), 0.0, linear_tangent()))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(sec(2), 1.0, linear_tangent()))
+            .unwrap();
+        curve.pre_extrapolation = Extrapolation::Hold;
+        curve.post_extrapolation = Extrapolation::Cycle;
+        let t_std = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        // 2) Single-key curve: pre = Hold, post = Hold.
+        let mut single = CurveTrack::default();
+        single
+            .insert_key(CurveKey::new(sec(2), 0.5, linear_tangent()))
+            .unwrap();
+        let t_single = doc.add_track(None, TrackKind::Curve(single)).unwrap();
+
+        // 3) Modified curve with pre = Hold, post = Hold.
+        let mut modified = CurveTrack::default();
+        modified
+            .insert_key(CurveKey::new(sec(1), 0.0, linear_tangent()))
+            .unwrap();
+        modified
+            .insert_key(CurveKey::new(sec(2), 1.0, linear_tangent()))
+            .unwrap();
+        modified
+            .add_modifier(CurveModifier::Wave {
+                shape: WaveShape::Sine,
+                blend: WaveBlend::Additive,
+                period_ticks: FLICKS_PER_SECOND as f64,
+                amplitude: 0.25,
+                phase: 0.0,
+                offset: 0.0,
+                range: None,
+            })
+            .unwrap();
+        let t_mod = doc.add_track(None, TrackKind::Curve(modified)).unwrap();
+
+        let mut vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 4) as f64,
+            value_min: -2.0,
+            value_max: 2.0,
+            canvas_px: (800.0, 400.0),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        };
+        let mut snap = TimelineViewSnapshot::default();
+        let overlay = ViewOverlayInput::default();
+
+        // Always: every exterior segment carries EXTRAPOLATED; single-key & modified emit exterior tails.
+        vp.extrapolation_visibility = ExtrapolationVisibility::Always;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        let std_ext_always = snap
+            .curve_segments_for_track(t_std)
+            .iter()
+            .filter(|s| s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+            .count();
+        assert!(
+            std_ext_always >= 2,
+            "Always should project pre and post tails"
+        );
+        assert_ne!(snap.curve_segments_for_track(t_single), []);
+        assert!(
+            snap.curve_segments_for_track(t_single)
+                .iter()
+                .all(|s| s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+        );
+        assert!(
+            snap.curve_segments_for_track(t_mod)
+                .iter()
+                .any(|s| s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+        );
+
+        // NonHoldOnly: drops Hold pre-tail on t_std, keeps Cycle post-tail; drops Hold single-key & Hold modified tails.
+        vp.extrapolation_visibility = ExtrapolationVisibility::NonHoldOnly;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        let std_segs_non_hold = snap.curve_segments_for_track(t_std);
+        let non_hold_ext: alloc::vec::Vec<_> = std_segs_non_hold
+            .iter()
+            .filter(|s| s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+            .collect();
+        assert!(
+            !non_hold_ext.is_empty(),
+            "Cycle post-tail must remain visible"
+        );
+        assert!(
+            non_hold_ext.len() < std_ext_always,
+            "Hold pre-tail must be omitted"
+        );
+        assert_eq!(snap.curve_segments_for_track(t_single), []);
+        assert!(
+            snap.curve_segments_for_track(t_mod)
+                .iter()
+                .all(|s| !s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+        );
+
+        // Hidden: zero extrapolated segments across all three curves.
+        vp.extrapolation_visibility = ExtrapolationVisibility::Hidden;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        assert!(
+            snap.curve_segments
+                .iter()
+                .all(|s| !s.origin().contains(SegmentOriginFlags::EXTRAPOLATED))
+        );
+        assert_eq!(snap.curve_segments_for_track(t_single), []);
+        assert_ne!(snap.graph_keys_for_track(t_single), []);
+        assert_ne!(snap.curve_segments_for_track(t_mod), []);
+    }
+
+    #[test]
+    fn curve_flags_and_dim_unpinned_styles_toggle_zero_alloc_without_storage_rebase() {
+        let mut doc = TimelineDoc::new(DocId(802));
+        let mut make_curve = |v: f64| {
+            let mut c = CurveTrack::default();
+            c.insert_key(CurveKey::new(Tick::ZERO, v, linear_tangent()))
+                .unwrap();
+            c.insert_key(CurveKey::new(sec(2), v + 1.0, linear_tangent()))
+                .unwrap();
+            doc.add_track(None, TrackKind::Curve(c)).unwrap()
+        };
+        let t_pinned = make_curve(0.0);
+        let _t_other = make_curve(1.0);
+        let t_muted = make_curve(2.0);
+        doc.set_track_properties(
+            t_muted,
+            TrackProperties {
+                flags: TrackFlags::MUTE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut session = TimelineSession::new(SessionId(802), Viewport2D::default());
+        session.viewport.mode = ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        };
+        session.viewport.value_min = -1.0;
+        session.viewport.value_max = 4.0;
+        session.pinned_curves.push(t_pinned);
+
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        assert_eq!(snap.curve_flags.len(), 3);
+        assert!(snap.curve_flags(0).contains(CurveVisualFlags::PINNED));
+        assert!(
+            !snap
+                .curve_flags(1)
+                .contains(CurveVisualFlags::ISOLATION_DIMMED)
+        );
+        assert!(snap.curve_flags(2).contains(CurveVisualFlags::MUTED));
+
+        // Warm once with DimUnpinned -> Off, then measure Off <-> DimUnpinned at 0 B!
+        session.curve_isolation = CurveIsolationMode::DimUnpinned;
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        assert!(
+            snap.curve_flags(1)
+                .contains(CurveVisualFlags::ISOLATION_DIMMED)
+        );
+        assert!(
+            !snap
+                .curve_flags(0)
+                .contains(CurveVisualFlags::ISOLATION_DIMMED)
+        );
+
+        let storage_before = snap.layer_revisions.storage;
+        let curves_before = snap.layer_revisions.curves;
+        session.curve_isolation = CurveIsolationMode::Off;
+        let allocs_off = allocation_counter::measure(|| {
+            let update = update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+            assert!(!update.full_rebuild);
+            assert!(update.damage.contains(&ProjectionDamage::Styles));
+            assert!(!update.damage.contains(&ProjectionDamage::StorageRebased));
+        });
+        assert_eq!((allocs_off.count_total, allocs_off.bytes_total), (0, 0));
+        assert_eq!(snap.layer_revisions.storage, storage_before);
+        assert!(snap.layer_revisions.curves > curves_before);
+        assert!(
+            !snap
+                .curve_flags(1)
+                .contains(CurveVisualFlags::ISOLATION_DIMMED)
+        );
+
+        let storage_before_2 = snap.layer_revisions.storage;
+        session.curve_isolation = CurveIsolationMode::DimUnpinned;
+        let allocs_on = allocation_counter::measure(|| {
+            let update = update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+            assert!(!update.full_rebuild);
+            assert!(update.damage.contains(&ProjectionDamage::Styles));
+            assert!(!update.damage.contains(&ProjectionDamage::StorageRebased));
+        });
+        assert_eq!((allocs_on.count_total, allocs_on.bytes_total), (0, 0));
+        assert_eq!(snap.layer_revisions.storage, storage_before_2);
+        assert!(
+            snap.curve_flags(1)
+                .contains(CurveVisualFlags::ISOLATION_DIMMED)
+        );
+
+        // SoloPinned hides unpinned curve tracks completely.
+        session.curve_isolation = CurveIsolationMode::SoloPinned;
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        assert_eq!(snap.curve_count(), 1);
+        assert_eq!(snap.curve_ranges(0).unwrap().track_id, t_pinned);
+    }
+
+    #[test]
+    fn ghost_curve_overlay_normalized_mode_identity_guard_and_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(803));
+        let mut c = CurveTrack::default();
+        let k0 = c
+            .insert_key(CurveKey::new(Tick::ZERO, 0.0, linear_tangent()))
+            .unwrap();
+        let k1 = c
+            .insert_key(CurveKey::new(sec(2), 10.0, linear_tangent()))
+            .unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+
+        let ghost = GhostCurveSnapshot {
+            track_id: track,
+            source_doc_id: doc.doc_id(),
+            source_instance: doc.instance_id(),
+            key_ids: vec![k0, k1],
+            times: vec![Tick::ZERO, sec(2)],
+            values: vec![0.0, 10.0],
+            tangents: vec![linear_tangent(), linear_tangent()],
+            pre_values: vec![],
+            default_value: 0.0,
+            pre_extrapolation: Extrapolation::Hold,
+            post_extrapolation: Extrapolation::Hold,
+            modifiers: vec![],
+        };
+        let foreign_ghost = GhostCurveSnapshot {
+            source_doc_id: DocId(9999),
+            ..ghost.clone()
+        };
+
+        // Edit live track to [0, 20] so ghost's 10.0 sits at vertical midpoint in Normalized mode.
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::UpdateCurveKey {
+                track,
+                id: k1,
+                key: CurveKey::new(sec(2), 20.0, linear_tangent()),
+            }],
+        );
+        apply_delta(&mut doc, &delta).unwrap();
+
+        let mut session = TimelineSession::new(SessionId(803), Viewport2D::default());
+        session.viewport.mode = ViewMode::GraphEditor {
+            y_mode: YAxisMode::Normalized,
+        };
+        session.viewport.time_min = TickReal::ZERO;
+        session.viewport.time_spanned = (FLICKS_PER_SECOND * 2) as f64;
+        session.viewport.canvas_px = (400.0, 228.0);
+        session.viewport.layout.ruler_height_px = 28.0;
+        session
+            .set_ghost_curves(vec![ghost, foreign_ghost])
+            .unwrap();
+        session.ghost_curves_visible = true;
+
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+
+        // Only matching doc+instance ghost is projected; every segment has GHOST_REFERENCE.
+        assert_eq!(snap.ghost_curve_segments.len(), 1);
+        let VisibleCurveSegment::Line { p0, p1, origin, .. } = snap.ghost_curve_segments[0] else {
+            panic!("expected ghost line segment");
+        };
+        assert!(origin.contains(SegmentOriginFlags::GHOST_REFERENCE));
+        // Graph pane is [28.0, 228.0] (height 200): value 0 -> y=228, value 10 (of [0, 20]) -> y=128.
+        assert!((p0[1] - 228.0).abs() < 0.5, "got p0={p0:?}");
+        assert!((p1[1] - 128.0).abs() < 0.5, "got p1={p1:?}");
+
+        // Toggle ghost_curves_visible off and back on: 0 B allocation, static_content & storage untouched!
+        let static_before = snap.layer_revisions.static_content;
+        let storage_before = snap.layer_revisions.storage;
+        let overlay_before = snap.layer_revisions.overlay;
+        session.ghost_curves_visible = false;
+        let allocs_hide = allocation_counter::measure(|| {
+            update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        });
+        assert_eq!((allocs_hide.count_total, allocs_hide.bytes_total), (0, 0));
+        assert_eq!(snap.ghost_curve_segments.len(), 0);
+        assert_eq!(snap.layer_revisions.static_content, static_before);
+        assert_eq!(snap.layer_revisions.storage, storage_before);
+        assert!(snap.layer_revisions.overlay > overlay_before);
+
+        session.ghost_curves_visible = true;
+        let allocs_show = allocation_counter::measure(|| {
+            update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        });
+        assert_eq!((allocs_show.count_total, allocs_show.bytes_total), (0, 0));
+        assert_eq!(snap.ghost_curve_segments.len(), 1);
+        assert_eq!(snap.layer_revisions.static_content, static_before);
+        assert_eq!(snap.layer_revisions.storage, storage_before);
+    }
+
+    #[test]
+    fn color_rgba_gradient_strip_group_and_root_attachment_hdr_and_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(804));
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        let make_ch =
+            |doc: &mut TimelineDoc, parent: Option<TrackId>, v0: f64, v1: f64, step: bool| {
+                let mut c = CurveTrack::default();
+                let t = if step {
+                    step_tangent()
+                } else {
+                    linear_tangent()
+                };
+                let k0 = c.insert_key(CurveKey::new(Tick::ZERO, v0, t)).unwrap();
+                let k1 = c
+                    .insert_key(CurveKey::new(sec(2), v1, linear_tangent()))
+                    .unwrap();
+                let id = doc.add_track(parent, TrackKind::Curve(c)).unwrap();
+                (id, k0, k1)
+            };
+        let (r, _, _) = make_ch(&mut doc, Some(group), 0.0, 1.8, false);
+        let (g, _, _) = make_ch(&mut doc, Some(group), -0.2, 0.5, true);
+        let (b, _, _) = make_ch(&mut doc, Some(group), 0.25, 0.75, false);
+        let (a, _, _) = make_ch(&mut doc, Some(group), 1.0, 1.0, false);
+        let cg = doc
+            .add_channel_group(ChannelGroup::ColorRgba([r, g, b, a]))
+            .unwrap();
+
+        // Also create an unparented root ColorRgba group to verify fallback attachment to r.
+        let (rr, _, _) = make_ch(&mut doc, None, 0.0, 1.0, false);
+        let (rg, _, rg_k1) = make_ch(&mut doc, None, 0.0, 0.0, false);
+        let (rb, _, _) = make_ch(&mut doc, None, 0.0, 0.0, false);
+        let (ra, _, _) = make_ch(&mut doc, None, 1.0, 1.0, false);
+        let cg_root = doc
+            .add_channel_group(ChannelGroup::ColorRgba([rr, rg, rb, ra]))
+            .unwrap();
+
+        let mut session = TimelineSession::new(SessionId(804), Viewport2D::default());
+        session.viewport.time_min = TickReal::ZERO;
+        session.viewport.time_spanned = (FLICKS_PER_SECOND * 4) as f64;
+        session.viewport.canvas_px = (600.0, 400.0);
+
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+
+        // Strip 0 attaches to `group` row (row 0); children have no strips.
+        let grp_strips = snap.row_color_ramp_strips(0);
+        assert_eq!(grp_strips.len(), 1);
+        assert_eq!(grp_strips[0].group_id, cg);
+        assert!(grp_strips[0].stop_len >= 2 && grp_strips[0].stop_len <= 64);
+        assert_eq!(snap.row_color_ramp_strips(1), []);
+
+        let stops_start = grp_strips[0].stop_start as usize;
+        let stops_end = stops_start + grp_strips[0].stop_len as usize;
+        let stops = &snap.color_ramp_stops[stops_start..stops_end];
+        // First stop has g = -0.2 (HDR, clamped to 0); last stop has r = 1.8 (HDR, clamped to 255).
+        assert!(stops.first().unwrap().hdr);
+        assert_eq!(stops.first().unwrap().rgba[1], 0);
+        assert!(stops.last().unwrap().hdr);
+        assert_eq!(stops.last().unwrap().rgba[0], 255);
+
+        // Root ColorRgba attaches to `rr` row (row 5).
+        let rr_row = snap
+            .visible_rows
+            .iter()
+            .position(|row| row.track_id == rr)
+            .unwrap();
+        let root_strips = snap.row_color_ramp_strips(rr_row);
+        assert_eq!(root_strips.len(), 1);
+        assert_eq!(root_strips[0].group_id, cg_root);
+
+        // Editing `rg` (sibling channel of unparented ColorRgba) incrementally refreshes `rr`'s strip!
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::UpdateCurveKey {
+                track: rg,
+                id: rg_k1,
+                key: CurveKey::new(sec(2), 1.0, linear_tangent()),
+            }],
+        );
+        let EditOutcome::Changed(applied) = apply_delta(&mut doc, &delta).unwrap() else {
+            panic!("expected applied delta");
+        };
+        update_view_snapshot_with_changes(
+            &mut doc,
+            &session,
+            &mut snap,
+            [applied.receipt.change_scope()],
+        )
+        .unwrap();
+        let root_strip = snap.row_color_ramp_strips(rr_row)[0];
+        let s0 = root_strip.stop_start as usize;
+        let s1 = s0 + root_strip.stop_len as usize;
+        assert_eq!(snap.color_ramp_stops[s1 - 1].rgba[1], 255);
+
+        // Warmed rebuild allocates 0 B.
+        let overlay = session.overlay_input();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &session.viewport,
+            &overlay,
+            &mut snap,
+        )
+        .unwrap();
+        let allocs = allocation_counter::measure(|| {
+            build_view_snapshot(
+                &mut doc,
+                ReadView::Committed,
+                &session.viewport,
+                &overlay,
+                &mut snap,
+            )
+            .unwrap();
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn discrete_track_state_bands_payload_meta_text_pool_and_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(805));
+
+        let mut bool_track = DiscreteTrack::default();
+        bool_track.set_kind(DiscreteKind::Bool);
+        bool_track.insert_key(sec(-1), PayloadId(0)).unwrap(); // left-entering before window.min
+        bool_track.insert_key(sec(1), PayloadId(1)).unwrap();
+        let t_bool = doc
+            .add_track(None, TrackKind::Discrete(bool_track))
+            .unwrap();
+
+        let mut enum_track = DiscreteTrack::default();
+        enum_track.set_kind(DiscreteKind::Enum);
+        enum_track.insert_key(sec(0), PayloadId(10)).unwrap();
+        enum_track.insert_key(sec(2), PayloadId(20)).unwrap();
+        let t_enum = doc
+            .add_track(None, TrackKind::Discrete(enum_track))
+            .unwrap();
+
+        doc.upsert_payload_meta(
+            PayloadMetaKey::Global(PayloadId(10)),
+            PayloadMeta {
+                label: "GlobalIdle".into(),
+                color_token: 3,
+            },
+        )
+        .unwrap();
+        doc.upsert_payload_meta(
+            PayloadMetaKey::Track(t_enum, PayloadId(10)),
+            PayloadMeta {
+                label: "Walk".into(),
+                color_token: 7,
+            },
+        )
+        .unwrap();
+
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 4) as f64,
+            canvas_px: (800.0, 200.0),
+            ..Viewport2D::default()
+        };
+        let overlay = ViewOverlayInput::default();
+        let mut snap = TimelineViewSnapshot::default();
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+
+        let bool_spans = snap.row_discrete_spans(0);
+        assert_eq!(bool_spans.len(), 2);
+        assert_eq!(bool_spans[0].track_id, t_bool);
+        assert_eq!(bool_spans[0].x0, 0.0);
+        assert_eq!(bool_spans[0].end_tick, Some(sec(1)));
+        assert_eq!(
+            snap.text_pool.slice(bool_spans[0].label_range.unwrap()),
+            Some("False")
+        );
+        assert_eq!(bool_spans[1].end_tick, None);
+        assert_eq!(
+            snap.text_pool.slice(bool_spans[1].label_range.unwrap()),
+            Some("True")
+        );
+
+        let enum_spans = snap.row_discrete_spans(1);
+        assert_eq!(enum_spans.len(), 2);
+        assert_eq!(enum_spans[0].color_token, 7);
+        assert_eq!(
+            snap.text_pool.slice(enum_spans[0].label_range.unwrap()),
+            Some("Walk")
+        );
+        // PayloadId(20) has no metadata -> decimal fallback "20" without heap alloc.
+        assert_eq!(
+            snap.text_pool.slice(enum_spans[1].label_range.unwrap()),
+            Some("20")
+        );
+
+        // Warmed rebuild allocates 0 B.
+        let allocs = allocation_counter::measure(|| {
+            build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+    }
+
+    #[test]
+    fn quat_graph_modes_discontinuity_badges_selection_and_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(806));
+        let mut q = QuatTrack::default();
+        let half_45 = (PI / 4.0) * 0.5;
+        let q0 = [0.0, 0.0, 0.0, 1.0];
+        // 90° around Z in opposite hemisphere (-q) so dot(q0, q1) < 0!
+        let q1_neg = [0.0, 0.0, -libm::sin(PI / 4.0), -libm::cos(PI / 4.0)];
+        // Back to positive hemisphere on CubicHermite segment so dot(q1_neg, q2) < 0!
+        let q2_pos = [0.0, 0.0, libm::sin(half_45), libm::cos(half_45)];
+        let k0 = q.insert_key(Tick::ZERO, q0, QuatInterp::Slerp).unwrap();
+        let k1 = q
+            .insert_hermite_key(sec(1), q1_neg, [0.0; 4], [0.0; 4])
+            .unwrap();
+        let k2 = q.insert_key(sec(2), q2_pos, QuatInterp::Slerp).unwrap();
+        let qt = doc.add_track(None, TrackKind::Quat(q)).unwrap();
+
+        let mut vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 2) as f64,
+            value_min: -1.5,
+            value_max: 1.5,
+            canvas_px: (600.0, 300.0),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            quat_graph_mode: QuatGraphMode::ComponentsXyzw,
+            ..Viewport2D::default()
+        };
+        let selected_keys = [(qt, k0)];
+        let overlay = ViewOverlayInput {
+            selected_keys: &selected_keys,
+            hovered: Some(crate::view::HoverTarget::Key {
+                track_id: qt,
+                key_id: k1,
+            }),
+            ..ViewOverlayInput::default()
+        };
+        let mut snap = TimelineViewSnapshot::default();
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+
+        // 4 component series + 2 discontinuity badges (auto-aligned on Slerp, hermite flip on CubicHermite).
+        assert_eq!(snap.curve_count(), 4);
+        for c in 0..4u8 {
+            let r = snap.curve_ranges(c as usize).unwrap();
+            assert_eq!(r.track_id, qt);
+            assert_eq!(r.series_kind, GraphSeriesKind::QuatComponent(c));
+            assert_eq!(r.unit, UnitTag::Unitless);
+            assert_ne!(snap.curve_segments_for(c as usize), []);
+        }
+        assert_eq!(snap.curve_flags.len(), 4);
+        assert_eq!(snap.quat_discontinuities.len(), 2);
+        assert_eq!(snap.quat_discontinuities[0].key_id, k1);
+        assert_eq!(
+            snap.quat_discontinuities[0].kind,
+            QuatDiscontinuityKind::DoubleCoverAutoAligned
+        );
+        assert_eq!(snap.quat_discontinuities[1].key_id, k2);
+        assert_eq!(
+            snap.quat_discontinuities[1].kind,
+            QuatDiscontinuityKind::DoubleCoverHermiteFlip
+        );
+        assert_eq!(snap.interaction.selected_graph_keys.len(), 4);
+
+        // Warmed ComponentsXyzw rebuild allocates 0 B.
+        let allocs = allocation_counter::measure(|| {
+            build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+
+        // AngularVelocityDeg: 90° over 1s Slerp = 90.0 deg/s!
+        vp.quat_graph_mode = QuatGraphMode::AngularVelocityDeg;
+        vp.value_min = 0.0;
+        vp.value_max = 180.0;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        assert_eq!(snap.curve_count(), 1);
+        assert_eq!(
+            snap.curve_ranges(0).unwrap().series_kind,
+            GraphSeriesKind::QuatAngularVelocity
+        );
+        assert_eq!(snap.curve_ranges(0).unwrap().unit, UnitTag::Degrees);
+        assert!((snap.graph_keys[0].value - 90.0).abs() < 1e-6);
+
+        // AngularVelocityRad: pi/2 rad/s!
+        vp.quat_graph_mode = QuatGraphMode::AngularVelocityRad;
+        vp.value_max = 4.0;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        assert_eq!(snap.curve_ranges(0).unwrap().unit, UnitTag::Radians);
+        assert!((snap.graph_keys[0].value - PI / 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ruler_markers_clip_warp_points_name_match_overlays_and_razor_zero_alloc() {
+        let mut doc = TimelineDoc::new(DocId(807));
+
+        // Ruler-pinned marker track with 3 overlapping markers.
+        let m_track = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        doc.set_track_properties(
+            m_track,
+            TrackProperties {
+                name: "Camera Sections".into(),
+                flags: TrackFlags::RULER_PINNED,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        doc.add_marker(
+            m_track,
+            Marker::new(
+                TickRange::try_new(sec(0), sec(2)).unwrap(),
+                PayloadId(1),
+                "Intro".into(),
+            ),
+        )
+        .unwrap();
+        doc.add_marker(
+            m_track,
+            Marker::new(
+                TickRange::try_new(sec(1), sec(2)).unwrap(),
+                PayloadId(2),
+                "Beat".into(),
+            ),
+        )
+        .unwrap();
+        doc.add_marker(
+            m_track,
+            Marker::new(
+                TickRange::try_new(sec(1), sec(1)).unwrap(),
+                PayloadId(3),
+                "Accent".into(),
+            ),
+        )
+        .unwrap();
+
+        // Hidden ruler-pinned track must be excluded.
+        let m_hidden = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        doc.set_track_properties(
+            m_hidden,
+            TrackProperties {
+                flags: TrackFlags::RULER_PINNED | TrackFlags::HIDDEN,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        doc.add_marker(
+            m_hidden,
+            Marker::new(
+                TickRange::try_new(sec(0), sec(1)).unwrap(),
+                PayloadId(9),
+                "Hidden".into(),
+            ),
+        )
+        .unwrap();
+
+        // Clip track with Curve TimeWarp.
+        let mut warp = CurveTrack::default();
+        warp.insert_key(CurveKey::new(Tick::ZERO, 0.0, linear_tangent()))
+            .unwrap();
+        warp.insert_key(CurveKey::new(
+            sec(1),
+            (FLICKS_PER_SECOND * 2) as f64,
+            linear_tangent(),
+        ))
+        .unwrap();
+        warp.insert_key(CurveKey::new(
+            sec(2),
+            (FLICKS_PER_SECOND * 2) as f64,
+            step_tangent(),
+        ))
+        .unwrap();
+        let warp_track = doc.add_track(None, TrackKind::Curve(warp)).unwrap();
+        let clip_track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let mut clip = Clip::new(
+            TickRange::try_new(sec(1), sec(2)).unwrap(),
+            Tick::ZERO,
+            FrameRate::FPS_24,
+            PayloadId(10),
+        )
+        .unwrap();
+        clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp_track));
+        let clip_id = doc.add_clip(clip_track, clip).unwrap();
+
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 4) as f64,
+            canvas_px: (800.0, 300.0),
+            ..Viewport2D::default()
+        };
+        let filter = TrackFilter {
+            name_query: "sec".into(),
+            ..Default::default()
+        };
+        let mut snap = TimelineViewSnapshot::default();
+        let filtered_overlay = ViewOverlayInput {
+            track_filter: Some(&filter),
+            ..ViewOverlayInput::default()
+        };
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &vp,
+            &filtered_overlay,
+            &mut snap,
+        )
+        .unwrap();
+
+        // name_match highlights "Sec" in "Camera Sections" (bytes 7..10).
+        assert_eq!(snap.visible_rows.len(), 1);
+        assert_eq!(snap.visible_rows[0].name_match, Some((7, 10)));
+
+        // Ruler markers packed into 3 non-overlapping lanes (0, 1, 2) with labels in text_pool.
+        assert_eq!(snap.ruler_markers.len(), 3);
+        let lanes: alloc::vec::Vec<u8> = snap.ruler_markers.iter().map(|m| m.lane).collect();
+        assert_eq!(lanes, vec![0, 1, 2]);
+        assert_eq!(
+            snap.text_pool.slice(snap.ruler_markers[0].label_range),
+            Some("Intro")
+        );
+
+        // Full overlay with clip warp points, context range, zero-slack media bounds, and single-track razor guide.
+        let mut overlay = ViewOverlayInput {
+            show_clip_warp_overlay: true,
+            context_range: Some(TickRange::try_new(sec(1), sec(2)).unwrap()),
+            clip_media_bounds: Some(ClipMediaBounds {
+                track_id: clip_track,
+                clip_id,
+                start: sec(1),
+                end: sec(1),
+            }),
+            razor_preview: Some(RazorPreview {
+                tick: sec(2),
+                all_tracks: false,
+                track_id: Some(clip_track),
+                clip_id: Some(clip_id),
+                allowed: true,
+            }),
+            ..ViewOverlayInput::default()
+        };
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        assert_eq!(snap.clip_warp_points.len(), 3);
+        assert!((snap.clip_warp_points[0].x_px - 200.0).abs() < 0.5);
+        assert!((snap.clip_warp_points[0].y_norm - 0.0).abs() < 1e-4);
+        assert!((snap.clip_warp_points[0].speed_ratio - 2.0).abs() < 1e-4);
+        assert!((snap.clip_warp_points[1].y_norm - 1.0).abs() < 1e-4);
+        assert_eq!(snap.context_range_x_px, Some((200.0, 600.0)));
+        assert_eq!(snap.clip_media_bounds_px, Some((200.0, 200.0)));
+
+        let guide = snap
+            .interaction
+            .razor_guide
+            .expect("single-track razor guide");
+        assert!((guide.x_px - 400.0).abs() < 0.5);
+        assert!(guide.allowed && !guide.all_tracks);
+        let clip_row = snap
+            .visible_rows
+            .iter()
+            .find(|r| r.track_id == clip_track)
+            .unwrap();
+        assert!((guide.y_top - clip_row.row_y_px).abs() < 0.5);
+        assert!((guide.y_bottom - (clip_row.row_y_px + clip_row.height_px)).abs() < 0.5);
+
+        // Moving razor_preview to all_tracks across warmed snapshot allocates 0 B!
+        overlay.razor_preview = Some(RazorPreview {
+            tick: sec(3),
+            all_tracks: true,
+            track_id: None,
+            clip_id: None,
+            allowed: false,
+        });
+        let allocs = allocation_counter::measure(|| {
+            build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snap).unwrap();
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+        let guide2 = snap.interaction.razor_guide.unwrap();
+        assert!(guide2.all_tracks && !guide2.allowed);
+        assert!((guide2.x_px - 600.0).abs() < 0.5);
+        assert!((guide2.y_top - vp.layout.ruler_height_px).abs() < 0.5);
+        assert!((guide2.y_bottom - vp.canvas_px.1).abs() < 0.5);
+
+        // Context range update through TimelineSession updates only overlay at 0 B!
+        let mut session = TimelineSession::new(SessionId(807), vp);
+        session.set_context_range(Some(TickRange::try_new(sec(1), sec(2)).unwrap()));
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        let static_before = snap.layer_revisions.static_content;
+        let storage_before = snap.layer_revisions.storage;
+        session.set_context_range(Some(TickRange::try_new(sec(2), sec(1)).unwrap()));
+        let allocs_ctx = allocation_counter::measure(|| {
+            let update = update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+            assert!(update.layers.overlay);
+            assert!(!update.layers.geometry);
+        });
+        assert_eq!((allocs_ctx.count_total, allocs_ctx.bytes_total), (0, 0));
+        assert_eq!(snap.layer_revisions.static_content, static_before);
+        assert_eq!(snap.layer_revisions.storage, storage_before);
+        assert_eq!(snap.context_range_x_px, Some((400.0, 600.0)));
+    }
+
+    #[test]
+    fn key_metadata_only_change_scope_patches_in_place_without_retessellation_or_alloc() {
+        let mut doc = TimelineDoc::new(DocId(808));
+        let mut c = CurveTrack::default();
+        let k0 = c
+            .insert_key(CurveKey::new(
+                Tick::ZERO,
+                0.0,
+                cubic_tangent(0.0, 0.0, 1e8, 0.5),
+            ))
+            .unwrap();
+        let _k1 = c
+            .insert_key(CurveKey::new(
+                sec(2),
+                1.0,
+                cubic_tangent(-1e8, -0.5, 0.0, 0.0),
+            ))
+            .unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+
+        let mut session = TimelineSession::new(SessionId(808), Viewport2D::default());
+        session.viewport.mode = ViewMode::Split {
+            split_ratio: 0.5,
+            y_mode: YAxisMode::Raw,
+        };
+        session.viewport.time_min = TickReal::ZERO;
+        session.viewport.time_spanned = (FLICKS_PER_SECOND * 2) as f64;
+
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snap).unwrap();
+        assert_eq!(snap.dopesheet_keys[0].key_type(), KeyframeType::Keyframe);
+        assert_eq!(snap.graph_keys[0].key_type, KeyframeType::Keyframe);
+
+        // Warm ChangeScope path once with Breakdown, then measure Extreme at 0 B!
+        let apply_meta = |doc: &mut TimelineDoc, kind: KeyframeType| {
+            let delta = EditDelta::new(
+                doc,
+                vec![EditOp::SetKeyTypes {
+                    track,
+                    entries: vec![(k0, kind)],
+                }],
+            );
+            let EditOutcome::Changed(applied) = apply_delta(doc, &delta).unwrap() else {
+                panic!("expected applied metadata delta");
+            };
+            applied
+        };
+        let a1 = apply_meta(&mut doc, KeyframeType::Breakdown);
+        update_view_snapshot_with_changes(
+            &mut doc,
+            &session,
+            &mut snap,
+            [a1.receipt.change_scope()],
+        )
+        .unwrap();
+        assert_eq!(snap.dopesheet_keys[0].key_type(), KeyframeType::Breakdown);
+        assert_eq!(snap.graph_keys[0].key_type, KeyframeType::Breakdown);
+
+        let a2 = apply_meta(&mut doc, KeyframeType::Extreme);
+        let storage_before = snap.layer_revisions.storage;
+        let segs_before = snap.curve_segments.len();
+        let allocs = allocation_counter::measure(|| {
+            let update = update_view_snapshot_with_changes(
+                &mut doc,
+                &session,
+                &mut snap,
+                [a2.receipt.change_scope()],
+            )
+            .unwrap();
+            assert!(!update.full_rebuild);
+            assert!(!update.damage.contains(&ProjectionDamage::StorageRebased));
+        });
+        assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+        assert_eq!(snap.layer_revisions.storage, storage_before);
+        assert_eq!(snap.curve_segments.len(), segs_before);
+        assert_eq!(snap.dopesheet_keys[0].key_type(), KeyframeType::Extreme);
+        assert_eq!(snap.graph_keys[0].key_type, KeyframeType::Extreme);
+    }
+}

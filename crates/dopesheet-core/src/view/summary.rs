@@ -1,22 +1,25 @@
 use alloc::vec::Vec;
 use core::ops::{ControlFlow, Range};
 
-use crate::curve::{Interpolation, QuatInterp};
+use crate::curve::{Interpolation, QuatInterp, monotone_span_handles};
 use crate::error::{CoreError, Result};
+use crate::eval::EvalCursor;
+use crate::eval::curve_eval::resolved_sampler;
 use crate::eval::events::visit_clip_media_spans;
 use crate::id::{ClipId, KeyId, TrackId};
 use crate::model::{
-    Clip, ClipTimeWarp, ClipTrack, CurveTrack, DiscreteTrack, QuatTrack, TimelineDoc, TrackFlags,
-    TrackKind,
-    preview::{PreviewKey, ResolvedCurveTrack},
+    ChannelGroup, Clip, ClipTimeWarp, ClipTrack, CurveSamples, CurveTrack, DiscreteKind,
+    DiscreteTrack, QuatTrack, TimelineDoc, TrackFlags, TrackKind,
+    preview::{PreviewKey, ReadView, ResolvedCurveTrack},
 };
 use crate::time::{Tick, TickRange, TickReal};
 
 use super::snapshot::{ProjectionInput, TimeWindow, finite_pixel};
 use super::{
     DensitySpan, RowAxis, SummaryKeyMarker, TimelineViewSnapshot, Viewport2D, VisibleClip,
-    VisibleClipFade, VisibleClipMediaSegment, VisibleCrossfade, VisibleHoldSpan, VisibleKeyMarker,
-    VisibleMarker, VisibleTrackKind, VisibleTrackRow,
+    VisibleClipFade, VisibleClipMediaSegment, VisibleClipWarpPoint, VisibleColorRampStrip,
+    VisibleColorStop, VisibleCrossfade, VisibleDiscreteSpan, VisibleHoldSpan, VisibleKeyMarker,
+    VisibleMarker, VisibleRulerMarker, VisibleTrackKind, VisibleTrackRow,
 };
 
 const MIN_KEY_GAP_PX: f64 = 3.0;
@@ -24,6 +27,8 @@ const CLUSTER_MERGE_PX: f64 = 4.0;
 const MAX_ISOLATED_SAME_TICK_KEYS: usize = 4;
 const MIN_FADE_HANDLE_CLIP_WIDTH_PX: f64 = 24.0;
 const MAX_CLIP_MEDIA_SEGMENTS: usize = 64;
+const MAX_COLOR_RAMP_STOPS: usize = 64;
+const MAX_CLIP_WARP_POINTS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RowMetrics {
@@ -140,6 +145,9 @@ pub(super) fn project_rows(
                 };
                 let curve_pinned = overlay.pinned_curves.contains(&track_id);
                 let ruler_pinned = flags.contains(TrackFlags::RULER_PINNED);
+                let name_match = overlay
+                    .track_filter
+                    .and_then(|f| f.name_match_range(&properties.name));
                 out.push(VisibleTrackRow {
                     track_id,
                     track_rev: entry.revision(),
@@ -159,7 +167,7 @@ pub(super) fn project_rows(
                     has_modifiers,
                     curve_pinned,
                     ruler_pinned,
-                    name_match: None,
+                    name_match,
                     channel_role,
                     unit: properties.unit,
                     color_token: track_id.index(),
@@ -198,11 +206,12 @@ pub(super) fn project(
     input: ProjectionInput<'_>,
     snapshot: &mut TimelineViewSnapshot,
     partial: bool,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let tree = doc.track_tree();
     let mut offsets = [0; 12];
     let mut media_changed = false;
     let mut color_stops_changed = false;
+    let mut discrete_changed = !partial;
     let mut storage_rebased = !partial;
     if partial {
         snapshot.row_offsets.clear();
@@ -243,7 +252,10 @@ pub(super) fn project(
             .get(row.track_id)
             .ok_or(CoreError::InvalidHandle("track"))?;
         match entry.kind() {
-            TrackKind::Group => project_group(doc, input, row, snapshot)?,
+            TrackKind::Group => {
+                project_group(doc, input, row, snapshot)?;
+                project_row_color_ramps(doc, input, row, snapshot)?;
+            }
             TrackKind::Clip(_) => project_clips(
                 doc,
                 input,
@@ -324,6 +336,11 @@ pub(super) fn project(
                     &mut snapshot.hold_spans,
                     &mut snapshot.scratch_buckets,
                 )?;
+                match kind {
+                    TrackKind::Curve(_) => project_row_color_ramps(doc, input, row, snapshot)?,
+                    TrackKind::Discrete(_) => project_discrete_spans(doc, input, row, snapshot)?,
+                    _ => {}
+                }
             }
         }
         let after = sizes(snapshot);
@@ -372,6 +389,7 @@ pub(super) fn project(
             );
             media_changed |= added[3] != 0 || old[3] != 0;
             color_stops_changed |= added[9] != 0 || old[9] != 0 || added[10] != 0 || old[10] != 0;
+            discrete_changed |= added[11] != 0 || old[11] != 0;
             snapshot.row_sizes[index] = added;
         } else {
             snapshot.row_sizes.push(added);
@@ -394,7 +412,7 @@ pub(super) fn project(
             start = start.saturating_add(strip.stop_len);
         }
     }
-    Ok(storage_rebased)
+    Ok((storage_rebased, discrete_changed))
 }
 
 pub(super) fn select(
@@ -1363,6 +1381,20 @@ fn project_clip(
         media_segment_len: segments.len() - media_segment_start,
         media_segments_truncated,
     });
+    if input.overlay.show_clip_warp_overlay
+        && let ClipTimeWarp::Curve(reference) = clip.time_warp
+    {
+        project_clip_warp_points(
+            doc,
+            input,
+            row,
+            clip,
+            reference.track_id(),
+            min,
+            max,
+            &mut snapshot.clip_warp_points,
+        )?;
+    }
     Ok(true)
 }
 
@@ -1417,4 +1449,537 @@ fn project_clip_fade(
             && handle_in_clip
             && window.contains(handle_real),
     })
+}
+
+fn color_group_common_parent(doc: &TimelineDoc, channels: [TrackId; 4]) -> Option<TrackId> {
+    let parent = doc.track(channels[0])?.parent()?;
+    if !matches!(doc.track(parent)?.kind(), TrackKind::Group) {
+        return None;
+    }
+    channels[1..]
+        .iter()
+        .all(|&ch| doc.track(ch).and_then(crate::model::TrackEntry::parent) == Some(parent))
+        .then_some(parent)
+}
+
+fn color_group_owner(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    channels: [TrackId; 4],
+) -> Option<TrackId> {
+    if let Some(parent) = color_group_common_parent(doc, channels)
+        && input.rows.expanded.row_of_track(parent).is_some()
+    {
+        return Some(parent);
+    }
+    channels
+        .into_iter()
+        .find(|&ch| input.rows.expanded.row_of_track(ch).is_some())
+}
+
+fn project_row_color_ramps(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let window = input.window;
+    for (group_id, group) in doc.channel_groups() {
+        let ChannelGroup::ColorRgba(channels) = *group else {
+            continue;
+        };
+        if color_group_owner(doc, input, channels) != Some(row.track_id) {
+            continue;
+        }
+        if !channels.iter().all(|&ch| {
+            doc.track(ch)
+                .is_some_and(|e| matches!(e.kind(), TrackKind::Curve(_)))
+        }) {
+            continue;
+        }
+        snapshot.scratch_color_times.clear();
+        snapshot.scratch_color_times.push(window.min);
+        snapshot.scratch_color_times.push(window.max);
+        for &ch in &channels {
+            let resolved = doc.resolve_curve_track(ch, input.read_view)?;
+            let samples = resolved.samples();
+            let times = samples.times();
+            let values = samples.values();
+            let tangents = samples.tangents();
+            let visible = window.key_indices(times);
+            if visible.len() > MAX_COLOR_RAMP_STOPS {
+                let n = visible.len();
+                for step in 0..MAX_COLOR_RAMP_STOPS {
+                    let offset = if step + 1 == MAX_COLOR_RAMP_STOPS {
+                        n - 1
+                    } else {
+                        step * (n - 1) / (MAX_COLOR_RAMP_STOPS - 1)
+                    };
+                    let idx = visible.start + offset;
+                    snapshot
+                        .scratch_color_times
+                        .push(TickReal::from_tick(times[idx]));
+                }
+            } else {
+                for idx in visible {
+                    let t_real = TickReal::from_tick(times[idx]);
+                    snapshot.scratch_color_times.push(t_real);
+                    let has_step = (idx > 0
+                        && tangents[idx - 1].interpolation == Interpolation::Constant)
+                        || samples
+                            .right_in_value(idx)
+                            .is_some_and(|pv| pv.to_bits() != values[idx].to_bits());
+                    if has_step && t_real > window.min {
+                        snapshot.scratch_color_times.push(TickReal(t_real.0 - 1));
+                    }
+                }
+            }
+        }
+        snapshot.scratch_color_times.sort_unstable();
+        snapshot.scratch_color_times.dedup();
+        if snapshot.scratch_color_times.len() > MAX_COLOR_RAMP_STOPS {
+            let len = snapshot.scratch_color_times.len();
+            for i in 0..MAX_COLOR_RAMP_STOPS {
+                let src = if i + 1 == MAX_COLOR_RAMP_STOPS {
+                    len - 1
+                } else {
+                    i * (len - 1) / (MAX_COLOR_RAMP_STOPS - 1)
+                };
+                snapshot.scratch_color_times[i] = snapshot.scratch_color_times[src];
+            }
+            snapshot.scratch_color_times.truncate(MAX_COLOR_RAMP_STOPS);
+        } else if snapshot.scratch_color_times.len() < 32 && window.max > window.min {
+            let tmp = &mut snapshot.scratch_color_times_tmp;
+            tmp.clear();
+            let target_step = (window.max.0.abs_diff(window.min.0) / 31).max(1);
+            let stops = &snapshot.scratch_color_times;
+            for (idx, pair) in stops.windows(2).enumerate() {
+                let a = pair[0];
+                let b = pair[1];
+                tmp.push(a);
+                let gap = b.0.abs_diff(a.0);
+                let remaining_after = stops.len() - 1 - idx;
+                let max_extra = MAX_COLOR_RAMP_STOPS.saturating_sub(tmp.len() + remaining_after);
+                if gap > 1 && max_extra > 0 {
+                    let divs = gap.div_ceil(target_step).min(max_extra as u128 + 1);
+                    if divs > 1 {
+                        let whole = gap / divs;
+                        let rem = gap % divs;
+                        for k in 1..divs {
+                            let off = whole * k + rem * k / divs;
+                            tmp.push(TickReal(a.0.wrapping_add(off as i128)));
+                        }
+                    }
+                }
+            }
+            if let Some(&last) = stops.last() {
+                tmp.push(last);
+            }
+            tmp.sort_unstable();
+            tmp.dedup();
+            if tmp.len() > MAX_COLOR_RAMP_STOPS {
+                tmp.truncate(MAX_COLOR_RAMP_STOPS);
+                if let Some(last) = tmp.last_mut() {
+                    *last = window.max;
+                }
+            }
+            core::mem::swap(&mut snapshot.scratch_color_times, tmp);
+        }
+
+        let samplers = [
+            resolved_sampler(doc, channels[0], input.read_view)?,
+            resolved_sampler(doc, channels[1], input.read_view)?,
+            resolved_sampler(doc, channels[2], input.read_view)?,
+            resolved_sampler(doc, channels[3], input.read_view)?,
+        ];
+        let mut cursors = [
+            EvalCursor::new(),
+            EvalCursor::new(),
+            EvalCursor::new(),
+            EvalCursor::new(),
+        ];
+        let stop_start = u32::try_from(snapshot.color_ramp_stops.len()).unwrap_or(u32::MAX);
+        let stop_count = snapshot.scratch_color_times.len();
+        for (idx, &t) in snapshot.scratch_color_times.iter().enumerate() {
+            let u_frac = if idx == 0 {
+                0.0
+            } else if idx + 1 == stop_count {
+                1.0
+            } else {
+                (window.x(t) / window.width_px).clamp(0.0, 1.0) as f32
+            };
+            let vals = [
+                samplers[0].sample(t, Some(&mut cursors[0])),
+                samplers[1].sample(t, Some(&mut cursors[1])),
+                samplers[2].sample(t, Some(&mut cursors[2])),
+                samplers[3].sample(t, Some(&mut cursors[3])),
+            ];
+            let hdr = vals
+                .iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v));
+            let rgba = vals.map(|v| {
+                if v.is_finite() {
+                    libm::round(v.clamp(0.0, 1.0) * 255.0) as u8
+                } else {
+                    0
+                }
+            });
+            snapshot
+                .color_ramp_stops
+                .push(VisibleColorStop { u_frac, rgba, hdr });
+        }
+        let stop_len = u32::try_from(snapshot.color_ramp_stops.len())
+            .unwrap_or(u32::MAX)
+            .saturating_sub(stop_start);
+        snapshot.color_ramp_strips.push(VisibleColorRampStrip {
+            group_id,
+            row_index: row.row_index,
+            row_y_px: row.row_y_px,
+            height_px: row.height_px,
+            x0: 0.0,
+            x1: window.width_px as f32,
+            stop_start,
+            stop_len,
+        });
+    }
+    Ok(())
+}
+
+fn project_discrete_spans(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    let track = doc.resolve_discrete_track(row.track_id, input.read_view)?;
+    let times = track.times();
+    if times.is_empty() {
+        return Ok(());
+    }
+    let payloads = track.payloads();
+    let ids = track.dense_to_key();
+    let kind = track.kind();
+    let window = input.window;
+    let visible = window.key_indices(times);
+
+    let mut emit_span = |idx: usize, end_tick: Option<Tick>| {
+        let start_tick = times[idx];
+        let vis_start = TickReal::from_tick(start_tick).max(window.min);
+        let vis_end = end_tick.map_or(window.max, |t| TickReal::from_tick(t).min(window.max));
+        if vis_start >= vis_end {
+            return;
+        }
+        let payload = payloads[idx];
+        let color_token = doc.resolve_payload_meta(row.track_id, payload).map_or_else(
+            || u32::from(kind == DiscreteKind::Bool && payload.0 != 0),
+            |m| m.color_token,
+        );
+        snapshot.discrete_spans.push(VisibleDiscreteSpan {
+            track_id: row.track_id,
+            key_id: ids[idx],
+            row_index: row.row_index,
+            row_y_px: row.row_y_px,
+            height_px: row.height_px,
+            start_tick,
+            end_tick,
+            x0: window.visible_x(vis_start),
+            x1: window.visible_x(vis_end),
+            payload,
+            color_token,
+            kind,
+            label_range: None,
+        });
+    };
+
+    if visible.len() as f64 <= window.width_px * 2.0 {
+        let start_idx = if visible.start > 0 {
+            visible.start - 1
+        } else {
+            visible.start
+        };
+        for idx in start_idx..visible.end {
+            emit_span(idx, times.get(idx + 1).copied());
+        }
+    } else {
+        if visible.start > 0 {
+            emit_span(visible.start - 1, Some(times[visible.start]));
+        }
+        snapshot.scratch_buckets.clear();
+        collect_time_buckets(
+            window,
+            times,
+            visible.clone(),
+            &mut snapshot.scratch_buckets,
+        );
+        let bucket_count = snapshot.scratch_buckets.len();
+        for bi in 0..bucket_count {
+            let b = snapshot.scratch_buckets[bi];
+            let idx = b.end_index - 1;
+            let end_tick = snapshot
+                .scratch_buckets
+                .get(bi + 1)
+                .map(|nb| nb.first)
+                .or_else(|| times.get(visible.end).copied());
+            emit_span(idx, end_tick);
+        }
+    }
+    Ok(())
+}
+
+fn local_curve_speed(samples: CurveSamples<'_>, index: usize) -> f32 {
+    let times = samples.times();
+    let values = samples.values();
+    let tangents = samples.tangents();
+    let slope = if index + 1 < times.len() {
+        let dt = times[index + 1].diff_i128(times[index]) as f64;
+        if dt <= 0.0 {
+            0.0
+        } else {
+            match tangents[index].interpolation {
+                Interpolation::Constant => 0.0,
+                Interpolation::CubicBezier => {
+                    let ((out_t, out_v), _) =
+                        monotone_span_handles(dt, &tangents[index], &tangents[index + 1]);
+                    if out_t.abs() > 1e-12 {
+                        out_v / out_t
+                    } else {
+                        let v_next = samples
+                            .right_in_value(index + 1)
+                            .unwrap_or(values[index + 1]);
+                        (v_next - values[index]) / dt
+                    }
+                }
+                Interpolation::Linear | Interpolation::Easing(_) => {
+                    let v_next = samples
+                        .right_in_value(index + 1)
+                        .unwrap_or(values[index + 1]);
+                    (v_next - values[index]) / dt
+                }
+            }
+        }
+    } else if index > 0 {
+        let prev = index - 1;
+        let dt = times[index].diff_i128(times[prev]) as f64;
+        if dt <= 0.0 {
+            0.0
+        } else {
+            match tangents[prev].interpolation {
+                Interpolation::Constant => 0.0,
+                Interpolation::CubicBezier => {
+                    let (_, (in_t, in_v)) =
+                        monotone_span_handles(dt, &tangents[prev], &tangents[index]);
+                    if in_t.abs() > 1e-12 {
+                        in_v / in_t
+                    } else {
+                        let v_in = samples.right_in_value(index).unwrap_or(values[index]);
+                        (v_in - values[prev]) / dt
+                    }
+                }
+                Interpolation::Linear | Interpolation::Easing(_) => {
+                    let v_in = samples.right_in_value(index).unwrap_or(values[index]);
+                    (v_in - values[prev]) / dt
+                }
+            }
+        }
+    } else {
+        0.0
+    };
+    if slope.is_finite() { slope as f32 } else { 0.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_clip_warp_points(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    row: VisibleTrackRow,
+    clip: &Clip,
+    warp_track_id: TrackId,
+    vis_min: TickReal,
+    vis_max: TickReal,
+    out: &mut Vec<VisibleClipWarpPoint>,
+) -> Result<()> {
+    let resolved = doc.resolve_curve_track(warp_track_id, input.read_view)?;
+    let samples = resolved.samples();
+    let times = samples.times();
+    let values = samples.values();
+    if times.is_empty() {
+        return Ok(());
+    }
+    let phase = i128::from(clip.warp_phase_offset.0);
+    let clip_end_curve = phase + i128::from(clip.duration.0);
+    let first_in_clip = times.partition_point(|&t| i128::from(t.0) < phase);
+    let end_in_clip = times.partition_point(|&t| i128::from(t.0) <= clip_end_curve);
+    if first_in_clip >= end_in_clip {
+        return Ok(());
+    }
+    let (mut val_min, mut val_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in &values[first_in_clip..end_in_clip] {
+        val_min = val_min.min(v);
+        val_max = val_max.max(v);
+    }
+    let span_v = val_max - val_min;
+    let key_id_at = |i: usize| match resolved {
+        ResolvedCurveTrack::Committed(c) => c.dense_to_key()[i],
+        ResolvedCurveTrack::Preview(p) => p.projected().dense_to_key()[i],
+    };
+    let count = end_in_clip - first_in_clip;
+    let stride = (count / MAX_CLIP_WARP_POINTS).max(1);
+    let mut i = first_in_clip;
+    while i < end_in_clip {
+        let u_ticks = i128::from(times[i].0) - phase;
+        let tl_i128 = i128::from(clip.start.0) + u_ticks;
+        if let Ok(tl_tick) = i64::try_from(tl_i128) {
+            let tl_real = TickReal::from_tick(Tick(tl_tick));
+            if tl_real >= vis_min && tl_real <= vis_max {
+                let y_norm = if span_v > 0.0 && span_v.is_finite() {
+                    ((values[i] - val_min) / span_v).clamp(0.0, 1.0) as f32
+                } else {
+                    0.5
+                };
+                out.push(VisibleClipWarpPoint {
+                    track_id: row.track_id,
+                    clip_id: clip.id,
+                    warp_track_id,
+                    key_id: key_id_at(i),
+                    x_px: input.window.visible_x(tl_real),
+                    y_norm,
+                    speed_ratio: local_curve_speed(samples, i),
+                });
+            }
+        }
+        i += stride;
+    }
+    Ok(())
+}
+
+pub(super) fn project_ruler_markers(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    snapshot: &mut TimelineViewSnapshot,
+) -> Result<()> {
+    snapshot.ruler_markers.clear();
+    let window = input.window;
+    let reflow = input.overlay.live_reflow_markers;
+    for node in input.rows.topology.nodes() {
+        if node.effective_hidden {
+            continue;
+        }
+        let Some(entry) = doc.track(node.track) else {
+            continue;
+        };
+        if !matches!(entry.kind(), TrackKind::Marker(_))
+            || !entry.properties().flags.contains(TrackFlags::RULER_PINNED)
+        {
+            continue;
+        }
+        let track = doc.resolve_marker_track(node.track, input.read_view)?;
+        if reflow.is_empty() {
+            let min_tick = window.min.floor_tick();
+            let first = track.max_end().partition_point(|&end| end < min_tick);
+            for &id in &track.markers()[first..] {
+                let Some(marker) = doc.resolve_marker(id, input.read_view) else {
+                    continue;
+                };
+                if TickReal::from_tick(marker.range.start()) > window.max {
+                    break;
+                }
+                let Some((x0, x1)) = window.range_x(marker.range) else {
+                    continue;
+                };
+                snapshot.ruler_markers.push(VisibleRulerMarker {
+                    track_id: node.track,
+                    marker_id: marker.id,
+                    range: marker.range,
+                    x0,
+                    x1,
+                    lane: 0,
+                    color_token: marker.color_token,
+                    label_range: (0, 0),
+                });
+            }
+        } else {
+            for &id in track.markers() {
+                let Some(marker) = doc.resolve_marker(id, input.read_view) else {
+                    continue;
+                };
+                let range = reflow
+                    .iter()
+                    .find_map(|&(mid, r)| (mid == id).then_some(r))
+                    .unwrap_or(marker.range);
+                let Some((x0, x1)) = window.range_x(range) else {
+                    continue;
+                };
+                snapshot.ruler_markers.push(VisibleRulerMarker {
+                    track_id: node.track,
+                    marker_id: marker.id,
+                    range,
+                    x0,
+                    x1,
+                    lane: 0,
+                    color_token: marker.color_token,
+                    label_range: (0, 0),
+                });
+            }
+        }
+    }
+    snapshot.ruler_markers.sort_unstable_by(|a, b| {
+        a.range
+            .start()
+            .cmp(&b.range.start())
+            .then_with(|| a.range.end().cmp(&b.range.end()))
+            .then_with(|| a.track_id.cmp(&b.track_id))
+            .then_with(|| a.marker_id.cmp(&b.marker_id))
+    });
+    let mut lane_ends = [f32::NEG_INFINITY; 4];
+    for marker in &mut snapshot.ruler_markers {
+        let mut chosen = None;
+        for (l, &end_x) in lane_ends.iter().enumerate() {
+            if end_x <= marker.x0 {
+                chosen = Some(l);
+                break;
+            }
+        }
+        let lane = chosen.unwrap_or_else(|| {
+            let mut best = 0;
+            for l in 1..4 {
+                if lane_ends[l] < lane_ends[best] {
+                    best = l;
+                }
+            }
+            best
+        });
+        marker.lane = lane as u8;
+        lane_ends[lane] = marker.x1.max(marker.x0 + 1.0);
+    }
+    Ok(())
+}
+
+pub(super) fn rebuild_inline_labels(
+    doc: &TimelineDoc,
+    read_view: ReadView,
+    snapshot: &mut TimelineViewSnapshot,
+) {
+    snapshot.text_pool.clear();
+    for span in &mut snapshot.discrete_spans {
+        let meta_label = doc
+            .resolve_payload_meta(span.track_id, span.payload)
+            .map(|m| m.label.as_str())
+            .filter(|s| !s.is_empty());
+        let range = if let Some(label) = meta_label {
+            snapshot.text_pool.push_str(label)
+        } else if span.kind == DiscreteKind::Bool {
+            snapshot
+                .text_pool
+                .push_str(if span.payload.0 == 0 { "False" } else { "True" })
+        } else {
+            snapshot.text_pool.push_u64(span.payload.0)
+        };
+        span.label_range = Some(range);
+    }
+    for rm in &mut snapshot.ruler_markers {
+        let label = doc
+            .resolve_marker(rm.marker_id, read_view)
+            .map_or("", |m| m.label.as_str());
+        rm.label_range = snapshot.text_pool.push_str(label);
+    }
 }

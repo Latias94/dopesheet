@@ -1330,9 +1330,12 @@ pub struct TimelineViewSnapshot {
     filter_matches: Vec<TrackId>,
     pub(super) damage: Vec<ProjectionDamage>,
     pub(super) dirty_tracks: Vec<TrackId>,
+    pub(super) metadata_tracks: Vec<TrackId>,
     preview_tracks: Vec<TrackId>,
     reflow_tracks: Vec<TrackId>,
     last_structure: Vec<LayoutStructureEntry>,
+    /// Retained UTF-8 inline text pool storing discrete span & ruler-pinned marker labels.
+    pub text_pool: super::SnapshotTextPool,
     pub ruler_ticks: Vec<RulerTick>,
     pub visible_rows: Vec<VisibleTrackRow>,
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
@@ -1384,6 +1387,8 @@ pub struct TimelineViewSnapshot {
     pub(super) scratch_ticks: Vec<SummaryTick>,
     pub(super) scratch_buckets: Vec<DensityBucket>,
     pub(super) scratch_curve_ranges: Vec<CurveRange>,
+    pub(super) scratch_color_times: Vec<TickReal>,
+    pub(super) scratch_color_times_tmp: Vec<TickReal>,
     scratch_selected_keys: Vec<(TrackId, KeyId)>,
 }
 
@@ -1603,10 +1608,12 @@ impl TimelineViewSnapshot {
         self.filter_matches.clear();
         self.damage.clear();
         self.dirty_tracks.clear();
+        self.metadata_tracks.clear();
         self.preview_tracks.clear();
         self.reflow_tracks.clear();
         self.last_structure.clear();
         self.channel_roles.clear();
+        self.text_pool.clear();
         self.ruler_ticks.clear();
         self.visible_rows.clear();
         self.dopesheet_keys.clear();
@@ -1657,6 +1664,8 @@ impl TimelineViewSnapshot {
         self.scratch_ticks.clear();
         self.scratch_buckets.clear();
         self.scratch_curve_ranges.clear();
+        self.scratch_color_times.clear();
+        self.scratch_color_times_tmp.clear();
         self.scratch_selected_keys.clear();
     }
 }
@@ -1776,6 +1785,25 @@ impl TimelineViewSnapshot {
             doc.warp_dependents(track)
                 .filter_map(|id| doc.clip_owner(id)),
         );
+        for (_, group) in doc.channel_groups_for_track(track) {
+            if let crate::model::ChannelGroup::ColorRgba(channels) = *group {
+                let common_parent = doc
+                    .track(channels[0])
+                    .and_then(crate::model::TrackEntry::parent)
+                    .filter(|&p| {
+                        doc.track(p)
+                            .is_some_and(|e| matches!(e.kind(), crate::model::TrackKind::Group))
+                            && channels[1..].iter().all(|&ch| {
+                                doc.track(ch).and_then(crate::model::TrackEntry::parent) == Some(p)
+                            })
+                    });
+                if let Some(parent) = common_parent {
+                    self.dirty_tracks.push(parent);
+                } else {
+                    self.dirty_tracks.extend(channels);
+                }
+            }
+        }
     }
 
     fn capture_reflow(&mut self, doc: &TimelineDoc, session: &TimelineSession) {
@@ -1838,6 +1866,7 @@ fn update<'c>(
     let token = session.runtime_token();
     out.damage.clear();
     out.dirty_tracks.clear();
+    out.metadata_tracks.clear();
     let previous = out
         .identity
         .zip(out.view_stamp)
@@ -1897,6 +1926,8 @@ fn update<'c>(
                 || out.interaction.hover_time.is_some()
                 || state.razor_preview.is_some()
                 || out.interaction.razor_guide.is_some()))
+            || (sheet_scroll
+                && (state.razor_preview.is_some() || out.interaction.razor_guide.is_some()))
             || old.hover_time != state.hover_time
             || old.razor_preview != state.razor_preview
             || old.cursor != state.cursor;
@@ -1965,24 +1996,25 @@ fn update<'c>(
                     || (session.track_filter.animated_only
                         || session.track_filter.selected_only
                         || session.track_filter.has_modifiers_only)
-                        && mask != Mask::NAME;
+                        && mask != Mask::NAME
+                        && mask != Mask::KEY_METADATA;
                 flags.curves |= mask.contains(Mask::UNIT);
-                if mask.intersects(
-                    Mask::KEY_TIME
-                        | Mask::KEY_VALUE
-                        | Mask::KEY_METADATA
-                        | Mask::TANGENT
-                        | Mask::INTERPOLATION
-                        | Mask::MODIFIERS
-                        | Mask::CLIP_PLACEMENT
-                        | Mask::MEDIA_MAPPING
-                        | Mask::TRANSITION
-                        | Mask::MARKER
-                        | Mask::LINK_MEMBERSHIP
-                        | Mask::CHANNEL_GROUP
-                        | Mask::BINDING,
-                ) {
+                let geom_mask = Mask::KEY_TIME
+                    | Mask::KEY_VALUE
+                    | Mask::TANGENT
+                    | Mask::INTERPOLATION
+                    | Mask::MODIFIERS
+                    | Mask::CLIP_PLACEMENT
+                    | Mask::MEDIA_MAPPING
+                    | Mask::TRANSITION
+                    | Mask::MARKER
+                    | Mask::LINK_MEMBERSHIP
+                    | Mask::CHANNEL_GROUP
+                    | Mask::BINDING;
+                if mask.intersects(geom_mask) {
                     out.dirty(doc, item.track);
+                } else if mask.contains(Mask::KEY_METADATA) {
+                    out.metadata_tracks.push(item.track);
                 }
             }
         }
@@ -2051,74 +2083,112 @@ fn update<'c>(
             out.filter_matches.extend(matching_tracks(&rows));
         }
     }
-    let mut layers = {
-        out.dirty_tracks.sort_unstable();
-        out.dirty_tracks.dedup();
-        let panes = vp.pane_y_ranges();
-        let sheet = panes.dopesheet.is_some();
-        let graph = panes.graph.is_some();
-        let dirty_graph = graph
-            && out
-                .dirty_tracks
-                .iter()
-                .any(|&id| rows.expanded.is_visible_curve(id));
-        let dirty_sheet = !out.dirty_tracks.is_empty()
-            && sheet
-            && out
-                .visible_rows
-                .iter()
-                .any(|row| out.dirty_tracks.binary_search(&row.track_id).is_ok());
-        UpdatedLayers {
-            ruler: flags.ruler,
-            rows: flags.layout || flags.rows,
-            geometry: (sheet && (flags.layout || flags.geometry))
-                || dirty_sheet
-                || (graph && (flags.curves || flags.layout))
-                || dirty_graph,
-            curves: flags.clear_graph || (graph && (flags.curves || flags.layout)) || dirty_graph,
-            selection: flags.selection
-                || (!session.selection.is_empty()
-                    && (flags.layout
-                        || flags.rows
-                        || flags.geometry
-                        || flags.curves
-                        || dirty_graph
-                        || dirty_sheet)),
-            hover: flags.hover_target || flags.hover_time,
-            controls: flags.clear_graph
-                || graph
-                    && (flags.selection
-                        || ((flags.layout || flags.curves || dirty_graph)
-                            && (!session.selection.keys.is_empty()
-                                || state.hovered.and_then(HoverTarget::key).is_some()))
-                        || flags.hover_target
-                            && (out.interaction.hovered.and_then(HoverTarget::key).is_some()
-                                || state.hovered.and_then(HoverTarget::key).is_some())),
-            playhead: flags.playhead,
-            overlay: flags.overlay
-                || (sheet
-                    && (flags.layout || flags.selection)
-                    && (out.retime_cage_px.is_some()
-                        || session.overlay_input().retime_cage.is_some()))
-                || (graph
-                    && (flags.curves || flags.layout || dirty_graph)
-                    && session.overlay_input().retime_cage.is_some())
-                || (graph
-                    && (flags.curves
-                        || flags.layout
-                        || (dirty_graph && state.overlay.locks.is_none()))
-                    && (!out.ghost_keys.is_empty()
-                        || !session.overlay_input().ghost_keys.is_empty()
-                        || !out.ghost_curve_segments.is_empty()
-                        || !session.overlay_input().ghost_curves.is_empty()
-                        || out.value_snap_guide_px.is_some()
-                        || session.overlay_input().value_snap_guide.is_some()))
-                || (flags.layout
-                    && (!session.overlay_input().ripple_ghosts.is_empty()
-                        || !out.ghost_keys.is_empty()
-                        || !session.overlay_input().ghost_keys.is_empty())),
-        }
-    };
+    let curve_style_changed = previous.is_some_and(|(_, (_, old))| {
+        old.pinned_curves != state.pinned_curves || old.curve_isolation != state.curve_isolation
+    });
+    let mut layers =
+        {
+            out.dirty_tracks.sort_unstable();
+            out.dirty_tracks.dedup();
+            out.metadata_tracks.sort_unstable();
+            out.metadata_tracks.dedup();
+            let panes = vp.pane_y_ranges();
+            let sheet = panes.dopesheet.is_some();
+            let graph = panes.graph.is_some();
+            let dirty_graph = graph
+                && out.dirty_tracks.iter().any(|&id| {
+                    rows.expanded.is_visible_curve(id) || rows.expanded.is_visible_quat(id)
+                });
+            let dirty_sheet = !out.dirty_tracks.is_empty()
+                && sheet
+                && out
+                    .visible_rows
+                    .iter()
+                    .any(|row| out.dirty_tracks.binary_search(&row.track_id).is_ok());
+            let dirty_ruler_markers = out.dirty_tracks.iter().any(|&id| {
+                doc.track(id).is_some_and(|e| {
+                    matches!(e.kind(), crate::model::TrackKind::Marker(_))
+                        && e.properties()
+                            .flags
+                            .contains(crate::model::TrackFlags::RULER_PINNED)
+                })
+            });
+            let meta_sheet = !out.metadata_tracks.is_empty()
+                && sheet
+                && out
+                    .visible_rows
+                    .iter()
+                    .any(|row| out.metadata_tracks.binary_search(&row.track_id).is_ok());
+            let meta_graph = !out.metadata_tracks.is_empty()
+                && graph
+                && out.metadata_tracks.iter().any(|&id| {
+                    rows.expanded.is_visible_curve(id) || rows.expanded.is_visible_quat(id)
+                });
+            let meta_dense = !out.metadata_tracks.is_empty()
+                && graph
+                && out
+                    .interaction
+                    .dense_graph_keys
+                    .iter()
+                    .any(|k| out.metadata_tracks.binary_search(&k.track_id).is_ok());
+            UpdatedLayers {
+                ruler: flags.ruler,
+                rows: flags.layout || flags.rows,
+                geometry: (sheet && (flags.layout || flags.geometry))
+                    || dirty_sheet
+                    || dirty_ruler_markers
+                    || meta_sheet
+                    || meta_graph
+                    || (graph && (flags.curves || flags.layout))
+                    || dirty_graph,
+                curves: flags.clear_graph
+                    || (graph && (flags.curves || flags.layout || curve_style_changed))
+                    || dirty_graph
+                    || meta_graph,
+                selection: flags.selection
+                    || (!session.selection.is_empty()
+                        && (flags.layout
+                            || flags.rows
+                            || flags.geometry
+                            || flags.curves
+                            || dirty_graph
+                            || dirty_sheet)),
+                hover: flags.hover_target || flags.hover_time,
+                controls: flags.clear_graph
+                    || meta_dense
+                    || graph
+                        && (flags.selection
+                            || ((flags.layout || flags.curves || dirty_graph)
+                                && (!session.selection.keys.is_empty()
+                                    || state.hovered.and_then(HoverTarget::key).is_some()))
+                            || flags.hover_target
+                                && (out.interaction.hovered.and_then(HoverTarget::key).is_some()
+                                    || state.hovered.and_then(HoverTarget::key).is_some())),
+                playhead: flags.playhead,
+                overlay: flags.overlay
+                    || (sheet
+                        && (flags.layout || flags.selection)
+                        && (out.retime_cage_px.is_some()
+                            || session.overlay_input().retime_cage.is_some()))
+                    || (graph
+                        && (flags.curves || flags.layout || dirty_graph)
+                        && session.overlay_input().retime_cage.is_some())
+                    || (graph
+                        && (flags.curves
+                            || flags.layout
+                            || (dirty_graph && state.overlay.locks.is_none()))
+                        && (!out.ghost_keys.is_empty()
+                            || !session.overlay_input().ghost_keys.is_empty()
+                            || !out.ghost_curve_segments.is_empty()
+                            || !session.overlay_input().ghost_curves.is_empty()
+                            || out.value_snap_guide_px.is_some()
+                            || session.overlay_input().value_snap_guide.is_some()))
+                    || (flags.layout
+                        && (!session.overlay_input().ripple_ghosts.is_empty()
+                            || !out.ghost_keys.is_empty()
+                            || !session.overlay_input().ghost_keys.is_empty())),
+            }
+        };
     if out
         .view_stamp
         .is_none_or(|s| s.document.structure != stamp.document.structure)
@@ -2151,9 +2221,20 @@ fn update<'c>(
         out.damage.push(ProjectionDamage::Transform);
     }
     for &track in &out.dirty_tracks {
-        if rows.expanded.is_visible_curve(track) && vp.pane_y_ranges().graph.is_some()
+        if (rows.expanded.is_visible_curve(track) || rows.expanded.is_visible_quat(track))
+            && vp.pane_y_ranges().graph.is_some()
             || (vp.pane_y_ranges().dopesheet.is_some()
                 && out.visible_rows.iter().any(|row| row.track_id == track))
+        {
+            out.damage.push(ProjectionDamage::Track(track));
+        }
+    }
+    for &track in &out.metadata_tracks {
+        if out.dirty_tracks.binary_search(&track).is_err()
+            && (((rows.expanded.is_visible_curve(track) || rows.expanded.is_visible_quat(track))
+                && vp.pane_y_ranges().graph.is_some())
+                || (vp.pane_y_ranges().dopesheet.is_some()
+                    && out.visible_rows.iter().any(|row| row.track_id == track)))
         {
             out.damage.push(ProjectionDamage::Track(track));
         }
@@ -2170,6 +2251,7 @@ fn update<'c>(
         || layers.geometry
         || layers.curves
         || layers.overlay
+        || flags.styles
     {
         let overlay = session.overlay_input();
         let mut selected = core::mem::take(&mut out.scratch_selected_keys);
@@ -2187,6 +2269,8 @@ fn update<'c>(
             overlay: &overlay,
             keys,
             dense_output: vp.dense_curve_output,
+            extrapolation_visibility: vp.extrapolation_visibility,
+            quat_graph_mode: vp.quat_graph_mode,
             read_view: identity.read_view,
             rows: &rows,
         };
@@ -2294,6 +2378,8 @@ fn build(
         overlay,
         keys,
         dense_output: viewport.dense_curve_output,
+        extrapolation_visibility: viewport.extrapolation_visibility,
+        quat_graph_mode: viewport.quat_graph_mode,
         read_view,
         rows: rows_ref,
     };
@@ -2380,8 +2466,27 @@ fn render(
             storage_rebased = true;
         }
     }
+    let mut discrete_changed = redraw_sheet;
     if sheet && (redraw_sheet || !snapshot.dirty_tracks.is_empty()) {
-        storage_rebased |= super::summary::project(doc, input, snapshot, !redraw_sheet)?;
+        let (rebased, disc) = super::summary::project(doc, input, snapshot, !redraw_sheet)?;
+        storage_rebased |= rebased;
+        discrete_changed |= disc;
+    }
+    let dirty_ruler_markers = !redraw_sheet
+        && snapshot.dirty_tracks.iter().any(|&id| {
+            doc.track(id).is_some_and(|e| {
+                matches!(e.kind(), crate::model::TrackKind::Marker(_))
+                    && e.properties()
+                        .flags
+                        .contains(crate::model::TrackFlags::RULER_PINNED)
+            })
+        });
+    let ruler_markers_changed = redraw_sheet || dirty_ruler_markers;
+    if ruler_markers_changed {
+        super::summary::project_ruler_markers(doc, input, snapshot)?;
+    }
+    if redraw_sheet || discrete_changed || ruler_markers_changed {
+        super::summary::rebuild_inline_labels(doc, input.read_view, snapshot);
     }
     let redraw_graph = full || flags.layout || flags.curves;
     if redraw_graph {
@@ -2408,6 +2513,7 @@ fn render(
         }
     }
     if layers.curves
+        && (redraw_graph || !snapshot.dirty_tracks.is_empty())
         && let Some(pane) = panes.graph.filter(|(a, b)| a < b)
     {
         let mode = match viewport.mode {
@@ -2425,6 +2531,12 @@ fn render(
         )?
         .1;
     }
+    if (layers.curves || flags.styles) && panes.graph.is_some_and(|(a, b)| a < b) {
+        super::graph::refresh_curve_flags(input, snapshot);
+    }
+    if !snapshot.metadata_tracks.is_empty() {
+        apply_key_metadata_in_place(doc, input, snapshot, sheet && !redraw_sheet, !redraw_graph);
+    }
     let axis = snapshot.value_axis(viewport).ok();
     if layers.selection {
         snapshot.interaction.clear_selection();
@@ -2439,6 +2551,37 @@ fn render(
             input.window.contains(time).then(|| HoverTimeCursor {
                 tick,
                 x_px: input.window.visible_x(time),
+            })
+        });
+        snapshot.interaction.razor_guide = input.overlay.razor_preview.and_then(|razor| {
+            let time = TickReal::from_tick(razor.tick);
+            if !input.window.contains(time) {
+                return None;
+            }
+            let (pane_top, pane_bottom) = panes.dopesheet.filter(|(a, b)| a < b)?;
+            let (y_top, y_bottom) = if razor.all_tracks {
+                (pane_top, pane_bottom)
+            } else if let Some(track_id) = razor.track_id {
+                let row_idx = visible_row_index(input, snapshot, track_id)?;
+                let row = snapshot.visible_rows[row_idx];
+                let top = row.row_y_px.max(pane_top);
+                let bottom = (row.row_y_px + row.height_px).min(pane_bottom);
+                if top >= bottom {
+                    return None;
+                }
+                (top, bottom)
+            } else {
+                (pane_top, pane_bottom)
+            };
+            Some(VisibleRazorGuide {
+                tick: razor.tick,
+                x_px: input.window.visible_x(time),
+                y_top,
+                y_bottom,
+                all_tracks: razor.all_tracks,
+                track_id: razor.track_id,
+                clip_id: razor.clip_id,
+                allowed: razor.allowed,
             })
         });
     }
@@ -2468,7 +2611,7 @@ fn render(
         snapshot.context_range_x_px = None;
         snapshot.clip_media_bounds_px = None;
         snapshot.ripple_ghosts_px.clear();
-        project_overlays(viewport, input, axis, snapshot);
+        project_overlays(doc, viewport, input, axis, snapshot);
     }
     Ok(RenderOutcome {
         storage_rebased,
@@ -2476,7 +2619,62 @@ fn render(
     })
 }
 
+fn apply_key_metadata_in_place(
+    doc: &TimelineDoc,
+    input: ProjectionInput<'_>,
+    snapshot: &mut TimelineViewSnapshot,
+    patch_sheet: bool,
+    patch_graph: bool,
+) {
+    for i in 0..snapshot.metadata_tracks.len() {
+        let track_id = snapshot.metadata_tracks[i];
+        if snapshot.dirty_tracks.binary_search(&track_id).is_ok() {
+            continue;
+        }
+        if patch_sheet
+            && let Some(row_idx) = visible_row_index(input, snapshot, track_id)
+            && let (Some(offsets), Some(sizes)) = (
+                snapshot.row_offsets.get(row_idx),
+                snapshot.row_sizes.get(row_idx),
+            )
+        {
+            let start = offsets[0];
+            let end = start + sizes[0];
+            if let Some(keys) = snapshot.dopesheet_keys.get_mut(start..end) {
+                for key in keys {
+                    key.flags = KeyMarkerFlags::new(
+                        doc.key_type(track_id, key.key_id),
+                        key.has_dual_value(),
+                    );
+                }
+            }
+        }
+        if patch_graph {
+            if let Some(&first_idx) = snapshot.curve_by_slot.get(track_id.index() as usize) {
+                let mut idx = first_idx;
+                while let Some(range) = snapshot.curve_offsets.get(idx) {
+                    if range.track_id != track_id {
+                        break;
+                    }
+                    if let Some(keys) = snapshot.graph_keys.get_mut(range.graph_keys.clone()) {
+                        for key in keys {
+                            key.key_type = doc.key_type(track_id, key.key_id);
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            for key in &mut snapshot.interaction.dense_graph_keys {
+                if key.track_id == track_id {
+                    key.key_type = doc.key_type(track_id, key.key_id);
+                }
+            }
+        }
+    }
+}
+
 fn project_overlays(
+    doc: &TimelineDoc,
     viewport: &Viewport2D,
     input: ProjectionInput<'_>,
     axis: Option<ValueAxis>,
@@ -2485,6 +2683,23 @@ fn project_overlays(
     let window = input.window;
     let overlay = input.overlay;
     snapshot.work_range_x_px = overlay.work_range.and_then(|range| window.range_x(range));
+    snapshot.context_range_x_px = overlay.context_range.map(|range| {
+        (
+            window.visible_x(range.start().into()),
+            window.visible_x(range.end().into()),
+        )
+    });
+    snapshot.clip_media_bounds_px = overlay.clip_media_bounds.and_then(|bounds| {
+        let start = TickReal::from_tick(bounds.start);
+        let end = TickReal::from_tick(bounds.end);
+        if start > end {
+            return None;
+        }
+        let min = start.max(window.min);
+        let max = end.min(window.max);
+        (min <= max && (min < max || window.contains(start)))
+            .then(|| (window.visible_x(min), window.visible_x(max)))
+    });
     snapshot.loop_enabled = overlay.loop_enabled || overlay.loop_range.is_some();
     snapshot.loop_range_x_px = overlay.loop_range.and_then(|range| window.range_x(range));
     snapshot.loop_selection_x_px = overlay
@@ -2573,6 +2788,29 @@ fn project_overlays(
             }
         }
     }
+    if !overlay.ghost_curves.is_empty()
+        && let Some(base_axis) = axis
+    {
+        let doc_id = doc.doc_id();
+        let instance_id = doc.instance_id();
+        for ghost in overlay.ghost_curves {
+            if ghost.source_doc_id != doc_id || ghost.source_instance != instance_id {
+                continue;
+            }
+            let Some(curve_axis) = curve_axis_for(ghost.track_id, base_axis).or_else(|| {
+                (snapshot.y_axis_info.effective_mode != YAxisMode::Normalized).then_some(base_axis)
+            }) else {
+                continue;
+            };
+            super::graph::project_ghost_curve(
+                ghost,
+                input,
+                curve_axis,
+                &mut snapshot.ghost_curve_segments,
+                &mut snapshot.ghost_polyline_points,
+            );
+        }
+    }
     snapshot.selection_rect = overlay.selection_rect;
     snapshot.retime_cage_px = overlay.retime_cage.map(|cage| {
         let sheet_y_range_px = viewport.pane_y_ranges().dopesheet.and_then(|pane| {
@@ -2644,6 +2882,8 @@ pub(super) struct ProjectionInput<'a> {
     pub overlay: &'a ViewOverlayInput<'a>,
     pub keys: &'a [(TrackId, KeyId)],
     pub dense_output: super::DenseCurveOutput,
+    pub extrapolation_visibility: super::ExtrapolationVisibility,
+    pub quat_graph_mode: super::QuatGraphMode,
     pub read_view: ReadView,
 }
 
