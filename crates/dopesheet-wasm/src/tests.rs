@@ -272,7 +272,7 @@ fn exact_handle_and_signed_tick_bits_survive_snapshot_packing() {
     });
     studio
         .buffers
-        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, None);
     assert_eq!(studio.buffers.keys_xy, [12.5, 32.0]);
     assert_eq!(
         &studio.buffers.key_ids[..4],
@@ -1135,9 +1135,9 @@ fn primary_curve_and_commit_summary_follow_the_workspace() {
 
 #[cfg(feature = "demo")]
 #[test]
-fn schema_three_preserves_row_coordinates_across_scroll_scale_and_collapse() {
+fn schema_four_preserves_row_coordinates_across_scroll_scale_and_collapse() {
     let mut studio = WasmStudio::new_studio_demo(900., 180.);
-    assert_eq!(studio.schema_version(), 3);
+    assert_eq!(studio.schema_version(), 4);
     assert_eq!(studio.buffer_name(37.).as_deref(), Some("row_indices"));
     assert_eq!(studio.buffer_name(38.).as_deref(), Some("row_content_y"));
     studio.set_view_mode(1.).unwrap();
@@ -1198,7 +1198,7 @@ fn cage_packs_independent_graph_and_sheet_hit_ranges() {
     });
     studio
         .buffers
-        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
+        .pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, None);
     assert_eq!(studio.retime_cage_len(), studio.retime_cage_stride());
     assert_eq!(
         studio.buffers.retime_cage,
@@ -1429,7 +1429,7 @@ fn dense_selection_indices_and_flags_follow_snapshot_controls() {
         snapshot.interaction.selected_dense_graph_keys = selected.to_vec();
         let buffers = &mut studio.buffers;
         buffers.begin_update(layers);
-        buffers.pack(studio.workspace.doc(), &snapshot, layers);
+        buffers.pack(studio.workspace.doc(), &snapshot, layers, None);
         buffers.record_replacements(layers);
         assert_eq!(buffers.selected_dense_graph_keys, selected);
         let len = selected.len() as u32;
@@ -1471,7 +1471,7 @@ fn segment_flags_round_trip_in_the_existing_six_words() {
         origin,
     });
     let mut buffers = SnapshotBuffers::default();
-    buffers.pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL);
+    buffers.pack(studio.workspace.doc(), &snapshot, UpdatedLayers::ALL, None);
     assert_eq!(buffers.curve_data.len(), 6);
     assert_eq!(
         buffers.curve_data[3].to_le_bytes(),
@@ -1527,7 +1527,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53)),
+                .all(|p| matches!(p[0], 16 | 17 | 48..=50 | 53 | 64 | 65)),
             "{:?}",
             studio.dirty_ranges()
         );
@@ -1569,7 +1569,7 @@ fn envelope_output_packs_direct_spans_and_marker_jumps_seek() {
 fn seek_counter_work_range_and_anchored_time_bar() {
     let mut empty = WasmStudio::new(800., 400.).unwrap();
     empty.update_snapshot().unwrap();
-    assert_eq!(empty.schema_version(), 3);
+    assert_eq!(empty.schema_version(), 4);
     assert!(empty.time_bounds(0.).unwrap().is_none());
     let (mut studio, _) = small_studio();
     let extent = studio.time_bounds(1.).unwrap().unwrap();
@@ -1638,4 +1638,575 @@ fn seek_counter_work_range_and_anchored_time_bar() {
             .jump_value_range_bar(-20., 20., 400., 12., 4., 0.)
             .unwrap()
     );
+}
+
+#[test]
+fn schema4_partial_patch_matches_full() {
+    use dopesheet::model::{Clip, ClipFades, ClipTrack, FadeCurve, FadeEnvelope};
+    use dopesheet::transaction::{EditDelta, EditOp};
+
+    let mut doc = TimelineDoc::new(DocId(401));
+    // Row 0: Leading curve track
+    let mut curve_top = CurveTrack::default();
+    for (t, v) in [(0.0, 0.0), (1.0, 0.5), (3.0, 0.2)] {
+        curve_top
+            .insert_key(CurveKey::new(
+                seconds(t),
+                v,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+    }
+    doc.add_track(None, TrackKind::Curve(curve_top)).unwrap();
+
+    // Row 1: Middle curve track with hold spans (Interpolation::Constant) + CubicBezier
+    let mut curve_mid = CurveTrack::default();
+    let hold_start = curve_mid
+        .insert_key(CurveKey::new(
+            seconds(0.4),
+            0.3,
+            KeyTangent {
+                interpolation: Interpolation::Constant,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    curve_mid
+        .insert_key(CurveKey::new(
+            seconds(1.8),
+            0.9,
+            KeyTangent {
+                interpolation: Interpolation::CubicBezier,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    curve_mid
+        .insert_key(CurveKey::new(
+            seconds(3.0),
+            0.1,
+            KeyTangent {
+                interpolation: Interpolation::Linear,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let mid_curve_track = doc.add_track(None, TrackKind::Curve(curve_mid)).unwrap();
+
+    // Row 2: Middle dense curve track producing density_spans
+    let mut dense = CurveTrack::default();
+    let mut dense_mid_key = None;
+    for i in 0..400 {
+        let t = Tick(seconds(0.2).0 + i * (seconds(2.4).0 / 400));
+        let k = dense
+            .insert_key(CurveKey::new(
+                t,
+                ((i as f64) * 0.1).sin() * 0.4,
+                KeyTangent {
+                    interpolation: Interpolation::Linear,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        if i == 200 {
+            dense_mid_key = Some((k, t));
+        }
+    }
+    let dense_track = doc.add_track(None, TrackKind::Curve(dense)).unwrap();
+
+    // Row 3: Middle clip track with fade_in and fade_out
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip_a = Clip::new(
+        TickRange::try_new(seconds(0.2), seconds(1.2)).unwrap(),
+        Tick::ZERO,
+        dopesheet::FrameRate::FPS_24,
+        PayloadId(101),
+    )
+    .unwrap();
+    clip_a
+        .set_legacy_fades(seconds(0.15), seconds(0.25))
+        .unwrap();
+    let clip_a_id = doc.add_clip(clip_track, clip_a).unwrap();
+    let mut clip_b = Clip::new(
+        TickRange::try_new(seconds(1.8), seconds(1.2)).unwrap(),
+        Tick::ZERO,
+        dopesheet::FrameRate::FPS_24,
+        PayloadId(102),
+    )
+    .unwrap();
+    clip_b
+        .set_legacy_fades(seconds(0.10), seconds(0.20))
+        .unwrap();
+    doc.add_clip(clip_track, clip_b).unwrap();
+
+    // Row 4: Trailing curve track
+    let mut curve_bot = CurveTrack::default();
+    for (t, v) in [(0.5, -0.4), (2.5, 0.7)] {
+        curve_bot
+            .insert_key(CurveKey::new(
+                seconds(t),
+                v,
+                KeyTangent {
+                    interpolation: Interpolation::Constant,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+    }
+    doc.add_track(None, TrackKind::Curve(curve_bot)).unwrap();
+
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio.resize(800.0, 560.0).unwrap();
+    studio.set_view_mode(2.0).unwrap();
+    studio.fit_all().unwrap();
+    studio.rebuild_snapshot().unwrap();
+    assert!(studio.hold_spans_len() >= 2 * studio.hold_spans_stride());
+    assert_eq!(studio.clip_fades_len(), 2 * studio.clip_fades_stride());
+    assert!(studio.density_spans_len() > 0);
+    assert_eq!(studio.curve_key_lod_alpha_len(), 4);
+
+    // 1. Partial edit of middle curve track (moves Constant key -> hold_span + curve_segments)
+    let mut client = studio.buffers.clone_all();
+    let storage_before = studio.storage_revision();
+    let edit_hold = dopesheet::plan_key_field_edit(
+        studio.workspace.doc(),
+        mid_curve_track,
+        hold_start,
+        dopesheet::KeyFieldEdit::Tick(seconds(0.65)),
+    )
+    .unwrap();
+    studio
+        .workspace
+        .apply_outcome(edit_hold, "Move hold start")
+        .unwrap()
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.storage_revision(), storage_before);
+    let patched_ids: Vec<u32> = studio
+        .dirty_ranges()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| r[0])
+        .collect();
+    assert!(patched_ids.contains(&54), "expected hold_spans patch");
+    assert!(patched_ids.contains(&55), "expected hold_span_data patch");
+    assert!(patched_ids.contains(&9), "expected curve_lines patch");
+    assert!(
+        patched_ids.contains(&58),
+        "expected curve_key_lod_alpha patch"
+    );
+    client.apply_patches_from(&studio.buffers);
+    studio.rebuild_snapshot().unwrap();
+    client.assert_payload_bit_eq(&studio.buffers);
+
+    // 2. Partial edit of middle clip track's fades (fade_in + fade_out)
+    let mut client = studio.buffers.clone_all();
+    let storage_before = studio.storage_revision();
+    let new_in = Some(FadeEnvelope {
+        start: Tick::ZERO,
+        duration: seconds(0.42),
+        curve: FadeCurve::Exponential { exponent: 2.25 },
+    });
+    let new_out = Some(FadeEnvelope {
+        start: seconds(0.75),
+        duration: seconds(0.45),
+        curve: FadeCurve::SmoothStep,
+    });
+    let fade_delta = EditDelta::new(
+        studio.workspace.doc(),
+        vec![EditOp::SetClipFades {
+            clip: clip_a_id,
+            fades: ClipFades {
+                incoming: new_in,
+                outgoing: new_out,
+            },
+        }],
+    );
+    studio
+        .workspace
+        .apply_edit(&fade_delta, "Adjust clip fades")
+        .unwrap()
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.storage_revision(), storage_before);
+    let fade_patch_ids: Vec<u32> = studio
+        .dirty_ranges()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|r| r[0])
+        .collect();
+    assert!(fade_patch_ids.contains(&56), "expected clip_fades patch");
+    assert!(
+        fade_patch_ids.contains(&57),
+        "expected clip_fade_data patch"
+    );
+    assert!(!fade_patch_ids.contains(&20), "clip_labels must not repack");
+    client.apply_patches_from(&studio.buffers);
+    studio.rebuild_snapshot().unwrap();
+    client.assert_payload_bit_eq(&studio.buffers);
+    // Verify Exponential curve kind (3) + exponent (2.25) + SmoothStep (1) encoded cleanly.
+    assert_eq!(studio.buffers.clip_fade_data[0] & 1, 1);
+    assert_eq!((studio.buffers.clip_fade_data[0] >> 4) & 0xF, 3);
+    assert_eq!(studio.buffers.clip_fades[3], 2.25);
+    assert_eq!(studio.buffers.clip_fade_data[1] & 1, 1);
+    assert_eq!((studio.buffers.clip_fade_data[1] >> 4) & 0xF, 1);
+
+    // 3. Partial edit of middle dense curve track's density_spans
+    let mut client = studio.buffers.clone_all();
+    let (dk, dt) = dense_mid_key.unwrap();
+    let edit_dense = dopesheet::plan_key_field_edit(
+        studio.workspace.doc(),
+        dense_track,
+        dk,
+        dopesheet::KeyFieldEdit::Tick(Tick(dt.0 + 100)),
+    )
+    .unwrap();
+    studio
+        .workspace
+        .apply_outcome(edit_dense, "Nudge dense key")
+        .unwrap()
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    client.apply_patches_from(&studio.buffers);
+    studio.rebuild_snapshot().unwrap();
+    client.assert_payload_bit_eq(&studio.buffers);
+}
+
+#[test]
+fn schema4_zero_alloc_hover_overlay_and_partial_edit_packing() {
+    let (mut studio, track) = small_studio();
+    studio.set_view_mode(2.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Warm hover, overlay, and partial-edit buffers.
+    let key = studio.workspace.snapshot().dopesheet_keys[1];
+    studio
+        .pointer_move(key.x_px, key.row_y_px, false, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.hover_time_len(), 1);
+    assert_eq!(studio.hover_time_data_len(), 2);
+
+    let hover_time_ptr = studio.buffers.hover_time.as_ptr();
+    let hover_data_ptr = studio.buffers.hover_time_data.as_ptr();
+    let static_rev = studio.static_content_revision();
+    let storage_rev = studio.storage_revision();
+    let overlay_rev = studio.overlay_revision();
+
+    // Move hover within the canvas: hover_time updates with zero reallocation and zero static/storage/overlay bumps.
+    studio
+        .pointer_move(key.x_px + 25.0, key.row_y_px, false, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffers.hover_time.as_ptr(), hover_time_ptr);
+    assert_eq!(studio.buffers.hover_time_data.as_ptr(), hover_data_ptr);
+    assert_eq!(studio.static_content_revision(), static_rev);
+    assert_eq!(studio.storage_revision(), storage_rev);
+    assert_eq!(studio.overlay_revision(), overlay_rev);
+
+    // Drag a key to warm ghost_keys + drag_feedback, then continue dragging with zero buffer reallocations.
+    studio
+        .pointer_down(key.x_px, key.row_y_px, 0.0, false, false, false)
+        .unwrap();
+    studio
+        .pointer_move(key.x_px + 24.0, key.row_y_px, false, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert!(studio.ghost_keys_len() >= studio.ghost_keys_stride());
+    assert_eq!(studio.drag_feedback_len(), studio.drag_feedback_stride());
+    assert_eq!(
+        studio.drag_feedback_data_len(),
+        studio.drag_feedback_data_stride()
+    );
+    assert_eq!(studio.buffers.drag_feedback_data[0], 1); // MoveKeys
+
+    let ghost_ptr = studio.buffers.ghost_keys.as_ptr();
+    let ghost_data_ptr = studio.buffers.ghost_key_data.as_ptr();
+    let fb_ptr = studio.buffers.drag_feedback.as_ptr();
+    let fb_data_ptr = studio.buffers.drag_feedback_data.as_ptr();
+    let keys_ptr = studio.buffers.keys_xy.as_ptr();
+    let curves_ptr = studio.buffers.curve_lines.as_ptr();
+    let storage_before_drag = studio.storage_revision();
+
+    studio
+        .pointer_move(key.x_px + 42.0, key.row_y_px, false, false, false)
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.storage_revision(), storage_before_drag);
+    assert_eq!(studio.buffers.ghost_keys.as_ptr(), ghost_ptr);
+    assert_eq!(studio.buffers.ghost_key_data.as_ptr(), ghost_data_ptr);
+    assert_eq!(studio.buffers.drag_feedback.as_ptr(), fb_ptr);
+    assert_eq!(studio.buffers.drag_feedback_data.as_ptr(), fb_data_ptr);
+    assert_eq!(studio.buffers.keys_xy.as_ptr(), keys_ptr);
+    assert_eq!(studio.buffers.curve_lines.as_ptr(), curves_ptr);
+
+    // Cancel with Shift+Escape (modified Escape must still cancel!).
+    assert!(studio.key_down("Escape", true, false, false).unwrap());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.drag_feedback_len(), 0);
+    assert_eq!(studio.ghost_keys_len(), 0);
+    let _ = track;
+}
+
+#[test]
+fn schema4_encodes_row_semantics_summary_collapsed_tangents_and_overlays() {
+    use dopesheet::curve::{CurveModifier, TangentMode};
+    use dopesheet::model::{ChannelGroup, TrackFlags};
+    use dopesheet::view::{
+        TangentSide, ValueSnapKind, VisibleTangentHandle, VisibleValueSnapGuide,
+    };
+
+    let mut doc = TimelineDoc::new(DocId(402));
+    let grp = doc.add_track(None, TrackKind::Group).unwrap();
+    let make_curve = |val: f64| {
+        let mut c = CurveTrack::default();
+        for (t, v) in [(0.5, val), (2.0, val + 0.25)] {
+            c.insert_key(CurveKey::new(
+                seconds(t),
+                v,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    tangent_mode: TangentMode::Aligned,
+                    in_dt: -0.2 * dopesheet::FLICKS_PER_SECOND as f64,
+                    out_dt: 0.2 * dopesheet::FLICKS_PER_SECOND as f64,
+                    in_dv: 0.0,
+                    out_dv: 0.0,
+                },
+            ))
+            .unwrap();
+        }
+        c
+    };
+    let tx = doc
+        .add_track(Some(grp), TrackKind::Curve(make_curve(0.1)))
+        .unwrap();
+    let ty = doc
+        .add_track(Some(grp), TrackKind::Curve(make_curve(0.2)))
+        .unwrap();
+    let tz = doc
+        .add_track(Some(grp), TrackKind::Curve(make_curve(0.3)))
+        .unwrap();
+    doc.add_channel_group(ChannelGroup::Vec3([tx, ty, tz]))
+        .unwrap();
+    // Mute grp -> children inherit muted; also add a modifier to tx.
+    let mut gp = doc.track(grp).unwrap().properties().clone();
+    gp.flags |= TrackFlags::MUTE;
+    doc.set_track_properties(grp, gp).unwrap();
+    let mod_plan = dopesheet::interaction::plan_set_curve_modifiers(
+        &doc,
+        tx,
+        vec![CurveModifier::Stepped {
+            step_ticks: Tick(1000),
+            offset_ticks: Tick::ZERO,
+            range: None,
+        }],
+    )
+    .unwrap();
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio
+        .workspace
+        .apply_outcome(mod_plan, "Add modifier")
+        .unwrap();
+    // Add an unmuted soloed sibling track to trigger solo_dimmed on non-solo unmuted tracks.
+    let unmuted_a = studio
+        .workspace
+        .doc_mut()
+        .add_track(None, TrackKind::Curve(make_curve(0.4)))
+        .unwrap();
+    let unmuted_b = studio
+        .workspace
+        .doc_mut()
+        .add_track(None, TrackKind::Curve(make_curve(0.5)))
+        .unwrap();
+    let mut sp = studio
+        .workspace
+        .doc()
+        .track(unmuted_a)
+        .unwrap()
+        .properties()
+        .clone();
+    sp.flags |= TrackFlags::SOLO;
+    studio
+        .workspace
+        .doc_mut()
+        .set_track_properties(unmuted_a, sp)
+        .unwrap();
+
+    studio
+        .set_work_range(Some(0), Some(seconds(2.0).0))
+        .unwrap();
+    studio.set_loop_enabled(true).unwrap();
+    studio.set_loop_enabled(false).unwrap();
+    studio.fit_all().unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Check loop_selection (remembered while loop disabled) & work_range.
+    assert_eq!(studio.loop_range_len(), 0);
+    assert_eq!(studio.loop_selection_len(), 3);
+    assert_eq!(studio.buffers.loop_selection[2], 0.0);
+    assert_eq!(studio.work_range_len(), 2);
+
+    // Check row flags: inherited_muted (bit 6), solo_dimmed (bit 7), has_modifiers (bit 8), channel_role (bits 12..15).
+    let find_flags = |target: TrackId| {
+        studio
+            .buffers
+            .row_data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .find(|r| r[0] == target.index() && r[1] == target.generation())
+            .unwrap()[4]
+    };
+    let fx = find_flags(tx);
+    let fy = find_flags(ty);
+    let fz = find_flags(tz);
+    let fb = find_flags(unmuted_b);
+    assert_ne!(fx & (1 << 6), 0, "tx must inherit muted");
+    assert_ne!(fx & (1 << 8), 0, "tx must have has_modifiers");
+    assert_eq!((fx >> 12) & 0xF, 1, "tx AxisX");
+    assert_eq!((fy >> 12) & 0xF, 2, "ty AxisY");
+    assert_eq!((fz >> 12) & 0xF, 3, "tz AxisZ");
+    assert_ne!(fb & (1 << 7), 0, "unmuted_b must be solo_dimmed");
+
+    // Collapse group -> summary_data word 5 bit 0 == 1.
+    studio
+        .toggle_collapsed(grp.index().into(), grp.generation().into())
+        .unwrap();
+    studio.update_snapshot().unwrap();
+    assert!(
+        studio
+            .buffers
+            .summary_data
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .any(|s| s[5] & 1 == 1)
+    );
+
+    // Verify all 5 TangentMode values & value_snap_guide pack cleanly.
+    let mut snap = TimelineViewSnapshot::default();
+    for (idx, mode) in [
+        TangentMode::AutoClamped,
+        TangentMode::Auto,
+        TangentMode::Vector,
+        TangentMode::Aligned,
+        TangentMode::Free,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        snap.interaction.tangent_handles.push(VisibleTangentHandle {
+            track_id: tx,
+            key_id: KeyId::from_raw(idx as u32, 1),
+            side: TangentSide::Outgoing,
+            tangent_mode: mode,
+            knot_px: [10.0, 20.0],
+            handle_px: [30.0, 40.0],
+            selected: idx == 0,
+            hovered: idx == 1,
+        });
+    }
+    snap.value_snap_guide_px = Some(VisibleValueSnapGuide {
+        value: 0.75,
+        y_px: 128.5,
+        kind: ValueSnapKind::Grid,
+    });
+    let mut bufs = SnapshotBuffers::default();
+    bufs.pack(studio.workspace.doc(), &snap, UpdatedLayers::ALL, None);
+    for (idx, rec) in bufs.tangent_data.as_chunks::<6>().0.iter().enumerate() {
+        assert_eq!((rec[5] >> 4) & 0xF, idx as u32);
+    }
+    assert_eq!(bufs.value_snap_guide, [128.5, 0.75, 0.0]);
+}
+
+#[test]
+fn schema4_wheel_granularity_advance_view_modes_and_palette_json() {
+    let (mut studio, _) = small_studio();
+    studio.set_view_mode(2.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+    assert_eq!(studio.repaint_hint_code(), 0);
+    assert_eq!(studio.repaint_after_ms(), 0);
+
+    // Line-granularity Ctrl+wheel starts smooth ViewportAnimator -> Continuous repaint hint.
+    assert!(
+        studio
+            .pointer_wheel(300.0, 200.0, 0.0, -3.0, false, true, false, Some(1.0))
+            .unwrap()
+    );
+    assert_eq!(studio.repaint_hint_code(), 1);
+    let mut settled = false;
+    for _ in 0..40 {
+        let out = studio.advance_view(0.05).unwrap();
+        if out.repaint_hint == 0 {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "smooth wheel zoom must converge to Idle");
+
+    // Reduced motion snaps Line-granularity wheel immediately in 0ms (remains Idle).
+    studio.set_reduced_motion(true);
+    assert!(studio.reduced_motion());
+    assert!(
+        studio
+            .pointer_wheel(300.0, 200.0, 0.0, -3.0, false, true, false, Some(1.0))
+            .unwrap()
+    );
+    assert_eq!(studio.repaint_hint_code(), 0);
+    assert!(
+        studio
+            .pointer_wheel(300.0, 200.0, 0.0, -1.0, false, true, false, Some(9.0))
+            .is_err()
+    );
+
+    // Follow, tool, and retime pivot modes round-trip and reject out-of-range codes.
+    for m in 0..=2 {
+        studio.set_follow_mode(f64::from(m)).unwrap();
+        assert_eq!(studio.follow_mode(), m);
+        studio.set_retime_pivot_mode(f64::from(m)).unwrap();
+        assert_eq!(studio.retime_pivot_mode(), m);
+    }
+    assert!(studio.set_follow_mode(3.0).is_err());
+    assert!(studio.set_retime_pivot_mode(3.0).is_err());
+    for m in 0..=4 {
+        studio.set_tool_mode(f64::from(m)).unwrap();
+        assert_eq!(studio.tool_mode(), m);
+    }
+    assert!(studio.set_tool_mode(5.0).is_err());
+
+    // Key repeat SSOT matches dopesheet::studio::key_allows_repeat.
+    assert!(studio.key_allows_repeat("ArrowRight"));
+    assert!(studio.key_allows_repeat("Equal"));
+    assert!(!studio.key_allows_repeat("Space"));
+    assert!(!studio.key_allows_repeat("Escape"));
+    assert!(!studio.key_allows_repeat("KeyZ"));
+
+    // advance_frame advances playback and reports Continuous while playing.
+    studio.toggle_play();
+    let frame = studio.advance_frame(0.1).unwrap();
+    assert!(frame.needs_redraw);
+    assert!(frame.needs_tick);
+    assert_eq!(frame.repaint_hint, 1);
+    studio.toggle_play();
+    let idle = studio.advance_frame(0.016).unwrap();
+    assert_eq!(idle.repaint_hint, 0);
+
+    // All 3 TimelinePalette presets serialize valid JSON containing split playhead/selection & 5 tangents.
+    for preset in [0.0, 1.0, 2.0] {
+        let json = studio.palette_json(preset).unwrap();
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        assert!(json.contains("\"playhead\":"));
+        assert!(json.contains("\"selection\":"));
+        assert!(json.contains("\"tangent_colors\":["));
+        assert!(json.contains("\"axis_colors\":["));
+        assert!(json.contains("\"curve_colors\":["));
+    }
+    assert!(studio.palette_json(3.0).is_err());
 }

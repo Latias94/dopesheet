@@ -2,6 +2,7 @@ use super::{WasmStudio, abi::checked_u32};
 use dopesheet::UpdatedLayers;
 use js_sys::{Float32Array, Uint8Array, Uint32Array};
 use wasm_bindgen::prelude::*;
+
 // The patch list describes the payload buffers and never describes itself.
 macro_rules! changed {
     ($layers:ident, metadata) => {
@@ -15,7 +16,7 @@ macro_rules! changed {
 // Each declaration ties one Rust buffer to its element count, stride, and copy API.
 macro_rules! snapshot_buffers {
     ($($id:literal $layer:ident $field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
-        #[derive(Debug, Default)]
+        #[derive(Debug, Default, PartialEq)]
         pub(super) struct SnapshotBuffers {
             $(pub(super) $field: Vec<$element>,)*
         }
@@ -24,6 +25,52 @@ macro_rules! snapshot_buffers {
             #[cfg(test)]
             pub(super) fn is_empty(&self) -> bool { true $(&& self.$field.is_empty())* }
             pub(super) fn clear(&mut self) { $(self.$field.clear();)* }
+
+            #[cfg(test)]
+            pub(super) fn clone_all(&self) -> Self {
+                Self {
+                    $($field: self.$field.clone(),)*
+                }
+            }
+
+            #[cfg(test)]
+            pub(super) fn apply_patches_from(&mut self, src: &Self) {
+                for &[id, start, len, total] in src.dirty_ranges.as_chunks::<4>().0 {
+                    let (start, len, total) = (start as usize, len as usize, total as usize);
+                    match id {
+                        $($id => {
+                            self.$field.resize(total, Default::default());
+                            self.$field[start..start + len]
+                                .copy_from_slice(&src.$field[start..start + len]);
+                        },)*
+                        other => panic!("unknown buffer id {other}"),
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            pub(super) fn assert_payload_bit_eq(&self, other: &Self) {
+                $(
+                    if $id != 52 {
+                        assert_eq!(
+                            self.$field.len(),
+                            other.$field.len(),
+                            "buffer {} ({}) length mismatch",
+                            $id,
+                            stringify!($field)
+                        );
+                        for (idx, (a, b)) in self.$field.iter().zip(&other.$field).enumerate() {
+                            assert_eq!(
+                                BitEq::bits(*a),
+                                BitEq::bits(*b),
+                                "buffer {} ({}) element {idx} bit mismatch",
+                                $id,
+                                stringify!($field)
+                            );
+                        }
+                    }
+                )*
+            }
 
             pub(super) fn begin_update(&mut self, layers: UpdatedLayers) {
                 self.dirty_ranges.clear();
@@ -151,6 +198,43 @@ snapshot_buffers! {
     51 curves curve_ranges: u32, Uint32Array, 14, curve_ranges_len, curve_ranges_stride, copy_curve_ranges_into;
     52 metadata dirty_ranges: u32, Uint32Array, 4, dirty_ranges_len, dirty_ranges_stride, copy_dirty_ranges_into;
     53 controls selected_dense_graph_keys: u32, Uint32Array, 1, selected_dense_graph_keys_len, selected_dense_graph_keys_stride, copy_selected_dense_graph_keys_into;
+    54 geometry hold_spans: f32, Float32Array, 3, hold_spans_len, hold_spans_stride, copy_hold_spans_into;
+    55 geometry hold_span_data: u32, Uint32Array, 7, hold_span_data_len, hold_span_data_stride, copy_hold_span_data_into;
+    56 geometry clip_fades: f32, Float32Array, 8, clip_fades_len, clip_fades_stride, copy_clip_fades_into;
+    57 geometry clip_fade_data: u32, Uint32Array, 2, clip_fade_data_len, clip_fade_data_stride, copy_clip_fade_data_into;
+    58 curves curve_key_lod_alpha: u8, Uint8Array, 1, curve_key_lod_alpha_len, curve_key_lod_alpha_stride, copy_curve_key_lod_alpha_into;
+    59 overlay ghost_keys: f32, Float32Array, 3, ghost_keys_len, ghost_keys_stride, copy_ghost_keys_into;
+    60 overlay ghost_key_data: u32, Uint32Array, 6, ghost_key_data_len, ghost_key_data_stride, copy_ghost_key_data_into;
+    61 overlay value_snap_guide: f32, Float32Array, 3, value_snap_guide_len, value_snap_guide_stride, copy_value_snap_guide_into;
+    62 overlay loop_selection: f32, Float32Array, 3, loop_selection_len, loop_selection_stride, copy_loop_selection_into;
+    63 overlay work_range: f32, Float32Array, 2, work_range_len, work_range_stride, copy_work_range_into;
+    64 hover hover_time: f32, Float32Array, 1, hover_time_len, hover_time_stride, copy_hover_time_into;
+    65 hover hover_time_data: u32, Uint32Array, 2, hover_time_data_len, hover_time_data_stride, copy_hover_time_data_into;
+    66 overlay drag_feedback: f32, Float32Array, 6, drag_feedback_len, drag_feedback_stride, copy_drag_feedback_into;
+    67 overlay drag_feedback_data: u32, Uint32Array, 6, drag_feedback_data_len, drag_feedback_data_stride, copy_drag_feedback_data_into;
+}
+
+#[cfg(test)]
+trait BitEq: Copy {
+    fn bits(self) -> u32;
+}
+#[cfg(test)]
+impl BitEq for f32 {
+    fn bits(self) -> u32 {
+        self.to_bits()
+    }
+}
+#[cfg(test)]
+impl BitEq for u32 {
+    fn bits(self) -> u32 {
+        self
+    }
+}
+#[cfg(test)]
+impl BitEq for u8 {
+    fn bits(self) -> u32 {
+        u32::from(self)
+    }
 }
 
 impl WasmStudio {

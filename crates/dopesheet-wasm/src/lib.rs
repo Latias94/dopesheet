@@ -1,4 +1,4 @@
-//! Browser bindings for a Dopesheet workspace and its renderer-independent Schema 3 snapshot.
+//! Browser bindings for a Dopesheet workspace and its renderer-independent Schema 4 snapshot.
 //!
 //! # Optional Cargo Features
 //!
@@ -9,20 +9,23 @@
 //! Curve-only browser editors can disable all default features (`default-features = false`) and
 //! construct an empty workspace via `new WasmStudio(width, height)`.
 //!
-//! # Schema 3 Retained Contract
+//! # Schema 4 Retained Contract
 //!
-//! [`SCHEMA_VERSION`] is `3` (54 typed-array buffers `0..=53`):
-//! - Static geometry buffers (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`) are decoupled from
-//!   dynamic interaction buffers (`16..=17`, `41..=50`, `53 = selected_dense_graph_keys`) so hover
-//!   and selection changes never invalidate cached static layers. Buffer `50` (`hover_target`)
-//!   packs both target identity and 7 O(1) buffer indices (`0xFFFFFFFF` when absent).
+//! [`SCHEMA_VERSION`] is `4` (68 typed-array buffers `0..=67`):
+//! - Static geometry buffers (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`, `54..=58`) are
+//!   decoupled from dynamic interaction (`16..=17`, `41..=50`, `53`, `64..=65`) and overlay
+//!   (`32..=35`, `39`, `59..=63`, `66..=67`) buffers so hover, selection, and drag overlays never
+//!   invalidate cached static layers.
 //! - `dirty_ranges` (buffer `52`) emits 4-word sub-range patches
-//!   `[buffer_id, first_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, while pure
-//!   playback emits zero patches.
-//! - `curve_data` word 3 packs `SegmentEndpointFlags` (`bits 0..8` start, `8..16` end) and
-//!   `SegmentOriginFlags` (`16..24`).
-//! - `playhead_seek_revision()` and `transport_revisions()` distinguish explicit seeks from
-//!   normal playback steps so `requestAnimationFrame` loops never jump on seek-while-playing.
+//!   `[buffer_id, first_elem, patch_len, new_total_len]` driven by `ProjectionDamage`, covering
+//!   all 8 `RowPrimitiveRanges` slots (including `hold_spans` and `clip_fades`) plus per-curve
+//!   `curve_key_lod_alpha`, while pure playback emits zero patches.
+//! - `row_data` word 4 packs `inherited_muted`, `solo_dimmed`, `has_modifiers`, and `channel_role`.
+//! - `summary_data` word 5 bit 0 packs `collapsed`; `tangent_data` word 5 bits 4..7 pack
+//!   `TangentMode` (`0..=4`).
+//! - `advance_view(dt_secs)` / `advance_frame(dt_secs)` and `repaint_hint_code()` /
+//!   `repaint_after_ms()` drive on-demand `requestAnimationFrame` scheduling without idle 60 Hz
+//!   spinning.
 //!
 //! Snapshot extractors copy into caller-owned typed arrays (lengths and strides are in elements).
 //! See the crate `README.md` for full buffer layouts and the
@@ -57,12 +60,12 @@ use dopesheet::{CaptureEffect, CoreError, DopesheetWorkspace, TickRange, TrackId
 use metrics::DocumentMetrics;
 pub use playback::WasmCurvePlan;
 pub use projection::SnapshotStats;
-pub use transport::{WasmTimeBounds, WasmTransportRevisions};
+pub use transport::{WasmFrameOutcome, WasmTimeBounds, WasmTransportRevisions};
 pub use viewport::{WasmTimeRangeDrag, WasmValueRangeDrag};
 use wasm_bindgen::prelude::*;
 
 /// Version of the typed-array record layouts exported by this crate.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Rust alias for the studio exported to JavaScript as `WasmStudio`.
 pub use WasmStudio as DopesheetStudio;

@@ -2,8 +2,12 @@ use super::{
     WasmStudio,
     abi::{checked_u8, checked_u16, js_error},
 };
+use dopesheet::interaction::{EditToolMode, PlayheadFollowMode, RetimePivotMode};
+use dopesheet::studio::{Rgba8, TimelinePalette};
 use dopesheet::{EditCapabilities, KeyMap, Tick};
+use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
+
 #[wasm_bindgen]
 impl WasmStudio {
     pub fn edit_capabilities(&self) -> u16 {
@@ -23,6 +27,100 @@ impl WasmStudio {
                 .set_retime_cage_enabled(enabled)
                 .map_err(js_error)
         })
+    }
+
+    /// Enables or disables reduced motion (`0ms` viewport snap for discrete wheel/frame/page transitions).
+    pub fn set_reduced_motion(&mut self, enabled: bool) {
+        self.mutate(|studio| {
+            studio.workspace.session_mut().profile.reduced_motion = enabled;
+        });
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.workspace.session().profile.reduced_motion
+    }
+
+    /// Playhead follow mode: `0` = Off, `1` = Page, `2` = Continuous.
+    pub fn set_follow_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let mode = match checked_u8(mode)? {
+                0 => PlayheadFollowMode::Off,
+                1 => PlayheadFollowMode::Page,
+                2 => PlayheadFollowMode::Continuous,
+                _ => return Err(js_error("invalid follow mode")),
+            };
+            studio.workspace.session_mut().follow_mode = mode;
+            Ok(())
+        })
+    }
+
+    pub fn follow_mode(&self) -> u8 {
+        match self.workspace.session().follow_mode {
+            PlayheadFollowMode::Page => 1,
+            PlayheadFollowMode::Continuous => 2,
+            _ => 0,
+        }
+    }
+
+    /// Active direct-manipulation tool mode: `0` = Select, `1` = Trim, `2` = Roll, `3` = Ripple, `4` = Razor.
+    pub fn set_tool_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let mode = match checked_u8(mode)? {
+                0 => EditToolMode::Select,
+                1 => EditToolMode::Trim,
+                2 => EditToolMode::Roll,
+                3 => EditToolMode::Ripple,
+                4 => EditToolMode::Razor,
+                _ => return Err(js_error("invalid tool mode")),
+            };
+            studio.workspace.session_mut().tool_mode = mode;
+            Ok(())
+        })
+    }
+
+    pub fn tool_mode(&self) -> u8 {
+        match self.workspace.session().tool_mode {
+            EditToolMode::Trim => 1,
+            EditToolMode::Roll => 2,
+            EditToolMode::Ripple => 3,
+            EditToolMode::Razor => 4,
+            _ => 0,
+        }
+    }
+
+    /// Retime cage pivot mode: `0` = `OppositeEdge`, `1` = `SelectionCenter`, `2` = `Playhead`.
+    pub fn set_retime_pivot_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let mode = match checked_u8(mode)? {
+                0 => RetimePivotMode::OppositeEdge,
+                1 => RetimePivotMode::SelectionCenter,
+                2 => RetimePivotMode::Playhead,
+                _ => return Err(js_error("invalid retime pivot mode")),
+            };
+            studio.workspace.session_mut().retime_pivot_mode = mode;
+            Ok(())
+        })
+    }
+
+    pub fn retime_pivot_mode(&self) -> u8 {
+        match self.workspace.session().retime_pivot_mode {
+            RetimePivotMode::SelectionCenter => 1,
+            RetimePivotMode::Playhead => 2,
+            _ => 0,
+        }
+    }
+
+    /// Returns the canonical `dopesheet::studio::TimelinePalette` JSON tokens for a theme preset:
+    /// `0` = Dark Studio, `1` = Light Studio, `2` = High Contrast.
+    #[allow(clippy::unused_self)]
+    pub fn palette_json(&self, preset: f64) -> Result<String, JsValue> {
+        let palette = match checked_u8(preset)? {
+            0 => TimelinePalette::dark_studio(),
+            1 => TimelinePalette::light_studio(),
+            2 => TimelinePalette::high_contrast(),
+            _ => return Err(js_error("invalid palette preset")),
+        };
+        Ok(serialize_palette(&palette))
     }
 
     /// Switch keyboard bindings to Default (0), Blender (1), Maya (2), or DAW (3).
@@ -138,4 +236,111 @@ impl WasmStudio {
             Ok(())
         })
     }
+}
+
+fn push_css_color(out: &mut String, color: Rgba8) {
+    if color.a == 255 {
+        let _ = write!(out, "\"#{:02x}{:02x}{:02x}\"", color.r, color.g, color.b);
+    } else {
+        let alpha = f32::from(color.a) / 255.0;
+        let _ = write!(
+            out,
+            "\"rgba({},{},{},{:.3})\"",
+            color.r, color.g, color.b, alpha
+        );
+    }
+}
+
+fn serialize_palette(p: &TimelinePalette) -> String {
+    let mut out = String::with_capacity(1400);
+    out.push('{');
+    let fields: [(&str, Rgba8); 41] = [
+        ("canvas", p.canvas),
+        ("header", p.header),
+        ("row", p.row),
+        ("alternate_row", p.alternate_row),
+        ("group_row", p.group_row),
+        ("selected_row", p.selected_row),
+        ("hover_row", p.hover_row),
+        ("border", p.border),
+        ("grid", p.grid),
+        ("grid_minor", p.grid_minor),
+        ("text", p.text),
+        ("muted_text", p.muted_text),
+        ("playhead", p.playhead),
+        ("selection", p.selection),
+        ("selection_fill", p.selection_fill),
+        ("hover_accent", p.hover_accent),
+        ("snap", p.snap),
+        ("value_snap", p.value_snap),
+        ("retime", p.retime),
+        ("marquee_fill", p.marquee_fill),
+        ("marquee_stroke", p.marquee_stroke),
+        ("constraint_wall", p.constraint_wall),
+        ("loop_active", p.loop_active),
+        ("loop_inactive", p.loop_inactive),
+        ("work_range", p.work_range),
+        ("hold_span", p.hold_span),
+        ("ghost_key", p.ghost_key),
+        ("mute_active", p.mute_active),
+        ("solo_active", p.solo_active),
+        ("lock_active", p.lock_active),
+        ("modifier", p.modifier),
+        ("clip", p.clip),
+        ("clip_fade", p.clip_fade),
+        ("crossfade", p.crossfade),
+        ("marker", p.marker),
+        ("tangent_auto_clamped", p.tangent_auto_clamped),
+        ("tangent_auto", p.tangent_auto),
+        ("tangent_vector", p.tangent_vector),
+        ("tangent_aligned", p.tangent_aligned),
+        ("tangent_free", p.tangent_free),
+        ("axis_x", p.axis_x),
+    ];
+    for (name, color) in fields {
+        let _ = write!(out, "\"{name}\":");
+        push_css_color(&mut out, color);
+        out.push(',');
+    }
+    for (name, color) in [
+        ("axis_y", p.axis_y),
+        ("axis_z", p.axis_z),
+        ("axis_w", p.axis_w),
+    ] {
+        let _ = write!(out, "\"{name}\":");
+        push_css_color(&mut out, color);
+        out.push(',');
+    }
+    out.push_str("\"axis_colors\":[");
+    for (i, color) in [p.axis_x, p.axis_y, p.axis_z, p.axis_w].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_css_color(&mut out, *color);
+    }
+    out.push_str("],\"tangent_colors\":[");
+    for (i, color) in [
+        p.tangent_auto_clamped,
+        p.tangent_auto,
+        p.tangent_vector,
+        p.tangent_aligned,
+        p.tangent_free,
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            out.push(',');
+        }
+        push_css_color(&mut out, *color);
+    }
+    out.push_str("],\"curve_colors\":[");
+    for (i, color) in p.curve_colors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_css_color(&mut out, *color);
+    }
+    out.push_str("]}");
+    out
 }
