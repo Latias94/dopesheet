@@ -119,8 +119,15 @@ child_host.set_history_policy(HistoryPolicy::External);
 let child_doc_id = seq.register_doc(child_host, "Shot 010")?;
 
 // Bind SubSequenceRef -> child DocId and drill into the clip.
-seq.bind_subsequence(SubSequenceRef::new(DocId(1), PayloadId(100)), child_doc_id);
-seq.drill_into_clip(clip_id)?;
+seq.bind_subsequence(
+    SubSequenceRef {
+        scope_doc_id: DocId(1),
+        target_key: PayloadId(100),
+    },
+    child_doc_id,
+);
+let root_pane = seq.active_primary_pane().expect("root primary pane");
+seq.drill_into_clip(root_pane, lane, clip_id)?;
 
 // Child slot has its own independent MultiViewHost, HistoryStack, PendingTransaction,
 // and dimmed parent `context_range` curtain in the Overlay layer.
@@ -140,32 +147,26 @@ let _popped_to = seq.pop_subsequence()?;
 For multi-channel Inspector controls (`ColorRgba` pickers, `Vec2`/`Vec3`/`Vec4`/`Euler` scrubbers), use `dopesheet::studio::CompoundEditSession` so dragging a color wheel shows live multi-pane previews (`0 B` strip updates) and collapses the entire drag into **one** Undo entry under both `Immediate` and `External` policies:
 
 ```rust
-use dopesheet::studio::{CompoundCommitPlan, CompoundEditSession, InspectorModel};
-use dopesheet::transaction::apply_delta;
+use dopesheet::studio::InspectorModel;
+use dopesheet::time::Tick;
 
-// 1. Inspect a locked (ChannelGroupId, member TrackIds, Tick) snapshot.
-let snapshot = InspectorModel::inspect_compound(doc, group_id, tick)?;
+// 1. Inspect a locked (ChannelGroupId, member TrackIds, Tick) snapshot from the pane selection.
+let selection = &host.pane(pane).expect("pane").session().selection;
+if let Some(snapshot) = InspectorModel::inspect_compound(host.doc(), selection, fallback_tick) {
+    // 2. Begin: registers one host-managed CompoundEditSession so live preview updates
+    //    are visible across all panes and survive snapshot rebuilds.
+    host.begin_compound_edit(pane, &snapshot)?;
 
-// 2. Begin: opens one multi-key PreviewWorkspace lease over existing keys at `tick`.
-let mut edit = CompoundEditSession::begin(doc, session_id, &snapshot)?;
+    // 3. Live drag frames: update only touched channels (`dirty_mask`); untouched channels stay raw.
+    host.update_compound_edit(pane, &[0.9, 0.2, 0.1, 1.0], 0b0111)?;
 
-// 3. Live drag frames: update only touched channels (`dirty_mask`); untouched channels stay raw.
-edit.update(doc, &[0.9, 0.2, 0.1, 1.0], 0b0111)?;
-
-// 4. Release: non-consuming freeze (`PreparedEdit` when updating existing keys, `EditDelta` if inserting).
-match edit.prepare_commit(doc)? {
-    Some(CompoundCommitPlan::Prepared(prepared)) => {
-        // Under CommitPolicy::Immediate: publish_prepared + record 1 Undo entry.
-        // Under CommitPolicy::External: hand `prepared` to host gate; on Reject call `edit.cancel(doc)`.
-        let _applied = doc.publish_prepared(prepared)?;
-    }
-    Some(CompoundCommitPlan::Delta(delta)) => {
-        let _applied = apply_delta(doc, &delta)?;
-    }
-    None => {
-        // No net value change — cancel cleanly without touching Redo.
-        edit.cancel(doc)?;
-    }
+    // 4. Release: works identically under CommitPolicy::{Immediate, External} and
+    //    HistoryPolicy::{Internal, External} with a single Undo record.
+    //    - Immediate: publishes atomically and records 1 Undo entry (or queues 1 TimelineUndoRecord).
+    //    - External: freezes the live preview in one PendingTransaction until
+    //      `host.accept_pending()` (1 Undo record) or `host.reject_pending()` (restores Begin cleanly).
+    //    - To abort mid-drag (e.g., Escape): call `host.cancel_compound_edit()?`.
+    let _receipt = host.commit_compound_edit(pane, "Edit RGBA")?;
 }
 ```
 
@@ -183,7 +184,7 @@ All Studio interaction state machines live in `dopesheet::studio` so `dopesheet-
 | **`InlineRenameState`** | `DocumentStamp`-validated Outliner inline track rename draft (`F2`) reusing `plan_rename_track` | `begin`, `set_buffer`, `commit`, `cancel` |
 | **`FilterChipState`** | Round-trips structured Outliner filter chips (`name_query`, `animated_only`, `selected_only`, `has_modifiers_only`, `locked_filter`, `kind_mask`) with `TrackFilter` | `from_filter`, `to_filter`, `toggle_kind`, `cycle_locked_filter` |
 | **`StudioFocusRing`** | Cyclic `Tab` / `Shift+Tab` panel focus traversal (`Toolbar -> [Breadcrumb] -> Outliner -> TimelineCanvas -> Inspector`), skipping `Breadcrumb` when unnested | `StudioFocusRing::new`, `set_has_breadcrumb`, `next`, `prev` |
-| **`ContextMenuModel`** | Right-click target locking (`DocumentStamp`-bound) + declarative `MenuEntry` tree + unified execution across session toggles, clipboard copy, `BeginRename`, `DrillIntoClip`, and document `EditDelta`s | `lock_target`, `build_entries`, `execute_action` |
+| **`ContextMenuModel`** | Right-click target locking (`DocumentStamp`-bound) + declarative `MenuEntry` tree + unified execution across session toggles, clipboard copy, `BeginRename`, `DrillIntoClip`, and document `EditDelta`s | `lock_target`, `build_menu_entries`, `execute_action` |
 
 ```rust
 use dopesheet::studio::{
@@ -217,7 +218,9 @@ match menu.execute_action(doc, session, Some(clipboard), StudioContextAction::To
         rename.begin(doc, track);
     }
     ContextExecutionPlan::DrillIntoClip(clip) => {
-        seq.drill_into_clip(clip)?;
+        if let Some(track) = menu.locked().and_then(|t| t.track) {
+            seq.drill_into_clip(pane, track, clip)?;
+        }
     }
     ContextExecutionPlan::Copied(copied) => {
         *clipboard = copied;
@@ -229,7 +232,7 @@ let mut focus = StudioFocusRing::new(false);
 let _next = focus.next();
 let mut chips = FilterChipState::from_filter(&session.track_filter);
 chips.toggle_modifiers_only();
-*session.track_filter = chips.to_filter();
+session.track_filter = chips.to_filter();
 ```
 
 ---
@@ -277,9 +280,9 @@ Fine-grained GPU sub-buffer patching via `update.damage`:
 2. Call `studio.update_snapshot()` and read `studio.dirty_ranges_len()` + `studio.copy_dirty_ranges_into(patchBuf)`.
 3. Apply 4-word patch records `[bufferId, firstElem, patchLen, newTotalLen]` with `studio.copy_range_into(bufferId, firstElem, patchLen, dstSubarray)`.
    - **Buffers `68..=87`** (20 new Schema 5 buffers): `ripple_ghosts` (`68..=69`), `ghost_curves` (`70..=71`), `razor_guide` (`72..=73`), `color_strips/stops` (`74..=76`), `discrete_bands/labels` (`77..=79`), `quat_discontinuities` (`80..=81`), `ruler_markers` (`82..=83`), `curve_flags` (`84`), `overlay_ranges` (`85`), `clip_warp_points` (`86..=87`).
-   - `row_data` uses a 10-word stride (words `8..=9` carry UTF-8 byte `name_match` `(start_u32, end_u32)` without `u16` truncation); `curve_data` word 3 byte 3 packs `QuatComponent` role; `hover_target` adds kind `10 = MarkerEdge` and `11 = RazorCut`; `drag_feedback_data` preserves full 64-bit ticks as dual words.
+   - `row_data` uses a 10-word stride (words `8..=9` carry UTF-8 byte `name_match` `(start_u32, end_u32)` without `u16` truncation); `curve_data` word 3 byte 3 packs `QuatComponent` role; `hover_target` adds kind `10 = MarkerEdge`, `11 = RazorCut`, and `12 = ClipWarpKey`; `drag_feedback_data` preserves full 64-bit ticks as dual words.
    - Pure playback produces `dirty_ranges_len() === 0`; pure hover / Razor hover touches only interaction buffers; `GhostCurveBank` toggles touch only overlay buffers (`70..=71`); `CurveIsolationMode::Off <-> DimUnpinned` patches `curve_flags` (`84`) only.
-4. **Safe Low-Frequency Panel Bridge (`--no-default-features` stays `serde`-free)**: All 64-bit IDs and ticks in panel JSON payloads are encoded as decimal strings (never lossy JS `Number`). Every panel mutation (`jump_history`, `rename_track`, `finish_reparent_drop`, `inspector_apply`, `execute_context_action`) validates its `DocumentStamp` / `HistoryJumpStamp` token before mutating.
+4. **Safe Low-Frequency Panel Bridge (`--no-default-features` stays `serde`-free)**: All 64-bit IDs and ticks in panel JSON payloads are encoded as decimal strings (never lossy JS `Number`). Every panel mutation (`jump_history`, `commit_rename`, `finish_reparent_drop`, `apply_inspector_compound`, `execute_context_action`) validates its `DocumentStamp` / `HistoryJumpStamp` token before mutating.
 
 ### Native C/C++ (`dopesheet-ffi`, `DS_ABI_VERSION = 1`)
 

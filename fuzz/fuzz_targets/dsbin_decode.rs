@@ -5,10 +5,11 @@ use dopesheet::binary::{
     DSBIN_HEADER_LEN, DSBIN_MAGIC, DSBIN_VERSION, DecodeLimits, decode_doc_with_limits, encode_doc,
     encode_doc_v1_compatible, inspect_header,
 };
-use dopesheet::curve::{KeyTangent, TangentFlags, TangentMode};
-use dopesheet::model::dto::TimelineDocDto;
+use dopesheet::curve::{CurveModifier, KeyTangent, TangentFlags, TangentMode};
+use dopesheet::model::dto::{ArenaDto, TimelineDocDto, TrackKindDto};
 use dopesheet::model::{
-    DiscreteKind, LayerOrderPolicy, LayerStackDirection, TimelineDoc, TrackKind,
+    Clip, ClipFades, ClipTimeWarp, CrossfadeEdge, DiscreteKind, FadeCurve, FadeEnvelope,
+    LayerOrderPolicy, LayerStackDirection, Marker, TimelineDoc, TrackKind, TransitionEnvelope,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -60,7 +61,210 @@ fn assert_quat_slice_bits_eq(a: &[[f64; 4]], b: &[[f64; 4]]) {
     }
 }
 
-fn assert_docs_canonical_eq(a: &TimelineDoc, b: &TimelineDoc) {
+fn assert_modifier_bits_eq(a: &CurveModifier, b: &CurveModifier) {
+    match (*a, *b) {
+        (
+            CurveModifier::Stepped {
+                step_ticks: sa,
+                offset_ticks: oa,
+                range: ra,
+            },
+            CurveModifier::Stepped {
+                step_ticks: sb,
+                offset_ticks: ob,
+                range: rb,
+            },
+        ) => {
+            assert_eq!(sa, sb);
+            assert_eq!(oa, ob);
+            assert_eq!(ra, rb);
+        }
+        (
+            CurveModifier::Noise {
+                scale_ticks: sa,
+                strength: sta,
+                phase_ticks: pa,
+                seed: sda,
+                octaves: oa,
+                range: ra,
+            },
+            CurveModifier::Noise {
+                scale_ticks: sb,
+                strength: stb,
+                phase_ticks: pb,
+                seed: sdb,
+                octaves: ob,
+                range: rb,
+            },
+        ) => {
+            assert_eq!(sa.to_bits(), sb.to_bits());
+            assert_eq!(sta.to_bits(), stb.to_bits());
+            assert_eq!(pa.to_bits(), pb.to_bits());
+            assert_eq!(sda, sdb);
+            assert_eq!(oa, ob);
+            assert_eq!(ra, rb);
+        }
+        (
+            CurveModifier::Wave {
+                shape: sha,
+                blend: bla,
+                period_ticks: pea,
+                amplitude: ama,
+                phase: pha,
+                offset: ofa,
+                range: ra,
+            },
+            CurveModifier::Wave {
+                shape: shb,
+                blend: blb,
+                period_ticks: peb,
+                amplitude: amb,
+                phase: phb,
+                offset: ofb,
+                range: rb,
+            },
+        ) => {
+            assert_eq!(sha, shb);
+            assert_eq!(bla, blb);
+            assert_eq!(pea.to_bits(), peb.to_bits());
+            assert_eq!(ama.to_bits(), amb.to_bits());
+            assert_eq!(pha.to_bits(), phb.to_bits());
+            assert_eq!(ofa.to_bits(), ofb.to_bits());
+            assert_eq!(ra, rb);
+        }
+        (
+            CurveModifier::Limits {
+                min_v: mina,
+                max_v: maxa,
+                range: ra,
+            },
+            CurveModifier::Limits {
+                min_v: minb,
+                max_v: maxb,
+                range: rb,
+            },
+        ) => {
+            assert_eq!(mina.map(f64::to_bits), minb.map(f64::to_bits));
+            assert_eq!(maxa.map(f64::to_bits), maxb.map(f64::to_bits));
+            assert_eq!(ra, rb);
+        }
+        _ => panic!("curve modifier variant mismatch: {a:?} vs {b:?}"),
+    }
+}
+
+fn assert_fade_curve_bits_eq(a: &FadeCurve, b: &FadeCurve) {
+    match (*a, *b) {
+        (FadeCurve::Linear, FadeCurve::Linear) | (FadeCurve::SmoothStep, FadeCurve::SmoothStep) => {
+        }
+        (
+            FadeCurve::CubicBezier {
+                x1: ax1,
+                y1: ay1,
+                x2: ax2,
+                y2: ay2,
+            },
+            FadeCurve::CubicBezier {
+                x1: bx1,
+                y1: by1,
+                x2: bx2,
+                y2: by2,
+            },
+        ) => {
+            assert_eq!(ax1.to_bits(), bx1.to_bits());
+            assert_eq!(ay1.to_bits(), by1.to_bits());
+            assert_eq!(ax2.to_bits(), bx2.to_bits());
+            assert_eq!(ay2.to_bits(), by2.to_bits());
+        }
+        (
+            FadeCurve::Exponential { exponent: ea },
+            FadeCurve::Exponential { exponent: eb },
+        ) => {
+            assert_eq!(ea.to_bits(), eb.to_bits());
+        }
+        _ => panic!("fade curve variant mismatch: {a:?} vs {b:?}"),
+    }
+}
+
+fn assert_fade_envelope_bits_eq(a: &FadeEnvelope, b: &FadeEnvelope) {
+    assert_eq!(a.start, b.start);
+    assert_eq!(a.duration, b.duration);
+    assert_fade_curve_bits_eq(&a.curve, &b.curve);
+}
+
+fn assert_clip_fades_bits_eq(a: &ClipFades, b: &ClipFades) {
+    match (&a.incoming, &b.incoming) {
+        (None, None) => {}
+        (Some(fa), Some(fb)) => assert_fade_envelope_bits_eq(fa, fb),
+        _ => panic!("clip incoming fade presence mismatch"),
+    }
+    match (&a.outgoing, &b.outgoing) {
+        (None, None) => {}
+        (Some(fa), Some(fb)) => assert_fade_envelope_bits_eq(fa, fb),
+        _ => panic!("clip outgoing fade presence mismatch"),
+    }
+}
+
+fn assert_transition_envelope_bits_eq(a: &TransitionEnvelope, b: &TransitionEnvelope) {
+    assert_eq!(a.rising_clip.raw(), b.rising_clip.raw());
+    assert_fade_envelope_bits_eq(&a.phase, &b.phase);
+}
+
+fn assert_time_warp_bits_eq(a: &ClipTimeWarp, b: &ClipTimeWarp) {
+    match (*a, *b) {
+        (ClipTimeWarp::Linear(sa), ClipTimeWarp::Linear(sb)) => {
+            assert_eq!(sa.to_bits(), sb.to_bits());
+        }
+        (ClipTimeWarp::Curve(ra), ClipTimeWarp::Curve(rb)) => {
+            assert_eq!(ra.0.raw(), rb.0.raw());
+        }
+        _ => panic!("clip time_warp variant mismatch: {a:?} vs {b:?}"),
+    }
+}
+
+fn assert_clip_bits_eq(a: &Clip, b: &Clip) {
+    assert_eq!(a.id.raw(), b.id.raw());
+    assert_eq!(a.start, b.start);
+    assert_eq!(a.duration, b.duration);
+    assert_eq!(a.source_in, b.source_in);
+    assert_eq!(a.source_rate, b.source_rate);
+    assert_eq!(a.available_range, b.available_range);
+    assert_eq!(a.warp_phase_offset, b.warp_phase_offset);
+    assert_time_warp_bits_eq(&a.time_warp, &b.time_warp);
+    assert_eq!(a.loop_mode, b.loop_mode);
+    assert_clip_fades_bits_eq(&a.fades, &b.fades);
+    assert_eq!(
+        a.link_group.map(|id| id.raw()),
+        b.link_group.map(|id| id.raw())
+    );
+    assert_eq!(a.payload, b.payload);
+}
+
+fn assert_crossfade_bits_eq(a: &CrossfadeEdge, b: &CrossfadeEdge) {
+    assert_eq!(a.id.raw(), b.id.raw());
+    assert_eq!(a.track.raw(), b.track.raw());
+    assert_eq!(a.left_clip.raw(), b.left_clip.raw());
+    assert_eq!(a.right_clip.raw(), b.right_clip.raw());
+    assert_transition_envelope_bits_eq(&a.envelope, &b.envelope);
+}
+
+fn assert_marker_eq(a: &Marker, b: &Marker) {
+    assert_eq!(a.id.raw(), b.id.raw());
+    assert_eq!(a.range, b.range);
+    assert_eq!(a.payload, b.payload);
+    assert_eq!(a.color_token, b.color_token);
+    assert_eq!(a.label, b.label);
+}
+
+fn assert_arena_slots_eq<K: Copy + Eq + core::fmt::Debug, T>(a: &ArenaDto<K, T>, b: &ArenaDto<K, T>) {
+    assert_eq!(a.live.len(), b.live.len());
+    for ((ka, _), (kb, _)) in a.live.iter().zip(&b.live) {
+        assert_eq!(ka, kb);
+    }
+    assert_eq!(a.vacant, b.vacant);
+    assert_eq!(a.high_water, b.high_water);
+}
+
+fn assert_canonical_doc_eq(a: &TimelineDoc, b: &TimelineDoc) {
     assert_eq!(a.doc_id(), b.doc_id());
     assert_eq!(a.history_head(), b.history_head());
     assert_eq!(a.publish_rev(), b.publish_rev());
@@ -68,20 +272,45 @@ fn assert_docs_canonical_eq(a: &TimelineDoc, b: &TimelineDoc) {
     assert_eq!(a.layer_order_policy(), b.layer_order_policy());
     assert_eq!(a.layer_stack_direction(), b.layer_stack_direction());
     assert_eq!(a.explicit_layer_order(), b.explicit_layer_order());
+
+    // Timebase: ticks/sec, frame rate, tempo map (bit-exact f64), and time signatures.
+    let (ta, tb) = (a.timebase(), b.timebase());
+    assert_eq!(ta.ticks_per_second, tb.ticks_per_second);
+    assert_eq!(ta.frame_rate, tb.frame_rate);
+    assert_eq!(ta.tempo_map.points().len(), tb.tempo_map.points().len());
+    for (pa, pb) in ta.tempo_map.points().iter().zip(tb.tempo_map.points()) {
+        assert_eq!(pa.beat.to_bits(), pb.beat.to_bits());
+        assert_eq!(pa.bpm.to_bits(), pb.bpm.to_bits());
+        assert_eq!(pa.curve, pb.curve);
+    }
+    assert_eq!(ta.time_sig_map.changes(), tb.time_sig_map.changes());
+
+    // Channel groups (IDs including generation, variants, member track lists, EulerOrder & AngleUnit).
+    let groups_a: Vec<_> = a.channel_groups().map(|(id, g)| (id.raw(), *g)).collect();
+    let groups_b: Vec<_> = b.channel_groups().map(|(id, g)| (id.raw(), *g)).collect();
+    assert_eq!(groups_a, groups_b);
+
+    // Full sorted payload metadata table.
     assert_eq!(a.payload_meta().entries(), b.payload_meta().entries());
     assert_eq!(a.root_tracks(), b.root_tracks());
-    assert_eq!(a.tracks().count(), b.tracks().count());
 
-    for (tid, entry_a) in a.tracks() {
-        let entry_b = b
-            .track(tid)
-            .expect("round-tripped dsbin must retain every track ID");
+    // Tracks in deterministic slot order with full TrackId (index + generation) and field parity.
+    let tracks_a: Vec<_> = a.tracks().collect();
+    let tracks_b: Vec<_> = b.tracks().collect();
+    assert_eq!(tracks_a.len(), tracks_b.len());
+    for ((tid_a, entry_a), (tid_b, entry_b)) in tracks_a.into_iter().zip(tracks_b) {
+        assert_eq!(tid_a.raw(), tid_b.raw());
+        assert_eq!(entry_a.revision(), entry_b.revision());
+        assert_eq!(
+            entry_a.parent().map(|id| id.raw()),
+            entry_b.parent().map(|id| id.raw())
+        );
+        assert_eq!(entry_a.children(), entry_b.children());
         assert_eq!(entry_a.properties().name, entry_b.properties().name);
         assert_eq!(entry_a.properties().flags, entry_b.properties().flags);
         assert_eq!(entry_a.properties().unit, entry_b.properties().unit);
         assert_eq!(entry_a.properties().binding, entry_b.properties().binding);
-        assert_eq!(entry_a.parent(), entry_b.parent());
-        assert_eq!(entry_a.children(), entry_b.children());
+
         match (entry_a.kind(), entry_b.kind()) {
             (TrackKind::Group, TrackKind::Group) => {}
             (TrackKind::Curve(ca), TrackKind::Curve(cb)) => {
@@ -107,6 +336,10 @@ fn assert_docs_canonical_eq(a: &TimelineDoc, b: &TimelineDoc) {
                         cb.pre_value_by_key(kid).map(f64::to_bits)
                     );
                 }
+                assert_eq!(ca.modifiers().len(), cb.modifiers().len());
+                for (ma, mb) in ca.modifiers().iter().zip(cb.modifiers()) {
+                    assert_modifier_bits_eq(ma, mb);
+                }
             }
             (TrackKind::Quat(qa), TrackKind::Quat(qb)) => {
                 assert_eq!(qa.times(), qb.times());
@@ -125,13 +358,102 @@ fn assert_docs_canonical_eq(a: &TimelineDoc, b: &TimelineDoc) {
                 assert_eq!(da.key_types(), db.key_types());
             }
             (TrackKind::Clip(ca), TrackKind::Clip(cb)) => {
+                assert_eq!(ca.policy(), cb.policy());
                 assert_eq!(ca.clips(), cb.clips());
+                assert_eq!(ca.max_end(), cb.max_end());
+                for &cid in ca.clips() {
+                    assert_eq!(a.clip_owner(cid), b.clip_owner(cid));
+                    let clip_a = a
+                        .clip(cid)
+                        .expect("clip track handle must resolve in source doc");
+                    let clip_b = b
+                        .clip(cid)
+                        .expect("round-tripped dsbin must retain every clip");
+                    assert_clip_bits_eq(clip_a, clip_b);
+                    if let Some(lg_id) = clip_a.link_group {
+                        assert_eq!(
+                            a.link_group(lg_id).map(|g| g.clips()),
+                            b.link_group(lg_id).map(|g| g.clips())
+                        );
+                    }
+                }
             }
             (TrackKind::Marker(ma), TrackKind::Marker(mb)) => {
                 assert_eq!(ma.markers(), mb.markers());
+                assert_eq!(ma.max_end(), mb.max_end());
+                assert_eq!(ma.has_ranges(), mb.has_ranges());
+                for &mid in ma.markers() {
+                    assert_eq!(a.marker_owner(mid), b.marker_owner(mid));
+                    let marker_a = a
+                        .marker(mid)
+                        .expect("marker track handle must resolve in source doc");
+                    let marker_b = b
+                        .marker(mid)
+                        .expect("round-tripped dsbin must retain every marker");
+                    assert_marker_eq(marker_a, marker_b);
+                }
             }
-            _ => panic!("round-tripped track kind mismatch for {tid:?}"),
+            _ => panic!("round-tripped track kind mismatch for {tid_a:?}"),
         }
+    }
+
+    // Full DTO arena parity: crossfades/transitions, link groups, vacant & high-water slot marks.
+    let dto_a = TimelineDocDto::from(a);
+    let dto_b = TimelineDocDto::from(b);
+    assert_arena_slots_eq(&dto_a.tracks, &dto_b.tracks);
+    assert_arena_slots_eq(&dto_a.clips, &dto_b.clips);
+    assert_arena_slots_eq(&dto_a.transitions, &dto_b.transitions);
+    assert_arena_slots_eq(&dto_a.markers, &dto_b.markers);
+    assert_arena_slots_eq(&dto_a.link_groups, &dto_b.link_groups);
+    assert_arena_slots_eq(&dto_a.channel_groups, &dto_b.channel_groups);
+
+    for ((_, track_a), (_, track_b)) in dto_a.tracks.live.iter().zip(&dto_b.tracks.live) {
+        match (&track_a.kind, &track_b.kind) {
+            (TrackKindDto::Curve(ca), TrackKindDto::Curve(cb)) => {
+                assert_eq!(ca.vacant_keys, cb.vacant_keys);
+                assert_eq!(ca.key_high_water, cb.key_high_water);
+            }
+            (TrackKindDto::Quat(qa), TrackKindDto::Quat(qb)) => {
+                assert_eq!(qa.vacant_keys, qb.vacant_keys);
+                assert_eq!(qa.key_high_water, qb.key_high_water);
+            }
+            (TrackKindDto::Discrete(da), TrackKindDto::Discrete(db)) => {
+                assert_eq!(da.vacant_keys, db.vacant_keys);
+                assert_eq!(da.key_high_water, db.key_high_water);
+            }
+            _ => {}
+        }
+    }
+
+    for (tid, _) in &dto_a.transitions.live {
+        let edge_a = a
+            .transition(*tid)
+            .expect("live transition handle must resolve in source doc");
+        let edge_b = b
+            .transition(*tid)
+            .expect("round-tripped dsbin must retain every transition");
+        assert_crossfade_bits_eq(edge_a, edge_b);
+        let pair_a = a
+            .crossfade(edge_a.track, edge_a.left_clip, edge_a.right_clip)
+            .expect("transition pair index must resolve in source doc");
+        let pair_b = b
+            .crossfade(edge_b.track, edge_b.left_clip, edge_b.right_clip)
+            .expect("transition pair index must resolve in round-tripped doc");
+        assert_crossfade_bits_eq(pair_a, pair_b);
+    }
+
+    for ((lg_id_a, clips_a), (lg_id_b, clips_b)) in dto_a
+        .link_groups
+        .live
+        .iter()
+        .zip(&dto_b.link_groups.live)
+    {
+        assert_eq!(lg_id_a.raw(), lg_id_b.raw());
+        assert_eq!(clips_a, clips_b);
+        assert_eq!(
+            a.link_group(*lg_id_a).map(|g| g.clips()),
+            b.link_group(*lg_id_b).map(|g| g.clips())
+        );
     }
 }
 
@@ -223,7 +545,7 @@ fn check_bytes(bytes: &[u8], limits: DecodeLimits) {
         };
         let roundtrip = decode_doc_with_limits(&reencoded, rt_limits)
             .expect("re-encoded valid dsbin must decode under compatible limits");
-        assert_docs_canonical_eq(&doc, &roundtrip);
+        assert_canonical_doc_eq(&doc, &roundtrip);
         let reencoded_again =
             encode_doc(&roundtrip).expect("round-tripped doc must encode deterministically");
         assert_eq!(reencoded, reencoded_again);
@@ -232,7 +554,7 @@ fn check_bytes(bytes: &[u8], limits: DecodeLimits) {
         let dto = TimelineDocDto::from(&doc);
         let from_dto =
             TimelineDoc::try_from(dto.clone()).expect("canonical DTO of valid doc must restore");
-        assert_docs_canonical_eq(&doc, &from_dto);
+        assert_canonical_doc_eq(&doc, &from_dto);
         assert_eq!(encode_doc(&from_dto).unwrap(), reencoded);
 
         // 3. Strict v1 downgrade eligibility oracle.
@@ -249,7 +571,7 @@ fn check_bytes(bytes: &[u8], limits: DecodeLimits) {
                 };
                 let v1_roundtrip = decode_doc_with_limits(&v1_bytes, v1_limits)
                     .expect("eligible v1 downgrade must decode cleanly");
-                assert_docs_canonical_eq(&doc, &v1_roundtrip);
+                assert_canonical_doc_eq(&doc, &v1_roundtrip);
                 assert_eq!(encode_doc(&v1_roundtrip).unwrap(), reencoded);
             }
             Err(_) => {
