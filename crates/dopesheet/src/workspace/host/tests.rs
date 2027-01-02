@@ -1008,3 +1008,576 @@ fn wave4_linked_loop_disable_reenable_and_external_clip_fade_freeze() {
         Some(peer_override)
     );
 }
+
+#[cfg(feature = "nle")]
+#[test]
+fn external_commit_policy_freezes_and_rolls_back_nle_clip_drags() {
+    use crate::interaction::{EditToolMode, Modifiers, TimelineKey};
+    use crate::model::{Clip, ClipTrack};
+    use crate::time::FrameRate;
+
+    let mut doc = TimelineDoc::new(DocId(7801));
+    let track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut c1 = Clip::new(
+        TickRange::try_new(Tick(100), Tick(100)).unwrap(),
+        Tick(50),
+        FrameRate::default(),
+        PayloadId(1),
+    )
+    .unwrap();
+    c1.available_range = Some(TickRange::try_new(Tick(0), Tick(300)).unwrap());
+    let c1_id = doc.add_clip(track, c1).unwrap();
+
+    let mut c2 = Clip::new(
+        TickRange::try_new(Tick(250), Tick(100)).unwrap(),
+        Tick(50),
+        FrameRate::default(),
+        PayloadId(2),
+    )
+    .unwrap();
+    c2.available_range = Some(TickRange::try_new(Tick(0), Tick(300)).unwrap());
+    let c2_id = doc.add_clip(track, c2).unwrap();
+
+    let mut c3 = Clip::new(
+        TickRange::try_new(Tick(400), Tick(100)).unwrap(),
+        Tick(50),
+        FrameRate::default(),
+        PayloadId(3),
+    )
+    .unwrap();
+    c3.available_range = Some(TickRange::try_new(Tick(0), Tick(300)).unwrap());
+    let c3_id = doc.add_clip(track, c3).unwrap();
+
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    host.set_commit_policy(CommitPolicy::External);
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 600.0,
+        canvas_px: (600.0, 220.0),
+        ..Default::default()
+    };
+    let p1 = host.create_pane(vp).unwrap();
+    let p2 = host.create_pane(vp).unwrap();
+    for id in [p1, p2] {
+        let s = host.pane_mut(id).unwrap().session_mut();
+        s.snap_config.enabled_time = false;
+        s.profile.drag_threshold_px = 0.0;
+        s.ripple_options.preview = crate::nle::RipplePreviewMode::LiveReflow;
+    }
+    let mods = Modifiers::default();
+
+    // Helper: fetch center y of track clips.
+    let clip_y = host.update_snapshot(p1).unwrap().1.clips[0].row_y + 4.0;
+
+    // 1. Trim tail of c1: freeze on release, survive WindowBlur, roll back on Escape, then Accept.
+    host.set_tool_mode(p1, EditToolMode::Trim).unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (200.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (220.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().active_gesture(),
+        Some(GestureKind::Trim)
+    );
+    assert!(
+        host.pane(p1)
+            .unwrap()
+            .session()
+            .clip_media_bounds()
+            .is_some()
+    );
+    // Release under External policy freezes preview without committing doc.
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (220.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert_eq!(
+        host.pending_transaction().unwrap().kind(),
+        CommitKind::Trimmed
+    );
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert!(
+        host.pane(p1)
+            .unwrap()
+            .session()
+            .clip_media_bounds()
+            .is_some()
+    );
+    assert_eq!(host.doc().clip(c1_id).unwrap().duration, Tick(100));
+    // LiveReflow preview stays visible on both active pane and peer pane during freeze!
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[0]
+            .range
+            .duration(),
+        Tick(120)
+    );
+    assert_eq!(
+        host.update_snapshot(p2).unwrap().1.clips[0]
+            .range
+            .duration(),
+        Tick(120)
+    );
+
+    // WindowBlur preserves frozen preview.
+    host.dispatch_input(p1, TimelineInput::WindowBlur).unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+
+    // Escape from initiating pane rolls back cleanly.
+    host.dispatch_input(
+        p1,
+        TimelineInput::KeyDown {
+            key: TimelineKey::Escape,
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert!(
+        host.pane(p1)
+            .unwrap()
+            .session()
+            .clip_media_bounds()
+            .is_none()
+    );
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[0]
+            .range
+            .duration(),
+        Tick(100)
+    );
+    assert_eq!(
+        host.update_snapshot(p2).unwrap().1.clips[0]
+            .range
+            .duration(),
+        Tick(100)
+    );
+
+    // Repeat Trim and Accept.
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (200.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (220.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (220.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.accept_pending().unwrap().unwrap();
+    assert!(!host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert!(
+        host.pane(p1)
+            .unwrap()
+            .session()
+            .clip_media_bounds()
+            .is_none()
+    );
+    assert_eq!(host.doc().clip(c1_id).unwrap().duration, Tick(120));
+
+    // 2. Slip c1: freeze, preserve clip_media_bounds, Reject rolls back, Accept commits.
+    host.set_tool_mode(p1, EditToolMode::Slip).unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (150.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (170.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().active_gesture(),
+        Some(GestureKind::Slip)
+    );
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (170.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert_eq!(host.pending_transaction().unwrap().label(), "Slip clip");
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert!(
+        host.pane(p1)
+            .unwrap()
+            .session()
+            .clip_media_bounds()
+            .is_some()
+    );
+    assert_eq!(host.doc().clip(c1_id).unwrap().source_in, Tick(50));
+    host.reject_pending().unwrap();
+    assert!(!host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.doc().clip(c1_id).unwrap().source_in, Tick(50));
+
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (150.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (170.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (170.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.accept_pending().unwrap().unwrap();
+    assert_ne!(host.doc().clip(c1_id).unwrap().source_in, Tick(50));
+
+    // 3. Slide c2 between c1 and c3: freeze, Reject, then Accept.
+    host.set_tool_mode(p1, EditToolMode::Slide).unwrap();
+    let c2_start_before = host.doc().clip(c2_id).unwrap().start;
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (300.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (315.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().active_gesture(),
+        Some(GestureKind::Slide)
+    );
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (315.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert_eq!(host.pending_transaction().unwrap().label(), "Slide clip");
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.doc().clip(c2_id).unwrap().start, c2_start_before);
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[1].range.start(),
+        Tick(265)
+    );
+    host.reject_pending().unwrap();
+    assert_eq!(
+        host.update_snapshot(p1).unwrap().1.clips[1].range.start(),
+        c2_start_before
+    );
+
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (300.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (315.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (315.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.accept_pending().unwrap().unwrap();
+    assert_eq!(host.doc().clip(c2_id).unwrap().start, Tick(265));
+
+    // 4. Ripple c2: freeze, Reject, then Accept shifts both c2 and c3.
+    host.set_tool_mode(p1, EditToolMode::Ripple).unwrap();
+    let c3_start_before = host.doc().clip(c3_id).unwrap().start;
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (300.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (325.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.pane(p1).unwrap().session().active_gesture(),
+        Some(GestureKind::Ripple)
+    );
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (325.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    assert!(host.pending_transaction().is_some());
+    assert_eq!(
+        host.pending_transaction().unwrap().kind(),
+        CommitKind::Rippled
+    );
+    assert!(host.pane(p1).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.doc().clip(c3_id).unwrap().start, c3_start_before);
+    host.reject_pending().unwrap();
+    assert_eq!(host.doc().clip(c3_id).unwrap().start, c3_start_before);
+
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (300.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerMove {
+            pointer_px: (325.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        p1,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (325.0, clip_y),
+            modifiers: mods,
+        },
+    )
+    .unwrap();
+    host.accept_pending().unwrap().unwrap();
+    assert_eq!(
+        host.doc().clip(c3_id).unwrap().start,
+        Tick(c3_start_before.0 + 25)
+    );
+}
+
+#[test]
+fn external_commit_policy_freezes_and_rolls_back_curve_sculpt_and_wave2_forwards() {
+    use crate::DopesheetWorkspace;
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::interaction::{CurveSculptMode, EditToolMode, Modifiers, TimelineKey};
+    use crate::view::{CurveIsolationMode, ViewMode, YAxisMode};
+
+    let mut doc = TimelineDoc::new(DocId(7802));
+    let mut curve = CurveTrack::default();
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, linear))
+        .unwrap();
+    let k1 = curve
+        .insert_key(CurveKey::new(Tick(100), 2.0, linear))
+        .unwrap();
+    let k2 = curve
+        .insert_key(CurveKey::new(Tick(200), 10.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 300.0,
+        value_min: -5.0,
+        value_max: 15.0,
+        canvas_px: (400.0, 260.0),
+        mode: ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        },
+        ..Default::default()
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, vp).unwrap();
+    ws.set_commit_policy(CommitPolicy::External);
+
+    // 1. Capture ghost reference curve before editing + toggle/pin/isolation/tool/context_range forwards.
+    assert_eq!(ws.capture_ghost_curves(&[track]).unwrap(), 1);
+    assert!(!ws.toggle_ghost_curves());
+    assert!(ws.toggle_ghost_curves());
+    assert!(ws.toggle_pin_curve(track));
+    ws.set_curve_isolation(CurveIsolationMode::DimUnpinned);
+    assert_eq!(
+        ws.session().curve_isolation,
+        CurveIsolationMode::DimUnpinned
+    );
+    ws.clear_pinned_curves();
+    assert!(ws.session().pinned_curves.is_empty());
+    ws.set_tool_mode(EditToolMode::Slip);
+    assert_eq!(ws.tool_mode(), EditToolMode::Slip);
+    let ctx = TickRange::try_new(Tick(20), Tick(180)).unwrap();
+    ws.set_context_range(Some(ctx));
+    assert_eq!(ws.context_range(), Some(ctx));
+    ws.set_context_range(None);
+    assert_eq!(ws.context_range(), None);
+
+    // 2. CurveSculpt under CommitPolicy::External: begin -> update -> commit freezes live preview.
+    ws.begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    assert_eq!(ws.active_gesture(), Some(GestureKind::CurveSculpt));
+    assert!(ws.update_curve_sculpt(0.5).unwrap());
+    // Committed doc still has original value 2.0, while preview shows sculpted midpoint 5.0.
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 2.0).abs() < 1e-9);
+    let snap_live = ws.update_snapshot().unwrap().1;
+    let live_k1 = snap_live
+        .graph_keys
+        .iter()
+        .find(|k| k.key_id == k1)
+        .unwrap()
+        .value;
+    assert!((live_k1 - 5.0).abs() < 1e-6);
+
+    // commit_curve_sculpt stages PendingTransaction without committing under External policy.
+    assert!(ws.commit_curve_sculpt().unwrap().is_none());
+    assert!(ws.pending_transaction().is_some());
+    assert_eq!(ws.pending_transaction().unwrap().label(), "Curve sculpt");
+    assert!(ws.session().is_awaiting_commit());
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 2.0).abs() < 1e-9);
+    // Preview stays frozen while awaiting approval!
+    let snap_frozen = ws.update_snapshot().unwrap().1;
+    let frozen_k1 = snap_frozen
+        .graph_keys
+        .iter()
+        .find(|k| k.key_id == k1)
+        .unwrap()
+        .value;
+    assert!((frozen_k1 - 5.0).abs() < 1e-6);
+
+    // Escape rejects pending CurveSculpt and restores preview back to 2.0.
+    ws.dispatch_input(TimelineInput::KeyDown {
+        key: TimelineKey::Escape,
+        modifiers: Modifiers::default(),
+    })
+    .unwrap();
+    assert!(ws.pending_transaction().is_none());
+    assert!(!ws.session().is_awaiting_commit());
+    assert!(ws.active_gesture().is_none());
+    let snap_rolled = ws.update_snapshot().unwrap().1;
+    let rolled_k1 = snap_rolled
+        .graph_keys
+        .iter()
+        .find(|k| k.key_id == k1)
+        .unwrap()
+        .value;
+    assert!((rolled_k1 - 2.0).abs() < 1e-6);
+
+    // Begin again, cancel_curve_sculpt while frozen also cleans up pending transaction.
+    ws.begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    assert!(ws.update_curve_sculpt(0.8).unwrap());
+    assert!(ws.commit_curve_sculpt().unwrap().is_none());
+    assert!(ws.pending_transaction().is_some());
+    assert!(ws.cancel_curve_sculpt().unwrap());
+    assert!(ws.pending_transaction().is_none());
+    assert!(!ws.session().is_awaiting_commit());
+
+    // Begin again and accept_pending commits atomically with Undo support.
+    ws.begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    assert!(ws.update_curve_sculpt(0.5).unwrap());
+    assert!(ws.commit_active_gesture().unwrap().is_none());
+    assert!(ws.pending_transaction().is_some());
+    ws.accept_pending().unwrap().unwrap();
+    assert!(!ws.session().is_awaiting_commit());
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 5.0).abs() < 1e-6);
+
+    // 3. restore_ghost_curve stages under External policy, and accepting restores original value 2.0.
+    assert!(ws.restore_ghost_curve(track).unwrap().is_none());
+    assert_eq!(
+        ws.pending_transaction().unwrap().label(),
+        "Restore ghost curve"
+    );
+    ws.accept_pending().unwrap().unwrap();
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 2.0).abs() < 1e-6);
+    ws.clear_ghost_curves();
+    assert!(ws.session().ghost_curves().is_empty());
+    let _ = (k0, k2);
+}

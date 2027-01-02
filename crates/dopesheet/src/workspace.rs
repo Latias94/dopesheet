@@ -3,11 +3,13 @@
 mod controls;
 mod host;
 mod intervals;
+mod subsequence;
 pub use host::{
     CommitDecision, CommitPolicy, FrameOutcome, HistoryPolicy, MultiViewHost, PendingTransaction,
     PublishedTransaction, SnapshotUpdate, TimelinePaneView,
 };
 pub use intervals::{ClockBinding, ClockGroupId, PanePlaybackInterval, PlaybackIntervals};
+pub use subsequence::{SequenceInputOutcome, SequenceSlot, SequenceWorkspace};
 
 use crate::curve::{
     BakeOptions, Interpolation, SimplifyOptions, SmoothOptions, TangentMode, plan_bake_curve,
@@ -2691,23 +2693,37 @@ mod tests {
         });
         host.handle_input(a, down(80.)).unwrap();
         let mut out = host.handle_input(a, up(100.)).unwrap();
-        assert!(out.nle_plan().is_some() && !out.changes.document_changed);
-        let old = out.nle_plan().unwrap().stamp;
-        if let Some(crate::PendingAction::Timeline { plan, .. }) = &mut out.pending_action {
-            plan.stamp.instance_id = host.doc().clone().instance_id();
-        }
-        assert!(matches!(
-            host.apply_input_outcome(a, &mut out),
-            Err(CoreError::InstanceMismatch { .. })
-        ));
-        assert_eq!(host.stamp(), old);
-        if let Some(crate::PendingAction::Timeline { plan, .. }) = &mut out.pending_action {
-            plan.stamp = old;
-        }
+        assert!(
+            host.pending_transaction()
+                .and_then(PendingTransaction::edit_plan)
+                .is_some()
+                && !out.changes.document_changed
+        );
+        let old = host.stamp();
+        let mut stale_plan = host
+            .pending_transaction()
+            .and_then(PendingTransaction::edit_plan)
+            .unwrap()
+            .clone();
         host.apply_input_outcome(a, &mut out).unwrap().unwrap();
         assert!(out.changes.document_changed && !out.changes.selection_changed);
         assert!(!out.changes.preview_changed);
         assert_eq!(host.doc().clip(clip).unwrap().start, Tick(60));
+        stale_plan.stamp.instance_id = host.doc().clone().instance_id();
+        let mut stale_out = InputOutcome {
+            pending_action: Some(crate::PendingAction::Timeline {
+                plan: stale_plan,
+                kind: crate::CommitKind::Moved,
+                label: "Move clips",
+                required_capabilities: EditCapabilities::CLIP_EDIT,
+            }),
+            ..InputOutcome::default()
+        };
+        assert!(matches!(
+            host.apply_input_outcome(a, &mut stale_out),
+            Err(CoreError::InstanceMismatch { .. })
+        ));
+        assert_ne!(host.stamp(), old);
         let out = host
             .dispatch_input(
                 a,

@@ -163,6 +163,61 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.update_breakdown_scrub(id, factor)
             }
+            pub fn begin_curve_sculpt(
+                &mut self,
+                keys: &[(TrackId, KeyId)],
+                mode: crate::CurveSculptMode,
+            ) -> Result<crate::LeaseId> {
+                let (host, id) = self.parts_mut();
+                host.begin_curve_sculpt(id, keys, mode)
+            }
+            pub fn update_curve_sculpt(&mut self, factor: f64) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.update_curve_sculpt(id, factor)
+            }
+            pub fn commit_curve_sculpt(&mut self) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.commit_curve_sculpt(id)
+            }
+            pub fn cancel_curve_sculpt(&mut self) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.cancel_curve_sculpt(id)
+            }
+            pub fn capture_ghost_curves(&mut self, tracks: &[TrackId]) -> Result<usize> {
+                let (host, id) = self.parts_mut();
+                host.capture_ghost_curves(id, tracks)
+            }
+            pub fn toggle_ghost_curves(&mut self) -> bool {
+                self.session_mut().toggle_ghost_curves()
+            }
+            pub fn clear_ghost_curves(&mut self) {
+                self.session_mut().clear_ghost_curves();
+            }
+            pub fn restore_ghost_curve(&mut self, track: TrackId) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.restore_ghost_curve(id, track)
+            }
+            pub fn toggle_pin_curve(&mut self, track: TrackId) -> bool {
+                self.session_mut().toggle_pin_curve(track)
+            }
+            pub fn clear_pinned_curves(&mut self) {
+                self.session_mut().clear_pinned_curves();
+            }
+            pub fn set_curve_isolation(&mut self, mode: crate::CurveIsolationMode) {
+                self.session_mut().set_curve_isolation(mode);
+            }
+            pub fn tool_mode(&self) -> crate::EditToolMode {
+                self.session().tool_mode
+            }
+            pub fn set_tool_mode(&mut self, mode: crate::EditToolMode) {
+                self.session_mut().tool_mode = mode;
+            }
+            pub fn context_range(&self) -> Option<TickRange> {
+                self.session().context_range()
+            }
+            pub fn set_context_range(&mut self, range: Option<TickRange>) {
+                self.session_mut().set_context_range(range);
+            }
             pub fn update_snapshot_detailed(&mut self) -> Result<SnapshotUpdate<'_>> {
                 let (host, id) = self.parts_mut();
                 host.update_snapshot_detailed(id)

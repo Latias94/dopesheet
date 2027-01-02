@@ -257,8 +257,21 @@ impl MultiViewHost {
             Some(G::DuplicateKeys) => Some((CommitKind::Inserted, "Duplicate keys")),
             Some(G::Tangent) => Some((CommitKind::TangentEdited, "Edit tangent")),
             Some(G::RetimeCage) => Some((CommitKind::Retimed, "Retime keys")),
+            Some(G::CurveSculpt) => Some((CommitKind::Edited, "Curve sculpt")),
             Some(G::MoveMarkers) => Some((CommitKind::Moved, "Move markers")),
             Some(G::TrimMarker) => Some((CommitKind::Trimmed, "Trim marker")),
+            #[cfg(feature = "nle")]
+            Some(G::MoveClips) => Some((CommitKind::Moved, "Move clips")),
+            #[cfg(feature = "nle")]
+            Some(G::Trim) => Some((CommitKind::Trimmed, "Trim clip")),
+            #[cfg(feature = "nle")]
+            Some(G::Roll) => Some((CommitKind::Rolled, "Roll edit")),
+            #[cfg(feature = "nle")]
+            Some(G::Slip) => Some((CommitKind::Edited, "Slip clip")),
+            #[cfg(feature = "nle")]
+            Some(G::Slide) => Some((CommitKind::Moved, "Slide clip")),
+            #[cfg(feature = "nle")]
+            Some(G::Ripple) => Some((CommitKind::Rippled, "Ripple edit")),
             Some(G::ClipFade) => Some((CommitKind::Edited, "Edit clip fade")),
             _ => None,
         })
@@ -273,14 +286,16 @@ impl MultiViewHost {
         (kind, label): (CommitKind, &'static str),
     ) -> PlanResult<InputOutcome> {
         if let Err(error) = self.ensure_available() {
-            if !self
-                .pending
-                .as_ref()
-                .and_then(PendingTransaction::preview_stamp)
-                .is_some_and(|stamp| {
-                    self.panes[&id].session.read_view() == ReadView::Preview(stamp.lease)
-                })
-            {
+            let owns_pending = self.pending.as_ref().is_some_and(|pending| {
+                let session = &self.panes[&id].session;
+                pending
+                    .preview_stamp()
+                    .is_some_and(|stamp| session.read_view() == ReadView::Preview(stamp.lease))
+                    || (pending.origin() == Some(id)
+                        && session.is_awaiting_commit()
+                        && pending.frozen_gesture_token() == Some(session.active_gesture_token()))
+            });
+            if !owns_pending {
                 self.cancel_release(id)?;
             }
             return Err(error.into());
@@ -307,10 +322,76 @@ impl MultiViewHost {
         };
         out.consumed = true;
         out.needs_redraw = true;
-        if self.panes[&id].session.active_gesture() == Some(GestureKind::ClipFade) {
+        let active_gesture = self.panes[&id].session.active_gesture();
+        #[cfg(feature = "nle")]
+        let is_nle_clip_gesture = matches!(
+            active_gesture,
+            Some(
+                GestureKind::MoveClips
+                    | GestureKind::Trim
+                    | GestureKind::Roll
+                    | GestureKind::Slip
+                    | GestureKind::Slide
+                    | GestureKind::Ripple
+            )
+        );
+        #[cfg(not(feature = "nle"))]
+        let is_nle_clip_gesture = false;
+        if is_nle_clip_gesture {
+            #[cfg(feature = "nle")]
+            match self.panes[&id].session.plan_clip_commit(&self.doc) {
+                Ok(Some(plan)) => {
+                    let lease_stamp = match self.panes[&id].session.read_view() {
+                        ReadView::Preview(lease) => self
+                            .doc
+                            .active_preview_stamp()
+                            .filter(|&(active, _)| active == lease),
+                        _ => None,
+                    };
+                    self.panes
+                        .get_mut(&id)
+                        .unwrap()
+                        .session
+                        .enter_awaiting_commit();
+                    let token = self.panes[&id].session.active_gesture_token();
+                    if let Err(err) = self.stage_with_gesture(
+                        Some(id),
+                        Payload::Plan(plan),
+                        kind,
+                        label,
+                        EditCapabilities::CLIP_EDIT,
+                        None,
+                        Some((token, lease_stamp)),
+                    ) {
+                        out.lease_event = self.cancel_release(id)?;
+                        return Err(err.into());
+                    }
+                    if self.pending.is_none() {
+                        out.lease_event = self.cancel_release(id)?;
+                    } else {
+                        out.lease_event =
+                            lease_stamp.map(|(lease, _)| LeaseEvent::ProposedCommit(lease));
+                        out.proposal_id = token;
+                    }
+                }
+                Ok(None) => {
+                    out.lease_event = self.cancel_release(id)?;
+                }
+                Err(err) => {
+                    out.lease_event = self.cancel_release(id)?;
+                    return Err(err);
+                }
+            }
+        } else if active_gesture == Some(GestureKind::ClipFade) {
             match self.panes[&id].session.plan_clip_fade_commit(&self.doc) {
                 Ok(Some(delta)) => {
-                    let lease_stamp = self.doc.active_preview_stamp();
+                    let lease_stamp = match self.panes[&id].session.read_view() {
+                        ReadView::Preview(lease) => self
+                            .doc
+                            .active_preview_stamp()
+                            .filter(|&(active, _)| active == lease),
+                        _ => None,
+                    };
                     self.panes
                         .get_mut(&id)
                         .unwrap()
@@ -336,9 +417,56 @@ impl MultiViewHost {
                         out.lease_event = self.cancel_release(id)?;
                         return Err(err.into());
                     }
-                    out.lease_event =
-                        lease_stamp.map(|(lease, _)| LeaseEvent::ProposedCommit(lease));
-                    out.proposal_id = token;
+                    if self.pending.is_none() {
+                        out.lease_event = self.cancel_release(id)?;
+                    } else {
+                        out.lease_event =
+                            lease_stamp.map(|(lease, _)| LeaseEvent::ProposedCommit(lease));
+                        out.proposal_id = token;
+                    }
+                }
+                Ok(None) => {
+                    out.lease_event = self.cancel_release(id)?;
+                }
+                Err(err) => {
+                    out.lease_event = self.cancel_release(id)?;
+                    return Err(err.into());
+                }
+            }
+        } else if active_gesture == Some(GestureKind::CurveSculpt) {
+            match self
+                .panes
+                .get(&id)
+                .unwrap()
+                .session
+                .prepare_curve_sculpt_commit(&self.doc)
+            {
+                Ok(Some(prepared)) => {
+                    let lease = prepared.preview_stamp().map(|s| s.lease);
+                    self.panes
+                        .get_mut(&id)
+                        .unwrap()
+                        .session
+                        .enter_awaiting_commit();
+                    let token = self.panes[&id].session.active_gesture_token();
+                    if let Err(err) = self.stage_with_gesture(
+                        Some(id),
+                        Payload::Prepared(Box::new(prepared)),
+                        kind,
+                        label,
+                        EditCapabilities::KEY_EDIT,
+                        None,
+                        Some((token, None)),
+                    ) {
+                        out.lease_event = self.cancel_release(id)?;
+                        return Err(err.into());
+                    }
+                    if self.pending.is_none() {
+                        out.lease_event = self.cancel_release(id)?;
+                    } else {
+                        out.lease_event = lease.map(LeaseEvent::ProposedCommit);
+                        out.proposal_id = token;
+                    }
                 }
                 Ok(None) => {
                     out.lease_event = self.cancel_release(id)?;
@@ -646,8 +774,15 @@ impl MultiViewHost {
         Ok(self.pending.is_some())
     }
     pub fn commit_active_gesture(&mut self, id: SessionId) -> Result<Option<ApplyReceipt>> {
-        let (_, pane) = self.sync_pane(id)?;
-        if let Some(button) = pane.session.captured_button() {
+        let (captured, active, read_view) = {
+            let (_, pane) = self.sync_pane(id)?;
+            (
+                pane.session.captured_button(),
+                pane.session.active_gesture(),
+                pane.session.read_view(),
+            )
+        };
+        if let Some(button) = captured {
             let release = TimelineInput::PointerUp {
                 button,
                 pointer_px: (f32::NAN, f32::NAN),
@@ -664,8 +799,8 @@ impl MultiViewHost {
             })?;
             return self.apply_input_outcome(id, &mut out);
         }
-        if pane.session.active_gesture() == Some(GestureKind::Breakdown)
-            && let ReadView::Preview(lease) = pane.session.read_view()
+        if active == Some(GestureKind::Breakdown)
+            && let ReadView::Preview(lease) = read_view
         {
             self.ensure_available()?;
             let staged = self.stage_lease(id, lease, CommitKind::Breakdown, "Breakdown tween");
@@ -675,6 +810,9 @@ impl MultiViewHost {
             if staged? {
                 return self.route_pending();
             }
+        }
+        if active == Some(GestureKind::CurveSculpt) {
+            return self.commit_curve_sculpt(id);
         }
         Ok(None)
     }
@@ -698,6 +836,82 @@ impl MultiViewHost {
         let result = pane.session.update_breakdown_scrub(doc, factor);
         self.observe_preview();
         result
+    }
+    pub fn begin_curve_sculpt(
+        &mut self,
+        id: SessionId,
+        keys: &[(crate::TrackId, crate::KeyId)],
+        mode: crate::CurveSculptMode,
+    ) -> Result<LeaseId> {
+        self.ensure_available()?;
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane.session.begin_curve_sculpt(doc, keys, mode);
+        self.observe_preview();
+        result
+    }
+    pub fn update_curve_sculpt(&mut self, id: SessionId, factor: f64) -> Result<bool> {
+        let (doc, pane) = self.sync_pane(id)?;
+        let result = pane.session.update_curve_sculpt(doc, factor);
+        self.observe_preview();
+        result
+    }
+    pub fn commit_curve_sculpt(&mut self, id: SessionId) -> Result<Option<ApplyReceipt>> {
+        let (_, pane) = self.sync_pane(id)?;
+        if pane.session.active_gesture() != Some(GestureKind::CurveSculpt) {
+            return Ok(None);
+        }
+        self.ensure_available()?;
+        match self.panes[&id]
+            .session
+            .prepare_curve_sculpt_commit(&self.doc)
+        {
+            Ok(Some(prepared)) => {
+                self.panes
+                    .get_mut(&id)
+                    .unwrap()
+                    .session
+                    .enter_awaiting_commit();
+                let token = self.panes[&id].session.active_gesture_token();
+                if let Err(err) = self.stage_with_gesture(
+                    Some(id),
+                    Payload::Prepared(Box::new(prepared)),
+                    CommitKind::Edited,
+                    "Curve sculpt",
+                    EditCapabilities::KEY_EDIT,
+                    None,
+                    Some((token, None)),
+                ) {
+                    self.cancel_gesture(id)?;
+                    return Err(err);
+                }
+                if self.pending.is_none() {
+                    self.cancel_gesture(id)?;
+                    return Ok(None);
+                }
+                self.route_pending()
+            }
+            Ok(None) => {
+                self.cancel_gesture(id)?;
+                Ok(None)
+            }
+            Err(err) => {
+                self.cancel_gesture(id)?;
+                Err(err)
+            }
+        }
+    }
+    pub fn cancel_curve_sculpt(&mut self, id: SessionId) -> Result<bool> {
+        self.reconcile_external_doc_edit()?;
+        let active = self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .active_gesture();
+        if active != Some(GestureKind::CurveSculpt) {
+            return Ok(false);
+        }
+        let cancelled = self.cancel_gesture(id)?;
+        Ok(cancelled.gesture == Some(GestureKind::CurveSculpt))
     }
     /// Drain a pending release once. A closed pane has no pending capture.
     pub fn take_pending_capture_release(&mut self, id: SessionId) -> CaptureEffect {

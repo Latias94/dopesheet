@@ -133,6 +133,108 @@ impl MultiViewHost {
         Ok(())
     }
 
+    pub fn capture_ghost_curves(&mut self, id: SessionId, tracks: &[TrackId]) -> Result<usize> {
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.capture_ghost_curves(doc, tracks)
+    }
+
+    pub fn toggle_ghost_curves(&mut self, id: SessionId) -> Result<bool> {
+        Ok(self
+            .panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .toggle_ghost_curves())
+    }
+
+    pub fn clear_ghost_curves(&mut self, id: SessionId) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .clear_ghost_curves();
+        Ok(())
+    }
+
+    pub fn restore_ghost_curve(
+        &mut self,
+        id: SessionId,
+        track: TrackId,
+    ) -> Result<Option<crate::ApplyReceipt>> {
+        self.ensure_available()?;
+        self.reconcile_external_doc_edit()?;
+        let pane = self.pane(id).ok_or(MISSING_PANE)?;
+        let Some(delta) = pane.session.restore_ghost_curve_plan(&self.doc, track)? else {
+            return Ok(None);
+        };
+        self.apply_outcome_from(
+            Some(id),
+            crate::EditOutcome::Changed(delta),
+            "Restore ghost curve",
+        )
+    }
+
+    pub fn toggle_pin_curve(&mut self, id: SessionId, track: TrackId) -> Result<bool> {
+        Ok(self
+            .panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .toggle_pin_curve(track))
+    }
+
+    pub fn clear_pinned_curves(&mut self, id: SessionId) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .clear_pinned_curves();
+        Ok(())
+    }
+
+    pub fn set_curve_isolation(
+        &mut self,
+        id: SessionId,
+        mode: crate::CurveIsolationMode,
+    ) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .set_curve_isolation(mode);
+        Ok(())
+    }
+
+    pub fn tool_mode(&self, id: SessionId) -> Result<crate::EditToolMode> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.tool_mode)
+    }
+
+    pub fn set_tool_mode(&mut self, id: SessionId, mode: crate::EditToolMode) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .tool_mode = mode;
+        Ok(())
+    }
+
+    pub fn context_range(&self, id: SessionId) -> Result<Option<crate::TickRange>> {
+        Ok(self.pane(id).ok_or(MISSING_PANE)?.session.context_range())
+    }
+
+    pub fn set_context_range(
+        &mut self,
+        id: SessionId,
+        range: Option<crate::TickRange>,
+    ) -> Result<()> {
+        self.panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .set_context_range(range);
+        Ok(())
+    }
+
     pub fn frame_all(&mut self, id: SessionId) -> Result<bool> {
         let (doc, pane) = self.sync_pane(id)?;
         let changed = pane.session.frame_all(doc)?;

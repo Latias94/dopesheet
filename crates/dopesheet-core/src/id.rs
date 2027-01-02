@@ -320,18 +320,28 @@ pub struct InstancePathId {
 }
 
 impl InstancePathId {
-    pub(crate) fn new(root: DocId) -> Self {
+    pub const fn new(root: DocId) -> Self {
         Self {
             root,
             clips: [ClipId::from_raw(0, 0); 16],
             depth: 0,
         }
     }
-    pub(crate) fn child(mut self, clip: ClipId) -> Self {
-        self.clips[usize::from(self.depth)] = clip;
+
+    pub const fn try_child(mut self, clip: ClipId) -> Option<Self> {
+        let depth = self.depth as usize;
+        if depth >= self.clips.len() {
+            return None;
+        }
+        self.clips[depth] = clip;
         self.depth += 1;
-        self
+        Some(self)
     }
+
+    pub(crate) fn child(self, clip: ClipId) -> Self {
+        self.try_child(clip).expect("instance path depth exceeded")
+    }
+
     pub fn clips(&self) -> &[ClipId] {
         &self.clips[..usize::from(self.depth)]
     }
