@@ -1056,7 +1056,7 @@ pub fn build_filtered_studio_views() -> (MultiViewHost, [SessionId; 2]) {
 /// Warms native snapshot projection and packing for the 100,000-key WASM demo.
 pub fn build_warm_wasm_studio() -> WasmStudio {
     let mut studio = WasmStudio::new_studio_demo(1440.0, 900.0);
-    assert_eq!(studio.schema_version(), 3);
+    assert_eq!(studio.schema_version(), 4);
     let stats = studio.rebuild_snapshot().expect("native studio snapshot");
     assert_eq!(stats.max_track_keys, 100_000);
     assert!(studio.m4_points_len() > 0);
