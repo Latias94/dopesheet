@@ -1,6 +1,6 @@
 # Dopesheet C99 ABI
 
-`dopesheet-ffi` exposes timeline documents, `.dsbin` archives, and scalar and quaternion evaluation to native hosts. The ABI is declared in [`include/dopesheet.h`](include/dopesheet.h); see [`docs/HOST_INTEGRATION.md`](../../docs/HOST_INTEGRATION.md) for cross-thread plan + scratch integration patterns. Compare `ds_abi_version()` with `DS_ABI_VERSION` before using the loaded library.
+`dopesheet-ffi` exposes timeline documents, `.dsbin` archives, and scalar and quaternion evaluation to native hosts. The ABI is declared in [`include/dopesheet.h`](https://github.com/Latias94/dopesheet/blob/main/crates/dopesheet-ffi/include/dopesheet.h); see the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) for cross-thread plan + scratch integration patterns. Compare `ds_abi_version()` with `DS_ABI_VERSION` before using the loaded library.
 
 ## Build and link
 

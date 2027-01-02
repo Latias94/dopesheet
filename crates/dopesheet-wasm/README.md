@@ -1,8 +1,8 @@
 # dopesheet-wasm
 
-WebAssembly bindings for Dopesheet's multi-sequence studio workspace and renderer-independent Schema 5 snapshot. The crate uses only `wasm-bindgen` and `js-sys` (zero `serde` dependency under `--no-default-features`) and leaves rendering to the host. See the [Canvas2D 3-column studio playground](../../examples/web-playground/) for build commands and a complete browser adapter, and [`docs/HOST_INTEGRATION.md`](../../docs/HOST_INTEGRATION.md) for retained rendering and clock-sync best practices.
+WebAssembly bindings for Dopesheet's multi-sequence studio workspace and renderer-independent Schema 5 snapshot. The crate uses only `wasm-bindgen` and `js-sys` (zero `serde` dependency under `--no-default-features`) and leaves rendering to the host. See the [Canvas2D 3-column studio playground](https://github.com/Latias94/dopesheet/tree/main/examples/web-playground) for build commands and a complete browser adapter, and the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) for retained rendering and clock-sync best practices.
 
-The default features are `nle` (nonlinear editing), `binary` (archive I/O) and `demo` (the v0.8 flagship showcase scene). Each is optional. Use `new WasmStudio(width, height)` for an empty workspace with any feature set.
+The default features are `nle` (nonlinear editing), `binary` (archive I/O) and `demo` (the 0.7.0 flagship showcase scene). Each is optional. Use `new WasmStudio(width, height)` for an empty workspace with any feature set.
 
 ## Studio lifecycle
 

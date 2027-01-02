@@ -8,13 +8,13 @@
 
 ---
 
-## v0.8 Flagship Highlights
+## What's New in 0.7.0
 
-- **Advanced Curve Editor & Keyframe Authoring**: Sparse `KeyframeType` side-table (`Keyframe`, `Breakdown`, `Extreme`, `Jitter`, `MovingHold`) with `TrackChangeMask::KEY_METADATA` bypassing `CurveEnvelopeTree` invalidation and curve re-tessellation (`0 B`); `TangentFlags` weighted vs. non-weighted tangents with unified monotone validation (`KeyTangent == 40 B`); live `CurveSculpt` (`PushPull`, `BreakdownSelection`, `BlendToNeighbor`, `BlendToDefault` at `0 B` Live / `< 64 KiB` commit); mathematically exact `plan_euler_filter` (lossless per-axis unwrap + aligned 3-axis quaternion-verified branch flip); `ExtrapolationVisibility`, session `GhostCurveBank` overlay (`0 B` toggle, zero `static_content`/`storage` bump) + Undo-able restore; pane-local curve pinning & `CurveIsolationMode` (`Styles`-only `DimUnpinned` at `0 B`); extended `PasteOptions`.
-- **Complete 7-Tool NLE Suite, Live TimeWarp & Multi-Host `SequenceWorkspace`**: All 7 tools (`Select`, `Trim`, `Roll`, `Ripple`, `Razor`, `Slip`, `Slide`), `RippleDelete`, and `InsertGap` with linked-closure drafts, `0 B` `Slip`/`Slide` `LiveReflow`, interaction-only `Razor` hover preview (`0 B`), and non-consuming `CommitPolicy::External` clip freeze. Live post-tangent-solve `ClipTimeWarp::Curve` validation prevents interior Bézier source-bound overshoot during drag. Multi-host `SequenceWorkspace` gives every nested `DocId` its own complete `MultiViewHost` (preserving history, pending commits, and clocks across all 4 `CommitPolicy × HistoryPolicy` combos) with DAG `InstancePathId`, zero-drift unmoved-playhead pop, rational `ParentTimeMap`, and dimmed `context_range` curtains.
-- **Multi-Type Tracks, Range Markers & Outliner Ergonomics**: `ChannelGroup::ColorRgba` HDR gradient ramp strips (`0 B` live channel drag), `DiscreteKind::{Opaque, Bool, Enum, String}` + Undo-able `PayloadMetaTable` state bands & sticky `SnapshotTextPool` labels (`0 B`), `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocityDeg`/`Rad`, `±q` discontinuity badges, Undo-able `plan_align_quat_hemispheres`), `0 B` `sample_motion_path_2d`, `TrackFlags::RULER_PINNED` overlap-stacked section ribbons + `MarkerEdge` trimming, Outliner inline rename (`F2`), structured filter chips with UTF-8 `name_match` ranges, and `Tab` region focus traversal.
-- **Consolidated `dopesheet::studio` & WASM Schema 5 (`0..=87`, 88 Buffers)**: All Studio state machines (`ToolbarState`, `BreadcrumbBarModel`, `ViewportBarsController`, `InlineRenameState`, `FilterChipState`, `StudioFocusRing`, `CompoundEditSession`, `ContextMenuModel::execute_action`, `TimelinePalette`) live in `#![no_std] + alloc` `dopesheet::studio` shared across `dopesheet-egui`, `dopesheet-imgui`, and `dopesheet-wasm` / `web-playground`. WASM Schema 5 exposes 88 typed-array buffers (`buffer_count() == 88`) plus a `serde`-free low-frequency panel JSON bridge with `DocumentStamp`/`HistoryJumpStamp` validation.
-- **Lossless `.dsbin` v2 Tags `5/6/7`**: Required singleton sections `KEY_TYPES` (Tag 5), `TANGENT_FLAGS` (Tag 6), and `DISCRETE_META` (Tag 7) keep backward-compatible v1/legacy reads (`Aligned | Free -> WEIGHTED`), strict v1 downgrade rejection, and bounded `DecodeLimits` enforcement without changing the C99 `DsDecodeLimits` ABI.
+- **Advanced curves & keyframes**: Sparse `KeyframeType` markers (`Breakdown`, `Extreme`, `Jitter`, `MovingHold`) with zero-invalidation metadata updates, weighted vs. non-weighted `TangentFlags`, live `0 B` `CurveSculpt` (`PushPull`, `BlendToNeighbor`, `BreakdownSelection`, `BlendToDefault`), exact `plan_euler_filter`, session `GhostCurveBank` overlays, and pane-local curve pinning with `CurveIsolationMode`.
+- **Full 7-tool NLE & multi-host sub-sequences**: Linked `Trim`, `Roll`, `Slip`, `Slide`, `Razor` (with `Shift` multi-track cut and `0 B` hover preview), `RippleDelete`, and `InsertGap`, plus live post-tangent `ClipTimeWarp::Curve` validation and multi-host `SequenceWorkspace` drill-in preserving per-document history, pending approvals, and clocks across all four `CommitPolicy × HistoryPolicy` combinations.
+- **Multi-type tracks, ruler ribbons & outliner**: `ColorRgba` HDR gradient strips, `DiscreteKind` + Undo-able `PayloadMetaTable` state bands, `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocity`, `±q` badges & fixup), `sample_motion_path_2d`, `TrackFlags::RULER_PINNED` marker ribbons with `MarkerEdge` trimming, `F2` inline rename, UTF-8 filter chips, and `Tab` region focus traversal.
+- **Headless `dopesheet::studio` & WASM Schema 5**: Toolkit-agnostic `#![no_std] + alloc` studio controllers (`ToolbarState`, `BreadcrumbBarModel`, `ViewportBarsController`, `CompoundEditSession`, `ContextMenuModel`, `StudioFocusRing`, `TimelinePalette`) drive `dopesheet-egui`, `dopesheet-imgui`, and `dopesheet-wasm` Schema 5 (`88` typed-array buffers `0..=87` + `serde`-free panel bridge) in lockstep.
+- **Lossless `.dsbin` v2 Tags `5/6/7`**: Required singleton `KEY_TYPES`, `TANGENT_FLAGS`, and `DISCRETE_META` sections read legacy v1/v2/JSON archives losslessly, reject silent metadata loss on older decoders, and enforce strict `encode_doc_v1_compatible` downgrade checks.
 
 > Building a custom engine, GPU curve renderer, or web studio? Start with the [**Host Integration Best Practices Guide**](docs/HOST_INTEGRATION.md).
 
@@ -101,7 +101,7 @@ flowchart TB
 
 ```toml
 [dependencies]
-dopesheet-core = { version = "0.6", default-features = false, features = ["eval", "binary"] }
+dopesheet-core = { version = "0.7", default-features = false, features = ["eval", "binary"] }
 ```
 
 ```rust
@@ -148,7 +148,7 @@ assert!((out[0] - 5.0).abs() < 1e-12);
 ```toml
 [dependencies]
 # Omit "nle" for a leaner curve/dopesheet-only build while keeping .dsbin v2 lossless:
-dopesheet = { version = "0.6", default-features = false, features = ["edit", "binary", "std"] }
+dopesheet = { version = "0.7", default-features = false, features = ["edit", "binary", "std"] }
 ```
 
 ```rust

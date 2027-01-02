@@ -73,7 +73,7 @@
 +------------------------------+ +------------------------------+ +------------------------------+
 ```
 
-## Five-Pillar v0.8 Architecture Contracts
+## Five-Pillar v0.7.0 Architecture Contracts
 
 ### Pillar 1 — Advanced Curve Editor & Keyframe Authoring (`ADR-0002`, `ADR-0003`, `ADR-0005`)
 
@@ -103,7 +103,7 @@
 ### Pillar 5 — Lossless `.dsbin` v2 Tags `5/6/7` & Bounded Persistence (`ADR-0007`)
 
 - `.dsbin` v2 adds three required singleton sections: **`KEY_TYPES` (Tag 5, mask bit 3)**, **`TANGENT_FLAGS` (Tag 6, mask bit 4)**, and **`DISCRETE_META` (Tag 7, mask bit 5)**.
-- **Compatibility**: New decoders read v1 and pre-v0.8 v2/JSON archives losslessly (migrating legacy `Aligned | Free` keys to `TangentFlags::WEIGHTED`). Older decoders reject v0.8 archives carrying required Tags `5/6/7` instead of silently dropping metadata. `encode_doc_v1_compatible` strictly rejects any document with non-default key types, non-legacy tangent flags, non-opaque discrete kinds, or payload metadata.
+- **Compatibility**: New decoders read v1 and pre-v0.7.0 v2/JSON archives losslessly (migrating legacy `Aligned | Free` keys to `TangentFlags::WEIGHTED`). Older decoders reject v0.7.0 archives carrying required Tags `5/6/7` instead of silently dropping metadata. `encode_doc_v1_compatible` strictly rejects any document with non-default key types, non-legacy tangent flags, non-opaque discrete kinds, or payload metadata.
 - All new streams enforce `DecodeLimits` (`max_total_keys`, `max_string_bytes`, `max_peak_memory_bytes`, `max_validation_work_units`) with `try_reserve_exact` without altering the C99 `DsDecodeLimits` ABI.
 
 ## Core Ownership & Lifecycle Invariants

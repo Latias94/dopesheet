@@ -1,14 +1,16 @@
 # dopesheet-egui
 
-A renderer adapter for the headless `dopesheet` timeline engine using egui 0.38. It runs on
-Rust 1.95 or later and works with any egui backend, including a headless `Context::run_ui` loop.
-See [`docs/HOST_INTEGRATION.md`](../../docs/HOST_INTEGRATION.md) for single-stack external Undo,
-host-clock playback, and GPU curve integration playbooks.
+Pure-Rust (`#![forbid(unsafe_code)]`) `egui 0.38` renderer and interactive timeline, dope sheet, and F-Curve studio adapter for [`dopesheet`](https://crates.io/crates/dopesheet), built on the shared `#![no_std]` `dopesheet::studio` controllers (MSRV Rust `1.95`). See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) for single-stack external Undo, host-clock playback, and multi-sequence playbooks.
 
-## Single view
+## Highlights (`0.7.0`)
 
-Keep a widget and workspace across frames. They retain the input session and reusable view
-snapshot. By default the workspace publishes completed gestures to its internal history.
+- **Complete Studio UX**: 7-tool NLE & Graph toolbar, clickable `SequenceWorkspace` breadcrumb drill-in, Outliner with structured filter chips, UTF-8 match highlight, `F2`/double-click inline rename, M/S/L drag-paint, curve pinning, and `Tab` region focus traversal.
+- **Rich v0.7 Visuals & Batched Rendering**: All 5 `KeyframeType` glyphs, dashed extrapolated & translucent ghost curves, `ColorRgba` HDR gradient mesh strips, `Discrete` stepped state bands with sticky UTF-8 labels, `QuatTrack` XYZW/angular-velocity curves with `±q` seam badges, `RULER_PINNED` marker ribbons with edge-trim grips, on-clip TimeWarp overlays, SubSequence curtains, media handle rails, and `ViewportBarsController` range bars.
+- **Compound & Multi-Type Inspector**: Host-managed live `CompoundEditSession` sliders (`ColorRgba` HDR-safe, `Vec2`/`Vec3`/`Vec4`/`Euler`) committing in one Undo step, `DiscreteKind`/`PayloadMeta`, `Quat` `±q` fixup with `CubicHermite` trajectory warning, Marker palette tokens, Clip TimeWarp controls, `TimelineHistoryPanel`, and inline `CurveField`.
+
+## Quick Start
+
+Keep a `TimelineWidget`, `DopesheetWorkspace` (or `MultiViewHost` / `SequenceWorkspace`), and reusable `TimelineWidgetOutput` across frames:
 
 ```rust
 use dopesheet::{DocId, DopesheetWorkspace, view::Viewport2D};
@@ -19,73 +21,23 @@ let mut timeline = TimelineWidget::new();
 let mut output = TimelineWidgetOutput::default();
 ```
 
-Use the retained instances inside the host's UI frame.
+Render inside your egui frame (reusing `output.playback_intervals` capacity at `0 B`):
 
 ```rust
 timeline.show_into(ui, &mut workspace, &mut output)?;
 // Sample each traversal in output.playback_intervals in order.
 ```
 
-The `show_into` and `show_pane_into` methods clear the output for each frame and retain
-interval capacity. The versions with a media painter also offer an `_into` suffix.
-For a fixed-step or audio clock, set `timeline.config.playback_drive` to
-`dopesheet_egui::PlaybackDrive::Host` and advance the workspace yourself. User seeks
-still appear in the output. Controlled panes always use host time.
+- **Host clocks**: Set `timeline.config.playback_drive = PlaybackDrive::Host` and advance playback yourself; user seeks still appear in `output.playback_intervals`.
+- **External commits & Undo**: Under `CommitPolicy::External`, inspect `output.pending_transaction` and call `accept_pending()` or `reject_pending()`. Under `HistoryPolicy::External`, keep the inverse from `accept_pending()` or drain `drain_undo_records()` FIFO after immediate edits.
+- **Multi-pane & custom media**: Use `show_pane_into` with `MultiViewHost` (`host.create_pane(viewport)?`), or pass a `ClipContentPainter` via `show_with_painter_into` / `show_pane_with_painter_into` to render waveforms and thumbnails clipped to continuous loop/reflow spans.
+- **Theme parity**: Call `TimelineTheme::dark_studio().apply_visuals(&ctx)` (or `light_studio()` / `high_contrast()`) to match `dopesheet-imgui` and the Web Studio.
 
-With `CommitPolicy::External`, check `output.pending_transaction` and inspect the
-workspace or host's `pending_transaction()`. Call `accept_pending()` or `reject_pending()`
-before the next edit. Inspector, history and menu actions return false while awaiting approval.
-With `HistoryPolicy::External`, keep the inverse returned by `accept_pending()` or drain
-`drain_undo_records()` (FIFO) at the end of each frame after immediate publications. The host provides Undo and Redo.
-
-The toolbar controls view, snapping, playback and history. The outliner shares the session's
-track filter with rendering, hit-testing and marquee selection. Drag a track name to reorder it
-among its siblings. Right-click a key to open its authoring menu. Drag to pose keys or edit clips,
-middle-drag to pan, use Ctrl/Command + wheel to zoom time, and Alt + wheel in the graph to zoom
-values. The canvas supports Space, Home, End, arrow keys, F, Delete, Escape and Undo/Redo.
-Drop-frame timecode is available at NTSC 29.97 and 59.94 fps. A changed timebase that no longer
-supports drop-frame timecode switches the ruler to ordinary SMPTE.
-
-`TimelineInspector` edits one selected scalar key or clip. Numeric time fields retain exact
-canonical ticks. Press Enter or leave a field to commit one undoable transaction. Escape cancels
-the draft. Curve-based clip warps require the explicit conversion control before editing speed.
-`TimelineHistoryPanel` jumps between retained history positions. `CurveField` supplies a compact
-inline scalar curve preview with a floating preset and graph editor.
-
-## Shared transport and independent panes
-
-Keep a `SessionId` for each pane created by `host.create_pane(viewport)?`. The host owns each pane's session and snapshot. Advance the shared transport once per frame and pass the ID by value.
-
-```rust
-let traversal = host.step_playback(dt_secs)?;
-let output = widget.show_pane(ui, &mut host, pane)?;
-```
-
-Process `traversal` first, then each entry of `output.playback_intervals` in order. The first two intervals stay inline in `PlaybackIntervals`. Use `.as_slice()` or `.iter()` to access every interval. The compatibility field `playback_interval` holds only the last event. Use `output.changes` and `output.captured_button` for input routing. `host.editor(pane)?` borrows a `TimelineEditor` for commands. `host.set_edit_policy(pane, EditPolicy::ReadOnly)?` keeps navigation and selection available. `host.reload_doc(doc)?` preserves pane IDs and clears stale interactions.
-
-## Custom rendering
-
-Call `render_snapshot_to_painter` with a projected snapshot and its matching document and
-viewport. The canvas rectangle starts at the time area, excluding the track header column. The
-headers occupy `viewport.layout.header_width_px` logical points immediately to its left.
-The painter reads `snapshot.interaction` for selection and hover in every view. Use
-`viewport.dense_curve_output` to select chronological strips, envelope spans or both.
-`show_with_painter`, `show_pane_with_painter`, and
-`render_snapshot_to_painter_with_clip_painter` accept a `ClipContentPainter` for host media.
-The painter clips callback geometry to the visible clip body. The callback receives the core's
-ordered continuous media spans, including loop seams, reversed media and live ripple splits.
-For each segment, `rect.left() + segment.x0 - clip.x0` is its screen-space left edge.
-
-The dark studio palette matches the companion ImGui adapter. Apply the matching egui visuals
-with `TimelineTheme::dark_studio().apply_visuals(&ctx)` when desired.
-
-## Headless studio
+## Headless Studio & Offscreen Screenshot
 
 ```sh
 cargo run -p dopesheet-egui --example egui_studio
 cargo nextest run -p dopesheet-egui --all-features
 ```
 
-The example builds a rich studio scene and tessellates it without a GPU or windowing system.
-The software screenshot test rasterizes the actual egui meshes and font texture into RGBA pixels.
-Set `DOPESHEET_EGUI_SCREENSHOT_OUT` to a PNG filename to save the rendered frame.
+Set `DOPESHEET_EGUI_SCREENSHOT_OUT` (or `DOPESHEET_EGUI_LIGHT_SCREENSHOT_OUT`) when running `studio_software_offscreen_screenshot` to write an RGBA PNG without a GPU or windowing system.

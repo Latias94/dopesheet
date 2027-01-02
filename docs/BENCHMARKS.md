@@ -1,8 +1,8 @@
 # Dopesheet benchmark and verification report
 
-Criterion lists **179+ unique benchmarks across 8 suites** in `dopesheet-bench`, paired with **30 Release `0 B` / bounded-memory allocation gates** (`incremental::`) and **5 ignored release soaks**. The v0.8 table below records the expanded release allocation gates; the v0.4.0 and v0.1.0 tables preserve historical timings and verification results.
+Criterion lists **184 unique benchmarks across 8 suites** in `dopesheet-bench`, paired with **30 Release `0 B` / bounded-memory allocation gates** (`incremental::`) and **5 ignored release soaks**. The v0.7.0 table below records the expanded release allocation gates; the v0.4.0 and v0.1.0 tables preserve historical timings and verification results.
 
-## v0.8 Release `0 B` Allocation Gates (`incremental::`)
+## v0.7.0 Release `0 B` Allocation Gates (`incremental::`)
 
 Measured via `cargo test --release -p dopesheet-bench --lib incremental:: -- --nocapture --test-threads=1` (`allocation-counter`, 30/30 passed):
 

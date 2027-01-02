@@ -1,4 +1,4 @@
-//! A host-independent v0.8 flagship studio scene.
+//! A host-independent v0.7.0 flagship studio scene.
 //! Run with `cargo run -p dopesheet-egui --example egui_studio`.
 //! An egui backend can call `Studio::ui` from its regular frame loop.
 
@@ -654,7 +654,7 @@ impl Studio {
         let mut pop_target = None;
         egui::Panel::top("studio-title").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Dopesheet Studio v0.8");
+                ui.heading("Dopesheet Studio v0.7");
                 ui.separator();
                 pop_target = show_breadcrumb_bar(ui, &breadcrumbs, &theme);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

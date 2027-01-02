@@ -1,4 +1,4 @@
-//! Flagship Dopesheet v0.8 Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
+//! Flagship Dopesheet v0.7.0 Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
 //!
 //! Run interactively:
 //! `cargo run -p dopesheet-imgui --example studio`
@@ -925,7 +925,7 @@ impl StudioState {
             1.0,
         ];
 
-        ui.text_colored(accent, "DOPESHEET STUDIO v0.8");
+        ui.text_colored(accent, "DOPESHEET STUDIO v0.7");
         ui.text_colored(muted, format!("Focus: {:?}", self.output.focused_region));
         if self.sequence.depth() == 0 {
             if ui.small_button("Drill Into Shot 02 SubSeq")
@@ -993,7 +993,7 @@ impl StudioState {
         ui.text("Controls");
         ui.text_colored(muted, "Wheel: Zoom X | Shift+Wheel: Y");
         ui.text_colored(muted, "F2 / DblClick: Inline Rename");
-        ui.text_colored(muted, "Tab: Panel Focus | RMB: v0.8 Menu");
+        ui.text_colored(muted, "Tab: Panel Focus | RMB: Context Menu");
         ui.text_colored(muted, "Ctrl+Z / Ctrl+Y: Atomic Undo/Redo");
     }
 }
@@ -1184,7 +1184,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let config = AppConfig {
-        window_title: "Dopesheet Studio v0.8".to_owned(),
+        window_title: "Dopesheet Studio v0.7".to_owned(),
         window_size: (f64::from(opts.width), f64::from(opts.height)),
         clear_color: [0.086, 0.094, 0.114, 1.0],
         theme: Some(Theme::Dark),

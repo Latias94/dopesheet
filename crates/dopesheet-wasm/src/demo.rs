@@ -23,7 +23,7 @@ const SUBSEQ_PAYLOAD: PayloadId = PayloadId(104);
 
 #[wasm_bindgen]
 impl WasmStudio {
-    /// Builds the v0.8 flagship showcase scene (Vec3/Euler curves with semantic `KeyframeType`s
+    /// Builds the v0.7.0 flagship showcase scene (Vec3/Euler curves with semantic `KeyframeType`s
     /// and weighted tangents, HDR `ColorRgba` ramp, `DiscreteKind::Enum` state bands, `QuatTrack`
     /// with `±q` seam, 100k-key M4 mocap track, NLE crossfade + linked clip + `TimeWarp` +
     /// drillable `SubSequence` child doc, and `RULER_PINNED` range markers).

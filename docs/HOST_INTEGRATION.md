@@ -1,4 +1,4 @@
-# Dopesheet Host Integration Best Practices (`v0.8`)
+# Dopesheet Host Integration Best Practices (`v0.7.0`)
 
 This guide captures production patterns for embedding `dopesheet` inside a game engine, custom GPU/SDF curve editor, desktop DCC tool, browser WebAssembly studio, or native C/C++ runtime. Every pattern below maps directly to a zero-allocation, branch-safe contract enforced by the release-allocation gates.
 
@@ -10,10 +10,10 @@ Select the smallest profile matching your host so you never pay compile-time or 
 
 | Host Role | Recommended Cargo Dependency | Included | Excluded |
 |---|---|---|---|
-| **Game runtime player (`no_std + alloc`)** | `dopesheet-core = { version = "0.6", default-features = false, features = ["eval", "binary"] }` | `time`, `id`, `model`, `curve`, `eval`, `sample_motion_path_2d`, `.dsbin` v2 Tags `1..=7` & v1 | Authoring, rulers, M4, NLE, `std` |
-| **Curve & DopeSheet editor + headless `studio` (`no_std + alloc`)** | `dopesheet = { version = "0.6", default-features = false, features = ["edit", "binary"] }` | `DopesheetWorkspace`, `MultiViewHost`, `SequenceWorkspace`, `dopesheet::studio` controllers, `InteractionSnapshot`, M4 `Envelope`, `.dsbin` v2 | NLE solver, clip drag gestures, `LiveReflow`, `std` |
-| **Full desktop/engine studio** | `dopesheet = { version = "0.6", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }` | Everything including 7-tool NLE solvers, live TimeWarp validation, OTIO, glTF 2.0, Rayon shards | — |
-| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.6", default-features = false }` | Schema 5 bridge (`serde`-free), curve/dopesheet authoring, range bars | `nle`, `binary`, `demo` |
+| **Game runtime player (`no_std + alloc`)** | `dopesheet-core = { version = "0.7", default-features = false, features = ["eval", "binary"] }` | `time`, `id`, `model`, `curve`, `eval`, `sample_motion_path_2d`, `.dsbin` v2 Tags `1..=7` & v1 | Authoring, rulers, M4, NLE, `std` |
+| **Curve & DopeSheet editor + headless `studio` (`no_std + alloc`)** | `dopesheet = { version = "0.7", default-features = false, features = ["edit", "binary"] }` | `DopesheetWorkspace`, `MultiViewHost`, `SequenceWorkspace`, `dopesheet::studio` controllers, `InteractionSnapshot`, M4 `Envelope`, `.dsbin` v2 | NLE solver, clip drag gestures, `LiveReflow`, `std` |
+| **Full desktop/engine studio** | `dopesheet = { version = "0.7", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }` | Everything including 7-tool NLE solvers, live TimeWarp validation, OTIO, glTF 2.0, Rayon shards | — |
+| **Slim curve-only WASM studio** | `dopesheet-wasm = { version = "0.7", default-features = false }` | Schema 5 bridge (`serde`-free), curve/dopesheet authoring, range bars | `nle`, `binary`, `demo` |
 
 > **Archive portability guarantee**: Disabling `nle` only omits NLE planning, clip drag gestures, and `LiveReflow`. `ClipTrack`, `ClipFades`, `TransitionEnvelope`, `sample_clips`, clip projection, and `.dsbin` v2 Tags `1..=7` remain 100% lossless across all profiles.
 
