@@ -20,6 +20,7 @@ use crate::{DopesheetWorkspace, MultiViewHost};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameEditGate {
     host_available: bool,
+    started_blocked: bool,
     submitted: bool,
 }
 
@@ -29,6 +30,7 @@ impl FrameEditGate {
     pub const fn new(can_submit: bool) -> Self {
         Self {
             host_available: can_submit,
+            started_blocked: !can_submit,
             submitted: false,
         }
     }
@@ -79,17 +81,33 @@ impl FrameEditGate {
         self.submitted = true;
     }
 
-    /// Re-checks `host.pending_transaction().is_none()` so subsequent widgets in the same frame
-    /// immediately observe whether an edit created a pending transaction awaiting approval.
     #[inline]
-    pub fn sync_host(&mut self, host: &MultiViewHost) {
-        self.host_available = host.pending_transaction().is_none();
+    fn sync_available(&mut self, available: bool) {
+        self.host_available = available;
+        if available {
+            self.started_blocked = false;
+        } else if !self.started_blocked {
+            self.submitted = true;
+        }
     }
 
-    /// Re-checks `workspace.pending_transaction().is_none()` for single-view workspaces.
+    /// Re-checks `host.pending_transaction().is_none()` so subsequent widgets in the same frame
+    /// immediately observe whether an edit created a pending transaction awaiting approval.
+    ///
+    /// When the gate started available and observes a newly staged pending transaction, it latches
+    /// `submitted = true` for the remainder of the frame even if the host synchronously accepts or
+    /// rejects that transaction before the frame ends.
+    #[inline]
+    pub fn sync_host(&mut self, host: &MultiViewHost) {
+        self.sync_available(host.pending_transaction().is_none());
+    }
+
+    /// Re-checks `workspace.pending_transaction().is_none()` for single-view workspaces, latching
+    /// `submitted = true` for the remainder of the frame when a newly staged pending transaction
+    /// is observed after starting available.
     #[inline]
     pub fn sync_workspace(&mut self, workspace: &DopesheetWorkspace) {
-        self.host_available = workspace.pending_transaction().is_none();
+        self.sync_available(workspace.pending_transaction().is_none());
     }
 
     /// Runs `submit(host)` only if the gate is open and `host` has no pending transaction.
@@ -109,9 +127,6 @@ impl FrameEditGate {
         }
         let result = submit(host);
         self.sync_host(host);
-        if host.pending_transaction().is_some() {
-            self.submitted = true;
-        }
         result.map(Some)
     }
 
@@ -127,9 +142,6 @@ impl FrameEditGate {
         }
         let result = submit(workspace);
         self.sync_workspace(workspace);
-        if workspace.pending_transaction().is_some() {
-            self.submitted = true;
-        }
         result.map(Some)
     }
 }

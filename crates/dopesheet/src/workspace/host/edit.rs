@@ -190,6 +190,7 @@ impl MultiViewHost {
         id: SessionId,
         label: &str,
     ) -> Result<Option<ApplyReceipt>> {
+        self.ensure_available()?;
         self.reconcile_external_doc_edit()?;
         self.require_capabilities(id, EditCapabilities::KEY_EDIT)?;
         let Some((owner, _)) = self.compound_edit.as_ref() else {

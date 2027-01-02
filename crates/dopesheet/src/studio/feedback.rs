@@ -4,7 +4,9 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 
 use crate::format::{StackLabel, format_ruler_tick};
-use crate::interaction::{ActiveDragFeedback, ClipEditKind, CurveSculptMode, DragFeedbackKind};
+use crate::interaction::{
+    ActiveDragFeedback, ClipEditKind, CurveSculptMode, DragFeedbackKind, TimeExtendSide,
+};
 use crate::model::{FadeCurve, TimelineDoc};
 use crate::nle::FadeSide;
 use crate::time::Tick;
@@ -40,7 +42,8 @@ impl PartialEq for DragFeedbackCapsule {
 }
 
 /// Formats an [`ActiveDragFeedback`] into a structured, zero-allocation [`DragFeedbackCapsule`]
-/// covering all key, tangent, retime cage, sculpt, marker, clip, fade, and loop-range gestures.
+/// covering all key, tangent, retime cage, sculpt, marker, clip, fade, loop-range, work-range,
+/// and time-extend gestures.
 pub fn format_drag_feedback(
     doc: &TimelineDoc,
     viewport: &Viewport2D,
@@ -204,6 +207,26 @@ pub fn format_drag_feedback(
             format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
             format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
             let _ = write!(detail, "{} – {}", a.as_str(), b.as_str());
+        }
+        DragFeedbackKind::WorkRange { start, end } => {
+            let _ = title.write_str("Work Range");
+            let mut a = StackLabel::<40>::new();
+            let mut b = StackLabel::<40>::new();
+            format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
+            format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
+            let _ = write!(detail, "{} – {}", a.as_str(), b.as_str());
+        }
+        DragFeedbackKind::TimeExtend { pivot, side, delta } => {
+            let label = match side {
+                TimeExtendSide::Left => "Time Extend Left",
+                TimeExtendSide::Right => "Time Extend Right",
+            };
+            let _ = title.write_str(label);
+            let _ = detail.write_str("Δt ");
+            write_signed_delta_ticks(doc, viewport, i128::from(delta.0), &mut detail);
+            let mut piv = StackLabel::<40>::new();
+            format_ruler_tick(doc.timebase(), viewport.ruler_mode, pivot, &mut piv);
+            let _ = write!(detail, "  @ {}", piv.as_str());
         }
         _ => {
             tone = FeedbackTone::Neutral;

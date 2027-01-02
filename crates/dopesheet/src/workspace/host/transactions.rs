@@ -404,17 +404,18 @@ impl MultiViewHost {
         let Some(tx) = self.pending.take() else {
             return Ok(GestureCancellation::default());
         };
-        if let Some((owner, session)) = self.compound_edit.take() {
-            let matches_origin = tx.origin == Some(owner);
-            let matches_lease = tx
-                .preview_stamp()
-                .is_some_and(|stamp| session.lease() == Some(stamp.lease));
-            if matches_origin || matches_lease {
-                let _ = session.cancel(&mut self.doc);
-                self.observe_preview();
-            } else {
-                self.compound_edit = Some((owner, session));
-            }
+        if self.compound_edit.as_ref().is_some_and(|(owner, session)| {
+            Self::matches_compound_edit(
+                *owner,
+                session,
+                tx.origin,
+                tx.ownership,
+                tx.preview_stamp().map(|stamp| stamp.lease),
+            )
+        }) && let Some((_, session)) = self.compound_edit.take()
+        {
+            let _ = session.cancel(&mut self.doc);
+            self.observe_preview();
         }
         if let Some(id) = tx.origin
             && let Some(pane) = self.panes.get_mut(&id)
@@ -489,15 +490,29 @@ impl MultiViewHost {
             _ => unreachable!("prepared payload"),
         };
         let preview_lease = edit.preview_stamp().map(|stamp| stamp.lease);
+        let mut cancelled_preview = false;
         if !is_prepared {
             if let Some(stamp) = ownership.preview_stamp() {
                 let _ = self.doc.cancel_lease(stamp.lease);
+                cancelled_preview = true;
             }
-            if let Some((_, session)) = self.compound_edit.take() {
+            if self.compound_edit.as_ref().is_some_and(|(owner, session)| {
+                Self::matches_compound_edit(*owner, session, origin, ownership, preview_lease)
+            }) && let Some((_, session)) = self.compound_edit.take()
+            {
                 let _ = session.cancel(&mut self.doc);
+                cancelled_preview = true;
             }
         }
-        let applied = self.doc.publish_prepared(edit)?;
+        let applied = match self.doc.publish_prepared(edit) {
+            Ok(applied) => applied,
+            Err(err) => {
+                if cancelled_preview {
+                    self.observe_preview();
+                }
+                return Err(err);
+            }
+        };
         if let Some(edit) = applied.into_inner() {
             self.compound_edit = None;
             self.publish_applied(origin, edit, kind, &label, coalesce)
@@ -507,18 +522,37 @@ impl MultiViewHost {
             Ok(None)
         }
     }
+    fn matches_compound_edit(
+        owner: SessionId,
+        session: &crate::studio::CompoundEditSession,
+        origin: Option<SessionId>,
+        ownership: PendingPreviewOwnership,
+        preview_lease: Option<crate::LeaseId>,
+    ) -> bool {
+        (matches!(ownership, PendingPreviewOwnership::CompoundEdit { .. }) && origin == Some(owner))
+            || ownership
+                .preview_stamp()
+                .is_some_and(|stamp| session.lease() == Some(stamp.lease))
+            || preview_lease.is_some_and(|lease| session.lease() == Some(lease))
+    }
     fn cleanup_no_change_pending(
         &mut self,
         origin: Option<SessionId>,
         ownership: PendingPreviewOwnership,
         preview_lease: Option<crate::LeaseId>,
     ) -> Result<()> {
-        if let Some((_, session)) = self.compound_edit.take() {
+        if self.compound_edit.as_ref().is_some_and(|(owner, session)| {
+            Self::matches_compound_edit(*owner, session, origin, ownership, preview_lease)
+        }) && let Some((_, session)) = self.compound_edit.take()
+        {
             let _ = session.cancel(&mut self.doc);
         }
         if let Some(id) = origin
             && let Some(pane) = self.panes.get_mut(&id)
             && pane.session.is_awaiting_commit()
+            && ownership
+                .frozen_gesture_token()
+                .is_none_or(|token| pane.session.active_gesture_token() == token)
         {
             let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
             if cancelled.selection_changed {
