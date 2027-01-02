@@ -1899,3 +1899,351 @@ fn v08_sticky_pinned_rows_dual_ruler_work_range_auto_key_retime_pivot_and_hud_re
         assert!(has_text_containing(&out, "Time Extend Left"));
     }
 }
+
+#[test]
+fn tiny_height_canvas_below_ruler_never_panics() {
+    use crate::draw::{header_rect, header_row_clips, header_rows_clip};
+
+    let mut doc = TimelineDoc::new(DocId(817));
+    let (t0, _) = test_curve(&mut doc, None, "Pinned", &[(100, 0.0), (400, 1.0)]);
+    let _ = test_curve(&mut doc, None, "Scrollable", &[(100, 1.0), (400, 0.0)]);
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            canvas_px: (600.0, 200.0),
+            time_spanned: 1000.0,
+            ruler_mode: RulerMode::Seconds,
+            secondary_ruler_mode: Some(RulerMode::Frames),
+            ..Viewport2D::default()
+        },
+    )
+    .unwrap();
+    ws.toggle_pin_row(t0);
+    ws.rebuild_snapshot().unwrap();
+    assert!(ws.snapshot().pinned_rows_height_px > 0.0);
+    let effective_ruler = ws.session().viewport.effective_ruler_height_px();
+    assert!(effective_ruler > 26.0);
+
+    // Direct clip helper checks when canvas/header height is smaller than effective_ruler_height_px.
+    for h in [1.0_f32, 8.0, 16.0, effective_ruler - 1.0] {
+        let mut vp = ws.session().viewport;
+        vp.canvas_px = (400.0, h);
+        let canvas = Rect::from_min_size(pos2(220.0, 0.0), vec2(400.0, h));
+        let header = header_rect(canvas, &vp);
+        let full = header_rows_clip(header, &vp);
+        assert!(full.height() >= 0.0 && !full.is_positive());
+        let (sticky, scroll) = header_row_clips(header, &vp, ws.snapshot().pinned_rows_height_px);
+        assert!(sticky.height() >= 0.0 && !sticky.is_positive());
+        assert!(scroll.height() >= 0.0 && !scroll.is_positive());
+    }
+
+    // Full widget render at heights strictly below effective_ruler_height_px() must never panic.
+    let mut widget = TimelineWidget::new();
+    for h in [1.0_f32, 12.0, 24.0, effective_ruler - 2.0] {
+        let mut harness = Headless::new(vec2(640.0, h));
+        let _ = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    }
+}
+
+#[test]
+fn single_key_field_draft_flushes_before_compound_section_without_stale_stamp() {
+    let mut doc = TimelineDoc::new(DocId(818));
+    let mut tracks = Vec::new();
+    let mut r_key = None;
+    for (idx, (name, val)) in [
+        ("Tint.R", 0.25),
+        ("Tint.G", 0.5),
+        ("Tint.B", 0.75),
+        ("Tint.A", 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (tid, keys) = test_curve(&mut doc, None, name, &[(100, val)]);
+        if idx == 0 {
+            r_key = Some(keys[0]);
+        }
+        tracks.push(tid);
+    }
+    doc.add_channel_group(dopesheet::model::ChannelGroup::ColorRgba([
+        tracks[0], tracks[1], tracks[2], tracks[3],
+    ]))
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().selection.keys = vec![(tracks[0], r_key.unwrap())];
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let frame0 = inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    // Find the single-key "Value" TextEdit (displays "0.25" below the compound RGBA section).
+    let val_pos = text_rect(&frame0, "0.25").center();
+    for down in [true, false] {
+        inspector_frame(
+            &mut harness,
+            &mut inspector,
+            &mut ws,
+            press(val_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    let cmd_a = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mut edit_events = key_tap(Key::A, cmd_a);
+    edit_events.push(Event::Text("0.85".into()));
+    inspector_frame(&mut harness, &mut inspector, &mut ws, edit_events, cmd_a);
+    // Draft is still focused & uncommitted.
+    assert!(
+        (ws.doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .key(r_key.unwrap())
+            .unwrap()
+            .value
+            - 0.25)
+            .abs()
+            < 1e-9
+    );
+
+    // Surrender focus so draft is unfocused before show_compound_section runs, AND drag the
+    // compound G channel (0.5) in the same frame — must flush draft first with NO StaleStamp!
+    let g_label_rect = text_rect(&frame0, "G");
+    let g_drag_start = pos2(g_label_rect.right() + 36.0, g_label_rect.center().y);
+    let g_drag_end = pos2(g_drag_start.x + 28.0, g_drag_start.y);
+    harness.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        press(g_drag_start, PointerButton::Primary, true, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        vec![Event::PointerMoved(g_drag_end)],
+        Modifiers::NONE,
+    );
+    inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        press(g_drag_end, PointerButton::Primary, false, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+
+    let r_val = ws
+        .doc()
+        .curve_track(tracks[0])
+        .unwrap()
+        .key(r_key.unwrap())
+        .unwrap()
+        .value;
+    assert!(
+        (r_val - 0.85).abs() < 1e-9,
+        "FieldDraft must flush cleanly before compound edit without StaleStamp, got R={r_val}"
+    );
+    assert!(ws.active_compound_edit().is_none());
+}
+
+#[test]
+fn discrete_same_frame_swatch_and_label_merge_into_one_undo() {
+    let mut doc = TimelineDoc::new(DocId(819));
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Enum);
+    disc.insert_key(Tick(100), PayloadId(1)).unwrap();
+    let dt = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    let key0 = PayloadMetaKey::Track(dt, PayloadId(1));
+    doc.upsert_payload_meta(
+        key0,
+        PayloadMeta {
+            label: "Idle".into(),
+            color_token: 0,
+        },
+    )
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().selection.tracks = vec![dt];
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let frame0 = inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    let label_rect = text_rect(&frame0, "Idle");
+    let label_pos = label_rect.center();
+    // Swatch is the 14x14 square rendered in the same horizontal row, left of the TextEdit.
+    let swatch_color_rgba = crate::theme::from_rgba8(
+        dopesheet::studio::TimelinePalette::dark_studio().discrete_color(0),
+    );
+    let swatch_pos = frame0
+        .shapes
+        .iter()
+        .find_map(|ClippedShape { shape, .. }| match shape {
+            Shape::Rect(r)
+                if r.fill == swatch_color_rgba
+                    && (r.rect.width() - 14.0).abs() < 1.0
+                    && (r.rect.height() - 14.0).abs() < 1.0 =>
+            {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("discrete payload color swatch rect must be painted");
+
+    // Focus Entry #0 label and type "Walk" without committing yet.
+    for down in [true, false] {
+        inspector_frame(
+            &mut harness,
+            &mut inspector,
+            &mut ws,
+            press(label_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    let cmd_a = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mut edit_events = key_tap(Key::A, cmd_a);
+    edit_events.push(Event::Text("Walk".into()));
+    inspector_frame(&mut harness, &mut inspector, &mut ws, edit_events, cmd_a);
+
+    // Click Entry #0's color swatch while its label TextEdit is focused:
+    // press blurs the TextEdit and release fires swatch click (or same frame click + blur).
+    inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        vec![
+            Event::PointerMoved(swatch_pos),
+            Event::PointerButton {
+                pos: swatch_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: swatch_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+
+    let meta = ws.doc().payload_meta().get(key0).unwrap();
+    assert_eq!(meta.label, "Walk", "blurred label edit must be preserved");
+    assert_eq!(meta.color_token, 1, "swatch color cycle must be preserved");
+    assert_eq!(
+        ws.history().undo_len(),
+        1,
+        "same-frame swatch + label edit on same PayloadMetaKey must merge into ONE Undo step"
+    );
+}
+
+#[test]
+fn inline_rename_defers_pass1_outliner_click_and_guards_pending() {
+    use crate::draw::{header_rect, header_row_layout};
+
+    let mut doc = TimelineDoc::new(DocId(820));
+    let (track_a, _) = test_curve(&mut doc, None, "Alpha", &[(100, 0.0)]);
+    let (track_b, _) = test_curve(&mut doc, None, "Beta", &[(100, 1.0)]);
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().selection.tracks = vec![track_a];
+
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(1000.0, 480.0));
+    let (_, out0) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let canvas = out0.canvas_rect.unwrap();
+    let header = header_rect(canvas, &ws.session().viewport);
+    let row_b = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .copied()
+        .find(|r| r.track_id == track_b)
+        .unwrap();
+    let mute_b_pos = header_row_layout(header, row_b).flags.unwrap()[0].center();
+
+    // Begin inline rename on Track A and edit buffer to "AlphaRenamed".
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        key_tap(Key::F2, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert_eq!(widget.inline_rename().active_track(), Some(track_a));
+    let cmd_a = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mut type_events = key_tap(Key::A, cmd_a);
+    type_events.push(Event::Text("AlphaRenamed".into()));
+    widget_frame(&mut harness, &mut widget, &mut ws, type_events, cmd_a);
+
+    // Click Track B's Mute button while Track A inline rename is active:
+    // Pass-1 header_input must NOT clobber Track A's pending blur commit!
+    for down in [true, false] {
+        widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(mute_b_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    assert!(!widget.inline_rename().is_active());
+    assert_eq!(
+        ws.doc().track(track_a).unwrap().properties().name,
+        "AlphaRenamed",
+        "Pass-2 inline rename must commit cleanly on blur without Pass-1 StaleStamp clobber"
+    );
+    assert!(
+        !ws.doc()
+            .track(track_b)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::MUTE),
+        "Pass-1 Mute click on Track B must be deferred while Track A inline rename settles"
+    );
+
+    // PendingTransaction guard: external pending transaction cancels active inline rename cleanly.
+    ws.set_commit_policy(CommitPolicy::External);
+    assert!(widget.begin_inline_rename(ws.doc(), track_a));
+    ws.execute_outliner_command(dopesheet::OutlinerCommand::ToggleFlag {
+        track: track_b,
+        flag: TrackFlags::MUTE,
+    })
+    .unwrap();
+    assert!(ws.pending_transaction().is_some());
+    widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert!(
+        !widget.inline_rename().is_active(),
+        "inline rename must cancel cleanly when a pending transaction is active"
+    );
+}

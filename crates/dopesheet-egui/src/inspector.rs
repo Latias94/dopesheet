@@ -303,12 +303,22 @@ impl TimelineInspector {
                 || draft.field.value(target.doc(), draft.item).is_err()
             {
                 self.cancel(ui.ctx());
-            } else if item != Some(draft.item) {
+            } else if item != Some(draft.item) || ui.memory(egui::Memory::focused) != Some(draft.id)
+            {
                 let id = draft.id;
                 let changed = self.commit(target, gate)?;
                 self.frame_changed |= changed;
+                sync_gate(gate, target);
                 ui.memory_mut(|memory| memory.surrender_focus(id));
             }
+        }
+
+        let stamp = target.doc().stamp();
+        if target
+            .active_compound_edit()
+            .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen() && cs.stamp() != stamp)
+        {
+            let _ = target.cancel_compound_edit();
         }
 
         ui.heading("Inspector");
@@ -334,7 +344,8 @@ impl TimelineInspector {
         }
         if let Some(compound) = compound {
             self.frame_changed |=
-                Self::show_compound_section(ui, target, gate, &compound, width, cancelled)?;
+                self.show_compound_section(ui, target, gate, &compound, width, cancelled)?;
+            sync_gate(gate, target);
             ui.separator();
         }
 
@@ -430,6 +441,7 @@ impl TimelineInspector {
     }
 
     fn show_compound_section(
+        &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         gate: &mut FrameEditGate,
@@ -583,14 +595,56 @@ impl TimelineInspector {
         });
 
         let mut published = false;
-        if cancelled {
-            return Ok(false);
-        }
         let mut active_for_pane = target
             .active_compound_edit()
             .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen());
+        if cancelled {
+            return Ok(false);
+        }
+        if active_for_pane && !all_editable {
+            let _ = target.cancel_compound_edit();
+            return Ok(false);
+        }
+
+        // If a single-field draft was still open when the user interacted with a compound control
+        // in the same frame, flush the draft first so we never collide on DocumentStamp or leases.
+        let mut active_snap = snap.clone();
+        if (any_drag_started || any_changed || any_focused) && self.draft.is_some() {
+            let draft_id = self.draft.as_ref().map(|d| d.id);
+            published |= self.commit(target, gate)?;
+            if let Some(id) = draft_id {
+                ui.memory_mut(|m| m.surrender_focus(id));
+            }
+            sync_gate(gate, target);
+            if !gate.can_submit() {
+                return Ok(published);
+            }
+            let playhead_tick = target.playback().playhead().floor_tick();
+            let Some(fresh) = InspectorModel::inspect_compound(
+                target.doc(),
+                &target.session().selection,
+                playhead_tick,
+            ) else {
+                return Ok(published);
+            };
+            if fresh.group_id != active_snap.group_id {
+                return Ok(published);
+            }
+            for (idx, val) in values.iter_mut().enumerate() {
+                if (dirty_mask & (1u8 << idx)) == 0
+                    && let Some(&authored) = fresh.authored_values.get(idx)
+                {
+                    *val = authored;
+                }
+            }
+            active_snap = fresh;
+            active_for_pane = target
+                .active_compound_edit()
+                .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen());
+        }
+
         if all_editable && (any_drag_started || any_changed) && !active_for_pane {
-            target.begin_compound_edit(snap)?;
+            target.begin_compound_edit(&active_snap)?;
             active_for_pane = true;
         }
         if active_for_pane && any_changed && dirty_mask != 0 {
@@ -1230,16 +1284,9 @@ impl TimelineInspector {
                         let col = from_rgba8(palette.discrete_color(meta.color_token));
                         let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
                         ui.painter().rect_filled(rect, 3, col);
-                        if editable && resp.on_hover_text("Cycle badge color").clicked() {
-                            let next_token = (meta.color_token.wrapping_add(1)) % 8;
-                            meta_upserts.push((
-                                *meta_key,
-                                PayloadMeta {
-                                    label: meta.label.clone(),
-                                    color_token: next_token,
-                                },
-                            ));
-                        }
+                        let swatch_color = (editable
+                            && resp.on_hover_text("Cycle badge color").clicked())
+                        .then(|| (meta.color_token.wrapping_add(1)) % 8);
                         let field_id = DISCRETE_META_LABEL_BASE + idx as u64;
                         let (flushed, committed) = self.scoped_text_field(
                             ui,
@@ -1258,25 +1305,43 @@ impl TimelineInspector {
                             && let Some((prev_key, prev_meta)) = dsnap.meta_entries.get(prev_idx)
                             && prev_label != prev_meta.label
                         {
-                            flushed_meta_upserts.push((
+                            // Merge with any swatch click already queued for the same key.
+                            let queued_color = meta_upserts
+                                .iter()
+                                .position(|(k, _)| *k == *prev_key)
+                                .map(|pos| meta_upserts.remove(pos).1.color_token);
+                            merge_payload_meta_upsert(
+                                &mut flushed_meta_upserts,
                                 *prev_key,
-                                PayloadMeta {
-                                    label: prev_label,
-                                    color_token: prev_meta.color_token,
-                                },
-                            ));
+                                prev_meta,
+                                Some(prev_label),
+                                queued_color,
+                            );
                         }
-                        if editable
-                            && let Some(new_label) = committed
-                            && new_label != meta.label
-                        {
-                            meta_upserts.push((
-                                *meta_key,
-                                PayloadMeta {
-                                    label: new_label,
-                                    color_token: meta.color_token,
-                                },
-                            ));
+                        let committed_label = editable
+                            .then_some(committed)
+                            .flatten()
+                            .filter(|new_label| new_label != &meta.label);
+                        if swatch_color.is_some() || committed_label.is_some() {
+                            if let Some((_, existing)) = flushed_meta_upserts
+                                .iter_mut()
+                                .find(|(k, _)| *k == *meta_key)
+                            {
+                                if let Some(label) = committed_label {
+                                    existing.label = label;
+                                }
+                                if let Some(color) = swatch_color {
+                                    existing.color_token = color;
+                                }
+                            } else {
+                                merge_payload_meta_upsert(
+                                    &mut meta_upserts,
+                                    *meta_key,
+                                    meta,
+                                    committed_label,
+                                    swatch_color,
+                                );
+                            }
                         }
                     });
                 }
@@ -2121,6 +2186,31 @@ impl TimelineInspector {
         })?;
         target.break_history_coalescing();
         Ok(receipt.flatten().is_some())
+    }
+}
+
+fn merge_payload_meta_upsert(
+    entries: &mut Vec<(PayloadMetaKey, PayloadMeta)>,
+    key: PayloadMetaKey,
+    base: &PayloadMeta,
+    new_label: Option<String>,
+    new_color: Option<u32>,
+) {
+    if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+        if let Some(label) = new_label {
+            existing.label = label;
+        }
+        if let Some(color) = new_color {
+            existing.color_token = color;
+        }
+    } else {
+        entries.push((
+            key,
+            PayloadMeta {
+                label: new_label.unwrap_or_else(|| base.label.clone()),
+                color_token: new_color.unwrap_or(base.color_token),
+            },
+        ));
     }
 }
 

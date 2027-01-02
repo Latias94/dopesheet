@@ -420,6 +420,10 @@ impl TimelineWidget {
         if self.inline_rename.begin(doc, track) {
             self.inline_rename_just_started = true;
             self.focus_ring.set(StudioRegion::Outliner);
+            self.outliner.cancel_flag_paint();
+            self.flag_paint_stamp = None;
+            self.outliner.cancel_reparent_drag();
+            self.reparent_stamp = None;
             true
         } else {
             false
@@ -1444,8 +1448,14 @@ impl TimelineWidget {
             && divider.is_none()
             && !range_bar_active
             && headers > 0.0
+            && !self.inline_rename.is_active()
         {
             self.header_input(ui, canvas, target, first_input, out)?;
+        } else {
+            self.outliner.cancel_flag_paint();
+            self.flag_paint_stamp = None;
+            self.outliner.cancel_reparent_drag();
+            self.reparent_stamp = None;
         }
         if divider.is_none()
             && !range_bar_active
@@ -1488,7 +1498,7 @@ impl TimelineWidget {
             self.inline_rename.active_track(),
         );
         if self.inline_rename.is_active() {
-            if headers > 0.0 {
+            if target.pending_transaction().is_none() && headers > 0.0 {
                 self.inline_rename_overlay(ui, canvas, target, first_input, out)?;
             } else {
                 self.inline_rename.cancel();
@@ -1639,7 +1649,8 @@ impl TimelineWidget {
         let Some(track_id) = self.inline_rename.active_track() else {
             return Ok(());
         };
-        if !target.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+        if target.pending_transaction().is_some()
+            || !target.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
             || target.doc().ensure_track_editable(track_id).is_err()
         {
             self.inline_rename.cancel();

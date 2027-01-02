@@ -477,6 +477,14 @@ pub(crate) fn header_input(
         *rename_stamp = None;
     }
 
+    // While inline rename is active, defer Pass-1 outliner clicks so they cannot mutate the doc
+    // or stage a PendingTransaction before Pass-2 `inline_rename_overlay` commits on blur.
+    if rename.is_active() {
+        controller.cancel_flag_paint();
+        *flag_paint_stamp = None;
+        return None;
+    }
+
     // F2 begins inline rename for the primary selected track only when its row is visible.
     if !rename.is_active()
         && ui.is_window_focused()

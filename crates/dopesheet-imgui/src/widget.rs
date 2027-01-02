@@ -10,8 +10,9 @@ use dopesheet::interaction::{
 use dopesheet::model::TimelineDoc;
 use dopesheet::nle::PlanResult;
 use dopesheet::studio::{
-    DEFAULT_SPLIT_RATIO, FilterChipState, FocusOwner, InlineRenameState, OutlinerController,
-    SplitLayout, StudioFocusRing, StudioRegion, ToolbarAction, ToolbarState, apply_toolbar_action,
+    BreadcrumbBarModel, DEFAULT_SPLIT_RATIO, FilterChipState, FocusOwner, InlineRenameState,
+    OutlinerController, SplitLayout, StudioFocusRing, StudioRegion, ToolbarAction, ToolbarState,
+    apply_toolbar_action,
 };
 use dopesheet::time::TickRange;
 use dopesheet::time::ruler::RulerMode;
@@ -313,6 +314,10 @@ impl TimelineWidget {
         if self.inline_rename.begin(doc, track) {
             self.rename_focus_pending = true;
             self.rename_stamp = Some(doc.stamp());
+            self.context_menu.close();
+            self.outliner.cancel_flag_paint();
+            self.flag_paint_stamp = None;
+            self.outliner.cancel_reparent_drag();
             true
         } else {
             false
@@ -492,25 +497,49 @@ impl TimelineWidget {
         }
         let nested = sequence.depth() > 0;
         self.focus_ring.set_has_breadcrumb(nested);
-        if (nested || sequence.doc_count() > 1)
-            && BreadcrumbBar
-                .show_sequence(ui, "##seq-breadcrumb", sequence, &config.theme)?
-                .is_some()
-        {
-            self.clear_transient_state();
+        let mut popped = false;
+        if nested || sequence.doc_count() > 1 {
+            let pending = sequence.active_host().pending_transaction().is_some();
+            let clicked_depth = {
+                let _scope = ui.push_id(id);
+                let _disabled = ui.begin_disabled_with_cond(pending);
+                let model = BreadcrumbBarModel::from_nav_stack(sequence.nav_stack());
+                BreadcrumbBar.show(ui, "##seq-breadcrumb", &model, &config.theme)
+            };
+            if !pending && let Some(depth) = clicked_depth {
+                if let Some(pane) = sequence.active_primary_pane() {
+                    let _ = self.cancel_pane_input(sequence.active_host_mut(), pane);
+                } else {
+                    self.clear_transient_state();
+                }
+                if sequence.pop_to_depth(depth)? > 0 {
+                    self.clear_transient_state();
+                    self.focus_ring.set_has_breadcrumb(sequence.depth() > 0);
+                    popped = true;
+                }
+            }
         }
         let Some(pane) = sequence.active_primary_pane() else {
             out.clear();
+            if popped {
+                out.needs_redraw = true;
+                out.changes.document_changed = true;
+            }
             self.last_sequence_doc = Some(sequence.active_doc_id());
             return Ok(());
         };
         let host = sequence.active_host_mut();
         self.show_pane_with_painter_into(ui, id, host, pane, config, painter, out)?;
+        if popped {
+            out.needs_redraw = true;
+            out.changes.document_changed = true;
+        }
         if let Some(clip_id) = out.drill_into_clip
             && let Some(track_id) = sequence.active_host().doc().clip_owner(clip_id)
             && sequence.drill_into_clip(pane, track_id, clip_id).is_ok()
         {
             self.clear_transient_state();
+            self.focus_ring.set_has_breadcrumb(sequence.depth() > 0);
             out.needs_redraw = true;
             out.changes.document_changed = true;
         }
@@ -849,17 +878,30 @@ impl TimelineWidget {
                         out,
                     )?;
                 }
-                let next_pivot = next_retime_pivot_mode(state.retime_pivot_mode);
+                let playhead_tick = ws.playback().playhead().floor_tick();
+                let next_pivot = next_retime_pivot_mode(state.retime_pivot_mode, playhead_tick);
                 if ui.menu_item(match state.retime_pivot_mode {
                     RetimePivotMode::OppositeEdge => "Retime Pivot: Edge",
                     RetimePivotMode::SelectionCenter => "Retime Pivot: Center",
                     RetimePivotMode::Playhead => "Retime Pivot: Playhead",
-                    _ => "Retime Pivot: Custom",
+                    RetimePivotMode::Custom(_) | _ => "Retime Pivot: Custom",
                 }) {
                     self.dispatch_toolbar_action(
                         ws,
                         config,
                         ToolbarAction::SetRetimePivotMode(next_pivot),
+                        out,
+                    )?;
+                }
+                if ui.menu_item_enabled_selected_no_shortcut(
+                    "Piv:Cust @ Head",
+                    matches!(state.retime_pivot_mode, RetimePivotMode::Custom(_)),
+                    true,
+                ) {
+                    self.dispatch_toolbar_action(
+                        ws,
+                        config,
+                        ToolbarAction::SetRetimePivotMode(RetimePivotMode::Custom(playhead_tick)),
                         out,
                     )?;
                 }
@@ -1063,28 +1105,43 @@ impl TimelineWidget {
         drop(disabled);
 
         // Retime Cage horizontal pivot selector.
-        let pivot_modes = [
-            RetimePivotMode::OppositeEdge,
-            RetimePivotMode::SelectionCenter,
-            RetimePivotMode::Playhead,
-        ];
-        let pivot_labels_std = ["Piv:Edge", "Piv:Ctr", "Piv:Head"];
-        let pivot_labels_custom = ["Piv:Edge", "Piv:Ctr", "Piv:Head", "Piv:Cust"];
-        let (mut pivot_idx, pivot_labels): (usize, &[&str]) = match pivot_modes
-            .iter()
-            .position(|&m| m == state.retime_pivot_mode)
-        {
-            Some(idx) => (idx, &pivot_labels_std),
-            None => (3, &pivot_labels_custom),
+        let playhead_tick = ws.playback().playhead().floor_tick();
+        let pivot_preview = match state.retime_pivot_mode {
+            RetimePivotMode::OppositeEdge => "Piv:Edge",
+            RetimePivotMode::SelectionCenter => "Piv:Ctr",
+            RetimePivotMode::Playhead => "Piv:Head",
+            RetimePivotMode::Custom(_) | _ => "Piv:Cust",
         };
-        if toolbar.combo(
-            78.0,
-            "##retime-pivot",
-            &mut pivot_idx,
-            pivot_labels,
-            "Retime Cage scaling pivot (Opposite Edge / Selection Center / Playhead)",
-        ) && let Some(&next_mode) = pivot_modes.get(pivot_idx)
-        {
+        let mut next_pivot = None;
+        toolbar.item(84.0);
+        ui.set_next_item_width(84.0);
+        if let Some(_combo) = ui.begin_combo("##retime-pivot", pivot_preview) {
+            for (label, mode) in [
+                ("Piv:Edge", RetimePivotMode::OppositeEdge),
+                ("Piv:Ctr", RetimePivotMode::SelectionCenter),
+                ("Piv:Head", RetimePivotMode::Playhead),
+                ("Piv:Cust @ Head", RetimePivotMode::Custom(playhead_tick)),
+            ] {
+                let selected = matches!(
+                    (state.retime_pivot_mode, mode),
+                    (RetimePivotMode::OppositeEdge, RetimePivotMode::OppositeEdge)
+                        | (
+                            RetimePivotMode::SelectionCenter,
+                            RetimePivotMode::SelectionCenter
+                        )
+                        | (RetimePivotMode::Playhead, RetimePivotMode::Playhead)
+                        | (RetimePivotMode::Custom(_), RetimePivotMode::Custom(_))
+                );
+                if ui.selectable_config(label).selected(selected).build() {
+                    next_pivot = Some(mode);
+                }
+            }
+        }
+        tooltip(
+            ui,
+            "Retime Cage scaling pivot (Opposite Edge / Selection Center / Playhead / Custom @ Playhead)",
+        );
+        if let Some(next_mode) = next_pivot {
             self.dispatch_toolbar_action(
                 ws,
                 config,
@@ -1479,33 +1536,50 @@ impl TimelineWidget {
         }
 
         out.project(ws)?;
-        if let Some(active_track) = self.inline_rename.active_track()
-            && (headers <= 0.0 || blocked || !Self::is_track_visible_in_header(ws, active_track))
-        {
-            self.cancel_inline_rename();
+        if let Some(active_track) = self.inline_rename.active_track() {
+            let stale_stamp = self
+                .rename_stamp
+                .is_some_and(|expected| expected != ws.doc().stamp());
+            if headers <= 0.0
+                || blocked
+                || stale_stamp
+                || !Self::is_track_visible_in_header(ws, active_track)
+                || !ws
+                    .edit_capabilities()
+                    .contains(dopesheet::EditCapabilities::TRACK_PROPERTIES)
+                || ws.doc().ensure_track_editable(active_track).is_err()
+            {
+                self.cancel_inline_rename();
+            }
         }
-        let row_action =
-            if !blocked && headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
-                ui.with_window_draw_list(|draw| {
-                    header_input(
-                        ui,
-                        Canvas {
-                            draw,
-                            origin,
-                            theme: &config.theme,
-                        },
-                        headers,
-                        ws,
-                        &mut self.outliner,
-                        &mut self.flag_paint_stamp,
-                        &mut self.inline_rename,
-                        &mut self.rename_focus_pending,
-                        &mut self.rename_stamp,
-                    )
-                })
-            } else {
-                None
-            };
+        let row_action = if !blocked
+            && headers > 0.0
+            && divider.is_none()
+            && ws.captured_button().is_none()
+            && !self.inline_rename.is_active()
+        {
+            ui.with_window_draw_list(|draw| {
+                header_input(
+                    ui,
+                    Canvas {
+                        draw,
+                        origin,
+                        theme: &config.theme,
+                    },
+                    headers,
+                    ws,
+                    &mut self.outliner,
+                    &mut self.flag_paint_stamp,
+                    &mut self.inline_rename,
+                    &mut self.rename_focus_pending,
+                    &mut self.rename_stamp,
+                )
+            })
+        } else {
+            self.outliner.cancel_flag_paint();
+            self.flag_paint_stamp = None;
+            None
+        };
         let stamp = ws.stamp();
         let mut changed = false;
         if let Some(action) = row_action {
@@ -1556,15 +1630,13 @@ impl TimelineWidget {
                 }
             }
         }
-        if ws.pending_transaction().is_none() {
+        if ws.pending_transaction().is_none() && !self.inline_rename.is_active() {
             let popup = self.context_menu.show_popup(ui, ws)?;
             changed |= popup.changed;
             if let Some(track) = popup.begin_rename
                 && Self::is_track_visible_in_header(ws, track)
-                && self.inline_rename.begin(ws.doc(), track)
+                && self.begin_inline_rename(ws.doc(), track)
             {
-                self.rename_focus_pending = true;
-                self.rename_stamp = Some(ws.doc().stamp());
                 changed = true;
             }
             if let Some(clip_id) = popup.drill_into_clip {
@@ -1696,11 +1768,15 @@ const fn next_auto_key_mode(mode: AutoKeyMode) -> AutoKeyMode {
     }
 }
 
-const fn next_retime_pivot_mode(mode: RetimePivotMode) -> RetimePivotMode {
+const fn next_retime_pivot_mode(
+    mode: RetimePivotMode,
+    playhead_tick: dopesheet::Tick,
+) -> RetimePivotMode {
     match mode {
         RetimePivotMode::OppositeEdge => RetimePivotMode::SelectionCenter,
         RetimePivotMode::SelectionCenter => RetimePivotMode::Playhead,
-        RetimePivotMode::Playhead | _ => RetimePivotMode::OppositeEdge,
+        RetimePivotMode::Playhead => RetimePivotMode::Custom(playhead_tick),
+        RetimePivotMode::Custom(_) | _ => RetimePivotMode::OppositeEdge,
     }
 }
 

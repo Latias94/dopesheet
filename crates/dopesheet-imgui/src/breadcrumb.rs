@@ -81,8 +81,18 @@ impl BreadcrumbBar {
         sequence: &mut SequenceWorkspace,
         theme: &TimelineTheme,
     ) -> Result<Option<DocId>> {
+        let pending = sequence.active_host().pending_transaction().is_some();
         let model = BreadcrumbBarModel::from_nav_stack(sequence.nav_stack());
-        if let Some(depth) = self.show(ui, id, &model, theme) {
+        let clicked_depth = {
+            let _disabled = ui.begin_disabled_with_cond(pending);
+            self.show(ui, id, &model, theme)
+        };
+        if !pending && let Some(depth) = clicked_depth {
+            if let Some(pane) = sequence.active_primary_pane() {
+                let host = sequence.active_host_mut();
+                let _ = host.cancel_gesture(pane);
+                let _ = host.cancel_compound_edit();
+            }
             let popped = sequence.pop_to_depth(depth)?;
             return Ok((popped > 0).then(|| sequence.active_doc_id()));
         }
