@@ -1212,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn wasm_schema_5_hover_and_partial_edit() {
+    fn wasm_schema_6_hover_and_partial_edit() {
         let mut doc = TimelineDoc::new(DocId(62));
         for _ in 0..3 {
             let curve = build_dense_curve_track(3, 10, Extrapolation::Hold);
@@ -1220,8 +1220,8 @@ mod tests {
         }
         let bytes = dopesheet::binary::encode_doc(&doc).unwrap();
         let mut studio = dopesheet_wasm::WasmStudio::new_studio_demo(1200., 400.);
-        assert_eq!(studio.schema_version(), 5);
-        assert_eq!(studio.buffer_count(), 88);
+        assert_eq!(studio.schema_version(), 6);
+        assert_eq!(studio.buffer_count(), 91);
         studio.load_dsbin(&bytes, bytes.len() as f64).unwrap();
         studio.set_view_mode(2.).unwrap();
         studio.update_snapshot().unwrap();
@@ -1244,7 +1244,7 @@ mod tests {
         let before = buffer_sizes(&studio);
         let storage = studio.storage_revision();
         let content = studio.static_content_revision();
-        assert_zero("Schema 5 hover + packing", || {
+        assert_zero("Schema 6 hover + packing", || {
             for x in [600., 640., 600.] {
                 let hover = studio.hover_revision();
                 studio.pointer_move(x, y, false, false, false).unwrap();

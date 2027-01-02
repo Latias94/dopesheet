@@ -105,6 +105,24 @@ impl WasmStudio {
         })
     }
 
+    /// Clears transient canvas hover state (hovered target, hover time hairline, razor preview,
+    /// and cursor hint) without cancelling active panel edits, compound edits, or curve sculpts.
+    /// Returns `true` if any hover state changed.
+    pub fn clear_hover(&mut self) -> bool {
+        self.mutate(|studio| {
+            let session = studio.workspace.session_mut();
+            let overlay = session.overlay_input();
+            let had_hover = overlay.hovered.is_some()
+                || overlay.hover_time.is_some()
+                || overlay.razor_preview.is_some()
+                || session.cursor_hint() != CursorHint::Default;
+            if had_hover {
+                session.clear_hover();
+            }
+            had_hover
+        })
+    }
+
     /// Cancels capture and any document-owned preview, for example after `pointercancel`.
     pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
