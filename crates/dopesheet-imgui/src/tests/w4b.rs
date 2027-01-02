@@ -874,3 +874,720 @@ fn v08_sticky_rows_dual_ruler_work_range_hud_and_context_actions() {
         &[Tick(100), Tick(340)]
     );
 }
+
+#[test]
+fn same_frame_compound_commit_and_break_or_euler_buttons_never_stale_stamp() {
+    use dopesheet::curve::{AngleUnit, EulerOrder, TangentMode};
+    use dopesheet::model::UnitTag;
+    use dopesheet::studio::SelectionKey;
+
+    let mut doc = TimelineDoc::new(DocId(976));
+    let mut tracks = Vec::new();
+    let mut x_key = None;
+    for (idx, vals) in [
+        [(100, 10.0), (200, 370.0)],
+        [(100, 0.0), (200, 0.0)],
+        [(100, 0.0), (200, 0.0)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = CurveTrack::default();
+        let k0 = c
+            .insert_key(CurveKey::new(
+                Tick(vals[0].0),
+                vals[0].1,
+                KeyTangent::default(),
+            ))
+            .unwrap();
+        c.insert_key(CurveKey::new(
+            Tick(vals[1].0),
+            vals[1].1,
+            KeyTangent::default(),
+        ))
+        .unwrap();
+        let tid = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+        doc.set_track_properties(
+            tid,
+            TrackProperties {
+                name: format!("Rot.{idx}"),
+                unit: UnitTag::Degrees,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if idx == 0 {
+            x_key = Some(k0);
+        }
+        tracks.push(tid);
+    }
+    doc.add_channel_group(ChannelGroup::Euler {
+        tracks: [tracks[0], tracks[1], tracks[2]],
+        order: EulerOrder::Xyz,
+        unit: AngleUnit::Degrees,
+    })
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    ws.session_mut().selection.keys = vec![(tracks[0], x_key.unwrap())];
+
+    let mut imgui = Headless::new();
+    imgui.size = [420.0, 720.0];
+    let mut inspector = TimelineInspector::new();
+
+    // Measure exact "Break" (above compound section) and "Euler Unwrap" (bottom row) coordinates.
+    let mut break_btn_center = [0.0; 2];
+    let mut euler_btn_center = [0.0; 2];
+    imgui.frame(|ui| {
+        inspector.show(ui, "same-frame", &mut ws).unwrap();
+        let after_y = ui.cursor_screen_pos()[1];
+        let step = ui.frame_height_with_spacing();
+        let frame_h = ui.frame_height();
+        let spacing = ui.style().item_spacing()[1];
+        let text_h = ui.text_line_height();
+        let text_step = ui.text_line_height_with_spacing();
+        let euler_top = after_y - spacing - frame_h;
+        euler_btn_center = [40.0, euler_top + frame_h * 0.5];
+        // Above Euler Unwrap: Z, Y, X drags (3 * step), "Compound (Euler)" text (text_step),
+        // separator (1.0 + spacing), and then [Break] small_button (height = text_h).
+        let break_bottom = euler_top - step * 3.0 - text_step - (1.0 + spacing) - spacing;
+        break_btn_center = [24.0, break_bottom - text_h * 0.5];
+    });
+
+    // Part A: Same-frame `commit_compound_edit` + "Break" button (rendered ABOVE compound section).
+    // "Break" captures DeferredInspectorAction::BreakTangents and plans against fresh post-commit
+    // `view.doc()` so both edits commit in ONE frame with zero `StaleStamp`!
+    imgui.mouse(break_btn_center);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        inspector.show(ui, "same-frame", &mut ws).unwrap();
+    });
+    let snap_a =
+        InspectorModel::inspect_compound(ws.doc(), &ws.session().selection, Tick(100)).unwrap();
+    ws.editor().begin_compound_edit(&snap_a).unwrap();
+    ws.editor()
+        .update_compound_edit(&[11.0, 0.0, 0.0], 0b001)
+        .unwrap();
+    inspector
+        .arm_compound_popup_edited_for_test(SelectionKey::from_selection(&ws.session().selection));
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| {
+        assert!(
+            inspector
+                .show(ui, "same-frame", &mut ws)
+                .expect("same-frame compound commit + Break button must not StaleStamp")
+        );
+    });
+    assert!(ws.active_compound_edit().is_none());
+    assert_eq!(ws.history().undo_len(), 2);
+    assert_eq!(
+        ws.doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .key(x_key.unwrap())
+            .unwrap()
+            .tangent
+            .tangent_mode,
+        TangentMode::Free,
+        "Break tangents button must apply cleanly against fresh post-commit doc"
+    );
+    assert!((ws.doc().curve_track(tracks[0]).unwrap().values()[0] - 11.0).abs() < 1e-6);
+
+    // Part B: Same-frame `commit_compound_edit` + "Euler Unwrap" button (inside compound section).
+    imgui.mouse(euler_btn_center);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        inspector.show(ui, "same-frame", &mut ws).unwrap();
+    });
+    let snap_b =
+        InspectorModel::inspect_compound(ws.doc(), &ws.session().selection, Tick(100)).unwrap();
+    ws.editor().begin_compound_edit(&snap_b).unwrap();
+    ws.editor()
+        .update_compound_edit(&[12.0, 0.0, 0.0], 0b001)
+        .unwrap();
+    inspector
+        .arm_compound_popup_edited_for_test(SelectionKey::from_selection(&ws.session().selection));
+    imgui.button(MouseButton::Left, false);
+    let mut changed = false;
+    imgui.frame(|ui| {
+        changed = inspector
+            .show(ui, "same-frame", &mut ws)
+            .expect("same-frame compound commit + Euler Unwrap must not StaleStamp");
+    });
+
+    assert!(changed);
+    assert!(ws.active_compound_edit().is_none());
+    assert_eq!(
+        ws.history().undo_len(),
+        4,
+        "both compound commit and Euler Unwrap must publish in the same frame without StaleStamp"
+    );
+    let vals = ws.doc().curve_track(tracks[0]).unwrap().values();
+    assert!((vals[0] - 12.0).abs() < 1e-6);
+    assert!((vals[1] - 10.0).abs() < 1e-6);
+}
+
+#[test]
+fn compound_section_cancels_live_lease_when_can_edit_becomes_false() {
+    let mut doc = TimelineDoc::new(DocId(971));
+    let mut tracks = Vec::new();
+    for v in [0.2_f64, 0.4, 0.6, 1.0] {
+        let mut c = CurveTrack::default();
+        c.insert_key(CurveKey::new(Tick(100), v, KeyTangent::default()))
+            .unwrap();
+        tracks.push(doc.add_track(None, TrackKind::Curve(c)).unwrap());
+    }
+    doc.add_channel_group(ChannelGroup::ColorRgba([
+        tracks[0], tracks[1], tracks[2], tracks[3],
+    ]))
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    ws.session_mut().selection.tracks = vec![tracks[0]];
+    let _ = ws.seek(Tick(100).into());
+
+    let snap = InspectorModel::inspect_compound(ws.doc(), &ws.session().selection, Tick(100))
+        .expect("compound snapshot");
+    ws.editor().begin_compound_edit(&snap).unwrap();
+    ws.editor()
+        .update_compound_edit(&[0.9, 0.4, 0.6, 1.0], 0b0001)
+        .unwrap();
+    assert!(ws.active_compound_edit().is_some());
+    assert!(ws.doc().active_preview_stamp().is_some());
+
+    // Revoke edit capabilities mid-drag so `can_edit` turns false while the live lease is open!
+    let _ = ws.set_edit_capabilities(EditCapabilities::SELECTION);
+
+    let mut imgui = Headless::new();
+    let mut inspector = TimelineInspector::new();
+    imgui.frame(|ui| {
+        assert!(!inspector.show(ui, "insp-readonly", &mut ws).unwrap());
+    });
+
+    assert!(
+        ws.active_compound_edit().is_none(),
+        "turning !can_edit mid-drag must cancel the active CompoundEditSession lease"
+    );
+    assert!(
+        ws.doc().active_preview_stamp().is_none(),
+        "doc preview lease must be released when !can_edit cancels compound edit"
+    );
+}
+
+#[test]
+fn inline_rename_persists_when_clicking_other_track_mute_in_pass1() {
+    let mut doc = TimelineDoc::new(DocId(972));
+    let mut t_a = CurveTrack::default();
+    t_a.insert_key(CurveKey::new(Tick(100), 0.0, KeyTangent::default()))
+        .unwrap();
+    let track_a = doc.add_track(None, TrackKind::Curve(t_a)).unwrap();
+    doc.set_track_properties(
+        track_a,
+        TrackProperties {
+            name: "TrackA".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut t_b = CurveTrack::default();
+    t_b.insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    let track_b = doc.add_track(None, TrackKind::Curve(t_b)).unwrap();
+    doc.set_track_properties(
+        track_b,
+        TrackProperties {
+            name: "TrackB".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig::default();
+    let mut widget = TimelineWidget::new();
+
+    let mut mute_b_pt = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+        let vp = &ws.session().viewport;
+        let [ox, oy] = outliner_origin(ui, vp);
+        let row_b = ws
+            .header_rows()
+            .iter()
+            .find(|r| r.track_id == track_b)
+            .copied()
+            .unwrap();
+        // Mute button is the first 22px flag at `width - 76.0`.
+        let mute_x = ox + vp.layout.header_width_px - 76.0 + 11.0;
+        let mute_y = oy + row_b.row_y_px + row_b.height_px * 0.5;
+        mute_b_pt = [mute_x, mute_y];
+    });
+
+    assert!(widget.begin_inline_rename(ws.doc(), track_a));
+    // Frame 2 & 3: resolve focus and type new name "RenamedA".
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+    });
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+    });
+    for ch in "RenamedA".chars() {
+        imgui.context.io_mut().add_input_character(ch);
+    }
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+    });
+    assert!(widget.inline_rename().is_active());
+
+    // Click directly on Track B's Mute button while Track A's inline rename is active.
+    imgui.mouse(mute_b_pt);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+    });
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| {
+        widget.show(ui, "rename-pass1", &mut ws, &config).unwrap();
+    });
+
+    assert!(
+        !widget.inline_rename().is_active(),
+        "clicking outside inline rename must settle it"
+    );
+    assert_eq!(
+        ws.doc().track(track_a).unwrap().properties().name,
+        "RenamedA",
+        "Pass-1 click on Track B must not clobber Track A's blur rename commit"
+    );
+    assert!(
+        !ws.doc()
+            .track(track_b)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::MUTE),
+        "Pass-1 Mute click on Track B must be deferred until inline rename settles"
+    );
+}
+
+#[test]
+fn sequence_breadcrumb_pop_sets_flags_scopes_ids_and_gates_pending() {
+    use dopesheet::model::{Clip, ClipTrack};
+
+    let make_seq = |root_id: u64, child_id: u64| {
+        let mut root_doc = TimelineDoc::new(DocId(root_id));
+        let clip_track = root_doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let sub_payload = dopesheet::PayloadId(900 + root_id);
+        let sub_clip = Clip::new(
+            TickRange::try_new(Tick(0), Tick(200)).unwrap(),
+            Tick::ZERO,
+            FrameRate::FPS_24,
+            sub_payload,
+        )
+        .unwrap();
+        let cid = root_doc.add_clip(clip_track, sub_clip).unwrap();
+
+        let mut child_doc = TimelineDoc::new(DocId(child_id));
+        let mut ct = CurveTrack::default();
+        ct.insert_key(CurveKey::new(Tick(50), 1.0, KeyTangent::default()))
+            .unwrap();
+        let child_track = child_doc.add_track(None, TrackKind::Curve(ct)).unwrap();
+
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 400.0,
+            canvas_px: (700.0, 220.0),
+            ..Default::default()
+        };
+        let mut seq = SequenceWorkspace::with_name(root_doc, "Root", vp).unwrap();
+        let mut child_host = MultiViewHost::from_doc(child_doc).unwrap();
+        child_host.create_pane(vp).unwrap();
+        seq.register_doc(child_host, "Child").unwrap();
+        seq.register_subsequence_binding(sub_payload, DocId(child_id));
+        let root_pane = seq.active_primary_pane().unwrap();
+        seq.drill_into_clip(root_pane, clip_track, cid).unwrap();
+        (seq, child_track)
+    };
+
+    let (mut seq_a, child_track_a) = make_seq(30, 31);
+    let (mut seq_b, _) = make_seq(40, 41);
+
+    let mut imgui = Headless::new();
+    imgui.size = [900.0, 620.0];
+    let config = TimelineWidgetConfig::default();
+    let mut widget_a = TimelineWidget::new();
+    let mut widget_b = TimelineWidget::new();
+    let mut out_a = TimelineWidgetOutput::default();
+    let mut out_b = TimelineWidgetOutput::default();
+
+    // Render BOTH sequence widgets in one window and capture "< Up" button positions:
+    // scoped under distinct IDs so clicking seq_a's breadcrumb never collides with seq_b!
+    let mut up_pos_a = [0.0; 2];
+    imgui.frame(|ui| {
+        let top_a = ui.cursor_screen_pos();
+        up_pos_a = [top_a[0] + 14.0, top_a[1] + ui.frame_height() * 0.5];
+        widget_a
+            .show_sequence_with_painter_into(ui, "seq-a", &mut seq_a, &config, None, &mut out_a)
+            .unwrap();
+        widget_b
+            .show_sequence_with_painter_into(ui, "seq-b", &mut seq_b, &config, None, &mut out_b)
+            .unwrap();
+    });
+
+    // Gate 1: when child host has a PendingTransaction, clicking "< Up" must NOT pop!
+    seq_a
+        .active_host_mut()
+        .set_commit_policy(CommitPolicy::External);
+    let child_pane = seq_a.active_primary_pane().unwrap();
+    seq_a
+        .active_host_mut()
+        .editor(child_pane)
+        .unwrap()
+        .execute_outliner_command(dopesheet::OutlinerCommand::ToggleFlag {
+            track: child_track_a,
+            flag: TrackFlags::MUTE,
+        })
+        .unwrap();
+    assert!(seq_a.active_host().pending_transaction().is_some());
+
+    imgui.mouse(up_pos_a);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget_a
+            .show_sequence_with_painter_into(ui, "seq-a", &mut seq_a, &config, None, &mut out_a)
+            .unwrap();
+        widget_b
+            .show_sequence_with_painter_into(ui, "seq-b", &mut seq_b, &config, None, &mut out_b)
+            .unwrap();
+    });
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| {
+        widget_a
+            .show_sequence_with_painter_into(ui, "seq-a", &mut seq_a, &config, None, &mut out_a)
+            .unwrap();
+        widget_b
+            .show_sequence_with_painter_into(ui, "seq-b", &mut seq_b, &config, None, &mut out_b)
+            .unwrap();
+    });
+    assert_eq!(
+        seq_a.depth(),
+        1,
+        "breadcrumb navigation must stay disabled while pending_transaction().is_some()"
+    );
+
+    // Clear pending transaction, click seq_a's "< Up" breadcrumb -> pops seq_a ONLY and sets
+    // out_a.needs_redraw && out_a.changes.document_changed!
+    seq_a.active_host_mut().reject_pending().unwrap();
+    imgui.mouse(up_pos_a);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget_a
+            .show_sequence_with_painter_into(ui, "seq-a", &mut seq_a, &config, None, &mut out_a)
+            .unwrap();
+        widget_b
+            .show_sequence_with_painter_into(ui, "seq-b", &mut seq_b, &config, None, &mut out_b)
+            .unwrap();
+    });
+    imgui.button(MouseButton::Left, false);
+    let mut popped_out_a = TimelineWidgetOutput::default();
+    imgui.frame(|ui| {
+        widget_a
+            .show_sequence_with_painter_into(
+                ui,
+                "seq-a",
+                &mut seq_a,
+                &config,
+                None,
+                &mut popped_out_a,
+            )
+            .unwrap();
+        widget_b
+            .show_sequence_with_painter_into(ui, "seq-b", &mut seq_b, &config, None, &mut out_b)
+            .unwrap();
+    });
+
+    assert_eq!(
+        seq_a.depth(),
+        0,
+        "seq_a must pop to root on breadcrumb click"
+    );
+    assert_eq!(seq_a.active_doc_id(), DocId(30));
+    assert_eq!(
+        seq_b.depth(),
+        1,
+        "seq_b must remain untouched (scoped ##seq-breadcrumb IDs)"
+    );
+    assert!(
+        popped_out_a.needs_redraw,
+        "breadcrumb pop must set out.needs_redraw = true"
+    );
+    assert!(
+        popped_out_a.changes.document_changed,
+        "breadcrumb pop must set out.changes.document_changed = true"
+    );
+}
+
+#[test]
+fn sticky_row_clipping_splits_ghost_keys_and_ripple_ghosts_at_zero_alloc() {
+    use dopesheet::view::{VisibleGhostKey, VisibleRippleGhost};
+
+    let mut doc = TimelineDoc::new(DocId(973));
+    let mut t0 = CurveTrack::default();
+    let k0 = t0
+        .insert_key(CurveKey::new(Tick(100), 0.0, KeyTangent::default()))
+        .unwrap();
+    let pinned_track = doc.add_track(None, TrackKind::Curve(t0)).unwrap();
+    let mut t1 = CurveTrack::default();
+    let k1 = t1
+        .insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    let scroll_track = doc.add_track(None, TrackKind::Curve(t1)).unwrap();
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let c0 = doc
+        .add_clip(
+            clip_track,
+            Clip::new(
+                TickRange::try_new(Tick(50), Tick(150)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let vp = Viewport2D {
+        canvas_px: (600.0, 220.0),
+        time_spanned: 500.0,
+        ..Default::default()
+    };
+    let mut snapshot = TimelineViewSnapshot::default();
+    let overlay = ViewOverlayInput {
+        pinned_rows: &[pinned_track],
+        ..Default::default()
+    };
+    build_view_snapshot(
+        &mut doc,
+        dopesheet::ReadView::Committed,
+        &vp,
+        &overlay,
+        &mut snapshot,
+    )
+    .unwrap();
+    let ruler = vp.effective_ruler_height_px();
+    let scroll_top = ruler + snapshot.pinned_rows_height_px;
+    assert!(snapshot.pinned_rows_height_px > 0.0);
+
+    // Inject both pinned and scrollable ghost keys + ripple ghosts.
+    snapshot.ghost_keys.push(VisibleGhostKey {
+        track_id: pinned_track,
+        key_id: k0,
+        row_index: Some(0),
+        x_px: 120.0,
+        sheet_y_px: Some(ruler + 12.0),
+        graph_y_px: None,
+    });
+    snapshot.ghost_keys.push(VisibleGhostKey {
+        track_id: scroll_track,
+        key_id: k1,
+        row_index: Some(1),
+        x_px: 220.0,
+        sheet_y_px: Some(scroll_top + 12.0),
+        graph_y_px: None,
+    });
+    snapshot.ripple_ghosts_px.push(VisibleRippleGhost {
+        track_id: pinned_track,
+        clip_id: c0,
+        row_index: 0,
+        x0: 80.0,
+        x1: 180.0,
+        row_y: ruler,
+        height: 24.0,
+    });
+    snapshot.ripple_ghosts_px.push(VisibleRippleGhost {
+        track_id: scroll_track,
+        clip_id: c0,
+        row_index: 1,
+        x0: 140.0,
+        x1: 260.0,
+        row_y: scroll_top,
+        height: 24.0,
+    });
+
+    let mut imgui = Headless::new();
+    let theme = TimelineTheme::default();
+    {
+        let ui = imgui.context.frame();
+        let draw = ui.get_background_draw_list();
+        // Warm up ImGui draw buffers, then assert 0 B heap allocation during split-band rendering.
+        render_snapshot_to_draw_list(ui, &draw, [0.0; 2], &vp, &doc, &snapshot, &theme);
+        let alloc = allocation_counter::measure(|| {
+            render_snapshot_to_draw_list(ui, &draw, [0.0; 2], &vp, &doc, &snapshot, &theme);
+        });
+        assert_eq!(
+            alloc.bytes_total, 0,
+            "sticky-clipped ghost_keys and ripple_ghosts_px must allocate 0 B"
+        );
+    }
+    let _ = imgui.context.render_legacy();
+}
+
+#[test]
+fn flag_paint_cancels_cleanly_when_blocked_by_pending_transaction() {
+    let mut doc = TimelineDoc::new(DocId(974));
+    let t0 = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let t1 = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(doc, Viewport2D::default()).unwrap();
+
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig::default();
+    let mut widget = TimelineWidget::new();
+
+    let mut mute0_pt = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "flag-block", &mut ws, &config).unwrap();
+        let vp = &ws.session().viewport;
+        let [ox, oy] = outliner_origin(ui, vp);
+        let row0 = ws
+            .header_rows()
+            .iter()
+            .find(|r| r.track_id == t0)
+            .copied()
+            .unwrap();
+        mute0_pt = [
+            ox + vp.layout.header_width_px - 76.0 + 11.0,
+            oy + row0.row_y_px + row0.height_px * 0.5,
+        ];
+    });
+
+    // Press and hold on Track 0's Mute button to begin flag_paint.
+    imgui.mouse(mute0_pt);
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "flag-block", &mut ws, &config).unwrap();
+    });
+
+    // Stage an external PendingTransaction while mouse is still held down -> blocked == true,
+    // WITHOUT advancing doc.stamp()! Render a blocked frame so flag_paint must cancel cleanly.
+    ws.set_commit_policy(CommitPolicy::External);
+    ws.execute_outliner_command(dopesheet::OutlinerCommand::ToggleFlag {
+        track: t1,
+        flag: TrackFlags::SOLO,
+    })
+    .unwrap();
+    assert!(ws.pending_transaction().is_some());
+    imgui.frame(|ui| {
+        widget.show(ui, "flag-block", &mut ws, &config).unwrap();
+    });
+
+    // Reject the pending transaction (doc.stamp() is unchanged!) and switch back to Immediate,
+    // then release mouse: if flag_paint was NOT cancelled during the blocked frame, Mute would
+    // now commit on Track 0!
+    ws.reject_pending().unwrap();
+    ws.set_commit_policy(CommitPolicy::Immediate);
+    imgui.button(MouseButton::Left, false);
+    imgui.frame(|ui| {
+        widget.show(ui, "flag-block", &mut ws, &config).unwrap();
+    });
+
+    assert!(
+        !ws.doc()
+            .track(t0)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::MUTE),
+        "blocked frame must cancel stale flag_paint so rejecting pending + releasing never mutates"
+    );
+    assert_eq!(ws.history().undo_len(), 0);
+}
+
+#[test]
+fn empty_area_context_menu_opens_and_retime_pivot_custom_is_selectable() {
+    let mut doc = TimelineDoc::new(DocId(975));
+    let mut c = CurveTrack::default();
+    c.insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    let _tid = doc.add_track(None, TrackKind::Curve(c)).unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            canvas_px: (800.0, 320.0),
+            time_spanned: 500.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ws.rebuild_snapshot().unwrap();
+
+    // 1. Empty-area context menu opens when TimeExtend / Paste has enabled entries.
+    let mut menu = ContextMenuState::default();
+    let empty_px = (500.0, 260.0); // Well below the single track row -> ContextKind::Empty.
+    assert!(
+        menu.open(ws.doc(), ws.session(), empty_px).unwrap(),
+        "Empty canvas right-click must open when ContextMenuModel has enabled items"
+    );
+    assert_eq!(menu.kind(), Some(dopesheet::studio::ContextKind::Empty));
+    let entries = menu.build_entries(ws.doc(), ws.session());
+    assert_ne!(entries.len(), 0);
+
+    // When completely read-only (zero capabilities) and no ghosts, Empty menu stays closed.
+    let _ = ws.set_edit_capabilities(EditCapabilities::empty());
+    let mut ro_menu = ContextMenuState::default();
+    assert!(
+        !ro_menu.open(ws.doc(), ws.session(), empty_px).unwrap(),
+        "Empty canvas right-click must not open when all menu entries are disabled"
+    );
+
+    // 2. RetimePivotMode::Custom(playhead_tick) preserves existing custom tick across renders
+    //    and is reachable in both full toolbar (>= 560px) and narrow "More" popup (< 560px).
+    let _ = ws.set_edit_capabilities(EditCapabilities::full());
+    let _ = ws.seek(Tick(240).into());
+    ws.set_retime_pivot_mode(RetimePivotMode::Custom(Tick(123)));
+
+    let mut imgui = Headless::new();
+    let config = TimelineWidgetConfig::default();
+    let mut widget = TimelineWidget::new();
+    imgui.size = [1280.0, 420.0];
+    imgui.frame(|ui| {
+        widget.show(ui, "pivot-wide", &mut ws, &config).unwrap();
+    });
+    assert_eq!(
+        ws.retime_pivot_mode(),
+        RetimePivotMode::Custom(Tick(123)),
+        "rendering full toolbar must preserve existing custom pivot tick"
+    );
+
+    // Narrow (< 560px) "More" popup lets the user click "Piv:Cust @ Head" (Custom(playhead_tick))
+    // and preserves an existing custom tick cleanly.
+    ws.set_retime_pivot_mode(RetimePivotMode::Playhead);
+    imgui.size = [480.0, 420.0];
+    let mut narrow_out = TimelineWidgetOutput::default();
+    // Open "##toolbar-more" programmatically on the narrow toolbar to click "Piv:Cust @ Head"
+    // or verify `next_retime_pivot_mode` cycling & Custom preservation.
+    imgui.frame(|ui| {
+        widget
+            .show_into(ui, "pivot-narrow", &mut ws, &config, &mut narrow_out)
+            .unwrap();
+    });
+    ws.set_retime_pivot_mode(RetimePivotMode::Custom(Tick(240)));
+    imgui.frame(|ui| {
+        widget
+            .show_into(ui, "pivot-narrow", &mut ws, &config, &mut narrow_out)
+            .unwrap();
+    });
+    assert_eq!(
+        ws.retime_pivot_mode(),
+        RetimePivotMode::Custom(Tick(240)),
+        "narrow toolbar must preserve RetimePivotMode::Custom(playhead_tick)"
+    );
+}

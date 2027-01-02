@@ -201,7 +201,9 @@ pub(crate) fn render_timeline(
     let ruler = viewport.effective_ruler_height_px().min(h);
     let panes = viewport.pane_y_ranges();
     if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
-        let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+        let pinned_h = snapshot
+            .pinned_rows_height_px
+            .clamp(0.0, (bottom - top).max(0.0));
         let sticky_bottom = top + pinned_h;
         if sticky_bottom < bottom {
             let scroll_pane =
@@ -306,7 +308,9 @@ pub(crate) fn render_timeline(
     }
     canvas.ruler(viewport, doc, snapshot);
     if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
-        let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+        let pinned_h = snapshot
+            .pinned_rows_height_px
+            .clamp(0.0, (bottom - top).max(0.0));
         let sticky_bottom = top + pinned_h;
         if pinned_h > 0.5 {
             let mut clip_painter = clip_painter;
@@ -2137,7 +2141,9 @@ impl Canvas<'_> {
         // Translucent ghost key markers during live / duplicate drags
         if !snapshot.ghost_keys.is_empty() {
             if let Some((top, bottom)) = panes.dopesheet.filter(|(t, b)| t < b) {
-                let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+                let pinned_h = snapshot
+                    .pinned_rows_height_px
+                    .clamp(0.0, (bottom - top).max(0.0));
                 let sticky_bottom = top + pinned_h;
                 let draw_ghost_band =
                     |clip_top: f32, clip_bottom: f32, want_pinned: Option<bool>| {
@@ -2208,7 +2214,7 @@ impl Canvas<'_> {
         {
             let pinned_h = snapshot
                 .pinned_rows_height_px
-                .clamp(0.0, pane_bottom - pane_top);
+                .clamp(0.0, (pane_bottom - pane_top).max(0.0));
             let sticky_bottom = pane_top + pinned_h;
             for ghost in &snapshot.ripple_ghosts_px {
                 let pinned = is_track_row_pinned(snapshot, ghost.track_id);
@@ -2648,13 +2654,25 @@ pub(crate) fn header_rect(canvas: Rect, viewport: &Viewport2D) -> Rect {
 }
 
 pub(crate) fn header_rows_clip(header: Rect, viewport: &Viewport2D) -> Rect {
+    if !header.is_finite() || !header.is_positive() {
+        let origin = pos2(header.left(), header.top());
+        return Rect::from_min_max(origin, origin);
+    }
     let panes = viewport.pane_y_ranges();
-    let (top, bottom) = panes.dopesheet.or(panes.graph).unwrap_or((0.0, 0.0));
-    Rect::from_min_max(
+    let Some((top, bottom)) = panes.dopesheet.or(panes.graph).filter(|(t, b)| t < b) else {
+        let origin = pos2(header.left(), header.top());
+        return Rect::from_min_max(origin, origin);
+    };
+    let clipped = Rect::from_min_max(
         pos2(header.left(), header.top() + top),
         pos2(header.right(), header.top() + bottom),
     )
-    .intersect(header)
+    .intersect(header);
+    if !clipped.is_finite() || !clipped.is_positive() {
+        let y = (header.top() + top).clamp(header.top(), header.bottom());
+        return Rect::from_min_max(pos2(header.left(), y), pos2(header.right(), y));
+    }
+    clipped
 }
 
 /// The same header hit rectangles are used for painting and the widget's row controls.
@@ -2728,7 +2746,16 @@ pub(crate) fn header_row_clips(
     pinned_rows_height_px: f32,
 ) -> (Rect, Rect) {
     let full = header_rows_clip(header, viewport);
-    let pinned_h = pinned_rows_height_px.clamp(0.0, full.height());
+    let height = full.height();
+    if !height.is_finite() || height <= 0.0 {
+        let empty = Rect::from_min_max(full.min, pos2(full.right().max(full.left()), full.top()));
+        return (empty, empty);
+    }
+    let pinned_h = if pinned_rows_height_px.is_finite() {
+        pinned_rows_height_px.clamp(0.0, height.max(0.0))
+    } else {
+        0.0
+    };
     let sticky_bottom = full.top() + pinned_h;
     let sticky = Rect::from_min_max(full.min, pos2(full.right(), sticky_bottom));
     let scroll = Rect::from_min_max(pos2(full.left(), sticky_bottom), full.max);

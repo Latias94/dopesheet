@@ -105,8 +105,13 @@ impl ContextMenuState {
         self.model.clear();
         let locked = self.model.lock_target(doc, session, local_px)?;
         if locked.kind == ContextKind::Empty {
-            self.model.clear();
-            return Ok(false);
+            let entries = self
+                .model
+                .build_menu_entries(doc, session, ContextKind::Empty);
+            if !has_enabled_menu_entry(&entries) {
+                self.model.clear();
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -416,6 +421,14 @@ impl ContextMenuState {
             }),
         }
     }
+}
+
+fn has_enabled_menu_entry(entries: &[MenuEntry]) -> bool {
+    entries.iter().any(|entry| match entry {
+        MenuEntry::Separator => false,
+        MenuEntry::Action { enabled, .. } => *enabled,
+        MenuEntry::Submenu { entries, .. } => has_enabled_menu_entry(entries),
+    })
 }
 
 fn render_menu_entries(ui: &Ui, entries: &[MenuEntry]) -> Option<StudioContextAction> {

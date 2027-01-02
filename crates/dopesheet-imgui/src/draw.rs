@@ -2126,30 +2126,51 @@ impl Canvas<'_, '_> {
 
         if !snapshot.ghost_keys.is_empty() {
             if let Some((top, bottom)) = panes.dopesheet.filter(|(t, b)| t < b) {
-                let _pane =
-                    self.draw
-                        .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-                for ghost in &snapshot.ghost_keys {
-                    if let Some(y) = ghost.sheet_y_px {
-                        let [top, right, bottom, left] =
-                            diamond([ghost.x_px, y], 4.0).map(|p| self.point(p));
-                        self.draw.add_quad_filled(
-                            top,
-                            right,
-                            bottom,
-                            left,
-                            alpha(theme.ghost_key, 0.35),
+                let pinned_h = snapshot
+                    .pinned_rows_height_px
+                    .clamp(0.0, (bottom - top).max(0.0));
+                let scroll_top = top + pinned_h;
+                let draw_dopesheet_ghosts =
+                    |clip_top: f32, clip_bottom: f32, pinned_filter: Option<bool>| {
+                        if clip_bottom <= clip_top {
+                            return;
+                        }
+                        let _pane = self.draw.push_clip_rect(
+                            self.point([0.0, clip_top]),
+                            self.point([w, clip_bottom]),
+                            true,
                         );
-                        self.draw.add_quad(
-                            top,
-                            right,
-                            bottom,
-                            left,
-                            theme.ghost_key,
-                            1.2,
-                            DrawFlags::NONE,
-                        );
-                    }
+                        for ghost in &snapshot.ghost_keys {
+                            if !matches_track_pin(snapshot, ghost.track_id, pinned_filter) {
+                                continue;
+                            }
+                            if let Some(y) = ghost.sheet_y_px {
+                                let [d_top, d_right, d_bottom, d_left] =
+                                    diamond([ghost.x_px, y], 4.0).map(|p| self.point(p));
+                                self.draw.add_quad_filled(
+                                    d_top,
+                                    d_right,
+                                    d_bottom,
+                                    d_left,
+                                    alpha(theme.ghost_key, 0.35),
+                                );
+                                self.draw.add_quad(
+                                    d_top,
+                                    d_right,
+                                    d_bottom,
+                                    d_left,
+                                    theme.ghost_key,
+                                    1.2,
+                                    DrawFlags::NONE,
+                                );
+                            }
+                        }
+                    };
+                if pinned_h > 0.0 {
+                    draw_dopesheet_ghosts(scroll_top, bottom, Some(false));
+                    draw_dopesheet_ghosts(top, scroll_top, Some(true));
+                } else {
+                    draw_dopesheet_ghosts(top, bottom, None);
                 }
             }
             if let Some((top, bottom)) = panes.graph.filter(|(t, b)| t < b) {
@@ -2180,25 +2201,57 @@ impl Canvas<'_, '_> {
                 }
             }
         }
-        for ghost in &snapshot.ripple_ghosts_px {
-            let top = ghost.row_y + 4.0;
-            let bottom = ghost.row_y + ghost.height - 4.0;
-            if top >= bottom {
-                continue;
-            }
-            let end = ghost.x1.min(w);
-            self.fill([ghost.x0, top], [end, bottom], alpha(theme.snap, 0.14), 3.0);
-            let mut x = ghost.x0;
-            while x < end {
-                for y in [top, bottom] {
-                    self.line(
-                        [x, y],
-                        [(x + 5.0).min(end), y],
-                        alpha(theme.snap, 0.72),
-                        1.0,
+        if !snapshot.ripple_ghosts_px.is_empty()
+            && let Some((pane_top, pane_bottom)) = panes.dopesheet.filter(|(t, b)| t < b)
+        {
+            let pinned_h = snapshot
+                .pinned_rows_height_px
+                .clamp(0.0, (pane_bottom - pane_top).max(0.0));
+            let scroll_top = pane_top + pinned_h;
+            let draw_ripple_band =
+                |clip_top: f32, clip_bottom: f32, pinned_filter: Option<bool>| {
+                    if clip_bottom <= clip_top {
+                        return;
+                    }
+                    let _pane = self.draw.push_clip_rect(
+                        self.point([0.0, clip_top]),
+                        self.point([w, clip_bottom]),
+                        true,
                     );
-                }
-                x += 9.0;
+                    for ghost in &snapshot.ripple_ghosts_px {
+                        if !matches_track_pin(snapshot, ghost.track_id, pinned_filter) {
+                            continue;
+                        }
+                        let top = ghost.row_y + 4.0;
+                        let bottom = ghost.row_y + ghost.height - 4.0;
+                        if top >= bottom {
+                            continue;
+                        }
+                        let x0 = ghost.x0.max(0.0);
+                        let end = ghost.x1.min(w);
+                        if x0 >= end {
+                            continue;
+                        }
+                        self.fill([x0, top], [end, bottom], alpha(theme.snap, 0.14), 3.0);
+                        let mut x = x0;
+                        while x < end {
+                            for y in [top, bottom] {
+                                self.line(
+                                    [x, y],
+                                    [(x + 5.0).min(end), y],
+                                    alpha(theme.snap, 0.72),
+                                    1.0,
+                                );
+                            }
+                            x += 9.0;
+                        }
+                    }
+                };
+            if pinned_h > 0.0 {
+                draw_ripple_band(scroll_top, pane_bottom, Some(false));
+                draw_ripple_band(pane_top, scroll_top, Some(true));
+            } else {
+                draw_ripple_band(pane_top, pane_bottom, None);
             }
         }
         if let Some(cage) = snapshot.retime_cage_px {
