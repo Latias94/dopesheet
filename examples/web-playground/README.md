@@ -1,6 +1,6 @@
 # Dopesheet Studio Playground
 
-A zero-bundler 3-column HTML5 Canvas2D Studio powered by [`dopesheet-wasm`](../../crates/dopesheet-wasm/README.md) **Schema 5 (`88` typed-array buffers `0..=87`)**. The flagship demo opens in Split view with a 100,000-key M4 mocap channel, semantic `KeyframeType` markers, weighted tangents, `ColorRgba` HDR gradient ramp, `Discrete` state bands, `Quat` Graph Editor with `±q` seam badges, NLE clips with crossfades, TimeWarp curve overlay, drillable SubSequence clip, and `RULER_PINNED` range markers.
+A zero-bundler 3-column HTML5 Canvas2D Studio powered by [`dopesheet-wasm`](../../crates/dopesheet-wasm/README.md) **Schema 6 (`91` typed-array buffers `0..=90`)**. The flagship demo opens in Split view with a 100,000-key M4 mocap channel, semantic `KeyframeType` markers, weighted tangents, `ColorRgba` HDR gradient ramp, `Discrete` state bands, `Quat` Graph Editor with `±q` seam badges, NLE clips with crossfades, TimeWarp curve overlay, drillable SubSequence clip, `RULER_PINNED` range markers, sticky pinned rows, optional Dual Ruler strip, interactive WorkRange ribbon, Auto-Key, and Retime Pivot controls.
 
 ## Run locally
 
@@ -25,4 +25,4 @@ Open <http://127.0.0.1:8000/> in a modern browser. `pkg/` is generated locally a
 | Scrub, pan, zoom & range bars | Drag ruler or Time/Value RangeBars; middle-drag or Alt-drag to pan; wheel to zoom time, `Shift+wheel` to zoom values |
 | Transport, history & archive | `Space` play/pause, `Ctrl+Z` / `Ctrl+Y` undo/redo, `F` fit all, `Import .dsbin` / `Export .dsbin` |
 
-The footer HUD reports the largest track's key count, visible M4 point count, snapshot rebuild time, animation frame rate (`Idle (0 Hz)` when stationary), and Schema 5 (`88 bufs`).
+The footer HUD reports the largest track's key count, visible M4 point count, snapshot rebuild time, animation frame rate (`Idle (0 Hz)` when stationary), and Schema 6 (`91 bufs`).

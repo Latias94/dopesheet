@@ -1,4 +1,4 @@
-//! Browser bindings for a Dopesheet studio workspace and its renderer-independent Schema 5 snapshot.
+//! Browser bindings for a Dopesheet studio workspace and its renderer-independent Schema 6 snapshot.
 //!
 //! # Optional Cargo Features
 //!
@@ -9,11 +9,11 @@
 //! Curve-only browser editors can disable all default features (`default-features = false`) and
 //! construct an empty workspace via `new WasmStudio(width, height)` with zero `serde` dependency.
 //!
-//! # Schema 5 Retained Contract
+//! # Schema 6 Retained Contract
 //!
-//! [`SCHEMA_VERSION`] is `5` and [`BUFFER_COUNT`] is `88` (typed-array buffers `0..=87`):
+//! [`SCHEMA_VERSION`] is `6` and [`BUFFER_COUNT`] is `91` (typed-array buffers `0..=90`):
 //! - Static geometry (`0..=39`, `40 = m4_spans`, `51 = curve_ranges`, `54..=58`, `74..=84`,
-//!   `86..=87`) is decoupled from dynamic interaction (`16..=17`, `41..=50`, `53`, `64..=65`,
+//!   `86..=90`) is decoupled from dynamic interaction (`16..=17`, `41..=50`, `53`, `64..=65`,
 //!   `72..=73`) and overlay (`32..=35`, `39`, `59..=63`, `66..=71`, `85`) buffers so hover,
 //!   selection, and drag overlays never invalidate cached static layers.
 //! - `dirty_ranges` (buffer `52`) emits 4-word sub-range patches
@@ -22,12 +22,17 @@
 //!   `ProjectionDamage::Styles` updates to `curve_flags` (buffer `84`) without curve
 //!   re-tessellation. Pure playback emits zero patches.
 //! - `row_data` (buffer `1`) uses stride `10` (`name_match_start: u32`, `name_match_end: u32`,
-//!   plus `curve_pinned` bit 9 and `ruler_pinned` bit 10 in row flags).
+//!   plus `curve_pinned` bit 9, `ruler_pinned` bit 10, and `row_pinned` bit 11 in row flags),
+//!   paired with `SnapshotStats::pinned_rows_height_px` and `WasmStudio::pinned_rows_height_px()`.
+//! - Dual-ruler ticks pack into `secondary_ruler_ticks` (`88`, `f32`, stride `3`),
+//!   `secondary_ruler_data` (`89`, `u32`, stride `5`), and `secondary_ruler_labels` (`90`, `u8`,
+//!   stride `1`) on the `ruler` layer.
 //! - `key_ids` word 7 and `graph_key_ids` / `dense_graph_key_ids` word 5 pack `KeyframeType`
 //!   in bits `8..=10`; `tangent_data` word 5 bit 2 packs `weighted`; `curve_data` word 3 byte 3
-//!   packs `GraphSeriesKind`; `hover_target` adds kinds `10 = MarkerEdge`, `11 = RazorCut`, and
-//!   `12 = ClipWarpKey`; `drag_feedback_data` uses stride `11` preserving all ticks as full `i64`
-//!   dual words `(lo, hi)`.
+//!   packs `GraphSeriesKind`; `hover_target` adds kinds `10 = MarkerEdge`, `11 = RazorCut`,
+//!   `12 = ClipWarpKey`, `13 = WorkRangeEdge`, and `14 = WorkRangeBody`; `drag_feedback_data`
+//!   uses stride `11` preserving all ticks as full `i64` dual words `(lo, hi)` with kinds
+//!   `1..=15` (`14 = WorkRange`, `15 = TimeExtend`).
 //! - Low-frequency Studio panel bridges (`toolbar_state_json`, `breadcrumb_json`, `outliner_json`,
 //!   `inspector_json`, `context_menu_json`, `history_json`, `time_bar_geometry_json`,
 //!   `value_bar_geometry_json`) delegate directly to `dopesheet::studio` with zero `serde`
@@ -80,15 +85,15 @@ use wasm_bindgen::prelude::*;
 use workspace_bridge::ActiveWorkspace;
 
 /// Version of the typed-array record layouts exported by this crate.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
-/// Total number of typed-array snapshot buffers exported under [`SCHEMA_VERSION`] (`0..=87`).
-pub const BUFFER_COUNT: u32 = 88;
+/// Total number of typed-array snapshot buffers exported under [`SCHEMA_VERSION`] (`0..=90`).
+pub const BUFFER_COUNT: u32 = 91;
 
 /// Rust alias for the studio exported to JavaScript as `WasmStudio`.
 pub use WasmStudio as DopesheetStudio;
 
-/// Multi-sequence timeline editor and reusable Schema 5 snapshot bridge for JavaScript.
+/// Multi-sequence timeline editor and reusable Schema 6 snapshot bridge for JavaScript.
 #[derive(Debug)]
 #[wasm_bindgen]
 pub struct WasmStudio {
@@ -165,6 +170,8 @@ impl WasmStudio {
         let _ = self.outliner.cancel_flag_paint();
         let _ = self.outliner.cancel_reparent_drag();
         let _ = self.workspace.cancel_compound_edit();
+        let _ = self.workspace.cancel_curve_sculpt();
+        let _ = self.workspace.cancel_time_extend();
         let _ = self.viewport_bars.pointer_up_time_bar();
         let _ = self.viewport_bars.pointer_up_value_bar();
         self.focus_ring

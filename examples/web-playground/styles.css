@@ -222,6 +222,12 @@ button[aria-pressed="true"]:not(.play):not(.flag-btn) {
   color: var(--retime);
 }
 
+#auto-key-mode[data-active="true"] {
+  border-color: var(--mute-active);
+  background: color-mix(in srgb, var(--mute-active) 16%, var(--surface-control));
+  color: var(--mute-active);
+}
+
 .clock {
   min-width: 118px;
   display: grid;
@@ -417,16 +423,36 @@ button[aria-pressed="true"]:not(.play):not(.flag-btn) {
   background: var(--canvas);
 }
 
-.track-rows {
+.track-rows-shell {
   position: relative;
   flex: 1;
+  min-height: 0;
   overflow: hidden;
+}
+
+.track-rows {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.pinned-rows-divider {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 4;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--selection) 62%, var(--border));
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.42);
 }
 
 .track-row {
   position: absolute;
   left: 0;
   right: 0;
+  z-index: 1;
   width: 100%;
   display: flex;
   align-items: center;
@@ -443,6 +469,10 @@ button[aria-pressed="true"]:not(.play):not(.flag-btn) {
 
 .track-row[data-odd="true"] { background: var(--alt-row); }
 .track-row[data-kind="0"] { background: var(--group-row); font-weight: 650; }
+.track-row[data-pinned="true"] {
+  z-index: 3;
+  background: color-mix(in srgb, var(--selection) 10%, var(--group-row));
+}
 .track-row:hover { background: var(--hover-row); }
 .track-row[aria-selected="true"] {
   background: var(--selected-row);
@@ -524,7 +554,7 @@ button[aria-pressed="true"]:not(.play):not(.flag-btn) {
   font: 600 9px/14px var(--monospace);
 }
 
-.pin-btn {
+.pin-btn, .row-pin-btn {
   flex: none;
   width: 16px;
   height: 16px;
@@ -541,6 +571,12 @@ button[aria-pressed="true"]:not(.play):not(.flag-btn) {
   border-color: var(--hover-accent);
   color: var(--hover-accent);
   background: color-mix(in srgb, var(--hover-accent) 18%, transparent);
+}
+
+.row-pin-btn[aria-pressed="true"] {
+  border-color: var(--selection);
+  color: var(--selection);
+  background: color-mix(in srgb, var(--selection) 20%, transparent);
 }
 
 .track-flags {
@@ -951,6 +987,16 @@ canvas {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   flex-direction: column;
   gap: 1px;
+}
+
+.ctx-submenu-list.flip-left {
+  left: auto;
+  right: 100%;
+}
+
+.ctx-submenu-list.flip-up {
+  top: auto;
+  bottom: -4px;
 }
 
 .ctx-submenu:hover > .ctx-submenu-list,

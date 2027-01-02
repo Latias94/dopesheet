@@ -17,15 +17,17 @@ use super::{
     },
     json::JsonWriter,
     profile::{decode_tool_mode, encode_tool_mode},
-    viewport::{current_y_axis_mode, split_mode},
+    viewport::{
+        current_y_axis_mode, encode_primary_ruler_mode, encode_secondary_ruler_mode, split_mode,
+    },
 };
 use dopesheet::curve::{Interpolation, QuatInterp, TangentMode};
 use dopesheet::format::StackLabel;
 use dopesheet::interaction::{
-    CurveSculptMode, EulerFilterOptions, PlayheadFollowMode, TimeWarpConvertPolicy,
-    plan_align_quat_hemispheres, plan_break_tangents, plan_enable_clip_time_warp_curve,
-    plan_euler_filter, plan_flatten_tangents, plan_set_key_tangents, plan_set_key_types,
-    plan_set_tangent_weighted, plan_unify_tangents,
+    AutoKeyMode, CurveSculptMode, EulerFilterOptions, PlayheadFollowMode, RetimePivotMode,
+    TimeExtendSide, TimeWarpConvertPolicy, plan_align_quat_hemispheres, plan_break_tangents,
+    plan_enable_clip_time_warp_curve, plan_euler_filter, plan_flatten_tangents,
+    plan_set_key_tangents, plan_set_key_types, plan_set_tangent_weighted, plan_unify_tangents,
 };
 use dopesheet::model::{ChannelGroup, DiscreteKind, KeyframeType, PayloadMetaKey, TrackKind};
 use dopesheet::studio::{
@@ -102,7 +104,47 @@ impl WasmStudio {
         );
         w.field_u32("y_axis_mode", u32::from(self.y_axis_mode()));
         w.field_u32("ripple_preview_mode", u32::from(self.ripple_preview_mode()));
+        w.field_u32(
+            "ruler_mode",
+            u32::from(encode_primary_ruler_mode(
+                self.workspace.session().viewport.ruler_mode,
+            )),
+        );
+        w.field_u32(
+            "secondary_ruler_mode",
+            u32::from(encode_secondary_ruler_mode(state.secondary_ruler_mode)),
+        );
+        w.field_u32(
+            "auto_key_mode",
+            match state.auto_key_mode {
+                AutoKeyMode::ReplaceOnly => 1,
+                AutoKeyMode::InsertOrReplace => 2,
+                AutoKeyMode::Off | _ => 0,
+            },
+        );
+        w.field_u32(
+            "retime_pivot_mode",
+            match state.retime_pivot_mode {
+                RetimePivotMode::SelectionCenter => 1,
+                RetimePivotMode::Playhead => 2,
+                RetimePivotMode::Custom(_) => 3,
+                _ => 0,
+            },
+        );
+        w.key("retime_pivot_custom_tick");
+        match state.retime_pivot_mode {
+            RetimePivotMode::Custom(tick) => {
+                let mut buf = StackLabel::<32>::new();
+                let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{}", tick.0));
+                w.str_val(buf.as_str());
+            }
+            _ => w.null(),
+        }
         w.field_usize("pinned_curve_count", state.pinned_curve_count);
+        w.field_usize(
+            "pinned_row_count",
+            self.workspace.session().pinned_rows.len(),
+        );
         w.field_bool("can_undo", self.workspace.can_undo());
         w.field_bool("can_redo", self.workspace.can_redo());
         w.field_bool("can_process_selection", self.can_process_selection());
@@ -1354,6 +1396,46 @@ impl WasmStudio {
 
     pub fn cancel_curve_sculpt(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| studio.workspace.cancel_curve_sculpt().map_err(js_error))
+    }
+
+    // --- Interactive Keyframe TimeExtend (Local Preview Lease) ---
+
+    /// Begins a live keyframe `TimeExtend` gesture: `side_code`: `0` = `Left`, `1` = `Right`.
+    pub fn begin_time_extend(&mut self, side_code: f64, pivot_tick: i64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            let side = match checked_u8(side_code)? {
+                0 => TimeExtendSide::Left,
+                1 => TimeExtendSide::Right,
+                _ => return Err(js_error("invalid time extend side")),
+            };
+            studio
+                .workspace
+                .begin_time_extend(side, Tick(pivot_tick))
+                .map_err(js_error)
+        })
+    }
+
+    pub fn update_time_extend(&mut self, delta_ticks: i64) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            studio
+                .workspace
+                .update_time_extend(delta_ticks)
+                .map_err(js_error)
+        })
+    }
+
+    pub fn commit_time_extend(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| {
+            Ok(studio
+                .workspace
+                .commit_time_extend()
+                .map_err(js_error)?
+                .is_some())
+        })
+    }
+
+    pub fn cancel_time_extend(&mut self) -> Result<bool, JsValue> {
+        self.mutate(|studio| studio.workspace.cancel_time_extend().map_err(js_error))
     }
 
     // =========================================================================

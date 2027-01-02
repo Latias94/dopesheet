@@ -238,6 +238,9 @@ snapshot_buffers! {
     85 overlay overlay_ranges: f32, Float32Array, 6, overlay_ranges_len, overlay_ranges_stride, copy_overlay_ranges_into;
     86 geometry clip_warp_points: f32, Float32Array, 3, clip_warp_points_len, clip_warp_points_stride, copy_clip_warp_points_into;
     87 geometry clip_warp_point_data: u32, Uint32Array, 8, clip_warp_point_data_len, clip_warp_point_data_stride, copy_clip_warp_point_data_into;
+    88 ruler secondary_ruler_ticks: f32, Float32Array, 3, secondary_ruler_ticks_len, secondary_ruler_ticks_stride, copy_secondary_ruler_ticks_into;
+    89 ruler secondary_ruler_data: u32, Uint32Array, 5, secondary_ruler_data_len, secondary_ruler_data_stride, copy_secondary_ruler_data_into;
+    90 ruler secondary_ruler_labels: u8, Uint8Array, 1, secondary_ruler_labels_len, secondary_ruler_labels_stride, copy_secondary_ruler_labels_into;
 }
 
 #[cfg(test)]

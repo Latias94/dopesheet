@@ -462,7 +462,7 @@ fn clip_drag_projects_live_reflow_and_publishes_once() {
     studio.rebuild_snapshot().unwrap();
     let clip = studio.workspace.snapshot().clips[2];
     let origin = studio.workspace.doc().clip(clip.clip_id).unwrap().start;
-    let x = clip.x0.midpoint(clip.x1);
+    let x = clip.x0 + (clip.x1 - clip.x0) * 0.25;
     let y = clip.row_y + clip.height / 2.0;
     assert!(studio.pointer_down(x, y, 0., false, false, false).unwrap());
     assert!(
@@ -1120,8 +1120,8 @@ fn primary_curve_and_commit_summary_follow_the_workspace() {
 #[test]
 fn schema_five_preserves_row_coordinates_across_scroll_scale_and_collapse() {
     let mut studio = WasmStudio::new_studio_demo(900., 180.);
-    assert_eq!(studio.schema_version(), 5);
-    assert_eq!(studio.buffer_count(), 88);
+    assert_eq!(studio.schema_version(), 6);
+    assert_eq!(studio.buffer_count(), 91);
     assert_eq!(studio.buffer_name(37.).as_deref(), Some("row_indices"));
     assert_eq!(studio.buffer_name(38.).as_deref(), Some("row_content_y"));
     studio.set_view_mode(1.).unwrap();
@@ -1485,7 +1485,7 @@ fn hover_across_keys_clips_and_markers_keeps_static_storage_untouched() {
     for (x, y, kind, slot) in [
         (key.x_px, key.row_y_px, 1, 7usize),
         (
-            clip.x0.midpoint(clip.x1),
+            clip.x0 + (clip.x1 - clip.x0) * 0.25,
             clip.row_y + clip.height / 2.,
             3,
             10,
@@ -1555,8 +1555,8 @@ fn envelope_output_packs_direct_spans_and_marker_jumps_seek() {
 fn seek_counter_work_range_and_anchored_time_bar() {
     let mut empty = WasmStudio::new(800., 400.).unwrap();
     empty.update_snapshot().unwrap();
-    assert_eq!(empty.schema_version(), 5);
-    assert_eq!(empty.buffer_count(), 88);
+    assert_eq!(empty.schema_version(), 6);
+    assert_eq!(empty.buffer_count(), 91);
     assert!(empty.time_bounds(0.).unwrap().is_none());
     let (mut studio, _) = small_studio();
     let extent = studio.time_bounds(1.).unwrap().unwrap();
@@ -2157,11 +2157,16 @@ fn schema4_wheel_granularity_advance_view_modes_and_palette_json() {
     for m in 0..=2 {
         studio.set_follow_mode(f64::from(m)).unwrap();
         assert_eq!(studio.follow_mode(), m);
-        studio.set_retime_pivot_mode(f64::from(m)).unwrap();
+        studio.set_retime_pivot_mode(f64::from(m), None).unwrap();
         assert_eq!(studio.retime_pivot_mode(), m);
     }
+    studio
+        .set_retime_pivot_mode(3.0, Some(seconds(1.5).0))
+        .unwrap();
+    assert_eq!(studio.retime_pivot_mode(), 3);
+    assert_eq!(studio.retime_pivot_custom_tick(), Some(seconds(1.5).0));
     assert!(studio.set_follow_mode(3.0).is_err());
-    assert!(studio.set_retime_pivot_mode(3.0).is_err());
+    assert!(studio.set_retime_pivot_mode(4.0, None).is_err());
     for m in 0..=6 {
         studio.set_tool_mode(f64::from(m)).unwrap();
         assert_eq!(studio.tool_mode(), m);
@@ -2257,15 +2262,27 @@ fn schema5_buffer_registry_bit_packing_and_palette_ssot() {
     };
 
     let (studio, track) = small_studio();
-    assert_eq!(studio.schema_version(), 5);
-    assert_eq!(studio.buffer_count(), 88);
-    for id in 0..88 {
+    assert_eq!(studio.schema_version(), 6);
+    assert_eq!(studio.buffer_count(), 91);
+    for id in 0..91 {
         assert!(
             studio.buffer_name(f64::from(id)).is_some(),
             "missing buffer_name for id {id}"
         );
     }
-    assert!(studio.buffer_name(88.0).is_none());
+    assert!(studio.buffer_name(91.0).is_none());
+    assert_eq!(
+        studio.buffer_name(88.0).as_deref(),
+        Some("secondary_ruler_ticks")
+    );
+    assert_eq!(
+        studio.buffer_name(89.0).as_deref(),
+        Some("secondary_ruler_data")
+    );
+    assert_eq!(
+        studio.buffer_name(90.0).as_deref(),
+        Some("secondary_ruler_labels")
+    );
 
     // Palette JSON delegates directly to `TimelinePalette::to_json_string()` with zero drift.
     assert_eq!(
@@ -3464,6 +3481,354 @@ fn offscreen_ruler_pinned_marker_edit_in_same_frame_as_visible_track_repacks_rul
     patched.assert_payload_bit_eq(&studio.buffers);
     assert_eq!(studio.buffers.ruler_marker_labels, b"UpdatedCue");
     assert_eq!(studio.buffers.ruler_markers[7], 4);
+}
+
+#[test]
+fn s5_p2_12_value_bar_pointer_move_returns_cleanly_in_dopesheet_and_mixed_grouped_by_unit() {
+    use dopesheet::model::{CurveTrack, TrackKind, TrackProperties, UnitTag};
+    use dopesheet::time::Tick;
+
+    let mut doc = TimelineDoc::new(DocId(410));
+    let mut t1 = CurveTrack::default();
+    t1.insert_key(CurveKey::new(Tick::ZERO, 0.0, KeyTangent::default()))
+        .unwrap();
+    t1.insert_key(CurveKey::new(seconds(2.0), 10.0, KeyTangent::default()))
+        .unwrap();
+    let tid1 = doc.add_track(None, TrackKind::Curve(t1)).unwrap();
+    doc.set_track_properties(
+        tid1,
+        TrackProperties {
+            name: "Distance".into(),
+            unit: UnitTag::Meters,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut t2 = CurveTrack::default();
+    t2.insert_key(CurveKey::new(Tick::ZERO, 0.0, KeyTangent::default()))
+        .unwrap();
+    t2.insert_key(CurveKey::new(seconds(2.0), 180.0, KeyTangent::default()))
+        .unwrap();
+    let tid2 = doc.add_track(None, TrackKind::Curve(t2)).unwrap();
+    doc.set_track_properties(
+        tid2,
+        TrackProperties {
+            name: "Angle".into(),
+            unit: UnitTag::Degrees,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio.resize(960.0, 600.0).unwrap();
+    studio.set_view_mode(2.0).unwrap(); // Split + Raw
+    studio.fit_all().unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Start a valid value-bar drag while in Split + Raw mode.
+    let vbar = studio.value_bar_geometry_json(200.0, 24.0, 6.0).unwrap();
+    assert!(vbar.contains("\"interactive\":true"));
+    let start_y = 100.0;
+    assert!(
+        studio
+            .value_bar_pointer_down(200.0, 24.0, 6.0, start_y)
+            .unwrap()
+    );
+    let _ = studio.value_bar_pointer_move(start_y + 15.0).unwrap();
+
+    // Switch to DopeSheet while value_drag is active: pointer_move must return Ok(false) cleanly.
+    studio.set_view_mode(0.0).unwrap();
+    let vbar_sheet = studio.value_bar_geometry_json(200.0, 24.0, 6.0).unwrap();
+    assert!(vbar_sheet.contains("\"interactive\":false"));
+    assert!(!studio.value_bar_pointer_move(start_y + 30.0).unwrap());
+    assert!(
+        !studio
+            .value_bar_pointer_down(200.0, 24.0, 6.0, start_y)
+            .unwrap()
+    );
+    assert!(!studio.value_bar_double_click().unwrap());
+
+    // Switch back to Split + Raw, start a drag, then switch to mixed-unit GroupedByUnit.
+    studio.set_view_mode(2.0).unwrap();
+    studio.set_y_axis_mode(0.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+    assert!(
+        studio
+            .value_bar_pointer_down(200.0, 24.0, 6.0, start_y)
+            .unwrap()
+    );
+    assert!(studio.set_y_axis_mode(2.0).unwrap()); // GroupedByUnit with Meters + Degrees -> normalized
+    let vbar_mixed = studio.value_bar_geometry_json(200.0, 24.0, 6.0).unwrap();
+    assert!(vbar_mixed.contains("\"interactive\":false"));
+    assert!(!studio.value_bar_pointer_move(start_y + 25.0).unwrap());
+    assert!(
+        !studio
+            .value_bar_pointer_down(200.0, 24.0, 6.0, start_y)
+            .unwrap()
+    );
+    assert!(!studio.value_bar_double_click().unwrap());
+}
+
+#[test]
+fn schema6_secondary_ruler_pinned_rows_work_range_and_v08_apis() {
+    use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind};
+    use dopesheet::model::{CurveTrack, TrackKind, TrackProperties};
+    use dopesheet::time::Tick;
+    use dopesheet::view::HoverTarget;
+
+    let mut doc = TimelineDoc::new(DocId(420));
+    let mut tracks = Vec::new();
+    for i in 0..4 {
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(
+                seconds(0.5),
+                f64::from(i),
+                KeyTangent::default(),
+            ))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(
+                seconds(2.0),
+                f64::from(i) + 1.0,
+                KeyTangent::default(),
+            ))
+            .unwrap();
+        let tid = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        doc.set_track_properties(
+            tid,
+            TrackProperties {
+                name: format!("Track {i}"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tracks.push(tid);
+    }
+
+    let mut studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    studio.resize(960.0, 560.0).unwrap();
+    studio.set_view_mode(2.0).unwrap();
+    studio.fit_all().unwrap();
+    studio
+        .set_work_range(Some(seconds(0.5).0), Some(seconds(2.0).0))
+        .unwrap();
+
+    let stats = studio.rebuild_snapshot().unwrap();
+    assert_eq!(stats.secondary_ruler_ticks, 0);
+    assert_eq!(stats.pinned_rows_height_px, 0.0);
+    assert_eq!(studio.secondary_ruler_mode(), 0);
+    assert_eq!(studio.secondary_ruler_height_px(), 0.0);
+    assert_eq!(studio.effective_ruler_height_px(), studio.ruler_height_px());
+    assert_eq!(studio.buffers.secondary_ruler_ticks.len(), 0);
+    let mut retained = studio.buffers.clone_all();
+
+    // 1. Secondary ruler mode 0..=4 + Schema 6 buffer 88..=90 packing + patch parity.
+    for (mode, expected_mode) in [(1.0, 1u8), (2.0, 2), (3.0, 3), (4.0, 4)] {
+        assert!(studio.set_secondary_ruler_mode(mode).unwrap());
+        assert_eq!(studio.secondary_ruler_mode(), expected_mode);
+        assert!(studio.secondary_ruler_height_px() > 0.0);
+        assert_eq!(
+            studio.effective_ruler_height_px(),
+            studio.ruler_height_px() + studio.secondary_ruler_height_px()
+        );
+        let st = studio.update_snapshot().unwrap();
+        assert!(st.secondary_ruler_ticks > 0);
+        retained.apply_patches_from(&studio.buffers);
+        let patched = retained.clone_all();
+        studio.rebuild_snapshot().unwrap();
+        patched.assert_payload_bit_eq(&studio.buffers);
+        retained = studio.buffers.clone_all();
+        assert_eq!(
+            studio.buffers.secondary_ruler_ticks.len(),
+            st.secondary_ruler_ticks * studio.secondary_ruler_ticks_stride()
+        );
+        assert_eq!(
+            studio.buffers.secondary_ruler_data.len(),
+            st.secondary_ruler_ticks * studio.secondary_ruler_data_stride()
+        );
+        assert_ne!(studio.buffers.secondary_ruler_labels.len(), 0);
+    }
+    assert!(studio.set_secondary_ruler_mode(5.0).is_err());
+
+    // Disable secondary ruler cleanly clears buffers 88..=90 via patches.
+    assert!(studio.set_secondary_ruler_mode(0.0).unwrap());
+    let st_off = studio.update_snapshot().unwrap();
+    assert_eq!(st_off.secondary_ruler_ticks, 0);
+    retained.apply_patches_from(&studio.buffers);
+    let patched_off = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    patched_off.assert_payload_bit_eq(&studio.buffers);
+    retained = studio.buffers.clone_all();
+
+    // 2. Sticky pinned rows: toggle_pin_row, row_pinned bit 11, pinned_rows_height_px, clear_pinned_rows.
+    let t2_raw = tracks[2].raw();
+    assert!(
+        !studio
+            .is_row_pinned(f64::from(t2_raw.index), f64::from(t2_raw.generation))
+            .unwrap()
+    );
+    assert!(
+        studio
+            .toggle_pin_row(f64::from(t2_raw.index), f64::from(t2_raw.generation))
+            .unwrap()
+    );
+    assert!(
+        studio
+            .is_row_pinned(f64::from(t2_raw.index), f64::from(t2_raw.generation))
+            .unwrap()
+    );
+    let st_pin = studio.update_snapshot().unwrap();
+    assert!(st_pin.pinned_rows_height_px > 0.0);
+    assert_eq!(studio.pinned_rows_height_px(), st_pin.pinned_rows_height_px);
+    // First row in packed row_data must be Track 2 with bit 11 (`row_pinned`) set!
+    assert_eq!(studio.buffers.row_data[0], t2_raw.index);
+    assert_eq!(studio.buffers.row_data[1], t2_raw.generation);
+    assert_ne!(studio.buffers.row_data[4] & (1 << 11), 0);
+    // Second row must not have bit 11 set.
+    assert_eq!(studio.buffers.row_data[10 + 4] & (1 << 11), 0);
+    retained.apply_patches_from(&studio.buffers);
+    let patched_pin = retained.clone_all();
+    studio.rebuild_snapshot().unwrap();
+    patched_pin.assert_payload_bit_eq(&studio.buffers);
+
+    let tb_pin = studio.toolbar_state_json();
+    assert!(tb_pin.contains("\"pinned_row_count\":1"));
+    assert!(studio.clear_pinned_rows().unwrap());
+    assert!(!studio.clear_pinned_rows().unwrap());
+    let st_unpin = studio.update_snapshot().unwrap();
+    assert_eq!(st_unpin.pinned_rows_height_px, 0.0);
+    assert_eq!(studio.buffers.row_data[4] & (1 << 11), 0);
+
+    // 3. Auto-Key & Retime Pivot modes + toolbar_state_json sync.
+    for m in 0..=2u8 {
+        studio.set_auto_key_mode(f64::from(m)).unwrap();
+        assert_eq!(studio.auto_key_mode(), m);
+    }
+    assert!(studio.set_auto_key_mode(3.0).is_err());
+    studio
+        .set_retime_pivot_mode(3.0, Some(seconds(1.25).0))
+        .unwrap();
+    assert_eq!(studio.retime_pivot_mode(), 3);
+    assert_eq!(studio.retime_pivot_custom_tick(), Some(seconds(1.25).0));
+    let tb = studio.toolbar_state_json();
+    assert!(tb.contains("\"auto_key_mode\":2"));
+    assert!(tb.contains("\"retime_pivot_mode\":3"));
+    assert!(tb.contains(&format!(
+        "\"retime_pivot_custom_tick\":\"{}\"",
+        seconds(1.25).0
+    )));
+    assert!(tb.contains("\"ruler_mode\":"));
+    assert!(tb.contains("\"secondary_ruler_mode\":0"));
+
+    // 4. WorkRange hover (codes 13 & 14) + WorkRange & TimeExtend drag feedback (codes 14 & 15).
+    let mut mock_snap = TimelineViewSnapshot::default();
+    mock_snap.interaction.hovered = Some(HoverTarget::WorkRangeEdge { is_end: true });
+    let mut bufs = SnapshotBuffers::default();
+    bufs.pack(
+        studio.workspace.doc(),
+        &mock_snap,
+        UpdatedLayers {
+            hover: true,
+            overlay: true,
+            ..UpdatedLayers::default()
+        },
+        Some(ActiveDragFeedback {
+            anchor_px: [120.0, 24.0],
+            kind: DragFeedbackKind::WorkRange {
+                start: seconds(0.5),
+                end: seconds(2.5),
+            },
+        }),
+    );
+    assert_eq!(bufs.hover_target[0], 13);
+    assert_eq!(bufs.hover_target[5], 1);
+    assert_eq!(bufs.drag_feedback_data[0], 14);
+    assert_eq!(
+        i64::from_le_bytes([
+            bufs.drag_feedback_data[2] as u8,
+            (bufs.drag_feedback_data[2] >> 8) as u8,
+            (bufs.drag_feedback_data[2] >> 16) as u8,
+            (bufs.drag_feedback_data[2] >> 24) as u8,
+            bufs.drag_feedback_data[3] as u8,
+            (bufs.drag_feedback_data[3] >> 8) as u8,
+            (bufs.drag_feedback_data[3] >> 16) as u8,
+            (bufs.drag_feedback_data[3] >> 24) as u8,
+        ]),
+        seconds(0.5).0
+    );
+
+    mock_snap.interaction.hovered = Some(HoverTarget::WorkRangeBody);
+    bufs.clear();
+    bufs.pack(
+        studio.workspace.doc(),
+        &mock_snap,
+        UpdatedLayers {
+            hover: true,
+            overlay: true,
+            ..UpdatedLayers::default()
+        },
+        Some(ActiveDragFeedback {
+            anchor_px: [200.0, 80.0],
+            kind: DragFeedbackKind::TimeExtend {
+                pivot: seconds(1.0),
+                side: dopesheet::TimeExtendSide::Right,
+                delta: seconds(0.5),
+            },
+        }),
+    );
+    assert_eq!(bufs.hover_target[0], 14);
+    assert_eq!(bufs.drag_feedback_data[0], 15);
+    assert_eq!(bufs.drag_feedback_data[1], 1); // Right
+
+    // 5. TimeExtend WASM lifecycle: begin -> update -> live feedback code 15 -> commit & cancel.
+    assert!(studio.begin_time_extend(2.0, seconds(1.0).0).is_err());
+    let orig_t0_k1 = studio
+        .workspace
+        .doc()
+        .curve_track(tracks[0])
+        .unwrap()
+        .times()[1];
+    assert!(studio.begin_time_extend(1.0, seconds(1.0).0).unwrap());
+    assert!(studio.update_time_extend(seconds(0.5).0).unwrap());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffers.drag_feedback_data[0], 15);
+    assert_eq!(studio.buffers.drag_feedback_data[1], 1);
+    assert!(studio.cancel_time_extend().unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .times()[1],
+        orig_t0_k1
+    );
+
+    assert!(studio.begin_time_extend(1.0, seconds(1.0).0).unwrap());
+    assert!(studio.update_time_extend(seconds(0.5).0).unwrap());
+    assert!(studio.commit_time_extend().unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .times()[1],
+        Tick(orig_t0_k1.0 + seconds(0.5).0)
+    );
+    assert!(studio.undo().unwrap());
+    assert_eq!(
+        studio
+            .workspace
+            .doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .times()[1],
+        orig_t0_k1
+    );
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {

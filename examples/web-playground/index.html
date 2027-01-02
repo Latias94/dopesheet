@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>Dopesheet Studio — Schema 5</title>
+  <title>Dopesheet Studio — Schema 6</title>
   <link rel="stylesheet" href="styles.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
   <main class="studio">
     <header class="masthead">
-      <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio v0.7</span></h1>
+      <h1><span class="studio-mark" aria-hidden="true"></span>Dopesheet <span>Studio v0.8</span></h1>
       <div class="masthead-actions">
         <select id="theme-preset" aria-label="Color theme" title="Studio color palette">
           <option value="0" selected>Dark Studio</option>
@@ -58,6 +58,11 @@
           <option value="6">Tool: Slide</option>
         </select>
         <button id="snap-toggle" type="button" title="Toggle magnetic snapping" aria-pressed="true">Snap</button>
+        <select id="auto-key-mode" aria-label="Auto-Key recording mode" title="Auto-Key recording mode">
+          <option value="0" selected>AutoKey: Off</option>
+          <option value="1">AutoKey: Replace</option>
+          <option value="2">AutoKey: Insert</option>
+        </select>
         <select id="ripple-preview" aria-label="Ripple preview mode" title="Ripple drag preview style">
           <option value="1" selected>Ripple: Reflow</option>
           <option value="0">Ripple: Ghosts</option>
@@ -81,6 +86,13 @@
           <option value="2">SMPTE</option>
           <option value="3" selected>Musical</option>
         </select>
+        <select id="secondary-ruler-mode" aria-label="Secondary ruler strip" title="Optional secondary ruler strip">
+          <option value="0" selected>2nd: Off</option>
+          <option value="1">2nd: Frames</option>
+          <option value="2">2nd: SMPTE</option>
+          <option value="3">2nd: Seconds</option>
+          <option value="4">2nd: Beats</option>
+        </select>
         <button id="fit" type="button" title="Fit the document (F)">Fit</button>
       </div>
       <div class="control-group graph-tools">
@@ -103,6 +115,12 @@
         <button id="ghost-toggle" type="button" title="Toggle reference ghost visibility" aria-pressed="false" disabled>Ghost</button>
         <button id="ghost-clear" type="button" title="Clear reference ghosts" disabled>×G</button>
         <button id="retime" type="button" title="Show retime handles for selected keys" aria-pressed="false">Retime</button>
+        <select id="retime-pivot-mode" aria-label="Retime cage pivot" title="Retime cage scaling pivot">
+          <option value="0" selected>Pivot: Edge</option>
+          <option value="1">Pivot: Center</option>
+          <option value="2">Pivot: Playhead</option>
+          <option value="3">Pivot: Custom</option>
+        </select>
         <button id="euler-filter" type="button" title="Run coupled Euler discontinuity filter">Euler Fix</button>
         <div class="sculpt-control" title="Interactive Curve Sculpt (drag slider)">
           <select id="sculpt-mode" aria-label="Curve sculpt mode">
@@ -152,7 +170,10 @@
             <button type="button" class="chip" id="chip-locked" data-locked="-1" aria-pressed="false">Lock:Any</button>
           </div>
         </fieldset>
-        <div id="track-rows" class="track-rows" role="listbox" aria-label="Tracks"></div>
+        <div class="track-rows-shell">
+          <div id="track-rows" class="track-rows" role="listbox" aria-label="Tracks"></div>
+          <div id="pinned-rows-divider" class="pinned-rows-divider" hidden></div>
+        </div>
         <p id="empty-tracks" class="empty-tracks" hidden>No matching tracks</p>
       </aside>
 
@@ -195,7 +216,7 @@
         <span id="m4-count" hidden></span>
         <span id="rebuild-time">Rebuild: — ms</span>
         <span id="fps">Idle (0 Hz)</span>
-        <span id="schema-badge">Schema 5 · 88 bufs</span>
+        <span id="schema-badge">Schema 6 · 91 bufs</span>
       </div>
       <p id="status" class="status" role="status" hidden></p>
       <div class="shortcuts" aria-label="Canvas shortcuts">

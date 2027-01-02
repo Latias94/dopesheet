@@ -28,6 +28,10 @@ pub struct SnapshotStats {
     #[wasm_bindgen(readonly)]
     pub ruler_ticks: usize,
     #[wasm_bindgen(readonly)]
+    pub secondary_ruler_ticks: usize,
+    #[wasm_bindgen(readonly)]
+    pub pinned_rows_height_px: f32,
+    #[wasm_bindgen(readonly)]
     pub rebuild_us: f64,
     #[wasm_bindgen(readonly)]
     pub total_doc_keys: usize,
@@ -234,6 +238,8 @@ impl WasmStudio {
             markers: snapshot.markers.len(),
             hold_spans: snapshot.hold_spans.len(),
             ruler_ticks: snapshot.ruler_ticks.len(),
+            secondary_ruler_ticks: snapshot.secondary_ruler_ticks.len(),
+            pinned_rows_height_px: snapshot.pinned_rows_height_px,
             rebuild_us,
             total_doc_keys: self.metrics.total_keys,
             max_track_keys: self.metrics.max_track_keys,
