@@ -1,21 +1,34 @@
-use dopesheet::curve::{Interpolation, TangentMode};
+use dopesheet::curve::{Interpolation, QuatInterp, TangentFlags, TangentMode};
 use dopesheet::error::{CoreError, Result};
-use dopesheet::interaction::EditCapabilities as Caps;
-use dopesheet::model::{ClipLoopMode, ClipTimeWarp, TimelineDoc};
+use dopesheet::interaction::{
+    EditCapabilities as Caps, TimeWarpConvertPolicy, plan_align_quat_hemispheres,
+    plan_break_tangents, plan_enable_clip_time_warp_curve, plan_flatten_tangents,
+    plan_set_key_types, plan_set_tangent_weighted, plan_set_track_ruler_pinned,
+    plan_unify_tangents,
+};
+use dopesheet::model::{
+    ClipLoopMode, ClipTimeWarp, DiscreteKind, KeyframeType, PayloadMeta, PayloadMetaKey,
+    TimelineDoc, TrackFlags, TrackKind,
+};
 use dopesheet::studio::{
-    ClipInspectorSnapshot, FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot,
-    SelectionInspection, TextEditOutcome, TextEditState,
+    ClipInspectorSnapshot, CompoundCommitPlan, CompoundEditSession, CompoundInspectorSnapshot,
+    CurveFieldSpec, FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot,
+    ScopedTextEdit, SelectionInspection, SelectionKey, TextEditOutcome, TimelinePalette,
+    drag_speed_for_unit, parse_curve_value,
 };
+use dopesheet::transaction::{EditDelta, EditOp};
 use dopesheet::{
-    ClipFieldEdit, CoalesceKey, CommitPolicy, FadeCurve, FadeEnvelope, InstanceId, KeyFieldEdit,
-    MarkerFieldEdit, MarkerId,
+    ClipFieldEdit, ClipId, CoalesceKey, CommitPolicy, DocumentStamp, DopesheetWorkspace, FadeCurve,
+    FadeEnvelope, InstanceId, KeyFieldEdit, KeyId, MarkerFieldEdit, MarkerId, MultiViewHost,
+    PayloadId, SessionId, Tick, TimelineEditor, TrackId,
 };
-use dopesheet::{ClipId, DopesheetWorkspace, KeyId, MultiViewHost, SessionId, Tick, TrackId};
-use egui::{Align2, ComboBox, Id, Key, TextEdit, TextStyle, Ui};
+use egui::{
+    Align2, Button, Color32, ComboBox, DragValue, Id, Key, RichText, Sense, Stroke, StrokeKind,
+    TextEdit, TextStyle, Ui, vec2,
+};
 
+use crate::theme::from_rgba8;
 use crate::{StackLabel, format_unit_suffix};
-use dopesheet::DocumentStamp;
-use dopesheet::TimelineEditor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SelectedItem {
@@ -157,7 +170,7 @@ impl FieldValue {
         }
     }
 
-    fn parse(&self, text: &str) -> Result<Self> {
+    fn parse(&self, text: &str, unit: dopesheet::model::UnitTag) -> Result<Self> {
         let trimmed = text.trim();
         let error = CoreError::NonFiniteOrOutOfDomain("inspector numeric field");
         match self {
@@ -166,12 +179,9 @@ impl FieldValue {
                 .parse::<i64>()
                 .map(|value| Self::Ticks(Tick(value)))
                 .map_err(|_| error),
-            Self::Scalar(_) => trimmed
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite())
+            Self::Scalar(_) => parse_curve_value(trimmed, unit)
                 .map(Self::Scalar)
-                .ok_or(error),
+                .map_err(|_| error),
         }
     }
 }
@@ -190,15 +200,16 @@ struct FieldDraft {
 const MULTI_KEY_VALUE_FIELD: u64 = 1;
 const MULTI_CLIP_FADE_IN_FIELD: u64 = 2;
 const MULTI_CLIP_FADE_OUT_FIELD: u64 = 3;
+const DISCRETE_META_LABEL_BASE: u64 = 10_000;
 
-/// A field-diff inspector for selected scalar knots, clips, or markers, supporting both
-/// exact single-object editing and `Uniform`/`Mixed` multi-select batch commits backed by
-/// [`dopesheet::studio::InspectorModel`].
+/// A field-diff inspector for selected scalar knots, compound channel groups (`ColorRgba`,
+/// `Vec2`/`Vec3`/`Vec4`, `Euler`), `QuatTrack`s, `DiscreteTrack`s, clips, and markers backed by
+/// [`dopesheet::studio::InspectorModel`], [`ScopedTextEdit`], and [`CompoundEditSession`].
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     draft: Option<FieldDraft>,
-    multi_edit: TextEditState,
-    multi_scope: Option<(DocumentStamp, SessionId, u64)>,
+    scoped_edit: ScopedTextEdit,
+    compound_session: Option<CompoundEditSession>,
     fade_drag: Option<FadeDrag>,
     last_frame: Option<(u64, InstanceId, SessionId)>,
     frame_changed: bool,
@@ -207,6 +218,11 @@ pub struct TimelineInspector {
 impl TimelineInspector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns true while a live [`CompoundEditSession`] drag is open.
+    pub const fn has_active_compound_session(&self) -> bool {
+        self.compound_session.is_some()
     }
 
     /// Returns true for published field edits. With external approval, inspect
@@ -230,21 +246,41 @@ impl TimelineInspector {
         if let Some(draft) = self.draft.take() {
             ctx.memory_mut(|memory| memory.surrender_focus(draft.id));
         }
-        self.multi_edit.cancel();
+        self.scoped_edit.cancel();
+    }
+
+    /// Cancels any active compound preview session cleanly against `doc`.
+    pub fn cancel_compound(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
+        if let Some(session) = self.compound_session.take() {
+            return session.cancel(doc);
+        }
+        Ok(false)
     }
 
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
         let stamp = target.doc().stamp();
         let session = target.session().id();
+        let sel_key = SelectionKey::from_selection(&target.session().selection);
         let frame = (ui.ctx().cumulative_frame_nr(), stamp.instance_id, session);
         if self.last_frame != Some(frame) {
             self.last_frame = Some(frame);
             self.frame_changed = false;
         }
+        self.scoped_edit.sync_selection(target.doc(), sel_key);
+
         let item = SelectedItem::from_selection(target);
         let cancelled = ui.input(|input| !input.focused || input.key_pressed(Key::Escape));
         if cancelled {
-            self.multi_edit.cancel();
+            self.scoped_edit.cancel();
+            if let Some(cs) = self.compound_session.take() {
+                let _ = cs.cancel(editor_doc_mut(target));
+            }
+        }
+        if let Some(cs) = &self.compound_session
+            && cs.stamp() != stamp
+            && let Some(cs) = self.compound_session.take()
+        {
+            let _ = cs.cancel(editor_doc_mut(target));
         }
         if let Some(drag) = &self.fade_drag
             && (cancelled
@@ -276,12 +312,25 @@ impl TimelineInspector {
                 ui.memory_mut(|memory| memory.surrender_focus(id));
             }
         }
+
         ui.heading("Inspector");
+        let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
+
+        // Compound ChannelGroup section (`ColorRgba`, `Vec2`/`Vec3`/`Vec4`, `Euler`)
+        let playhead_tick = target.playback().playhead().floor_tick();
+        if let Some(compound) = InspectorModel::inspect_compound(
+            target.doc(),
+            &target.session().selection,
+            playhead_tick,
+        ) {
+            self.frame_changed |= self.show_compound_section(ui, target, &compound, width)?;
+            ui.separator();
+        }
+
         let Some(item) = item else {
-            self.frame_changed |= self.show_multi_selection(ui, target)?;
+            self.frame_changed |= self.show_multi_selection(ui, target, sel_key)?;
             return Ok(self.frame_changed);
         };
-        self.multi_edit.cancel();
         if let Some(entry) = target.doc().track(item.track()) {
             let mut label = StackLabel::<32>::new();
             format_unit_suffix(entry.properties().unit, &mut label);
@@ -308,7 +357,6 @@ impl TimelineInspector {
         } else if !editable {
             ui.weak("Track is locked");
         }
-        let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
         let fields: &[Field] = match item {
             SelectedItem::Key(_, _) => &[Field::KeyTime, Field::Value],
             SelectedItem::Marker(..) => &[Field::Label, Field::Start, Field::Duration],
@@ -335,6 +383,9 @@ impl TimelineInspector {
                     if let SelectedItem::Key(track, key_id) = item {
                         changed |=
                             self.single_key_tangent_fields(ui, target, track, key_id, width)?;
+                    }
+                    if let SelectedItem::Marker(track, marker_id) = item {
+                        changed |= self.marker_extra_fields(ui, target, track, marker_id)?;
                     }
                     if let SelectedItem::Clip(_, id) = item {
                         for incoming in [true, false] {
@@ -367,6 +418,187 @@ impl TimelineInspector {
         Ok(self.frame_changed)
     }
 
+    fn show_compound_section(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        snap: &CompoundInspectorSnapshot,
+        width: f32,
+    ) -> Result<bool> {
+        let palette = TimelinePalette::dark_studio();
+        let all_editable = target.pending_transaction().is_none()
+            && target
+                .edit_capabilities()
+                .contains(Caps::KEY_EDIT | Caps::HISTORY)
+            && snap
+                .track_ids
+                .iter()
+                .all(|&t| target.doc().ensure_track_editable(t).is_ok());
+
+        let mut values: Vec<f64> = self
+            .compound_session
+            .as_ref()
+            .filter(|cs| cs.group_id() == snap.group_id && cs.tick() == snap.tick)
+            .map_or_else(
+                || snap.authored_values.clone(),
+                |cs| cs.current_values().to_vec(),
+            );
+        let is_hdr = snap.is_color_rgba && values.iter().take(3).any(|&v| v > 1.0);
+
+        ui.horizontal(|ui| {
+            ui.strong(snap.kind_label);
+            if is_hdr {
+                ui.label(
+                    RichText::new("HDR")
+                        .monospace()
+                        .strong()
+                        .color(from_rgba8(palette.hover_accent)),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut tick_buf = StackLabel::<48>::new();
+                InspectorModel::format_tick(
+                    target.doc().timebase(),
+                    target.session().viewport.ruler_mode,
+                    snap.tick,
+                    &mut tick_buf,
+                );
+                ui.monospace(tick_buf.as_str());
+            });
+        });
+
+        if snap.is_color_rgba && values.len() == 4 {
+            let swatch_size = vec2(ui.available_width().clamp(80.0, 240.0), 18.0);
+            let (rect, _) = ui.allocate_exact_size(swatch_size, Sense::hover());
+            let r = (values[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (values[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (values[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let a = (values[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let painter = ui.painter();
+            painter.rect_filled(rect, 3, Color32::from_rgb(28, 30, 36));
+            painter.rect_filled(rect, 3, Color32::from_rgba_unmultiplied(r, g, b, a));
+            painter.rect_stroke(
+                rect,
+                3,
+                Stroke::new(
+                    1.0,
+                    if is_hdr {
+                        from_rgba8(palette.hover_accent)
+                    } else {
+                        from_rgba8(palette.border)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+
+        let labels: &[&str] = if snap.is_color_rgba {
+            &["R", "G", "B", "A"]
+        } else {
+            &["X", "Y", "Z", "W"]
+        };
+        let axis_colors = [
+            from_rgba8(palette.axis_x),
+            from_rgba8(palette.axis_y),
+            from_rgba8(palette.axis_z),
+            from_rgba8(palette.axis_w),
+        ];
+
+        let mut dirty_mask = 0u8;
+        let mut any_drag_started = false;
+        let mut any_dragged = false;
+        let mut any_drag_stopped = false;
+        let mut any_changed = false;
+
+        ui.add_enabled_ui(all_editable, |ui| {
+            field_grid("compound-fields").show(ui, |ui| {
+                for (idx, &tid) in snap.track_ids.iter().enumerate() {
+                    let unit = target
+                        .doc()
+                        .track(tid)
+                        .map_or(dopesheet::model::UnitTag::Unitless, |e| e.properties().unit);
+                    let spec = CurveFieldSpec::for_unit(unit);
+                    let speed = if snap.is_color_rgba {
+                        0.005
+                    } else {
+                        drag_speed_for_unit(unit)
+                    };
+                    let lbl = labels.get(idx).copied().unwrap_or("V");
+                    let col = axis_colors.get(idx).copied().unwrap_or(Color32::WHITE);
+                    ui.label(RichText::new(lbl).strong().color(col));
+                    let before = values[idx];
+                    let mut dv = DragValue::new(&mut values[idx])
+                        .speed(speed)
+                        .max_decimals(spec.decimals);
+                    if snap.is_color_rgba {
+                        dv = if idx == 3 {
+                            dv.range(0.0..=1.0)
+                        } else {
+                            dv.range(0.0..=10.0)
+                        };
+                    }
+                    let resp = ui.add_sized([width, 20.0], dv);
+                    if resp.drag_started() {
+                        any_drag_started = true;
+                    }
+                    if resp.dragged() {
+                        any_dragged = true;
+                    }
+                    if resp.drag_stopped() {
+                        any_drag_stopped = true;
+                    }
+                    if resp.changed() || values[idx].to_bits() != before.to_bits() {
+                        dirty_mask |= 1u8 << idx;
+                        any_changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+
+        let mut published = false;
+        if all_editable && (any_drag_started || any_changed) && self.compound_session.is_none() {
+            let owner = SessionId::next();
+            if let Ok(cs) = CompoundEditSession::begin(editor_doc_mut(target), owner, snap) {
+                self.compound_session = Some(cs);
+            }
+        }
+        if let Some(cs) = self.compound_session.as_mut()
+            && any_changed
+            && dirty_mask != 0
+        {
+            let _ = cs.update(editor_doc_mut(target), &values, dirty_mask);
+        }
+        let should_commit =
+            self.compound_session.is_some() && (any_drag_stopped || (any_changed && !any_dragged));
+        if should_commit && let Some(mut cs) = self.compound_session.take() {
+            let final_values = cs.current_values().to_vec();
+            let final_mask = cs.dirty_mask();
+            match cs.prepare_commit(target.doc()) {
+                Ok(Some(CompoundCommitPlan::Prepared(_))) => {
+                    let _ = cs.cancel(editor_doc_mut(target));
+                    let outcome = InspectorModel::plan_set_compound_values_masked(
+                        target.doc(),
+                        snap,
+                        &final_values,
+                        final_mask,
+                    )?;
+                    published |= target
+                        .apply_outcome(outcome, "Edit compound values")?
+                        .is_some();
+                }
+                Ok(Some(CompoundCommitPlan::Delta(delta))) => {
+                    let _ = cs.cancel(editor_doc_mut(target));
+                    published |= target.apply_edit(&delta, "Edit compound values")?.is_some();
+                }
+                Ok(None) | Err(_) => {
+                    let _ = cs.cancel(editor_doc_mut(target));
+                }
+            }
+        }
+        Ok(published)
+    }
+
     fn single_key_tangent_fields(
         &mut self,
         ui: &mut Ui,
@@ -375,20 +607,53 @@ impl TimelineInspector {
         key_id: KeyId,
         width: f32,
     ) -> Result<bool> {
-        let Some(key) = target
+        let Some((key, key_type)) = target
             .doc()
             .curve_track(track)
             .ok()
-            .and_then(|c| c.key(key_id))
+            .and_then(|c| c.key(key_id).map(|k| (k, c.key_type(key_id))))
         else {
             return Ok(false);
         };
         let mut next_interp = None;
         let mut next_tangent = None;
+        let mut next_key_type = None;
+        let mut next_weighted: Option<(bool, bool)> = None;
+        let mut handle_op: Option<u8> = None;
+
         let tangent_editable = target.edit_capabilities().contains(Caps::TANGENT_EDIT);
-        ui.add_enabled_ui(tangent_editable, |ui| {
-            field_grid("key-tangent-fields").show(ui, |ui| {
-                ui.label("Interpolation");
+        let key_editable = target.edit_capabilities().contains(Caps::KEY_EDIT);
+        let cur_weighted = key.tangent.flags.contains(TangentFlags::WEIGHTED);
+        let cur_mirrored = key.tangent.flags.contains(TangentFlags::MIRRORED_WEIGHT);
+
+        field_grid("key-tangent-fields").show(ui, |ui| {
+            ui.label("Key type");
+            ui.add_enabled_ui(key_editable, |ui| {
+                ComboBox::from_id_salt("single-key-type")
+                    .width(width - 12.0)
+                    .selected_text(key_type_label(key_type))
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            KeyframeType::Keyframe,
+                            KeyframeType::Breakdown,
+                            KeyframeType::Extreme,
+                            KeyframeType::Jitter,
+                            KeyframeType::MovingHold,
+                        ] {
+                            if ui
+                                .selectable_label(key_type == choice, key_type_label(choice))
+                                .clicked()
+                                && key_type != choice
+                            {
+                                next_key_type = Some(choice);
+                            }
+                        }
+                    });
+            });
+            ui.end_row();
+
+            ui.label("Interpolation");
+            ui.add_enabled_ui(tangent_editable, |ui| {
                 ComboBox::from_id_salt("single-interp")
                     .width(width - 12.0)
                     .selected_text(interp_label(key.tangent.interpolation))
@@ -410,8 +675,11 @@ impl TimelineInspector {
                             }
                         }
                     });
-                ui.end_row();
-                ui.label("Tangent");
+            });
+            ui.end_row();
+
+            ui.label("Tangent");
+            ui.add_enabled_ui(tangent_editable, |ui| {
                 ComboBox::from_id_salt("single-tangent")
                     .width(width - 12.0)
                     .selected_text(tangent_mode_label(key.tangent.tangent_mode))
@@ -435,11 +703,55 @@ impl TimelineInspector {
                             }
                         }
                     });
-                ui.end_row();
+            });
+            ui.end_row();
+
+            ui.label("Weighting");
+            ui.add_enabled_ui(tangent_editable, |ui| {
+                ui.horizontal(|ui| {
+                    let mut w = cur_weighted;
+                    if ui.checkbox(&mut w, "Weighted").changed() {
+                        next_weighted = Some((w, w && cur_mirrored));
+                    }
+                    let mut m = cur_mirrored;
+                    if ui
+                        .add_enabled(cur_weighted, egui::Checkbox::new(&mut m, "Mirror"))
+                        .changed()
+                    {
+                        next_weighted = Some((true, m));
+                    }
+                });
+            });
+            ui.end_row();
+        });
+
+        ui.add_enabled_ui(tangent_editable, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Break").clicked() {
+                    handle_op = Some(1);
+                }
+                if ui.small_button("Unify").clicked() {
+                    handle_op = Some(2);
+                }
+                if ui.small_button("Flatten").clicked() {
+                    handle_op = Some(3);
+                }
             });
         });
+
+        let mut changed = false;
+        if let Some(kt) = next_key_type {
+            changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let delta = plan_set_key_types(target.doc(), &[(track, key_id)], kt)?;
+            if !delta.forward_ops.is_empty() {
+                changed |= target.apply_edit(&delta, "Set keyframe type")?.is_some();
+            }
+        }
         if next_interp.is_some() || next_tangent.is_some() {
-            let mut changed = self.commit(target)?;
+            changed |= self.commit(target)?;
             if target.pending_transaction().is_some() {
                 return Ok(changed);
             }
@@ -450,15 +762,130 @@ impl TimelineInspector {
                 next_tangent,
             )?;
             changed |= target.apply_outcome(outcome, "Set key tangent")?.is_some();
-            return Ok(changed);
         }
-        Ok(false)
+        if let Some((weighted, mirrored)) = next_weighted {
+            changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let delta =
+                plan_set_tangent_weighted(target.doc(), &[(track, key_id)], weighted, mirrored)?;
+            if !delta.forward_ops.is_empty() {
+                changed |= target
+                    .apply_edit(&delta, "Set tangent weighting")?
+                    .is_some();
+            }
+        }
+        if let Some(op) = handle_op {
+            changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let (delta, label) = match op {
+                1 => (
+                    plan_break_tangents(target.doc(), &[(track, key_id)])?,
+                    "Break tangents",
+                ),
+                2 => (
+                    plan_unify_tangents(target.doc(), &[(track, key_id)])?,
+                    "Unify tangents",
+                ),
+                _ => (
+                    plan_flatten_tangents(target.doc(), &[(track, key_id)])?,
+                    "Flatten tangents",
+                ),
+            };
+            if !delta.forward_ops.is_empty() {
+                changed |= target.apply_edit(&delta, label)?.is_some();
+            }
+        }
+        Ok(changed)
+    }
+
+    fn marker_extra_fields(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        track: TrackId,
+        marker_id: MarkerId,
+    ) -> Result<bool> {
+        let Some(marker) = target.doc().marker(marker_id).cloned() else {
+            return Ok(false);
+        };
+        let palette = TimelinePalette::dark_studio();
+        let mut chosen_token: Option<u32> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Color");
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for token in 0..=8u32 {
+                let col = from_rgba8(palette.marker_color(token));
+                let active = marker.color_token == token;
+                let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                ui.painter().rect_filled(rect, 3, col);
+                if active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        3,
+                        Stroke::new(1.8, Color32::WHITE),
+                        StrokeKind::Outside,
+                    );
+                }
+                if resp.clicked() && !active {
+                    chosen_token = Some(token);
+                }
+            }
+        });
+
+        let mut toggle_pin = false;
+        let pinned = target
+            .doc()
+            .track(track)
+            .is_some_and(|e| e.properties().flags.contains(TrackFlags::RULER_PINNED));
+        let can_pin = target.edit_capabilities().contains(Caps::TRACK_PROPERTIES);
+        ui.add_enabled_ui(can_pin, |ui| {
+            let mut p = pinned;
+            if ui.checkbox(&mut p, "Pin marker track to ruler").changed() {
+                toggle_pin = true;
+            }
+        });
+
+        let mut changed = false;
+        if let Some(token) = chosen_token {
+            changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let mut next = marker;
+            next.color_token = token;
+            let mut delta = EditDelta::new(
+                target.doc(),
+                vec![EditOp::ReplaceMarker {
+                    track,
+                    id: marker_id,
+                    marker: next,
+                }],
+            );
+            delta.dirty_tracks.push(track);
+            changed |= target.apply_edit(&delta, "Set marker color")?.is_some();
+        }
+        if toggle_pin {
+            changed |= self.commit(target)?;
+            if target.pending_transaction().is_some() {
+                return Ok(changed);
+            }
+            let delta = plan_set_track_ruler_pinned(target.doc(), track, !pinned)?;
+            if !delta.forward_ops.is_empty() {
+                changed |= target.apply_edit(&delta, "Toggle ruler pin")?.is_some();
+            }
+        }
+        Ok(changed)
     }
 
     fn show_multi_selection(
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        sel_key: SelectionKey,
     ) -> Result<bool> {
         let inspection = InspectorModel::inspect(target.doc(), &target.session().selection);
         let width = (ui.available_width() - 86.0).clamp(48.0, 160.0);
@@ -467,8 +894,12 @@ impl TimelineInspector {
                 ui.label("Select a scalar key, clip or marker.");
                 Ok(false)
             }
-            SelectionInspection::Keys(snap) => self.show_multi_keys(ui, target, snap, width),
-            SelectionInspection::Clips(snap) => self.show_multi_clips(ui, target, snap, width),
+            SelectionInspection::Keys(snap) => {
+                self.show_multi_keys(ui, target, snap, sel_key, width)
+            }
+            SelectionInspection::Clips(snap) => {
+                self.show_multi_clips(ui, target, snap, sel_key, width)
+            }
             SelectionInspection::Markers(snap) => {
                 ui.strong(format!("{} markers selected", snap.count));
                 let mode = target.session().viewport.ruler_mode;
@@ -494,6 +925,18 @@ impl TimelineInspector {
                 if editable_count < count {
                     ui.weak(format!("{editable_count} editable"));
                 }
+                if count == 1
+                    && let Some(track_id) = target.session().selection.primary_track()
+                {
+                    if InspectorModel::inspect_quat_track(target.doc(), track_id).is_some() {
+                        return Self::show_quat_track_section(ui, target, track_id, None, width);
+                    }
+                    if InspectorModel::inspect_discrete_track(target.doc(), track_id).is_some() {
+                        return self.show_discrete_track_section(
+                            ui, target, track_id, None, sel_key, width,
+                        );
+                    }
+                }
                 Ok(false)
             }
             SelectionInspection::MixedKind {
@@ -511,11 +954,327 @@ impl TimelineInspector {
         }
     }
 
+    fn show_quat_track_section(
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        track_id: TrackId,
+        key_id: Option<KeyId>,
+        width: f32,
+    ) -> Result<bool> {
+        let Some(qsnap) = InspectorModel::inspect_quat_track(target.doc(), track_id) else {
+            return Ok(false);
+        };
+        let editable = target.pending_transaction().is_none()
+            && target
+                .edit_capabilities()
+                .contains(Caps::KEY_EDIT | Caps::HISTORY)
+            && target.doc().ensure_track_editable(track_id).is_ok();
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Quaternion Track");
+            if qsnap.discontinuity_count > 0 {
+                let warn = from_rgba8(TimelinePalette::dark_studio().quat_seam_warn);
+                ui.label(
+                    RichText::new(format!("{} ±q", qsnap.discontinuity_count))
+                        .monospace()
+                        .color(warn),
+                );
+            }
+        });
+        let mut next_interp: Option<QuatInterp> = None;
+        if let Some(kid) = key_id
+            && let Some(TrackKind::Quat(q)) = target
+                .doc()
+                .track(track_id)
+                .map(dopesheet::model::TrackEntry::kind)
+            && let Some(idx) = q.dense_index(kid)
+        {
+            let quat = q.quats()[idx];
+            let interp = q.interps()[idx];
+            let [rx, ry, rz] = quat_to_euler_deg(quat);
+            field_grid("quat-key-fields").show(ui, |ui| {
+                ui.label("XYZW");
+                ui.monospace(format!(
+                    "{:.2}, {:.2}, {:.2}, {:.2}",
+                    quat[0], quat[1], quat[2], quat[3]
+                ));
+                ui.end_row();
+                ui.label("Euler °");
+                ui.monospace(format!("{rx:.1}°, {ry:.1}°, {rz:.1}°"));
+                ui.end_row();
+                ui.label("Quat interp");
+                ui.add_enabled_ui(editable, |ui| {
+                    ComboBox::from_id_salt("quat-interp")
+                        .width(width - 12.0)
+                        .selected_text(quat_interp_label(interp))
+                        .show_ui(ui, |ui| {
+                            for choice in [
+                                QuatInterp::Constant,
+                                QuatInterp::Slerp,
+                                QuatInterp::Squad,
+                                QuatInterp::CubicHermite,
+                            ] {
+                                if ui
+                                    .selectable_label(interp == choice, quat_interp_label(choice))
+                                    .clicked()
+                                    && interp != choice
+                                {
+                                    next_interp = Some(choice);
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+            });
+        }
+        let mut align_clicked = false;
+        ui.add_enabled_ui(editable && qsnap.discontinuity_count > 0, |ui| {
+            if ui
+                .button("Align ±q Hemispheres")
+                .on_hover_text(
+                    "Ensure adjacent keys share the same hemisphere (lossless on Slerp/Squad; fixup with Undo on CubicHermite)",
+                )
+                .clicked()
+            {
+                align_clicked = true;
+            }
+        });
+        let mut changed = false;
+        if let Some(interp) = next_interp
+            && let Some(kid) = key_id
+            && let Some(TrackKind::Quat(q)) = target
+                .doc()
+                .track(track_id)
+                .map(dopesheet::model::TrackEntry::kind)
+            && let Some(idx) = q.dense_index(kid)
+        {
+            let mut delta = EditDelta::new(
+                target.doc(),
+                vec![EditOp::UpdateQuatKey {
+                    track: track_id,
+                    id: kid,
+                    tick: q.times()[idx],
+                    quat: q.quats()[idx],
+                    interp,
+                }],
+            );
+            delta.dirty_tracks.push(track_id);
+            changed |= target
+                .apply_edit(&delta, "Set quaternion interpolation")?
+                .is_some();
+        }
+        if align_clicked {
+            let delta = plan_align_quat_hemispheres(target.doc(), track_id)?;
+            if !delta.forward_ops.is_empty() {
+                changed |= target
+                    .apply_edit(&delta, "Align quaternion hemispheres")?
+                    .is_some();
+            }
+        }
+        Ok(changed)
+    }
+
+    fn show_discrete_track_section(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        track_id: TrackId,
+        key_id: Option<KeyId>,
+        sel_key: SelectionKey,
+        width: f32,
+    ) -> Result<bool> {
+        let Some(dsnap) = InspectorModel::inspect_discrete_track(target.doc(), track_id) else {
+            return Ok(false);
+        };
+        let editable = target.pending_transaction().is_none()
+            && target
+                .edit_capabilities()
+                .contains(Caps::KEY_EDIT | Caps::HISTORY)
+            && target.doc().ensure_track_editable(track_id).is_ok();
+        let palette = TimelinePalette::dark_studio();
+
+        ui.separator();
+        ui.strong("Discrete Track");
+        let mut next_kind: Option<DiscreteKind> = None;
+        let mut next_payload: Option<PayloadId> = None;
+        let mut upsert_meta: Option<(PayloadMetaKey, PayloadMeta)> = None;
+
+        field_grid("discrete-track-fields").show(ui, |ui| {
+            ui.label("Kind");
+            ui.add_enabled_ui(editable, |ui| {
+                ComboBox::from_id_salt("discrete-kind")
+                    .width(width - 12.0)
+                    .selected_text(discrete_kind_label(dsnap.kind))
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            DiscreteKind::Opaque,
+                            DiscreteKind::Bool,
+                            DiscreteKind::Enum,
+                            DiscreteKind::String,
+                        ] {
+                            if ui
+                                .selectable_label(dsnap.kind == choice, discrete_kind_label(choice))
+                                .clicked()
+                                && dsnap.kind != choice
+                            {
+                                next_kind = Some(choice);
+                            }
+                        }
+                    });
+            });
+            ui.end_row();
+
+            if let Some(kid) = key_id
+                && let Some(TrackKind::Discrete(disc)) = target
+                    .doc()
+                    .track(track_id)
+                    .map(dopesheet::model::TrackEntry::kind)
+                && let Some(idx) = disc.dense_index(kid)
+            {
+                let cur_payload = disc.payloads()[idx];
+                ui.label("State");
+                ui.add_enabled_ui(editable, |ui| {
+                    if dsnap.kind == DiscreteKind::Bool {
+                        let mut b = cur_payload.0 != 0;
+                        let label = if b { "True (1)" } else { "False (0)" };
+                        if ui.checkbox(&mut b, label).changed() {
+                            next_payload = Some(PayloadId(u64::from(b)));
+                        }
+                    } else if !dsnap.meta_entries.is_empty() {
+                        let cur_label = dsnap
+                            .meta_entries
+                            .iter()
+                            .find(|(k, _)| match *k {
+                                PayloadMetaKey::Track(t, p) => t == track_id && p == cur_payload,
+                                PayloadMetaKey::Global(p) => p == cur_payload,
+                            })
+                            .map_or("Custom", |(_, m)| m.label.as_str());
+                        ComboBox::from_id_salt("discrete-payload")
+                            .width(width - 12.0)
+                            .selected_text(cur_label)
+                            .show_ui(ui, |ui| {
+                                for (k, meta) in &dsnap.meta_entries {
+                                    let pid = match *k {
+                                        PayloadMetaKey::Track(_, p) | PayloadMetaKey::Global(p) => {
+                                            p
+                                        }
+                                    };
+                                    if ui
+                                        .selectable_label(cur_payload == pid, &meta.label)
+                                        .clicked()
+                                        && cur_payload != pid
+                                    {
+                                        next_payload = Some(pid);
+                                    }
+                                }
+                            });
+                    } else {
+                        let mut raw = cur_payload.0;
+                        if ui.add(DragValue::new(&mut raw)).changed() {
+                            next_payload = Some(PayloadId(raw));
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+        // Inline PayloadMeta label & color editor
+        if !dsnap.meta_entries.is_empty() {
+            ui.weak("Payload labels");
+            for (idx, (meta_key, meta)) in dsnap.meta_entries.iter().take(6).enumerate() {
+                ui.horizontal(|ui| {
+                    let col = from_rgba8(palette.discrete_color(meta.color_token));
+                    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                    ui.painter().rect_filled(rect, 3, col);
+                    if editable && resp.on_hover_text("Cycle badge color").clicked() {
+                        let next_token = (meta.color_token.wrapping_add(1)) % 8;
+                        upsert_meta = Some((
+                            *meta_key,
+                            PayloadMeta {
+                                label: meta.label.clone(),
+                                color_token: next_token,
+                            },
+                        ));
+                    }
+                    let field_id = DISCRETE_META_LABEL_BASE + idx as u64;
+                    let (_, committed) = self.scoped_text_field(
+                        ui,
+                        target.doc(),
+                        sel_key,
+                        field_id,
+                        &meta.label,
+                        (width - 20.0).max(60.0),
+                    );
+                    if editable
+                        && let Some(new_label) = committed
+                        && new_label != meta.label
+                    {
+                        upsert_meta = Some((
+                            *meta_key,
+                            PayloadMeta {
+                                label: new_label,
+                                color_token: meta.color_token,
+                            },
+                        ));
+                    }
+                });
+            }
+        }
+
+        let mut changed = false;
+        if let Some(kind) = next_kind {
+            let mut delta = EditDelta::new(
+                target.doc(),
+                vec![EditOp::SetDiscreteKind {
+                    track: track_id,
+                    kind,
+                }],
+            );
+            delta.dirty_tracks.push(track_id);
+            changed |= target
+                .apply_edit(&delta, "Set discrete track kind")?
+                .is_some();
+        }
+        if let Some(payload) = next_payload
+            && let Some(kid) = key_id
+            && let Some(TrackKind::Discrete(disc)) = target
+                .doc()
+                .track(track_id)
+                .map(dopesheet::model::TrackEntry::kind)
+            && let Some(idx) = disc.dense_index(kid)
+        {
+            let mut delta = EditDelta::new(
+                target.doc(),
+                vec![EditOp::UpdateDiscreteKey {
+                    track: track_id,
+                    id: kid,
+                    tick: disc.times()[idx],
+                    payload,
+                }],
+            );
+            delta.dirty_tracks.push(track_id);
+            changed |= target
+                .apply_edit(&delta, "Set discrete key payload")?
+                .is_some();
+        }
+        if let Some((key, meta)) = upsert_meta {
+            let mut delta =
+                EditDelta::new(target.doc(), vec![EditOp::UpsertPayloadMeta { key, meta }]);
+            delta.dirty_tracks.push(track_id);
+            changed |= target
+                .apply_edit(&delta, "Update payload metadata")?
+                .is_some();
+        }
+        Ok(changed)
+    }
+
     fn show_multi_keys(
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         snap: KeyInspectorSnapshot,
+        sel_key: SelectionKey,
         width: f32,
     ) -> Result<bool> {
         ui.strong(format!("{} keys selected", snap.count));
@@ -528,15 +1287,6 @@ impl TimelineInspector {
             && target
                 .edit_capabilities()
                 .contains(Caps::TANGENT_EDIT | Caps::HISTORY);
-        let scope = (
-            target.stamp(),
-            target.session().id(),
-            target.session().selection.revision(),
-        );
-        if self.multi_scope != Some(scope) {
-            self.multi_edit.cancel();
-            self.multi_scope = Some(scope);
-        }
         if snap.editable_count < snap.count {
             ui.weak(format!(
                 "{} of {} editable",
@@ -548,10 +1298,43 @@ impl TimelineInspector {
         let mut commit_value: Option<f64> = None;
         let mut next_interp: Option<Interpolation> = None;
         let mut next_tangent: Option<TangentMode> = None;
+        let mut next_key_type: Option<KeyframeType> = None;
 
         field_grid("multi-key-fields").show(ui, |ui| {
             ui.label("Time");
             ui.monospace(format_field_tick(timebase, mode, snap.tick));
+            ui.end_row();
+
+            ui.label("Key type");
+            let kt_text = match snap.key_type {
+                StudioFieldValue::Uniform(k) => key_type_label(k),
+                StudioFieldValue::Mixed => "Mixed",
+                StudioFieldValue::Empty => "—",
+            };
+            ui.add_enabled_ui(key_editable, |ui| {
+                ComboBox::from_id_salt("multi-key-type")
+                    .width(width - 12.0)
+                    .selected_text(kt_text)
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            KeyframeType::Keyframe,
+                            KeyframeType::Breakdown,
+                            KeyframeType::Extreme,
+                            KeyframeType::Jitter,
+                            KeyframeType::MovingHold,
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    snap.key_type == StudioFieldValue::Uniform(choice),
+                                    key_type_label(choice),
+                                )
+                                .clicked()
+                            {
+                                next_key_type = Some(choice);
+                            }
+                        }
+                    });
+            });
             ui.end_row();
 
             if snap.curve_key_count > 0 {
@@ -562,11 +1345,17 @@ impl TimelineInspector {
                     StudioFieldValue::Empty => String::new(),
                 };
                 ui.add_enabled_ui(key_editable, |ui| {
-                    let (_, committed) =
-                        self.multi_text_field(ui, MULTI_KEY_VALUE_FIELD, &display, width);
+                    let (_, committed) = self.scoped_text_field(
+                        ui,
+                        target.doc(),
+                        sel_key,
+                        MULTI_KEY_VALUE_FIELD,
+                        &display,
+                        width,
+                    );
                     if let Some(committed) = committed
-                        && let Ok(parsed) = committed.trim().parse::<f64>()
-                        && parsed.is_finite()
+                        && let Ok(parsed) =
+                            parse_curve_value(&committed, dopesheet::model::UnitTag::Unitless)
                     {
                         commit_value = Some(parsed);
                     }
@@ -638,6 +1427,13 @@ impl TimelineInspector {
         });
 
         let mut changed = false;
+        if let Some(kt) = next_key_type {
+            let keys = target.session().selection.keys.clone();
+            let delta = plan_set_key_types(target.doc(), &keys, kt)?;
+            if !delta.forward_ops.is_empty() {
+                changed |= target.apply_edit(&delta, "Set keyframe types")?.is_some();
+            }
+        }
         if commit_value.is_some() || next_interp.is_some() || next_tangent.is_some() {
             let keys = target.session().selection.keys.clone();
             if let Some(val) = commit_value {
@@ -654,6 +1450,25 @@ impl TimelineInspector {
                 changed |= target.apply_outcome(outcome, "Set keys tangent")?.is_some();
             }
         }
+
+        // Dedicated Quat / Discrete key details when selecting a single Quat or Discrete key
+        if snap.count == 1
+            && let Some((track_id, key_id)) = target.session().selection.primary_key()
+        {
+            if snap.is_quat {
+                changed |=
+                    Self::show_quat_track_section(ui, target, track_id, Some(key_id), width)?;
+            } else if snap.is_discrete {
+                changed |= self.show_discrete_track_section(
+                    ui,
+                    target,
+                    track_id,
+                    Some(key_id),
+                    sel_key,
+                    width,
+                )?;
+            }
+        }
         Ok(changed)
     }
 
@@ -662,6 +1477,7 @@ impl TimelineInspector {
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         snap: ClipInspectorSnapshot,
+        sel_key: SelectionKey,
         width: f32,
     ) -> Result<bool> {
         ui.strong(format!("{} clips selected", snap.count));
@@ -670,15 +1486,6 @@ impl TimelineInspector {
             && target
                 .edit_capabilities()
                 .contains(Caps::CLIP_EDIT | Caps::HISTORY);
-        let scope = (
-            target.stamp(),
-            target.session().id(),
-            target.session().selection.revision(),
-        );
-        if self.multi_scope != Some(scope) {
-            self.multi_edit.cancel();
-            self.multi_scope = Some(scope);
-        }
         let mode = target.session().viewport.ruler_mode;
         let timebase = target.doc().timebase();
         let mut commit_fade_in: Option<Tick> = None;
@@ -695,8 +1502,14 @@ impl TimelineInspector {
 
                 ui.label("Fade in");
                 let fi = format_field_tick(timebase, mode, snap.fade_in);
-                let (flushed_in, committed_in) =
-                    self.multi_text_field(ui, MULTI_CLIP_FADE_IN_FIELD, &fi, width);
+                let (flushed_in, committed_in) = self.scoped_text_field(
+                    ui,
+                    target.doc(),
+                    sel_key,
+                    MULTI_CLIP_FADE_IN_FIELD,
+                    &fi,
+                    width,
+                );
                 if let Some((prev_id, prev_text)) = flushed_in
                     && prev_id == MULTI_CLIP_FADE_OUT_FIELD
                     && let Ok(tick) = InspectorModel::parse_tick(timebase, mode, &prev_text)
@@ -712,8 +1525,14 @@ impl TimelineInspector {
 
                 ui.label("Fade out");
                 let fo = format_field_tick(timebase, mode, snap.fade_out);
-                let (flushed_out, committed_out) =
-                    self.multi_text_field(ui, MULTI_CLIP_FADE_OUT_FIELD, &fo, width);
+                let (flushed_out, committed_out) = self.scoped_text_field(
+                    ui,
+                    target.doc(),
+                    sel_key,
+                    MULTI_CLIP_FADE_OUT_FIELD,
+                    &fo,
+                    width,
+                );
                 if let Some((prev_id, prev_text)) = flushed_out
                     && prev_id == MULTI_CLIP_FADE_IN_FIELD
                     && let Ok(tick) = InspectorModel::parse_tick(timebase, mode, &prev_text)
@@ -744,22 +1563,24 @@ impl TimelineInspector {
         Ok(false)
     }
 
-    fn multi_text_field(
+    fn scoped_text_field(
         &mut self,
         ui: &mut Ui,
+        doc: &TimelineDoc,
+        sel_key: SelectionKey,
         field_id: u64,
         display: &str,
         width: f32,
     ) -> (Option<(u64, String)>, Option<String>) {
-        let active = self.multi_edit.active_field() == Some(field_id);
+        let active = self.scoped_edit.active_scope() == Some((sel_key, field_id));
         let mut text = if active {
-            self.multi_edit.draft().to_owned()
+            self.scoped_edit.draft().to_owned()
         } else {
             display.to_owned()
         };
         let response = ui.add(
             TextEdit::singleline(&mut text)
-                .id(ui.make_persistent_id(("multi-field", field_id)))
+                .id(ui.make_persistent_id(("scoped-field", field_id)))
                 .desired_width(width)
                 .font(TextStyle::Monospace)
                 .align(Align2::RIGHT_CENTER),
@@ -771,22 +1592,26 @@ impl TimelineInspector {
             } else {
                 display
             };
-            flushed = self.multi_edit.begin_or_flush(field_id, initial);
+            flushed = self
+                .scoped_edit
+                .begin_or_flush(doc, sel_key, field_id, initial)
+                .map(|(_, prev_field, prev_text)| (prev_field, prev_text));
             if response.changed() {
-                self.multi_edit.draft_mut().clone_from(&text);
+                self.scoped_edit.draft_mut().clone_from(&text);
             }
         } else if active && response.changed() {
-            *self.multi_edit.draft_mut() = text;
+            *self.scoped_edit.draft_mut() = text;
         }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
-        let committed = match self
-            .multi_edit
-            .step(field_id, response.has_focus(), enter, escape)
-        {
-            TextEditOutcome::Commit => Some(self.multi_edit.draft().to_owned()),
-            TextEditOutcome::Cancel | TextEditOutcome::Editing | TextEditOutcome::Idle => None,
-        };
+        let committed =
+            match self
+                .scoped_edit
+                .step(doc, sel_key, field_id, response.has_focus(), enter, escape)
+            {
+                TextEditOutcome::Commit => Some(self.scoped_edit.draft().to_owned()),
+                TextEditOutcome::Cancel | TextEditOutcome::Editing | TextEditOutcome::Idle => None,
+            };
         (flushed, committed)
     }
 
@@ -845,19 +1670,57 @@ impl TimelineInspector {
                 .apply_clip_field_edit(id, ClipFieldEdit::LoopMode(mode), None)?
                 .is_some();
         }
-        if matches!(warp, ClipTimeWarp::Curve(_))
-            && ui
-                .button("Convert to linear (1x)")
-                .on_hover_text("Replace the curve warp with 1 source tick per timeline tick")
-                .clicked()
-        {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
+        match warp {
+            ClipTimeWarp::Linear(_) => {
+                if ui
+                    .button("Enable TimeWarp curve")
+                    .on_hover_text("Create a dedicated speed-ramp TimeWarp curve for this clip")
+                    .clicked()
+                {
+                    changed |= self.commit(target)?;
+                    if target.pending_transaction().is_some() {
+                        return Ok(changed);
+                    }
+                    let delta = plan_enable_clip_time_warp_curve(
+                        target.doc(),
+                        id,
+                        TimeWarpConvertPolicy::Approximate,
+                    )?;
+                    if !delta.forward_ops.is_empty() {
+                        changed |= target
+                            .apply_edit(&delta, "Enable TimeWarp curve")?
+                            .is_some();
+                    }
+                }
             }
-            changed |= target
-                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
-                .is_some();
+            ClipTimeWarp::Curve(_) => {
+                ui.horizontal_wrapped(|ui| -> Result<()> {
+                    if ui
+                        .button("Convert to linear (1x)")
+                        .on_hover_text(
+                            "Replace the curve warp with 1 source tick per timeline tick",
+                        )
+                        .clicked()
+                    {
+                        changed |= self.commit(target)?;
+                        if target.pending_transaction().is_none() {
+                            changed |= target
+                                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
+                                .is_some();
+                        }
+                    }
+                    let overlay_on = target.session().show_clip_warp_overlay;
+                    if ui
+                        .add(Button::selectable(overlay_on, "Warp Overlay"))
+                        .on_hover_text("Show draggable TimeWarp speed-ramp points on clips")
+                        .clicked()
+                    {
+                        target.session_mut().show_clip_warp_overlay = !overlay_on;
+                    }
+                    Ok(())
+                })
+                .inner?;
+            }
         }
         Ok(changed)
     }
@@ -912,7 +1775,7 @@ impl TimelineInspector {
             let binding = Field::Fade(incoming, field);
             let response = ui
                 .push_id(("scrub", field.id()), |ui| {
-                    ui.add(egui::Label::new(field.label()).sense(egui::Sense::drag()))
+                    ui.add(egui::Label::new(field.label()).sense(Sense::drag()))
                         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
                         .on_hover_text("Drag the label to adjust the value")
                 })
@@ -1098,8 +1961,11 @@ impl TimelineInspector {
         let doc = target.doc();
         doc.validate_stamp(draft.stamp)?;
         doc.ensure_track_editable(draft.item.track())?;
+        let unit = doc
+            .track(draft.item.track())
+            .map_or(dopesheet::model::UnitTag::Unitless, |e| e.properties().unit);
         let before = draft.field.value(doc, draft.item)?;
-        let value = before.parse(&draft.text)?;
+        let value = before.parse(&draft.text, unit)?;
         if before == value {
             return Ok(false);
         }
@@ -1142,6 +2008,25 @@ impl TimelineInspector {
     }
 }
 
+fn editor_doc_mut<'a>(target: &'a mut TimelineEditor<'_>) -> &'a mut TimelineDoc {
+    match target {
+        TimelineEditor::Workspace(ws) => ws.doc_mut(),
+        TimelineEditor::Pane { host, .. } => host.doc_mut(),
+    }
+}
+
+fn quat_to_euler_deg([x, y, z, w]: [f64; 4]) -> [f64; 3] {
+    let sinr_cosp = 2.0 * (w * x + y * z);
+    let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    let roll = sinr_cosp.atan2(cosr_cosp);
+    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+    let pitch = sinp.asin();
+    let siny_cosp = 2.0 * (w * z + x * y);
+    let cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
+    let yaw = siny_cosp.atan2(cosy_cosp);
+    [roll.to_degrees(), pitch.to_degrees(), yaw.to_degrees()]
+}
+
 fn format_field_tick(
     timebase: &dopesheet::Timebase,
     mode: dopesheet::time::ruler::RulerMode,
@@ -1155,6 +2040,16 @@ fn format_field_tick(
         }
         StudioFieldValue::Mixed => "— (Mixed)".to_owned(),
         StudioFieldValue::Empty => "—".to_owned(),
+    }
+}
+
+fn key_type_label(kt: KeyframeType) -> &'static str {
+    match kt {
+        KeyframeType::Keyframe => "Keyframe",
+        KeyframeType::Breakdown => "Breakdown",
+        KeyframeType::Extreme => "Extreme",
+        KeyframeType::Jitter => "Jitter",
+        KeyframeType::MovingHold => "Moving Hold",
     }
 }
 
@@ -1174,6 +2069,24 @@ fn tangent_mode_label(mode: TangentMode) -> &'static str {
         TangentMode::Vector => "Vector",
         TangentMode::Aligned => "Aligned",
         TangentMode::Free => "Free",
+    }
+}
+
+fn quat_interp_label(interp: QuatInterp) -> &'static str {
+    match interp {
+        QuatInterp::Constant => "Constant",
+        QuatInterp::Slerp => "Slerp",
+        QuatInterp::Squad => "Squad",
+        QuatInterp::CubicHermite => "Cubic Hermite",
+    }
+}
+
+fn discrete_kind_label(kind: DiscreteKind) -> &'static str {
+    match kind {
+        DiscreteKind::Opaque => "Opaque",
+        DiscreteKind::Bool => "Bool",
+        DiscreteKind::Enum => "Enum",
+        DiscreteKind::String => "String",
     }
 }
 

@@ -335,7 +335,7 @@ fn native_clipboard_events_share_menu_clipboard_and_dedup_raw_shortcuts() {
         &mut harness,
         &mut widget,
         &mut ws,
-        text_rect(&menu, "Paste at hit").center(),
+        text_rect(&menu, "Paste Keys Here").center(),
         PointerButton::Primary,
     );
     assert_eq!(ws.doc().curve_track(dest).unwrap().values(), &[2.0]);
@@ -353,7 +353,7 @@ fn native_clipboard_events_share_menu_clipboard_and_dedup_raw_shortcuts() {
         &mut harness,
         &mut widget,
         &mut ws,
-        text_rect(&menu, "Copy key").center(),
+        text_rect(&menu, "Copy Keys").center(),
         PointerButton::Primary,
     );
     let command = Modifiers {
@@ -502,7 +502,7 @@ fn split_sash_secondary_click_does_not_reuse_canvas_menu_hit() {
     );
     assert!(widget.context_menu().hit().is_none());
     assert!(!frame.shapes.iter().any(
-        |shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Copy key")
+        |shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Copy Keys")
     ));
 }
 

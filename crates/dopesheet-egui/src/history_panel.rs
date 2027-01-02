@@ -1,10 +1,7 @@
 use dopesheet::error::{CoreError, Result};
-use dopesheet::{DopesheetWorkspace, MultiViewHost, SessionId};
+use dopesheet::studio::HistoryPanelModel;
+use dopesheet::{DopesheetWorkspace, HistoryJumpStamp, MultiViewHost, SessionId, TimelineEditor};
 use egui::{PointerButton, Response, RichText, ScrollArea, Ui};
-
-use dopesheet::HistoryJumpStamp;
-use dopesheet::TimelineEditor;
-use dopesheet::transaction::HistoryStack;
 
 #[derive(Clone, Copy, Debug)]
 struct Jump {
@@ -12,7 +9,8 @@ struct Jump {
     position: usize,
 }
 
-/// Chronological, clickable undo/redo history with a publication-stamped jump target.
+/// Chronological, clickable undo/redo history backed by [`dopesheet::studio::HistoryPanelModel`]
+/// with publication-stamped jump validation.
 #[derive(Debug, Default)]
 pub struct TimelineHistoryPanel {
     rendered: Option<HistoryJumpStamp>,
@@ -75,20 +73,28 @@ impl TimelineHistoryPanel {
             ui.weak("History is managed by the host");
             return Ok(false);
         }
-        let stamp = target
-            .history()
-            .jump_stamp()
+        let model = HistoryPanelModel::from_history(target.history(), 0);
+        let stamp = model
+            .jump_stamp
             .ok_or(CoreError::EditRejected("missing history stamp"))?;
         // Pointer and keyboard input refer to the list displayed in the previous pass.
         let rendered_stamp = self.rendered.unwrap_or(stamp);
-        let current = target.history().current_position();
 
         let mut jump = None;
         let pressed = ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
         if pressed {
             self.pressed = None;
         }
-        ui.heading("History");
+        ui.horizontal(|ui| {
+            ui.heading("History");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.monospace(format!(
+                    "{}/{}",
+                    model.current_position,
+                    model.total_entries.saturating_sub(1)
+                ));
+            });
+        });
         ui.push_id(
             ("history", stamp.doc.instance_id, target.session().id()),
             |ui| {
@@ -103,22 +109,22 @@ impl TimelineHistoryPanel {
                     .max_height(176.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for (position, label, applied) in history_items(target.history()) {
-                            let text = RichText::new(label);
-                            let text = if applied { text } else { text.weak() };
+                        for entry in &model.entries {
+                            let text = RichText::new(&entry.label);
+                            let text = if entry.is_redo { text.weak() } else { text };
                             let response = ui
-                                .push_id(position, |ui| {
-                                    ui.selectable_label(position == current, text)
+                                .push_id(entry.index, |ui| {
+                                    ui.selectable_label(entry.is_current, text)
                                 })
                                 .inner;
                             if pressed && response.enabled() && response.contains_pointer() {
                                 self.pressed = Some(Jump {
                                     stamp: rendered_stamp,
-                                    position,
+                                    position: entry.index,
                                 });
                             }
                             if response.clicked() {
-                                jump = Some(self.click(&response, rendered_stamp, position));
+                                jump = Some(self.click(&response, rendered_stamp, entry.index));
                             }
                         }
                     });
@@ -146,12 +152,4 @@ impl TimelineHistoryPanel {
         }
         Jump { stamp, position }
     }
-}
-
-pub(crate) fn history_items(history: &HistoryStack) -> impl Iterator<Item = (usize, &str, bool)> {
-    core::iter::once((0, "Start of history", true)).chain(
-        history
-            .entries_iter()
-            .map(|entry| (entry.position, entry.label, entry.applied)),
-    )
 }

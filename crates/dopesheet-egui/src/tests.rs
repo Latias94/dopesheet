@@ -34,6 +34,7 @@ mod studio_example;
 
 #[path = "tests/audit.rs"]
 mod audit;
+mod v08;
 mod wave4;
 mod wave5;
 
@@ -1280,12 +1281,13 @@ fn warmed_core_snapshot_rebuild_allocates_zero_bytes_inside_egui_frame() {
     harness.frame(vec![], Modifiers::NONE, |ctx| studio.ui(ctx).unwrap());
     harness.frame(vec![], Modifiers::NONE, |ctx| {
         studio.ui(ctx).unwrap();
-        let workspace = &mut studio.workspace;
-        assert_ne!(workspace.snapshot().m4_strips.as_slice(), []);
-        workspace.rebuild_snapshot().unwrap();
+        let pane = studio.active_pane();
+        let host = studio.sequence.active_host_mut();
+        assert_ne!(host.pane(pane).unwrap().snapshot().m4_strips.as_slice(), []);
+        host.rebuild_snapshot(pane).unwrap();
         let allocations = allocation_counter::measure(|| {
             for _ in 0..8 {
-                workspace.rebuild_snapshot().unwrap();
+                host.rebuild_snapshot(pane).unwrap();
             }
         });
         assert_eq!(allocations.bytes_total, 0);
@@ -1623,8 +1625,14 @@ fn studio_software_offscreen_screenshot() {
         output.append(harness.frame_raw(vec![], Modifiers::NONE, |ui| {
             if light.is_some() {
                 egui::CentralPanel::default().show(ui, |ui| {
+                    let pane = studio.active_pane();
                     timeline
-                        .show_with_painter(ui, &mut studio.workspace, &mut studio_example::Waveform)
+                        .show_pane_with_painter(
+                            ui,
+                            studio.sequence.active_host_mut(),
+                            pane,
+                            &mut studio_example::Waveform,
+                        )
                         .unwrap();
                 });
             } else {
@@ -1633,12 +1641,16 @@ fn studio_software_offscreen_screenshot() {
         }));
     }
     rasterizer.render(&harness.ctx, output);
-    let snapshot = studio.workspace.snapshot();
+    let pane = studio.active_pane();
+    let snapshot = studio.sequence.active_host().pane(pane).unwrap().snapshot();
     assert_ne!(snapshot.m4_strips.as_slice(), []);
     assert_ne!(snapshot.curve_segments.as_slice(), []);
     assert_ne!(snapshot.interaction.tangent_handles.as_slice(), []);
     assert_ne!(snapshot.crossfades.as_slice(), []);
-    assert_ne!(snapshot.markers.as_slice(), []);
+    assert_ne!(snapshot.ruler_markers.as_slice(), []);
+    assert_ne!(snapshot.color_ramp_strips.as_slice(), []);
+    assert_ne!(snapshot.discrete_spans.as_slice(), []);
+    assert_ne!(snapshot.quat_discontinuities.as_slice(), []);
     assert!(
         snapshot
             .clips
@@ -1930,9 +1942,36 @@ fn history_panel_iterates_undo_and_redo_without_allocating() {
     }
     ws.undo().unwrap();
     let history = ws.history();
+    let model = dopesheet::studio::HistoryPanelModel::from_history(history, 0);
+    assert_eq!(model.entries.len(), 3);
+    assert_eq!(
+        (
+            model.entries[0].index,
+            model.entries[0].label.as_str(),
+            !model.entries[0].is_redo
+        ),
+        (0, "Start of history", true)
+    );
+    assert_eq!(
+        (
+            model.entries[1].index,
+            model.entries[1].label.as_str(),
+            !model.entries[1].is_redo
+        ),
+        (1, "Toggle track flag", true)
+    );
+    assert_eq!(
+        (
+            model.entries[2].index,
+            model.entries[2].label.as_str(),
+            !model.entries[2].is_redo
+        ),
+        (2, "Toggle track flag", false)
+    );
     let allocations = allocation_counter::measure(|| {
-        let mut items = crate::history_panel::history_items(history);
-        assert_eq!(items.next(), Some((0, "Start of history", true)));
+        let mut items = history
+            .entries_iter()
+            .map(|e| (e.position, e.label, e.applied));
         assert_eq!(items.next(), Some((1, "Toggle track flag", true)));
         assert_eq!(items.next(), Some((2, "Toggle track flag", false)));
         assert_eq!(items.next(), None);

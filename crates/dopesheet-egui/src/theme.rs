@@ -1,5 +1,5 @@
 use dopesheet::curve::TangentMode;
-use dopesheet::model::ChannelRole;
+use dopesheet::model::{ChannelRole, KeyframeType};
 use dopesheet::studio::{Rgba8, TimelinePalette};
 use dopesheet::view::{HoverTarget, InteractionSnapshot, VisibleTrackKind, VisibleTrackRow};
 use egui::{Color32, Context, Stroke, Visuals};
@@ -10,6 +10,8 @@ use egui::{Color32, Context, Stroke, Visuals};
 /// `dopesheet-egui`, `dopesheet-imgui`, and `web-playground`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimelineTheme {
+    palette: TimelinePalette,
+
     // Surfaces & typography
     pub canvas: Color32,
     pub header: Color32,
@@ -64,12 +66,36 @@ pub struct TimelineTheme {
     pub axis_z: Color32,
     pub axis_w: Color32,
     pub curve_colors: [Color32; 8],
+
+    // v0.8 semantic tokens: keyframe types, infinity/ghosts, NLE razor/media walls,
+    // quaternion graph series, subsequence curtains, search highlights, discrete & marker palettes
+    pub key_breakdown: Color32,
+    pub key_extreme: Color32,
+    pub key_jitter: Color32,
+    pub key_moving_hold: Color32,
+    pub extrapolated_dash: Color32,
+    pub ghost_curve: Color32,
+    pub razor_line: Color32,
+    pub razor_blocked: Color32,
+    pub quat_x: Color32,
+    pub quat_y: Color32,
+    pub quat_z: Color32,
+    pub quat_w: Color32,
+    pub quat_velocity: Color32,
+    pub quat_seam_info: Color32,
+    pub quat_seam_warn: Color32,
+    pub subseq_curtain: Color32,
+    pub clip_media_wall: Color32,
+    pub search_highlight: Color32,
+    pub discrete_palette: [Color32; 8],
+    pub marker_palette: [Color32; 8],
 }
 
 impl TimelineTheme {
     /// Converts a toolkit-agnostic [`TimelinePalette`] into an `egui` theme.
     pub const fn from_palette(p: TimelinePalette) -> Self {
         Self {
+            palette: p,
             canvas: from_rgba8(p.canvas),
             header: from_rgba8(p.header),
             row: from_rgba8(p.row),
@@ -118,17 +144,35 @@ impl TimelineTheme {
             axis_y: from_rgba8(p.axis_y),
             axis_z: from_rgba8(p.axis_z),
             axis_w: from_rgba8(p.axis_w),
-            curve_colors: [
-                from_rgba8(p.curve_colors[0]),
-                from_rgba8(p.curve_colors[1]),
-                from_rgba8(p.curve_colors[2]),
-                from_rgba8(p.curve_colors[3]),
-                from_rgba8(p.curve_colors[4]),
-                from_rgba8(p.curve_colors[5]),
-                from_rgba8(p.curve_colors[6]),
-                from_rgba8(p.curve_colors[7]),
-            ],
+            curve_colors: map_palette8(p.curve_colors),
+
+            key_breakdown: from_rgba8(p.key_breakdown),
+            key_extreme: from_rgba8(p.key_extreme),
+            key_jitter: from_rgba8(p.key_jitter),
+            key_moving_hold: from_rgba8(p.key_moving_hold),
+            extrapolated_dash: from_rgba8(p.extrapolated_dash),
+            ghost_curve: from_rgba8(p.ghost_curve),
+            razor_line: from_rgba8(p.razor_line),
+            razor_blocked: from_rgba8(p.razor_blocked),
+            quat_x: from_rgba8(p.quat_x),
+            quat_y: from_rgba8(p.quat_y),
+            quat_z: from_rgba8(p.quat_z),
+            quat_w: from_rgba8(p.quat_w),
+            quat_velocity: from_rgba8(p.quat_velocity),
+            quat_seam_info: from_rgba8(p.quat_seam_info),
+            quat_seam_warn: from_rgba8(p.quat_seam_warn),
+            subseq_curtain: from_rgba8(p.subseq_curtain),
+            clip_media_wall: from_rgba8(p.clip_media_wall),
+            search_highlight: from_rgba8(p.search_highlight),
+            discrete_palette: map_palette8(p.discrete_palette),
+            marker_palette: map_palette8(p.marker_palette),
         }
+    }
+
+    /// Underlying toolkit-agnostic [`TimelinePalette`] SSOT.
+    #[inline]
+    pub const fn palette(&self) -> TimelinePalette {
+        self.palette
     }
 
     /// Low-glare dark DCC studio palette with warm amber playhead and cool sky selection.
@@ -167,6 +211,36 @@ impl TimelineTheme {
             ChannelRole::AxisZ | ChannelRole::ColorB => Some(self.axis_z),
             ChannelRole::AxisW | ChannelRole::ColorA => Some(self.axis_w),
         }
+    }
+
+    /// Semantic fill override for non-default [`KeyframeType`] markers.
+    #[inline]
+    pub const fn keyframe_type_color(&self, key_type: KeyframeType) -> Option<Color32> {
+        match key_type {
+            KeyframeType::Keyframe => None,
+            KeyframeType::Breakdown => Some(self.key_breakdown),
+            KeyframeType::Extreme => Some(self.key_extreme),
+            KeyframeType::Jitter => Some(self.key_jitter),
+            KeyframeType::MovingHold => Some(self.key_moving_hold),
+        }
+    }
+
+    /// Resolves a marker color token via [`TimelinePalette::marker_color`].
+    #[inline]
+    pub const fn marker_color(&self, token: u32) -> Color32 {
+        from_rgba8(self.palette.marker_color(token))
+    }
+
+    /// Resolves a discrete payload color token via [`TimelinePalette::discrete_color`].
+    #[inline]
+    pub const fn discrete_color(&self, token: u32) -> Color32 {
+        from_rgba8(self.palette.discrete_color(token))
+    }
+
+    /// Resolves a quaternion Graph Editor series color (`0..=3` = X/Y/Z/W, otherwise velocity).
+    #[inline]
+    pub const fn quat_component_color(&self, component: u8) -> Color32 {
+        from_rgba8(self.palette.quat_component_color(component))
     }
 
     /// Resolves a track's semantic accent color using [`ChannelRole`] first, then
@@ -266,7 +340,20 @@ impl Default for TimelineTheme {
     }
 }
 
-const fn from_rgba8(color: Rgba8) -> Color32 {
+const fn map_palette8(colors: [Rgba8; 8]) -> [Color32; 8] {
+    [
+        from_rgba8(colors[0]),
+        from_rgba8(colors[1]),
+        from_rgba8(colors[2]),
+        from_rgba8(colors[3]),
+        from_rgba8(colors[4]),
+        from_rgba8(colors[5]),
+        from_rgba8(colors[6]),
+        from_rgba8(colors[7]),
+    ]
+}
+
+pub(crate) const fn from_rgba8(color: Rgba8) -> Color32 {
     if color.a == 255 {
         Color32::from_rgb(color.r, color.g, color.b)
     } else {

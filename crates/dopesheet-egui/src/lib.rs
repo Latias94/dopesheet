@@ -1,5 +1,5 @@
 //! Pure-Rust (`#![forbid(unsafe_code)]`) `egui` timeline, dope sheet, and F-Curve widget suite
-//! backed by [`dopesheet`].
+//! backed by [`dopesheet`] and [`dopesheet::studio`].
 //!
 //! Keep a [`TimelineWidget`] and reusable [`TimelineWidgetOutput`] per view and call
 //! [`TimelineWidget::show_into`] each frame so [`PlaybackIntervals`] retains its capacity at `0 B`.
@@ -41,10 +41,12 @@ mod theme;
 mod widget;
 
 pub use dopesheet::PlaybackIntervals;
-pub use dopesheet::studio::TimelinePalette;
+pub use dopesheet::studio::{
+    BreadcrumbBarModel, StudioContextAction, StudioRegion, TimelinePalette,
+};
 pub use dopesheet::{ClipFieldEdit, KeyFieldEdit, MarkerFieldEdit};
 
-pub use context_menu::{ContextAction, ContextMenuState};
+pub use context_menu::{ContextAction, ContextExecutionResult, ContextMenuState};
 pub use curve_field::{CurveField, CurveFieldConfig, CurvePreset};
 pub use dopesheet::format::{
     StackLabel, format_axis_value, format_playhead_readout, format_ruler_tick, format_unit_suffix,
@@ -56,7 +58,9 @@ pub use draw::{
 pub use history_panel::TimelineHistoryPanel;
 pub use inspector::TimelineInspector;
 pub use theme::TimelineTheme;
-pub use widget::{PlaybackDrive, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput};
+pub use widget::{
+    PlaybackDrive, TimelineWidget, TimelineWidgetConfig, TimelineWidgetOutput, show_breadcrumb_bar,
+};
 
 #[cfg(test)]
 extern crate self as dopesheet_egui;

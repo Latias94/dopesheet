@@ -1,22 +1,24 @@
 use core::cmp::Ordering;
 use core::fmt::Write as _;
 
+use dopesheet::TrackId;
 use dopesheet::curve::Interpolation;
 use dopesheet::format::{
     StackLabel, format_axis_value_with_step, format_grid_label, format_ruler_tick,
     format_unit_suffix,
 };
-use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind};
-use dopesheet::model::{ClipLoopMode, FadeCurve, TimelineDoc, UnitTag};
+use dopesheet::interaction::ActiveDragFeedback;
+use dopesheet::model::{ClipLoopMode, KeyframeType, TimelineDoc, UnitTag};
 use dopesheet::nle::FadeSide;
-use dopesheet::studio::{OutlinerController, OutlinerFlag};
+use dopesheet::studio::{FeedbackTone, OutlinerController, OutlinerFlag, format_drag_feedback};
 use dopesheet::time::ruler::TickTier;
 use dopesheet::view::{
-    HoverTarget, TangentSide, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipFade,
+    CurveVisualFlags, GraphSeriesKind, HoverTarget, QuatDiscontinuityKind, SegmentEndpointFlags,
+    SegmentOriginFlags, TimelineViewSnapshot, Viewport2D, VisibleClip, VisibleClipFade,
     VisibleClipMediaSegment, VisibleCurveSegment, VisibleTrackKind, VisibleTrackRow, YAxisMode,
 };
-use dopesheet::{Tick, TrackId};
 use egui::epaint::{CubicBezierShape, Mesh, PathStroke, tessellator::Path};
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
@@ -79,7 +81,8 @@ pub fn render_snapshot_to_painter_with_clip_painter(
     render_headers(painter, canvas_rect, doc, viewport, snapshot, theme);
 }
 
-/// Paints a crisp floating HUD pill near `feedback.anchor_px` during direct manipulation.
+/// Paints a crisp floating HUD pill near `feedback.anchor_px` during direct manipulation,
+/// formatted via [`dopesheet::studio::format_drag_feedback`] (`0 B` stack formatter).
 pub fn render_drag_feedback(
     painter: &Painter,
     canvas_rect: Rect,
@@ -91,138 +94,26 @@ pub fn render_drag_feedback(
     if !canvas_rect.is_finite() || !canvas_rect.is_positive() {
         return;
     }
-    let painter = painter.with_clip_rect(canvas_rect);
-    let mut text = StackLabel::<128>::new();
-    let mut accent = theme.selection;
-
-    let format_delta_ticks = |ticks: i128, out: &mut StackLabel<128>| {
-        let sign = match ticks.cmp(&0) {
-            Ordering::Greater => "+",
-            Ordering::Less => "-",
-            Ordering::Equal => "",
-        };
-        let abs = Tick(ticks.unsigned_abs().min(i64::MAX as u128) as i64);
-        let mut tmp = StackLabel::<64>::new();
-        format_ruler_tick(doc.timebase(), viewport.ruler_mode, abs, &mut tmp);
-        let _ = write!(out, "{sign}{}", tmp.as_str());
-    };
-
-    match feedback.kind {
-        DragFeedbackKind::MoveKeys {
-            delta_ticks,
-            delta_value,
-        } => {
-            let _ = text.write_str("Δt ");
-            format_delta_ticks(delta_ticks, &mut text);
-            if let Some(dv) = delta_value {
-                let _ = write!(text, "  Δv {dv:+.3}");
-            }
-        }
-        DragFeedbackKind::Tangent { side, dt, dv } => {
-            let prefix = match side {
-                TangentSide::Incoming => "In",
-                TangentSide::Outgoing => "Out",
-            };
-            let secs = dt / (doc.timebase().ticks_per_second.max(1) as f64);
-            let _ = write!(text, "{prefix}  dt {secs:+.3}s  dv {dv:+.3}");
-        }
-        DragFeedbackKind::ScaleTime { factor, .. } => {
-            accent = theme.retime;
-            let _ = write!(text, "Scale {factor:.2}×");
-        }
-        DragFeedbackKind::ScaleValue { factor, .. } => {
-            accent = theme.retime;
-            let _ = write!(text, "Y Scale {factor:.2}×");
-        }
-        DragFeedbackKind::SkewTime { delta_ticks } => {
-            accent = theme.retime;
-            let _ = text.write_str("Skew ");
-            format_delta_ticks(delta_ticks, &mut text);
-        }
-        DragFeedbackKind::SkewValue { delta_value } => {
-            accent = theme.retime;
-            let _ = write!(text, "Skew Δv {delta_value:+.3}");
-        }
-        DragFeedbackKind::Breakdown { factor } => {
-            let pct = (factor * 100.0).round();
-            let _ = write!(text, "Breakdown {pct:.0}%");
-        }
-        DragFeedbackKind::MoveMarkers { delta_ticks } => {
-            accent = theme.marker;
-            let _ = text.write_str("Marker ");
-            format_delta_ticks(delta_ticks, &mut text);
-        }
-        DragFeedbackKind::TrimMarker {
-            delta_ticks,
-            duration,
-        } => {
-            accent = theme.marker;
-            let _ = text.write_str("Marker ");
-            format_delta_ticks(delta_ticks, &mut text);
-            let mut dur = StackLabel::<64>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(text, "  ({})", dur.as_str());
-        }
-        DragFeedbackKind::Clip {
-            delta_ticks,
-            duration,
-            feasibility,
-            clamped_min,
-            clamped_max,
-            ..
-        } => {
-            let blocked = clamped_min
-                || clamped_max
-                || (feasibility.contiguous_delta_range == (0, 0)
-                    && (feasibility.min_blocker.is_some() || feasibility.max_blocker.is_some()));
-            accent = if blocked {
-                theme.constraint_wall
-            } else {
-                theme.clip
-            };
-            let _ = text.write_str("Clip ");
-            format_delta_ticks(delta_ticks, &mut text);
-            let mut dur = StackLabel::<64>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(text, "  len {}", dur.as_str());
-            if clamped_min || clamped_max {
-                let _ = text.write_str(" · limit");
-            }
-        }
-        DragFeedbackKind::ClipFade {
-            side,
-            duration,
-            curve,
-        } => {
-            accent = theme.clip_fade;
-            let label = match side {
-                FadeSide::Incoming => "Fade In",
-                FadeSide::Outgoing => "Fade Out",
-            };
-            let curve_name = match curve {
-                FadeCurve::Linear => "Linear",
-                FadeCurve::SmoothStep => "Smooth",
-                FadeCurve::CubicBezier { .. } => "Bezier",
-                FadeCurve::Exponential { .. } => "Exp",
-            };
-            let mut dur = StackLabel::<64>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, duration, &mut dur);
-            let _ = write!(text, "{label} {} · {curve_name}", dur.as_str());
-        }
-        DragFeedbackKind::LoopRange { start, end } => {
-            accent = theme.loop_active;
-            let mut a = StackLabel::<48>::new();
-            let mut b = StackLabel::<48>::new();
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
-            format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
-            let _ = write!(text, "Loop {} – {}", a.as_str(), b.as_str());
-        }
-        _ => return,
-    }
-
-    if text.as_str().is_empty() {
+    let capsule = format_drag_feedback(doc, viewport, feedback);
+    if capsule.title.as_str().is_empty() && capsule.detail.as_str().is_empty() {
         return;
     }
+    let painter = painter.with_clip_rect(canvas_rect);
+    let accent = match capsule.tone {
+        FeedbackTone::ConstraintWall => theme.constraint_wall,
+        FeedbackTone::Warning => theme.quat_seam_warn,
+        FeedbackTone::Accent => theme.selection,
+        FeedbackTone::Neutral => theme.border,
+    };
+    let mut text = StackLabel::<196>::new();
+    if !capsule.title.as_str().is_empty() {
+        let _ = text.write_str(capsule.title.as_str());
+        if !capsule.detail.as_str().is_empty() {
+            let _ = text.write_str("  ");
+        }
+    }
+    let _ = text.write_str(capsule.detail.as_str());
+
     let galley = painter.layout_no_wrap(
         text.as_str().to_owned(),
         FontId::monospace(11.0),
@@ -232,8 +123,8 @@ pub fn render_drag_feedback(
     let pill_size = galley.size() + pad * 2.0;
     let raw_pos = canvas_rect.min
         + vec2(
-            feedback.anchor_px[0] + 14.0,
-            feedback.anchor_px[1] - pill_size.y - 10.0,
+            capsule.anchor_px[0] + 14.0,
+            capsule.anchor_px[1] - pill_size.y - 10.0,
         );
     let min_x = canvas_rect.left() + 6.0;
     let max_x = (canvas_rect.right() - pill_size.x - 6.0).max(min_x);
@@ -327,7 +218,9 @@ pub(crate) fn render_timeline(
         if let Some(axis) = axis {
             graph.axis_grid(w, axis);
         }
+        graph.ghost_curves(snapshot);
         graph.curves(snapshot);
+        graph.quat_discontinuities(snapshot, top, bottom, w);
         graph.graph_controls(snapshot);
         if let Some(axis) = axis {
             graph.axis_labels(w, axis, snapshot, panes.dopesheet.is_some());
@@ -392,6 +285,14 @@ impl Canvas<'_> {
         );
     }
 
+    fn row_dimmed(snapshot: &TimelineViewSnapshot, track_id: TrackId) -> bool {
+        snapshot
+            .visible_rows
+            .iter()
+            .find(|r| r.track_id == track_id)
+            .is_some_and(|r| r.inherited_muted || r.solo_dimmed)
+    }
+
     fn track_color(
         self,
         snapshot: &TimelineViewSnapshot,
@@ -412,10 +313,49 @@ impl Canvas<'_> {
         self.theme.curve(fallback_token)
     }
 
+    fn curve_style(
+        self,
+        snapshot: &TimelineViewSnapshot,
+        curve_index: Option<usize>,
+        track_id: TrackId,
+        fallback_token: u32,
+    ) -> (Color32, CurveVisualFlags) {
+        let Some(idx) = curve_index else {
+            return (
+                self.track_color(snapshot, track_id, fallback_token),
+                CurveVisualFlags::empty(),
+            );
+        };
+        let flags = snapshot.curve_flags(idx);
+        let series_kind = snapshot
+            .curve_ranges(idx)
+            .map_or(GraphSeriesKind::ScalarCurve, |r| r.series_kind);
+        let base = match series_kind {
+            GraphSeriesKind::ScalarCurve => self.track_color(snapshot, track_id, fallback_token),
+            GraphSeriesKind::QuatComponent(comp) => self.theme.quat_component_color(comp),
+            GraphSeriesKind::QuatAngularVelocity => self.theme.quat_velocity,
+        };
+        let color = if flags.contains(CurveVisualFlags::ISOLATION_DIMMED) {
+            alpha(base, 0.20)
+        } else if flags.contains(CurveVisualFlags::MUTED)
+            || flags.contains(CurveVisualFlags::SOLO_DIMMED)
+        {
+            alpha(base, 0.38)
+        } else {
+            base
+        };
+        (color, flags)
+    }
+
     fn ruler(self, viewport: &Viewport2D, doc: &TimelineDoc, snapshot: &TimelineViewSnapshot) {
         let (w, h) = viewport.canvas_px;
         let top = viewport.layout.ruler_height_px.min(h);
         let loop_h = viewport.layout.loop_bar_height_px().min(top);
+        let has_ruler_markers = !snapshot.ruler_markers.is_empty();
+        let section_h = viewport
+            .layout
+            .section_bar_height_px(has_ruler_markers)
+            .min((top - loop_h).max(0.0));
         self.fill([0.0, 0.0], [w, top], self.theme.header, 0);
         self.line([0.0, top], [w, top], self.theme.border, 1.0);
 
@@ -472,6 +412,83 @@ impl Canvas<'_> {
             }
         }
 
+        // Dedicated Ruler Section Ribbon for `TrackFlags::RULER_PINNED` marker tracks
+        if section_h > 0.5 {
+            let section_top = loop_h;
+            let section_bottom = loop_h + section_h;
+            self.fill(
+                [0.0, section_top],
+                [w, section_bottom],
+                alpha(self.theme.canvas, 0.28),
+                0,
+            );
+            self.line(
+                [0.0, section_bottom],
+                [w, section_bottom],
+                alpha(self.theme.border, 0.40),
+                1.0,
+            );
+            let lane_count = snapshot
+                .ruler_markers
+                .iter()
+                .map(|m| usize::from(m.lane) + 1)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let lane_h = (section_h / lane_count as f32).max(2.0);
+            let interaction = &snapshot.interaction;
+            for rm in &snapshot.ruler_markers {
+                let hovered_marker = interaction.hovered
+                    == Some(HoverTarget::Marker {
+                        track_id: rm.track_id,
+                        marker_id: rm.marker_id,
+                    });
+                let hovered_edge = match interaction.hovered {
+                    Some(HoverTarget::MarkerEdge {
+                        track_id,
+                        marker_id,
+                        is_end,
+                    }) if track_id == rm.track_id && marker_id == rm.marker_id => Some(is_end),
+                    _ => None,
+                };
+                let color = if hovered_marker || hovered_edge.is_some() {
+                    self.theme.hover_accent
+                } else {
+                    self.theme.marker_color(rm.color_token)
+                };
+                let y0 = section_top + f32::from(rm.lane) * lane_h;
+                let y1 = (y0 + lane_h).min(section_bottom);
+                let x0 = rm.x0.clamp(0.0, w);
+                let x1 = rm.x1.clamp(0.0, w);
+                if x1 > x0 + 1.0 {
+                    self.fill([x0, y0], [x1, y1], alpha(color, 0.36), 1);
+                    self.line([x0, y0 + 0.5], [x1, y0 + 0.5], color, 1.5);
+                    if let Some(label) = snapshot.text_pool.slice(rm.label_range)
+                        && !label.is_empty()
+                        && x1 - x0 >= 28.0
+                        && lane_h >= 6.0
+                    {
+                        let clip_rect = self.rect([x0 + 2.0, y0], [x1 - 2.0, y1]);
+                        self.painter.with_clip_rect(clip_rect).text(
+                            self.point([x0 + 3.0, y0.midpoint(y1)]),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(8.5),
+                            self.theme.text,
+                        );
+                    }
+                } else if (0.0..=w).contains(&rm.x0) {
+                    self.line([rm.x0, y0], [rm.x0, y1], color, 2.0);
+                }
+                if let Some(is_end) = hovered_edge {
+                    let ex = if is_end { rm.x1 } else { rm.x0 };
+                    if (-2.0..=w + 2.0).contains(&ex) {
+                        self.line([ex, y0], [ex, y1], self.theme.hover_accent, 3.0);
+                    }
+                }
+            }
+        }
+
         let mut label = StackLabel::<64>::new();
         let mut last_end = 0.0;
         let mut majors = snapshot
@@ -479,8 +496,9 @@ impl Canvas<'_> {
             .iter()
             .filter(|tick| tick.tier == TickTier::Big && tick.label_alpha > 0.2)
             .peekable();
-        let label_band_top = if loop_h > 0.5 && top >= loop_h + 12.0 {
-            loop_h + 1.0
+        let ribbon_bottom = loop_h + section_h;
+        let label_band_top = if ribbon_bottom > 0.5 && top >= ribbon_bottom + 12.0 {
+            ribbon_bottom + 1.0
         } else {
             0.0
         };
@@ -540,17 +558,127 @@ impl Canvas<'_> {
         mut clip_painter: Option<&mut dyn ClipContentPainter>,
     ) {
         let theme = self.theme;
-        // Explicit `Interpolation::Constant` hold spans under keys
+        let canvas_w = viewport.canvas_px.0;
+
+        // 1. Continuous ColorRgba linear-gradient ramp strips (under keys)
+        for strip in &snapshot.color_ramp_strips {
+            let x0 = strip.x0.clamp(0.0, canvas_w);
+            let x1 = strip.x1.clamp(0.0, canvas_w);
+            if x1 <= x0 + 0.5 || strip.stop_len == 0 {
+                continue;
+            }
+            let start = strip.stop_start as usize;
+            let end = start.saturating_add(strip.stop_len as usize);
+            let Some(stops) = snapshot.color_ramp_stops.get(start..end) else {
+                continue;
+            };
+            let band_h = (strip.height_px - 8.0).clamp(6.0, 14.0);
+            let y0 = strip.row_y_px + (strip.height_px - band_h) * 0.5;
+            let y1 = y0 + band_h;
+            let strip_rect = self.rect([x0, y0], [x1, y1]);
+            // Dark checkerboard-neutral backing for translucent alpha stops.
+            self.painter
+                .rect_filled(strip_rect, 2, alpha(theme.canvas, 0.85));
+            let span_w = (strip.x1 - strip.x0).max(1e-3);
+            let stop_x = |u: f32| (strip.x0 + span_w * u.clamp(0.0, 1.0)).clamp(x0, x1);
+            let stop_color =
+                |rgba: [u8; 4]| Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+            if stops.len() == 1 {
+                self.painter
+                    .rect_filled(strip_rect, 2, stop_color(stops[0].rgba));
+            } else {
+                let mut mesh = Mesh::default();
+                mesh.reserve_vertices(stops.len() * 2);
+                mesh.reserve_triangles((stops.len() - 1) * 2);
+                for pair in stops.windows(2) {
+                    let a = pair[0];
+                    let b = pair[1];
+                    let ax = stop_x(a.u_frac);
+                    let bx = stop_x(b.u_frac);
+                    if bx <= ax {
+                        continue;
+                    }
+                    let ca = stop_color(a.rgba);
+                    let cb = stop_color(b.rgba);
+                    let base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(self.point([ax, y0]), ca);
+                    mesh.colored_vertex(self.point([bx, y0]), cb);
+                    mesh.colored_vertex(self.point([bx, y1]), cb);
+                    mesh.colored_vertex(self.point([ax, y1]), ca);
+                    mesh.add_triangle(base, base + 1, base + 2);
+                    mesh.add_triangle(base, base + 2, base + 3);
+                }
+                if !mesh.is_empty() {
+                    self.painter.add(Shape::mesh(mesh));
+                }
+            }
+            self.outline(strip_rect, alpha(theme.border, 0.80), 2);
+            // HDR indicator tick whenever any stop exceeds 1.0
+            for stop in stops {
+                if stop.hdr {
+                    let hx = stop_x(stop.u_frac);
+                    self.painter.add(Shape::convex_polygon(
+                        vec![
+                            self.point([hx, y0 - 3.5]),
+                            self.point([hx + 3.0, y0 + 0.5]),
+                            self.point([hx - 3.0, y0 + 0.5]),
+                        ],
+                        theme.hover_accent,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+        }
+
+        // 2. Stepped Discrete / Bool / Enum / String state bands (under keys)
+        for span in &snapshot.discrete_spans {
+            let x0 = span.x0.clamp(0.0, canvas_w);
+            let x1 = span.x1.clamp(0.0, canvas_w);
+            if x1 <= x0 + 0.5 {
+                continue;
+            }
+            let pad_y = 3.0_f32.min((span.height_px - 4.0).max(0.0) * 0.5);
+            let y0 = span.row_y_px + pad_y;
+            let y1 = span.row_y_px + span.height_px - pad_y;
+            if y1 <= y0 {
+                continue;
+            }
+            let dimmed = Self::row_dimmed(snapshot, span.track_id);
+            let base = theme.discrete_color(span.color_token);
+            let fill_alpha = if dimmed { 0.14 } else { 0.28 };
+            let border_alpha = if dimmed { 0.35 } else { 0.72 };
+            let rect = self.rect([x0, y0], [x1, y1]);
+            self.painter.rect_filled(rect, 3, alpha(base, fill_alpha));
+            self.outline(rect, alpha(base, border_alpha), 3);
+            if span.x0 >= -1.0 && span.x0 <= canvas_w {
+                self.fill([x0, y0], [(x0 + 2.5).min(x1), y1], alpha(base, 0.90), 1);
+            }
+            if let Some(range) = span.label_range
+                && let Some(label) = snapshot.text_pool.slice(range)
+                && !label.is_empty()
+                && x1 - x0 >= 22.0
+            {
+                let text_clip = self.rect([x0 + 4.0, y0], [x1 - 3.0, y1]);
+                self.painter.with_clip_rect(text_clip).text(
+                    self.point([x0 + 6.0, y0.midpoint(y1)]),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.0),
+                    if dimmed { theme.muted_text } else { theme.text },
+                );
+            }
+        }
+
+        // 3. Explicit `Interpolation::Constant` hold spans under keys
         for span in &snapshot.hold_spans {
             if span.x1 <= span.x0 {
                 continue;
             }
-            let base_alpha = snapshot
-                .visible_rows
-                .iter()
-                .find(|r| r.track_id == span.track_id)
-                .filter(|r| r.inherited_muted || r.solo_dimmed)
-                .map_or(0.52, |_| 0.24);
+            let base_alpha = if Self::row_dimmed(snapshot, span.track_id) {
+                0.24
+            } else {
+                0.52
+            };
             self.fill(
                 [span.x0, span.row_y_px - 2.0],
                 [span.x1, span.row_y_px + 2.0],
@@ -564,6 +692,7 @@ impl Canvas<'_> {
                 1.0,
             );
         }
+
         for span in &snapshot.density_spans {
             let color = self.track_color(snapshot, span.track_id, span.track_id.index());
             self.fill(
@@ -573,6 +702,7 @@ impl Canvas<'_> {
                 0,
             );
         }
+
         let interaction = &snapshot.interaction;
         let mut batch = Batch::new(self);
         batch.reserve_diamonds(snapshot.dopesheet_keys.len() + snapshot.summary_keys.len());
@@ -584,8 +714,6 @@ impl Canvas<'_> {
             } else {
                 theme.muted_text
             };
-            // Collapsed group summaries are solid filled diamonds; expanded summaries are hollow
-            // unless all child keys are selected (half-filled when partially selected).
             let fill = if selection.is_some_and(|s| s.all_selected) {
                 color
             } else if key.collapsed {
@@ -612,14 +740,28 @@ impl Canvas<'_> {
         }
         let hovered = interaction.hovered.and_then(HoverTarget::key);
         for (index, key) in snapshot.dopesheet_keys.iter().enumerate() {
+            let key_type = key.key_type();
             let color = if hovered == Some((key.track_id, key.key_id)) {
                 theme.hover_accent
             } else if interaction.is_dopesheet_key_selected(index) {
                 theme.selection
+            } else if let Some(tint) = theme.keyframe_type_color(key_type) {
+                if Self::row_dimmed(snapshot, key.track_id) {
+                    alpha(tint, 0.45)
+                } else {
+                    tint
+                }
             } else {
                 self.track_color(snapshot, key.track_id, key.track_id.index())
             };
-            batch.key([key.x_px, key.row_y_px], key.interpolation, color, 4.4);
+            batch.key_typed(
+                [key.x_px, key.row_y_px],
+                key.interpolation,
+                key_type,
+                color,
+                theme.canvas,
+                4.4,
+            );
             if key.has_dual_value() {
                 batch.stroke(
                     [
@@ -632,6 +774,8 @@ impl Canvas<'_> {
             }
         }
         batch.flush();
+
+        // 4. Clips + embedded media + fades + on-clip TimeWarp speed-ramp overlay
         for (index, clip) in snapshot.clips.iter().enumerate() {
             let rect = self.rect(
                 [clip.x0, clip.row_y + 3.0],
@@ -640,11 +784,7 @@ impl Canvas<'_> {
             if !rect.is_positive() {
                 continue;
             }
-            let dimmed = snapshot
-                .visible_rows
-                .iter()
-                .find(|r| r.track_id == clip.track_id)
-                .is_some_and(|r| r.inherited_muted || r.solo_dimmed);
+            let dimmed = Self::row_dimmed(snapshot, clip.track_id);
             let selected = interaction.is_clip_selected(index);
             let body_hovered = interaction.hovered
                 == Some(HoverTarget::ClipBody {
@@ -690,6 +830,60 @@ impl Canvas<'_> {
                 clipped.vline(x, rect.y_range(), Stroke::new(4.0, theme.hover_accent));
             }
         }
+
+        // On-clip TimeWarp curve polyline & draggable knots
+        if !snapshot.clip_warp_points.is_empty() {
+            let mut idx = 0;
+            while idx < snapshot.clip_warp_points.len() {
+                let clip_id = snapshot.clip_warp_points[idx].clip_id;
+                let start = idx;
+                while idx < snapshot.clip_warp_points.len()
+                    && snapshot.clip_warp_points[idx].clip_id == clip_id
+                {
+                    idx += 1;
+                }
+                let pts = &snapshot.clip_warp_points[start..idx];
+                let Some(clip) = snapshot.clips.iter().find(|c| c.clip_id == clip_id) else {
+                    continue;
+                };
+                let inner_top = clip.row_y + 5.0;
+                let inner_bottom = clip.row_y + clip.height - 5.0;
+                let inner_h = (inner_bottom - inner_top).max(1.0);
+                let clip_rect = self.rect(
+                    [clip.x0, clip.row_y + 3.0],
+                    [clip.x1, clip.row_y + clip.height - 3.0],
+                );
+                let cp = self.painter.with_clip_rect(clip_rect);
+                if pts.len() >= 2 {
+                    let line: Vec<Pos2> = pts
+                        .iter()
+                        .map(|p| {
+                            self.point([p.x_px, inner_bottom - p.y_norm.clamp(0.0, 1.0) * inner_h])
+                        })
+                        .collect();
+                    cp.add(Shape::line(line, Stroke::new(1.5, theme.retime)));
+                }
+                for p in pts {
+                    let center =
+                        self.point([p.x_px, inner_bottom - p.y_norm.clamp(0.0, 1.0) * inner_h]);
+                    let hovered_pt = interaction.hovered.and_then(HoverTarget::clip_warp_key)
+                        == Some((p.track_id, p.clip_id, p.warp_track_id, p.key_id));
+                    let color = if hovered_pt {
+                        theme.hover_accent
+                    } else {
+                        theme.retime
+                    };
+                    cp.circle(
+                        center,
+                        if hovered_pt { 4.8 } else { 3.5 },
+                        if hovered_pt { color } else { theme.header },
+                        Stroke::new(1.4, color),
+                    );
+                }
+            }
+        }
+
+        // 5. Crossfades
         for fade in &snapshot.crossfades {
             let top = fade.row_y + 3.0;
             let bottom = fade.row_y + fade.height - 3.0;
@@ -719,6 +913,8 @@ impl Canvas<'_> {
             }
         }
         batch.flush();
+
+        // 6. Row Markers (tinted via `theme.marker_color(color_token)` + `MarkerEdge` grips)
         for (index, row) in snapshot.visible_rows.iter().enumerate() {
             let Some(ranges) = snapshot.row_ranges(index) else {
                 continue;
@@ -732,7 +928,7 @@ impl Canvas<'_> {
             let (top, bottom) = (center - half, center + half);
             let painter = self.painter.with_clip_rect(self.rect(
                 [0.0, row.row_y_px],
-                [viewport.canvas_px.0, row.row_y_px + row.height_px],
+                [canvas_w, row.row_y_px + row.height_px],
             ));
             let row_canvas = Canvas {
                 painter: &painter,
@@ -740,29 +936,44 @@ impl Canvas<'_> {
             };
             let mut flags = Batch::new(row_canvas);
             for (marker_index, marker) in ranges.markers.zip(markers) {
-                let color = if interaction.hovered
+                let hovered_body = interaction.hovered
                     == Some(HoverTarget::Marker {
                         track_id: marker.track_id,
                         marker_id: marker.marker_id,
-                    }) {
+                    });
+                let hovered_edge = match interaction.hovered {
+                    Some(HoverTarget::MarkerEdge {
+                        track_id,
+                        marker_id,
+                        is_end,
+                    }) if track_id == marker.track_id && marker_id == marker.marker_id => {
+                        Some(is_end)
+                    }
+                    _ => None,
+                };
+                let color = if hovered_body || hovered_edge.is_some() {
                     theme.hover_accent
                 } else if interaction.is_marker_selected(marker_index) {
                     theme.selection
                 } else {
-                    theme.marker
+                    theme.marker_color(marker.color_token)
                 };
                 let range = marker.x1 > marker.x0;
                 if range {
                     row_canvas.fill([marker.x0, top], [marker.x1, bottom], alpha(color, 0.16), 3);
-                    row_canvas.line([marker.x0, top], [marker.x1, top], alpha(color, 0.75), 1.0);
+                    row_canvas.line([marker.x0, top], [marker.x1, top], alpha(color, 0.78), 1.0);
                     row_canvas.line(
                         [marker.x1, top],
                         [marker.x1, bottom],
-                        alpha(color, 0.60),
+                        alpha(color, 0.65),
                         1.0,
                     );
                 }
                 row_canvas.line([marker.x0, top], [marker.x0, bottom], color, 1.0);
+                if let Some(is_end) = hovered_edge {
+                    let ex = if is_end { marker.x1 } else { marker.x0 };
+                    row_canvas.line([ex, top], [ex, bottom], theme.hover_accent, 3.0);
+                }
                 let flag = 6.0_f32.min(bottom - top);
                 if flag > 0.0 {
                     flags.polygon(
@@ -816,7 +1027,6 @@ impl Canvas<'_> {
                     let y = bottom - gain * height;
                     curve_pts.push(pos2(x, y));
                 }
-                // Shade the attenuated wedge above the fade curve.
                 let scrim = alpha(self.theme.canvas, 0.42);
                 let mut mesh = Mesh::default();
                 for pair in curve_pts.windows(2) {
@@ -955,6 +1165,47 @@ impl Canvas<'_> {
         }
     }
 
+    /// Renders translucent ghost reference curves behind live curves in the Graph Editor.
+    fn ghost_curves(self, snapshot: &TimelineViewSnapshot) {
+        if snapshot.ghost_curve_segments.is_empty() {
+            return;
+        }
+        let mut batch = Batch::new(self);
+        let ghost_color = self.theme.ghost_curve;
+        let width = 1.25;
+        for segment in &snapshot.ghost_curve_segments {
+            let color = if segment.origin().contains(SegmentOriginFlags::EXTRAPOLATED) {
+                alpha(ghost_color, 0.48)
+            } else {
+                ghost_color
+            };
+            match *segment {
+                VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
+                    batch.dashed_cubic([p0, p1, p2, p3], color, width, 5.0, 3.0);
+                }
+                VisibleCurveSegment::Line { p0, p1, .. } => {
+                    batch.dashed_stroke([p0, p1], color, width, 5.0, 3.0);
+                }
+                VisibleCurveSegment::Step { p0, p1, p2, .. } => {
+                    batch.dashed_stroke([p0, p1, p2], color, width, 5.0, 3.0);
+                }
+                VisibleCurveSegment::Polyline {
+                    point_start,
+                    point_len,
+                    ..
+                } => {
+                    if let Some(points) = snapshot
+                        .ghost_polyline_points
+                        .get(point_start..point_start.saturating_add(point_len))
+                    {
+                        batch.dashed_stroke(points.iter().copied(), color, width, 5.0, 3.0);
+                    }
+                }
+            }
+        }
+        batch.flush();
+    }
+
     pub(crate) fn curves(self, snapshot: &TimelineViewSnapshot) {
         let mut batch = Batch::new(self);
         if !snapshot.m4_spans.is_empty() {
@@ -969,7 +1220,12 @@ impl Canvas<'_> {
                 } else {
                     0.32
                 };
-                let base = self.track_color(snapshot, curve.track_id, curve.track_id.index());
+                let (base, _) = self.curve_style(
+                    snapshot,
+                    Some(index),
+                    curve.track_id,
+                    curve.track_id.index(),
+                );
                 let color = alpha(base, opacity);
                 for span in snapshot.m4_spans_for(index) {
                     // A constant run still needs one physical pixel of coverage.
@@ -979,55 +1235,245 @@ impl Canvas<'_> {
                 }
             }
         }
-        for strip in &snapshot.m4_strips {
-            if let Some(points) = snapshot
-                .m4_points
-                .get(strip.point_start..strip.point_start.saturating_add(strip.point_len))
+        for curve_index in 0..snapshot.curve_count() {
+            let Some(curve) = snapshot.curve_ranges(curve_index) else {
+                continue;
+            };
+            let (base, flags) = self.curve_style(
+                snapshot,
+                Some(curve_index),
+                curve.track_id,
+                curve.track_id.index(),
+            );
+            let width = if flags.contains(CurveVisualFlags::PINNED)
+                && !flags.contains(CurveVisualFlags::ISOLATION_DIMMED)
             {
-                let base = self.track_color(snapshot, strip.track_id, strip.color_token);
-                batch.stroke(points.iter().copied(), alpha(base, 0.82), 1.15);
+                1.65
+            } else {
+                1.15
+            };
+            for strip in snapshot.m4_strips_for(curve_index) {
+                if let Some(points) = snapshot
+                    .m4_points
+                    .get(strip.point_start..strip.point_start.saturating_add(strip.point_len))
+                {
+                    batch.stroke(points.iter().copied(), alpha(base, 0.82), width);
+                }
             }
         }
         batch.flush();
+
+        // Advance a monotonic cursor across `curve_offsets` so every segment resolves its
+        // `GraphSeriesKind` & `CurveVisualFlags` in O(1) while preserving exact snapshot order.
+        let mut curve_cursor = 0usize;
+        let curve_count = snapshot.curve_count();
         for (index, segment) in snapshot.curve_segments.iter().enumerate() {
+            while curve_cursor < curve_count
+                && snapshot
+                    .curve_ranges(curve_cursor)
+                    .is_some_and(|r| r.curve_segments.end <= index)
+            {
+                curve_cursor += 1;
+            }
+            let curve_idx = (curve_cursor < curve_count)
+                .then_some(curve_cursor)
+                .filter(|&ci| {
+                    snapshot
+                        .curve_ranges(ci)
+                        .is_some_and(|r| r.curve_segments.contains(&index))
+                });
             let selected = snapshot.interaction.is_curve_segment_selected(index);
             let track_id = segment.track_id();
             let token = segment.color_token();
-            let color = self.track_color(snapshot, track_id, token);
-            let width = if selected { 2.6 } else { 1.8 };
-            match *segment {
-                VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
-                    batch.flush();
-                    self.painter.add(CubicBezierShape::from_points_stroke(
-                        [p0, p1, p2, p3].map(|p| self.point(p)),
-                        false,
-                        Color32::TRANSPARENT,
-                        Stroke::new(width, color),
-                    ));
-                }
-                VisibleCurveSegment::Line { p0, p1, .. } => batch.stroke([p0, p1], color, width),
-                VisibleCurveSegment::Step { p0, p1, p2, .. } => {
-                    batch.stroke([p0, p1, p2], color, width);
-                }
-                VisibleCurveSegment::Polyline {
-                    point_start,
-                    point_len,
-                    ..
-                } => {
-                    if let Some(points) = snapshot
-                        .polyline_points
-                        .get(point_start..point_start.saturating_add(point_len))
-                    {
-                        batch.stroke(points.iter().copied(), color, width);
+            let (base_color, flags) = self.curve_style(snapshot, curve_idx, track_id, token);
+            let extrapolated = segment.origin().contains(SegmentOriginFlags::EXTRAPOLATED);
+            let pinned = flags.contains(CurveVisualFlags::PINNED)
+                && !flags.contains(CurveVisualFlags::ISOLATION_DIMMED);
+            let color = if extrapolated {
+                alpha(base_color, 0.48)
+            } else {
+                base_color
+            };
+            let width = if selected {
+                2.6
+            } else if pinned {
+                2.3
+            } else if flags.contains(CurveVisualFlags::ISOLATION_DIMMED) {
+                1.2
+            } else {
+                1.8
+            };
+
+            if extrapolated {
+                match *segment {
+                    VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
+                        batch.dashed_cubic([p0, p1, p2, p3], color, width, 6.0, 4.0);
                     }
+                    VisibleCurveSegment::Line { p0, p1, .. } => {
+                        batch.dashed_stroke([p0, p1], color, width, 6.0, 4.0);
+                    }
+                    VisibleCurveSegment::Step { p0, p1, p2, .. } => {
+                        batch.dashed_stroke([p0, p1, p2], color, width, 6.0, 4.0);
+                    }
+                    VisibleCurveSegment::Polyline {
+                        point_start,
+                        point_len,
+                        ..
+                    } => {
+                        if let Some(points) = snapshot
+                            .polyline_points
+                            .get(point_start..point_start.saturating_add(point_len))
+                        {
+                            batch.dashed_stroke(points.iter().copied(), color, width, 6.0, 4.0);
+                        }
+                    }
+                }
+            } else {
+                match *segment {
+                    VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => {
+                        batch.flush();
+                        let pts = [p0, p1, p2, p3].map(|p| self.point(p));
+                        if pinned {
+                            self.painter.add(CubicBezierShape::from_points_stroke(
+                                pts,
+                                false,
+                                Color32::TRANSPARENT,
+                                Stroke::new(width + 2.6, alpha(color, 0.22)),
+                            ));
+                        }
+                        self.painter.add(CubicBezierShape::from_points_stroke(
+                            pts,
+                            false,
+                            Color32::TRANSPARENT,
+                            Stroke::new(width, color),
+                        ));
+                    }
+                    VisibleCurveSegment::Line { p0, p1, .. } => {
+                        if pinned {
+                            batch.stroke([p0, p1], alpha(color, 0.22), width + 2.6);
+                        }
+                        batch.stroke([p0, p1], color, width);
+                    }
+                    VisibleCurveSegment::Step { p0, p1, p2, .. } => {
+                        if pinned {
+                            batch.stroke([p0, p1, p2], alpha(color, 0.22), width + 2.6);
+                        }
+                        batch.stroke([p0, p1, p2], color, width);
+                    }
+                    VisibleCurveSegment::Polyline {
+                        point_start,
+                        point_len,
+                        ..
+                    } => {
+                        if let Some(points) = snapshot
+                            .polyline_points
+                            .get(point_start..point_start.saturating_add(point_len))
+                        {
+                            if pinned {
+                                batch.stroke(
+                                    points.iter().copied(),
+                                    alpha(color, 0.22),
+                                    width + 2.6,
+                                );
+                            }
+                            batch.stroke(points.iter().copied(), color, width);
+                        }
+                    }
+                }
+            }
+
+            // Cycle seam ticks on extrapolated cycle boundaries
+            let eps = segment.endpoints();
+            if eps.start.contains(SegmentEndpointFlags::CYCLE_SEAM)
+                || eps.end.contains(SegmentEndpointFlags::CYCLE_SEAM)
+            {
+                let (start_pt, end_pt) = match *segment {
+                    VisibleCurveSegment::CubicBezier { p0, p3, .. } => (Some(p0), Some(p3)),
+                    VisibleCurveSegment::Line { p0, p1, .. } => (Some(p0), Some(p1)),
+                    VisibleCurveSegment::Step { p0, p2, .. } => (Some(p0), Some(p2)),
+                    VisibleCurveSegment::Polyline {
+                        point_start,
+                        point_len,
+                        ..
+                    } => {
+                        let pts = snapshot
+                            .polyline_points
+                            .get(point_start..point_start.saturating_add(point_len));
+                        (
+                            pts.and_then(|s| s.first().copied()),
+                            pts.and_then(|s| s.last().copied()),
+                        )
+                    }
+                };
+                let tick_color = alpha(base_color, 0.68);
+                if eps.start.contains(SegmentEndpointFlags::CYCLE_SEAM)
+                    && let Some(pt) = start_pt
+                {
+                    batch.stroke(
+                        [[pt[0], pt[1] - 4.5], [pt[0], pt[1] + 4.5]],
+                        tick_color,
+                        1.2,
+                    );
+                }
+                if eps.end.contains(SegmentEndpointFlags::CYCLE_SEAM)
+                    && let Some(pt) = end_pt
+                {
+                    batch.stroke(
+                        [[pt[0], pt[1] - 4.5], [pt[0], pt[1] + 4.5]],
+                        tick_color,
+                        1.2,
+                    );
                 }
             }
         }
         batch.flush();
     }
 
+    fn quat_discontinuities(
+        self,
+        snapshot: &TimelineViewSnapshot,
+        pane_top: f32,
+        pane_bottom: f32,
+        canvas_w: f32,
+    ) {
+        if snapshot.quat_discontinuities.is_empty() {
+            return;
+        }
+        let mut batch = Batch::new(self);
+        for disc in &snapshot.quat_discontinuities {
+            if !(0.0..=canvas_w).contains(&disc.x_px) {
+                continue;
+            }
+            let color = match disc.kind {
+                QuatDiscontinuityKind::DoubleCoverHermiteFlip => self.theme.quat_seam_warn,
+                QuatDiscontinuityKind::DoubleCoverAutoAligned => self.theme.quat_seam_info,
+            };
+            batch.dashed_stroke(
+                [[disc.x_px, pane_top + 18.0], [disc.x_px, pane_bottom]],
+                alpha(color, 0.45),
+                1.0,
+                4.0,
+                4.0,
+            );
+            let badge_center = self.point([disc.x_px, pane_top + 11.0]);
+            let pill = Rect::from_center_size(badge_center, vec2(22.0, 14.0));
+            self.painter
+                .rect_filled(pill, 4, alpha(self.theme.header, 0.94));
+            self.outline(pill, color, 4);
+            self.painter.text(
+                badge_center,
+                Align2::CENTER_CENTER,
+                "±q",
+                FontId::monospace(9.5),
+                color,
+            );
+        }
+        batch.flush();
+    }
+
     fn graph_controls(self, snapshot: &TimelineViewSnapshot) {
         let interaction = &snapshot.interaction;
+        let mut arm_batch = Batch::new(self);
         for handle in &interaction.tangent_handles {
             let hovered = interaction.hovered
                 == Some(HoverTarget::TangentHandle {
@@ -1042,23 +1488,44 @@ impl Canvas<'_> {
                 mode_color
             };
             let arm_width = if hovered { 1.5 } else { 1.1 };
-            self.line(
-                handle.knot_px,
-                handle.handle_px,
-                alpha(color, 0.78),
-                arm_width,
-            );
+            let weighted = handle.weighted();
+            if weighted {
+                self.line(
+                    handle.knot_px,
+                    handle.handle_px,
+                    alpha(color, 0.82),
+                    arm_width,
+                );
+            } else {
+                arm_batch.dashed_stroke(
+                    [handle.knot_px, handle.handle_px],
+                    alpha(color, 0.72),
+                    arm_width,
+                    3.0,
+                    3.0,
+                );
+            }
+            let radius = if hovered { 5.0 } else { 4.0 };
+            let fill = if weighted {
+                if hovered {
+                    alpha(color, 0.88)
+                } else {
+                    alpha(mode_color, 0.78)
+                }
+            } else if handle.selected() && !hovered {
+                alpha(mode_color, 0.20)
+            } else {
+                self.theme.canvas
+            };
             self.painter.circle(
                 self.point(handle.handle_px),
-                if hovered { 5.0 } else { 4.0 },
-                if handle.selected() && !hovered {
-                    alpha(mode_color, 0.28)
-                } else {
-                    self.theme.canvas
-                },
+                radius,
+                fill,
                 Stroke::new(if hovered { 1.5 } else { 1.2 }, color),
             );
         }
+        arm_batch.flush();
+
         let mut batch = Batch::new(self);
         batch
             .reserve_diamonds(2 * (snapshot.graph_keys.len() + interaction.dense_graph_keys.len()));
@@ -1075,14 +1542,29 @@ impl Canvas<'_> {
             .map(|(i, key)| (key, interaction.is_dense_graph_key_selected(i), true));
         for (key, selected, is_dense) in keys.chain(dense) {
             let is_hovered = hovered == Some((key.track_id, key.key_id));
+            let isolated_dim = !selected
+                && !is_hovered
+                && (0..snapshot.curve_count()).any(|ci| {
+                    snapshot
+                        .curve_ranges(ci)
+                        .is_some_and(|r| r.track_id == key.track_id)
+                        && snapshot
+                            .curve_flags(ci)
+                            .contains(CurveVisualFlags::ISOLATION_DIMMED)
+                });
             let lod_alpha = if selected || is_hovered || is_dense {
                 1.0
             } else {
-                f32::from(
+                let base_lod = f32::from(
                     snapshot
                         .curve_key_lod_alpha_for_track(key.track_id)
                         .unwrap_or(255),
-                ) / 255.0
+                ) / 255.0;
+                if isolated_dim {
+                    base_lod * 0.20
+                } else {
+                    base_lod
+                }
             };
             if lod_alpha <= 0.01 {
                 continue;
@@ -1091,6 +1573,8 @@ impl Canvas<'_> {
                 self.theme.hover_accent
             } else if selected {
                 self.theme.selection
+            } else if let Some(tint) = self.theme.keyframe_type_color(key.key_type) {
+                tint
             } else {
                 self.track_color(snapshot, key.track_id, key.track_id.index())
             };
@@ -1109,8 +1593,22 @@ impl Canvas<'_> {
             } else {
                 base_outline
             };
-            batch.key(key.position_px, key.interpolation, outline, 5.0);
-            batch.key(key.position_px, key.interpolation, color, 3.5);
+            batch.key_typed(
+                key.position_px,
+                key.interpolation,
+                key.key_type,
+                outline,
+                outline,
+                5.0,
+            );
+            batch.key_typed(
+                key.position_px,
+                key.interpolation,
+                key.key_type,
+                color,
+                outline,
+                3.5,
+            );
         }
         batch.flush();
     }
@@ -1233,6 +1731,52 @@ impl Canvas<'_> {
         let (w, h) = viewport.canvas_px;
         let theme = self.theme;
         let panes = viewport.pane_y_ranges();
+        let ruler = viewport.layout.ruler_height_px.min(h);
+
+        // SubSequence Context Curtains darkening outside the active parent clip window
+        if let Some((cx0, cx1)) = snapshot.context_range_x_px {
+            let a = cx0.clamp(0.0, w);
+            let b = cx1.clamp(0.0, w);
+            if a > 0.0 {
+                self.fill([0.0, ruler], [a, h], theme.subseq_curtain, 0);
+                self.line([a, ruler], [a, h], alpha(theme.border, 0.85), 1.0);
+            }
+            if b < w {
+                self.fill([b, ruler], [w, h], theme.subseq_curtain, 0);
+                self.line([b, ruler], [b, h], alpha(theme.border, 0.85), 1.0);
+            }
+        }
+
+        // Slip / Slide / Trim Media Handle Boundary Rails
+        if let Some((mx0, mx1)) = snapshot.clip_media_bounds_px
+            && let Some((top, bottom)) = panes.dopesheet.filter(|(t, b)| t < b)
+        {
+            let mut batch = Batch::new(self);
+            for (edge_x, dir) in [(mx0, 1.0_f32), (mx1, -1.0_f32)] {
+                if (0.0..=w).contains(&edge_x) {
+                    batch.dashed_stroke(
+                        [[edge_x, top], [edge_x, bottom]],
+                        theme.clip_media_wall,
+                        1.4,
+                        5.0,
+                        3.0,
+                    );
+                    self.line(
+                        [edge_x, top + 2.0],
+                        [edge_x + dir * 6.0, top + 2.0],
+                        theme.clip_media_wall,
+                        1.5,
+                    );
+                    self.line(
+                        [edge_x, bottom - 2.0],
+                        [edge_x + dir * 6.0, bottom - 2.0],
+                        theme.clip_media_wall,
+                        1.5,
+                    );
+                }
+            }
+            batch.flush();
+        }
 
         // Subtle vertical hover time cursor across ruler and canvas
         if let Some(hover_time) = snapshot.interaction.hover_time
@@ -1240,7 +1784,6 @@ impl Canvas<'_> {
         {
             let x = hover_time.x_px;
             self.line([x, 0.0], [x, h], alpha(theme.muted_text, 0.24), 1.0);
-            let ruler = viewport.layout.ruler_height_px.min(h);
             if ruler >= 12.0 {
                 self.line(
                     [x, (ruler - 5.0).max(0.0)],
@@ -1249,6 +1792,29 @@ impl Canvas<'_> {
                     1.25,
                 );
             }
+        }
+
+        // Razor / Blade snapped cut preview line
+        if let Some(guide) = snapshot.interaction.razor_guide
+            && (0.0..=w).contains(&guide.x_px)
+        {
+            let color = if guide.allowed {
+                theme.razor_line
+            } else {
+                theme.razor_blocked
+            };
+            let y0 = guide.y_top.clamp(0.0, h);
+            let y1 = guide.y_bottom.clamp(y0, h);
+            self.line([guide.x_px, y0], [guide.x_px, y1], color, 1.6);
+            self.painter.add(Shape::convex_polygon(
+                vec![
+                    self.point([guide.x_px - 4.0, y0]),
+                    self.point([guide.x_px + 4.0, y0]),
+                    self.point([guide.x_px, y0 + 5.0]),
+                ],
+                color,
+                Stroke::NONE,
+            ));
         }
 
         // Translucent ghost key markers during live / duplicate drags
@@ -1425,7 +1991,6 @@ impl Canvas<'_> {
 
         // Playhead line + cap (or offscreen edge chevron)
         let x = snapshot.playhead_x_px;
-        let ruler = viewport.layout.ruler_height_px.min(h);
         match snapshot.playhead_offscreen(w) {
             Ordering::Equal if (0.0..=w).contains(&x) => {
                 self.line([x, 0.0], [x, h], theme.playhead, 1.4);
@@ -1487,6 +2052,7 @@ struct Batch<'a> {
     mesh: Mesh,
     path: Path,
     points: Vec<Pos2>,
+    dash_scratch: Vec<[f32; 2]>,
     feather: f32,
 }
 
@@ -1497,15 +2063,14 @@ impl<'a> Batch<'a> {
             mesh: Mesh::default(),
             path: Path::default(),
             points: Vec::new(),
+            dash_scratch: Vec::new(),
             feather: canvas.painter.pixels_per_point().recip(),
         }
     }
 
     fn reserve_diamonds(&mut self, count: usize) {
-        // Four corners with inner and outer vertices for egui's antialiasing.
         if count > 0 {
             self.mesh.reserve_vertices(count * 8);
-            // The tessellator reserves twelve triangles before emitting ten.
             self.mesh.reserve_triangles(count * 10 + 2);
         }
     }
@@ -1529,6 +2094,83 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// Screen-space dashed stroke reusing `self.dash_scratch` & `self.points` (zero per-segment churn).
+    fn dashed_stroke(
+        &mut self,
+        points: impl IntoIterator<Item = [f32; 2]>,
+        color: Color32,
+        width: f32,
+        dash_px: f32,
+        gap_px: f32,
+    ) {
+        self.dash_scratch.clear();
+        self.dash_scratch.extend(points);
+        if self.dash_scratch.len() < 2 {
+            return;
+        }
+        let period = (dash_px + gap_px).max(1.0);
+        let mut phase = 0.0_f32;
+        let stroke = PathStroke::new(width, color);
+        for i in 0..self.dash_scratch.len() - 1 {
+            let a = self.dash_scratch[i];
+            let b = self.dash_scratch[i + 1];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len <= 1e-4 {
+                continue;
+            }
+            let inv = 1.0 / len;
+            let ux = dx * inv;
+            let uy = dy * inv;
+            let mut pos = 0.0_f32;
+            while pos < len {
+                let in_period = phase % period;
+                if in_period < dash_px {
+                    let seg = (dash_px - in_period).min(len - pos);
+                    let p0 = self.canvas.point([a[0] + ux * pos, a[1] + uy * pos]);
+                    let p1 = self
+                        .canvas
+                        .point([a[0] + ux * (pos + seg), a[1] + uy * (pos + seg)]);
+                    self.path.clear();
+                    self.path.add_open_points(&[p0, p1]);
+                    self.path.stroke_open(self.feather, &stroke, &mut self.mesh);
+                    pos += seg;
+                    phase += seg;
+                } else {
+                    let skip = (period - in_period).min(len - pos);
+                    pos += skip;
+                    phase += skip;
+                }
+            }
+        }
+    }
+
+    fn dashed_cubic(
+        &mut self,
+        [p0, p1, p2, p3]: [[f32; 2]; 4],
+        color: Color32,
+        width: f32,
+        dash_px: f32,
+        gap_px: f32,
+    ) {
+        const STEPS: usize = 16;
+        let mut pts = [[0.0_f32; 2]; STEPS + 1];
+        for (i, slot) in pts.iter_mut().enumerate() {
+            let t = i as f32 / STEPS as f32;
+            let u = 1.0 - t;
+            let b0 = u * u * u;
+            let b1 = 3.0 * u * u * t;
+            let b2 = 3.0 * u * t * t;
+            let b3 = t * t * t;
+            *slot = [
+                b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+            ];
+        }
+        self.dashed_stroke(pts, color, width, dash_px, gap_px);
+    }
+
     fn polygon(&mut self, points: &[Pos2], color: Color32) {
         self.path.clear();
         self.path.add_line_loop(points);
@@ -1550,6 +2192,51 @@ impl<'a> Batch<'a> {
             _ => self.polygon(&diamond(center, radius), color),
         }
     }
+
+    /// Renders distinct semantic glyphs for all 5 [`KeyframeType`] classifications.
+    fn key_typed(
+        &mut self,
+        point: [f32; 2],
+        interpolation: Interpolation,
+        key_type: KeyframeType,
+        color: Color32,
+        cutout: Color32,
+        radius: f32,
+    ) {
+        let center = self.canvas.point(point);
+        match key_type {
+            KeyframeType::Keyframe => self.key(point, interpolation, color, radius),
+            KeyframeType::Breakdown => {
+                self.path.clear();
+                self.path.add_circle(center, radius * 0.82);
+                self.path.fill(self.feather, color, &mut self.mesh);
+            }
+            KeyframeType::Extreme => {
+                let outer = diamond(center, radius * 1.12);
+                self.polygon(&outer, color);
+                if cutout != color {
+                    let inner = diamond(center, radius * 0.52);
+                    self.polygon(&inner, cutout);
+                }
+            }
+            KeyframeType::Jitter => {
+                let star = four_point_star(center, radius * 1.15, radius * 0.42);
+                self.polygon(&star, color);
+            }
+            KeyframeType::MovingHold => {
+                self.mesh.add_colored_rect(
+                    Rect::from_center_size(center, Vec2::splat(radius * 1.84)),
+                    color,
+                );
+                if cutout != color {
+                    self.mesh.add_colored_rect(
+                        Rect::from_center_size(center, Vec2::splat(radius * 0.72)),
+                        cutout,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn diamond(center: Pos2, radius: f32) -> [Pos2; 4] {
@@ -1558,6 +2245,20 @@ fn diamond(center: Pos2, radius: f32) -> [Pos2; 4] {
         center + vec2(radius, 0.0),
         center + vec2(0.0, radius),
         center + vec2(-radius, 0.0),
+    ]
+}
+
+fn four_point_star(center: Pos2, outer: f32, inner: f32) -> [Pos2; 8] {
+    let diag = inner * core::f32::consts::FRAC_1_SQRT_2;
+    [
+        center + vec2(0.0, -outer),
+        center + vec2(diag, -diag),
+        center + vec2(outer, 0.0),
+        center + vec2(diag, diag),
+        center + vec2(0.0, outer),
+        center + vec2(-diag, diag),
+        center + vec2(-outer, 0.0),
+        center + vec2(-diag, -diag),
     ]
 }
 
@@ -1587,6 +2288,7 @@ pub(crate) struct HeaderRowLayout {
     pub row: Rect,
     pub collapse: Option<Rect>,
     pub name: Rect,
+    pub pin: Option<Rect>,
     pub flags: Option<[Rect; 3]>,
 }
 
@@ -1603,7 +2305,18 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
             )
         })
     });
-    let right = flags.map_or(header.right() - 4.0, |flags| flags[0].left() - 4.0);
+    let pinnable = matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Marker);
+    let pin = (pinnable && header.width() >= 166.0 && row.height_px >= 14.0).then(|| {
+        let base_right = flags.map_or(header.right() - 4.0, |f| f[0].left() - 2.0);
+        Rect::from_center_size(
+            pos2(base_right - 9.0, rect.center().y),
+            vec2(16.0, row.height_px.min(20.0)),
+        )
+    });
+    let right = pin
+        .map(|p| p.left() - 3.0)
+        .or_else(|| flags.map(|f| f[0].left() - 4.0))
+        .unwrap_or(header.right() - 4.0);
     let left =
         (header.left() + 8.0 + row.depth as f32 * 12.0).min((right - 28.0).max(header.left()));
     let collapse = (row.kind == VisibleTrackKind::Group)
@@ -1616,6 +2329,7 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
             pos2(name_left.min(right), rect.top()),
             pos2(right, rect.bottom()),
         ),
+        pin,
         flags,
     }
 }
@@ -1628,10 +2342,11 @@ pub(crate) fn render_headers(
     snapshot: &TimelineViewSnapshot,
     theme: &TimelineTheme,
 ) {
-    render_headers_with_outliner(painter, canvas, doc, viewport, snapshot, theme, None);
+    render_headers_with_state(painter, canvas, doc, viewport, snapshot, theme, None, None);
 }
 
-pub(crate) fn render_headers_with_outliner(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_headers_with_state(
     painter: &Painter,
     canvas: Rect,
     doc: &TimelineDoc,
@@ -1639,6 +2354,7 @@ pub(crate) fn render_headers_with_outliner(
     snapshot: &TimelineViewSnapshot,
     theme: &TimelineTheme,
     outliner: Option<&OutlinerController>,
+    renaming_track: Option<TrackId>,
 ) {
     let header = header_rect(canvas, viewport);
     if !header.is_finite() || !header.is_positive() {
@@ -1738,57 +2454,134 @@ pub(crate) fn render_headers_with_outliner(
                 rows_painter.line_segment([*a, *b], Stroke::new(1.5_f32, theme.muted_text));
             }
         }
-        let name_painter = rows_painter.with_clip_rect(layout.name);
-        let mut unit = StackLabel::<32>::new();
-        format_unit_suffix(row.unit, &mut unit);
-        let mut name_right = layout.name.right();
-        if row.unit != UnitTag::Unitless && layout.name.width() > 52.0 {
-            let text = name_painter.text(
-                pos2(name_right - 2.0, center),
-                Align2::RIGHT_CENTER,
-                unit.as_str(),
-                FontId::proportional(10.0),
-                theme.muted_text,
-            );
-            name_right = text.left() - 5.0;
-        }
-        if row.has_modifiers && name_right - layout.name.left() > 38.0 {
-            let badge = name_painter.text(
-                pos2(name_right - 1.0, center),
-                Align2::RIGHT_CENTER,
-                "fx",
-                FontId::monospace(10.0),
-                theme.modifier,
-            );
-            name_right = badge.left() - 4.0;
-        }
-        let name_left = layout.name.left() + 2.0;
-        if name_right > name_left {
-            let name = &entry.properties().name;
-            let name = if name.is_empty() {
-                if row.kind == VisibleTrackKind::Group {
-                    "Group"
+        if renaming_track != Some(row.track_id) {
+            let name_painter = rows_painter.with_clip_rect(layout.name);
+            let mut unit = StackLabel::<32>::new();
+            format_unit_suffix(row.unit, &mut unit);
+            let mut name_right = layout.name.right();
+            if row.unit != UnitTag::Unitless && layout.name.width() > 52.0 {
+                let text = name_painter.text(
+                    pos2(name_right - 2.0, center),
+                    Align2::RIGHT_CENTER,
+                    unit.as_str(),
+                    FontId::proportional(10.0),
+                    theme.muted_text,
+                );
+                name_right = text.left() - 5.0;
+            }
+            if row.has_modifiers && name_right - layout.name.left() > 38.0 {
+                let badge = name_painter.text(
+                    pos2(name_right - 1.0, center),
+                    Align2::RIGHT_CENTER,
+                    "fx",
+                    FontId::monospace(10.0),
+                    theme.modifier,
+                );
+                name_right = badge.left() - 4.0;
+            }
+            let name_left = layout.name.left() + 2.0;
+            if name_right > name_left {
+                let raw_name = &entry.properties().name;
+                let name = if raw_name.is_empty() {
+                    if row.kind == VisibleTrackKind::Group {
+                        "Group"
+                    } else {
+                        "Track"
+                    }
                 } else {
-                    "Track"
-                }
-            } else {
-                name.as_str()
-            };
-            let clipped = rows_painter.with_clip_rect(Rect::from_min_max(
-                pos2(name_left, layout.row.top()),
-                pos2(name_right, layout.row.bottom()),
-            ));
-            clipped.text(
-                pos2(name_left, center),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(12.0),
-                if row.inherited_muted || row.solo_dimmed {
+                    raw_name.as_str()
+                };
+                let text_color = if row.inherited_muted || row.solo_dimmed {
                     theme.muted_text
                 } else {
                     theme.text
-                },
-            );
+                };
+                let clipped = rows_painter.with_clip_rect(Rect::from_min_max(
+                    pos2(name_left, layout.row.top()),
+                    pos2(name_right, layout.row.bottom()),
+                ));
+                if let Some((m_start, m_end)) = row.name_match
+                    && !raw_name.is_empty()
+                    && (m_start as usize) < (m_end as usize)
+                    && (m_end as usize) <= name.len()
+                    && name.is_char_boundary(m_start as usize)
+                    && name.is_char_boundary(m_end as usize)
+                {
+                    let (s, e) = (m_start as usize, m_end as usize);
+                    let mut job = LayoutJob::default();
+                    let base_fmt = TextFormat {
+                        font_id: FontId::proportional(12.0),
+                        color: text_color,
+                        ..Default::default()
+                    };
+                    let hi_fmt = TextFormat {
+                        font_id: FontId::proportional(12.0),
+                        color: theme.text,
+                        background: theme.search_highlight,
+                        ..Default::default()
+                    };
+                    if s > 0 {
+                        job.append(&name[..s], 0.0, base_fmt.clone());
+                    }
+                    job.append(&name[s..e], 0.0, hi_fmt);
+                    if e < name.len() {
+                        job.append(&name[e..], 0.0, base_fmt);
+                    }
+                    let galley = clipped.layout_job(job);
+                    let pos = pos2(name_left, center - galley.size().y * 0.5);
+                    clipped.galley(pos, galley, text_color);
+                } else {
+                    clipped.text(
+                        pos2(name_left, center),
+                        Align2::LEFT_CENTER,
+                        name,
+                        FontId::proportional(12.0),
+                        text_color,
+                    );
+                }
+            }
+        }
+        // Curve Pin / Marker Ruler Pin button
+        if let Some(pin_rect) = layout.pin {
+            let pinned = match row.kind {
+                VisibleTrackKind::Curve => row.curve_pinned,
+                VisibleTrackKind::Marker => row.ruler_pinned,
+                _ => false,
+            };
+            let hovered = pointer
+                .is_some_and(|p| pin_rect.contains(p) && rows_painter.clip_rect().contains(p));
+            let active_color = match row.kind {
+                VisibleTrackKind::Marker => theme.marker,
+                _ => theme.selection,
+            };
+            if pinned || hovered {
+                rows_painter.rect_filled(
+                    pin_rect.shrink(1.0),
+                    3,
+                    alpha(active_color, if pinned { 0.24 } else { 0.14 }),
+                );
+            }
+            let icon_color = if pinned {
+                active_color
+            } else if hovered {
+                theme.text
+            } else {
+                alpha(theme.muted_text, 0.55)
+            };
+            let c = pin_rect.center();
+            let pts = diamond(c, 3.6);
+            if pinned {
+                rows_painter.add(Shape::convex_polygon(
+                    pts.to_vec(),
+                    icon_color,
+                    Stroke::NONE,
+                ));
+            } else {
+                rows_painter.add(Shape::closed_line(
+                    pts.to_vec(),
+                    Stroke::new(1.1, icon_color),
+                ));
+            }
         }
         if let Some(rects) = layout.flags {
             let flags = [
@@ -1875,6 +2668,13 @@ fn warmed_batch_tessellates_diamonds_and_strokes_without_per_primitive_allocatio
                     [[x, 40.], [x + 5., 40.], [x + 5., 60.]],
                     theme.playhead,
                     1.8,
+                );
+                batch.dashed_stroke(
+                    [[x, 70.], [x + 24., 70.]],
+                    theme.extrapolated_dash,
+                    1.4,
+                    6.0,
+                    4.0,
                 );
             }
             assert!(batch.mesh.is_valid() && !batch.mesh.is_empty());
