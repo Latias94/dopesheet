@@ -3,7 +3,7 @@
 use super::{
     ApplyReceipt, CoalesceKey, CommitKind, CommitSummary, CoreError, EditCapabilities as Caps,
     EditDelta, GestureCancellation, HistoryCommand, HistoryJumpStamp, MISSING_PANE, MultiViewHost,
-    ReadView, Result, SessionId, String,
+    PaneLinkPolicy, ReadView, Result, SessionId, String,
 };
 use crate::{
     EditPlan, HistoryLimits, PreparedEdit, PreviewStamp, PublicationStamp, TimelineUndoRecord,
@@ -149,11 +149,15 @@ impl PendingTransaction {
     }
     fn validate(&self, host: &MultiViewHost) -> Result<()> {
         self.base.validate(host.doc.publication_stamp())?;
+        if let Some(stamp) = self.preview_stamp()
+            && host.doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq))
+        {
+            return Err(CoreError::EditRejected("stale preview"));
+        }
         if let Some(id) = self.origin {
             host.require_capabilities(id, self.required)?;
             if let Some(stamp) = self.preview_stamp()
-                && (host.panes[&id].session.read_view() != ReadView::Preview(stamp.lease)
-                    || host.doc.active_preview_stamp() != Some((stamp.lease, stamp.preview_seq)))
+                && host.panes[&id].session.read_view() != ReadView::Preview(stamp.lease)
             {
                 return Err(CoreError::EditRejected("stale preview"));
             }
@@ -342,6 +346,9 @@ impl MultiViewHost {
             if owns_lease || owns_frozen {
                 let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
                 self.observe_preview();
+                if cancelled.selection_changed {
+                    self.sync_known_fields(id, PaneLinkPolicy::SELECTION);
+                }
                 return Ok(cancelled);
             }
         }
@@ -386,21 +393,53 @@ impl MultiViewHost {
             ..
         } = self.pending.take().expect("staged transaction");
         let edit = match (prepared, payload) {
-            (Some(outcome), _) => match outcome.into_inner() {
-                Some(edit) => edit,
-                None => return Ok(None),
-            },
+            (Some(outcome), _) => {
+                if let Some(edit) = outcome.into_inner() {
+                    edit
+                } else {
+                    self.cleanup_no_change_pending(origin, frozen_gesture, None)?;
+                    return Ok(None);
+                }
+            }
             (None, Payload::Prepared(edit)) => *edit,
             _ => unreachable!("prepared payload"),
         };
+        let preview_lease = edit.preview_stamp().map(|stamp| stamp.lease);
         if let Some((_, Some((lease, _)))) = frozen_gesture {
             let _ = self.doc.cancel_lease(lease);
         }
         let applied = self.doc.publish_prepared(edit)?;
-        applied
-            .into_inner()
-            .map(|edit| self.publish_applied(origin, edit, kind, &label, coalesce))
-            .transpose()
+        if let Some(edit) = applied.into_inner() {
+            self.publish_applied(origin, edit, kind, &label, coalesce)
+                .map(Some)
+        } else {
+            self.cleanup_no_change_pending(origin, frozen_gesture, preview_lease)?;
+            Ok(None)
+        }
+    }
+    fn cleanup_no_change_pending(
+        &mut self,
+        origin: Option<SessionId>,
+        frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
+        preview_lease: Option<crate::LeaseId>,
+    ) -> Result<()> {
+        if let Some(id) = origin
+            && let Some(pane) = self.panes.get_mut(&id)
+            && pane.session.is_awaiting_commit()
+        {
+            let cancelled = pane.session.cancel_gesture(&mut self.doc)?;
+            if cancelled.selection_changed {
+                self.sync_known_fields(id, PaneLinkPolicy::SELECTION);
+            }
+        }
+        if let Some((_, Some((lease, _)))) = frozen_gesture {
+            let _ = self.doc.cancel_lease(lease);
+        }
+        if let Some(lease) = preview_lease {
+            let _ = self.doc.cancel_lease(lease);
+        }
+        self.observe_preview();
+        Ok(())
     }
     fn publish_applied(
         &mut self,

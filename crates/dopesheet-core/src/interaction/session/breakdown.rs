@@ -29,6 +29,7 @@ impl TimelineSession {
         let lease = doc.begin_breakdown_lease(self.id, tracks, at_tick, tangent_mode)?;
         self.hovered = None;
         self.hover_time = None;
+        self.gesture_token = super::state::token();
         self.gesture = Some(Gesture::Breakdown {
             lease,
             changed: false,
@@ -41,6 +42,9 @@ impl TimelineSession {
     /// the committed curves. Values outside the slider's endpoints overshoot the blend.
     pub fn update_breakdown_scrub(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
+        if self.is_awaiting_commit() {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
         let Some(Gesture::Breakdown {
             lease,
             changed,
@@ -173,6 +177,7 @@ impl TimelineSession {
         };
         self.hovered = None;
         self.hover_time = None;
+        self.gesture_token = super::state::token();
         self.gesture = Some(Gesture::CurveSculpt {
             lease,
             mode,
@@ -191,6 +196,9 @@ impl TimelineSession {
     /// Updates the live curve sculpt lease from its Begin values at `factor`.
     pub fn update_curve_sculpt(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
+        if self.is_awaiting_commit() {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
         if !self.capabilities.contains(super::Caps::KEY_EDIT) {
             return Err(CoreError::EditRejected("read-only session"));
         }

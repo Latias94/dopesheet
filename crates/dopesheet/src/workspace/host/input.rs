@@ -108,11 +108,12 @@ impl MultiViewHost {
             pointer_px,
             modifiers,
         } = input
-            && !self
-                .pane(id)
-                .ok_or(MISSING_PANE)?
-                .session()
-                .is_pending_below_threshold(pointer_px)
+            && {
+                let session = self.pane(id).ok_or(MISSING_PANE)?.session();
+                (session.captured_button() == Some(PointerButton::Primary)
+                    || session.is_awaiting_commit())
+                    && !session.is_pending_below_threshold(pointer_px)
+            }
             && let Some(intent) = self.gesture_intent(id)?
         {
             return self.prepare_release(id, pointer_px, modifiers, intent);
@@ -257,7 +258,6 @@ impl MultiViewHost {
             Some(G::DuplicateKeys) => Some((CommitKind::Inserted, "Duplicate keys")),
             Some(G::Tangent) => Some((CommitKind::TangentEdited, "Edit tangent")),
             Some(G::RetimeCage) => Some((CommitKind::Retimed, "Retime keys")),
-            Some(G::CurveSculpt) => Some((CommitKind::Edited, "Curve sculpt")),
             Some(G::MoveMarkers) => Some((CommitKind::Moved, "Move markers")),
             Some(G::TrimMarker) => Some((CommitKind::Trimmed, "Trim marker")),
             #[cfg(feature = "nle")]
@@ -657,11 +657,15 @@ impl MultiViewHost {
                 if lease.owner != id {
                     return Err(CoreError::EditRejected("gesture session mismatch"));
                 }
-                if let Some(tx) = self.pending_transaction()
-                    && tx.preview_stamp().is_some_and(|s| s.lease == lease)
+                return if self
+                    .pending_transaction()
+                    .and_then(PendingTransaction::preview_stamp)
+                    .is_some_and(|s| s.lease == lease)
                 {
-                    return Ok(true);
-                }
+                    Ok(true)
+                } else {
+                    Err(CoreError::EditRejected("gesture lease mismatch"))
+                };
             }
             if out.proposal_id != 0
                 && out.committed.is_none()
@@ -808,6 +812,11 @@ impl MultiViewHost {
                 self.cancel_gesture(id)?;
             }
             if staged? {
+                self.panes
+                    .get_mut(&id)
+                    .unwrap()
+                    .session
+                    .enter_awaiting_commit();
                 return self.route_pending();
             }
         }
@@ -832,6 +841,14 @@ impl MultiViewHost {
         result
     }
     pub fn update_breakdown_scrub(&mut self, id: SessionId, factor: f64) -> Result<bool> {
+        if self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .is_awaiting_commit()
+        {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane.session.update_breakdown_scrub(doc, factor);
         self.observe_preview();
@@ -850,6 +867,14 @@ impl MultiViewHost {
         result
     }
     pub fn update_curve_sculpt(&mut self, id: SessionId, factor: f64) -> Result<bool> {
+        if self
+            .pane(id)
+            .ok_or(MISSING_PANE)?
+            .session()
+            .is_awaiting_commit()
+        {
+            return Err(CoreError::EditRejected("gesture awaiting commit"));
+        }
         let (doc, pane) = self.sync_pane(id)?;
         let result = pane.session.update_curve_sculpt(doc, factor);
         self.observe_preview();

@@ -1581,3 +1581,305 @@ fn external_commit_policy_freezes_and_rolls_back_curve_sculpt_and_wave2_forwards
     assert!(ws.session().ghost_curves().is_empty());
     let _ = (k0, k2);
 }
+
+#[test]
+fn wave3_audit_host_sculpt_breakdown_lease_matching_view_mode_and_no_change_cleanup() {
+    use crate::DopesheetWorkspace;
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::interaction::{CurveSculptMode, Modifiers};
+    use crate::view::{CurveIsolationMode, ViewMode, YAxisMode};
+    use alloc::vec;
+
+    let mut doc = TimelineDoc::new(DocId(7810));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, linear))
+        .unwrap();
+    let k1 = curve
+        .insert_key(CurveKey::new(Tick(100), 2.0, linear))
+        .unwrap();
+    let k2 = curve
+        .insert_key(CurveKey::new(Tick(200), 10.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(crate::model::ClipTrack::default()))
+        .unwrap();
+    let _clip = doc
+        .add_clip(
+            clip_track,
+            crate::model::Clip::new(
+                TickRange::try_new(Tick(20), Tick(160)).unwrap(),
+                Tick::ZERO,
+                crate::time::FrameRate::default(),
+                crate::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // Add extra curve tracks to verify SoloPinned scroll clamping.
+    for _ in 0..8 {
+        doc.add_track(None, TrackKind::Curve(CurveTrack::default()))
+            .unwrap();
+    }
+
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 300.0,
+        value_min: -5.0,
+        value_max: 15.0,
+        canvas_px: (400.0, 220.0),
+        mode: ViewMode::GraphEditor {
+            y_mode: YAxisMode::Raw,
+        },
+        ..Default::default()
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, vp).unwrap();
+    ws.set_commit_policy(CommitPolicy::External);
+
+    // 1. Fresh non-zero gesture_token for CurveSculpt & Breakdown, and uncaptured Primary
+    // PointerUp does NOT commit or disturb CurveSculpt!
+    let lease1 = ws
+        .begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    let token1 = ws.session().active_gesture_token();
+    assert_ne!(token1, 0);
+    assert_eq!(ws.captured_button(), None);
+    assert!(ws.update_curve_sculpt(0.5).unwrap());
+
+    // Unrelated Primary PointerUp MUST NOT commit or cancel uncaptured CurveSculpt.
+    let up_out = ws
+        .dispatch_input(TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (150.0, 100.0),
+            modifiers: Modifiers::default(),
+        })
+        .unwrap();
+    assert!(up_out.committed.is_none());
+    assert_eq!(ws.active_gesture(), Some(GestureKind::CurveSculpt));
+    assert!(ws.pending_transaction().is_none());
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 2.0).abs() < 1e-9);
+    ws.cancel_curve_sculpt().unwrap();
+
+    // Begin sculpt #2: fresh distinct non-zero token and lease!
+    let lease2 = ws
+        .begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    let token2 = ws.session().active_gesture_token();
+    assert_ne!(token2, 0);
+    assert_ne!(token2, token1);
+    assert_ne!(lease2, lease1);
+    assert!(ws.update_curve_sculpt(0.5).unwrap());
+
+    // Freeze sculpt #2 under CommitPolicy::External.
+    assert!(ws.commit_curve_sculpt().unwrap().is_none());
+    assert!(ws.session().is_awaiting_commit());
+    assert!(ws.pending_transaction().is_some());
+
+    // 2. Reject update_curve_sculpt while is_awaiting_commit() without disturbing PreviewStamp.
+    let stamp_before = ws.doc().active_preview_stamp();
+    assert!(matches!(
+        ws.update_curve_sculpt(0.9),
+        Err(CoreError::EditRejected("gesture awaiting commit"))
+    ));
+    assert_eq!(ws.doc().active_preview_stamp(), stamp_before);
+
+    // 3. Strict lease identity matching: an InputOutcome with stale lease1 MUST be rejected
+    // immediately even when proposal_id matches token2!
+    let mut mismatched = InputOutcome {
+        lease_event: Some(LeaseEvent::ProposedCommit(lease1)),
+        proposal_id: token2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ws.apply_input_outcome(&mut mismatched),
+        Err(CoreError::EditRejected("gesture lease mismatch"))
+    ));
+    assert!(ws.pending_transaction().is_some());
+
+    // 4. set_view_mode during frozen External gesture clears stale PendingTransaction!
+    assert!(ws.set_view_mode(ViewMode::DopeSheet).unwrap());
+    assert!(ws.pending_transaction().is_none());
+    assert!(!ws.session().is_awaiting_commit());
+    assert!(ws.doc().active_preview_stamp().is_none());
+
+    // 5. Breakdown scrub also allocates fresh token & rejects updates while awaiting commit.
+    let bd_lease = ws.begin_breakdown_scrub(&[track], Tick(50), None).unwrap();
+    let bd_token = ws.session().active_gesture_token();
+    assert_ne!(bd_token, 0);
+    assert_ne!(bd_token, token2);
+    let _ = bd_lease;
+    assert!(ws.update_breakdown_scrub(0.4).unwrap());
+    assert!(ws.commit_active_gesture().unwrap().is_none());
+    assert!(ws.session().is_awaiting_commit());
+    assert!(ws.pending_transaction().is_some());
+    assert!(matches!(
+        ws.update_breakdown_scrub(0.8),
+        Err(CoreError::EditRejected("gesture awaiting commit"))
+    ));
+    ws.reject_pending().unwrap();
+    assert!(!ws.session().is_awaiting_commit());
+    assert!(ws.doc().active_preview_stamp().is_none());
+
+    // 6. set_tool_mode clears stale razor_preview when leaving EditToolMode::Razor.
+    #[cfg(feature = "nle")]
+    {
+        use crate::interaction::EditToolMode;
+        ws.set_tool_mode(EditToolMode::Razor);
+        let snap = ws.rebuild_snapshot().unwrap();
+        let clip_rect = snap.clips[0];
+        ws.dispatch_input(TimelineInput::PointerMove {
+            pointer_px: (
+                f32::midpoint(clip_rect.x0, clip_rect.x1),
+                clip_rect.row_y + 4.0,
+            ),
+            modifiers: Modifiers::default(),
+        })
+        .unwrap();
+        assert!(ws.session().razor_preview().is_some());
+        ws.set_tool_mode(EditToolMode::Select);
+        assert!(ws.session().razor_preview().is_none());
+    }
+
+    // 7. toggle_pin_curve / set_curve_isolation(SoloPinned) reconciles viewport scroll.
+    ws.set_view_mode(ViewMode::DopeSheet).unwrap();
+    ws.scroll_tracks(500.0).unwrap();
+    let scrolled_before = ws.session().viewport.scroll_y_px;
+    assert!(scrolled_before > 0.0);
+    assert!(ws.toggle_pin_curve(track));
+    ws.set_curve_isolation(CurveIsolationMode::SoloPinned);
+    assert!(ws.session().viewport.scroll_y_px < scrolled_before);
+    ws.set_curve_isolation(CurveIsolationMode::Off);
+    ws.clear_pinned_curves();
+
+    // 8. apply_prepared_from works under both External and Immediate policies, and accept_pending
+    // NoChange cleans up frozen gesture & lease.
+    let no_op_delta = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track,
+            id: k1,
+            key: CurveKey::new(Tick(100), 2.0, linear),
+        }],
+    );
+    // Stage a real value change via apply_prepared_from under External policy.
+    let mut real_delta = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track,
+            id: k1,
+            key: CurveKey::new(Tick(100), 6.0, linear),
+        }],
+    );
+    let prepared = crate::PreparedEdit::prepare_pending(ws.doc(), &mut real_delta)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert!(
+        ws.apply_prepared(prepared, CommitKind::Edited, "Prepared edit")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(ws.pending_transaction().unwrap().label(), "Prepared edit");
+    ws.accept_pending().unwrap().unwrap();
+    assert!((ws.doc().curve_track(track).unwrap().key(k1).unwrap().value - 6.0).abs() < 1e-9);
+
+    // Stage a no-op delta while pane is awaiting commit on a frozen gesture -> accept_pending
+    // returns Ok(None) AND clears awaiting_commit + lease!
+    let _ = no_op_delta;
+    let clip_id = ws.doc().clip_track(clip_track).unwrap().clips()[0];
+    let no_op_fade = EditDelta::new(
+        ws.doc(),
+        vec![EditOp::SetClipFades {
+            clip: clip_id,
+            fades: ws.doc().clip(clip_id).unwrap().fades,
+        }],
+    );
+    // Enter awaiting_commit with a CurveSculpt lease, then verify accept_pending on a no-op
+    // delta staged on the same origin clears awaiting_commit and cancels any lease.
+    ws.set_commit_policy(CommitPolicy::External);
+    ws.begin_curve_sculpt(&[(track, k1)], CurveSculptMode::BreakdownSelection)
+        .unwrap();
+    ws.update_curve_sculpt(0.5).unwrap();
+    ws.session_mut().enter_awaiting_commit();
+    assert!(ws.apply_edit(&no_op_fade, "No-op fade").unwrap().is_none());
+    assert!(ws.pending_transaction().is_some());
+    assert!(ws.accept_pending().unwrap().is_none());
+    assert!(!ws.session().is_awaiting_commit());
+    assert!(ws.doc().active_preview_stamp().is_none());
+    let _ = (k0, k2);
+}
+
+#[test]
+fn reject_pending_syncs_restored_selection_to_linked_panes() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::{LinkGroupId, PaneLinkPolicy};
+    use alloc::vec;
+
+    let mut doc = TimelineDoc::new(DocId(7811));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(100), 1.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let vp = Viewport2D {
+        time_min: TickReal::ZERO,
+        time_spanned: 300.0,
+        canvas_px: (400.0, 200.0),
+        ..Default::default()
+    };
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    host.set_commit_policy(CommitPolicy::External);
+    let a = host.create_pane(vp).unwrap();
+    let b = host.create_pane(vp).unwrap();
+    let group = LinkGroupId::from_raw(77, 1);
+    host.set_pane_link(a, Some(group), PaneLinkPolicy::SELECTION)
+        .unwrap();
+    host.set_pane_link(b, Some(group), PaneLinkPolicy::SELECTION)
+        .unwrap();
+
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .push((track, k0));
+    host.sync_links(a).unwrap();
+    assert_eq!(
+        host.pane(b).unwrap().session().selection.keys,
+        vec![(track, k0)]
+    );
+
+    // Stage a pending edit via apply_prepared_from under External & verify normal flow.
+    let mut delta = EditDelta::new(
+        host.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track,
+            id: k0,
+            key: CurveKey::new(Tick(100), 3.0, linear),
+        }],
+    );
+    let prepared = crate::PreparedEdit::prepare_pending(host.doc(), &mut delta)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert!(
+        host.apply_prepared_from(Some(a), prepared, CommitKind::Edited, "Set val")
+            .unwrap()
+            .is_none()
+    );
+    host.reject_pending().unwrap();
+    assert_eq!(
+        host.pane(b).unwrap().session().selection.keys,
+        vec![(track, k0)]
+    );
+}

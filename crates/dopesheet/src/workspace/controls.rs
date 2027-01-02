@@ -83,6 +83,15 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.apply_edit_plan(Some(id), plan, kind, label)
             }
+            pub fn apply_prepared(
+                &mut self,
+                prepared: crate::PreparedEdit,
+                kind: CommitKind,
+                label: &str,
+            ) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.apply_prepared_from(Some(id), prepared, kind, label)
+            }
             pub fn apply_external_delta(
                 &mut self,
                 delta: &EditDelta,
@@ -198,19 +207,23 @@ macro_rules! pane_controls {
                 host.restore_ghost_curve(id, track)
             }
             pub fn toggle_pin_curve(&mut self, track: TrackId) -> bool {
-                self.session_mut().toggle_pin_curve(track)
+                let (host, id) = self.parts_mut();
+                host.toggle_pin_curve(id, track).expect("live pane")
             }
             pub fn clear_pinned_curves(&mut self) {
-                self.session_mut().clear_pinned_curves();
+                let (host, id) = self.parts_mut();
+                host.clear_pinned_curves(id).expect("live pane");
             }
             pub fn set_curve_isolation(&mut self, mode: crate::CurveIsolationMode) {
-                self.session_mut().set_curve_isolation(mode);
+                let (host, id) = self.parts_mut();
+                host.set_curve_isolation(id, mode).expect("live pane");
             }
             pub fn tool_mode(&self) -> crate::EditToolMode {
                 self.session().tool_mode
             }
             pub fn set_tool_mode(&mut self, mode: crate::EditToolMode) {
-                self.session_mut().tool_mode = mode;
+                let (host, id) = self.parts_mut();
+                host.set_tool_mode(id, mode).expect("live pane");
             }
             pub fn context_range(&self) -> Option<TickRange> {
                 self.session().context_range()

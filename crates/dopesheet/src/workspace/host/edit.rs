@@ -125,6 +125,26 @@ impl MultiViewHost {
         self.route_pending()
     }
 
+    /// Submit a pre-validated [`crate::PreparedEdit`] (preserving any live `PreviewStamp`
+    /// binding) through the host's configured `CommitPolicy` and `HistoryPolicy`.
+    pub fn apply_prepared_from(
+        &mut self,
+        origin: Option<SessionId>,
+        prepared: crate::PreparedEdit,
+        kind: CommitKind,
+        label: &str,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.stage(
+            origin,
+            Payload::Prepared(alloc::boxed::Box::new(prepared)),
+            kind,
+            label,
+            EditCapabilities::empty(),
+            None,
+        )?;
+        self.route_pending()
+    }
+
     pub fn apply_outcome(
         &mut self,
         outcome: EditOutcome,

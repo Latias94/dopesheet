@@ -65,6 +65,7 @@ impl MultiViewHost {
                 return Err(error);
             }
             self.observe_preview();
+            self.clear_stale_frozen_pending(id);
         }
         self.sync_links(id)?;
         Ok(true)
@@ -92,6 +93,9 @@ impl MultiViewHost {
         session.retime_cage_enabled = enabled;
         session.sync_document(doc)?;
         self.observe_preview();
+        if cancel {
+            self.clear_stale_frozen_pending(id);
+        }
         self.sync_links(id)?;
         Ok(true)
     }
@@ -175,20 +179,18 @@ impl MultiViewHost {
     }
 
     pub fn toggle_pin_curve(&mut self, id: SessionId, track: TrackId) -> Result<bool> {
-        Ok(self
-            .panes
-            .get_mut(&id)
-            .ok_or(MISSING_PANE)?
-            .session
-            .toggle_pin_curve(track))
+        let (doc, pane) = self.sync_pane(id)?;
+        let pinned = pane.session.toggle_pin_curve(track);
+        pane.session.reconcile_viewport(doc)?;
+        self.sync_links(id)?;
+        Ok(pinned)
     }
 
     pub fn clear_pinned_curves(&mut self, id: SessionId) -> Result<()> {
-        self.panes
-            .get_mut(&id)
-            .ok_or(MISSING_PANE)?
-            .session
-            .clear_pinned_curves();
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.clear_pinned_curves();
+        pane.session.reconcile_viewport(doc)?;
+        self.sync_links(id)?;
         Ok(())
     }
 
@@ -197,11 +199,10 @@ impl MultiViewHost {
         id: SessionId,
         mode: crate::CurveIsolationMode,
     ) -> Result<()> {
-        self.panes
-            .get_mut(&id)
-            .ok_or(MISSING_PANE)?
-            .session
-            .set_curve_isolation(mode);
+        let (doc, pane) = self.sync_pane(id)?;
+        pane.session.set_curve_isolation(mode);
+        pane.session.reconcile_viewport(doc)?;
+        self.sync_links(id)?;
         Ok(())
     }
 
@@ -210,11 +211,11 @@ impl MultiViewHost {
     }
 
     pub fn set_tool_mode(&mut self, id: SessionId, mode: crate::EditToolMode) -> Result<()> {
-        self.panes
-            .get_mut(&id)
-            .ok_or(MISSING_PANE)?
-            .session
-            .tool_mode = mode;
+        let session = &mut self.panes.get_mut(&id).ok_or(MISSING_PANE)?.session;
+        session.tool_mode = mode;
+        if mode != crate::EditToolMode::Razor {
+            session.clear_razor_preview();
+        }
         Ok(())
     }
 

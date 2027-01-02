@@ -303,6 +303,15 @@ impl TimelineSession {
     pub(crate) fn runtime_token(&self) -> u64 {
         self.runtime_token
     }
+
+    /// Clears any active Razor hover guide (for example when leaving `EditToolMode::Razor`).
+    pub fn clear_razor_preview(&mut self) {
+        if self.razor_preview.take().is_some()
+            && matches!(self.cursor, CursorHint::Crosshair | CursorHint::NotAllowed)
+        {
+            self.cursor = CursorHint::Default;
+        }
+    }
 }
 
 pub(super) struct BeforeInput {
