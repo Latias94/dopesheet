@@ -256,17 +256,9 @@ function drawRows(top, bottom) {
 }
 
 function drawRuler(top) {
-  const { ruler_ticks: ticks, ruler_data: info, ruler_labels: labels, work_range: work } = buffers;
+  const { ruler_ticks: ticks, ruler_data: info, ruler_labels: labels } = buffers;
   context.fillStyle = palette.header;
   context.fillRect(0, 0, width, top);
-  if (work.length >= 2) {
-    const wx0 = Math.max(0, work.data[0]);
-    const wx1 = Math.min(width, work.data[1]);
-    if (wx1 > wx0) {
-      context.fillStyle = palette.work_range;
-      context.fillRect(wx0, 0, wx1 - wx0, top);
-    }
-  }
   context.font = `11px ${mono}`;
   context.textBaseline = "middle";
   context.lineWidth = 1;
@@ -869,8 +861,29 @@ function drawInteraction(top) {
       context.globalAlpha = 1;
     });
     for (let i = 0; i < selected.length; i += selected.stride) {
-      const j = selected.data[i] * summaries.stride;
-      drawKey(summaries.data[j], summaries.data[j + 1], 4.4, 1, palette.selection, selected.data[i + 1]);
+      const idx = selected.data[i];
+      const j = idx * summaries.stride;
+      const selBits = selected.data[i + 1];
+      const allSelected = (selBits & 1) !== 0;
+      const anySelected = (selBits & 2) !== 0;
+      if (allSelected) {
+        drawKey(summaries.data[j], summaries.data[j + 1], 4.4, 1, palette.selection, 1);
+      } else if (anySelected) {
+        // Partial selection: distinct hollow selection ring without misusing hover stroke.
+        const sx = summaries.data[j];
+        const sy = summaries.data[j + 1];
+        context.save();
+        context.strokeStyle = palette.selection;
+        context.lineWidth = 1.6;
+        context.beginPath();
+        context.moveTo(sx, sy - 4.8);
+        context.lineTo(sx + 4.8, sy);
+        context.lineTo(sx, sy + 4.8);
+        context.lineTo(sx - 4.8, sy);
+        context.closePath();
+        context.stroke();
+        context.restore();
+      }
     }
     highlightRecords(buffers.selected_dopesheet_keys, 1, (index, flags) => {
       const i = index * keys.stride;
@@ -964,7 +977,18 @@ function drawCagePane(data, offset, paneTop, paneBottom) {
 }
 
 function drawLoopRibbon() {
-  const { loop_selection: loopSel, hover_target: hover } = buffers;
+  const { loop_selection: loopSel, work_range: work, hover_target: hover } = buffers;
+  const top = studio.ruler_height_px();
+  if (work.length >= 2) {
+    const wx0 = Math.max(0, work.data[0]);
+    const wx1 = Math.min(width, work.data[1]);
+    if (wx1 > wx0) {
+      context.save();
+      context.fillStyle = palette.work_range;
+      context.fillRect(wx0, 0, wx1 - wx0, top);
+      context.restore();
+    }
+  }
   if (loopSel.length < 3) return;
   const left = loopSel.data[0];
   const right = loopSel.data[1];
@@ -1228,16 +1252,18 @@ function renderSnapshot() {
     const playhead = studio.playhead_revision();
     if (fresh || rows !== lastRowsRev) rebuildTrackColors();
     if (fresh || rows !== lastRowsRev || selection !== lastSelectionRev) updateTracks(stats.rows);
+    const dirtyMask = studio.dirty_layers_mask();
+    const overlayDirty = overlay !== lastOverlayRev || (dirtyMask & (1 << 5)) !== 0;
     const staticChanged = fresh || content !== lastStaticRev;
     const interactionChanged = staticChanged || interaction !== lastInteractionRev;
     if (staticChanged) drawStatic();
-    else if (interactionChanged || overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
+    else if (interactionChanged || overlayDirty || playhead !== lastPlayheadRev) {
       context.resetTransform();
       context.drawImage(interactionChanged ? staticCanvas : interactionCanvas, 0, 0);
       context.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
     }
     if (interactionChanged) drawInteraction(studio.ruler_height_px());
-    if (interactionChanged || overlay !== lastOverlayRev || playhead !== lastPlayheadRev) {
+    if (interactionChanged || overlayDirty || playhead !== lastPlayheadRev) {
       drawOverlays(studio.ruler_height_px());
     }
     lastInteractionRev = interaction;
@@ -1420,8 +1446,11 @@ function requestRender() {
   }
 }
 
+let consecutiveRenderErrors = 0;
+
 function scheduleFromHint(hintCode, afterMs) {
-  if (dirty || fullResyncRequired || hintCode === 1) {
+  const retryAllowed = fullResyncRequired && consecutiveRenderErrors < 2;
+  if (dirty || retryAllowed || hintCode === 1) {
     if (delayTimerId !== null) {
       clearTimeout(delayTimerId);
       delayTimerId = null;
@@ -1430,11 +1459,11 @@ function scheduleFromHint(hintCode, afterMs) {
     return;
   }
   if (hintCode === 2) {
-    lastFrame = 0;
+    // Keep lastFrame intact so the scheduled wake computes real elapsed dt for dwell timers!
     if (delayTimerId === null) {
       delayTimerId = setTimeout(() => {
         delayTimerId = null;
-        requestRender();
+        if (rafId === null) rafId = requestAnimationFrame(frame);
       }, Math.max(1, afterMs));
     }
     return;
@@ -1447,6 +1476,7 @@ function scheduleFromHint(hintCode, afterMs) {
 }
 
 function perform(action, pointerId) {
+  consecutiveRenderErrors = 0;
   try {
     mutate(action, pointerId);
     status();
@@ -1483,8 +1513,9 @@ function frame(now) {
   let afterMs = 0;
   try {
     if (dpr !== window.devicePixelRatio) resize();
-    const dt = lastFrame ? Math.min(Math.max(0, (now - lastFrame) / 1000), 0.1) : 0;
     const preHint = studio.repaint_hint_code();
+    const maxDt = preHint === 2 ? 1.0 : 0.1;
+    const dt = lastFrame ? Math.min(Math.max(0, (now - lastFrame) / 1000), maxDt) : 0;
     let frameNeedsRedraw = false;
     if (preHint !== 0 && dt > 0) {
       const outcome = mutate(() => studio.advance_frame(dt));
@@ -1500,6 +1531,7 @@ function frame(now) {
       if (pointer === null && lastPointer && dirty) sampleHover(lastPointer);
       const rendered = renderSnapshot();
       dirty = false;
+      consecutiveRenderErrors = 0;
       if (rendered.hint === 1 || hintCode === 1) {
         hintCode = 1;
         afterMs = 0;
@@ -1515,10 +1547,13 @@ function frame(now) {
     dirty = false;
     playing = false;
     hintCode = 0;
+    consecutiveRenderErrors += 1;
     status(error);
   }
-  if (hintCode === 1) {
+  if (hintCode === 1 || hintCode === 2) {
     lastFrame = now;
+  }
+  if (hintCode === 1) {
     if (!fpsStart) fpsStart = now;
     fpsFrames++;
     if (now - fpsStart >= 500) {
@@ -1657,9 +1692,12 @@ function bindCanvas() {
   }, { passive: false });
   window.addEventListener("blur", cancelPointer);
   window.addEventListener("keydown", (event) => {
-    if (event.target.matches?.("input, select, textarea, [contenteditable]")) return;
+    const activeGesture = pointer !== null;
+    if (event.code !== "Escape" || !activeGesture) {
+      if (event.target.matches?.("input, select, textarea, [contenteditable]")) return;
+      if (event.target.matches?.("button, a, [role='button'], [role='menuitem']")) return;
+    }
     if (event.repeat && !studio.key_allows_repeat(event.code)) return;
-    if (event.code === "Space" && event.target.matches?.("button")) return;
     try {
       if (mutate(() => studio.key_down(event.code, event.shiftKey, control(event), event.altKey))) {
         event.preventDefault();

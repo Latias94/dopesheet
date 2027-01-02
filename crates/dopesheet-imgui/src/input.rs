@@ -102,6 +102,23 @@ impl CanvasInput {
             self.hover_sample = None;
             if !ui.is_window_focused() {
                 self.clear_keyboard(ui, canvas_id);
+            } else if ws
+                .pending_transaction()
+                .is_some_and(|tx| tx.origin() == Some(ws.session().id()))
+                && ui.is_key_pressed_with_repeat(Key::Escape, false)
+            {
+                let io = ui.io();
+                let modifiers = Modifiers {
+                    shift: io.key_shift(),
+                    ctrl: io.key_ctrl(),
+                    alt: io.key_alt(),
+                    command: io.key_super(),
+                };
+                out.accept(&ws.dispatch_input(TimelineInput::KeyDown {
+                    key: TimelineKey::Escape,
+                    modifiers,
+                })?);
+                self.grabbed = ws.captured_button().map(mouse_binding);
             }
             return Ok(());
         }
@@ -334,7 +351,7 @@ pub(crate) fn advance_playback(
     out: &mut TimelineWidgetOutput,
 ) -> PlanResult<()> {
     let dt = f64::from(ui.io().delta_time().max(0.0));
-    if ws.playback().is_playing() {
+    if ws.playback().is_playing() && ws.playback().speed() != 0.0 {
         let elapsed = dt * ws.doc().timebase().ticks_per_second as f64;
         out.accept(&ws.handle_input(TimelineInput::TickDt(TickReal::try_from_f64(elapsed)?))?);
     }

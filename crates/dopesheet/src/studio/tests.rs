@@ -181,6 +181,25 @@ fn inspector_uniform_mixed_batch_and_ruler_mode_parsing() {
         Tick(FLICKS_PER_SECOND * 2)
     );
 
+    // Musical round-trip (format_tick -> parse_tick) including bar:beat and bar:beat.sub.
+    let mut lbl = crate::format::StackLabel::<32>::new();
+    let beat2 = tb
+        .tempo_map
+        .beat_to_tick_real(1.5)
+        .unwrap()
+        .round_tick()
+        .unwrap();
+    InspectorModel::format_tick(&tb, RulerMode::Musical, beat2, &mut lbl);
+    assert_eq!(
+        InspectorModel::parse_tick(&tb, RulerMode::Musical, lbl.as_str()).unwrap(),
+        beat2
+    );
+    assert!(InspectorModel::parse_tick(&tb, RulerMode::Seconds, "1:-30").is_err());
+    assert!(
+        InspectorModel::parse_tick(&tb, RulerMode::Smpte { drop_frame: true }, "00;01:00:02")
+            .is_err()
+    );
+
     // TextEditState blur-commit vs Escape-cancel.
     let mut text = TextEditState::new();
     text.begin(1, "1.5");
@@ -208,10 +227,10 @@ fn outliner_shift_range_atomic_flag_paint_and_three_zone_reparent() {
 
     let mut outliner = OutlinerController::new();
     // Atomic M/S/L Drag-Paint across t1, t2, t3 => one EditDelta with 3 ops.
-    outliner.begin_flag_paint(t1, OutlinerFlag::Muted, true);
-    assert!(outliner.paint_visit_track(t2));
-    assert!(!outliner.paint_visit_track(t2));
-    assert!(outliner.paint_visit_track(t3));
+    outliner.begin_flag_paint(&doc, t1, OutlinerFlag::Muted, true);
+    assert!(outliner.paint_visit_track(&doc, t2));
+    assert!(!outliner.paint_visit_track(&doc, t2));
+    assert!(outliner.paint_visit_track(&doc, t3));
     assert_eq!(
         outliner.painted_flag_override(t2, OutlinerFlag::Muted),
         Some(true)
@@ -233,7 +252,7 @@ fn outliner_shift_range_atomic_flag_paint_and_three_zone_reparent() {
         );
     }
 
-    // 3-zone reparent drop into Group.
+    // 3-zone reparent drop into Group, plus dropping existing child onto its own parent group.
     assert_eq!(
         OutlinerController::compute_drop_zone(100.0, 24.0, 112.0, VisibleTrackKind::Group),
         DropZone::InsideGroup
@@ -246,6 +265,12 @@ fn outliner_shift_range_atomic_flag_paint_and_three_zone_reparent() {
         .unwrap();
     apply_delta(&mut doc, &move_delta).unwrap();
     assert_eq!(doc.track(t3).unwrap().parent(), Some(g));
+    outliner.begin_reparent_drag(t3);
+    assert!(
+        outliner
+            .finish_reparent_drop(&doc, g, DropZone::InsideGroup)
+            .is_ok()
+    );
 
     // Shift range selection across visible rows.
     let rows = vec![g, t1, t2]

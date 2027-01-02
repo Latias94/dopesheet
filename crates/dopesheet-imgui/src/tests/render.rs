@@ -747,3 +747,156 @@ fn multi_select_inspector_and_context_menu_clip_fades_work_via_studio_models() {
     assert_eq!(ws.doc().clip(cid).unwrap().fade_in_duration(), Tick::ZERO);
     let _ = Modifiers::default();
 }
+
+#[test]
+fn low_row_height_clip_fade_handles_and_locked_flag_paint_and_external_escape_are_safe() {
+    use dopesheet::interaction::{TimelineInput, TimelineKey};
+
+    let mut doc = TimelineDoc::new(DocId(112));
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut c = clip(50, 250, 0, 1);
+    c.fades.incoming = Some(FadeEnvelope {
+        start: Tick::ZERO,
+        duration: Tick(50),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    });
+    c.fades.outgoing = Some(FadeEnvelope {
+        start: Tick(150),
+        duration: Tick(50),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    });
+    doc.add_clip(clip_track, c).unwrap();
+    let t_open = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    let t_locked = doc
+        .add_track(None, TrackKind::Curve(CurveTrack::default()))
+        .unwrap();
+    doc.set_track_properties(
+        t_locked,
+        TrackProperties {
+            name: "Locked".into(),
+            flags: TrackFlags::LOCKED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            canvas_px: (800.0, 400.0),
+            time_spanned: 1000.0,
+            ..Viewport2D::default()
+        },
+    )
+    .unwrap();
+    let vp = ws.session().viewport;
+    let mut snap = TimelineViewSnapshot::default();
+    build_view_snapshot(
+        ws.doc_mut(),
+        dopesheet::ReadView::Committed,
+        &vp,
+        &ViewOverlayInput::default(),
+        &mut snap,
+    )
+    .unwrap();
+    if let Some(vc) = snap.clips.get_mut(0) {
+        vc.height = 8.0;
+        if let Some(ref mut f) = vc.fade_in {
+            f.handle_visible = true;
+        }
+        if let Some(ref mut f) = vc.fade_out {
+            f.handle_visible = true;
+        }
+    }
+    let mut imgui = Headless::new();
+    let theme = TimelineTheme::dark_studio();
+    let _ = vertices(&mut imgui, |ui, draw| {
+        render_snapshot_to_draw_list(ui, draw, [0.0; 2], &vp, ws.doc(), &snap, &theme);
+    });
+
+    // Drag-painting Mute from t_open across t_locked must skip t_locked and report out.committed.
+    let mut widget = TimelineWidget::new();
+    let config = TimelineWidgetConfig {
+        track_header_width: 220.0,
+        ..TimelineWidgetConfig::default()
+    };
+    let mut origin = [0.0; 2];
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+        origin = outliner_origin(ui, &ws.session().viewport);
+    });
+    let row_y = |ws: &DopesheetWorkspace, tid: TrackId| {
+        let r = ws.header_rows().iter().find(|r| r.track_id == tid).unwrap();
+        origin[1] + r.row_y_px + r.height_px * 0.5
+    };
+    let mute_x = origin[0] + config.track_header_width - 65.0;
+    imgui.mouse([mute_x, row_y(&ws, t_open)]);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.button(MouseButton::Left, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.mouse([mute_x, row_y(&ws, t_locked)]);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.button(MouseButton::Left, false);
+    let mut out = crate::TimelineWidgetOutput::default();
+    imgui.frame(|ui| {
+        out = widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    assert!(
+        out.committed.is_some(),
+        "Outliner flag paint must set out.committed"
+    );
+    assert!(
+        ws.doc()
+            .track(t_open)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::MUTE)
+    );
+    assert!(
+        !ws.doc()
+            .track(t_locked)
+            .unwrap()
+            .properties()
+            .flags
+            .contains(TrackFlags::MUTE),
+        "Mute drag-paint must not mutate locked tracks"
+    );
+
+    // Under CommitPolicy::External, Escape on the initiating pane rejects the pending transaction.
+    let mut curve = CurveTrack::default();
+    let k = curve
+        .insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    let t_key = ws
+        .doc_mut()
+        .add_track(None, TrackKind::Curve(curve))
+        .unwrap();
+    ws.set_commit_policy(dopesheet::CommitPolicy::External);
+    ws.session_mut().selection.keys = vec![(t_key, k)];
+    let _ = ws
+        .dispatch_input(TimelineInput::KeyDown {
+            key: TimelineKey::Delete,
+            modifiers: Modifiers::default(),
+        })
+        .unwrap();
+    assert!(ws.pending_transaction().is_some());
+    imgui.context.io_mut().add_key_event(Key::Escape, true);
+    imgui.frame(|ui| {
+        widget.show(ui, "timeline", &mut ws, &config).unwrap();
+    });
+    imgui.context.io_mut().add_key_event(Key::Escape, false);
+    assert!(
+        ws.pending_transaction().is_none(),
+        "Escape must reject External pending transaction"
+    );
+}

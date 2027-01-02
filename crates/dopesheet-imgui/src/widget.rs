@@ -824,6 +824,7 @@ impl TimelineWidget {
             } else {
                 None
             };
+        let stamp = ws.stamp();
         let mut changed = false;
         if let Some(action) = row_action {
             match action {
@@ -847,7 +848,6 @@ impl TimelineWidget {
                 }
             }
         }
-        let stamp = ws.stamp();
         if ws.pending_transaction().is_none() {
             changed |= self.context_menu.show_popup(ui, ws)?;
         }

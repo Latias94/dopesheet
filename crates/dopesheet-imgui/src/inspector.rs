@@ -51,6 +51,7 @@ pub struct TimelineInspector {
 struct TextScope {
     stamp: DocumentStamp,
     session: SessionId,
+    selection_rev: u64,
     target_id: u64,
 }
 
@@ -89,12 +90,15 @@ impl TimelineInspector {
             stamp.history_head.0
         );
         let _identity = ui.push_id(identity.as_str());
+        let selection_rev = view.session().selection.revision();
         let caps = view.edit_capabilities();
         let cancelled = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
         if cancelled
-            || self
-                .text_scope
-                .is_some_and(|scope| scope.stamp != stamp || scope.session != session)
+            || self.text_scope.is_some_and(|scope| {
+                scope.stamp != stamp
+                    || scope.session != session
+                    || scope.selection_rev != selection_rev
+            })
         {
             self.text_edit.cancel();
             self.text_scope = None;
@@ -144,6 +148,7 @@ impl TimelineInspector {
                     ruler_mode,
                     stamp,
                     session,
+                    selection_rev,
                 );
             }
             SelectionInspection::Clips(snap) if snap.count > 1 => {
@@ -156,6 +161,7 @@ impl TimelineInspector {
                     ruler_mode,
                     stamp,
                     session,
+                    selection_rev,
                 );
             }
             SelectionInspection::Markers(snap) if snap.count > 1 => {
@@ -198,6 +204,7 @@ impl TimelineInspector {
                             ruler_mode,
                             stamp,
                             session,
+                            selection_rev,
                         )
                         .or(batch_edit);
                 } else {
@@ -225,6 +232,7 @@ impl TimelineInspector {
                             ruler_mode,
                             stamp,
                             session,
+                            selection_rev,
                         )
                         .or(batch_edit);
                 } else {
@@ -260,6 +268,7 @@ impl TimelineInspector {
                         let scope = TextScope {
                             stamp,
                             session,
+                            selection_rev,
                             target_id: label_id,
                         };
                         let active_here = self.text_edit.active_field() == Some(label_id)
@@ -366,6 +375,7 @@ impl TimelineInspector {
         ruler_mode: dopesheet::time::ruler::RulerMode,
         stamp: DocumentStamp,
         session: SessionId,
+        selection_rev: u64,
     ) -> Option<(EditOutcome, &'static str)> {
         let _scope = ui.push_id("multi_keys");
         ui.text(format!("Curve Keys ({} selected)", snap.count));
@@ -379,13 +389,14 @@ impl TimelineInspector {
             let scope = TextScope {
                 stamp,
                 session,
+                selection_rev,
                 target_id: val_id,
             };
             let initial = match snap.value {
                 FieldValue::Uniform(v) => format!("{v:.6}"),
                 FieldValue::Mixed | FieldValue::Empty => String::new(),
             };
-            if let Some(entered) = self.step_text_field(
+            let (_, committed) = self.step_text_field(
                 ui,
                 "Value",
                 val_id,
@@ -393,7 +404,10 @@ impl TimelineInspector {
                 &initial,
                 if snap.value.is_mixed() { "Mixed" } else { "" },
                 can_key,
-            ) && let Ok(parsed) = entered.trim().parse::<f64>()
+            );
+            if let Some(entered) = committed
+                && let Ok(parsed) = entered.trim().parse::<f64>()
+                && parsed.is_finite()
                 && let Ok(outcome) = InspectorModel::plan_set_curve_key_value(doc, keys, parsed)
             {
                 planned = Some((outcome, "Set key values"));
@@ -456,6 +470,7 @@ impl TimelineInspector {
         ruler_mode: dopesheet::time::ruler::RulerMode,
         stamp: DocumentStamp,
         session: SessionId,
+        selection_rev: u64,
     ) -> Option<(EditOutcome, &'static str)> {
         let _scope = ui.push_id("multi_clips");
         ui.text(format!("Clips ({} selected)", snap.count));
@@ -464,15 +479,18 @@ impl TimelineInspector {
 
         let can_edit = snap.editable_count > 0 && caps.contains(Caps::CLIP_EDIT | Caps::HISTORY);
         let _dis = ui.begin_disabled_with_cond(!can_edit);
-        let mut planned = None;
-        for (label, field, is_in) in [
-            ("Fade in", snap.fade_in, true),
-            ("Fade out", snap.fade_out, false),
+        let fade_in_id = u64::from(ui.get_id("Fade in").raw());
+        let fade_out_id = u64::from(ui.get_id("Fade out").raw());
+        let mut commit_fade_in: Option<Tick> = None;
+        let mut commit_fade_out: Option<Tick> = None;
+        for (label, fid, field, is_in) in [
+            ("Fade in", fade_in_id, snap.fade_in, true),
+            ("Fade out", fade_out_id, snap.fade_out, false),
         ] {
-            let fid = u64::from(ui.get_id(label).raw());
             let scope = TextScope {
                 stamp,
                 session,
+                selection_rev,
                 target_id: fid,
             };
             let mut buf = StackLabel::<64>::new();
@@ -483,7 +501,7 @@ impl TimelineInspector {
                 }
                 FieldValue::Mixed | FieldValue::Empty => "",
             };
-            if let Some(entered) = self.step_text_field(
+            let (flushed, committed) = self.step_text_field(
                 ui,
                 label,
                 fid,
@@ -491,22 +509,39 @@ impl TimelineInspector {
                 initial,
                 if field.is_mixed() { "Mixed" } else { "" },
                 can_edit,
-            ) && let Ok(parsed) =
-                InspectorModel::parse_tick(doc.timebase(), ruler_mode, &entered)
+            );
+            if let Some((prev_id, prev_text)) = flushed
+                && let Ok(parsed) =
+                    InspectorModel::parse_tick(doc.timebase(), ruler_mode, &prev_text)
             {
-                let (fi, fo) = if is_in {
-                    (Some(parsed), None)
+                if prev_id == fade_in_id {
+                    commit_fade_in = Some(parsed);
+                } else if prev_id == fade_out_id {
+                    commit_fade_out = Some(parsed);
+                }
+            }
+            if let Some(entered) = committed
+                && let Ok(parsed) = InspectorModel::parse_tick(doc.timebase(), ruler_mode, &entered)
+            {
+                if is_in {
+                    commit_fade_in = Some(parsed);
                 } else {
-                    (None, Some(parsed))
-                };
-                if let Ok(outcome) =
-                    InspectorModel::plan_set_clips_fade_durations(doc, clips, fi, fo)
-                {
-                    planned = Some((outcome, "Set clip fades"));
+                    commit_fade_out = Some(parsed);
                 }
             }
         }
-        planned
+        if commit_fade_in.is_some() || commit_fade_out.is_some() {
+            InspectorModel::plan_set_clips_fade_durations(
+                doc,
+                clips,
+                commit_fade_in,
+                commit_fade_out,
+            )
+            .ok()
+            .map(|outcome| (outcome, "Set clip fades"))
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -519,7 +554,7 @@ impl TimelineInspector {
         initial: &str,
         hint: &str,
         editable: bool,
-    ) -> Option<String> {
+    ) -> (Option<(u64, String)>, Option<String>) {
         let active_here =
             self.text_edit.active_field() == Some(field_id) && self.text_scope == Some(scope);
         let mut text = if active_here {
@@ -536,12 +571,14 @@ impl TimelineInspector {
         let activated = ui.is_item_activated();
         let deactivated_after_edit = ui.is_item_deactivated_after_edit();
         if !editable {
-            return None;
+            return (None, None);
         }
+        let mut flushed = None;
         if !active_here && (activated || (has_focus && text != initial)) {
-            self.text_edit.begin(field_id, initial);
+            flushed = self.text_edit.begin_or_flush(field_id, initial);
             self.text_scope = Some(scope);
         }
+        let mut committed = None;
         if self.text_edit.active_field() == Some(field_id) {
             if text != self.text_edit.draft() {
                 let draft = self.text_edit.draft_mut();
@@ -555,9 +592,8 @@ impl TimelineInspector {
                 false,
             ) {
                 TextEditOutcome::Commit => {
-                    let committed = self.text_edit.draft().to_owned();
+                    committed = Some(self.text_edit.draft().to_owned());
                     self.text_scope = None;
-                    return Some(committed);
                 }
                 TextEditOutcome::Cancel | TextEditOutcome::Idle => {
                     self.text_scope = None;
@@ -565,7 +601,7 @@ impl TimelineInspector {
                 TextEditOutcome::Editing => {}
             }
         }
-        None
+        (flushed, committed)
     }
 }
 

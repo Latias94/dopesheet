@@ -26,16 +26,30 @@ pub struct WasmFrameOutcome {
     pub repaint_after_ms: u32,
 }
 
+impl WasmStudio {
+    pub(super) fn effective_repaint_hint(&self) -> RepaintHint {
+        if self
+            .workspace
+            .edit_capabilities()
+            .contains(EditCapabilities::TRANSPORT)
+        {
+            self.workspace.session().repaint_hint()
+        } else {
+            self.workspace.session().view_repaint_hint()
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl WasmStudio {
     /// Current scheduling hint: `0` = `Idle`, `1` = `Continuous`, `2` = `AfterMs`.
     pub fn repaint_hint_code(&self) -> u8 {
-        encode_repaint_hint(self.workspace.session().repaint_hint()).0
+        encode_repaint_hint(self.effective_repaint_hint()).0
     }
 
     /// Millisecond delay when `repaint_hint_code() == 2` (`AfterMs`), otherwise `0`.
     pub fn repaint_after_ms(&self) -> u32 {
-        encode_repaint_hint(self.workspace.session().repaint_hint()).1
+        encode_repaint_hint(self.effective_repaint_hint()).1
     }
 
     /// Advances only wall-clock view motion (`EdgeAutoPan`, `ViewportAnimator`, `PlayheadFollowMode`)
@@ -43,7 +57,7 @@ impl WasmStudio {
     pub fn advance_view(&mut self, dt_secs: f64) -> Result<WasmFrameOutcome, JsValue> {
         self.mutate(|studio| {
             let outcome = studio.workspace.advance_view(dt_secs).map_err(js_error)?;
-            let hint = studio.workspace.session().repaint_hint();
+            let hint = studio.effective_repaint_hint();
             let (repaint_hint, repaint_after_ms) = encode_repaint_hint(hint);
             Ok(WasmFrameOutcome {
                 needs_redraw: outcome.needs_redraw,

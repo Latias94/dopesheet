@@ -178,14 +178,10 @@ pub(crate) fn header_input(
                     let row_top = row.row_y_px.max(top);
                     let row_bottom = (row.row_y_px + row.height_px).min(bottom);
                     if local_y >= row_top && local_y < row_bottom {
-                        let editable = TRACK_FLAGS.iter().any(|&(bit, oflag, _, _)| {
-                            controller
-                                .painted_flag_override(row.track_id, oflag)
-                                .is_some()
-                                || flag_editable(ws, row, bit)
-                        });
-                        if editable {
-                            controller.paint_visit_track(row.track_id);
+                        if let Some(active_flag) = controller.painting_flag()
+                            && flag_editable(ws, row, active_flag.to_track_flags())
+                        {
+                            controller.paint_visit_track(ws.doc(), row.track_id);
                         }
                         break;
                     }
@@ -396,7 +392,7 @@ fn row_input(
             if button(label, min, max).is_some() {
                 if can_edit && ui.is_item_activated() && !controller.is_painting_flags() {
                     let current = entry.properties().flags.contains(flag);
-                    controller.begin_flag_paint(track, oflag, !current);
+                    controller.begin_flag_paint(doc, track, oflag, !current);
                 }
                 tooltip(ui, hint);
             }

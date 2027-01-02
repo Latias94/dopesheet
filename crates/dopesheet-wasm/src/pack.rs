@@ -76,7 +76,13 @@ impl SnapshotBuffers {
         mut layers: UpdatedLayers,
     ) -> UpdatedLayers {
         let damage = snapshot.damage();
-        if damage == [ProjectionDamage::Playhead] {
+        if damage == [ProjectionDamage::Playhead]
+            && layers
+                == (UpdatedLayers {
+                    playhead: true,
+                    ..UpdatedLayers::default()
+                })
+        {
             self.playhead_x[0] = snapshot.playhead_x_px;
             self.dirty_ranges.clear();
             return UpdatedLayers::default();

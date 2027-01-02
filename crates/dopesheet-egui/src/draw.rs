@@ -806,12 +806,11 @@ impl Canvas<'_> {
                 let mut curve_pts = Vec::with_capacity(STEPS + 1);
                 for step in 0..=STEPS {
                     let u = step as f64 / STEPS as f64;
-                    let w = fade.envelope.curve.evaluate(u) as f32;
-                    let gain = match side {
-                        FadeSide::Incoming => w,
-                        FadeSide::Outgoing => 1.0 - w,
-                    }
-                    .clamp(0.0, 1.0);
+                    let progress = match side {
+                        FadeSide::Incoming => u,
+                        FadeSide::Outgoing => 1.0 - u,
+                    };
+                    let gain = (fade.envelope.curve.evaluate(progress) as f32).clamp(0.0, 1.0);
                     let x = x0 + span * (u as f32);
                     let y = bottom - gain * height;
                     curve_pts.push(pos2(x, y));
@@ -843,10 +842,13 @@ impl Canvas<'_> {
                         clip_id: clip.clip_id,
                         side,
                     });
-                let handle_center = pos2(
-                    (self.origin.x + fade.handle_x).clamp(rect.left() + 4.0, rect.right() - 4.0),
-                    rect.top() + 5.0,
-                );
+                let inset = ((rect.width() * 0.5) - 0.5).clamp(0.0, 4.0);
+                let hx = if rect.width() > 1.0 {
+                    (self.origin.x + fade.handle_x).clamp(rect.left() + inset, rect.right() - inset)
+                } else {
+                    rect.center().x
+                };
+                let handle_center = pos2(hx, (rect.top() + 5.0).min(rect.center().y));
                 let color = if hovered {
                     self.theme.hover_accent
                 } else {

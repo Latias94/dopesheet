@@ -4,11 +4,11 @@
 
 use alloc::{string::String, vec::Vec};
 
-use crate::curve::{Interpolation, KeyTangent, TangentMode};
+use crate::curve::{Interpolation, TangentMode};
 use crate::error::{CoreError, Result};
 use crate::format::{StackLabel, format_ruler_tick};
 use crate::id::{ClipId, KeyId, MarkerId, TrackId};
-use crate::interaction::SelectionSet;
+use crate::interaction::{SelectionSet, plan_set_key_tangents};
 use crate::model::{ClipFades, FadeEnvelope, TimelineDoc, TrackKind};
 use crate::time::ruler::RulerMode;
 use crate::time::{SmpteTimecode, Tick, Timebase};
@@ -138,6 +138,25 @@ impl TextEditState {
     pub fn draft_mut(&mut self) -> &mut String {
         self.dirty = true;
         &mut self.draft
+    }
+
+    /// Begins editing `field_id` with `initial`. If a different field was previously active
+    /// and dirty, returns `Some((previous_field_id, previous_draft))` so the caller can flush
+    /// the prior edit before starting the new one.
+    pub fn begin_or_flush(&mut self, field_id: u64, initial: &str) -> Option<(u64, String)> {
+        let flushed = if let Some(prev) = self.active_field
+            && prev != field_id
+            && self.dirty
+        {
+            Some((prev, core::mem::take(&mut self.draft)))
+        } else {
+            None
+        };
+        self.active_field = Some(field_id);
+        self.draft.clear();
+        self.draft.push_str(initial);
+        self.dirty = false;
+        flushed
     }
 
     pub fn begin(&mut self, field_id: u64, initial: &str) {
@@ -287,8 +306,10 @@ impl InspectorModel {
             }
             out.start.merge(clip.start);
             out.duration.merge(clip.duration);
-            out.fade_in.merge(clip.fade_in_duration());
-            out.fade_out.merge(clip.fade_out_duration());
+            out.fade_in
+                .merge(clip.fades.incoming.map_or(Tick::ZERO, |f| f.duration));
+            out.fade_out
+                .merge(clip.fades.outgoing.map_or(Tick::ZERO, |f| f.duration));
         }
         out
     }
@@ -360,6 +381,9 @@ impl InspectorModel {
                 let secs: f64 = if clean.contains(':') {
                     parse_colon_seconds(clean)?
                 } else {
+                    if clean.starts_with("--") || clean.starts_with("++") {
+                        return Err(CoreError::NonFiniteOrOutOfDomain("invalid seconds"));
+                    }
                     clean
                         .parse()
                         .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid seconds"))?
@@ -367,11 +391,14 @@ impl InspectorModel {
                 if !secs.is_finite() {
                     return Err(CoreError::NonFiniteOrOutOfDomain("non-finite seconds"));
                 }
-                let scaled = secs * (timebase.ticks_per_second as f64);
-                if !scaled.is_finite() || scaled < (i64::MIN as f64) || scaled > (i64::MAX as f64) {
+                let scaled = libm::round(secs * (timebase.ticks_per_second as f64));
+                // i64::MAX as f64 rounds up to 2^63; keep strictly below 2^63 so cast never saturates.
+                let min_f = -9_223_372_036_854_775_808.0_f64;
+                let max_excl_f = 9_223_372_036_854_775_808.0_f64;
+                if !scaled.is_finite() || !(min_f..max_excl_f).contains(&scaled) {
                     return Err(CoreError::ArithmeticOverflow);
                 }
-                Ok(Tick(libm::round(scaled) as i64))
+                Ok(Tick(scaled as i64))
             }
             RulerMode::Smpte { drop_frame } => {
                 if !s.contains(':') && !s.contains(';') {
@@ -384,9 +411,28 @@ impl InspectorModel {
                 }
                 let negative = s.starts_with('-');
                 let body = s.strip_prefix('-').unwrap_or(s);
-                let is_df = drop_frame || body.contains(';');
+                if body.starts_with('-') || body.starts_with('+') {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("invalid SMPTE sign"));
+                }
+                // Only the final seconds/frames separator may be `;` for drop-frame timecode.
+                let mut seps = body.bytes().filter(|&b| b == b':' || b == b';');
+                let (Some(s0), Some(s1), Some(s2), None) =
+                    (seps.next(), seps.next(), seps.next(), seps.next())
+                else {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("expected HH:MM:SS:FF"));
+                };
+                if s0 != b':' || s1 != b':' {
+                    return Err(CoreError::NonFiniteOrOutOfDomain(
+                        "semicolon only allowed before frames",
+                    ));
+                }
+                let is_df = drop_frame || s2 == b';';
                 let parts: Vec<&str> = body.split([':', ';']).collect();
-                if parts.len() != 4 {
+                if parts.len() != 4
+                    || parts
+                        .iter()
+                        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                {
                     return Err(CoreError::NonFiniteOrOutOfDomain("expected HH:MM:SS:FF"));
                 }
                 let hours: u64 = parts[0]
@@ -414,31 +460,7 @@ impl InspectorModel {
                     .frame_rate
                     .frame_to_tick(frame, timebase.ticks_per_second)
             }
-            RulerMode::Musical => {
-                let mut parts = s.split('.');
-                let bar: i64 = parts
-                    .next()
-                    .ok_or(CoreError::NonFiniteOrOutOfDomain("missing bar"))?
-                    .trim()
-                    .parse()
-                    .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid bar"))?;
-                let beat: f64 = match parts.next() {
-                    Some(b) => b
-                        .trim()
-                        .parse()
-                        .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid beat"))?,
-                    None => 1.0,
-                };
-                if !beat.is_finite() || beat < 1.0 {
-                    return Err(CoreError::NonFiniteOrOutOfDomain("beat must be >= 1"));
-                }
-                let bar_offset = if bar >= 1 { bar - 1 } else { bar };
-                let total_quarters = timebase
-                    .time_sig_map
-                    .bar_beat_to_beat(bar_offset, beat - 1.0)?;
-                let tick_real = timebase.tempo_map.beat_to_tick_real(total_quarters)?;
-                tick_real.round_tick().ok_or(CoreError::ArithmeticOverflow)
-            }
+            RulerMode::Musical => parse_musical_tick(timebase, s),
         }
     }
 
@@ -485,51 +507,34 @@ impl InspectorModel {
     }
 
     /// Plans a single atomic batch delta setting `interpolation` and/or `tangent_mode` on all
-    /// editable selected curve keys.
+    /// editable selected curve keys, recalculating automatic handles and neighbors identically
+    /// to context-menu actions.
     pub fn plan_set_curve_key_tangent(
         doc: &TimelineDoc,
         keys: &[(TrackId, KeyId)],
         interpolation: Option<Interpolation>,
         tangent_mode: Option<TangentMode>,
     ) -> Result<EditOutcome> {
-        let mut ops = Vec::new();
-        let mut dirty = Vec::new();
+        let mut editable = Vec::new();
         for &(track_id, key_id) in keys {
             if doc.ensure_track_editable(track_id).is_err() {
                 continue;
             }
-            let Ok(curve) = doc.curve_track(track_id) else {
-                continue;
-            };
-            let Some(mut key) = curve.key(key_id) else {
-                continue;
-            };
-            let mut next: KeyTangent = key.tangent;
-            if let Some(interp) = interpolation {
-                next.interpolation = interp;
-            }
-            if let Some(mode) = tangent_mode {
-                next.tangent_mode = mode;
-            }
-            if next == key.tangent {
-                continue;
-            }
-            key.tangent = next;
-            ops.push(EditOp::UpdateCurveKey {
-                track: track_id,
-                id: key_id,
-                key,
-            });
-            if !dirty.contains(&track_id) {
-                dirty.push(track_id);
+            if doc
+                .curve_track(track_id)
+                .is_ok_and(|c| c.key(key_id).is_some())
+            {
+                editable.push((track_id, key_id));
             }
         }
-        if ops.is_empty() {
+        if editable.is_empty() {
             return Ok(EditOutcome::NoChange);
         }
-        let mut delta = EditDelta::new(doc, ops);
-        delta.dirty_tracks = dirty;
-        Ok(EditOutcome::Changed(delta))
+        let sel = SelectionSet {
+            keys: editable,
+            ..SelectionSet::default()
+        };
+        plan_set_key_tangents(doc, &sel, interpolation, tangent_mode, true)
     }
 
     /// Plans a single atomic batch delta setting incoming/outgoing fade durations across all
@@ -615,31 +620,124 @@ impl InspectorModel {
     }
 }
 
+fn parse_musical_tick(timebase: &Timebase, s: &str) -> Result<Tick> {
+    // Accepts formatter output `bar:beat` and `bar:beat.sub` (960 ticks/beat) as well as `bar.beat`.
+    let (bar_str, beat_part) = if let Some((b, rest)) = s.split_once(':') {
+        if rest.contains(':') {
+            return Err(CoreError::NonFiniteOrOutOfDomain("expected bar:beat[.sub]"));
+        }
+        (b.trim(), Some(rest.trim()))
+    } else if let Some((b, rest)) = s.split_once('.') {
+        if rest.contains('.') {
+            return Err(CoreError::NonFiniteOrOutOfDomain("expected bar.beat"));
+        }
+        (b.trim(), Some(rest.trim()))
+    } else {
+        (s.trim(), None)
+    };
+    let bar: i64 = bar_str
+        .parse()
+        .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid bar"))?;
+    let bar_offset = if bar >= 1 { bar - 1 } else { bar };
+    let changes = timebase.time_sig_map.changes();
+    let idx = changes
+        .partition_point(|c| c.bar <= bar_offset)
+        .saturating_sub(1);
+    let sig = &changes[idx];
+    let beat_unit_quarters = 4.0 / f64::from(sig.denominator);
+    let beat_offset_units = match beat_part {
+        None => 0.0,
+        Some(rest) => {
+            if let Some((whole_b, sub_s)) = rest.split_once('.') {
+                if sub_s.contains('.')
+                    || whole_b.is_empty()
+                    || sub_s.is_empty()
+                    || !whole_b.bytes().all(|b| b.is_ascii_digit())
+                    || !sub_s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("invalid musical beat"));
+                }
+                let whole: u64 = whole_b
+                    .parse()
+                    .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid beat"))?;
+                if whole < 1 {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("beat must be >= 1"));
+                }
+                let frac = if s.contains(':') && sub_s.len() == 3 {
+                    // Format output uses 000..959 subdivisions (960 per denominator-note beat).
+                    let sub: u64 = sub_s
+                        .parse()
+                        .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid subdivision"))?;
+                    if sub >= 960 {
+                        return Err(CoreError::NonFiniteOrOutOfDomain(
+                            "subdivision must be < 960",
+                        ));
+                    }
+                    (sub as f64) / 960.0
+                } else {
+                    let denom = libm::pow(10.0, sub_s.len() as f64);
+                    let num: u64 = sub_s
+                        .parse()
+                        .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid beat fraction"))?;
+                    (num as f64) / denom
+                };
+                ((whole - 1) as f64) + frac
+            } else {
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("invalid beat"));
+                }
+                let whole: u64 = rest
+                    .parse()
+                    .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid beat"))?;
+                if whole < 1 {
+                    return Err(CoreError::NonFiniteOrOutOfDomain("beat must be >= 1"));
+                }
+                (whole - 1) as f64
+            }
+        }
+    };
+    let beat_in_bar_quarters = beat_offset_units * beat_unit_quarters;
+    let total_quarters = timebase
+        .time_sig_map
+        .bar_beat_to_beat(bar_offset, beat_in_bar_quarters)?;
+    let tick_real = timebase.tempo_map.beat_to_tick_real(total_quarters)?;
+    tick_real.round_tick().ok_or(CoreError::ArithmeticOverflow)
+}
+
 fn parse_colon_seconds(s: &str) -> Result<f64> {
     let negative = s.starts_with('-');
     let body = s.strip_prefix('-').unwrap_or(s);
+    if body.starts_with('-') || body.starts_with('+') {
+        return Err(CoreError::NonFiniteOrOutOfDomain("invalid time sign"));
+    }
     let parts: Vec<&str> = body.split(':').collect();
-    let total = match parts.len() {
-        2 => {
-            let mins: f64 = parts[0]
-                .parse()
-                .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid minutes"))?;
-            let secs: f64 = parts[1]
-                .parse()
-                .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid seconds"))?;
-            mins * 60.0 + secs
+    let parse_unsigned_int = |p: &str| -> Result<f64> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(CoreError::NonFiniteOrOutOfDomain("invalid time component"));
         }
+        let v: u64 = p
+            .parse()
+            .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid time component"))?;
+        Ok(v as f64)
+    };
+    let parse_unsigned_secs = |p: &str| -> Result<f64> {
+        if p.is_empty() || p.starts_with('-') || p.starts_with('+') {
+            return Err(CoreError::NonFiniteOrOutOfDomain("invalid seconds"));
+        }
+        let v: f64 = p
+            .parse()
+            .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid seconds"))?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("invalid seconds"));
+        }
+        Ok(v)
+    };
+    let total = match parts.len() {
+        2 => parse_unsigned_int(parts[0])? * 60.0 + parse_unsigned_secs(parts[1])?,
         3 => {
-            let hrs: f64 = parts[0]
-                .parse()
-                .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid hours"))?;
-            let mins: f64 = parts[1]
-                .parse()
-                .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid minutes"))?;
-            let secs: f64 = parts[2]
-                .parse()
-                .map_err(|_| CoreError::NonFiniteOrOutOfDomain("invalid seconds"))?;
-            hrs * 3600.0 + mins * 60.0 + secs
+            parse_unsigned_int(parts[0])? * 3600.0
+                + parse_unsigned_int(parts[1])? * 60.0
+                + parse_unsigned_secs(parts[2])?
         }
         _ => return Err(CoreError::NonFiniteOrOutOfDomain("invalid time format")),
     };

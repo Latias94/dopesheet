@@ -547,3 +547,127 @@ fn time_and_value_range_bars_pan_viewport() {
     }
     assert!(ws.session().viewport.value_min > before_val);
 }
+
+#[test]
+fn narrow_clip_fade_handles_do_not_panic_and_host_drive_advances_view_and_external_escape_cancels()
+{
+    use dopesheet::interaction::{TimelineInput, TimelineKey};
+
+    let mut doc = TimelineDoc::new(DocId(506));
+    let clip_track = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mut clip = Clip::new(
+        TickRange::try_new(Tick(100), Tick(106)).unwrap(),
+        Tick::ZERO,
+        FrameRate::FPS_24,
+        PayloadId(88),
+    )
+    .unwrap();
+    clip.fades.incoming = Some(FadeEnvelope {
+        start: Tick::ZERO,
+        duration: Tick(3),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    });
+    clip.fades.outgoing = Some(FadeEnvelope {
+        start: Tick(3),
+        duration: Tick(3),
+        curve: FadeCurve::Exponential { exponent: 2.0 },
+    });
+    doc.add_clip(clip_track, clip).unwrap();
+    let (curve_track, keys) = test_curve(&mut doc, None, "Anim", &[(100, 0.0), (500, 1.0)]);
+
+    let view = Viewport2D {
+        time_spanned: 2000.0,
+        canvas_px: (600.0, 320.0),
+        mode: ViewMode::DopeSheet,
+        ..Viewport2D::default()
+    };
+    let mut ws = DopesheetWorkspace::from_doc(doc, view).unwrap();
+    let mut snap = TimelineViewSnapshot::default();
+    dopesheet::view::build_view_snapshot(
+        ws.doc_mut(),
+        dopesheet::model::preview::ReadView::Committed,
+        &view,
+        &dopesheet::view::ViewOverlayInput::default(),
+        &mut snap,
+    )
+    .unwrap();
+    // Force a very narrow 3px clip with visible fade handles to verify no clamp panic.
+    if let Some(c) = snap.clips.get_mut(0) {
+        c.x0 = 100.0;
+        c.x1 = 103.0;
+        if let Some(ref mut f) = c.fade_in {
+            f.x0 = 100.0;
+            f.x1 = 101.5;
+            f.handle_x = 101.5;
+            f.handle_visible = true;
+        }
+        if let Some(ref mut f) = c.fade_out {
+            f.x0 = 101.5;
+            f.x1 = 103.0;
+            f.handle_x = 101.5;
+            f.handle_visible = true;
+        }
+    }
+    let theme = TimelineTheme::dark_studio();
+    let mut harness = Headless::new(vec2(800.0, 400.0));
+    let _ = harness.frame(vec![], Modifiers::NONE, |ui| {
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 320.0));
+        render_snapshot_to_painter(ui.painter(), canvas, ws.doc(), &view, &snap, &theme);
+    });
+
+    // PlaybackDrive::Host still advances smooth ViewportAnimator (e.g. notched Ctrl+wheel zoom).
+    let mut widget = TimelineWidget::new();
+    widget.config.playback_drive = crate::PlaybackDrive::Host;
+    let (_, out0) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let center = out0.canvas_rect.unwrap().center();
+    let before_span = ws.session().viewport.time_spanned;
+    let (_, out_zoom) = widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        vec![
+            Event::PointerMoved(center),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 2.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Wheel,
+                modifiers: Modifiers::CTRL,
+            },
+        ],
+        Modifiers::CTRL,
+    );
+    assert_eq!(out_zoom.repaint_hint, RepaintHint::Continuous);
+    // Subsequent frames advance the animator even under PlaybackDrive::Host.
+    for _ in 0..8 {
+        let _ = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    }
+    assert!(
+        ws.session().viewport.time_spanned < before_span,
+        "Host playback drive must still advance ViewportAnimator"
+    );
+
+    // Under CommitPolicy::External, Escape cancels the initiating pane's pending transaction.
+    ws.set_commit_policy(dopesheet::CommitPolicy::External);
+    ws.session_mut().selection.keys = vec![(curve_track, keys[0])];
+    let _ = ws
+        .dispatch_input(TimelineInput::KeyDown {
+            key: TimelineKey::Delete,
+            modifiers: dopesheet::interaction::Modifiers::default(),
+        })
+        .unwrap();
+    assert!(ws.pending_transaction().is_some());
+    let _ = widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        vec![key_event(Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert!(
+        ws.pending_transaction().is_none(),
+        "Escape must cancel External pending transaction"
+    );
+}

@@ -557,8 +557,10 @@ impl StudioState {
     }
 
     fn draw_ui(&mut self, ui: &Ui) {
-        if self.host.playback().is_playing()
-            && let Err(error) = self.host.step_playback(f64::from(ui.io().delta_time()))
+        let mut intervals = Vec::new();
+        if let Err(error) = self
+            .host
+            .advance_frame_into(f64::from(ui.io().delta_time()), &mut intervals)
         {
             self.status = Some(error.to_string());
         }

@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use crate::error::Result;
-use crate::id::TrackId;
+use crate::id::{DocumentStamp, TrackId};
 use crate::interaction::{Modifiers, SelectionSet, plan_move_track};
 use crate::model::{TimelineDoc, TrackFlags, TrackKind};
 use crate::transaction::{EditDelta, EditOp, EditOutcome};
@@ -39,6 +39,7 @@ pub enum DropZone {
 
 #[derive(Clone, Debug)]
 struct FlagPaintSession {
+    stamp: DocumentStamp,
     flag: OutlinerFlag,
     target_value: bool,
     touched: Vec<TrackId>,
@@ -74,8 +75,27 @@ impl OutlinerController {
         self.paint.is_some()
     }
 
+    pub fn painting_flag(&self) -> Option<OutlinerFlag> {
+        self.paint.as_ref().map(|p| p.flag)
+    }
+
+    /// Returns whether `track` may legally be modified by `flag` (matches `plan_set_track_flags`
+    /// semantics: `Muted`/`Solo` require the track itself to be editable; `Locked` only requires
+    /// its ancestor chain to be editable so self-locked tracks can be batch-unlocked).
+    pub fn flag_editable(doc: &TimelineDoc, track: TrackId, flag: OutlinerFlag) -> bool {
+        let Some(entry) = doc.track(track) else {
+            return false;
+        };
+        match flag {
+            OutlinerFlag::Muted | OutlinerFlag::Solo => doc.ensure_track_editable(track).is_ok(),
+            OutlinerFlag::Locked => entry
+                .parent()
+                .is_none_or(|parent| doc.ensure_track_editable(parent).is_ok()),
+        }
+    }
+
     /// Computes the next track selection for a row click, supporting `Shift` range selection
-    /// from the persisted anchor and `Ctrl/Cmd` toggle.
+    /// from the persisted anchor and `Ctrl/Cmd` toggle (preserving non-track selection on toggle).
     pub fn click_track(
         &mut self,
         visible_rows: &[VisibleTrackRow],
@@ -83,7 +103,6 @@ impl OutlinerController {
         track: TrackId,
         modifiers: Modifiers,
     ) -> SelectionSet {
-        let mut next = SelectionSet::default();
         if modifiers.shift
             && let Some(anchor) = self.range_anchor
             && let (Some(a), Some(b)) = (
@@ -91,6 +110,7 @@ impl OutlinerController {
                 visible_rows.iter().position(|r| r.track_id == track),
             )
         {
+            let mut next = SelectionSet::default();
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             next.tracks
                 .extend(visible_rows[lo..=hi].iter().map(|r| r.track_id));
@@ -98,36 +118,53 @@ impl OutlinerController {
         }
         self.range_anchor = Some(track);
         if modifiers.ctrl || modifiers.command {
-            next.tracks.clone_from(&current.tracks);
+            let mut next = current.clone();
             if let Some(pos) = next.tracks.iter().position(|&id| id == track) {
                 next.tracks.remove(pos);
             } else {
                 next.tracks.push(track);
             }
+            next
         } else {
+            let mut next = SelectionSet::default();
             next.tracks.push(track);
+            next
         }
-        next
     }
 
-    /// Begins an M/S/L Drag-Paint session on `track` targeting `target_value`.
-    pub fn begin_flag_paint(&mut self, track: TrackId, flag: OutlinerFlag, target_value: bool) {
+    /// Begins an M/S/L Drag-Paint session on `track` targeting `target_value`, bound to `doc.stamp()`.
+    pub fn begin_flag_paint(
+        &mut self,
+        doc: &TimelineDoc,
+        track: TrackId,
+        flag: OutlinerFlag,
+        target_value: bool,
+    ) {
+        if !Self::flag_editable(doc, track, flag) {
+            self.paint = None;
+            return;
+        }
         let mut touched = Vec::with_capacity(8);
         touched.push(track);
         self.paint = Some(FlagPaintSession {
+            stamp: doc.stamp(),
             flag,
             target_value,
             touched,
         });
     }
 
-    /// Records a hovered row during an active M/S/L Drag-Paint session.
+    /// Records a hovered row during an active M/S/L Drag-Paint session if editable for the active flag.
     /// Returns `true` if `track` was newly added to the painted batch.
-    pub fn paint_visit_track(&mut self, track: TrackId) -> bool {
+    pub fn paint_visit_track(&mut self, doc: &TimelineDoc, track: TrackId) -> bool {
         let Some(session) = &mut self.paint else {
             return false;
         };
-        if session.touched.contains(&track) {
+        if doc.stamp() != session.stamp {
+            self.paint = None;
+            return false;
+        }
+        if !Self::flag_editable(doc, track, session.flag) || session.touched.contains(&track) {
             return false;
         }
         session.touched.push(track);
@@ -145,15 +182,22 @@ impl OutlinerController {
         self.paint.take().is_some()
     }
 
-    /// Commits all rows touched during the Drag-Paint gesture as one single atomic `EditDelta`.
+    /// Commits all eligible rows touched during the Drag-Paint gesture as one single atomic `EditDelta`.
+    /// Returns `NoChange` if the document stamp changed since the press began.
     pub fn finish_flag_paint(&mut self, doc: &TimelineDoc) -> Result<EditOutcome> {
         let Some(session) = self.paint.take() else {
             return Ok(EditOutcome::NoChange);
         };
+        if doc.validate_stamp(session.stamp).is_err() {
+            return Ok(EditOutcome::NoChange);
+        }
         let bit = session.flag.to_track_flags();
         let mut ops = Vec::new();
         let mut dirty = Vec::new();
         for track in session.touched {
+            if !Self::flag_editable(doc, track, session.flag) {
+                continue;
+            }
             let Some(entry) = doc.track(track) else {
                 continue;
             };
@@ -234,7 +278,16 @@ impl OutlinerController {
         let (new_parent, insert_index) = match zone {
             DropZone::InsideGroup if matches!(target_entry.kind(), TrackKind::Group) => {
                 let len = doc.children_of(target).map_or(0, <[TrackId]>::len);
-                (Some(target), len)
+                let index = if doc
+                    .track(dragged)
+                    .and_then(crate::model::TrackEntry::parent)
+                    == Some(target)
+                {
+                    len.saturating_sub(1)
+                } else {
+                    len
+                };
+                (Some(target), index)
             }
             DropZone::Above | DropZone::Below | DropZone::InsideGroup => {
                 let parent = target_entry.parent();

@@ -2210,3 +2210,38 @@ fn schema4_wheel_granularity_advance_view_modes_and_palette_json() {
     }
     assert!(studio.palette_json(3.0).is_err());
 }
+
+#[test]
+fn playback_with_concurrent_hover_time_move_preserves_hover_time_patch_and_transport_cap_gates_hint()
+ {
+    let (mut studio, _) = small_studio();
+    studio.set_view_mode(2.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Start playback and move pointer over empty canvas so hover_time updates in the same frame.
+    studio.toggle_play();
+    let _ = studio.pointer_move(240.0, 200.0, false, false, false);
+    let _ = studio.update_snapshot().unwrap();
+    assert_eq!(studio.buffers.hover_time, [240.0]);
+
+    // Advance playback AND move pointer to a new X on empty canvas before update_snapshot().
+    let _ = studio.advance_frame(0.05).unwrap();
+    let _ = studio.pointer_move(360.0, 200.0, false, false, false);
+    let _ = studio.update_snapshot().unwrap();
+    assert_eq!(
+        studio.buffers.hover_time,
+        [360.0],
+        "Playhead-only fast path must not drop concurrent hover_time buffer patches"
+    );
+
+    // Revoking TRANSPORT while playing must not leave repaint_hint stuck on Continuous.
+    assert_eq!(studio.repaint_hint_code(), 1);
+    studio
+        .workspace
+        .set_edit_capabilities(dopesheet::interaction::EditCapabilities::SELECTION)
+        .unwrap();
+    assert_eq!(studio.repaint_hint_code(), 0);
+    let frame = studio.advance_frame(0.016).unwrap();
+    assert_eq!(frame.repaint_hint, 0);
+    assert!(!frame.needs_tick);
+}

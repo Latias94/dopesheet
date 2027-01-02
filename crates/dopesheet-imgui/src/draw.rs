@@ -812,8 +812,11 @@ impl Canvas<'_, '_> {
             );
         }
         if fade.handle_visible {
-            let handle_y =
-                (clip.row_y + (clip.height * 0.18).min(5.0)).clamp(min[1] + 2.0, max[1] - 2.0);
+            let handle_y = if max[1] - min[1] > 4.0 {
+                (clip.row_y + (clip.height * 0.18).min(5.0)).clamp(min[1] + 2.0, max[1] - 2.0)
+            } else {
+                min[1].midpoint(max[1])
+            };
             let center = self.point([fade.handle_x, handle_y]);
             let radius = if is_hovered { 4.2 } else { 3.2 };
             let fill = if is_hovered {
@@ -1325,6 +1328,26 @@ impl Canvas<'_, '_> {
                         self.point([x - 5.5, cap_top + 5.0]),
                         self.point([x + 5.5, cap_top + 5.0]),
                         self.point([x, cap_top + 11.0]),
+                        theme.playhead,
+                    )
+                    .filled(true)
+                    .build();
+            }
+        } else if viewport.layout.ruler_height_px >= 12.0 {
+            let cy = viewport.layout.loop_bar_height_px().min(ruler * 0.4) + 5.5;
+            let tri = match snapshot.playhead_offscreen(w) {
+                std::cmp::Ordering::Less => Some(([3.0, cy], [9.0, cy - 4.0], [9.0, cy + 4.0])),
+                std::cmp::Ordering::Greater => {
+                    Some(([w - 3.0, cy], [w - 9.0, cy - 4.0], [w - 9.0, cy + 4.0]))
+                }
+                std::cmp::Ordering::Equal => None,
+            };
+            if let Some((p0, p1, p2)) = tri {
+                self.draw
+                    .add_triangle(
+                        self.point(p0),
+                        self.point(p1),
+                        self.point(p2),
                         theme.playhead,
                     )
                     .filled(true)

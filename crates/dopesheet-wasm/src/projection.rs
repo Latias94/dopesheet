@@ -218,7 +218,7 @@ impl WasmStudio {
             session.playback().playhead(),
             &mut readout,
         );
-        let (repaint_hint, repaint_after_ms) = encode_repaint_hint(session.repaint_hint());
+        let (repaint_hint, repaint_after_ms) = encode_repaint_hint(self.effective_repaint_hint());
         #[cfg(not(target_arch = "wasm32"))]
         let rebuild_us = started.elapsed().as_secs_f64() * 1_000_000.0;
         #[cfg(target_arch = "wasm32")]
