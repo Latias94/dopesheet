@@ -1883,3 +1883,477 @@ fn reject_pending_syncs_restored_selection_to_linked_panes() {
         vec![(track, k0)]
     );
 }
+
+#[test]
+fn host_compound_edit_lifecycle_across_all_policy_combinations() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::ChannelGroup;
+    use crate::studio::InspectorModel;
+    use crate::view::{ViewMode, YAxisMode};
+
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+
+    let make_host = |commit_policy: CommitPolicy, history_policy: HistoryPolicy| {
+        let mut doc = TimelineDoc::new(DocId(8401));
+        let initial = [0.2_f64, 0.4, 0.6, 1.0];
+        let mut tracks = [TrackId::from_raw(0, 0); 4];
+        let mut keys = [crate::KeyId::from_raw(0, 0); 4];
+        for i in 0..4 {
+            let mut curve = CurveTrack::default();
+            keys[i] = curve
+                .insert_key(CurveKey::new(Tick(100), initial[i], linear))
+                .unwrap();
+            tracks[i] = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        }
+        doc.add_channel_group(ChannelGroup::ColorRgba(tracks))
+            .unwrap();
+
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
+        host.set_commit_policy(commit_policy);
+        host.set_history_policy(history_policy);
+
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 300.0,
+            value_min: -1.0,
+            value_max: 2.0,
+            canvas_px: (400.0, 240.0),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Default::default()
+        };
+        let pane_a = host.create_pane(vp).unwrap();
+        let pane_b = host.create_pane(vp).unwrap();
+        host.pane_mut(pane_a)
+            .unwrap()
+            .session_mut()
+            .selection
+            .keys
+            .push((tracks[0], keys[0]));
+        (host, pane_a, pane_b, tracks, keys, initial)
+    };
+
+    let assert_doc_values = |host: &MultiViewHost,
+                             tracks: &[TrackId; 4],
+                             keys: &[crate::KeyId; 4],
+                             expected: [f64; 4]| {
+        for i in 0..4 {
+            let actual = host
+                .doc()
+                .curve_track(tracks[i])
+                .unwrap()
+                .key(keys[i])
+                .unwrap()
+                .value;
+            assert!(
+                (actual - expected[i]).abs() < 1e-9,
+                "doc channel {i}: expected {}, got {actual}",
+                expected[i]
+            );
+        }
+    };
+
+    let assert_pane_snapshot_values = |host: &mut MultiViewHost,
+                                       pane: SessionId,
+                                       tracks: &[TrackId; 4],
+                                       keys: &[crate::KeyId; 4],
+                                       expected: [f64; 4]| {
+        let (_, snap) = host.update_snapshot(pane).unwrap();
+        for i in 0..4 {
+            let actual = snap
+                .graph_keys
+                .iter()
+                .find(|k| k.track_id == tracks[i] && k.key_id == keys[i])
+                .expect("graph key present in pane snapshot")
+                .value;
+            assert!(
+                (actual - expected[i]).abs() < 1e-6,
+                "pane {pane:?} channel {i}: expected {}, got {actual}",
+                expected[i]
+            );
+        }
+    };
+
+    let policies = [
+        (
+            CommitPolicy::Immediate,
+            HistoryPolicy::Internal(crate::HistoryLimits::default()),
+        ),
+        (CommitPolicy::Immediate, HistoryPolicy::External),
+        (
+            CommitPolicy::External,
+            HistoryPolicy::Internal(crate::HistoryLimits::default()),
+        ),
+        (CommitPolicy::External, HistoryPolicy::External),
+    ];
+
+    for (commit_policy, history_policy) in policies {
+        let (mut host, pane_a, pane_b, tracks, keys, initial) =
+            make_host(commit_policy, history_policy);
+
+        // Warm both pane snapshots.
+        assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, initial);
+        assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, initial);
+
+        let selection = host.pane(pane_a).unwrap().session().selection.clone();
+        let snap = InspectorModel::inspect_compound(host.doc(), &selection, Tick(100))
+            .expect("RGBA compound snapshot");
+        host.begin_compound_edit(pane_a, &snap).unwrap();
+        assert!(host.active_compound_edit().is_some());
+
+        // Frame 1 live preview update (RGB dirty, alpha untouched).
+        let frame1 = [0.9, 0.2, 0.1, 1.0];
+        assert!(host.update_compound_edit(pane_a, &frame1, 0b0111).unwrap());
+        assert_doc_values(&host, &tracks, &keys, initial);
+        assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, frame1);
+        assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, frame1);
+
+        // Frame 2 live preview update: survives repeated snapshot rebuilds in both panes.
+        let frame2 = [0.8, 0.3, 0.2, 1.0];
+        assert!(host.update_compound_edit(pane_a, &frame2, 0b0111).unwrap());
+        assert_doc_values(&host, &tracks, &keys, initial);
+        assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, frame2);
+        assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, frame2);
+        assert!(host.active_compound_edit().is_some());
+        assert!(host.doc().active_preview_stamp().is_some());
+
+        // Commit compound edit.
+        let commit_receipt = host.commit_compound_edit(pane_a, "Edit RGBA").unwrap();
+        match commit_policy {
+            CommitPolicy::Immediate => {
+                assert!(commit_receipt.is_some());
+                assert!(host.pending_transaction().is_none());
+                assert!(host.active_compound_edit().is_none());
+                assert!(host.doc().active_preview_stamp().is_none());
+                assert_doc_values(&host, &tracks, &keys, frame2);
+                assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, frame2);
+                assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, frame2);
+
+                match history_policy {
+                    HistoryPolicy::Internal(_) => {
+                        assert_eq!(host.history().undo_len(), 1);
+                        assert_eq!(host.undo_label(), Some("Edit RGBA"));
+                        host.undo().unwrap().unwrap();
+                        assert_doc_values(&host, &tracks, &keys, initial);
+                        host.redo().unwrap().unwrap();
+                        assert_doc_values(&host, &tracks, &keys, frame2);
+                    }
+                    HistoryPolicy::External => {
+                        assert_eq!(host.pending_undo_count(), 1);
+                        let record = host.take_undo_record().expect("1 external undo record");
+                        assert_eq!(host.pending_undo_count(), 0);
+                        let undone = host.try_replay_undo(record).unwrap();
+                        assert_doc_values(&host, &tracks, &keys, initial);
+                        let redo_record = undone.undo.expect("external redo inverse");
+                        host.try_replay_undo(redo_record).unwrap();
+                        assert_doc_values(&host, &tracks, &keys, frame2);
+                    }
+                }
+            }
+            CommitPolicy::External => {
+                assert!(commit_receipt.is_none());
+                assert_eq!(
+                    host.pending_transaction().map(PendingTransaction::label),
+                    Some("Edit RGBA")
+                );
+                assert_doc_values(&host, &tracks, &keys, initial);
+                // Frozen preview stays alive across snapshot rebuilds in BOTH panes until approval!
+                assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, frame2);
+                assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, frame2);
+                assert!(matches!(
+                    host.update_compound_edit(pane_a, &[0.5, 0.5, 0.5, 1.0], 0b0111),
+                    Err(CoreError::EditRejected(_))
+                ));
+
+                // Accept publishes atomically with 1 Undo record and releases lease.
+                let published = host.accept_pending().unwrap().unwrap();
+                assert!(host.pending_transaction().is_none());
+                assert!(host.active_compound_edit().is_none());
+                assert!(host.doc().active_preview_stamp().is_none());
+                assert_doc_values(&host, &tracks, &keys, frame2);
+                assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, frame2);
+                assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, frame2);
+
+                match history_policy {
+                    HistoryPolicy::Internal(_) => {
+                        assert!(published.undo.is_none());
+                        assert_eq!(host.history().undo_len(), 1);
+                        assert_eq!(host.undo_label(), Some("Edit RGBA"));
+                        // Under CommitPolicy::External, host.undo() stages a pending history jump.
+                        assert!(host.undo().unwrap().is_none());
+                        host.accept_pending().unwrap().unwrap();
+                        assert_doc_values(&host, &tracks, &keys, initial);
+                    }
+                    HistoryPolicy::External => {
+                        let record = published
+                            .undo
+                            .expect("external undo record from accept_pending");
+                        assert_eq!(host.pending_undo_count(), 0);
+                        host.try_replay_undo(record).unwrap();
+                        assert_doc_values(&host, &tracks, &keys, initial);
+                    }
+                }
+
+                // Now verify reject_pending restores Begin state cleanly across both panes!
+                let selection = host.pane(pane_a).unwrap().session().selection.clone();
+                let snap2 = InspectorModel::inspect_compound(host.doc(), &selection, Tick(100))
+                    .expect("RGBA compound snapshot after undo");
+                host.begin_compound_edit(pane_a, &snap2).unwrap();
+                let rejected_vals = [0.1, 0.9, 0.5, 1.0];
+                assert!(
+                    host.update_compound_edit(pane_a, &rejected_vals, 0b0111)
+                        .unwrap()
+                );
+                assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, rejected_vals);
+                assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, rejected_vals);
+                assert!(
+                    host.commit_compound_edit(pane_a, "Reject RGBA")
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(host.pending_transaction().is_some());
+                host.reject_pending().unwrap();
+                assert!(host.pending_transaction().is_none());
+                assert!(host.active_compound_edit().is_none());
+                assert!(host.doc().active_preview_stamp().is_none());
+                assert_doc_values(&host, &tracks, &keys, initial);
+                assert_pane_snapshot_values(&mut host, pane_a, &tracks, &keys, initial);
+                assert_pane_snapshot_values(&mut host, pane_b, &tracks, &keys, initial);
+            }
+        }
+    }
+}
+
+#[test]
+fn host_compound_edit_mixed_existing_and_missing_channel_insertion() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::ChannelGroup;
+    use crate::studio::InspectorModel;
+    use crate::view::{ViewMode, YAxisMode};
+
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+
+    for commit_policy in [CommitPolicy::Immediate, CommitPolicy::External] {
+        let mut doc = TimelineDoc::new(DocId(8402));
+        let mut curve_x = CurveTrack::default();
+        let kx = curve_x
+            .insert_key(CurveKey::new(Tick(100), 1.0, linear))
+            .unwrap();
+        let track_x = doc.add_track(None, TrackKind::Curve(curve_x)).unwrap();
+
+        let mut curve_y = CurveTrack::default();
+        curve_y
+            .insert_key(CurveKey::new(Tick(0), 2.0, linear))
+            .unwrap();
+        let track_y = doc.add_track(None, TrackKind::Curve(curve_y)).unwrap();
+
+        doc.add_channel_group(ChannelGroup::Vec2([track_x, track_y]))
+            .unwrap();
+
+        let mut host = MultiViewHost::from_doc(doc).unwrap();
+        host.set_commit_policy(commit_policy);
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 300.0,
+            value_min: -2.0,
+            value_max: 12.0,
+            canvas_px: (400.0, 240.0),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Default::default()
+        };
+        let pane_a = host.create_pane(vp).unwrap();
+        let pane_b = host.create_pane(vp).unwrap();
+        host.pane_mut(pane_a)
+            .unwrap()
+            .session_mut()
+            .selection
+            .keys
+            .push((track_x, kx));
+
+        // First test reject path under External policy: preview lease on track_x is cleaned up and
+        // no key is inserted on track_y.
+        if commit_policy == CommitPolicy::External {
+            let sel = host.pane(pane_a).unwrap().session().selection.clone();
+            let snap = InspectorModel::inspect_compound(host.doc(), &sel, Tick(100)).unwrap();
+            host.begin_compound_edit(pane_a, &snap).unwrap();
+            assert!(
+                host.update_compound_edit(pane_a, &[5.0, 9.0], 0b11)
+                    .unwrap()
+            );
+            // Existing key on track_x previews live in both panes!
+            for pane in [pane_a, pane_b] {
+                let (_, view) = host.update_snapshot(pane).unwrap();
+                let preview_x = view
+                    .graph_keys
+                    .iter()
+                    .find(|k| k.track_id == track_x && k.key_id == kx)
+                    .unwrap()
+                    .value;
+                assert!((preview_x - 5.0).abs() < 1e-6);
+            }
+            assert!(
+                host.commit_compound_edit(pane_a, "Reject Mixed Vec2")
+                    .unwrap()
+                    .is_none()
+            );
+            host.reject_pending().unwrap();
+            assert!(host.active_compound_edit().is_none());
+            assert!(host.doc().active_preview_stamp().is_none());
+            assert!(
+                (host
+                    .doc()
+                    .curve_track(track_x)
+                    .unwrap()
+                    .key(kx)
+                    .unwrap()
+                    .value
+                    - 1.0)
+                    .abs()
+                    < 1e-9
+            );
+            assert_eq!(host.doc().curve_track(track_y).unwrap().times(), &[Tick(0)]);
+        }
+
+        // Now test full commit + single-step Undo.
+        let sel = host.pane(pane_a).unwrap().session().selection.clone();
+        let snap = InspectorModel::inspect_compound(host.doc(), &sel, Tick(100)).unwrap();
+        host.begin_compound_edit(pane_a, &snap).unwrap();
+        assert!(
+            host.update_compound_edit(pane_a, &[5.0, 9.0], 0b11)
+                .unwrap()
+        );
+        let receipt = host
+            .commit_compound_edit(pane_a, "Edit Mixed Vec2")
+            .unwrap();
+        if commit_policy == CommitPolicy::External {
+            assert!(receipt.is_none());
+            host.accept_pending().unwrap().unwrap();
+        } else {
+            assert!(receipt.is_some());
+        }
+
+        // Lease cleaned up, existing track_x updated to 5.0, missing track_y inserted at Tick(100) = 9.0.
+        assert!(host.active_compound_edit().is_none());
+        assert!(host.doc().active_preview_stamp().is_none());
+        assert!(
+            (host
+                .doc()
+                .curve_track(track_x)
+                .unwrap()
+                .key(kx)
+                .unwrap()
+                .value
+                - 5.0)
+                .abs()
+                < 1e-9
+        );
+        let cy = host.doc().curve_track(track_y).unwrap();
+        assert_eq!(cy.times(), &[Tick(0), Tick(100)]);
+        assert!((cy.values()[1] - 9.0).abs() < 1e-9);
+
+        // Single Undo step rolls back BOTH channels atomically.
+        assert_eq!(host.history().undo_len(), 1);
+        let undo_res = host.undo().unwrap();
+        if commit_policy == CommitPolicy::External {
+            assert!(undo_res.is_none());
+            host.accept_pending().unwrap().unwrap();
+        } else {
+            assert!(undo_res.is_some());
+        }
+        assert!(
+            (host
+                .doc()
+                .curve_track(track_x)
+                .unwrap()
+                .key(kx)
+                .unwrap()
+                .value
+                - 1.0)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(host.doc().curve_track(track_y).unwrap().times(), &[Tick(0)]);
+    }
+}
+
+#[test]
+fn host_readonly_pane_rejects_compound_edit_and_stamped_history_jump() {
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::ChannelGroup;
+    use crate::studio::InspectorModel;
+
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut doc = TimelineDoc::new(DocId(8403));
+    let mut cx = CurveTrack::default();
+    let kx = cx.insert_key(CurveKey::new(Tick(50), 1.0, linear)).unwrap();
+    let tx = doc.add_track(None, TrackKind::Curve(cx)).unwrap();
+    let mut cy = CurveTrack::default();
+    let _ky = cy.insert_key(CurveKey::new(Tick(50), 2.0, linear)).unwrap();
+    let ty = doc.add_track(None, TrackKind::Curve(cy)).unwrap();
+    doc.add_channel_group(ChannelGroup::Vec2([tx, ty])).unwrap();
+
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let vp = Viewport2D {
+        time_spanned: 200.0,
+        canvas_px: (400.0, 200.0),
+        ..Default::default()
+    };
+    let edit_pane = host.create_pane(vp).unwrap();
+    let ro_pane = host.create_pane(vp).unwrap();
+    host.set_edit_capabilities(ro_pane, EditCapabilities::SELECTION)
+        .unwrap();
+
+    host.pane_mut(ro_pane)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .push((tx, kx));
+    let sel = host.pane(ro_pane).unwrap().session().selection.clone();
+    let snap = InspectorModel::inspect_compound(host.doc(), &sel, Tick(50)).unwrap();
+
+    // Read-only pane must be rejected on begin_compound_edit with no leaked lease.
+    assert!(matches!(
+        host.begin_compound_edit(ro_pane, &snap),
+        Err(CoreError::EditRejected("missing edit capability"))
+    ));
+    assert!(host.active_compound_edit().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+
+    // Commit one valid edit from edit_pane so history has a stamped jump target.
+    host.begin_compound_edit(edit_pane, &snap).unwrap();
+    host.update_compound_edit(edit_pane, &[3.0, 4.0], 0b11)
+        .unwrap();
+    host.commit_compound_edit(edit_pane, "Edit Vec2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.history().undo_len(), 1);
+    let jump_stamp = host.history().jump_stamp().expect("bound history stamp");
+
+    // Read-only pane must be rejected on jump_history_stamped_from without mutating history/doc.
+    assert!(matches!(
+        host.jump_history_stamped_from(ro_pane, jump_stamp, 0),
+        Err(CoreError::EditRejected("missing edit capability"))
+    ));
+    assert_eq!(host.history().current_position(), 1);
+    assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 3.0).abs() < 1e-9);
+
+    // Editable pane with HISTORY capability succeeds on the exact same stamped jump.
+    host.jump_history_stamped_from(edit_pane, jump_stamp, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.history().current_position(), 0);
+    assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 1.0).abs() < 1e-9);
+}
