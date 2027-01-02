@@ -11,10 +11,10 @@ use dopesheet::model::{
     TimelineDoc, TrackFlags, TrackKind,
 };
 use dopesheet::studio::{
-    ClipInspectorSnapshot, CompoundCommitPlan, CompoundEditSession, CompoundInspectorSnapshot,
-    CurveFieldSpec, FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot,
-    ScopedTextEdit, SelectionInspection, SelectionKey, TextEditOutcome, TimelinePalette,
-    drag_speed_for_unit, parse_curve_value,
+    ClipInspectorSnapshot, CompoundInspectorSnapshot, CurveFieldSpec,
+    FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot, ScopedTextEdit,
+    SelectionInspection, SelectionKey, TextEditOutcome, TimelinePalette, drag_speed_for_unit,
+    parse_curve_value,
 };
 use dopesheet::transaction::{EditDelta, EditOp};
 use dopesheet::{
@@ -204,12 +204,12 @@ const DISCRETE_META_LABEL_BASE: u64 = 10_000;
 
 /// A field-diff inspector for selected scalar knots, compound channel groups (`ColorRgba`,
 /// `Vec2`/`Vec3`/`Vec4`, `Euler`), `QuatTrack`s, `DiscreteTrack`s, clips, and markers backed by
-/// [`dopesheet::studio::InspectorModel`], [`ScopedTextEdit`], and [`CompoundEditSession`].
+/// [`dopesheet::studio::InspectorModel`], [`ScopedTextEdit`], and host-managed
+/// [`dopesheet::studio::CompoundEditSession`] previews.
 #[derive(Debug, Default)]
 pub struct TimelineInspector {
     draft: Option<FieldDraft>,
     scoped_edit: ScopedTextEdit,
-    compound_session: Option<CompoundEditSession>,
     fade_drag: Option<FadeDrag>,
     last_frame: Option<(u64, InstanceId, SessionId)>,
     frame_changed: bool,
@@ -218,11 +218,6 @@ pub struct TimelineInspector {
 impl TimelineInspector {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Returns true while a live [`CompoundEditSession`] drag is open.
-    pub const fn has_active_compound_session(&self) -> bool {
-        self.compound_session.is_some()
     }
 
     /// Returns true for published field edits. With external approval, inspect
@@ -249,14 +244,6 @@ impl TimelineInspector {
         self.scoped_edit.cancel();
     }
 
-    /// Cancels any active compound preview session cleanly against `doc`.
-    pub fn cancel_compound(&mut self, doc: &mut TimelineDoc) -> Result<bool> {
-        if let Some(session) = self.compound_session.take() {
-            return session.cancel(doc);
-        }
-        Ok(false)
-    }
-
     fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
         let stamp = target.doc().stamp();
         let session = target.session().id();
@@ -272,15 +259,18 @@ impl TimelineInspector {
         let cancelled = ui.input(|input| !input.focused || input.key_pressed(Key::Escape));
         if cancelled {
             self.scoped_edit.cancel();
-            if let Some(cs) = self.compound_session.take() {
-                let _ = cs.cancel(editor_doc_mut(target));
+            if target
+                .active_compound_edit()
+                .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen())
+            {
+                let _ = target.cancel_compound_edit();
             }
         }
-        if let Some(cs) = &self.compound_session
-            && cs.stamp() != stamp
-            && let Some(cs) = self.compound_session.take()
+        if target
+            .active_compound_edit()
+            .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen() && cs.stamp() != stamp)
         {
-            let _ = cs.cancel(editor_doc_mut(target));
+            let _ = target.cancel_compound_edit();
         }
         if let Some(drag) = &self.fade_drag
             && (cancelled
@@ -318,12 +308,25 @@ impl TimelineInspector {
 
         // Compound ChannelGroup section (`ColorRgba`, `Vec2`/`Vec3`/`Vec4`, `Euler`)
         let playhead_tick = target.playback().playhead().floor_tick();
-        if let Some(compound) = InspectorModel::inspect_compound(
+        let compound = InspectorModel::inspect_compound(
             target.doc(),
             &target.session().selection,
             playhead_tick,
-        ) {
-            self.frame_changed |= self.show_compound_section(ui, target, &compound, width)?;
+        );
+        if let Some((owner, cs)) = target.active_compound_edit()
+            && owner == session
+            && !cs.is_frozen()
+        {
+            let matches_current = compound
+                .as_ref()
+                .is_some_and(|c| c.group_id == cs.group_id() && c.tick == cs.tick());
+            if !matches_current {
+                let _ = target.cancel_compound_edit();
+            }
+        }
+        if let Some(compound) = compound {
+            self.frame_changed |=
+                Self::show_compound_section(ui, target, &compound, width, cancelled)?;
             ui.separator();
         }
 
@@ -419,14 +422,19 @@ impl TimelineInspector {
     }
 
     fn show_compound_section(
-        &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         snap: &CompoundInspectorSnapshot,
         width: f32,
+        cancelled: bool,
     ) -> Result<bool> {
         let palette = TimelinePalette::dark_studio();
+        let session = target.session().id();
+        let blocked_by_other_or_frozen = target
+            .active_compound_edit()
+            .is_some_and(|(owner, cs)| owner != session || cs.is_frozen());
         let all_editable = target.pending_transaction().is_none()
+            && !blocked_by_other_or_frozen
             && target
                 .edit_capabilities()
                 .contains(Caps::KEY_EDIT | Caps::HISTORY)
@@ -435,15 +443,14 @@ impl TimelineInspector {
                 .iter()
                 .all(|&t| target.doc().ensure_track_editable(t).is_ok());
 
-        let mut values: Vec<f64> = self
-            .compound_session
-            .as_ref()
-            .filter(|cs| cs.group_id() == snap.group_id && cs.tick() == snap.tick)
+        let mut values: Vec<f64> = target
+            .active_compound_edit()
+            .filter(|(_, cs)| cs.group_id() == snap.group_id && cs.tick() == snap.tick)
             .map_or_else(
                 || snap.authored_values.clone(),
-                |cs| cs.current_values().to_vec(),
+                |(_, cs)| cs.current_values().to_vec(),
             );
-        let is_hdr = snap.is_color_rgba && values.iter().take(3).any(|&v| v > 1.0);
+        let is_hdr = snap.is_color_rgba && values.iter().take(3).any(|&v| v > 1.0 || v < 0.0);
 
         ui.horizontal(|ui| {
             ui.strong(snap.kind_label);
@@ -508,6 +515,8 @@ impl TimelineInspector {
         let mut any_drag_started = false;
         let mut any_dragged = false;
         let mut any_drag_stopped = false;
+        let mut any_focused = false;
+        let mut any_lost_focus = false;
         let mut any_changed = false;
 
         ui.add_enabled_ui(all_editable, |ui| {
@@ -529,7 +538,8 @@ impl TimelineInspector {
                     let before = values[idx];
                     let mut dv = DragValue::new(&mut values[idx])
                         .speed(speed)
-                        .max_decimals(spec.decimals);
+                        .max_decimals(spec.decimals)
+                        .clamp_existing_to_range(false);
                     if snap.is_color_rgba {
                         dv = if idx == 3 {
                             dv.range(0.0..=1.0)
@@ -547,7 +557,13 @@ impl TimelineInspector {
                     if resp.drag_stopped() {
                         any_drag_stopped = true;
                     }
-                    if resp.changed() || values[idx].to_bits() != before.to_bits() {
+                    if resp.has_focus() {
+                        any_focused = true;
+                    }
+                    if resp.lost_focus() {
+                        any_lost_focus = true;
+                    }
+                    if resp.changed() && values[idx].to_bits() != before.to_bits() {
                         dirty_mask |= 1u8 << idx;
                         any_changed = true;
                     }
@@ -557,44 +573,27 @@ impl TimelineInspector {
         });
 
         let mut published = false;
-        if all_editable && (any_drag_started || any_changed) && self.compound_session.is_none() {
-            let owner = SessionId::next();
-            if let Ok(cs) = CompoundEditSession::begin(editor_doc_mut(target), owner, snap) {
-                self.compound_session = Some(cs);
-            }
+        if cancelled {
+            return Ok(false);
         }
-        if let Some(cs) = self.compound_session.as_mut()
-            && any_changed
-            && dirty_mask != 0
-        {
-            let _ = cs.update(editor_doc_mut(target), &values, dirty_mask);
+        let mut active_for_pane = target
+            .active_compound_edit()
+            .is_some_and(|(owner, cs)| owner == session && !cs.is_frozen());
+        if all_editable && (any_drag_started || any_changed) && !active_for_pane {
+            target.begin_compound_edit(snap)?;
+            active_for_pane = true;
         }
-        let should_commit =
-            self.compound_session.is_some() && (any_drag_stopped || (any_changed && !any_dragged));
-        if should_commit && let Some(mut cs) = self.compound_session.take() {
-            let final_values = cs.current_values().to_vec();
-            let final_mask = cs.dirty_mask();
-            match cs.prepare_commit(target.doc()) {
-                Ok(Some(CompoundCommitPlan::Prepared(_))) => {
-                    let _ = cs.cancel(editor_doc_mut(target));
-                    let outcome = InspectorModel::plan_set_compound_values_masked(
-                        target.doc(),
-                        snap,
-                        &final_values,
-                        final_mask,
-                    )?;
-                    published |= target
-                        .apply_outcome(outcome, "Edit compound values")?
-                        .is_some();
-                }
-                Ok(Some(CompoundCommitPlan::Delta(delta))) => {
-                    let _ = cs.cancel(editor_doc_mut(target));
-                    published |= target.apply_edit(&delta, "Edit compound values")?.is_some();
-                }
-                Ok(None) | Err(_) => {
-                    let _ = cs.cancel(editor_doc_mut(target));
-                }
-            }
+        if active_for_pane && any_changed && dirty_mask != 0 {
+            target.update_compound_edit(&values, dirty_mask)?;
+        }
+        let should_commit = active_for_pane
+            && (any_drag_stopped
+                || any_lost_focus
+                || (!any_dragged && !any_focused && !ui.input(|i| i.pointer.primary_down())));
+        if should_commit {
+            published |= target
+                .commit_compound_edit("Edit compound values")?
+                .is_some();
         }
         Ok(published)
     }
@@ -1028,14 +1027,27 @@ impl TimelineInspector {
             });
         }
         let mut align_clicked = false;
+        if qsnap.has_cubic_hermite_opposite_hemisphere {
+            let warn = from_rgba8(TimelinePalette::dark_studio().quat_seam_warn);
+            ui.label(
+                RichText::new("Warning: opposite-hemisphere CubicHermite seam — fixup alters trajectory (Undoable).")
+                    .small()
+                    .color(warn),
+            );
+        }
+        let (align_label, align_tip) = if qsnap.has_cubic_hermite_opposite_hemisphere {
+            (
+                "Fixup: alters CubicHermite trajectory (Undoable)",
+                "Align adjacent ±q hemispheres across CubicHermite segments. This may alter the interpolated trajectory and is undoable as a single step.",
+            )
+        } else {
+            (
+                "Align ±q Hemispheres",
+                "Ensure adjacent keys share the same hemisphere (lossless on Slerp/Squad)",
+            )
+        };
         ui.add_enabled_ui(editable && qsnap.discontinuity_count > 0, |ui| {
-            if ui
-                .button("Align ±q Hemispheres")
-                .on_hover_text(
-                    "Ensure adjacent keys share the same hemisphere (lossless on Slerp/Squad; fixup with Undo on CubicHermite)",
-                )
-                .clicked()
-            {
+            if ui.button(align_label).on_hover_text(align_tip).clicked() {
                 align_clicked = true;
             }
         });
@@ -2005,13 +2017,6 @@ impl TimelineInspector {
         };
         target.break_history_coalescing();
         Ok(receipt?.is_some())
-    }
-}
-
-fn editor_doc_mut<'a>(target: &'a mut TimelineEditor<'_>) -> &'a mut TimelineDoc {
-    match target {
-        TimelineEditor::Workspace(ws) => ws.doc_mut(),
-        TimelineEditor::Pane { host, .. } => host.doc_mut(),
     }
 }
 

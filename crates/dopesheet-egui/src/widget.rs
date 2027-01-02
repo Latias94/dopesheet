@@ -9,7 +9,7 @@ use dopesheet::interaction::SelectionIntent;
 use dopesheet::interaction::{
     CursorHint, EditCapabilities as Caps, EditToolMode, HitTarget, InputChanges, InputOutcome,
     Modifiers, PlayheadFollowMode, PointerButton, RepaintHint, TimelineCommand, TimelineInput,
-    TimelineKey, WheelGranularity,
+    TimelineKey, TimelineSession, WheelGranularity,
 };
 use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind};
 use dopesheet::nle::PlanResult;
@@ -21,12 +21,11 @@ use dopesheet::studio::{
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::view::{
     CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, RangeBarConfig, RangeBarHit,
-    TimeRangeBar, TimeRangeDrag, TrackKindFilter, ValueRangeBar, ValueRangeDrag, ViewMode,
-    ViewRevisions, Viewport2D, VisibleTrackKind, VisibleTrackRow, YAxisMode,
+    TrackKindFilter, ViewMode, ViewRevisions, Viewport2D, VisibleTrackKind, VisibleTrackRow,
+    YAxisMode,
 };
 use dopesheet::{
-    ClipId, DopesheetWorkspace, FLICKS_PER_SECOND, MultiViewHost, SessionId, Tick, TickRange,
-    TickReal, TrackId,
+    ClipId, DopesheetWorkspace, MultiViewHost, SessionId, TickRange, TickReal, TrackId,
 };
 use egui::{
     Button, ComboBox, CursorIcon, Event, Id, Key, MouseWheelUnit, Pos2, Rect, Response, RichText,
@@ -292,8 +291,6 @@ pub struct TimelineWidget {
     resizing: Option<Divider>,
     reparent_stamp: Option<DocumentStamp>,
     flag_paint_stamp: Option<DocumentStamp>,
-    time_bar_drag: Option<TimeRangeDrag>,
-    value_bar_drag: Option<ValueRangeDrag>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -550,8 +547,9 @@ impl TimelineWidget {
         self.inline_rename_just_started = false;
         self.reparent_stamp = None;
         self.flag_paint_stamp = None;
-        self.time_bar_drag = None;
-        self.value_bar_drag = None;
+        if self.bars.cancel_all(target.session_mut())? {
+            target.sync_links()?;
+        }
         self.resizing = None;
         self.context_menu.clear_target();
         if !target.pending_transaction().is_some_and(|tx| {
@@ -606,15 +604,11 @@ impl TimelineWidget {
                     out.accept(view_out);
                 }
             }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.time_bar_drag = None;
-                self.value_bar_drag = None;
-            }
             if !self
                 .bars
                 .value_bar_interactive(target.session(), target.doc())
             {
-                self.value_bar_drag = None;
+                self.bars.pointer_up_value_bar();
             }
             if target.pending_transaction().is_some() {
                 ui.disable();
@@ -1208,7 +1202,7 @@ impl TimelineWidget {
         if !focused || !ui.is_enabled() || local.is_none() {
             self.resizing = None;
         }
-        let range_bar_active = self.time_bar_drag.is_some() || self.value_bar_drag.is_some();
+        let range_bar_active = self.bars.is_dragging();
         let hovered = local
             .filter(|p| {
                 focused
@@ -1327,8 +1321,10 @@ impl TimelineWidget {
             if res.session_changed {
                 out.needs_redraw = true;
             }
-            if let Some(track) = res.begin_rename {
-                self.begin_inline_rename(target.doc(), track);
+            if let Some(track) = res.begin_rename
+                && inline_rename_edit_rect(canvas, target, track).is_some()
+                && self.begin_inline_rename(target.doc(), track)
+            {
                 out.needs_redraw = true;
             }
             if let Some(clip) = res.drill_into_clip {
@@ -1389,8 +1385,14 @@ impl TimelineWidget {
             Some(&self.outliner),
             self.inline_rename.active_track(),
         );
-        if headers > 0.0 && self.inline_rename.is_active() {
-            self.inline_rename_overlay(ui, canvas, target, first_input, out)?;
+        if self.inline_rename.is_active() {
+            if headers > 0.0 {
+                self.inline_rename_overlay(ui, canvas, target, first_input, out)?;
+            } else {
+                self.inline_rename.cancel();
+                self.inline_rename_just_started = false;
+                out.needs_redraw = true;
+            }
         }
 
         // Paint and interact with optional TimeRangeBar & ValueRangeBar
@@ -1412,6 +1414,8 @@ impl TimelineWidget {
                 );
             }
             self.time_range_bar_ui(ui, bar_rect, target, first_input, out)?;
+        } else if self.bars.time_drag().is_some() {
+            self.bars.pointer_up_time_bar();
         }
         if show_value_bar {
             let panes = target.session().viewport.pane_y_ranges();
@@ -1435,7 +1439,11 @@ impl TimelineWidget {
                     Stroke::new(1.0, self.config.theme.border),
                 );
                 self.value_range_bar_ui(ui, bar_rect, target, first_input, out)?;
+            } else if self.bars.value_drag().is_some() {
+                self.bars.pointer_up_value_bar();
             }
+        } else if self.bars.value_drag().is_some() {
+            self.bars.pointer_up_value_bar();
         }
 
         let viewport = &target.session().viewport;
@@ -1517,24 +1525,20 @@ impl TimelineWidget {
         let Some(track_id) = self.inline_rename.active_track() else {
             return Ok(());
         };
-        let viewport = &target.session().viewport;
-        let header = header_rect(canvas, viewport);
-        let clip = header_rows_clip(header, viewport);
-        let Some(&row) = target
-            .snapshot()
-            .visible_rows
-            .iter()
-            .find(|r| r.track_id == track_id)
-        else {
+        if !target.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+            || target.doc().ensure_track_editable(track_id).is_err()
+        {
             self.inline_rename.cancel();
             self.inline_rename_just_started = false;
-            return Ok(());
-        };
-        let layout = header_row_layout(header, row);
-        let edit_rect = layout.name.intersect(clip).shrink2(vec2(1.0, 2.0));
-        if !edit_rect.is_positive() {
+            out.needs_redraw = true;
             return Ok(());
         }
+        let Some(edit_rect) = inline_rename_edit_rect(canvas, target, track_id) else {
+            self.inline_rename.cancel();
+            self.inline_rename_just_started = false;
+            out.needs_redraw = true;
+            return Ok(());
+        };
         let id = ui.scope_id().with(("inline-rename", track_id));
         let response = ui.put(
             edit_rect,
@@ -1560,20 +1564,27 @@ impl TimelineWidget {
         });
         if escape || !focused {
             self.inline_rename.cancel();
+            self.inline_rename_just_started = false;
             ui.memory_mut(|m| m.surrender_focus(id));
             out.needs_redraw = true;
         } else if enter || response.lost_focus() {
             match self.inline_rename.commit(target.doc()) {
-                Ok(Some(delta)) => {
-                    if target.apply_edit(&delta, "Rename track")?.is_some() {
+                Ok(Some(delta)) => match target.apply_edit(&delta, "Rename track") {
+                    Ok(Some(_)) => {
                         out.needs_redraw = true;
                         out.committed = target.last_commit().cloned();
                         out.project(target)?;
                     }
-                }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.inline_rename.cancel();
+                        self.inline_rename_just_started = false;
+                    }
+                },
                 Ok(None) => {}
                 Err(_) => {
                     self.inline_rename.cancel();
+                    self.inline_rename_just_started = false;
                 }
             }
             ui.memory_mut(|m| m.surrender_focus(id));
@@ -1593,29 +1604,11 @@ impl TimelineWidget {
         if !rect.is_positive() {
             return Ok(());
         }
-        let domain = match self.time_bar_drag {
-            Some(drag) => drag.domain(),
-            None => match self.bars.time_bar_domain(target.session(), target.doc()) {
-                Ok(d) => d,
-                Err(_) => return Ok(()),
-            },
-        };
         let config = RangeBarConfig {
             track_px: rect.width().max(1.0),
-            min_thumb_px: 18.0,
+            min_thumb_px: 18.0_f32.min(rect.width().max(1.0)),
             handle_hit_px: 6.0,
         };
-        let Ok(geom) = target.time_range_bar(domain, config) else {
-            return Ok(());
-        };
-        let theme = self.config.theme;
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0, theme.header);
-        painter.line_segment(
-            [rect.left_top(), rect.right_top()],
-            Stroke::new(1.0, theme.border),
-        );
-
         let response = ui.interact(
             rect,
             ui.scope_id().with("time-range-bar"),
@@ -1624,64 +1617,94 @@ impl TimelineWidget {
         let pointer_x = ui
             .input(|i| i.pointer.interact_pos())
             .map(|p| (p.x - rect.left()).clamp(0.0, rect.width()));
+        let blocked = target.pending_transaction().is_some() || !ui.is_enabled();
+
+        if first_input {
+            let mut changed = false;
+            let cancel_requested = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if self.bars.time_drag().is_some() {
+                if blocked || cancel_requested {
+                    changed |= self.bars.cancel_time_bar(target.session_mut())?;
+                } else {
+                    if let Some(x) = pointer_x {
+                        changed |= self.bars.pointer_move_time_bar(target.session_mut(), x)?;
+                    }
+                    if !primary_down {
+                        self.bars.pointer_up_time_bar();
+                    }
+                }
+            } else if !blocked {
+                if response.double_clicked_by(egui::PointerButton::Primary) {
+                    changed |= with_session_and_doc(target, |session, doc| {
+                        self.bars.double_click_time_bar(session, doc)
+                    })?;
+                } else if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(press_x) = ui
+                        .input(|i| i.pointer.press_origin())
+                        .map(|p| (p.x - rect.left()).clamp(0.0, rect.width()))
+                    {
+                        changed |= with_session_and_doc(target, |session, doc| {
+                            self.bars
+                                .pointer_down_time_bar(session, doc, config, press_x)
+                        })?;
+                    }
+                    if self.bars.time_drag().is_some() {
+                        if cancel_requested {
+                            changed |= self.bars.cancel_time_bar(target.session_mut())?;
+                        } else {
+                            if let Some(x) = pointer_x {
+                                changed |=
+                                    self.bars.pointer_move_time_bar(target.session_mut(), x)?;
+                            }
+                            if !primary_down {
+                                self.bars.pointer_up_time_bar();
+                            }
+                        }
+                    }
+                } else if response.clicked_by(egui::PointerButton::Primary)
+                    && let Some(x) = pointer_x
+                    && let Ok(pre_geom) =
+                        self.bars
+                            .time_bar_geometry(target.session(), target.doc(), config)
+                    && matches!(
+                        pre_geom.hit_test(x),
+                        RangeBarHit::Before | RangeBarHit::After
+                    )
+                {
+                    changed |= with_session_and_doc(target, |session, doc| {
+                        self.bars.pointer_down_time_bar(session, doc, config, x)
+                    })?;
+                }
+            }
+            if changed {
+                target.sync_links()?;
+                out.needs_redraw = true;
+            }
+        }
+
+        let Ok(geom) = self
+            .bars
+            .time_bar_geometry(target.session(), target.doc(), config)
+        else {
+            return Ok(());
+        };
         let hover_hit = if response.hovered() {
-            pointer_x.map(|x| TimeRangeBar::hit_test(&geom, x))
+            pointer_x.map(|x| geom.hit_test(x))
         } else {
             None
         };
 
-        if first_input && target.pending_transaction().is_none() && ui.is_enabled() {
-            if response.double_clicked_by(egui::PointerButton::Primary) {
-                self.time_bar_drag = None;
-                if target.frame_all()? {
-                    out.needs_redraw = true;
-                } else if let Some(work) = target.work_range() {
-                    out.needs_redraw |= target.mutate_viewport(|v| {
-                        let _ = v.frame_ticks(work.start(), work.end(), true);
-                    })?;
-                }
-            }
-            if self.time_bar_drag.is_some()
-                && ui.input(|i| !i.focused || i.key_pressed(Key::Escape))
-                && let Some(drag) = self.time_bar_drag.take()
-            {
-                let orig = TimeRangeBar::cancel_drag(&drag);
-                out.needs_redraw |= target.set_time_window(orig)?;
-            }
-            if response.drag_started_by(egui::PointerButton::Primary)
-                && let Some(x) = ui
-                    .input(|i| i.pointer.press_origin())
-                    .map(|p| (p.x - rect.left()).clamp(0.0, rect.width()))
-            {
-                if let Some(drag) = target.begin_time_range_drag(domain, config, x)? {
-                    self.time_bar_drag = Some(drag);
-                } else {
-                    out.needs_redraw |= target.jump_time_range_bar(domain, config, x)?;
-                }
-            } else if response.clicked_by(egui::PointerButton::Primary)
-                && self.time_bar_drag.is_none()
-                && let Some(x) = pointer_x
-                && matches!(
-                    TimeRangeBar::hit_test(&geom, x),
-                    RangeBarHit::Before | RangeBarHit::After
-                )
-            {
-                out.needs_redraw |= target.jump_time_range_bar(domain, config, x)?;
-            }
-            if let Some(drag) = self.time_bar_drag {
-                if let Some(x) = pointer_x {
-                    let min_span = TickReal::from(Tick((FLICKS_PER_SECOND / 1000).max(1)));
-                    let domain_span = drag.domain().max.0.abs_diff(drag.domain().min.0);
-                    let clamped_min = TickReal(min_span.0.min((domain_span / 2).max(1) as i128));
-                    out.needs_redraw |= target.apply_time_range_drag(&drag, x, clamped_min)?;
-                }
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    self.time_bar_drag = None;
-                }
-            }
-        }
+        let theme = self.config.theme;
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0, theme.header);
+        painter.line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(1.0, theme.border),
+        );
 
-        if let Some(drag) = self.time_bar_drag {
+        let time_drag = self.bars.time_drag();
+        if let Some(drag) = time_drag {
             let icon = match drag.hit() {
                 RangeBarHit::LeftHandle | RangeBarHit::RightHandle => CursorIcon::ResizeHorizontal,
                 _ => CursorIcon::Grabbing,
@@ -1697,7 +1720,7 @@ impl TimelineWidget {
             }
         }
 
-        let active = self.time_bar_drag.is_some();
+        let active = time_drag.is_some();
         let thumb_rect = Rect::from_min_max(
             pos2(rect.left() + geom.thumb_start_px, rect.top() + 2.0),
             pos2(rect.left() + geom.thumb_end_px, rect.bottom() - 2.0),
@@ -1714,7 +1737,7 @@ impl TimelineWidget {
         };
         painter.rect_filled(thumb_rect, 4, fill);
         let grip_color = |hit: RangeBarHit| {
-            if self.time_bar_drag.is_some_and(|d| d.hit() == hit) || hover_hit == Some(hit) {
+            if time_drag.is_some_and(|d| d.hit() == hit) || hover_hit == Some(hit) {
                 theme.hover_accent
             } else {
                 alpha(theme.text, 0.65)
@@ -1748,27 +1771,11 @@ impl TimelineWidget {
         if !rect.is_positive() {
             return Ok(());
         }
-        let window = target.value_window();
-        let domain = self.value_bar_drag.map_or_else(
-            || self.bars.value_bar_domain(target.session(), target.doc()),
-            |d| d.domain(),
-        );
         let config = RangeBarConfig {
             track_px: rect.height().max(1.0),
-            min_thumb_px: 18.0,
+            min_thumb_px: 18.0_f32.min(rect.height().max(1.0)),
             handle_hit_px: 6.0,
         };
-        let Ok(geom) = target.value_range_bar(domain, config) else {
-            return Ok(());
-        };
-        let theme = self.config.theme;
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0, theme.header);
-        painter.line_segment(
-            [rect.left_top(), rect.left_bottom()],
-            Stroke::new(1.0, theme.border),
-        );
-
         let response = ui.interact(
             rect,
             ui.scope_id().with("value-range-bar"),
@@ -1777,65 +1784,94 @@ impl TimelineWidget {
         let pointer_y = ui
             .input(|i| i.pointer.interact_pos())
             .map(|p| (rect.bottom() - p.y).clamp(0.0, rect.height()));
+        let blocked = target.pending_transaction().is_some() || !ui.is_enabled();
+
+        if first_input {
+            let mut changed = false;
+            let cancel_requested = ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if self.bars.value_drag().is_some() {
+                if blocked || cancel_requested {
+                    changed |= self.bars.cancel_value_bar(target.session_mut())?;
+                } else {
+                    if let Some(y) = pointer_y {
+                        changed |= self.bars.pointer_move_value_bar(target.session_mut(), y)?;
+                    }
+                    if !primary_down {
+                        self.bars.pointer_up_value_bar();
+                    }
+                }
+            } else if !blocked {
+                if response.double_clicked_by(egui::PointerButton::Primary) {
+                    changed |= with_session_and_doc(target, |session, doc| {
+                        self.bars.double_click_value_bar(session, doc)
+                    })?;
+                } else if response.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(press_y) = ui
+                        .input(|i| i.pointer.press_origin())
+                        .map(|p| (rect.bottom() - p.y).clamp(0.0, rect.height()))
+                    {
+                        changed |= with_session_and_doc(target, |session, doc| {
+                            self.bars
+                                .pointer_down_value_bar(session, doc, config, press_y)
+                        })?;
+                    }
+                    if self.bars.value_drag().is_some() {
+                        if cancel_requested {
+                            changed |= self.bars.cancel_value_bar(target.session_mut())?;
+                        } else {
+                            if let Some(y) = pointer_y {
+                                changed |=
+                                    self.bars.pointer_move_value_bar(target.session_mut(), y)?;
+                            }
+                            if !primary_down {
+                                self.bars.pointer_up_value_bar();
+                            }
+                        }
+                    }
+                } else if response.clicked_by(egui::PointerButton::Primary)
+                    && let Some(y) = pointer_y
+                    && let Ok(pre_geom) =
+                        self.bars
+                            .value_bar_geometry(target.session(), target.doc(), config)
+                    && matches!(
+                        pre_geom.hit_test(y),
+                        RangeBarHit::Before | RangeBarHit::After
+                    )
+                {
+                    changed |= with_session_and_doc(target, |session, doc| {
+                        self.bars.pointer_down_value_bar(session, doc, config, y)
+                    })?;
+                }
+            }
+            if changed {
+                target.sync_links()?;
+                out.needs_redraw = true;
+            }
+        }
+
+        let Ok(geom) = self
+            .bars
+            .value_bar_geometry(target.session(), target.doc(), config)
+        else {
+            return Ok(());
+        };
         let hover_hit = if response.hovered() {
-            pointer_y.map(|y| ValueRangeBar::hit_test(&geom, y))
+            pointer_y.map(|y| geom.hit_test(y))
         } else {
             None
         };
 
-        if first_input && target.pending_transaction().is_none() && ui.is_enabled() {
-            if response.double_clicked_by(egui::PointerButton::Primary) {
-                self.value_bar_drag = None;
-                let fit = self.bars.value_bar_domain(target.session(), target.doc());
-                out.needs_redraw |= target.mutate_viewport(|v| {
-                    v.value_min = fit[0];
-                    v.value_max = fit[1];
-                })?;
-            }
-            if self.value_bar_drag.is_some()
-                && ui.input(|i| !i.focused || i.key_pressed(Key::Escape))
-                && let Some(drag) = self.value_bar_drag.take()
-            {
-                let [lo, hi] = ValueRangeBar::cancel_drag(&drag);
-                out.needs_redraw |= target.mutate_viewport(|v| {
-                    v.value_min = lo;
-                    v.value_max = hi;
-                })?;
-            }
-            if response.drag_started_by(egui::PointerButton::Primary)
-                && let Some(y) = ui
-                    .input(|i| i.pointer.press_origin())
-                    .map(|p| (rect.bottom() - p.y).clamp(0.0, rect.height()))
-            {
-                if let Some(drag) = target.begin_value_range_drag(domain, config, y)? {
-                    self.value_bar_drag = Some(drag);
-                } else {
-                    out.needs_redraw |= target.jump_value_range_bar(domain, config, y)?;
-                }
-            } else if response.clicked_by(egui::PointerButton::Primary)
-                && self.value_bar_drag.is_none()
-                && let Some(y) = pointer_y
-                && matches!(
-                    ValueRangeBar::hit_test(&geom, y),
-                    RangeBarHit::Before | RangeBarHit::After
-                )
-            {
-                out.needs_redraw |= target.jump_value_range_bar(domain, config, y)?;
-            }
-            if let Some(drag) = self.value_bar_drag {
-                if let Some(y) = pointer_y {
-                    let domain_span = (drag.domain()[1] - drag.domain()[0]).abs();
-                    let win_span = (window[1] - window[0]).abs().max(1e-9);
-                    let min_span = (domain_span * 1e-4).min(win_span).max(1e-9);
-                    out.needs_redraw |= target.apply_value_range_drag(&drag, y, min_span)?;
-                }
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    self.value_bar_drag = None;
-                }
-            }
-        }
+        let theme = self.config.theme;
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0, theme.header);
+        painter.line_segment(
+            [rect.left_top(), rect.left_bottom()],
+            Stroke::new(1.0, theme.border),
+        );
 
-        if let Some(drag) = self.value_bar_drag {
+        let value_drag = self.bars.value_drag();
+        if let Some(drag) = value_drag {
             let icon = match drag.hit() {
                 RangeBarHit::LeftHandle | RangeBarHit::RightHandle => CursorIcon::ResizeVertical,
                 _ => CursorIcon::Grabbing,
@@ -1851,7 +1887,7 @@ impl TimelineWidget {
             }
         }
 
-        let active = self.value_bar_drag.is_some();
+        let active = value_drag.is_some();
         let thumb_rect = Rect::from_min_max(
             pos2(rect.left() + 2.0, rect.bottom() - geom.thumb_end_px),
             pos2(rect.right() - 2.0, rect.bottom() - geom.thumb_start_px),
@@ -1963,6 +1999,7 @@ impl TimelineWidget {
             self.outliner.cancel_reparent_drag();
             self.outliner.cancel_flag_paint();
             self.inline_rename.cancel();
+            self.inline_rename_just_started = false;
             self.hover_sample = None;
             let is_origin = target
                 .pending_transaction()
@@ -2169,6 +2206,7 @@ impl TimelineWidget {
                             continue;
                         }
                         // F2 begins inline track rename for the primary selected editable track
+                        // only when its Outliner row has a visible input rect.
                         if key == Key::F2
                             && !repeat
                             && !menu_open
@@ -2177,6 +2215,7 @@ impl TimelineWidget {
                             && !self.inline_rename.is_active()
                             && target.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
                             && let Some(track) = target.session().selection.primary_track()
+                            && inline_rename_edit_rect(response.rect, target, track).is_some()
                             && self.begin_inline_rename(target.doc(), track)
                         {
                             out.needs_redraw = true;
@@ -2401,16 +2440,15 @@ impl TimelineWidget {
                         begin_rename = Some(row.track_id);
                         ui.close();
                     }
+                    if matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Quat)
+                        && ui
+                            .add(Button::selectable(row.curve_pinned, "Pin curve"))
+                            .clicked()
+                    {
+                        toggle_curve_pin = Some(row.track_id);
+                        ui.close();
+                    }
                     match row.kind {
-                        VisibleTrackKind::Curve => {
-                            if ui
-                                .add(Button::selectable(row.curve_pinned, "Pin curve"))
-                                .clicked()
-                            {
-                                toggle_curve_pin = Some(row.track_id);
-                                ui.close();
-                            }
-                        }
                         VisibleTrackKind::Marker => {
                             if ui
                                 .add_enabled(
@@ -2486,7 +2524,9 @@ impl TimelineWidget {
                 };
                 if response.clicked() {
                     match row.kind {
-                        VisibleTrackKind::Curve => toggle_curve_pin = Some(row.track_id),
+                        VisibleTrackKind::Curve | VisibleTrackKind::Quat => {
+                            toggle_curve_pin = Some(row.track_id);
+                        }
                         VisibleTrackKind::Marker
                             if caps.contains(Caps::TRACK_PROPERTIES) && !row.effective_locked =>
                         {
@@ -2542,6 +2582,7 @@ impl TimelineWidget {
         if let Some(track) = toggle_curve_pin {
             target.toggle_pin_curve(track);
             out.needs_redraw = true;
+            out.project(target)?;
         }
         if let Some(track) = toggle_ruler_pin
             && let Some(delta) = OutlinerController::plan_toggle_ruler_pinned(target.doc(), track)?
@@ -2933,6 +2974,54 @@ fn timeline_key(key: Key) -> Option<TimelineKey> {
         Key::ArrowDown => TimelineKey::Down,
         _ => return None,
     })
+}
+
+fn inline_rename_edit_rect(
+    canvas: Rect,
+    target: &TimelineEditor<'_>,
+    track_id: TrackId,
+) -> Option<Rect> {
+    let viewport = &target.session().viewport;
+    if viewport.layout.header_width_px <= 0.0 {
+        return None;
+    }
+    let header = header_rect(canvas, viewport);
+    let clip = header_rows_clip(header, viewport);
+    let &row = target
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == track_id)?;
+    let layout = header_row_layout(header, row);
+    let edit_rect = layout.name.intersect(clip).shrink2(vec2(1.0, 2.0));
+    edit_rect.is_positive().then_some(edit_rect)
+}
+
+/// Panic-safe, zero-allocation bridge giving a closure simultaneous
+/// `(&mut TimelineSession, &TimelineDoc)` access over a [`TimelineEditor`].
+fn with_session_and_doc<R>(
+    target: &mut TimelineEditor<'_>,
+    f: impl FnOnce(&mut TimelineSession, &TimelineDoc) -> R,
+) -> R {
+    struct Restore<'a, 'b> {
+        target: &'a mut TimelineEditor<'b>,
+        session: Option<TimelineSession>,
+    }
+    impl Drop for Restore<'_, '_> {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take() {
+                *self.target.session_mut() = session;
+            }
+        }
+    }
+    let dummy = TimelineSession::new(target.session().id(), target.session().viewport);
+    let session = core::mem::replace(target.session_mut(), dummy);
+    let mut guard = Restore {
+        target,
+        session: Some(session),
+    };
+    let Restore { target, session } = &mut guard;
+    f(session.as_mut().expect("session held"), target.doc())
 }
 
 fn cursor_icon(hint: CursorHint) -> CursorIcon {

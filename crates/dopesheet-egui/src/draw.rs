@@ -2070,7 +2070,7 @@ impl<'a> Batch<'a> {
 
     fn reserve_diamonds(&mut self, count: usize) {
         if count > 0 {
-            self.mesh.reserve_vertices(count * 8);
+            self.mesh.reserve_vertices(count * 9);
             self.mesh.reserve_triangles(count * 10 + 2);
         }
     }
@@ -2220,8 +2220,18 @@ impl<'a> Batch<'a> {
                 }
             }
             KeyframeType::Jitter => {
+                // Emit 8 center-anchored convex triangles directly so the concave star
+                // never relies on convex-only `Path::fill` fan triangulation.
                 let star = four_point_star(center, radius * 1.15, radius * 0.42);
-                self.polygon(&star, color);
+                let base = self.mesh.vertices.len() as u32;
+                self.mesh.colored_vertex(center, color);
+                for p in star {
+                    self.mesh.colored_vertex(p, color);
+                }
+                for i in 0..8u32 {
+                    self.mesh
+                        .add_triangle(base, base + 1 + i, base + 1 + ((i + 1) % 8));
+                }
             }
             KeyframeType::MovingHold => {
                 self.mesh.add_colored_rect(
@@ -2305,7 +2315,10 @@ pub(crate) fn header_row_layout(header: Rect, row: VisibleTrackRow) -> HeaderRow
             )
         })
     });
-    let pinnable = matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Marker);
+    let pinnable = matches!(
+        row.kind,
+        VisibleTrackKind::Curve | VisibleTrackKind::Quat | VisibleTrackKind::Marker
+    );
     let pin = (pinnable && header.width() >= 166.0 && row.height_px >= 14.0).then(|| {
         let base_right = flags.map_or(header.right() - 4.0, |f| f[0].left() - 2.0);
         Rect::from_center_size(
@@ -2544,7 +2557,7 @@ pub(crate) fn render_headers_with_state(
         // Curve Pin / Marker Ruler Pin button
         if let Some(pin_rect) = layout.pin {
             let pinned = match row.kind {
-                VisibleTrackKind::Curve => row.curve_pinned,
+                VisibleTrackKind::Curve | VisibleTrackKind::Quat => row.curve_pinned,
                 VisibleTrackKind::Marker => row.ruler_pinned,
                 _ => false,
             };

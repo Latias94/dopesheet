@@ -635,3 +635,587 @@ fn context_menu_studio_actions_and_subsequence_breadcrumb_drill_in_work() {
         .unwrap();
     assert_eq!(rename_res.begin_rename, Some(track));
 }
+
+#[test]
+fn hdr_color_rgba_inspector_view_only_never_clamps_or_mutates() {
+    let mut doc = TimelineDoc::new(DocId(807));
+    let (r, rk) = test_curve(&mut doc, None, "Color R", &[(200, 12.0)]);
+    let (g, _) = test_curve(&mut doc, None, "Color G", &[(200, -0.5)]);
+    let (b, _) = test_curve(&mut doc, None, "Color B", &[(200, 2.0)]);
+    let (a, _) = test_curve(&mut doc, None, "Color A", &[(200, 1.5)]);
+    doc.add_channel_group(ChannelGroup::ColorRgba([r, g, b, a]))
+        .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().selection.keys.push((r, rk[0]));
+    let stamp_before = ws.doc().stamp();
+    let head_before = ws.doc().history_head();
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let mut last_frame = None;
+    for _ in 0..5 {
+        last_frame = Some(inspector_frame(
+            &mut harness,
+            &mut inspector,
+            &mut ws,
+            vec![],
+            Modifiers::NONE,
+        ));
+    }
+    text_rect(last_frame.as_ref().unwrap(), "HDR");
+
+    assert_eq!(
+        ws.doc().curve_track(r).unwrap().values()[0].to_bits(),
+        12.0_f64.to_bits()
+    );
+    assert_eq!(
+        ws.doc().curve_track(g).unwrap().values()[0].to_bits(),
+        (-0.5_f64).to_bits()
+    );
+    assert_eq!(
+        ws.doc().curve_track(b).unwrap().values()[0].to_bits(),
+        2.0_f64.to_bits()
+    );
+    assert_eq!(
+        ws.doc().curve_track(a).unwrap().values()[0].to_bits(),
+        1.5_f64.to_bits()
+    );
+    assert_eq!(ws.doc().stamp(), stamp_before);
+    assert_eq!(ws.doc().history_head(), head_before);
+    assert_eq!(ws.history().undo_len(), 0);
+    assert!(ws.active_compound_edit().is_none());
+}
+
+fn inspector_pane_frame(
+    harness: &mut Headless,
+    inspector: &mut TimelineInspector,
+    host: &mut MultiViewHost,
+    pane: dopesheet::SessionId,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+) -> (FullOutput, bool) {
+    let mut changed = false;
+    let frame = harness.panel(events, modifiers, |ui| {
+        changed = inspector.show_pane(ui, host, pane).unwrap();
+    });
+    (frame, changed)
+}
+
+#[test]
+fn host_managed_compound_inspector_drag_live_preview_and_single_undo_immediate_and_external() {
+    let mut doc = TimelineDoc::new(DocId(808));
+    let (r, rk) = test_curve(&mut doc, None, "Color R", &[(200, 0.2), (600, 0.8)]);
+    let (g, _) = test_curve(&mut doc, None, "Color G", &[(200, 0.4), (600, 0.6)]);
+    let (b, _) = test_curve(&mut doc, None, "Color B", &[(200, 0.6), (600, 0.4)]);
+    let (a, _) = test_curve(&mut doc, None, "Color A", &[(200, 1.0), (600, 1.0)]);
+    doc.add_channel_group(ChannelGroup::ColorRgba([r, g, b, a]))
+        .unwrap();
+
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let pane_a = host.create_pane(viewport()).unwrap();
+    let pane_b = host.create_pane(viewport()).unwrap();
+    host.pane_mut(pane_a)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .push((r, rk[0]));
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let (frame0, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![],
+        Modifiers::NONE,
+    );
+    let r_pos = text_rect(&frame0, "0.200").center();
+
+    // --- CommitPolicy::Immediate: multi-frame live preview across panes + single Undo ---
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        press(r_pos, PointerButton::Primary, true, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    let drag_mid = pos2(r_pos.x + 60.0, r_pos.y);
+    let (_, changed_mid) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![Event::PointerMoved(drag_mid)],
+        Modifiers::NONE,
+    );
+    assert!(!changed_mid, "mid-drag must preview without committing");
+    let (owner, active) = host
+        .active_compound_edit()
+        .expect("host must track live compound edit session");
+    assert_eq!(owner, pane_a);
+    assert!(!active.is_frozen());
+    let preview_val = active.current_values()[0];
+    assert!(preview_val > 0.2, "drag right must raise preview value");
+    assert_eq!(
+        host.doc().curve_track(r).unwrap().values()[0],
+        0.2,
+        "committed curve remains untouched until release"
+    );
+    // Live preview must survive snapshot rebuilds on BOTH panes
+    let preview_stamp_before = host.doc().active_preview_stamp();
+    assert!(preview_stamp_before.is_some());
+    host.rebuild_snapshot(pane_a).unwrap();
+    host.rebuild_snapshot(pane_b).unwrap();
+    assert_eq!(host.doc().active_preview_stamp(), preview_stamp_before);
+    assert!(host.active_compound_edit().is_some());
+
+    // Release mouse -> single-Undo commit
+    let drag_end = pos2(r_pos.x + 80.0, r_pos.y);
+    let (_, changed_end) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        press(drag_end, PointerButton::Primary, false, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(changed_end);
+    assert!(host.active_compound_edit().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    let committed_r = host.doc().curve_track(r).unwrap().values()[0];
+    assert!(committed_r > 0.2);
+    assert_eq!(host.history().undo_len(), 1);
+    host.undo().unwrap().unwrap();
+    assert_eq!(host.doc().curve_track(r).unwrap().values()[0], 0.2);
+
+    // --- CommitPolicy::External: release freezes PreviewStamp until host accepts ---
+    host.set_commit_policy(CommitPolicy::External);
+    let (frame_ext, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![],
+        Modifiers::NONE,
+    );
+    let r_pos_ext = text_rect(&frame_ext, "0.200").center();
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        press(r_pos_ext, PointerButton::Primary, true, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    let drag_ext = pos2(r_pos_ext.x + 50.0, r_pos_ext.y);
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![Event::PointerMoved(drag_ext)],
+        Modifiers::NONE,
+    );
+    let (_, published_ext) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        press(drag_ext, PointerButton::Primary, false, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(!published_ext);
+    assert!(host.pending_transaction().is_some());
+    let (_, frozen_cs) = host
+        .active_compound_edit()
+        .expect("External commit must keep compound preview frozen");
+    assert!(frozen_cs.is_frozen());
+    let frozen_val = frozen_cs.current_values()[0];
+    assert!(frozen_val > 0.2);
+    assert!(host.doc().active_preview_stamp().is_some());
+
+    // Escape while frozen awaiting host approval must NOT drop the frozen PreviewStamp
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        key_tap(Key::Escape, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(host.pending_transaction().is_some());
+    assert!(host.doc().active_preview_stamp().is_some());
+
+    // Host approves pending transaction -> exact PreviewStamp validates & commits in 1 Undo
+    host.accept_pending().unwrap().unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(host.active_compound_edit().is_none());
+    assert_eq!(host.doc().curve_track(r).unwrap().values()[0], frozen_val);
+    assert_eq!(host.history().undo_len(), 1);
+    assert!(host.undo().unwrap().is_none());
+    host.accept_pending().unwrap().unwrap();
+    assert_eq!(host.doc().curve_track(r).unwrap().values()[0], 0.2);
+
+    // --- Escape mid-drag (unfrozen) cancels lease cleanly without mutating ---
+    host.set_commit_policy(CommitPolicy::Immediate);
+    let (frame_esc, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![],
+        Modifiers::NONE,
+    );
+    let r_pos_esc = text_rect(&frame_esc, "0.200").center();
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        press(r_pos_esc, PointerButton::Primary, true, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        vec![Event::PointerMoved(pos2(r_pos_esc.x + 40.0, r_pos_esc.y))],
+        Modifiers::NONE,
+    );
+    assert!(host.active_compound_edit().is_some());
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane_a,
+        key_tap(Key::Escape, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(host.active_compound_edit().is_none());
+    assert!(host.doc().active_preview_stamp().is_none());
+    assert_eq!(host.doc().curve_track(r).unwrap().values()[0], 0.2);
+}
+
+#[test]
+fn time_range_bar_48khz_narrow_window_drag_preserves_span_and_applies_release_frame() {
+    use dopesheet::Timebase;
+    use dopesheet::studio::ViewportBarsController;
+    use dopesheet::time::TempoMap;
+    use dopesheet::view::RangeBarConfig;
+
+    let mut doc = TimelineDoc::new(DocId(809));
+    let tempo_map = TempoMap::try_new(48_000, TempoMap::default().points().to_vec()).unwrap();
+    doc.set_timebase(Timebase {
+        ticks_per_second: 48_000,
+        tempo_map,
+        ..Timebase::default()
+    })
+    .unwrap();
+    // 10-second document at 48 kHz (480_000 ticks)
+    test_curve(&mut doc, None, "Audio", &[(0, 0.0), (480_000, 1.0)]);
+
+    // 1-second narrow viewport (48_000 ticks << FLICKS_PER_SECOND / 1000 = 705_600)
+    let initial_span = 48_000.0;
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            time_min: TickReal::from(Tick(48_000)),
+            time_spanned: initial_span,
+            ..viewport()
+        },
+    )
+    .unwrap();
+
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(960.0, 480.0));
+    let (_, out0) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let canvas = out0.canvas_rect.unwrap();
+
+    let bar_cfg = RangeBarConfig {
+        track_px: canvas.width().max(1.0),
+        min_thumb_px: 18.0_f32.min(canvas.width().max(1.0)),
+        handle_hit_px: 6.0,
+    };
+    let geom = ViewportBarsController::new()
+        .time_bar_geometry(ws.session(), ws.doc(), bar_cfg)
+        .unwrap();
+    let thumb_mid_x = canvas.left() + f32::midpoint(geom.thumb_start_px, geom.thumb_end_px);
+    let bar_y = canvas.bottom() + 6.0;
+    let start_time_min = ws.session().viewport.time_min;
+
+    // Frame 1: press thumb center
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        press(
+            pos2(thumb_mid_x, bar_y),
+            PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        ),
+        Modifiers::NONE,
+    );
+    // Frame 2: drag right by 40 px while primary down
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        vec![Event::PointerMoved(pos2(thumb_mid_x + 40.0, bar_y))],
+        Modifiers::NONE,
+    );
+    let mid_time_min = ws.session().viewport.time_min;
+    assert!(mid_time_min > start_time_min);
+    assert!(
+        (ws.session().viewport.time_spanned - initial_span).abs() < 1e-2,
+        "48 kHz narrow window must NOT jump or zoom out (got span {})",
+        ws.session().viewport.time_spanned
+    );
+
+    // Frame 3: move further right AND release on the same frame -> final pointer must apply!
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut ws,
+        press(
+            pos2(thumb_mid_x + 80.0, bar_y),
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+        Modifiers::NONE,
+    );
+    let end_time_min = ws.session().viewport.time_min;
+    assert!(
+        end_time_min > mid_time_min,
+        "release-frame final pointer move must apply before clearing drag state"
+    );
+    assert!(
+        (ws.session().viewport.time_spanned - initial_span).abs() < 1e-2,
+        "narrow window span must remain preserved on release"
+    );
+}
+
+#[test]
+fn outliner_quat_pin_jitter_convex_star_cubic_hermite_warning_and_f2_visibility() {
+    use crate::draw::{header_rect, header_row_layout};
+
+    // 1. Outliner QuatTrack curve pin parity + CubicHermite opposite-hemisphere warning
+    let mut doc = TimelineDoc::new(DocId(810));
+    let mut quat = QuatTrack::default();
+    quat.insert_key(Tick(100), [0.0, 0.0, 0.0, 1.0], QuatInterp::CubicHermite)
+        .unwrap();
+    quat.insert_key(Tick(400), [0.0, 0.0, 0.0, -1.0], QuatInterp::CubicHermite)
+        .unwrap();
+    let qt = doc.add_track(None, TrackKind::Quat(quat)).unwrap();
+    doc.set_track_properties(
+        qt,
+        TrackProperties {
+            name: "Quat Root".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(1000.0, 480.0));
+    let (_, out0) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let canvas = out0.canvas_rect.unwrap();
+    let header = header_rect(canvas, &ws.session().viewport);
+    let row = ws.snapshot().visible_rows[0];
+    let pin_rect = header_row_layout(header, row)
+        .pin
+        .expect("QuatTrack row must expose Outliner curve pin button");
+    for down in [true, false] {
+        widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(
+                pin_rect.center(),
+                PointerButton::Primary,
+                down,
+                Modifiers::NONE,
+            ),
+            Modifiers::NONE,
+        );
+    }
+    assert!(
+        ws.session().pinned_curves.contains(&qt),
+        "clicking QuatTrack Outliner pin must pin it for CurveIsolationMode"
+    );
+    assert!(ws.snapshot().visible_rows[0].curve_pinned);
+
+    // 2. QuatTrack CubicHermite hemisphere fixup displays explicit warning & button label
+    ws.session_mut().selection.tracks = vec![qt];
+    let mut inspector = TimelineInspector::new();
+    let mut insp_harness = Headless::new(vec2(420.0, 620.0));
+    let frame = inspector_frame(
+        &mut insp_harness,
+        &mut inspector,
+        &mut ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    let fixup_btn = text_rect(&frame, "Fixup: alters CubicHermite trajectory (Undoable)").center();
+    for down in [true, false] {
+        inspector_frame(
+            &mut insp_harness,
+            &mut inspector,
+            &mut ws,
+            press(fixup_btn, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    assert_eq!(
+        InspectorModel::inspect_quat_track(ws.doc(), qt)
+            .unwrap()
+            .discontinuity_count,
+        0
+    );
+    assert_eq!(ws.history().undo_len(), 1);
+
+    // 3. KeyframeType::Jitter 4-point star emits 8 center-anchored convex triangles
+    let mut jdoc = TimelineDoc::new(DocId(811));
+    let mut jcurve = CurveTrack::default();
+    let jkey = jcurve
+        .insert_key(CurveKey::new(Tick(200), 0.5, KeyTangent::default()))
+        .unwrap();
+    jcurve.set_key_type(jkey, KeyframeType::Jitter).unwrap();
+    let _ = jdoc.add_track(None, TrackKind::Curve(jcurve)).unwrap();
+    let mut jws = DopesheetWorkspace::from_doc(jdoc, viewport()).unwrap();
+    jws.rebuild_snapshot().unwrap();
+    let theme = TimelineTheme::dark_studio();
+    let mut draw_harness = Headless::new(vec2(1000.0, 480.0));
+    let draw_out = draw_harness.frame(vec![], Modifiers::NONE, |ui| {
+        let rect = Rect::from_min_size(pos2(220.0, 0.0), vec2(780.0, 480.0));
+        render_snapshot_to_painter(
+            ui.painter(),
+            rect,
+            jws.doc(),
+            &jws.session().viewport,
+            jws.snapshot(),
+            &theme,
+        );
+    });
+    let mut jitter_tri_count = 0usize;
+    for ClippedShape { shape, .. } in &draw_out.shapes {
+        if let Shape::Mesh(mesh) = shape {
+            assert!(mesh.is_valid());
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                if v0.color == theme.key_jitter
+                    && v1.color == theme.key_jitter
+                    && v2.color == theme.key_jitter
+                {
+                    let a = v1.pos - v0.pos;
+                    let b = v2.pos - v0.pos;
+                    let cross = a.x * b.y - a.y * b.x;
+                    assert!(
+                        cross > 0.0,
+                        "jitter star triangle must have consistent positive CW winding"
+                    );
+                    jitter_tri_count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        jitter_tri_count, 8,
+        "Jitter 4-point star must triangulate as 8 center-anchored convex triangles"
+    );
+
+    // 4. F2 Inline Rename refuses activation when track row is hidden/filtered and cancels on disappearance
+    let mut f2_ws = ws;
+    f2_ws.session_mut().selection.tracks = vec![qt];
+    // Hide header -> F2 must NOT activate inline rename
+    widget.config.track_header_width = 0.0;
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        key_tap(Key::F2, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(
+        !widget.inline_rename().is_active(),
+        "F2 must not trap focus when Outliner header is hidden"
+    );
+
+    // Restore header, filter out the track -> F2 must NOT activate inline rename
+    widget.config.track_header_width = 220.0;
+    f2_ws
+        .set_track_filter(TrackFilter {
+            name_query: "NonExistentFilter".into(),
+            ..TrackFilter::default()
+        })
+        .unwrap();
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        key_tap(Key::F2, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert!(
+        !widget.inline_rename().is_active(),
+        "F2 must not activate inline rename for a track not in visible_rows"
+    );
+
+    // Clear filter -> F2 activates, then filtering out the track cancels cleanly
+    f2_ws.set_track_filter(TrackFilter::default()).unwrap();
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        key_tap(Key::F2, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert_eq!(widget.inline_rename().active_track(), Some(qt));
+    f2_ws
+        .set_track_filter(TrackFilter {
+            name_query: "HideActiveRename".into(),
+            ..TrackFilter::default()
+        })
+        .unwrap();
+    widget_frame(
+        &mut harness,
+        &mut widget,
+        &mut f2_ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    assert!(
+        !widget.inline_rename().is_active(),
+        "inline rename must cancel cleanly when its target row disappears"
+    );
+}
