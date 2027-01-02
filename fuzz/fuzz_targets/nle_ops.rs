@@ -178,7 +178,7 @@ fuzz_target!(|input: FuzzInput| {
             }
         };
 
-        let Ok(plan) = plan_result else {
+        let Ok(Some(plan)) = plan_result.map(dopesheet::EditOutcome::into_inner) else {
             continue;
         };
 
@@ -186,8 +186,10 @@ fuzz_target!(|input: FuzzInput| {
             + doc.clip_track(track_b).unwrap().clips().len();
         let before_head = doc.history_head();
 
-        if let Ok(applied) = apply_plan(&mut doc, &plan) {
-            history.record(applied, "fuzz-nle");
+        if let Ok(Some(applied)) =
+            apply_plan(&mut doc, &plan).map(dopesheet::EditOutcome::into_inner)
+        {
+            let _ = history.record(applied, "fuzz-nle");
             if doc.history_head() != before_head {
                 let after_count = doc.clip_track(track_a).unwrap().clips().len()
                     + doc.clip_track(track_b).unwrap().clips().len();

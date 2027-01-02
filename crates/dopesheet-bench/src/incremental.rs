@@ -1693,4 +1693,773 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn v08_color_rgba_strip_and_channel_drag_zero_alloc() {
+        use dopesheet::curve::Interpolation;
+        use dopesheet::model::ChannelGroup;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let linear = KeyTangent {
+            interpolation: Interpolation::Linear,
+            ..KeyTangent::default()
+        };
+        let mut doc = TimelineDoc::new(DocId(801));
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        let mut make_ch = |v0: f64, v1: f64| {
+            let mut c = CurveTrack::default();
+            let k0 = c.insert_key(CurveKey::new(Tick::ZERO, v0, linear)).unwrap();
+            let k1 = c
+                .insert_key(CurveKey::new(Tick(2 * SEC), v1, linear))
+                .unwrap();
+            let id = doc.add_track(Some(group), TrackKind::Curve(c)).unwrap();
+            (id, k0, k1)
+        };
+        let (r, _, r_k1) = make_ch(0.0, 0.25);
+        let (g, _, _) = make_ch(0.2, 0.8);
+        let (b, _, _) = make_ch(0.5, 0.5);
+        let (a, _, _) = make_ch(1.0, 1.0);
+        let cg = doc
+            .add_channel_group(ChannelGroup::ColorRgba([r, g, b, a]))
+            .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            canvas_px: (600., 300.),
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(801), viewport);
+        session.follow_active_preview = true;
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        assert_eq!(snapshot.row_color_ramp_strips(0).len(), 1);
+        assert_eq!(snapshot.row_color_ramp_strips(0)[0].group_id, cg);
+
+        let lease = doc
+            .begin_local_lease(
+                SessionId(801),
+                &[(r, vec![r_k1])],
+                LocalEditIntent::default(),
+            )
+            .unwrap();
+        // Warm live preview + incremental strip projection once before measuring.
+        for val in [0.5_f64, 1.0] {
+            doc.update_local_lease(lease, |_, key| {
+                Ok(CurveKey {
+                    value: val,
+                    ..key.begin
+                })
+            })
+            .unwrap();
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        }
+
+        assert_zero(
+            "v0.8 ColorRgba strip projection + live channel drag",
+            || {
+                for step in 0..16 {
+                    let val = if step % 2 == 0 { 0.0 } else { 1.0 };
+                    doc.update_local_lease(lease, |_, key| {
+                        Ok(CurveKey {
+                            value: val,
+                            ..key.begin
+                        })
+                    })
+                    .unwrap();
+                    let update =
+                        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                    assert!(!update.full_rebuild);
+                    let strip = snapshot.row_color_ramp_strips(0)[0];
+                    let end = strip.stop_start as usize + strip.stop_len as usize;
+                    let expected_r = if step % 2 == 0 { 0 } else { 255 };
+                    assert_eq!(snapshot.color_ramp_stops[end - 1].rgba[0], expected_r);
+                }
+            },
+        );
+        doc.cancel_lease(lease).unwrap();
+    }
+
+    #[test]
+    fn v08_discrete_bands_and_text_pool_zero_alloc() {
+        use dopesheet::model::{DiscreteKind, PayloadMeta, PayloadMetaKey};
+
+        let mut doc = TimelineDoc::new(DocId(802));
+        let mut bool_track = DiscreteTrack::default();
+        bool_track.set_kind(DiscreteKind::Bool);
+        bool_track.insert_key(Tick(-SEC), PayloadId(0)).unwrap();
+        bool_track.insert_key(Tick(SEC), PayloadId(1)).unwrap();
+        doc.add_track(None, TrackKind::Discrete(bool_track))
+            .unwrap();
+
+        let mut enum_track = DiscreteTrack::default();
+        enum_track.set_kind(DiscreteKind::Enum);
+        enum_track.insert_key(Tick::ZERO, PayloadId(10)).unwrap();
+        enum_track.insert_key(Tick(2 * SEC), PayloadId(20)).unwrap();
+        let t_enum = doc
+            .add_track(None, TrackKind::Discrete(enum_track))
+            .unwrap();
+        doc.upsert_payload_meta(
+            PayloadMetaKey::Track(t_enum, PayloadId(10)),
+            PayloadMeta {
+                label: "Sprint".into(),
+                color_token: 4,
+            },
+        )
+        .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            canvas_px: (800., 200.),
+            ..Default::default()
+        };
+        let overlay = ViewOverlayInput::default();
+        let mut snapshot = TimelineViewSnapshot::default();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &viewport,
+            &overlay,
+            &mut snapshot,
+        )
+        .unwrap();
+
+        assert_zero("v0.8 DiscreteTrack bands + sticky text pool", || {
+            for _ in 0..8 {
+                build_view_snapshot(
+                    &mut doc,
+                    ReadView::Committed,
+                    &viewport,
+                    &overlay,
+                    &mut snapshot,
+                )
+                .unwrap();
+                let b_spans = snapshot.row_discrete_spans(0);
+                assert_eq!(b_spans.len(), 2);
+                assert_eq!(
+                    snapshot.text_pool.slice(b_spans[0].label_range.unwrap()),
+                    Some("False")
+                );
+                assert_eq!(
+                    snapshot.text_pool.slice(b_spans[1].label_range.unwrap()),
+                    Some("True")
+                );
+                let e_spans = snapshot.row_discrete_spans(1);
+                assert_eq!(e_spans.len(), 2);
+                assert_eq!(
+                    snapshot.text_pool.slice(e_spans[0].label_range.unwrap()),
+                    Some("Sprint")
+                );
+                assert_eq!(
+                    snapshot.text_pool.slice(e_spans[1].label_range.unwrap()),
+                    Some("20")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn v08_quat_graph_modes_and_discontinuity_zero_alloc() {
+        use core::f64::consts::FRAC_PI_4;
+        use dopesheet::curve::QuatInterp;
+        use dopesheet::model::QuatTrack;
+        use dopesheet::view::{GraphSeriesKind, QuatDiscontinuityKind, QuatGraphMode};
+
+        let mut doc = TimelineDoc::new(DocId(803));
+        let mut q = QuatTrack::default();
+        let q0 = [0.0, 0.0, 0.0, 1.0];
+        let q1_neg = [0.0, 0.0, -FRAC_PI_4.sin(), -FRAC_PI_4.cos()];
+        let q2_pos = [0.0, 0.0, (FRAC_PI_4 * 0.5).sin(), (FRAC_PI_4 * 0.5).cos()];
+        q.insert_key(Tick::ZERO, q0, QuatInterp::Slerp).unwrap();
+        q.insert_hermite_key(Tick(SEC), q1_neg, [0.0; 4], [0.0; 4])
+            .unwrap();
+        q.insert_key(Tick(2 * SEC), q2_pos, QuatInterp::Slerp)
+            .unwrap();
+        doc.add_track(None, TrackKind::Quat(q)).unwrap();
+
+        let mut vp = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (2 * SEC) as f64,
+            value_min: -1.5,
+            value_max: 1.5,
+            canvas_px: (600., 300.),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            quat_graph_mode: QuatGraphMode::ComponentsXyzw,
+            ..Default::default()
+        };
+        let overlay = ViewOverlayInput::default();
+        let mut snapshot = TimelineViewSnapshot::default();
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snapshot).unwrap();
+
+        assert_zero(
+            "v0.8 QuatTrack ComponentsXyzw + ±q discontinuities",
+            || {
+                for _ in 0..8 {
+                    build_view_snapshot(
+                        &mut doc,
+                        ReadView::Committed,
+                        &vp,
+                        &overlay,
+                        &mut snapshot,
+                    )
+                    .unwrap();
+                    assert_eq!(snapshot.curve_count(), 4);
+                    assert_eq!(snapshot.quat_discontinuities.len(), 2);
+                    assert_eq!(
+                        snapshot.quat_discontinuities[0].kind,
+                        QuatDiscontinuityKind::DoubleCoverAutoAligned
+                    );
+                    assert_eq!(
+                        snapshot.quat_discontinuities[1].kind,
+                        QuatDiscontinuityKind::DoubleCoverHermiteFlip
+                    );
+                }
+            },
+        );
+
+        vp.quat_graph_mode = QuatGraphMode::AngularVelocityDeg;
+        vp.value_min = 0.0;
+        vp.value_max = 180.0;
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snapshot).unwrap();
+
+        assert_zero("v0.8 QuatTrack AngularVelocityDeg projection", || {
+            for _ in 0..8 {
+                build_view_snapshot(&mut doc, ReadView::Committed, &vp, &overlay, &mut snapshot)
+                    .unwrap();
+                assert_eq!(snapshot.curve_count(), 1);
+                assert_eq!(
+                    snapshot.curve_ranges(0).unwrap().series_kind,
+                    GraphSeriesKind::QuatAngularVelocity
+                );
+                assert!((snapshot.graph_keys[0].value - 90.0).abs() < 1e-6);
+            }
+        });
+    }
+
+    #[test]
+    fn v08_ghost_curve_bank_toggle_zero_alloc() {
+        use dopesheet::curve::Interpolation;
+        use dopesheet::transaction::{EditDelta, EditOp, apply_delta};
+        use dopesheet::view::{SegmentOriginFlags, update_view_snapshot_detailed};
+
+        let linear = KeyTangent {
+            interpolation: Interpolation::Linear,
+            ..KeyTangent::default()
+        };
+        let mut doc = TimelineDoc::new(DocId(804));
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(Tick::ZERO, 0.0, linear))
+            .unwrap();
+        let k1 = curve
+            .insert_key(CurveKey::new(Tick(2 * SEC), 10.0, linear))
+            .unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (2 * SEC) as f64,
+            canvas_px: (400., 228.),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Normalized,
+            },
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(804), viewport);
+        assert_eq!(session.capture_ghost_curves(&doc, &[track]).unwrap(), 1);
+
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::UpdateCurveKey {
+                track,
+                id: k1,
+                key: CurveKey::new(Tick(2 * SEC), 20.0, linear),
+            }],
+        );
+        apply_delta(&mut doc, &delta).unwrap();
+
+        let mut snapshot = TimelineViewSnapshot::default();
+        // Warm visible and hidden states once.
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        assert_eq!(snapshot.ghost_curve_segments.len(), 1);
+        assert!(
+            snapshot.ghost_curve_segments[0]
+                .origin()
+                .contains(SegmentOriginFlags::GHOST_REFERENCE)
+        );
+        session.toggle_ghost_curves();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        session.toggle_ghost_curves();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+
+        let static_before = snapshot.layer_revisions.static_content;
+        let storage_before = snapshot.layer_revisions.storage;
+        assert_zero("v0.8 GhostCurveBank overlay toggle", || {
+            for step in 0..8 {
+                let visible = session.toggle_ghost_curves();
+                let overlay_before = snapshot.layer_revisions.overlay;
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(update.layers.overlay);
+                assert!(!update.layers.geometry && !update.layers.curves && !update.layers.rows);
+                assert_eq!(snapshot.layer_revisions.static_content, static_before);
+                assert_eq!(snapshot.layer_revisions.storage, storage_before);
+                assert!(snapshot.layer_revisions.overlay > overlay_before);
+                assert_eq!(snapshot.ghost_curve_segments.len(), usize::from(visible));
+                assert_eq!(visible, step % 2 == 1);
+            }
+        });
+    }
+
+    #[test]
+    fn v08_razor_hover_preview_zero_alloc() {
+        use dopesheet::interaction::EditToolMode;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let mut doc = TimelineDoc::new(DocId(805));
+        let lane = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        doc.add_clip(
+            lane,
+            Clip::new(
+                TickRange::try_new(Tick::ZERO, Tick(4 * SEC)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            canvas_px: (800., 200.),
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(805), viewport);
+        session.tool_mode = EditToolMode::Razor;
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        let row_y = snapshot.visible_rows[0].row_y_px + snapshot.visible_rows[0].height_px * 0.5;
+
+        // Warm two Razor hover positions before measuring.
+        for x in [200.0_f32, 360.0] {
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerMove {
+                        pointer_px: (x, row_y),
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        }
+        assert!(snapshot.interaction.razor_guide.is_some());
+
+        let static_before = snapshot.layer_revisions.static_content;
+        let storage_before = snapshot.layer_revisions.storage;
+        for step in 0..16 {
+            let x = 220.0 + (step % 4) as f32 * 80.0;
+            let inter_before = snapshot.layer_revisions.interaction;
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerMove {
+                        pointer_px: (x, row_y),
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            assert_zero("v0.8 Razor hover preview interaction-only", || {
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(update.layers.hover);
+                assert!(!update.layers.geometry && !update.layers.curves && !update.layers.rows);
+                assert_eq!(snapshot.layer_revisions.static_content, static_before);
+                assert_eq!(snapshot.layer_revisions.storage, storage_before);
+                assert!(snapshot.layer_revisions.interaction > inter_before);
+                assert!(snapshot.interaction.razor_guide.is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn v08_curve_isolation_toggle_styles_only_zero_alloc() {
+        use dopesheet::view::{
+            CurveIsolationMode, CurveVisualFlags, ProjectionDamage, update_view_snapshot_detailed,
+        };
+
+        let mut doc = TimelineDoc::new(DocId(806));
+        let t0 = doc
+            .add_track(
+                None,
+                TrackKind::Curve(build_dense_curve_track(16, 4, Extrapolation::Hold)),
+            )
+            .unwrap();
+        let _t1 = doc
+            .add_track(
+                None,
+                TrackKind::Curve(build_dense_curve_track(16, 4, Extrapolation::Hold)),
+            )
+            .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (4 * SEC) as f64,
+            value_min: -2.,
+            value_max: 2.,
+            canvas_px: (600., 300.),
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(806), viewport);
+        assert!(session.toggle_pin_curve(t0));
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+
+        // Warm Off <-> DimUnpinned once.
+        session.set_curve_isolation(CurveIsolationMode::DimUnpinned);
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        session.set_curve_isolation(CurveIsolationMode::Off);
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+
+        let storage_before = snapshot.layer_revisions.storage;
+        let segs_before = snapshot.curve_segments.len();
+        assert_zero("v0.8 CurveIsolationMode Off <-> DimUnpinned", || {
+            for step in 0..8 {
+                let next = if step % 2 == 0 {
+                    CurveIsolationMode::DimUnpinned
+                } else {
+                    CurveIsolationMode::Off
+                };
+                session.set_curve_isolation(next);
+                let update =
+                    update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(!update.full_rebuild);
+                assert_eq!(update.damage, &[ProjectionDamage::Styles]);
+                assert_eq!(snapshot.layer_revisions.storage, storage_before);
+                assert_eq!(snapshot.curve_segments.len(), segs_before);
+                assert_eq!(
+                    snapshot
+                        .curve_flags(1)
+                        .contains(CurveVisualFlags::ISOLATION_DIMMED),
+                    next == CurveIsolationMode::DimUnpinned
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn v08_key_metadata_no_envelope_invalidation_zero_alloc() {
+        use dopesheet::curve::{Interpolation, TangentMode};
+        use dopesheet::model::KeyframeType;
+        use dopesheet::transaction::{
+            EditDelta, EditOp, EditOutcome, TrackChangeMask, apply_delta,
+        };
+        use dopesheet::view::{
+            ProjectionDamage, update_view_snapshot_detailed, update_view_snapshot_with_changes,
+        };
+
+        let cubic = KeyTangent {
+            in_dt: -1e8,
+            in_dv: -0.5,
+            out_dt: 1e8,
+            out_dv: 0.5,
+            interpolation: Interpolation::CubicBezier,
+            tangent_mode: TangentMode::Free,
+            ..KeyTangent::default()
+        };
+        let mut doc = TimelineDoc::new(DocId(807));
+        let mut curve = CurveTrack::default();
+        let k0 = curve
+            .insert_key(CurveKey::new(Tick::ZERO, 0.0, cubic))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(Tick(2 * SEC), 1.0, cubic))
+            .unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        // Populate CurveEnvelopeTree and verify cached root is present.
+        doc.query_curve_range_bounds(
+            track,
+            ReadView::Committed,
+            Tick::ZERO.into(),
+            Tick(2 * SEC).into(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            doc.curve_track(track)
+                .unwrap()
+                .envelope()
+                .cached_full_bounds(1)
+                .is_some()
+        );
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (2 * SEC) as f64,
+            value_min: -1.0,
+            value_max: 2.0,
+            canvas_px: (600., 300.),
+            mode: ViewMode::Split {
+                split_ratio: 0.5,
+                y_mode: YAxisMode::Raw,
+            },
+            ..Default::default()
+        };
+        let session = TimelineSession::new(SessionId(807), viewport);
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+
+        let apply_meta = |doc: &mut TimelineDoc, kind: KeyframeType| {
+            let delta = EditDelta::new(
+                doc,
+                vec![EditOp::SetKeyTypes {
+                    track,
+                    entries: vec![(k0, kind)],
+                }],
+            );
+            let EditOutcome::Changed(applied) = apply_delta(doc, &delta).unwrap() else {
+                panic!("expected applied metadata edit");
+            };
+            assert!(
+                applied
+                    .receipt
+                    .changes
+                    .tracks
+                    .iter()
+                    .all(|t| t.mask == TrackChangeMask::KEY_METADATA)
+            );
+            applied
+        };
+
+        // Warm once with Breakdown.
+        let a1 = apply_meta(&mut doc, KeyframeType::Breakdown);
+        update_view_snapshot_with_changes(
+            &mut doc,
+            &session,
+            &mut snapshot,
+            [a1.receipt.change_scope()],
+        )
+        .unwrap();
+        assert!(
+            doc.curve_track(track)
+                .unwrap()
+                .envelope()
+                .cached_full_bounds(1)
+                .is_some(),
+            "KEY_METADATA must not invalidate CurveEnvelopeTree"
+        );
+
+        let a2 = apply_meta(&mut doc, KeyframeType::Extreme);
+        assert!(
+            doc.curve_track(track)
+                .unwrap()
+                .envelope()
+                .cached_full_bounds(1)
+                .is_some(),
+            "KEY_METADATA must not invalidate CurveEnvelopeTree"
+        );
+        let storage_before = snapshot.layer_revisions.storage;
+        let segs_before = snapshot.curve_segments.clone();
+        assert_zero("v0.8 KEY_METADATA in-place key type update", || {
+            let update = update_view_snapshot_with_changes(
+                &mut doc,
+                &session,
+                &mut snapshot,
+                [a2.receipt.change_scope()],
+            )
+            .unwrap();
+            assert!(!update.full_rebuild);
+            assert!(!update.damage.contains(&ProjectionDamage::StorageRebased));
+            assert_eq!(snapshot.layer_revisions.storage, storage_before);
+            assert_eq!(snapshot.curve_segments, segs_before);
+            assert_eq!(snapshot.dopesheet_keys[0].key_type(), KeyframeType::Extreme);
+            assert_eq!(snapshot.graph_keys[0].key_type, KeyframeType::Extreme);
+        });
+    }
+
+    #[test]
+    fn v08_curve_sculpt_local_auto_push_pull_budget() {
+        use dopesheet::interaction::CurveSculptMode;
+
+        let mut doc = TimelineDoc::new(DocId(808));
+        let curve = build_dense_curve_track(100_000, 100, Extrapolation::Hold);
+        let key = curve.dense_to_key()[50_000];
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let mut session = TimelineSession::new(SessionId(808), Viewport2D::default());
+        session
+            .begin_curve_sculpt(&mut doc, &[(track, key)], CurveSculptMode::PushPull)
+            .unwrap();
+        // Warm live sculpt mirror once.
+        assert!(session.update_curve_sculpt(&mut doc, 1.25).unwrap());
+
+        assert_zero("v0.8 CurveSculpt LocalAuto PushPull live", || {
+            for factor in [1.5, 0.75, 1.2, 0.9, 1.35] {
+                assert!(session.update_curve_sculpt(&mut doc, factor).unwrap());
+            }
+        });
+
+        let mut history = HistoryStack::default();
+        let stats = allocation_counter::measure(|| {
+            let prepared = session
+                .prepare_curve_sculpt_commit(&doc)
+                .unwrap()
+                .expect("sculpt should prepare edit");
+            let applied = doc
+                .publish_prepared(prepared)
+                .unwrap()
+                .into_inner()
+                .unwrap();
+            history.record(applied, "Curve sculpt").unwrap();
+        });
+        println!("v0.8 CurveSculpt commit_record: {} B", stats.bytes_total);
+        assert!(stats.bytes_total < 64 * 1024, "{stats:?}");
+    }
+
+    #[test]
+    fn v08_slip_and_slide_live_reflow_zero_alloc() {
+        use dopesheet::interaction::EditToolMode;
+        use dopesheet::model::ClipPlacementPolicy;
+        use dopesheet::nle::RipplePreviewMode;
+        use dopesheet::view::update_view_snapshot_detailed;
+
+        let make_clip = |start: i64, dur: i64, src_in: i64, avail_end: i64| {
+            let mut clip = Clip::new(
+                TickRange::try_new(Tick(start), Tick(dur)).unwrap(),
+                Tick(src_in),
+                FrameRate::FPS_24,
+                PayloadId(1),
+            )
+            .unwrap();
+            clip.available_range = Some(TickRange::try_new(Tick::ZERO, Tick(avail_end)).unwrap());
+            clip
+        };
+
+        let mut doc = TimelineDoc::new(DocId(809));
+        let lane = doc
+            .add_track(
+                None,
+                TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::StrictNonOverlapping)),
+            )
+            .unwrap();
+        doc.add_clip(lane, make_clip(0, 2 * SEC, 0, 4 * SEC))
+            .unwrap();
+        doc.add_clip(lane, make_clip(2 * SEC, 2 * SEC, SEC, 4 * SEC))
+            .unwrap();
+        doc.add_clip(lane, make_clip(4 * SEC, 2 * SEC, SEC, 4 * SEC))
+            .unwrap();
+
+        let viewport = Viewport2D {
+            time_min: Tick::ZERO.into(),
+            time_spanned: (6 * SEC) as f64,
+            canvas_px: (600., 200.),
+            ..Default::default()
+        };
+        let mut session = TimelineSession::new(SessionId(809), viewport);
+        session.profile.drag_threshold_px = 0.0;
+        session.ripple_options.preview = RipplePreviewMode::LiveReflow;
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+        let row_y = snapshot.visible_rows[0].row_y_px + snapshot.visible_rows[0].height_px * 0.5;
+        let mid_x = 300.0_f32; // center of middle clip [2s, 4s) on 600px / 6s canvas
+
+        for (mode, label) in [
+            (EditToolMode::Slip, "v0.8 Slip LiveReflow preview"),
+            (EditToolMode::Slide, "v0.8 Slide LiveReflow preview"),
+        ] {
+            session.tool_mode = mode;
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerDown {
+                        pointer_px: (mid_x, row_y),
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            // Warm LiveReflow lease + snapshot once across two offsets.
+            for dx in [15.0_f32, -15.0] {
+                session
+                    .handle_input(
+                        &mut doc,
+                        TimelineInput::PointerMove {
+                            pointer_px: (mid_x + dx, row_y),
+                            modifiers: Modifiers::default(),
+                        },
+                    )
+                    .unwrap();
+                update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+            }
+            assert!(doc.preview().active_lease().is_some());
+            if mode == EditToolMode::Slip {
+                assert!(snapshot.clip_media_bounds_px.is_some());
+            }
+
+            assert_zero(label, || {
+                for step in 0..12 {
+                    let dx = if step % 2 == 0 { 20.0_f32 } else { -20.0 };
+                    session
+                        .handle_input(
+                            &mut doc,
+                            TimelineInput::PointerMove {
+                                pointer_px: (mid_x + dx, row_y),
+                                modifiers: Modifiers::default(),
+                            },
+                        )
+                        .unwrap();
+                    let update =
+                        update_view_snapshot_detailed(&mut doc, &session, &mut snapshot).unwrap();
+                    assert!(!update.full_rebuild);
+                }
+            });
+            session.cancel_gesture(&mut doc).unwrap();
+        }
+    }
+
+    #[test]
+    fn v08_sample_motion_path_2d_zero_alloc() {
+        use dopesheet::eval::{MotionPathSample, sample_motion_path_2d};
+
+        let mut doc = TimelineDoc::new(DocId(810));
+        let tx = doc
+            .add_track(
+                None,
+                TrackKind::Curve(build_dense_curve_track(64, 4, Extrapolation::Hold)),
+            )
+            .unwrap();
+        let ty = doc
+            .add_track(
+                None,
+                TrackKind::Curve(build_dense_curve_track(64, 4, Extrapolation::Hold)),
+            )
+            .unwrap();
+        let range = TickRange::try_new(Tick::ZERO, Tick(4 * SEC)).unwrap();
+        let mut out: Vec<MotionPathSample> = Vec::new();
+        sample_motion_path_2d(&doc, [tx, ty], range, 128, ReadView::Committed, &mut out).unwrap();
+        assert_eq!(out.len(), 128);
+
+        assert_zero("v0.8 sample_motion_path_2d buffer reuse", || {
+            for _ in 0..16 {
+                sample_motion_path_2d(&doc, [tx, ty], range, 128, ReadView::Committed, &mut out)
+                    .unwrap();
+                assert_eq!(out.len(), 128);
+                assert!(out.iter().all(|s| s.position[0].is_finite()
+                    && s.position[1].is_finite()
+                    && s.speed.is_finite()));
+                assert!(out.iter().any(|s| s.is_keyframe));
+            }
+        });
+    }
 }

@@ -76,6 +76,11 @@ The v0.1 archive defaults are empty high-water, modifier, and tangent arrays and
 
 `LayerCurveRequest` adds an optional scalar weight track to the existing fixed weight and blend settings. The existing `CurveEvalRequest` layout and calls remain source-compatible across reference and compiled composition evaluation.
 
+### v0.8 Evolution: DAG `InstancePathId` Drill-In & Rational `ParentTimeMap`
+
+- **Arbitrary-Depth DAG Drill-In Identity (`InstancePathId`)**: `InstancePathId::new(root_doc)` and `InstancePathId::try_child(clip_id)` represent generational clip paths from the root document through arbitrary DAG nesting depths (matching `CompiledSubSequencePlan`'s ancestor-only cycle guard and effective depth `min(budget.max_depth, 16)`), distinguishing multiple instances of the same child sequence document without conflating their loop laps or parent windows.
+- **Honest Rational Inverse Time Mapping (`ParentTimeMap`)**: When editing inside a drilled-in sub-sequence (`SequenceWorkspace`), `map_child_to_parent_detailed` returns a structured enum `ParentTimeMap::{Unique(TickReal), NearestBranch(TickReal), Frozen { anchor: TickReal }, OutOfBounds(TickReal)}` using exact wide rational inverse scaling and turning-point branch selection for `PingPong` / `Linear` / `Curve`-warped parent clips, while an unmoved child playhead (`seek_rev` unchanged and no playback step) restores the exact `saved_parent_playhead: TickReal` on pop with zero drift.
+
 ## Consequences
 
 - Separate runtime instances can share an archive identity and counters safely. Compiled spans are invalidated before reuse across instances.

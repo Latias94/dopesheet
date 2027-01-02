@@ -1,31 +1,31 @@
 # Dopesheet
 
-**A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown`) headless nonlinear timeline sequencer, dope sheet, and F-Curve curve-editor engine** built for 240 Hz multi-view authoring and zero-allocation game-engine runtime playback.
+**A pure-Rust (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `wasm32-unknown-unknown`) headless nonlinear timeline sequencer, dope sheet, and F-Curve curve-editor engine** built for 240 Hz multi-view authoring, zero-allocation game-engine runtime playback, and cross-frontend Studio parity.
 
-- **Renderer-agnostic kernel** (`dopesheet-core`): zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
-- **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event sampling, adaptive rulers, live drag previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
-- **Verification** includes 184 Criterion benchmarks across 8 suites, 18 Release allocation gates, a million-key pipeline, 10,000-step edit and parser soaks, and concurrent C99 playback.
+- **Renderer-agnostic kernel & studio SSOT**: `dopesheet-core` and `dopesheet::studio` both compile under `#![no_std]` + `alloc` with `#![forbid(unsafe_code)]` and zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
+- **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event/motion-path sampling, adaptive rulers, live drag/sculpt/`LiveReflow` previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
+- **Verification**: 184 Criterion benchmarks across 8 suites, 30 Release `0 B` / bounded-memory allocation gates, a million-key pipeline, 10,000-step edit and parser soaks, strengthened `.dsbin` round-trip fuzzing, Miri Strict Provenance checks, and concurrent C99 playback.
 
 ---
 
-## v0.6.0 highlights
+## v0.8 Flagship Highlights
 
-- **Host-controlled commits & single-stack external Undo.** `MultiViewHost` and `DopesheetWorkspace` provide orthogonal `CommitPolicy` (`Immediate`, `External`) and `HistoryPolicy` (`Internal`, `External`), synchronous `dispatch_input_with_gate`, lease-safe multi-pane rollback (`reject_pending`), and opaque sparse `TimelineUndoRecord` values that embed directly into an engine Undo stack and replay incrementally via `PublicationLog` (`try_replay_undo`, `14.6 KiB` across two linked panes, zero full rebuilds). `handle_input` is uniformly controlled across every layer.
-- **True static vs. interactive snapshot layering (`0 B` 10k-curve hover).** Static primitives carry zero `selected`/`hovered` flags; hover (`HoverTarget` across all 6 kinds), selection indices, dense active keys (`dense_graph_keys` / `selected_dense_graph_keys`), and `tangent_handles` live in `TimelineViewSnapshot::interaction` behind independent `interaction`/`selection`/`hover`/`controls`/`control_storage` revisions — hovering 10k curves allocates `0 B` and leaves `static_content` and `storage` untouched.
-- **GPU SDF curve endpoints, direct M4 column envelopes & 3-tier Y-axis culling.** Every `VisibleCurveSegment` embeds 16-bit `SegmentEndpoints` and 8-bit `SegmentOriginFlags` inside the existing `48 B` layout; `DenseCurveOutput::Envelope` emits pre-merged `16 B` `VisibleM4Span`s directly without X-bisection (`0 B` warmed on 100k keys); 3-tier Y-axis culling skips off-screen tracks/subtrees/spans while keeping modifier authored-control and evaluated-curve visibility independent.
-- **Transport seek revisions, `ClockBinding` & skinless range bars.** Encapsulated `PlaybackController` tracks monotonic `TransportRevisions` (`seek`, `state`, `loop_range`, `reset`) and `SeekCause`, `ClockBinding` decouples clocks from `PaneLinkPolicy`, `PlaybackIntervals::clear` + `MultiViewHost::step_playback_into` + `egui`/`imgui` `show_into` / `PlaybackDrive::Host` eliminate frame-loop allocations, and `TimeRangeBar` / `ValueRangeBar` supply toolkit-free range-bar geometry.
-- **Optional `nle` slimming, WASM Schema 3 & unified `EvalPolicy`.** Disabling the default-on `nle` feature sheds the 3,240-LOC NLE solver while keeping `ClipTrack`, `sample_clips`, and `.dsbin` v2 100% lossless (`-12.6%` wasm32 core code section; `-16.3%` / `-547 KB` raw release `dopesheet-wasm --no-default-features`). `dopesheet-wasm` Schema 3 (54 buffers) delivers true 4-word partial `dirty_ranges`, word-3 curve endpoint flags, and `m4_spans`; all batches, plans, sharded evaluators, and C99 FFI unify on `EvalPolicy::playback()`.
+- **Advanced Curve Editor & Keyframe Authoring**: Sparse `KeyframeType` side-table (`Keyframe`, `Breakdown`, `Extreme`, `Jitter`, `MovingHold`) with `TrackChangeMask::KEY_METADATA` bypassing `CurveEnvelopeTree` invalidation and curve re-tessellation (`0 B`); `TangentFlags` weighted vs. non-weighted tangents with unified monotone validation (`KeyTangent == 40 B`); live `CurveSculpt` (`PushPull`, `BreakdownSelection`, `BlendToNeighbor`, `BlendToDefault` at `0 B` Live / `< 64 KiB` commit); mathematically exact `plan_euler_filter` (lossless per-axis unwrap + aligned 3-axis quaternion-verified branch flip); `ExtrapolationVisibility`, session `GhostCurveBank` overlay (`0 B` toggle, zero `static_content`/`storage` bump) + Undo-able restore; pane-local curve pinning & `CurveIsolationMode` (`Styles`-only `DimUnpinned` at `0 B`); extended `PasteOptions`.
+- **Complete 7-Tool NLE Suite, Live TimeWarp & Multi-Host `SequenceWorkspace`**: All 7 tools (`Select`, `Trim`, `Roll`, `Ripple`, `Razor`, `Slip`, `Slide`), `RippleDelete`, and `InsertGap` with linked-closure drafts, `0 B` `Slip`/`Slide` `LiveReflow`, interaction-only `Razor` hover preview (`0 B`), and non-consuming `CommitPolicy::External` clip freeze. Live post-tangent-solve `ClipTimeWarp::Curve` validation prevents interior Bézier source-bound overshoot during drag. Multi-host `SequenceWorkspace` gives every nested `DocId` its own complete `MultiViewHost` (preserving history, pending commits, and clocks across all 4 `CommitPolicy × HistoryPolicy` combos) with DAG `InstancePathId`, zero-drift unmoved-playhead pop, rational `ParentTimeMap`, and dimmed `context_range` curtains.
+- **Multi-Type Tracks, Range Markers & Outliner Ergonomics**: `ChannelGroup::ColorRgba` HDR gradient ramp strips (`0 B` live channel drag), `DiscreteKind::{Opaque, Bool, Enum, String}` + Undo-able `PayloadMetaTable` state bands & sticky `SnapshotTextPool` labels (`0 B`), `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocityDeg`/`Rad`, `±q` discontinuity badges, Undo-able `plan_align_quat_hemispheres`), `0 B` `sample_motion_path_2d`, `TrackFlags::RULER_PINNED` overlap-stacked section ribbons + `MarkerEdge` trimming, Outliner inline rename (`F2`), structured filter chips with UTF-8 `name_match` ranges, and `Tab` region focus traversal.
+- **Consolidated `dopesheet::studio` & WASM Schema 5 (`0..=87`, 88 Buffers)**: All Studio state machines (`ToolbarState`, `BreadcrumbBarModel`, `ViewportBarsController`, `InlineRenameState`, `FilterChipState`, `StudioFocusRing`, `CompoundEditSession`, `ContextMenuModel::execute_action`, `TimelinePalette`) live in `#![no_std] + alloc` `dopesheet::studio` shared across `dopesheet-egui`, `dopesheet-imgui`, and `dopesheet-wasm` / `web-playground`. WASM Schema 5 exposes 88 typed-array buffers (`buffer_count() == 88`) plus a `serde`-free low-frequency panel JSON bridge with `DocumentStamp`/`HistoryJumpStamp` validation.
+- **Lossless `.dsbin` v2 Tags `5/6/7`**: Required singleton sections `KEY_TYPES` (Tag 5), `TANGENT_FLAGS` (Tag 6), and `DISCRETE_META` (Tag 7) keep backward-compatible v1/legacy reads (`Aligned | Free -> WEIGHTED`), strict v1 downgrade rejection, and bounded `DecodeLimits` enforcement without changing the C99 `DsDecodeLimits` ABI.
 
 > Building a custom engine, GPU curve renderer, or web studio? Start with the [**Host Integration Best Practices Guide**](docs/HOST_INTEGRATION.md).
 
 ## Core Capabilities
 
 - **Exact Canonical Time & Musical Maps**: Integer Flicks (`Tick(i64)`, default `705_600_000` ticks/s dividing 24–240 Hz, 44.1–192 kHz audio, and NTSC 23.976/29.97/59.94 fps exactly), limb-safe `TickReal` (`Q64.64`) with wide `i128` ratios, segmented variable-BPM `TempoMap` ramps, rational `TimeSigMap` meters, drop-frame SMPTE timecode, and a 3-tier `C0`-continuous `RulerSolver`.
-- **Production F-Curves, Processing & Modifiers**: Monotonic 2D cubic Beziers with Bernstein monotonicity preservation, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` & `AutoSmoothC2` tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation, offline curve processing (`bake`, `resample`, closed-form & weighted Bezier `simplify`, `smooth`, `clean`), bulk authoring ops (`KeyClipboard`, `Mirror`, `Quantize`, `Breakdown`, `SoftSelection`), non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 bounds, and `Quat` Slerp / Squad / native lazy `CubicHermite` + Euler unrolling.
-- **Transactional NLE, Loops & Sub-Sequences**: Two-phase connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, and `RippleDelete`, single-authority crossfades, half-open `ClipLoopMode` (`Clamp`, `Loop`, `PingPong`), hierarchical `SubSequenceResolver` with exact rational `i128` timebase conversion and cycle detection, document-owned `PreviewWorkspace` leases, and anti-ABA branch-safe `HistoryStack` Undo/Redo (`jump_to`).
-- **Compiled & Parallel Runtime Evaluation**: Ownership-first `CompiledCurveBatch` (64 B cache-line `CachedSpan` + L1-tiled blending + animated `LayerCurveRequest` + live `ReadView`), `CompiledQuatBatch`, `CompiledGroupBatch` (shared-axis deduplication), and opt-in Rayon `ShardedCurveBatch` / `ShardedQuatBatch` with bitwise parity across shard counts.
-- **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v2 binary archive with v1 compatibility (CRC-32 framing, sparse generation high-water marks, `DecodeLimits` peak-memory and validation-work budgets), zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`), and OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
-- **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) with synchronized `MultiViewHost` panes, Inspector, History panel, Outliner filtering/reordering, and `ClipContentPainter` hooks; strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`) and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm`) powering a zero-bundler 100k-key HTML5 Canvas2D playground (`examples/web-playground/`).
+- **Production F-Curves, Processing & Modifiers**: Monotonic 2D cubic Beziers with weighted/non-weighted `TangentFlags`, bounded RTSAFE Newton-Bisection inversion, `AutoClamped` & `AutoSmoothC2` tangent solvers, Blender-compatible easing families, wide-`i128` extrapolation, offline curve processing (`bake`, `resample`, closed-form & weighted Bezier `simplify`, `smooth`, `clean`), bulk authoring & sculpt ops (`CurveSculpt`, `plan_euler_filter`, `KeyClipboard`, `Mirror`, `Quantize`, `Breakdown`, `SoftSelection`), non-destructive `CurveModifier` stacks (`Stepped`, `Noise`, `Wave`, `Limits`) with conservative analytic M4 bounds, `Quat` Slerp / Squad / native lazy `CubicHermite`, and `sample_motion_path_2d`.
+- **Transactional NLE, Loops & Sub-Sequences**: Two-phase connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Razor`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, `InsertGap`, and `RippleDelete`, single-authority crossfades, live TimeWarp validation, half-open `ClipLoopMode` (`Clamp`, `Loop`, `PingPong`), hierarchical `SubSequenceResolver` + multi-host `SequenceWorkspace` drill-in, document-owned `PreviewWorkspace` leases, and branch-safe `HistoryStack` / external `TimelineUndoRecord`.
+- **Compiled & Parallel Runtime Evaluation**: Ownership-first `CompiledCurveBatch` (64 B cache-line `CachedSpan` + L1-tiled blending + animated `LayerCurveRequest` + live `ReadView`), `CompiledQuatBatch`, `CompiledGroupBatch` (shared-axis deduplication), immutable `Compiled*Plan` + per-reader `PlaybackScratch`, and opt-in Rayon `ShardedCurveBatch` / `ShardedQuatBatch` with bitwise parity across shard counts.
+- **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v2 binary archive (Tags `1..=7`) with v1 compatibility, CRC-32 framing, sparse generation high-water marks, and `DecodeLimits` peak-memory/work budgets; zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`); OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
+- **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) backed by `dopesheet::studio`, strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`), and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm` Schema 5) powering a zero-bundler 3-column 100k-key HTML5 Canvas2D Studio (`examples/web-playground/`).
 
 ---
 
@@ -34,14 +34,14 @@
 | Crate | Purpose | Features | `no_std` | WASM | MSRV |
 |---|---|---|:-:|:-:|:-:|
 | [`dopesheet-core`](crates/dopesheet-core) | Headless runtime & authoring kernel | `eval`, `binary`, `edit` *(default)*, `nle` *(default)*, `std` *(default)*, `serde` | Yes (`+ alloc`) | Yes | `1.88` |
-| [`dopesheet`](crates/dopesheet) | Ergonomic facade, workspaces, glTF 2.0, OTIO, Rayon shards | `eval`, `binary`, `edit` *(default)*, `nle` *(default)*, `std` *(default)*, `serde`, `gltf`, `otio`, `parallel` | Yes (no `std`) | Yes (no `parallel`) | `1.88` |
+| [`dopesheet`](crates/dopesheet) | Ergonomic facade, workspaces, `SequenceWorkspace`, `studio` controllers, glTF 2.0, OTIO, Rayon shards | `eval`, `binary`, `edit` *(default)*, `nle` *(default)*, `std` *(default)*, `serde`, `gltf`, `otio`, `parallel` | Yes (no `std`) | Yes (no `parallel`) | `1.88` |
 | [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget suite (`dear-imgui-rs 0.24`) & WGPU studio | `dear-imgui-rs` | No | — | `1.97.1` |
 | [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.38` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.95` |
 | [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `eval`, `binary` | No | — | `1.88` |
-| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned Schema 3 WASM bridge (54 buffers, partial `dirty_ranges`) | `nle` *(default)*, `binary` *(default)*, `demo` *(default)* | No | Yes | `1.88` |
-| [`dopesheet-bench`](crates/dopesheet-bench) | 8-suite Criterion harness (184 cases), 18 Release `0 B` gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
+| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned Schema 5 WASM bridge (88 buffers `0..=87`, partial `dirty_ranges`, serde-free panel bridge) | `nle` *(default)*, `binary` *(default)*, `demo` *(default)* | No | Yes | `1.88` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 8-suite Criterion harness (184 cases), 30 Release `0 B` / bounded-memory gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
 
-Standalone companions (excluded from the main workspace): [`examples/web-playground/`](examples/web-playground/README.md) (100k-key zero-bundler Canvas2D app) and [`fuzz/`](fuzz/README.md) (5 `cargo-fuzz` libFuzzer targets).
+Standalone companions (excluded from the main workspace): [`examples/web-playground/`](examples/web-playground/README.md) (100k-key zero-bundler 3-column Canvas2D Studio) and [`fuzz/`](fuzz/README.md) (5 `cargo-fuzz` libFuzzer targets).
 
 ---
 
@@ -54,26 +54,27 @@ flowchart TB
         subgraph Eval["eval + binary (Slim Game Runtime, MSRV 1.88)"]
             Time["time: Tick(i64), TickReal(Q64.64), FrameRate, TempoMap, TimeSigMap"]
             Id["id: Generational SlotArena + Runtime InstanceId"]
-            Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker, Modifiers, Loops"]
-            Curve["curve: Monotonic Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad/Hermite"]
-            Runtime["eval: Immutable plans, PlaybackScratch, batches, nested sequences, clips, events"]
-            Binary["binary: .dsbin v2, v1 migration, CRC-32, DecodeLimits"]
+            Model["model: TimelineDoc, SoA Curve/Quat/Discrete/Clip/Marker, KeyframeType, PayloadMetaTable, Modifiers, Loops"]
+            Curve["curve: Weighted/Non-Weighted Bezier, RTSAFE, AutoClamped/C2, Easing, Quat Squad/Hermite"]
+            Runtime["eval: Immutable plans, PlaybackScratch, batches, nested sequences, clips, events, motion_path_2d"]
+            Binary["binary: .dsbin v2 Tags 1..=7, v1 migration, CRC-32, DecodeLimits"]
         end
         subgraph Edit["edit (Curve & DopeSheet Authoring Kernel, MSRV 1.88)"]
-            Process["curve::process & ops (0-B CurveProcessingWorkspace, SoftSelect, Clipboard)"]
-            Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Pyramid)"]
+            Process["curve::process & ops (CurveSculpt, plan_euler_filter, SoftSelect, Clipboard, PasteOptions)"]
+            Ruler["time::ruler & model::envelope (3-tier RulerSolver, Lazy 4-ary M4 Pyramid, KEY_METADATA bypass)"]
             Tx["transaction (PreparedEdit, TimelineUndoRecord, Branch-Safe History)"]
-            Interact["interaction & view (InteractionSnapshot, 48B Endpoints, M4 Envelope, Y-Cull, RangeBar)"]
+            Interact["interaction & view (InteractionSnapshot, GhostCurveBank, Isolation, ColorRgba, Discrete, Quat Graph, Ruler Ribbon)"]
         end
         subgraph NLE["nle (Default-On Optional NLE Solver)"]
-            NleOps["Two-Phase Feasibility, Structural EditPlan, ClipDrag & LiveReflow"]
+            NleOps["7 NLE Tools, Live TimeWarp Validation, Structural EditPlan, External Clip Freeze & LiveReflow"]
         end
         NLE --> Edit
         Edit --> Eval
     end
 
     subgraph Facade["dopesheet (Facade Crate, MSRV 1.88)"]
-        WS["DopesheetWorkspace, MultiViewHost (CommitPolicy, HistoryPolicy, ClockBinding)"]
+        WS["DopesheetWorkspace, MultiViewHost, Multi-Host SequenceWorkspace"]
+        Studio["studio (no_std+alloc SSOT: Toolbar, Breadcrumb, Outliner, Inspector, CompoundEditSession, ContextMenu, FocusRing)"]
         IO["gltf (glTF 2.0 CUBICSPLINE) & otio (OTIO + Stack.1)"]
         Par["parallel (ShardedCurveBatch / ShardedQuatBatch via Rayon)"]
     end
@@ -82,7 +83,7 @@ flowchart TB
         ImGui["dopesheet-imgui (dear-imgui-rs 0.24 WGPU Studio, show_into, PlaybackDrive)"]
         Egui["dopesheet-egui (egui 0.38 Pure-Rust Studio, Batched Mesh, show_into)"]
         FFI["dopesheet-ffi (C99 ABI v1, include/dopesheet.h)"]
-        WASM["dopesheet-wasm Schema 3 + examples/web-playground (54 Buffers, Partial Patches)"]
+        WASM["dopesheet-wasm Schema 5 + examples/web-playground (88 Buffers 0..=87, Partial Patches)"]
     end
 
     Facade --> Core
@@ -176,24 +177,26 @@ let _static_key = (update.snapshot.layer_revisions.snapshot_id, update.snapshot.
 let _seek_rev = host.playhead_seek_revision(pane).unwrap();
 ```
 
-### 3. Full Authoring Workspace, `.dsbin` Archive & OTIO/glTF Interchange
-
-```toml
-[dependencies]
-dopesheet = { version = "0.6", features = ["edit", "nle", "binary", "gltf", "otio", "parallel"] }
-```
+### 3. Multi-Host Sub-Sequence Drill-In & Headless Studio Controllers
 
 ```rust
-use dopesheet::binary::{decode_doc, encode_doc};
-use dopesheet::otio::export_otio_json;
+use dopesheet::studio::{BreadcrumbBarModel, StudioFocusRing, ToolbarState};
 use dopesheet::view::Viewport2D;
-use dopesheet::{DocId, DopesheetWorkspace};
+use dopesheet::{DocId, SequenceWorkspace, TimelineDoc};
 
-let mut ws = DopesheetWorkspace::new(DocId(1), Viewport2D::default());
-let _snapshot = ws.rebuild_snapshot().unwrap();
-let archive = encode_doc(ws.doc()).unwrap();
-let _restored = decode_doc(&archive).unwrap();
-let (_otio_json, _report) = export_otio_json(ws.doc()).unwrap();
+let mut seq = SequenceWorkspace::with_name(
+    TimelineDoc::new(DocId(1)),
+    "Master Sequence",
+    Viewport2D::default(),
+)
+.unwrap();
+let _child = seq
+    .add_document_named(TimelineDoc::new(DocId(2)), "Shot A", Viewport2D::default())
+    .unwrap();
+let crumbs = BreadcrumbBarModel::from_nav_stack(seq.nav_stack());
+let _toolbar = ToolbarState::from_session(seq.active_session().unwrap());
+let mut focus = StudioFocusRing::new(crumbs.is_nested());
+let _next_region = focus.next();
 ```
 
 ### 4. Run the Interactive Studios, Web Playground & C99 Smoke Test
@@ -206,7 +209,7 @@ cargo run -p dopesheet-imgui --example studio --release -- --mode split --ruler 
 # Pure-Rust egui Studio (offscreen software-rasterized preview)
 cargo run -p dopesheet-egui --example egui_studio --release
 
-# Zero-bundler 100k-key HTML5 Canvas2D WASM Playground
+# Zero-bundler 100k-key HTML5 Canvas2D WASM Studio
 cargo build -p dopesheet-wasm --target wasm32-unknown-unknown --release
 wasm-bindgen --target web --out-dir examples/web-playground/pkg target/wasm32-unknown-unknown/release/dopesheet_wasm.wasm
 python3 -m http.server 8080 --directory examples/web-playground
@@ -223,7 +226,7 @@ gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
 
 ## Performance & Verification
 
-The v0.6.0 release allocation suite enforces **18 Release `0 B` / bounded-memory gates** across **184 Criterion benchmarks** (10k-curve hover **`0 B`** with zero `static_content`/`storage` bumps, 100k-key M4 `Envelope` **`0 B`**, 100k-key Local Live **`0 B`**, single-key commit + history **`5,468 B`**, workspace/WASM drag release **`6,685 B`**, two-pane external Undo/Redo round-trip **`14,619 B`**, and Schema 3 hover + packing **`0 B`**), alongside a `-16.3%` (`-547 KB`) raw release `.wasm` reduction when building `dopesheet-wasm --no-default-features`. [Benchmark report](docs/BENCHMARKS.md)
+The release allocation suite enforces **30 Release `0 B` / bounded-memory gates** across **184 Criterion benchmarks** (covering 10k-curve hover, `Razor` hover preview, `GhostCurveBank` toggles, `CurveIsolationMode::Off <-> DimUnpinned`, `KEY_METADATA` in-place updates without envelope invalidation, `ColorRgba` strips + live channel drags, `DiscreteTrack` state bands + text pool, `QuatTrack` Graph Editor modes + `±q` badges, `CurveSculpt` `LocalAuto` `PushPull`, `Slip`/`Slide` `LiveReflow`, `sample_motion_path_2d`, 100k-key M4 `Envelope`, 100k-key Local Live, and two-pane external Undo/Redo). [Benchmark report](docs/BENCHMARKS.md)
 
 ### Historical v0.1.0 release medians
 
@@ -262,13 +265,14 @@ The following measurements and hardening results were recorded for v0.1.0 on a d
 - Release notes: [`CHANGELOG.md`](CHANGELOG.md)
 - Architecture Decision Records:
   - [`ADR-0001`](docs/adr/0001-integer-flicks-tickreal-and-segmented-tempomap.md): Integer Flicks, `TickReal`, and Segmented `TempoMap`
-  - [`ADR-0002`](docs/adr/0002-soa-curves-monotonic-bezier-and-rotation-manifolds.md): SoA Curves, Monotonic Beziers, and Rotation Manifolds
-  - [`ADR-0003`](docs/adr/0003-document-preview-workspace-history-and-multi-view-sessions.md): Document `PreviewWorkspace`, Atomic History, and Multi-View Sessions
-  - [`ADR-0004`](docs/adr/0004-transactional-nle-m4-envelopes-and-zero-alloc-projection.md): Transactional NLE, M4 Envelopes, and Zero-Alloc Projection
+  - [`ADR-0002`](docs/adr/0002-soa-curves-monotonic-bezier-and-rotation-manifolds.md): SoA Curves, Monotonic Beziers, `KeyframeType`, `TangentFlags`, and Rotation Manifolds
+  - [`ADR-0003`](docs/adr/0003-document-preview-workspace-history-and-multi-view-sessions.md): Document `PreviewWorkspace`, Atomic History, Multi-View Sessions, and Multi-Host `SequenceWorkspace`
+  - [`ADR-0004`](docs/adr/0004-transactional-nle-m4-envelopes-and-zero-alloc-projection.md): Transactional NLE, M4 Envelopes, Multi-Type Track Projection, and Zero-Alloc Projection
   - [`ADR-0005`](docs/adr/0005-curve-processing-and-authoring-ops.md): Curve Processing and Authoring Ops
   - [`ADR-0006`](docs/adr/0006-composition-modifiers-loops-hermite-and-instance-identity.md): Composition, Modifiers, Loops, Hermite Rotations, and Instance Identity
-  - [`ADR-0007`](docs/adr/0007-dsbin-compact-binary-format.md): `.dsbin` Compact Binary Archive Format
-  - [`ADR-0008`](docs/adr/0008-c99-ffi-and-wasm-abi-boundaries.md): C99 FFI and WASM ABI Boundaries
+  - [`ADR-0007`](docs/adr/0007-dsbin-compact-binary-format.md): `.dsbin` Compact Binary Archive Format (v1 & v2 Tags `1..=7`)
+  - [`ADR-0008`](docs/adr/0008-c99-ffi-and-wasm-abi-boundaries.md): C99 FFI and WASM Schema 5 ABI Boundaries
+  - [`ADR-0009`](docs/adr/0009-headless-studio-controllers-and-cross-frontend-parity.md): Headless `dopesheet::studio` Controllers and Cross-Frontend Parity
 
 ## License
 
