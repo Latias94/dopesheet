@@ -16,9 +16,9 @@ use dopesheet::model::{
     PayloadMeta, PayloadMetaKey, TimelineDoc, TrackKind, UnitTag,
 };
 use dopesheet::studio::{
-    ClipInspectorSnapshot, CompoundInspectorSnapshot, CurveFieldSpec, FieldValue, InspectorModel,
-    KeyInspectorSnapshot, ScopedTextEdit, SelectionInspection, SelectionKey, TextEditOutcome,
-    parse_curve_value,
+    ClipInspectorSnapshot, CompoundInspectorSnapshot, CurveFieldSpec, FieldValue, FrameEditGate,
+    InspectorModel, KeyInspectorSnapshot, ScopedTextEdit, SelectionInspection, SelectionKey,
+    TextEditOutcome, parse_curve_value,
 };
 use dopesheet::time::Tick;
 use dopesheet::transaction::{EditDelta, EditOp, EditOutcome};
@@ -80,6 +80,7 @@ pub struct TimelineInspector {
     pending: Option<NumericDraft>,
     marker_color_draft: Option<MarkerColorDraft>,
     compound_popup_edited: bool,
+    compound_selection_key: Option<SelectionKey>,
     text_edit: ScopedTextEdit,
     text_guard: Option<(DocumentStamp, SessionId)>,
     new_meta_payload: i64,
@@ -100,6 +101,37 @@ struct MarkerColorDraft {
     dirty: bool,
 }
 
+fn frame_gate_for_editor(view: &TimelineEditor<'_>) -> FrameEditGate {
+    match view {
+        TimelineEditor::Workspace(ws) => FrameEditGate::from_workspace(ws),
+        TimelineEditor::Pane { host, .. } => FrameEditGate::from_host(host),
+    }
+}
+
+fn sync_frame_gate(gate: &mut FrameEditGate, view: &TimelineEditor<'_>) {
+    match view {
+        TimelineEditor::Workspace(ws) => gate.sync_workspace(ws),
+        TimelineEditor::Pane { host, .. } => gate.sync_host(host),
+    }
+    if view.pending_transaction().is_some() {
+        gate.mark_submitted();
+    }
+}
+
+fn submit_through_gate<T>(
+    gate: &mut FrameEditGate,
+    view: &mut TimelineEditor<'_>,
+    submit: impl FnOnce(&mut TimelineEditor<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    sync_frame_gate(gate, view);
+    if !gate.can_submit() {
+        return Ok(None);
+    }
+    let result = submit(view);
+    sync_frame_gate(gate, view);
+    result.map(Some)
+}
+
 impl TimelineInspector {
     pub fn new() -> Self {
         Self::default()
@@ -117,6 +149,23 @@ impl TimelineInspector {
         dirty_mask: u8,
         label: &'static str,
     ) -> Result<bool> {
+        let mut gate = frame_gate_for_editor(view);
+        Self::commit_compound_edit_with_gate(view, &mut gate, snap, values, dirty_mask, label)
+    }
+
+    /// Like [`Self::commit_compound_edit`], guarded by a caller-owned [`FrameEditGate`].
+    pub fn commit_compound_edit_with_gate(
+        view: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
+        snap: &CompoundInspectorSnapshot,
+        values: &[f64],
+        dirty_mask: u8,
+        label: &'static str,
+    ) -> Result<bool> {
+        sync_frame_gate(gate, view);
+        if !gate.can_submit() {
+            return Ok(false);
+        }
         let has_external_preview =
             view.doc().active_preview_stamp().is_some() && view.active_compound_edit().is_none();
         if has_external_preview {
@@ -126,7 +175,13 @@ impl TimelineInspector {
                 values,
                 dirty_mask,
             )? {
-                EditOutcome::Changed(delta) => Ok(view.apply_edit(&delta, label)?.is_some()),
+                EditOutcome::Changed(delta) => {
+                    Ok(
+                        submit_through_gate(gate, view, |v| v.apply_edit(&delta, label))?
+                            .flatten()
+                            .is_some(),
+                    )
+                }
                 EditOutcome::NoChange => Ok(false),
             };
         }
@@ -135,12 +190,28 @@ impl TimelineInspector {
             let _ = view.cancel_compound_edit();
             return Err(err);
         }
-        Ok(view.commit_compound_edit(label)?.is_some())
+        Ok(
+            submit_through_gate(gate, view, |v| v.commit_compound_edit(label))?
+                .flatten()
+                .is_some(),
+        )
     }
 
     /// Renders the inspector and returns whether a field was published.
     pub fn show(&mut self, ui: &Ui, id: &str, ws: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_view(ui, id, &mut ws.editor())
+        let mut gate = FrameEditGate::from_workspace(ws);
+        self.show_view(ui, id, &mut ws.editor(), &mut gate)
+    }
+
+    /// Like [`Self::show`], sharing a per-frame [`FrameEditGate`] across controls.
+    pub fn show_with_gate(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        ws: &mut DopesheetWorkspace,
+        gate: &mut FrameEditGate,
+    ) -> Result<bool> {
+        self.show_view(ui, id, &mut ws.editor(), gate)
     }
 
     /// Renders the inspector for a pane selection and uses the host commit policy.
@@ -151,10 +222,31 @@ impl TimelineInspector {
         host: &mut MultiViewHost,
         pane: SessionId,
     ) -> Result<bool> {
-        self.show_view(ui, id, &mut host.editor(pane)?)
+        let mut gate = FrameEditGate::from_host(host);
+        self.show_view(ui, id, &mut host.editor(pane)?, &mut gate)
     }
 
-    fn show_view(&mut self, ui: &Ui, id: &str, view: &mut TimelineEditor<'_>) -> Result<bool> {
+    /// Like [`Self::show_pane`], sharing a per-frame [`FrameEditGate`] across controls.
+    pub fn show_pane_with_gate(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        host: &mut MultiViewHost,
+        pane: SessionId,
+        gate: &mut FrameEditGate,
+    ) -> Result<bool> {
+        self.show_view(ui, id, &mut host.editor(pane)?, gate)
+    }
+
+    fn show_view(
+        &mut self,
+        ui: &Ui,
+        id: &str,
+        view: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
+    ) -> Result<bool> {
+        sync_frame_gate(gate, view);
+        let gate_open = gate.can_submit();
         let _scope = ui.push_id(id);
         let _width = ui.push_item_width((ui.content_region_avail()[0] * 0.56).max(1.0));
         let doc = view.doc();
@@ -170,7 +262,11 @@ impl TimelineInspector {
             stamp.history_head.0
         );
         let _identity = ui.push_id(identity.as_str());
-        let caps = view.edit_capabilities();
+        let caps = if gate_open {
+            view.edit_capabilities()
+        } else {
+            Caps::empty()
+        };
         let cancelled = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
         let selection = &view.session().selection;
         let selection_key = SelectionKey::from_selection(selection);
@@ -462,25 +558,36 @@ impl TimelineInspector {
             }
         }
 
+        let has_selected_key = view.session().selection.primary_key().is_some();
         // Compound ChannelGroup inspector (ColorRgba / Vec2 / Vec3 / Vec4 / Euler) backed by the
         // host-managed live CompoundEditSession.
         let (compound_changed, euler_delta) = self.draw_compound_section(
             ui,
             view,
+            gate,
             compound_snap.as_ref(),
             caps,
             session,
             stamp,
+            selection_key,
+            has_selected_key,
             cancelled,
         )?;
         delta_edit = euler_delta.or(delta_edit);
+
+        let post_compound_caps = if gate.can_submit() {
+            caps
+        } else {
+            Caps::empty()
+        };
 
         // Quaternion Track inspector (discontinuity count + ±q Align Hemispheres Fixup).
         if let Some(tid) = primary_track_for_extras
             && let Some(quat_snap) = InspectorModel::inspect_quat_track(view.doc(), tid)
         {
             ui.separator();
-            delta_edit = draw_quat_track_section(ui, view.doc(), quat_snap, caps).or(delta_edit);
+            delta_edit = draw_quat_track_section(ui, view.doc(), quat_snap, post_compound_caps)
+                .or(delta_edit);
         }
 
         // Discrete Track inspector (DiscreteKind + PayloadMetaTable editor).
@@ -489,32 +596,47 @@ impl TimelineInspector {
         {
             ui.separator();
             delta_edit = self
-                .draw_discrete_track_section(ui, view.doc(), &disc_snap, caps)
+                .draw_discrete_track_section(ui, view.doc(), &disc_snap, post_compound_caps)
                 .or(delta_edit);
         }
 
         let mut changed = compound_changed;
         if let Some((delta, label)) = delta_edit {
-            changed |= view.apply_edit(&delta, label)?.is_some();
+            changed |= submit_through_gate(gate, view, |v| v.apply_edit(&delta, label))?
+                .flatten()
+                .is_some();
         }
         if let Some((outcome, label)) = batch_edit {
-            changed |= view.apply_outcome(outcome, label)?.is_some();
+            changed |= submit_through_gate(gate, view, |v| v.apply_outcome(outcome, label))?
+                .flatten()
+                .is_some();
         }
         if let Some((track, id, edit)) = key_edit {
-            changed |= view
-                .apply_key_field_edit(track, id, edit, fields.committed)?
-                .is_some();
+            changed |= submit_through_gate(gate, view, |v| {
+                v.apply_key_field_edit(track, id, edit, fields.committed)
+            })?
+            .flatten()
+            .is_some();
         }
         if let Some((id, edit)) = clip_edit {
-            changed |= view
-                .apply_clip_field_edit(id, edit, fields.committed)?
-                .is_some();
+            changed |= submit_through_gate(gate, view, |v| {
+                v.apply_clip_field_edit(id, edit, fields.committed)
+            })?
+            .flatten()
+            .is_some();
         }
         if let Some((id, edit, coalesce)) = marker_edit {
-            changed |= view.apply_marker_field_edit(id, edit, coalesce)?.is_some();
+            changed |= submit_through_gate(gate, view, |v| {
+                v.apply_marker_field_edit(id, edit, coalesce)
+            })?
+            .flatten()
+            .is_some();
         }
         if let Some((id, edit)) = label_edit {
-            changed |= view.apply_marker_field_edit(id, edit, None)?.is_some();
+            changed |=
+                submit_through_gate(gate, view, |v| v.apply_marker_field_edit(id, edit, None))?
+                    .flatten()
+                    .is_some();
         }
         if fields.committed.is_some() || changed {
             view.break_history_coalescing();
@@ -528,12 +650,16 @@ impl TimelineInspector {
         &mut self,
         ui: &Ui,
         view: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         snap: Option<&CompoundInspectorSnapshot>,
         caps: Caps,
         session: SessionId,
         stamp: DocumentStamp,
+        selection_key: SelectionKey,
+        has_selected_key: bool,
         cancelled: bool,
     ) -> Result<(bool, Option<LabeledDelta>)> {
+        let selection_changed = self.compound_selection_key != Some(selection_key);
         let should_cancel_before = view
             .active_compound_edit()
             .filter(|(owner, _)| *owner == session)
@@ -541,23 +667,25 @@ impl TimelineInspector {
                 !active.is_frozen()
                     && (cancelled
                         || active.stamp() != stamp
-                        || snap.is_none_or(|s| s.group_id != active.group_id()))
+                        || snap.is_none_or(|s| {
+                            s.group_id != active.group_id()
+                                || (s.tick != active.tick()
+                                    && (has_selected_key || selection_changed))
+                        }))
             });
         if should_cancel_before {
             let _ = view.cancel_compound_edit()?;
             self.compound_popup_edited = false;
+            self.compound_selection_key = None;
         }
 
         let Some(snap) = snap else {
+            self.compound_selection_key = None;
             return Ok((false, None));
         };
 
-        ui.separator();
-        let _scope = ui.push_id("compound_group");
-        let _gid = ui.push_id(snap.group_id.raw().index as i32);
-
+        sync_frame_gate(gate, view);
         let doc = view.doc();
-        let pending_tx = view.pending_transaction().is_some();
         let active_owned = view
             .active_compound_edit()
             .filter(|(owner, _)| *owner == session);
@@ -565,6 +693,16 @@ impl TimelineInspector {
         let was_active_session = active_owned.is_some_and(|(_, s)| {
             !s.is_frozen() && s.group_id() == snap.group_id && s.stamp() == stamp
         });
+        let display_tick = active_owned
+            .filter(|(_, s)| !s.is_frozen() && s.group_id() == snap.group_id && s.stamp() == stamp)
+            .map_or(snap.tick, |(_, s)| s.tick());
+
+        ui.separator();
+        let _scope = ui.push_id("compound_group");
+        let _gid = ui.push_id(snap.group_id.raw().index as i32);
+        let _tick_hi = ui.push_id((display_tick.0 >> 32) as i32);
+        let _tick_lo = ui.push_id(display_tick.0 as i32);
+
         let other_preview_active = view
             .active_compound_edit()
             .is_some_and(|(o, _)| o != session)
@@ -575,12 +713,14 @@ impl TimelineInspector {
                 .track_ids
                 .iter()
                 .all(|&tid| doc.ensure_track_editable(tid).is_ok());
-        let can_edit = all_editable && !pending_tx && !is_frozen && !other_preview_active;
+        let can_edit = all_editable && gate.can_submit() && !is_frozen && !other_preview_active;
 
         ui.text(format!("Compound ({})", snap.kind_label));
-        let mut working = if let Some((_, active)) =
-            active_owned.filter(|(_, s)| s.group_id() == snap.group_id && s.stamp() == stamp)
-        {
+        let mut working = if let Some((_, active)) = active_owned.filter(|(_, s)| {
+            s.group_id() == snap.group_id
+                && s.stamp() == stamp
+                && (!s.is_frozen() || s.tick() == snap.tick)
+        }) {
             active.current_values().to_vec()
         } else {
             snap.authored_values.clone()
@@ -703,6 +843,7 @@ impl TimelineInspector {
                 view.begin_compound_edit(snap)?;
                 session_open = true;
                 self.compound_popup_edited = false;
+                self.compound_selection_key = Some(selection_key);
             }
             if session_open && frame_dirty_mask != 0 {
                 view.update_compound_edit(&working, frame_dirty_mask)?;
@@ -716,23 +857,34 @@ impl TimelineInspector {
                     .is_some_and(|(_, s)| s.dirty_mask() != 0);
                 if any_deactivated_after_edit {
                     self.compound_popup_edited = false;
+                    self.compound_selection_key = None;
                     if has_dirty {
-                        changed |= view.commit_compound_edit(label)?.is_some();
+                        changed |=
+                            submit_through_gate(gate, view, |v| v.commit_compound_edit(label))?
+                                .flatten()
+                                .is_some();
                     } else {
                         let _ = view.cancel_compound_edit()?;
                     }
                 } else if !any_active && !popup_open {
                     let from_popup = self.compound_popup_edited;
                     self.compound_popup_edited = false;
+                    self.compound_selection_key = None;
                     if (frame_dirty_mask != 0 || from_popup) && has_dirty {
-                        changed |= view.commit_compound_edit(label)?.is_some();
+                        changed |=
+                            submit_through_gate(gate, view, |v| v.commit_compound_edit(label))?
+                                .flatten()
+                                .is_some();
                     } else {
                         let _ = view.cancel_compound_edit()?;
                     }
+                } else {
+                    self.compound_selection_key = Some(selection_key);
                 }
             }
         } else if cancelled && was_active_session {
             self.compound_popup_edited = false;
+            self.compound_selection_key = None;
             let _ = view.cancel_compound_edit()?;
         }
 

@@ -35,6 +35,7 @@ pub(crate) enum OutlinerAction {
         label: &'static str,
     },
     ToggleCurvePin(TrackId),
+    TogglePinRow(TrackId),
     BeginRename(TrackId),
 }
 
@@ -212,7 +213,7 @@ pub(crate) fn track_headers(
     let viewport = &ws.session().viewport;
     let theme = panel.theme;
     let height = viewport.canvas_px.1;
-    let ruler = viewport.layout.ruler_height_px.min(height);
+    let ruler = viewport.effective_ruler_height_px().min(height);
     let panes = viewport.pane_y_ranges();
     let _panel_clip = panel
         .draw
@@ -237,29 +238,83 @@ pub(crate) fn track_headers(
         .or(panes.graph)
         .filter(|(top, bottom)| top < bottom)
     {
-        let _clip =
-            panel
-                .draw
-                .push_clip_rect(panel.point([0.0, top]), panel.point([width, bottom]), true);
         let snapshot = ws.snapshot();
-        for (index, &row) in snapshot.visible_rows.iter().enumerate() {
-            if let Some(entry) = ws.doc().track(row.track_id) {
-                let layout = RowLayout::new(width, row);
-                panel.row_background(snapshot, index, width);
-                let renaming_this = rename.active_track() == Some(row.track_id);
-                paint_row(
-                    ui,
-                    panel,
-                    width,
-                    row,
-                    layout,
-                    entry,
-                    controller,
-                    renaming_this,
-                );
+        let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+        let scroll_top = top + pinned_h;
+        if scroll_top < bottom {
+            let _clip = panel.draw.push_clip_rect(
+                panel.point([0.0, scroll_top]),
+                panel.point([width, bottom]),
+                true,
+            );
+            for (index, &row) in snapshot.visible_rows.iter().enumerate() {
+                if !row.row_pinned
+                    && let Some(entry) = ws.doc().track(row.track_id)
+                {
+                    let layout = RowLayout::new(width, row);
+                    panel.row_background(snapshot, index, width);
+                    let renaming_this = rename.active_track() == Some(row.track_id);
+                    paint_row(
+                        ui,
+                        panel,
+                        width,
+                        row,
+                        layout,
+                        entry,
+                        controller,
+                        renaming_this,
+                    );
+                }
             }
         }
+        if pinned_h > 0.0 {
+            {
+                let _clip = panel.draw.push_clip_rect(
+                    panel.point([0.0, top]),
+                    panel.point([width, scroll_top]),
+                    true,
+                );
+                for (index, &row) in snapshot.visible_rows.iter().enumerate() {
+                    if row.row_pinned
+                        && let Some(entry) = ws.doc().track(row.track_id)
+                    {
+                        let layout = RowLayout::new(width, row);
+                        panel.row_background(snapshot, index, width);
+                        let renaming_this = rename.active_track() == Some(row.track_id);
+                        paint_row(
+                            ui,
+                            panel,
+                            width,
+                            row,
+                            layout,
+                            entry,
+                            controller,
+                            renaming_this,
+                        );
+                    }
+                }
+            }
+            let _pane_clip = panel.draw.push_clip_rect(
+                panel.point([0.0, top]),
+                panel.point([width, bottom]),
+                true,
+            );
+            if scroll_top + 2.0 <= bottom {
+                panel.fill(
+                    [0.0, scroll_top],
+                    [width, scroll_top + 2.0],
+                    alpha(theme.canvas, 0.30),
+                    0.0,
+                );
+            }
+            panel.line([0.0, scroll_top], [width, scroll_top], theme.border, 1.5);
+        }
         if panes.graph.is_some() {
+            let _pane_clip = panel.draw.push_clip_rect(
+                panel.point([0.0, top]),
+                panel.point([width, bottom]),
+                true,
+            );
             panel.line([0.0, bottom], [width, bottom], theme.border, 1.0);
         }
     }
@@ -281,6 +336,7 @@ struct RowLayout {
     name_x: f32,
     flags_start: f32,
     pin_rect: Option<([f32; 2], [f32; 2])>,
+    row_pin_rect: Option<([f32; 2], [f32; 2])>,
     name_limit_x: f32,
     buttons: bool,
     group: bool,
@@ -304,7 +360,17 @@ impl RowLayout {
             let half = row.height_px.min(22.0) * 0.5;
             ([x0, center - half], [x1, center + half])
         });
-        let name_limit_x = pin_rect.map_or(flags_start, |(min, _)| min[0] - 2.0);
+        let row_pin_right = pin_rect.map_or(flags_start - 2.0, |(min, _)| min[0] - 2.0);
+        let show_row_pin = buttons && width >= if pin_rect.is_some() { 194.0 } else { 172.0 };
+        let row_pin_rect = show_row_pin.then(|| {
+            let x1 = row_pin_right;
+            let x0 = (x1 - 18.0).max(0.0);
+            let half = row.height_px.min(22.0) * 0.5;
+            ([x0, center - half], [x1, center + half])
+        });
+        let name_limit_x = row_pin_rect
+            .or(pin_rect)
+            .map_or(flags_start, |(min, _)| min[0] - 2.0);
         let content_x = (10.0 + row.depth as f32 * 12.0).min((name_limit_x - 28.0).max(0.0));
         let group = row.kind == VisibleTrackKind::Group;
         let name_x = if group { content_x + 22.0 } else { content_x };
@@ -316,6 +382,7 @@ impl RowLayout {
             name_x,
             flags_start,
             pin_rect,
+            row_pin_rect,
             name_limit_x,
             buttons,
             group,
@@ -329,6 +396,21 @@ impl RowLayout {
     }
 }
 
+pub(crate) fn row_clip_band(
+    row: VisibleTrackRow,
+    pane_top: f32,
+    pane_bottom: f32,
+    pinned_rows_height_px: f32,
+) -> (f32, f32) {
+    let pinned_h = pinned_rows_height_px.clamp(0.0, (pane_bottom - pane_top).max(0.0));
+    let scroll_top = pane_top + pinned_h;
+    if row.row_pinned {
+        (pane_top, scroll_top)
+    } else {
+        (scroll_top, pane_bottom)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn header_input(
     ui: &Ui,
@@ -336,10 +418,17 @@ pub(crate) fn header_input(
     width: f32,
     ws: &TimelineEditor<'_>,
     controller: &mut OutlinerController,
+    flag_paint_stamp: &mut Option<DocumentStamp>,
     rename: &mut InlineRenameState,
     rename_focus_pending: &mut bool,
     rename_stamp: &mut Option<DocumentStamp>,
 ) -> Option<OutlinerAction> {
+    if controller.is_painting_flags()
+        && flag_paint_stamp.is_some_and(|expected| ws.doc().validate_stamp(expected).is_err())
+    {
+        controller.cancel_flag_paint();
+        *flag_paint_stamp = None;
+    }
     let panes = ws.session().viewport.pane_y_ranges();
     let Some((top, bottom)) = panes.dopesheet.or(panes.graph) else {
         if rename.is_active() {
@@ -358,15 +447,21 @@ pub(crate) fn header_input(
         }
         return None;
     }
+    let pinned_h = ws
+        .snapshot()
+        .pinned_rows_height_px
+        .clamp(0.0, (bottom - top).max(0.0));
+    let scroll_top = top + pinned_h;
     let min = panel.point([0.0, top]);
     let max = panel.point([right, bottom]);
     let _clip = ui.push_clip_rect(min, max, true);
     let mut action = None;
     let rows = ws.header_rows();
     let row_is_visible = |track: TrackId| {
-        rows.iter().any(|row| {
+        rows.iter().any(|&row| {
+            let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
             row.track_id == track
-                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+                && row.row_y_px.max(band_top) < (row.row_y_px + row.height_px).min(band_bottom)
         })
     };
 
@@ -389,10 +484,11 @@ pub(crate) fn header_input(
         && ui.is_key_pressed_with_repeat(Key::F2, false)
         && ws.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
         && let Some(track) = ws.session().selection.primary_track()
-        && rows.iter().any(|row| {
+        && rows.iter().any(|&row| {
+            let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
             row.track_id == track
                 && !row.effective_locked
-                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+                && row.row_y_px.max(band_top) < (row.row_y_px + row.height_px).min(band_bottom)
         })
         && rename.begin(ws.doc(), track)
     {
@@ -402,9 +498,15 @@ pub(crate) fn header_input(
 
     for &row in rows {
         let layout = RowLayout::new(width, row);
-        let row_top = layout.top.max(top);
-        let row_bottom = layout.bottom.min(bottom);
+        let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
+        let row_top = layout.top.max(band_top);
+        let row_bottom = layout.bottom.min(band_bottom);
         if row_top < row_bottom {
+            let _band_clip = ui.push_clip_rect(
+                panel.point([0.0, band_top]),
+                panel.point([right, band_bottom]),
+                true,
+            );
             action = row_input(
                 ui,
                 panel,
@@ -413,25 +515,32 @@ pub(crate) fn header_input(
                 ws,
                 rows,
                 controller,
+                flag_paint_stamp,
                 rename,
-                rename_focus_pending,
-                rename_stamp,
                 [right, row_top, row_bottom],
             )
             .or(action);
         }
     }
     if controller.is_painting_flags() {
-        if !ui.is_window_focused() || ui.is_key_pressed(Key::Escape) {
+        let stale_stamp =
+            flag_paint_stamp.is_some_and(|expected| ws.doc().validate_stamp(expected).is_err());
+        if stale_stamp || !ui.is_window_focused() || ui.is_key_pressed(Key::Escape) {
             controller.cancel_flag_paint();
+            *flag_paint_stamp = None;
         } else if ui.is_mouse_down(MouseButton::Left) {
             let [mx, my] = ui.mouse_pos();
             let local_x = mx - panel.origin[0];
             let local_y = my - panel.origin[1];
             if local_x >= 0.0 && local_x <= width && local_y >= top && local_y <= bottom {
+                let in_pinned = pinned_h > 0.0 && local_y < scroll_top;
                 for &row in rows {
-                    let row_top = row.row_y_px.max(top);
-                    let row_bottom = (row.row_y_px + row.height_px).min(bottom);
+                    if row.row_pinned != in_pinned {
+                        continue;
+                    }
+                    let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
+                    let row_top = row.row_y_px.max(band_top);
+                    let row_bottom = (row.row_y_px + row.height_px).min(band_bottom);
                     if local_y >= row_top && local_y < row_bottom {
                         if let Some(active_flag) = controller.painting_flag()
                             && flag_editable(ws, row, active_flag.to_track_flags())
@@ -442,13 +551,125 @@ pub(crate) fn header_input(
                     }
                 }
             }
-        } else if let Ok(outcome) = controller.finish_flag_paint(ws.doc())
-            && !matches!(outcome, EditOutcome::NoChange)
-        {
-            action = Some(OutlinerAction::Edit {
-                outcome,
-                label: "Toggle track flag",
-            });
+        } else {
+            let valid =
+                flag_paint_stamp.is_none_or(|expected| ws.doc().validate_stamp(expected).is_ok());
+            *flag_paint_stamp = None;
+            if valid
+                && let Ok(outcome) = controller.finish_flag_paint(ws.doc())
+                && !matches!(outcome, EditOutcome::NoChange)
+            {
+                action = Some(OutlinerAction::Edit {
+                    outcome,
+                    label: "Toggle track flag",
+                });
+            } else {
+                controller.cancel_flag_paint();
+            }
+        }
+    } else {
+        *flag_paint_stamp = None;
+    }
+    action
+}
+
+/// Pass-2 inline track rename `InputText` overlay rendered strictly AFTER opaque `track_headers`
+/// so the active text input is never occluded by header background fills.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_rename_overlay(
+    ui: &Ui,
+    origin: [f32; 2],
+    width: f32,
+    ws: &TimelineEditor<'_>,
+    rename: &mut InlineRenameState,
+    rename_focus_pending: &mut bool,
+    rename_stamp: &mut Option<DocumentStamp>,
+) -> Option<OutlinerAction> {
+    let active_track = rename.active_track()?;
+    let panes = ws.session().viewport.pane_y_ranges();
+    let Some((top, bottom)) = panes.dopesheet.or(panes.graph) else {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+        return None;
+    };
+    let right = (width - 4.0).max(0.0);
+    if top >= bottom
+        || right <= 0.0
+        || !ws.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+        || ws.doc().ensure_track_editable(active_track).is_err()
+        || rename_stamp.is_some_and(|stamp| stamp != ws.doc().stamp())
+    {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+        return None;
+    }
+    let pinned_h = ws
+        .snapshot()
+        .pinned_rows_height_px
+        .clamp(0.0, (bottom - top).max(0.0));
+    let Some(&row) = ws
+        .header_rows()
+        .iter()
+        .find(|row| row.track_id == active_track)
+    else {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+        return None;
+    };
+    let (band_top, band_bottom) = row_clip_band(row, top, bottom, pinned_h);
+    let layout = RowLayout::new(width, row);
+    let row_top = layout.top.max(band_top);
+    let row_bottom = layout.bottom.min(band_bottom);
+    if row_top >= row_bottom {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+        return None;
+    }
+
+    let point = |[x, y]: [f32; 2]| [origin[0] + x, origin[1] + y];
+    let _clip = ui.push_clip_rect(point([0.0, band_top]), point([right, band_bottom]), true);
+    let _slot = ui.push_id(active_track.index() as i32);
+    let _generation = ui.push_id(active_track.generation() as i32);
+
+    let input_x0 = layout.name_x + 10.0;
+    let input_x1 = layout.name_limit_x.min(right);
+    let input_w = (input_x1 - input_x0).max(40.0);
+    let input_y = (layout.center - ui.frame_height() * 0.5).clamp(row_top, row_bottom);
+    ui.set_cursor_screen_pos(point([input_x0, input_y]));
+    ui.set_next_item_width(input_w);
+    if *rename_focus_pending {
+        ui.set_keyboard_focus_here();
+        *rename_focus_pending = false;
+    }
+    let enter_pressed = ui
+        .input_text("##inline-rename", &mut rename.buffer)
+        .enter_returns_true(true)
+        .auto_select_all(true)
+        .build();
+    let escaped = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
+    let deactivated = ui.is_item_deactivated();
+    let mut action = None;
+    if escaped {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+    } else if enter_pressed || deactivated {
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+        match rename.commit(ws.doc()) {
+            Ok(Some(delta)) => {
+                action = Some(OutlinerAction::Delta {
+                    delta,
+                    label: "Rename track",
+                });
+            }
+            Ok(None) | Err(_) => {
+                rename.cancel();
+            }
         }
     }
     action
@@ -475,9 +696,8 @@ fn row_input(
     ws: &TimelineEditor<'_>,
     visible_rows: &[VisibleTrackRow],
     controller: &mut OutlinerController,
-    rename: &mut InlineRenameState,
-    rename_focus_pending: &mut bool,
-    rename_stamp: &mut Option<DocumentStamp>,
+    flag_paint_stamp: &mut Option<DocumentStamp>,
+    rename: &InlineRenameState,
     [right, row_top, row_bottom]: [f32; 3],
 ) -> Option<OutlinerAction> {
     let doc = ws.doc();
@@ -491,45 +711,11 @@ fn row_input(
     let _generation = ui.push_id(track.generation() as i32);
     let mut action = None;
 
-    // Active inline rename editor for this row.
+    // Defer rendering the active `##inline-rename` InputText to Pass 2 (`inline_rename_overlay`)
+    // AFTER opaque `track_headers` paints so the text field is never occluded; skip row buttons
+    // here so they cannot steal clicks from the inline editor.
     if rename.active_track() == Some(track) {
-        let input_x0 = layout.name_x + 10.0;
-        let input_x1 = layout.name_limit_x.min(right);
-        let input_w = (input_x1 - input_x0).max(40.0);
-        let input_y = (layout.center - ui.frame_height() * 0.5).clamp(row_top, row_bottom);
-        ui.set_cursor_screen_pos(panel.point([input_x0, input_y]));
-        ui.set_next_item_width(input_w);
-        if *rename_focus_pending {
-            ui.set_keyboard_focus_here();
-            *rename_focus_pending = false;
-        }
-        let enter_pressed = ui
-            .input_text("##inline-rename", &mut rename.buffer)
-            .enter_returns_true(true)
-            .auto_select_all(true)
-            .build();
-        let escaped = !ui.is_window_focused() || ui.is_key_pressed(Key::Escape);
-        let deactivated = ui.is_item_deactivated();
-        if escaped {
-            rename.cancel();
-            *rename_focus_pending = false;
-            *rename_stamp = None;
-        } else if enter_pressed || deactivated {
-            *rename_focus_pending = false;
-            *rename_stamp = None;
-            match rename.commit(doc) {
-                Ok(Some(delta)) => {
-                    action = Some(OutlinerAction::Delta {
-                        delta,
-                        label: "Rename track",
-                    });
-                }
-                Ok(None) | Err(_) => {
-                    rename.cancel();
-                }
-            }
-        }
-        return action;
+        return None;
     }
 
     let button = |id, [x, y]: [f32; 2], [x1, y1]: [f32; 2]| {
@@ -611,6 +797,17 @@ fn row_input(
             ui.separator();
             if ui.menu_item_enabled_selected("Rename Track", Some("F2"), false, can_rename) {
                 action = Some(OutlinerAction::BeginRename(track));
+            }
+            if ui.menu_item_enabled_selected_no_shortcut(
+                if row.row_pinned {
+                    "Unpin Track Row"
+                } else {
+                    "Pin Track Row"
+                },
+                row.row_pinned,
+                true,
+            ) {
+                action = Some(OutlinerAction::TogglePinRow(track));
             }
             if matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Quat)
                 && ui.menu_item_enabled_selected_no_shortcut("Pin Curve", row.curve_pinned, true)
@@ -717,6 +914,23 @@ fn row_input(
         }
     }
 
+    // Sticky Top-Row Pin toggle button.
+    if let Some((rmin, rmax)) = layout.row_pin_rect
+        && let Some(clicked) = button("##pin-row", rmin, rmax)
+    {
+        if clicked {
+            action = Some(OutlinerAction::TogglePinRow(track));
+        }
+        tooltip(
+            ui,
+            if row.row_pinned {
+                "Unpin track row from sticky top region"
+            } else {
+                "Pin track row to sticky top region"
+            },
+        );
+    }
+
     // Curve Pin (`P`) or Marker Ruler Pin (`R`) toggle button to the left of M/S/L.
     if let Some((pmin, pmax)) = layout.pin_rect {
         let is_marker = row.kind == VisibleTrackKind::Marker;
@@ -758,6 +972,7 @@ fn row_input(
                 if can_edit && ui.is_item_activated() && !controller.is_painting_flags() {
                     let current = entry.properties().flags.contains(flag);
                     controller.begin_flag_paint(doc, track, oflag, !current);
+                    *flag_paint_stamp = controller.is_painting_flags().then_some(doc.stamp());
                 }
                 tooltip(ui, hint);
             }
@@ -795,6 +1010,7 @@ fn paint_row(
         content_x,
         name_x: start,
         pin_rect,
+        row_pin_rect,
         name_limit_x,
         buttons,
         group,
@@ -892,6 +1108,54 @@ fn paint_row(
             }
             panel.text([name_left, y], color, name);
         }
+    }
+
+    // Paint Sticky Top-Row Pin toggle icon (vector top-bar + upward pin arrow, 0 B).
+    if let Some((min, max)) = row_pin_rect {
+        let pinned = row.row_pinned;
+        let [mx, my] = ui.mouse_pos();
+        let [pin_left, pin_top] = panel.point(min);
+        let [pin_right, pin_bottom] = panel.point(max);
+        let [cl, ct] = panel.draw.clip_rect_min();
+        let [cr, cb] = panel.draw.clip_rect_max();
+        let hovered = ui.is_window_hovered()
+            && (pin_left.max(cl)..pin_right.min(cr)).contains(&mx)
+            && (pin_top.max(ct)..pin_bottom.min(cb)).contains(&my);
+        if pinned || hovered {
+            let bg = if hovered {
+                alpha(theme.hover_accent, 0.18)
+            } else {
+                alpha(theme.selection, 0.24)
+            };
+            panel.fill(
+                [min[0] + 1.0, min[1] + 1.0],
+                [max[0] - 1.0, max[1] - 1.0],
+                bg,
+                5.0,
+            );
+        }
+        let icon_col = if pinned {
+            theme.selection
+        } else if hovered {
+            theme.hover_accent
+        } else {
+            alpha(theme.muted_text, 0.72)
+        };
+        let cx = min[0].midpoint(max[0]);
+        let cy = center;
+        // Top sticky bar + upward arrow pin.
+        panel.line([cx - 4.0, cy - 4.0], [cx + 4.0, cy - 4.0], icon_col, 1.5);
+        panel
+            .draw
+            .add_triangle(
+                panel.point([cx, cy - 2.0]),
+                panel.point([cx - 3.5, cy + 2.5]),
+                panel.point([cx + 3.5, cy + 2.5]),
+                icon_col,
+            )
+            .filled(true)
+            .build();
+        panel.line([cx, cy + 2.0], [cx, cy + 4.5], icon_col, 1.4);
     }
 
     // Paint Curve Pin (`P`) or Marker Ruler Pin (`R`) badge.

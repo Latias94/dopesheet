@@ -4,12 +4,14 @@ use dear_imgui_rs::{Color, DrawFlags, DrawListMut, ImColor32, Ui};
 use dopesheet::PayloadId;
 use dopesheet::curve::Interpolation;
 use dopesheet::format::{
-    format_axis_value_with_step, format_grid_label, format_unit_suffix as append_unit,
+    format_axis_value_with_step, format_grid_label, format_ruler_tick,
+    format_unit_suffix as append_unit,
 };
-use dopesheet::interaction::ActiveDragFeedback;
+use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind, TimeExtendSide};
 use dopesheet::model::{KeyframeType, TimelineDoc};
 use dopesheet::nle::FadeSide;
 use dopesheet::studio::{FeedbackTone, format_drag_feedback};
+use dopesheet::time::Tick;
 use dopesheet::time::ruler::TickTier;
 use dopesheet::view::{
     CurveVisualFlags, GraphSeriesKind, HoverTarget, QuatDiscontinuityKind, SegmentEndpointFlags,
@@ -171,14 +173,34 @@ impl Canvas<'_, '_> {
         if snapshot.identity.is_none() {
             return;
         }
-        let ruler = viewport.layout.ruler_height_px.min(h);
+        let ruler = viewport.effective_ruler_height_px().min(h);
         let panes = viewport.pane_y_ranges();
         if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
-            let _pane =
-                self.draw
-                    .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-            for index in 0..snapshot.visible_rows.len() {
-                self.row_background(snapshot, index, w);
+            let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+            let scroll_top = top + pinned_h;
+            if scroll_top < bottom {
+                let _pane = self.draw.push_clip_rect(
+                    self.point([0.0, scroll_top]),
+                    self.point([w, bottom]),
+                    true,
+                );
+                for (index, row) in snapshot.visible_rows.iter().enumerate() {
+                    if !row.row_pinned {
+                        self.row_background(snapshot, index, w);
+                    }
+                }
+            }
+            if pinned_h > 0.0 {
+                let _pinned = self.draw.push_clip_rect(
+                    self.point([0.0, top]),
+                    self.point([w, scroll_top]),
+                    true,
+                );
+                for (index, row) in snapshot.visible_rows.iter().enumerate() {
+                    if row.row_pinned {
+                        self.row_background(snapshot, index, w);
+                    }
+                }
             }
         }
         if let Some((x0, x1)) = snapshot.work_range_x_px {
@@ -205,10 +227,68 @@ impl Canvas<'_, '_> {
         }
         self.ruler(ui, viewport, doc, snapshot);
         if let Some((top, bottom)) = panes.dopesheet.filter(|(top, bottom)| top < bottom) {
-            let _pane =
-                self.draw
-                    .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
-            self.dopesheet(ui, doc, snapshot, viewport, payload_label, painter);
+            let mut painter = painter;
+            let pinned_h = snapshot.pinned_rows_height_px.clamp(0.0, bottom - top);
+            let scroll_top = top + pinned_h;
+            if pinned_h <= 0.0 {
+                let _pane =
+                    self.draw
+                        .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
+                self.dopesheet(
+                    ui,
+                    doc,
+                    snapshot,
+                    viewport,
+                    payload_label,
+                    &mut painter,
+                    None,
+                );
+            } else {
+                if scroll_top < bottom {
+                    let _pane = self.draw.push_clip_rect(
+                        self.point([0.0, scroll_top]),
+                        self.point([w, bottom]),
+                        true,
+                    );
+                    self.dopesheet(
+                        ui,
+                        doc,
+                        snapshot,
+                        viewport,
+                        payload_label,
+                        &mut painter,
+                        Some(false),
+                    );
+                }
+                {
+                    let _pinned = self.draw.push_clip_rect(
+                        self.point([0.0, top]),
+                        self.point([w, scroll_top]),
+                        true,
+                    );
+                    self.dopesheet(
+                        ui,
+                        doc,
+                        snapshot,
+                        viewport,
+                        payload_label,
+                        &mut painter,
+                        Some(true),
+                    );
+                }
+                let _pane =
+                    self.draw
+                        .push_clip_rect(self.point([0.0, top]), self.point([w, bottom]), true);
+                if scroll_top + 2.0 <= bottom {
+                    self.fill(
+                        [0.0, scroll_top],
+                        [w, scroll_top + 2.0],
+                        alpha(self.theme.canvas, 0.30),
+                        0.0,
+                    );
+                }
+                self.line([0.0, scroll_top], [w, scroll_top], self.theme.border, 1.5);
+            }
         }
         if let Some((top, bottom)) = panes.graph.filter(|(top, bottom)| top < bottom) {
             let _pane =
@@ -260,9 +340,20 @@ impl Canvas<'_, '_> {
     ) {
         let (w, h) = viewport.canvas_px;
         let top = viewport.layout.ruler_height_px.min(h);
+        let effective_top = viewport.effective_ruler_height_px().min(h);
+        let secondary_h = (effective_top - top).max(0.0);
         let loop_h = viewport.layout.loop_bar_height_px().min(top);
         self.fill([0.0, 0.0], [w, top], self.theme.header, 0.0);
-        self.line([0.0, top], [w, top], self.theme.border, 1.0);
+        if secondary_h > 0.0 {
+            self.fill([0.0, top], [w, effective_top], self.theme.group_row, 0.0);
+            self.line([0.0, top], [w, top], alpha(self.theme.border, 0.55), 1.0);
+        }
+        self.line(
+            [0.0, effective_top],
+            [w, effective_top],
+            self.theme.border,
+            1.0,
+        );
         if loop_h > 0.0 {
             self.line(
                 [0.0, loop_h],
@@ -280,10 +371,56 @@ impl Canvas<'_, '_> {
             };
             self.text([10.0, loop_h + 2.0], self.theme.muted_text, label);
         }
-        if let Some((x0, x1)) = snapshot.work_range_x_px
-            && loop_h > 0.0
-        {
-            self.fill([x0, 0.0], [x1, loop_h], self.theme.work_range, 0.0);
+        let hovered = snapshot.interaction.hovered;
+        if let Some((x0, x1)) = snapshot.work_range_x_px {
+            let ribbon_h = if loop_h > 0.0 {
+                loop_h
+            } else {
+                3.0_f32.min(top)
+            };
+            if ribbon_h > 0.0 {
+                let body_hovered = hovered == Some(HoverTarget::WorkRangeBody);
+                let fill_color = if body_hovered {
+                    alpha(self.theme.hover_accent, 0.28)
+                } else {
+                    self.theme.work_range
+                };
+                self.fill([x0, 0.0], [x1, ribbon_h], fill_color, 1.0);
+                self.outline(
+                    [x0, 0.0],
+                    [x1, ribbon_h],
+                    if body_hovered {
+                        self.theme.hover_accent
+                    } else {
+                        alpha(self.theme.border, 0.85)
+                    },
+                    1.0,
+                );
+                let handle_w = 4.0_f32.min(((x1 - x0) * 0.25).max(1.5));
+                for (is_end, hx0, hx1) in [
+                    (false, x0, (x0 + handle_w).min(x1)),
+                    (true, (x1 - handle_w).max(x0), x1),
+                ] {
+                    let edge_hovered = hovered == Some(HoverTarget::WorkRangeEdge { is_end });
+                    let handle_color = if edge_hovered {
+                        self.theme.hover_accent
+                    } else {
+                        alpha(self.theme.muted_text, 0.88)
+                    };
+                    self.fill([hx0, 0.0], [hx1, ribbon_h], handle_color, 0.5);
+                    if edge_hovered {
+                        let gx = if is_end { x1 } else { x0 };
+                        if (0.0..=w).contains(&gx) {
+                            self.line(
+                                [gx, effective_top],
+                                [gx, h],
+                                alpha(self.theme.hover_accent, 0.65),
+                                1.5,
+                            );
+                        }
+                    }
+                }
+            }
         }
         if let Some((x0, x1)) = snapshot.loop_selection_x_px.or(snapshot.loop_range_x_px) {
             let ribbon_h = if loop_h > 0.0 {
@@ -296,7 +433,6 @@ impl Canvas<'_, '_> {
             } else {
                 self.theme.loop_inactive
             };
-            let hovered = snapshot.interaction.hovered;
             let body_hovered = hovered == Some(HoverTarget::LoopRangeBody);
             let fill_alpha = if body_hovered {
                 0.85
@@ -339,7 +475,7 @@ impl Canvas<'_, '_> {
                 TickTier::Big => (11.0, 0.70, self.theme.grid),
             };
             self.line(
-                [x, top],
+                [x, effective_top],
                 [x, h],
                 alpha(grid_base, strength * tick.line_strength),
                 1.0,
@@ -371,6 +507,55 @@ impl Canvas<'_, '_> {
                     &grid_label,
                 );
                 last_end = label_x + label_width + 10.0;
+            }
+        }
+        if secondary_h > 0.0 && !snapshot.secondary_ruler_ticks.is_empty() {
+            let _sec_clip = self.draw.push_clip_rect(
+                self.point([0.0, top]),
+                self.point([w, effective_top]),
+                true,
+            );
+            let mut sec_last_end = 0.0;
+            let mut sec_major = snapshot
+                .secondary_ruler_ticks
+                .iter()
+                .filter(|tick| tick.tier == TickTier::Big && tick.label_alpha > 0.2)
+                .peekable();
+            for tick in &snapshot.secondary_ruler_ticks {
+                let x = tick.x_px;
+                let (length, strength) = match tick.tier {
+                    TickTier::Small => (3.0, 0.24),
+                    TickTier::Medium => (5.0, 0.39),
+                    TickTier::Big => (7.0, 0.70),
+                };
+                self.line(
+                    [x, (effective_top - length).max(top)],
+                    [x, effective_top],
+                    alpha(self.theme.muted_text, strength * tick.line_strength),
+                    1.0,
+                );
+                while sec_major.peek().is_some_and(|next| next.x_px <= x) {
+                    sec_major.next();
+                }
+                if tick.label_alpha <= 0.2 || secondary_h < text_height * 0.8 {
+                    continue;
+                }
+                format_grid_label(doc.timebase(), tick.label, &mut grid_label);
+                let label_x = x + 4.0;
+                let label_width = ui.calc_text_size(grid_label.as_str())[0];
+                let next_major = sec_major.peek().map_or(w, |next| next.x_px);
+                if label_x >= sec_last_end
+                    && label_x + label_width <= w
+                    && (tick.tier == TickTier::Big || label_x + label_width + 5.0 < next_major)
+                {
+                    let label_y = (top + (secondary_h - text_height) * 0.5).max(top + 1.0);
+                    self.text(
+                        [label_x, label_y],
+                        alpha(self.theme.muted_text, tick.label_alpha),
+                        &grid_label,
+                    );
+                    sec_last_end = label_x + label_width + 8.0;
+                }
             }
         }
     }
@@ -462,6 +647,7 @@ impl Canvas<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dopesheet(
         self,
         ui: &Ui,
@@ -469,7 +655,8 @@ impl Canvas<'_, '_> {
         snapshot: &TimelineViewSnapshot,
         viewport: &Viewport2D,
         payload_label: Option<PayloadLabel>,
-        mut painter: Option<&mut dyn ClipContentPainter>,
+        painter: &mut Option<&mut dyn ClipContentPainter>,
+        pinned_filter: Option<bool>,
     ) {
         let theme = self.theme;
         let row_accent_and_dim = |row_index: u32, track_id| {
@@ -480,13 +667,16 @@ impl Canvas<'_, '_> {
         };
 
         // 1. ColorRgba gradient ramp strips (native 4-corner gradient quads, 0 B).
-        self.color_ramp_strips(snapshot);
+        self.color_ramp_strips_filtered(snapshot, pinned_filter);
 
         // 2. Discrete Bool/Enum/String latched state bands + sticky labels (0 B).
-        self.discrete_bands(ui, snapshot, viewport.canvas_px.0);
+        self.discrete_bands_filtered(ui, snapshot, viewport.canvas_px.0, pinned_filter);
 
         // 3. Density spans & Constant hold spans.
         for span in &snapshot.density_spans {
+            if !matches_row_pin(snapshot, span.row_index, span.track_id, pinned_filter) {
+                continue;
+            }
             let (accent, dim) = row_accent_and_dim(span.row_index, span.track_id);
             self.fill(
                 [span.min_x_px, span.row_y_px - 5.0],
@@ -496,7 +686,9 @@ impl Canvas<'_, '_> {
             );
         }
         for hold in &snapshot.hold_spans {
-            if hold.x1 <= hold.x0 {
+            if hold.x1 <= hold.x0
+                || !matches_row_pin(snapshot, hold.row_index, hold.track_id, pinned_filter)
+            {
                 continue;
             }
             let (_, dim) = row_accent_and_dim(hold.row_index, hold.track_id);
@@ -527,6 +719,9 @@ impl Canvas<'_, '_> {
         // 4. Group summary diamonds.
         let interaction = &snapshot.interaction;
         for (index, key) in snapshot.summary_keys.iter().enumerate() {
+            if !matches_row_pin(snapshot, key.row_index, key.group_track_id, pinned_filter) {
+                continue;
+            }
             let selection = interaction.summary_selection(index);
             let all_selected = selection.is_some_and(|s| s.all_selected);
             let any_selected = selection.is_some_and(|s| s.any_selected);
@@ -572,6 +767,9 @@ impl Canvas<'_, '_> {
         // 5. DopeSheet keyframes with v0.8 KeyframeType glyphs & semantic tints.
         let hovered_key = interaction.hovered.and_then(HoverTarget::key);
         for (index, key) in snapshot.dopesheet_keys.iter().enumerate() {
+            if !matches_row_pin(snapshot, key.row_index, key.track_id, pinned_filter) {
+                continue;
+            }
             let (accent, dim) = row_accent_and_dim(key.row_index, key.track_id);
             let key_type = key.key_type();
             let base = theme.keyframe_type_color(key_type).unwrap_or(accent);
@@ -602,6 +800,9 @@ impl Canvas<'_, '_> {
         // 6. NLE Clips, clip fades, crossfades, and on-clip TimeWarp overlays.
         let mut fallback = StackLabel::<64>::new();
         for (index, clip) in snapshot.clips.iter().enumerate() {
+            if !matches_row_pin(snapshot, clip.row_index, clip.track_id, pinned_filter) {
+                continue;
+            }
             let min = [clip.x0, clip.row_y + 3.0];
             let max = [clip.x1, clip.row_y + clip.height - 3.0];
             if max[1] <= min[1] {
@@ -756,6 +957,9 @@ impl Canvas<'_, '_> {
             }
         }
         for fade in &snapshot.crossfades {
+            if !matches_track_pin(snapshot, fade.track_id, pinned_filter) {
+                continue;
+            }
             let top = fade.row_y + 3.0;
             let bottom = fade.row_y + fade.height - 3.0;
             if bottom <= top {
@@ -785,10 +989,13 @@ impl Canvas<'_, '_> {
         }
 
         // On-clip TimeWarp speed-ramp polyline & draggable knots (0 B).
-        self.clip_warp_overlays(snapshot);
+        self.clip_warp_overlays_filtered(snapshot, pinned_filter);
 
         // 7. Range / Point Markers (palette color_token + MarkerEdge trim grip).
         for (index, row) in snapshot.visible_rows.iter().enumerate() {
+            if pinned_filter.is_some_and(|want| row.row_pinned != want) {
+                continue;
+            }
             let Some(range) = snapshot.row_ranges(index).map(|r| r.markers) else {
                 continue;
             };
@@ -875,11 +1082,18 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn color_ramp_strips(self, snapshot: &TimelineViewSnapshot) {
+    fn color_ramp_strips_filtered(
+        self,
+        snapshot: &TimelineViewSnapshot,
+        pinned_filter: Option<bool>,
+    ) {
         if snapshot.color_ramp_strips.is_empty() {
             return;
         }
         for strip in &snapshot.color_ramp_strips {
+            if !matches_row_index_pin(snapshot, strip.row_index, pinned_filter) {
+                continue;
+            }
             let span_w = strip.x1 - strip.x0;
             let top = strip.row_y_px + 4.0;
             let bottom = strip.row_y_px + strip.height_px - 4.0;
@@ -945,7 +1159,18 @@ impl Canvas<'_, '_> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn discrete_bands(self, ui: &Ui, snapshot: &TimelineViewSnapshot, canvas_w: f32) {
+        self.discrete_bands_filtered(ui, snapshot, canvas_w, None);
+    }
+
+    fn discrete_bands_filtered(
+        self,
+        ui: &Ui,
+        snapshot: &TimelineViewSnapshot,
+        canvas_w: f32,
+        pinned_filter: Option<bool>,
+    ) {
         if snapshot.discrete_spans.is_empty() {
             return;
         }
@@ -953,7 +1178,9 @@ impl Canvas<'_, '_> {
         let text_h = ui.text_line_height();
         let mut fallback = StackLabel::<32>::new();
         for span in &snapshot.discrete_spans {
-            if span.x1 <= span.x0 {
+            if span.x1 <= span.x0
+                || !matches_row_pin(snapshot, span.row_index, span.track_id, pinned_filter)
+            {
                 continue;
             }
             let dim =
@@ -1002,7 +1229,11 @@ impl Canvas<'_, '_> {
         }
     }
 
-    fn clip_warp_overlays(self, snapshot: &TimelineViewSnapshot) {
+    fn clip_warp_overlays_filtered(
+        self,
+        snapshot: &TimelineViewSnapshot,
+        pinned_filter: Option<bool>,
+    ) {
         let pts = &snapshot.clip_warp_points;
         if pts.is_empty() {
             return;
@@ -1019,6 +1250,10 @@ impl Canvas<'_, '_> {
             let mut end = i + 1;
             while end < pts.len() && pts[end].clip_id == clip_id {
                 end += 1;
+            }
+            if !matches_track_pin(snapshot, track_id, pinned_filter) {
+                i = end;
+                continue;
             }
             let (top, bottom) =
                 if let Some(c) = snapshot.clips.iter().find(|c| c.clip_id == clip_id) {
@@ -1836,7 +2071,8 @@ impl Canvas<'_, '_> {
         let (w, h) = viewport.canvas_px;
         let theme = self.theme;
         let panes = viewport.pane_y_ranges();
-        let ruler = viewport.layout.ruler_height_px.min(h);
+        let ruler = viewport.effective_ruler_height_px().min(h);
+        let primary_ruler = viewport.layout.ruler_height_px.min(h);
 
         // SubSequence Context Curtains dimming outside parent active window.
         if let Some((cx0, cx1)) = snapshot.context_range_x_px {
@@ -2067,7 +2303,10 @@ impl Canvas<'_, '_> {
         if (0.0..=w).contains(&x) {
             self.line([x, 0.0], [x, h], theme.playhead, 1.0);
             if viewport.layout.ruler_height_px >= 12.0 {
-                let cap_top = viewport.layout.loop_bar_height_px().min(ruler * 0.4);
+                let cap_top = viewport
+                    .layout
+                    .loop_bar_height_px()
+                    .min(primary_ruler * 0.4);
                 self.fill(
                     [x - 5.5, cap_top],
                     [x + 5.5, cap_top + 6.0],
@@ -2085,7 +2324,11 @@ impl Canvas<'_, '_> {
                     .build();
             }
         } else if viewport.layout.ruler_height_px >= 12.0 {
-            let cy = viewport.layout.loop_bar_height_px().min(ruler * 0.4) + 5.5;
+            let cy = viewport
+                .layout
+                .loop_bar_height_px()
+                .min(primary_ruler * 0.4)
+                + 5.5;
             let tri = match snapshot.playhead_offscreen(w) {
                 std::cmp::Ordering::Less => Some(([3.0, cy], [9.0, cy - 4.0], [9.0, cy + 4.0])),
                 std::cmp::Ordering::Greater => {
@@ -2119,34 +2362,74 @@ impl Canvas<'_, '_> {
         if w <= 16.0 || h <= 16.0 {
             return;
         }
-        let capsule = format_drag_feedback(doc, viewport, feedback);
         let mut combined = StackLabel::<196>::new();
-        let title = capsule.title.as_str();
-        let detail = capsule.detail.as_str();
-        if !title.is_empty() && !detail.is_empty() {
-            let _ = write!(combined, "{title}  {detail}");
-        } else if !title.is_empty() {
-            let _ = combined.write_str(title);
-        } else {
-            let _ = combined.write_str(detail);
-        }
+        let (anchor_px, tone) = match feedback.kind {
+            DragFeedbackKind::WorkRange { start, end } => {
+                let mut a = StackLabel::<48>::new();
+                let mut b = StackLabel::<48>::new();
+                format_ruler_tick(doc.timebase(), viewport.ruler_mode, start, &mut a);
+                format_ruler_tick(doc.timebase(), viewport.ruler_mode, end, &mut b);
+                let _ = write!(combined, "Work Range  {} - {}", a.as_str(), b.as_str());
+                (feedback.anchor_px, FeedbackTone::Accent)
+            }
+            DragFeedbackKind::TimeExtend { pivot, side, delta } => {
+                let side_label = match side {
+                    TimeExtendSide::Left => "Time Extend L",
+                    TimeExtendSide::Right => "Time Extend R",
+                };
+                let sign = match delta.0.cmp(&0) {
+                    core::cmp::Ordering::Greater => "+",
+                    core::cmp::Ordering::Less => "-",
+                    core::cmp::Ordering::Equal => "",
+                };
+                let mut mag = StackLabel::<48>::new();
+                let abs_u64 = delta.0.unsigned_abs();
+                if let Ok(abs_i64) = i64::try_from(abs_u64) {
+                    format_ruler_tick(doc.timebase(), viewport.ruler_mode, Tick(abs_i64), &mut mag);
+                } else {
+                    let _ = write!(mag, "{abs_u64}t");
+                }
+                let mut piv = StackLabel::<48>::new();
+                format_ruler_tick(doc.timebase(), viewport.ruler_mode, pivot, &mut piv);
+                let _ = write!(
+                    combined,
+                    "{side_label}  {sign}{} @ {}",
+                    mag.as_str(),
+                    piv.as_str()
+                );
+                (feedback.anchor_px, FeedbackTone::Accent)
+            }
+            _ => {
+                let capsule = format_drag_feedback(doc, viewport, feedback);
+                let title = capsule.title.as_str();
+                let detail = capsule.detail.as_str();
+                if !title.is_empty() && !detail.is_empty() {
+                    let _ = write!(combined, "{title}  {detail}");
+                } else if !title.is_empty() {
+                    let _ = combined.write_str(title);
+                } else {
+                    let _ = combined.write_str(detail);
+                }
+                (capsule.anchor_px, capsule.tone)
+            }
+        };
         if combined.as_str().is_empty() {
             return;
         }
         let [tw, th] = ui.calc_text_size(combined.as_str());
         let pill_w = tw + 14.0;
         let pill_h = th + 8.0;
-        let x = (capsule.anchor_px[0] + 14.0).clamp(4.0, (w - pill_w - 4.0).max(4.0));
-        let y = (capsule.anchor_px[1] - pill_h - 8.0).clamp(4.0, (h - pill_h - 4.0).max(4.0));
+        let x = (anchor_px[0] + 14.0).clamp(4.0, (w - pill_w - 4.0).max(4.0));
+        let y = (anchor_px[1] - pill_h - 8.0).clamp(4.0, (h - pill_h - 4.0).max(4.0));
         let min = [x, y];
         let max = [x + pill_w, y + pill_h];
-        let border = match capsule.tone {
+        let border = match tone {
             FeedbackTone::ConstraintWall => self.theme.constraint_wall,
             FeedbackTone::Warning => self.theme.retime,
             FeedbackTone::Accent => self.theme.selection,
             FeedbackTone::Neutral => self.theme.border,
         };
-        let text_color = if capsule.tone == FeedbackTone::ConstraintWall {
+        let text_color = if tone == FeedbackTone::ConstraintWall {
             self.theme.constraint_wall
         } else {
             self.theme.text
@@ -2217,6 +2500,51 @@ fn segment_end_point(seg: VisibleCurveSegment, polyline_points: &[[f32; 2]]) -> 
             .last()
             .copied(),
     }
+}
+
+#[inline]
+fn matches_row_index_pin(
+    snapshot: &TimelineViewSnapshot,
+    row_index: u32,
+    pinned_filter: Option<bool>,
+) -> bool {
+    let Some(want) = pinned_filter else {
+        return true;
+    };
+    snapshot
+        .visible_rows
+        .iter()
+        .find(|row| row.row_index == row_index)
+        .is_some_and(|row| row.row_pinned == want)
+}
+
+#[inline]
+fn matches_row_pin(
+    snapshot: &TimelineViewSnapshot,
+    row_index: u32,
+    track_id: dopesheet::TrackId,
+    pinned_filter: Option<bool>,
+) -> bool {
+    let Some(want) = pinned_filter else {
+        return true;
+    };
+    find_visible_row(snapshot, row_index, track_id).is_some_and(|row| row.row_pinned == want)
+}
+
+#[inline]
+fn matches_track_pin(
+    snapshot: &TimelineViewSnapshot,
+    track_id: dopesheet::TrackId,
+    pinned_filter: Option<bool>,
+) -> bool {
+    let Some(want) = pinned_filter else {
+        return true;
+    };
+    snapshot
+        .visible_rows
+        .iter()
+        .find(|row| row.track_id == track_id)
+        .is_some_and(|row| row.row_pinned == want)
 }
 
 #[inline]

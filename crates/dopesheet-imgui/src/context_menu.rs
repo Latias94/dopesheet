@@ -73,6 +73,10 @@ pub enum ContextMenuAction {
     ResetClipFades,
     /// Splits the locked clip at the right-clicked tick.
     SplitClipAtHit,
+    /// Toggles pane-local sticky top-row pinning on the locked track row.
+    TogglePinRow,
+    /// Shifts keys on one side of a stationary pivot tick across visible editable tracks.
+    TimeExtend(dopesheet::TimeExtend),
 }
 
 /// Side effects produced when a context menu item is activated inside [`TimelineWidget`].
@@ -159,6 +163,20 @@ impl ContextMenuState {
         match plan {
             ContextExecutionPlan::NoChange => Ok(ContextExecutionPlan::NoChange),
             ContextExecutionPlan::SessionOnly => {
+                if matches!(
+                    action,
+                    StudioContextAction::TogglePinRow(_)
+                        | StudioContextAction::TogglePinCurve(_)
+                        | StudioContextAction::SetCurveIsolation(_)
+                ) {
+                    with_session_and_doc(view, |session, doc| {
+                        if session.viewport.validate_for_projection().is_ok() {
+                            session.reconcile_viewport(doc)
+                        } else {
+                            Ok(false)
+                        }
+                    })?;
+                }
                 view.sync_links()?;
                 Ok(ContextExecutionPlan::SessionOnly)
             }
@@ -195,6 +213,24 @@ impl ContextMenuState {
             .locked()
             .ok_or(CoreError::EditRejected("no context menu target"))?;
         let doc = view.doc();
+        if matches!(action, Action::TogglePinRow | Action::TimeExtend(_)) {
+            doc.validate_stamp(locked.stamp)?;
+            let studio_action = match action {
+                Action::TogglePinRow => {
+                    let track = locked
+                        .track
+                        .ok_or(CoreError::EditRejected("context target has no track"))?;
+                    StudioContextAction::TogglePinRow(track)
+                }
+                Action::TimeExtend(spec) => StudioContextAction::TimeExtend(spec),
+                _ => unreachable!(),
+            };
+            let plan = self.execute_studio_action_in_view(view, studio_action)?;
+            return Ok(matches!(
+                plan,
+                ContextExecutionPlan::SessionOnly | ContextExecutionPlan::Edit { .. }
+            ));
+        }
         validate_locked(locked, doc)?;
         let track = locked
             .track
@@ -280,6 +316,7 @@ impl ContextMenuState {
             | Action::QuantizeFrames
             | Action::BreakdownTween
             | Action::CleanRedundantKeys => None,
+            Action::TogglePinRow | Action::TimeExtend(_) => unreachable!("handled above"),
         };
 
         if let Some(studio_action) = studio_action {
