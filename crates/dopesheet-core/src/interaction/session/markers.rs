@@ -12,11 +12,33 @@ pub(super) struct MarkerDrag {
     pub edge: Option<MarkerEdge>,
     pub origin: Point,
     pub anchor: Tick,
+    pub primary_duration: Tick,
     pub markers: Vec<MarkerId>,
     pub delta: i128,
     limits: (i128, i128),
 }
 impl MarkerDrag {
+    pub fn feedback(&self) -> super::DragFeedbackKind {
+        match self.edge {
+            Some(MarkerEdge::Start) => super::DragFeedbackKind::TrimMarker {
+                delta_ticks: self.delta,
+                duration: Tick(
+                    (i128::from(self.primary_duration.0) - self.delta)
+                        .clamp(0, i128::from(i64::MAX)) as i64,
+                ),
+            },
+            Some(MarkerEdge::End) => super::DragFeedbackKind::TrimMarker {
+                delta_ticks: self.delta,
+                duration: Tick(
+                    (i128::from(self.primary_duration.0) + self.delta)
+                        .clamp(0, i128::from(i64::MAX)) as i64,
+                ),
+            },
+            None => super::DragFeedbackKind::MoveMarkers {
+                delta_ticks: self.delta,
+            },
+        }
+    }
     pub fn intent(&self) -> (CommitKind, &'static str) {
         if self.edge.is_some() {
             (CommitKind::Trimmed, "Trim marker")
@@ -120,6 +142,7 @@ impl TimelineSession {
             edge,
             origin,
             anchor,
+            primary_duration: range.duration(),
             markers,
             delta: 0,
             limits,

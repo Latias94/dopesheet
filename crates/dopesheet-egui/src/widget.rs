@@ -1577,7 +1577,10 @@ fn cursor_icon(hint: CursorHint) -> CursorIcon {
         CursorHint::Grabbing => CursorIcon::Grabbing,
         CursorHint::ResizeEw => CursorIcon::ResizeHorizontal,
         CursorHint::ResizeNs => CursorIcon::ResizeVertical,
-        CursorHint::Move => CursorIcon::Move,
+        CursorHint::ResizeNwse => CursorIcon::ResizeNwSe,
+        CursorHint::ResizeNesw => CursorIcon::ResizeNeSw,
+        CursorHint::Move | CursorHint::AllScroll => CursorIcon::Move,
+        CursorHint::NotAllowed => CursorIcon::NotAllowed,
     }
 }
 

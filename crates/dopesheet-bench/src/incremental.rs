@@ -1517,4 +1517,173 @@ mod tests {
         sample();
         assert_zero("nested curves + events", sample);
     }
+
+    #[test]
+    fn hover_time_same_target_10k_zero_alloc() {
+        let mut hover = HoverScene::warm();
+        let row_y = hover.points[2].0.1;
+        // Warm hover on empty part of marker row.
+        hover
+            .scene
+            .view
+            .handle_input(
+                &mut hover.scene.doc,
+                TimelineInput::PointerMove {
+                    pointer_px: (300.0, row_y),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        update_view_snapshot(
+            &mut hover.scene.doc,
+            &hover.scene.view,
+            &mut hover.scene.snapshot,
+        )
+        .unwrap();
+        assert!(matches!(
+            hover.scene.snapshot.interaction.hovered,
+            Some(HoverTarget::Row { .. })
+        ));
+        let before = hover.scene.snapshot.layer_revisions;
+        assert_zero("10k curves same-row hover_time", || {
+            for step in 0..100 {
+                let x = 301.0 + step as f32;
+                hover
+                    .scene
+                    .view
+                    .handle_input(
+                        &mut hover.scene.doc,
+                        TimelineInput::PointerMove {
+                            pointer_px: (x, row_y),
+                            modifiers: Modifiers::default(),
+                        },
+                    )
+                    .unwrap();
+                let layers = update_view_snapshot(
+                    &mut hover.scene.doc,
+                    &hover.scene.view,
+                    &mut hover.scene.snapshot,
+                )
+                .unwrap();
+                assert_eq!(
+                    layers,
+                    UpdatedLayers {
+                        hover: true,
+                        ..Default::default()
+                    }
+                );
+                assert_eq!(
+                    hover.scene.snapshot.layer_revisions.static_content,
+                    before.static_content
+                );
+                assert_eq!(hover.scene.snapshot.layer_revisions.storage, before.storage);
+                assert_eq!(
+                    hover.scene.snapshot.layer_revisions.controls,
+                    before.controls
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn live_drag_overlay_100k_zero_alloc() {
+        use dopesheet::TickReal;
+        use dopesheet::curve::Interpolation;
+        let mut doc = TimelineDoc::new(DocId(77));
+        let mut curve = CurveTrack::default();
+        let mut target_key = None;
+        for i in 0..100_000_i64 {
+            let id = curve
+                .insert_key(CurveKey::new(
+                    Tick(i * 10),
+                    (i % 7) as f64 * 0.25,
+                    KeyTangent {
+                        interpolation: Interpolation::Linear,
+                        ..KeyTangent::default()
+                    },
+                ))
+                .unwrap();
+            if i == 50 {
+                target_key = Some(id);
+            }
+        }
+        let _track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+        let mut viewport = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 1000.0,
+            value_min: -1.0,
+            value_max: 2.0,
+            canvas_px: (1000.0, 400.0),
+            mode: ViewMode::Split {
+                split_ratio: 0.5,
+                y_mode: YAxisMode::Raw,
+            },
+            ..Viewport2D::default()
+        };
+        viewport.layout.ruler_height_px = 28.0;
+        let mut session = TimelineSession::new(SessionId(77), viewport);
+        session.profile.drag_threshold_px = 0.0;
+        session.snap_config.enabled_time = true;
+        session.snap_config.enabled_value = true;
+        session.snap_config.value_step = 0.5;
+        let mut snapshot = TimelineViewSnapshot::default();
+        update_view_snapshot(&mut doc, &session, &mut snapshot).unwrap();
+
+        let key_px = snapshot
+            .graph_keys
+            .iter()
+            .find(|k| k.key_id == target_key.unwrap())
+            .unwrap()
+            .position_px;
+        session
+            .handle_input(
+                &mut doc,
+                TimelineInput::PointerDown {
+                    button: PointerButton::Primary,
+                    pointer_px: (key_px[0], key_px[1]),
+                    modifiers: Modifiers::default(),
+                },
+            )
+            .unwrap();
+        // Warm first live move + snapshot overlay capacity across snap release radius.
+        for &(dx, dy) in &[(15.0_f32, -10.0_f32), (45.0, -35.0), (15.0, -10.0)] {
+            session
+                .handle_input(
+                    &mut doc,
+                    TimelineInput::PointerMove {
+                        pointer_px: (key_px[0] + dx, key_px[1] + dy),
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .unwrap();
+            update_view_snapshot(&mut doc, &session, &mut snapshot).unwrap();
+        }
+        assert_eq!(snapshot.ghost_keys.len(), 1);
+        assert!(session.active_drag_feedback().is_some());
+
+        assert_zero("100k live drag + ghost + HUD + snap", || {
+            for step in 0..16 {
+                let (dx, dy) = if step % 2 == 0 {
+                    (45.0_f32, -35.0_f32)
+                } else {
+                    (15.0_f32, -10.0_f32)
+                };
+                let seq_before = doc.preview_seq();
+                session
+                    .handle_input(
+                        &mut doc,
+                        TimelineInput::PointerMove {
+                            pointer_px: (key_px[0] + dx, key_px[1] + dy),
+                            modifiers: Modifiers::default(),
+                        },
+                    )
+                    .unwrap();
+                assert!(doc.preview_seq() > seq_before);
+                assert!(session.active_drag_feedback().is_some());
+                let layers = update_view_snapshot(&mut doc, &session, &mut snapshot).unwrap();
+                assert!(layers.curves);
+                assert_eq!(snapshot.ghost_keys.len(), 1);
+            }
+        });
+    }
 }

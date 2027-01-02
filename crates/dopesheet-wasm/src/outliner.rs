@@ -46,7 +46,6 @@ impl WasmStudio {
         if !outcome.consumed {
             return Err(js_error("outliner command disabled"));
         }
-        self.cursor = outcome.cursor;
         Ok(outcome)
     }
 }

@@ -4,7 +4,6 @@ use super::{
     viewport::fit_values,
 };
 use dopesheet::binary::{DecodeLimits, decode_doc_with_limits, encode_doc};
-use dopesheet::interaction::CursorHint;
 use dopesheet::model::TrackKind;
 use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
@@ -80,8 +79,8 @@ impl WasmStudio {
         });
         self.workspace.reload_doc(doc).map_err(js_error)?;
         self.workspace.session_mut().viewport = viewport;
+        self.workspace.session_mut().clear_hover();
         self.modifier_track = modifier_track;
-        self.cursor = CursorHint::Default;
         self.initialization_error = None;
         self.demo_loop = None;
         self.metrics = DocumentMetrics::read(self.workspace.doc());

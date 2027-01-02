@@ -80,7 +80,6 @@ impl WasmStudio {
     /// Cancels capture and any document-owned preview, for example after `pointercancel`.
     pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            studio.cursor = CursorHint::Default;
             Ok(studio
                 .dispatch(TimelineInput::KeyDown {
                     key: TimelineKey::Escape,
@@ -184,20 +183,23 @@ impl WasmStudio {
                 .workspace
                 .execute_command(command)
                 .map_err(js_error)?;
-            studio.cursor = outcome.cursor;
             Ok(outcome.consumed)
         })
     }
 
     pub fn cursor(&self) -> String {
-        match self.cursor {
+        match self.workspace.session().cursor_hint() {
             CursorHint::Default => "default",
             CursorHint::Grab => "grab",
             CursorHint::Grabbing => "grabbing",
             CursorHint::ResizeEw => "ew-resize",
             CursorHint::ResizeNs => "ns-resize",
+            CursorHint::ResizeNwse => "nwse-resize",
+            CursorHint::ResizeNesw => "nesw-resize",
             CursorHint::Crosshair => "crosshair",
             CursorHint::Move => "move",
+            CursorHint::AllScroll => "all-scroll",
+            CursorHint::NotAllowed => "not-allowed",
         }
         .into()
     }
@@ -239,10 +241,7 @@ impl WasmStudio {
                 Ok(outcome)
             });
         match result {
-            Ok(outcome) => {
-                self.cursor = outcome.cursor;
-                Ok(outcome)
-            }
+            Ok(outcome) => Ok(outcome),
             Err(error) => {
                 self.workspace.session_mut().viewport = previous;
                 Err(error)

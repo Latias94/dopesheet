@@ -62,6 +62,8 @@ impl TimelineSession {
             .gesture
             .as_ref()
             .map_or(CursorHint::Default, Gesture::cursor);
+        self.cursor = outcome.cursor;
+        self.hover_time = None;
         Ok(())
     }
 
@@ -146,6 +148,7 @@ impl TimelineSession {
         };
 
         self.guide = None;
+        self.value_guide = None;
         self.guide = drag.update(
             doc,
             pointer,
@@ -163,6 +166,14 @@ impl TimelineSession {
                     .is_some_and(|pane| in_pane(drag.origin.1, pane)),
             ),
         )?;
+        self.value_guide = self
+            .snap
+            .active_value_snap()
+            .map(|value| crate::view::ValueSnapGuide {
+                track_id: Some(drag.focus),
+                value,
+                kind: crate::view::ValueSnapKind::Grid,
+            });
         outcome
             .lease_event
             .get_or_insert(LeaseEvent::Updated(drag.lease));
@@ -283,6 +294,7 @@ impl TimelineSession {
                     SnapGuide {
                         tick,
                         kind: target.kind,
+                        target: Some(target),
                     },
                     tick.diff_i128(anchor),
                 )
@@ -313,9 +325,25 @@ impl TimelineSession {
     }
 
     #[inline(never)]
-    fn update_hover(&mut self, doc: &TimelineDoc, pointer: Point, outcome: &mut InputOutcome) {
+    pub(super) fn update_hover(
+        &mut self,
+        doc: &TimelineDoc,
+        pointer: Point,
+        outcome: &mut InputOutcome,
+    ) {
         use crate::interaction::{ClipEdge, HandleSide, HoverTarget as Hover};
         use crate::view::TangentSide;
+        if !self.contains(pointer) {
+            let changed = self.hovered.is_some()
+                || self.hover_time.is_some()
+                || self.cursor != CursorHint::Default;
+            outcome.cursor = CursorHint::Default;
+            outcome.needs_redraw |= changed;
+            self.hovered = None;
+            self.hover_time = None;
+            self.cursor = CursorHint::Default;
+            return;
+        }
         let hit = self.hit_test(doc, pointer);
         let hovered = match hit {
             HitTarget::Key {
@@ -365,9 +393,19 @@ impl TimelineSession {
             HitTarget::TrackRow { track: track_id } => Some(Hover::Row { track_id }),
             _ => None,
         };
-        outcome.cursor = hint(hit);
-        outcome.needs_redraw |= self.hovered != hovered;
+        let next_cursor = hint(hit);
+        let next_hover_time = self
+            .viewport
+            .x_to_tick_real(f64::from(pointer.0))
+            .ok()
+            .map(crate::interaction::geometry::round_tick);
+        outcome.cursor = next_cursor;
+        outcome.needs_redraw |= self.hovered != hovered
+            || self.hover_time != next_hover_time
+            || self.cursor != next_cursor;
         self.hovered = hovered;
+        self.hover_time = next_hover_time;
+        self.cursor = next_cursor;
     }
 
     pub(super) fn finish(
@@ -407,7 +445,7 @@ impl TimelineSession {
                 doc.cancel_lease(drag.lease)?;
                 outcome.lease_event = Some(LeaseEvent::Cancelled(drag.lease));
             }
-            Gesture::Breakdown { lease, changed } => {
+            Gesture::Breakdown { lease, changed, .. } => {
                 outcome.pending_action =
                     finish_breakdown(doc, lease, changed)?.map(|proposal| PendingAction::Curve {
                         proposal,
@@ -461,6 +499,8 @@ impl TimelineSession {
         outcome.consumed = true;
         outcome.needs_redraw = true;
         outcome.cursor = CursorHint::Default;
+        self.hovered = None;
+        self.cursor = CursorHint::Default;
         Ok(())
     }
 
@@ -506,8 +546,11 @@ impl TimelineSession {
 
     pub(super) fn clear_drag_overlays(&mut self) {
         self.guide = None;
+        self.value_guide = None;
         self.selection_rect = None;
         self.last_pointer = None;
+        self.hover_time = None;
+        self.cursor = CursorHint::Default;
         self.snap.reset();
     }
 

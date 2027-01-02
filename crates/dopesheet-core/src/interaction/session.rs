@@ -1,7 +1,8 @@
 //! A view's complete input state. The host can own publication and history.
 
 use super::{
-    ArrowStepMode, EditCapabilities as Caps, InteractionProfile, SnapScope, TimelineCommand,
+    ActiveDragFeedback, ArrowStepMode, DragFeedbackKind, EditCapabilities as Caps,
+    InteractionProfile, SnapScope, TimelineCommand,
 };
 use crate::view::PaneRows;
 use alloc::{vec, vec::Vec};
@@ -18,7 +19,7 @@ use crate::transaction::{
     ApplyReceipt, EditDelta, EditOp, HistoryStack, delta_from_commit_proposal,
 };
 use crate::view::{
-    RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility,
+    RetimeCageBounds, RippleGhostClip, SelectionRectPx, SnapGuide, TrackVisibility, ValueSnapGuide,
     ViewOverlayInput, Viewport2D,
 };
 
@@ -122,9 +123,12 @@ pub struct TimelineSession {
     pending_capture_release: Option<PointerButton>,
     snap: SnapEngine,
     guide: Option<SnapGuide>,
+    value_guide: Option<ValueSnapGuide>,
     selection_rect: Option<SelectionRectPx>,
     cage: Cell<Option<RetimeCageBounds>>,
     hovered: Option<crate::HoverTarget>,
+    cursor: CursorHint,
+    hover_time: Option<Tick>,
     last_pointer: Option<Point>,
     last_modifiers: Modifiers,
 }
@@ -160,6 +164,7 @@ enum Gesture {
     Breakdown {
         lease: LeaseId,
         changed: bool,
+        factor: f64,
     },
     #[cfg(feature = "nle")]
     Clip {
@@ -233,9 +238,12 @@ impl TimelineSession {
             pending_capture_release: None,
             snap: SnapEngine::new(),
             guide: None,
+            value_guide: None,
             selection_rect: None,
             cage: Cell::new(None),
             hovered: None,
+            cursor: CursorHint::Default,
+            hover_time: None,
             last_pointer: None,
             last_modifiers: Modifiers::default(),
         };
@@ -245,6 +253,37 @@ impl TimelineSession {
 
     pub const fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Canonical cursor hint for this session, matching `InteractionSnapshot::cursor`.
+    pub const fn cursor_hint(&self) -> CursorHint {
+        self.cursor
+    }
+
+    /// Clears transient hover target, hover timestamp, and resets the cursor hint to `Default`.
+    pub fn clear_hover(&mut self) {
+        self.hovered = None;
+        self.hover_time = None;
+        self.cursor = CursorHint::Default;
+    }
+
+    /// Zero-allocation query returning real-time drag HUD feedback during active edits.
+    pub fn active_drag_feedback(&self) -> Option<ActiveDragFeedback> {
+        let anchor = self.last_pointer.unwrap_or((0.0, 0.0));
+        let kind = match self.gesture.as_ref()? {
+            Gesture::Curve(drag) => drag.feedback(),
+            Gesture::Marker(drag) => drag.feedback(),
+            Gesture::Breakdown { factor, .. } => DragFeedbackKind::Breakdown { factor: *factor },
+            #[cfg(feature = "nle")]
+            Gesture::Clip { drag, .. } => drag.feedback(),
+            Gesture::Pending(_) | Gesture::Scrub | Gesture::Pan | Gesture::Marquee(_) => {
+                return None;
+            }
+        };
+        Some(ActiveDragFeedback {
+            anchor_px: [anchor.0, anchor.1],
+            kind,
+        })
     }
 }
 

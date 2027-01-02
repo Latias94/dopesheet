@@ -20,7 +20,7 @@ impl TimelineSession {
             None
         };
         if changed {
-            self.hovered = None;
+            self.clear_hover();
             self.binding = Some(stamp);
             self.selection.update(|set| set.prune_stale(doc));
             self.row_height_overrides.update(|entries| {
@@ -134,6 +134,7 @@ impl TimelineSession {
                 true
             });
         }
+        self.hovered = None;
         self.clear_drag_overlays();
         if prune {
             self.refresh_cage(doc);

@@ -35,6 +35,7 @@ pub(super) struct CurveRange {
     sizes: [usize; 6],
     tail: Option<[usize; 6]>,
     dense: bool,
+    key_lod_alpha: u8,
     selection: [usize; 2],
 }
 
@@ -61,6 +62,7 @@ pub(super) fn project(
                         sizes: [0; 6],
                         tail: None,
                         dense: false,
+                        key_lod_alpha: 255,
                         selection: [0; 2],
                     }),
             );
@@ -157,7 +159,7 @@ pub(super) fn project(
                 || input.overlay.track_extremum_lock(track_id).is_some());
         #[cfg(test)]
         let cull = cull && !out.disable_culling;
-        let dense = project_curve(
+        let (dense, key_lod_alpha) = project_curve(
             doc,
             GraphCurve {
                 input,
@@ -172,7 +174,11 @@ pub(super) fn project(
         let added = core::array::from_fn(|i| after[i] - before[i]);
         let curve = &mut out.scratch_curve_ranges[index];
         curve.dense = dense;
+        curve.key_lod_alpha = key_lod_alpha;
         curve.sizes = added;
+        if let Some(slot) = out.curve_key_lod_alpha.get_mut(index) {
+            *slot = key_lod_alpha;
+        }
         if partial {
             if added == old {
                 out.overwrite_curve(index, before);
@@ -191,6 +197,9 @@ pub(super) fn project(
             out.merge_graph();
         }
         out.refresh_curve_offsets(doc.track_slot_count());
+        out.curve_key_lod_alpha.clear();
+        out.curve_key_lod_alpha
+            .extend(out.scratch_curve_ranges.iter().map(|c| c.key_lod_alpha));
     }
     Ok((axis, storage_rebased))
 }
@@ -504,12 +513,28 @@ fn outside(axis: ValueAxis, b: SpanValueBounds) -> bool {
     b.max_v + margin < axis.min_value() || b.min_v - margin > axis.max_value()
 }
 
+fn curve_key_lod_alpha(spans_len: usize, width_px: f64, dense: bool) -> u8 {
+    if dense || !width_px.is_finite() || width_px <= 0.0 {
+        return 0;
+    }
+    let density = spans_len as f64 / width_px;
+    if density <= 0.8 {
+        255
+    } else if density >= 1.8 {
+        0
+    } else {
+        let t = (1.8 - density) / (1.8 - 0.8);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        libm::round(smooth * 255.0).clamp(0.0, 255.0) as u8
+    }
+}
+
 fn project_curve(
     doc: &mut TimelineDoc,
     graph: GraphCurve<'_>,
     out: &mut TimelineViewSnapshot,
     cull: bool,
-) -> Result<bool> {
+) -> Result<(bool, u8)> {
     let GraphCurve { input, axis, style } = graph;
     let track_id = style.track_id;
     let curve = doc.resolve_curve_track(track_id, input.read_view)?;
@@ -518,6 +543,7 @@ fn project_curve(
     let window = input.window;
     let spans = span_indices(times, window.min, window.max);
     let dense = spans.len() as f64 > window.width_px * super::m4::DENSE_SPANS_PER_PX;
+    let key_lod_alpha = curve_key_lod_alpha(spans.len(), window.width_px, dense);
     let committed = doc.curve_track(track_id)?;
     let tree = match curve {
         ResolvedCurveTrack::Committed(c) => c.envelope(),
@@ -598,12 +624,12 @@ fn project_curve(
                 )
             });
         if !evaluated_curve_visible && !first_jump_visible {
-            return Ok(dense);
+            return Ok((dense, key_lod_alpha));
         }
     }
     if !committed.modifiers().is_empty() {
         project_modified_curve(doc, graph, committed.modifiers(), out)?;
-        return Ok(dense);
+        return Ok((dense, key_lod_alpha));
     }
     if times.len() < 2 {
         let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
@@ -613,12 +639,12 @@ fn project_curve(
             style.exterior(false, false),
             &mut out.curve_segments,
         );
-        return Ok(dense);
+        return Ok((dense, key_lod_alpha));
     }
     project_exterior(doc, graph, samples, out)?;
     if dense {
         super::m4::project(doc, graph, out)?;
-        return Ok(true);
+        return Ok((true, 0));
     }
     out.segment_spans.resize(out.curve_segments.len(), None);
     let mut index = spans.start;
@@ -633,7 +659,7 @@ fn project_curve(
             .resize(out.curve_segments.len(), NonZeroUsize::new(index + 1));
         index += 1;
     }
-    Ok(false)
+    Ok((false, key_lod_alpha))
 }
 
 /// Projects the modified scalar result at pixel-scale intervals. Authored keys and
@@ -1535,6 +1561,7 @@ fn append_controls(
             track_id,
             key_id,
             side,
+            tangent_mode: samples.tangents()[index].tangent_mode,
             knot_px: knot.map(finite_pixel),
             handle_px: handle.map(finite_pixel),
             selected,

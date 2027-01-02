@@ -40,8 +40,13 @@ impl TimelineSession {
                     outcome.lease_event = self.cancel_if_active(doc)?;
                 }
                 outcome.consumed = was_active;
-                outcome.needs_redraw |= was_active || self.hovered.is_some();
+                outcome.needs_redraw |= was_active
+                    || self.hovered.is_some()
+                    || self.hover_time.is_some()
+                    || self.cursor != super::CursorHint::Default;
                 self.hovered = None;
+                self.hover_time = None;
+                self.cursor = super::CursorHint::Default;
             }
             TimelineInput::TickDt(dt)
                 if self.capabilities.contains(Caps::TRANSPORT)
@@ -56,6 +61,13 @@ impl TimelineSession {
                 modifiers,
             } if self.gesture.is_none() && !cancelled => {
                 self.pointer_down(doc, button, pointer_px, modifiers, &mut outcome)?;
+                if outcome.consumed {
+                    self.cursor = outcome.cursor;
+                }
+                if self.gesture.is_some() {
+                    self.hovered = None;
+                    self.hover_time = None;
+                }
             }
             TimelineInput::PointerMove {
                 pointer_px,
@@ -83,6 +95,7 @@ impl TimelineSession {
                 modifiers,
             } if self.gesture.is_none() && self.contains(pointer_px) => {
                 self.wheel(doc, (delta_x, delta_y), pointer_px, modifiers)?;
+                self.update_hover(doc, pointer_px, &mut outcome);
                 outcome.consumed = true;
                 outcome.needs_redraw = true;
             }
@@ -202,7 +215,9 @@ impl TimelineSession {
                 return Ok(None);
             };
             self.gesture = None;
+            self.hovered = None;
             self.clear_drag_overlays();
+            outcome.cursor = super::CursorHint::Default;
             return Ok(Some(
                 self.record_commit(doc, history, outcome, applied, kind, label)?,
             ));

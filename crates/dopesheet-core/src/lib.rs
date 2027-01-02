@@ -160,8 +160,8 @@ pub use id::{
     SubSequenceResolver, TrackId, TransitionId,
 };
 pub use model::{
-    ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy, LayerStackDirection,
-    ReadView, TimeBounds, TopologyIndex, TopologyNode, TransitionEnvelope,
+    ChannelRole, ClipFades, DocumentRevisions, FadeCurve, FadeEnvelope, LayerOrderPolicy,
+    LayerStackDirection, ReadView, TimeBounds, TopologyIndex, TopologyNode, TransitionEnvelope,
 };
 pub use time::{
     FLICKS_PER_SECOND, FrameRate, TempoCurve, TempoMap, TempoPoint, Tick, TickRange, TickReal,
@@ -170,11 +170,12 @@ pub use time::{
 
 #[cfg(feature = "edit")]
 pub use interaction::{
-    BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand, EditCapabilities, HistoryCommand,
-    InteractionProfile, KeyBinding, KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers,
-    PaneQuery, PendingAction, PlaybackController, SeekCause, SessionPreferences, SnapPolicy,
-    SnapScope, TimelineCommand, TimelineKey, TrackVisibilityScope, TransportRevisions,
-    plan_clip_field_edit, plan_key_field_edit, plan_marker_field_edit,
+    ActiveDragFeedback, BoundsScope, CaptureEffect, ClipFieldEdit, ClipboardCommand,
+    DragFeedbackKind, EditCapabilities, HistoryCommand, InteractionProfile, KeyBinding,
+    KeyFieldEdit, KeyMap, MarkerFieldEdit, ModifierMask, Modifiers, PaneQuery, PendingAction,
+    PlaybackController, SeekCause, SessionPreferences, SnapPolicy, SnapScope, TimelineCommand,
+    TimelineKey, TrackVisibilityScope, TransportRevisions, plan_clip_field_edit,
+    plan_key_field_edit, plan_marker_field_edit,
 };
 #[cfg(feature = "edit")]
 pub use model::preview::PreviewLimits;
@@ -192,11 +193,12 @@ pub use transaction::{
 };
 #[cfg(feature = "edit")]
 pub use view::{
-    CurvePrimitiveRanges, DenseCurveOutput, ExpandedRowIndex, FilterWorkspace, HoverTarget,
-    HoveredIndices, InteractionSnapshot, LayerRevisions, ProjectionDamage, RangeBarConfig,
-    RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy, RowPrimitiveRanges, ScrollAlignment,
-    SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, SnapshotTextPool, SummarySelection,
-    TangentSide, TimeAxis, TimeRangeBar, TimeRangeDrag, TrackKindHeights, TrackValueAxis,
-    UpdatedLayers, ValueAxis, ValueRangeBar, ValueRangeDrag, ValueTick, ValueTickIter,
-    ValueTickSolver, ViewUpdate, VisibleCurveSegment, VisibleM4Span,
+    CurvePrimitiveRanges, DenseCurveOutput, ExpandedRowIndex, FilterWorkspace, GhostKeySource,
+    HoverTarget, HoverTimeCursor, HoveredIndices, InteractionSnapshot, LayerRevisions,
+    ProjectionDamage, RangeBarConfig, RangeBarGeometry, RangeBarHit, RowAxis, RowHeightPolicy,
+    RowPrimitiveRanges, ScrollAlignment, SegmentEndpointFlags, SegmentEndpoints,
+    SegmentOriginFlags, SnapshotTextPool, SummarySelection, TangentSide, TimeAxis, TimeRangeBar,
+    TimeRangeDrag, TrackKindHeights, TrackValueAxis, UpdatedLayers, ValueAxis, ValueRangeBar,
+    ValueRangeDrag, ValueSnapGuide, ValueSnapKind, ValueTick, ValueTickIter, ValueTickSolver,
+    ViewUpdate, VisibleCurveSegment, VisibleGhostKey, VisibleM4Span, VisibleValueSnapGuide,
 };

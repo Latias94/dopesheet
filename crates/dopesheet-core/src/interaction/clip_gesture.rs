@@ -115,6 +115,10 @@ pub(super) struct ClipDrag {
     pub feasibility: EditFeasibility,
     pub mode: RipplePreviewMode,
     pub(super) delta: i64,
+    pub(super) clamped_min: bool,
+    pub(super) clamped_max: bool,
+    primary_range: TickRange,
+    primary_moves: (bool, bool),
     clips: Vec<ClipId>,
     markers: Vec<MarkerId>,
     motions: Vec<PlacementMotion>,
@@ -137,6 +141,8 @@ impl ClipDrag {
         doc: &TimelineDoc,
         action: ClipAction,
         anchor: Tick,
+        primary_clip: ClipId,
+        primary_range: TickRange,
         mode: RipplePreviewMode,
         edit: NleEditOptions,
     ) -> PlanResult<Self> {
@@ -145,6 +151,11 @@ impl ClipDrag {
             1
         } else {
             feasibility.contiguous_delta_range.0.max(-1)
+        };
+        let primary_moves = match &action {
+            ClipAction::Trim(_, edge) => (*edge == TrimEdge::Head, *edge == TrimEdge::Tail),
+            ClipAction::Roll { left, right } => (primary_clip == *right, primary_clip == *left),
+            ClipAction::Move(_) | ClipAction::Ripple { .. } => (true, true),
         };
         let mut drag = Self {
             lease: None,
@@ -156,6 +167,10 @@ impl ClipDrag {
             feasibility,
             mode,
             delta: 0,
+            clamped_min: false,
+            clamped_max: false,
+            primary_range,
+            primary_moves,
             clips: Vec::new(),
             markers: Vec::new(),
             motions: Vec::new(),
@@ -259,6 +274,18 @@ impl ClipDrag {
         (i128::from(min)..=i128::from(max)).contains(&delta)
     }
 
+    pub fn feedback(&self) -> super::DragFeedbackKind {
+        let duration = shift_edges(self.primary_range, self.primary_moves, self.delta)
+            .map_or(self.primary_range.duration(), TickRange::duration);
+        super::DragFeedbackKind::Clip {
+            delta_ticks: i128::from(self.delta),
+            duration,
+            feasibility: self.feasibility,
+            clamped_min: self.clamped_min,
+            clamped_max: self.clamped_max,
+        }
+    }
+
     pub fn exclusions(&self) -> SnapExclusions<'_> {
         SnapExclusions {
             clips: &self.clips,
@@ -275,6 +302,8 @@ impl ClipDrag {
         let (min, max) = self.feasibility.contiguous_delta_range;
         let legal = i128::from(min)..=i128::from(max);
         let snap_is_legal = snapped_delta.is_some_and(|delta| legal.contains(&delta));
+        self.clamped_min = !snap_is_legal && raw_delta < i128::from(min);
+        self.clamped_max = !snap_is_legal && raw_delta > i128::from(max);
         let delta = if let Some(snapped) = snapped_delta.filter(|_| snap_is_legal) {
             snapped as i64
         } else {

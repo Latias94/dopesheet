@@ -770,6 +770,44 @@ pub enum SnapTargetKind {
 pub struct SnapGuide {
     pub tick: Tick,
     pub kind: SnapTargetKind,
+    /// Exact snap candidate identity when produced by [`crate::interaction::SnapEngine`].
+    pub target: Option<crate::interaction::SnapTargetId>,
+}
+
+impl SnapGuide {
+    pub const fn new(tick: Tick, kind: SnapTargetKind) -> Self {
+        Self {
+            tick,
+            kind,
+            target: None,
+        }
+    }
+}
+
+/// Source category for a horizontal value-axis snap guide line in the Graph Editor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ValueSnapKind {
+    Grid,
+}
+
+/// Active horizontal value-axis snap guide emitted during Graph Editor vertical drags.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ValueSnapGuide {
+    /// Focus curve track whose raw value space `value` belongs to.
+    pub track_id: Option<TrackId>,
+    pub value: f64,
+    pub kind: ValueSnapKind,
+}
+
+/// Original Begin key position supplied by an active drag gesture for ghost-overlay projection.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct GhostKeySource {
+    pub track_id: TrackId,
+    pub key_id: KeyId,
+    pub tick: Tick,
+    pub value: Option<f64>,
 }
 
 /// Active marquee/lasso rectangle in canvas-local pixels.
@@ -812,9 +850,16 @@ pub struct ViewOverlayInput<'a> {
     pub selected_clips: &'a [ClipId],
     pub selected_markers: &'a [MarkerId],
     pub hovered: Option<super::HoverTarget>,
+    pub cursor: crate::interaction::CursorHint,
+    pub hover_time: Option<Tick>,
     pub playhead: TickReal,
+    pub work_range: Option<TickRange>,
     pub loop_range: Option<TickRange>,
+    pub loop_selection: Option<TickRange>,
+    pub loop_enabled: bool,
     pub snap_guides: &'a [SnapGuide],
+    pub value_snap_guide: Option<ValueSnapGuide>,
+    pub ghost_keys: &'a [GhostKeySource],
     pub selection_rect: Option<SelectionRectPx>,
     pub retime_cage: Option<RetimeCageBounds>,
     pub ripple_ghosts: &'a [RippleGhostClip],

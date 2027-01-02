@@ -447,10 +447,7 @@ fn split_view_projects_rows_summary_clips_crossfades_markers_and_overlays() {
         ..Viewport2D::default()
     };
     let selected_keys = [(track_a, first_key_a), (track_b, first_key_b)];
-    let snap_guides = [SnapGuide {
-        tick: sec(2),
-        kind: SnapTargetKind::Key,
-    }];
+    let snap_guides = [SnapGuide::new(sec(2), SnapTargetKind::Key)];
     let ghosts = [RippleGhostClip {
         track_id: clip_track,
         clip_id: first_clip,

@@ -319,7 +319,10 @@ fn set_cursor(ui: &Ui, hint: CursorHint) {
         CursorHint::Grab | CursorHint::Grabbing => MouseCursor::Hand,
         CursorHint::ResizeEw => MouseCursor::ResizeEW,
         CursorHint::ResizeNs => MouseCursor::ResizeNS,
-        CursorHint::Move => MouseCursor::ResizeAll,
+        CursorHint::ResizeNwse => MouseCursor::ResizeNWSE,
+        CursorHint::ResizeNesw => MouseCursor::ResizeNESW,
+        CursorHint::Move | CursorHint::AllScroll => MouseCursor::ResizeAll,
+        CursorHint::NotAllowed => MouseCursor::NotAllowed,
     };
     ui.set_mouse_cursor(Some(cursor));
 }

@@ -107,6 +107,20 @@ pub enum TrackKind {
     Marker(MarkerTrack),
 }
 
+/// Semantic axis or color channel role derived unambiguously from a [`ChannelGroup`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ChannelRole {
+    AxisX,
+    AxisY,
+    AxisZ,
+    AxisW,
+    ColorR,
+    ColorG,
+    ColorB,
+    ColorA,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChannelGroup {
@@ -128,6 +142,26 @@ impl ChannelGroup {
             Self::Vec3(tracks) | Self::Euler { tracks, .. } => tracks,
             Self::Vec4(tracks) | Self::ColorRgba(tracks) => tracks,
         }
+    }
+
+    pub fn role_of(&self, track: TrackId) -> Option<ChannelRole> {
+        let index = self.tracks().iter().position(|&id| id == track)?;
+        Some(match self {
+            Self::Vec2(_) | Self::Vec3(_) | Self::Vec4(_) | Self::Euler { .. } => match index {
+                0 => ChannelRole::AxisX,
+                1 => ChannelRole::AxisY,
+                2 => ChannelRole::AxisZ,
+                3 => ChannelRole::AxisW,
+                _ => return None,
+            },
+            Self::ColorRgba(_) => match index {
+                0 => ChannelRole::ColorR,
+                1 => ChannelRole::ColorG,
+                2 => ChannelRole::ColorB,
+                3 => ChannelRole::ColorA,
+                _ => return None,
+            },
+        })
     }
 }
 

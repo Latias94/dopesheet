@@ -437,6 +437,7 @@ impl SnapEngine {
             guide: target.map(|target| SnapGuide {
                 tick,
                 kind: target.kind,
+                target: Some(target),
             }),
         }
     }
@@ -558,6 +559,10 @@ impl SnapEngine {
 
     pub(super) fn release_value(&mut self) {
         self.value = None;
+    }
+
+    pub(super) fn active_value_snap(&self) -> Option<f64> {
+        self.value.map(|(value, _, _)| value)
     }
 
     pub(super) fn release_time(&mut self) {

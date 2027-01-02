@@ -254,7 +254,11 @@ impl TimelineSession {
                             | crate::interaction::CageHandle::Bottom
                     );
                 let keys = self.selected_keys_in(doc, SelectionScope::VisibleEditable, timed);
-                let Some(&(focus, _)) = keys.first() else {
+                let Some(&(focus, _)) = keys
+                    .iter()
+                    .find(|&&(track, _)| doc.curve_track(track).is_ok())
+                    .or_else(|| keys.first())
+                else {
                     return Ok(());
                 };
                 (
@@ -549,6 +553,8 @@ impl TimelineSession {
             doc,
             action,
             anchor,
+            clip,
+            range,
             self.ripple_options.preview,
             self.profile.nle_options,
         )?;

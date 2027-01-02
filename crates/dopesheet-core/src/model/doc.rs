@@ -18,8 +18,8 @@ use super::preview::PreviewWorkspace;
 #[path = "../transaction/staging.rs"]
 pub(crate) mod edit;
 use super::{
-    ChannelGroup, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge, CurveTrack,
-    DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackFlags, TrackKind,
+    ChannelGroup, ChannelRole, Clip, ClipPlacementPolicy, ClipTimeWarp, ClipTrack, CrossfadeEdge,
+    CurveTrack, DiscreteTrack, LinkGroup, Marker, QuatTrack, TrackEntry, TrackFlags, TrackKind,
     TrackProperties, TrackTree, TransitionCurve, TransitionEnvelope, arena::Vacancies,
 };
 
@@ -916,6 +916,68 @@ impl TimelineDoc {
 
     pub fn channel_group(&self, id: ChannelGroupId) -> Option<&ChannelGroup> {
         self.channel_groups.get(id)
+    }
+
+    /// Returns the unambiguous semantic [`ChannelRole`] of `track` if it belongs to channel
+    /// groups that agree on a single role; returns `None` when absent or ambiguous across groups.
+    pub fn channel_role(&self, track: TrackId) -> Option<ChannelRole> {
+        if self.channel_groups.is_empty() {
+            return None;
+        }
+        let mut found: Option<ChannelRole> = None;
+        for (_, group) in self.channel_groups.iter() {
+            if let Some(role) = group.role_of(track) {
+                if let Some(previous) = found {
+                    if previous != role {
+                        return None;
+                    }
+                } else {
+                    found = Some(role);
+                }
+            }
+        }
+        found
+    }
+
+    /// Returns `(inherited_muted, solo_eligible)` for `track` by walking self and ancestors.
+    #[cfg(feature = "edit")]
+    pub(crate) fn effective_mix_flags(&self, track: TrackId) -> (bool, bool) {
+        let Some(entry) = self.track(track) else {
+            return (false, false);
+        };
+        let flags = entry.properties().flags;
+        let mut muted = flags.contains(TrackFlags::MUTE);
+        let mut solo = flags.contains(TrackFlags::SOLO);
+        for ancestor in self.ancestors_of(track) {
+            if let Some(parent) = self.track(ancestor) {
+                let pflags = parent.properties().flags;
+                muted |= pflags.contains(TrackFlags::MUTE);
+                solo |= pflags.contains(TrackFlags::SOLO);
+            }
+        }
+        (muted, solo)
+    }
+
+    /// Iterates live channel groups in this document.
+    #[cfg(feature = "edit")]
+    pub(crate) fn channel_groups_iter(&self) -> impl Iterator<Item = &ChannelGroup> + '_ {
+        self.channel_groups.iter().map(|(_, group)| group)
+    }
+
+    /// True when at least one non-muted leaf track is effectively solo-eligible under
+    /// `EvalPolicy::playback()`'s `SoloActivation::Effective` + `SelfAndAncestors` rules.
+    #[cfg(feature = "edit")]
+    pub(crate) fn has_effective_solo(&self) -> bool {
+        if !self.has_solo_track() {
+            return false;
+        }
+        self.tracks().any(|(id, entry)| {
+            if matches!(entry.kind(), TrackKind::Group) {
+                return false;
+            }
+            let (muted, solo) = self.effective_mix_flags(id);
+            solo && !muted
+        })
     }
 
     pub fn add_channel_group(&mut self, group: ChannelGroup) -> Result<ChannelGroupId> {

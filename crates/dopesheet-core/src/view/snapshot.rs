@@ -3,13 +3,15 @@ use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 
 use super::PaneRows;
-use crate::curve::Interpolation;
+use crate::curve::{Interpolation, TangentMode};
 use crate::error::Result;
 use crate::id::{
     ClipId, DocId, HistoryHeadId, InstanceId, KeyId, MarkerId, PayloadId, TrackId, TransitionId,
 };
-use crate::interaction::{TimelineSession, session::state::ViewState};
-use crate::model::{ClipLoopMode, TimelineDoc, TransitionCurve, UnitTag, preview::ReadView};
+use crate::interaction::{CursorHint, SnapTargetId, TimelineSession, session::state::ViewState};
+use crate::model::{
+    ChannelRole, ClipLoopMode, TimelineDoc, TransitionCurve, UnitTag, preview::ReadView,
+};
 use crate::time::{
     Tick, TickRange, TickReal,
     ruler::{RulerSolver, RulerTick},
@@ -20,7 +22,10 @@ use crate::{DocumentRevisions, PublicationStamp, SessionId};
 use super::ValueAxis;
 use super::graph::CurveRange;
 use super::summary::{DensityBucket, RowMetrics, SummaryTick};
-use super::{SelectionRectPx, SnapTargetKind, ViewMode, ViewOverlayInput, Viewport2D, YAxisMode};
+use super::{
+    SelectionRectPx, SnapTargetKind, ValueSnapKind, ViewMode, ViewOverlayInput, Viewport2D,
+    YAxisMode,
+};
 
 fn next_snapshot_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -269,9 +274,17 @@ pub struct VisibleTrackRow {
     pub kind: VisibleTrackKind,
     pub collapsed: bool,
     pub muted: bool,
+    /// True when this track or any ancestor has `TrackFlags::MUTE`.
+    pub inherited_muted: bool,
     pub solo: bool,
+    /// True when another non-muted track is solo-eligible and this non-muted track is not.
+    pub solo_dimmed: bool,
     pub locked: bool,
     pub effective_locked: bool,
+    /// True when this is a curve track with one or more active [`crate::curve::CurveModifier`]s.
+    pub has_modifiers: bool,
+    /// Unambiguous semantic axis or color channel role derived from document [`crate::model::ChannelGroup`]s.
+    pub channel_role: Option<ChannelRole>,
     pub unit: UnitTag,
     pub color_token: u32,
 }
@@ -298,6 +311,8 @@ pub struct SummaryKeyMarker {
     pub x_px: f32,
     pub row_y_px: f32,
     pub key_count: usize,
+    /// True when the owning group row is collapsed in the current view.
+    pub collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,6 +404,13 @@ pub struct HoveredIndices {
     pub tangent_handle: Option<u32>,
 }
 
+/// Canvas-local vertical hover time guide stored in [`InteractionSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverTimeCursor {
+    pub tick: Tick,
+    pub x_px: f32,
+}
+
 /// Dynamic state for the current projection. Selection indices are sorted and
 /// refer to the corresponding flat static buffer. Only selected summaries are stored.
 #[derive(Debug, Default, PartialEq)]
@@ -396,6 +418,10 @@ pub struct InteractionSnapshot {
     pub hovered: Option<HoverTarget>,
     /// O(1) buffer indices matching [`Self::hovered`].
     pub hovered_indices: HoveredIndices,
+    /// Canonical cursor hint mirrored from the owning session.
+    pub cursor: CursorHint,
+    /// Hovered timeline timestamp and pixel X coordinate for full-height hover guide rendering.
+    pub hover_time: Option<HoverTimeCursor>,
     pub selected_rows: Vec<u32>,
     pub selected_dopesheet_keys: Vec<u32>,
     pub selected_clips: Vec<u32>,
@@ -413,6 +439,8 @@ impl InteractionSnapshot {
     pub fn clear(&mut self) {
         self.hovered = None;
         self.hovered_indices = HoveredIndices::default();
+        self.cursor = CursorHint::Default;
+        self.hover_time = None;
         self.dense_graph_keys.clear();
         self.tangent_handles.clear();
         self.clear_selection();
@@ -659,6 +687,7 @@ pub struct VisibleTangentHandle {
     pub track_id: TrackId,
     pub key_id: KeyId,
     pub side: TangentSide,
+    pub tangent_mode: TangentMode,
     pub knot_px: [f32; 2],
     pub handle_px: [f32; 2],
     pub selected: bool,
@@ -800,6 +829,26 @@ pub struct VisibleSnapGuide {
     pub tick: Tick,
     pub x_px: f32,
     pub kind: SnapTargetKind,
+    pub target: Option<SnapTargetId>,
+}
+
+/// Horizontal magnetic value-snap guide line projected into the Graph Editor pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleValueSnapGuide {
+    pub value: f64,
+    pub y_px: f32,
+    pub kind: ValueSnapKind,
+}
+
+/// Original Begin keyframe ghost projected into the Overlay layer during active drags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisibleGhostKey {
+    pub track_id: TrackId,
+    pub key_id: KeyId,
+    pub row_index: Option<u32>,
+    pub x_px: f32,
+    pub sheet_y_px: Option<f32>,
+    pub graph_y_px: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -836,6 +885,98 @@ pub struct CurvePrimitiveRanges {
     pub graph_keys: Range<usize>,
     pub m4_spans: Range<usize>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChannelRoleSlot {
+    #[default]
+    None,
+    Single(ChannelRole),
+    Ambiguous,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ChannelRoleCache {
+    slots: Vec<(TrackId, ChannelRoleSlot)>,
+    source: Option<(InstanceId, u64, u64)>,
+}
+
+impl ChannelRoleCache {
+    pub(super) fn refresh(&mut self, doc: &TimelineDoc) {
+        let rev = doc.revisions();
+        let key = (doc.instance_id(), rev.structure, rev.data);
+        if self.source == Some(key) {
+            return;
+        }
+        let needed = doc.track_slot_count();
+        self.slots.clear();
+        self.slots
+            .resize(needed, (TrackId::from_raw(0, 0), ChannelRoleSlot::None));
+        for group in doc.channel_groups_iter() {
+            for &track in group.tracks() {
+                let Some(role) = group.role_of(track) else {
+                    continue;
+                };
+                let slot_idx = track.index() as usize;
+                if let Some(entry) = self.slots.get_mut(slot_idx) {
+                    if entry.1 == ChannelRoleSlot::None || entry.0 != track {
+                        *entry = (track, ChannelRoleSlot::Single(role));
+                    } else if let ChannelRoleSlot::Single(prev) = entry.1
+                        && prev != role
+                    {
+                        entry.1 = ChannelRoleSlot::Ambiguous;
+                    }
+                }
+            }
+        }
+        self.source = Some(key);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.source = None;
+    }
+
+    #[inline]
+    pub(super) fn get(&self, track: TrackId) -> Option<ChannelRole> {
+        let &(stored, slot) = self.slots.get(track.index() as usize)?;
+        if stored != track {
+            return None;
+        }
+        match slot {
+            ChannelRoleSlot::Single(role) => Some(role),
+            ChannelRoleSlot::None | ChannelRoleSlot::Ambiguous => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutStructureEntry {
+    track: TrackId,
+    parent: Option<usize>,
+    subtree_end: usize,
+    depth: usize,
+    effective_hidden: bool,
+    effective_locked: bool,
+    unit: UnitTag,
+}
+
+impl LayoutStructureEntry {
+    fn from_node(doc: &TimelineDoc, node: crate::model::TopologyNode) -> Self {
+        Self {
+            track: node.track,
+            parent: node.parent,
+            subtree_end: node.subtree_end,
+            depth: node.depth,
+            effective_hidden: node.effective_hidden,
+            effective_locked: node.effective_locked,
+            unit: doc
+                .track(node.track)
+                .expect("indexed track")
+                .properties()
+                .unit,
+        }
+    }
+}
+
 /// Reusable, owned projection of a document and view overlay. All primitives are stored flat.
 /// Rebuilding reuses storage once it has been sized for the working set.
 #[derive(Debug, Default)]
@@ -851,6 +992,7 @@ pub struct TimelineViewSnapshot {
     dependencies: Option<(u64, ViewState)>,
     projected_playhead: TickReal,
     standalone_rows: PaneRows,
+    channel_roles: ChannelRoleCache,
     // Each visible row owns consecutive keys, summaries, densities, clips, media, fades and markers.
     pub(super) row_sizes: Vec<[usize; 7]>,
     pub(super) row_offsets: Vec<[usize; 7]>,
@@ -864,7 +1006,7 @@ pub struct TimelineViewSnapshot {
     pub(super) dirty_tracks: Vec<TrackId>,
     preview_tracks: Vec<TrackId>,
     reflow_tracks: Vec<TrackId>,
-    last_structure: Vec<(crate::model::TopologyNode, UnitTag)>,
+    last_structure: Vec<LayoutStructureEntry>,
     pub ruler_ticks: Vec<RulerTick>,
     pub visible_rows: Vec<VisibleTrackRow>,
     pub dopesheet_keys: Vec<VisibleKeyMarker>,
@@ -872,6 +1014,8 @@ pub struct TimelineViewSnapshot {
     pub density_spans: Vec<DensitySpan>,
     pub(super) curve_offsets: Vec<CurvePrimitiveRanges>,
     pub(super) curve_by_slot: Vec<usize>,
+    /// Deterministic `[0, 255]` unselected-keyfade alpha per curve aligned with `curve_offsets`.
+    pub curve_key_lod_alpha: Vec<u8>,
     pub curve_segments: Vec<VisibleCurveSegment>,
     pub polyline_points: Vec<[f32; 2]>,
     pub m4_strips: Vec<VisibleM4Strip>,
@@ -885,8 +1029,13 @@ pub struct TimelineViewSnapshot {
     pub markers: Vec<VisibleMarker>,
     pub y_axis_info: YAxisInfo,
     pub playhead_x_px: f32,
+    pub work_range_x_px: Option<(f32, f32)>,
     pub loop_range_x_px: Option<(f32, f32)>,
+    pub loop_selection_x_px: Option<(f32, f32)>,
+    pub loop_enabled: bool,
     pub snap_guides_px: Vec<VisibleSnapGuide>,
+    pub value_snap_guide_px: Option<VisibleValueSnapGuide>,
+    pub ghost_keys: Vec<VisibleGhostKey>,
     pub selection_rect: Option<SelectionRectPx>,
     pub retime_cage_px: Option<VisibleRetimeCage>,
     pub ripple_ghosts_px: Vec<VisibleRippleGhost>,
@@ -903,6 +1052,35 @@ impl TimelineViewSnapshot {
     }
     pub fn curve_ranges(&self, curve_index: usize) -> Option<&CurvePrimitiveRanges> {
         self.curve_offsets.get(curve_index)
+    }
+    /// Deterministic `[0, 255]` alpha for smoothly fading unselected graph keys before M4 density.
+    pub fn curve_key_lod_alpha(&self, curve_index: usize) -> u8 {
+        self.curve_key_lod_alpha
+            .get(curve_index)
+            .copied()
+            .unwrap_or(255)
+    }
+    /// Deterministic `[0, 255]` unselected-key alpha for `track_id`, if projected in Graph view.
+    pub fn curve_key_lod_alpha_for_track(&self, track_id: TrackId) -> Option<u8> {
+        let index = *self.curve_by_slot.get(track_id.index() as usize)?;
+        self.curve_ranges(index)
+            .filter(|r| r.track_id == track_id)
+            .map(|_| self.curve_key_lod_alpha(index))
+    }
+    /// Reports whether the playhead lies to the left (`Less`), inside (`Equal`), or right
+    /// (`Greater`) of `[0.0, canvas_width_px]`.
+    pub fn playhead_offscreen(&self, canvas_width_px: f32) -> core::cmp::Ordering {
+        if !self.playhead_x_px.is_finite() || !canvas_width_px.is_finite() || canvas_width_px < 0.0
+        {
+            return core::cmp::Ordering::Equal;
+        }
+        if self.playhead_x_px < 0.0 {
+            core::cmp::Ordering::Less
+        } else if self.playhead_x_px > canvas_width_px {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
     }
     pub fn curve_ranges_for_track(&self, track_id: TrackId) -> Option<&CurvePrimitiveRanges> {
         let index = *self.curve_by_slot.get(track_id.index() as usize)?;
@@ -1051,6 +1229,7 @@ impl TimelineViewSnapshot {
         self.preview_tracks.clear();
         self.reflow_tracks.clear();
         self.last_structure.clear();
+        self.channel_roles.clear();
         self.ruler_ticks.clear();
         self.visible_rows.clear();
         self.dopesheet_keys.clear();
@@ -1058,6 +1237,7 @@ impl TimelineViewSnapshot {
         self.density_spans.clear();
         self.curve_offsets.clear();
         self.curve_by_slot.clear();
+        self.curve_key_lod_alpha.clear();
         self.curve_segments.clear();
         self.polyline_points.clear();
         self.m4_strips.clear();
@@ -1075,8 +1255,13 @@ impl TimelineViewSnapshot {
         self.y_axis_info.max_label = 0.0;
         self.y_axis_info.normalization_ranges.clear();
         self.playhead_x_px = 0.0;
+        self.work_range_x_px = None;
         self.loop_range_x_px = None;
+        self.loop_selection_x_px = None;
+        self.loop_enabled = false;
         self.snap_guides_px.clear();
+        self.value_snap_guide_px = None;
+        self.ghost_keys.clear();
         self.selection_rect = None;
         self.retime_cage_px = None;
         self.ripple_ghosts_px.clear();
@@ -1186,7 +1371,8 @@ struct Invalidation {
     curves: bool,
     geometry: bool,
     styles: bool,
-    hover: bool,
+    hover_target: bool,
+    hover_time: bool,
     selection: bool,
     ruler: bool,
     transform: bool,
@@ -1227,16 +1413,12 @@ impl TimelineViewSnapshot {
 
     fn capture_structure(&mut self, doc: &TimelineDoc, rows: &PaneRows) {
         self.last_structure.clear();
-        self.last_structure
-            .extend(rows.topology.nodes().iter().map(|&node| {
-                (
-                    node,
-                    doc.track(node.track)
-                        .expect("indexed track")
-                        .properties()
-                        .unit,
-                )
-            }));
+        self.last_structure.extend(
+            rows.topology
+                .nodes()
+                .iter()
+                .map(|&node| LayoutStructureEntry::from_node(doc, node)),
+        );
     }
 }
 
@@ -1313,12 +1495,20 @@ fn update<'c>(
             || stamp_before.document.timebase != stamp.document.timebase;
         flags.playhead = x || out.projected_playhead != session.playback().playhead();
         flags.selection = old.selection != state.selection;
-        flags.hover = old.hovered != state.hovered;
-        flags.styles = flags.selection || flags.hover;
+        flags.hover_target = old.hovered != state.hovered;
+        flags.hover_time = (x
+            && (state.hover_time.is_some() || out.interaction.hover_time.is_some()))
+            || old.hover_time != state.hover_time
+            || old.cursor != state.cursor;
+        flags.styles = flags.selection || flags.hover_target;
         flags.overlay = flags.transform || sheet_scroll || old.overlay != state.overlay;
         if flags.layout
             && (!out.ripple_ghosts_px.is_empty()
-                || !session.overlay_input().ripple_ghosts.is_empty())
+                || !session.overlay_input().ripple_ghosts.is_empty()
+                || !out.ghost_keys.is_empty()
+                || !session.overlay_input().ghost_keys.is_empty()
+                || out.value_snap_guide_px.is_some()
+                || session.overlay_input().value_snap_guide.is_some())
         {
             flags.overlay = true;
         }
@@ -1380,19 +1570,11 @@ fn update<'c>(
             flags.rows |= structure || data;
             flags.layout |= session.track_filter.is_active()
                 || structure
-                    && !out
-                        .last_structure
+                    && !out.last_structure.iter().copied().eq(rows
+                        .topology
+                        .nodes()
                         .iter()
-                        .copied()
-                        .eq(rows.topology.nodes().iter().map(|&node| {
-                            (
-                                node,
-                                doc.track(node.track)
-                                    .expect("indexed track")
-                                    .properties()
-                                    .unit,
-                            )
-                        }));
+                        .map(|&node| LayoutStructureEntry::from_node(doc, node)));
             if data {
                 for (track, _) in doc.tracks() {
                     out.dirty_tracks.push(track);
@@ -1478,14 +1660,14 @@ fn update<'c>(
                         || flags.curves
                         || dirty_graph
                         || dirty_sheet)),
-            hover: flags.hover,
+            hover: flags.hover_target || flags.hover_time,
             controls: flags.clear_graph
                 || graph
                     && (flags.selection
                         || ((flags.layout || flags.curves || dirty_graph)
                             && (!session.selection.keys.is_empty()
                                 || state.hovered.and_then(HoverTarget::key).is_some()))
-                        || flags.hover
+                        || flags.hover_target
                             && (out.interaction.hovered.and_then(HoverTarget::key).is_some()
                                 || state.hovered.and_then(HoverTarget::key).is_some())),
             playhead: flags.playhead,
@@ -1496,8 +1678,15 @@ fn update<'c>(
                         || session.overlay_input().retime_cage.is_some()))
                 || (graph
                     && (flags.curves || flags.layout || dirty_graph)
-                    && session.overlay_input().retime_cage.is_some())
-                || (flags.layout && !session.overlay_input().ripple_ghosts.is_empty()),
+                    && (session.overlay_input().retime_cage.is_some()
+                        || !out.ghost_keys.is_empty()
+                        || !session.overlay_input().ghost_keys.is_empty()
+                        || out.value_snap_guide_px.is_some()
+                        || session.overlay_input().value_snap_guide.is_some()))
+                || (flags.layout
+                    && (!session.overlay_input().ripple_ghosts.is_empty()
+                        || !out.ghost_keys.is_empty()
+                        || !session.overlay_input().ghost_keys.is_empty())),
         }
     };
     if out
@@ -1719,12 +1908,14 @@ fn render(
     let mut control_rebased = false;
     if layers.rows {
         snapshot.visible_rows.clear();
+        snapshot.channel_roles.refresh(doc);
         snapshot.row_metrics = super::summary::project_rows(
             doc,
             viewport,
             input.overlay,
             &mut snapshot.visible_rows,
             Some(input.rows),
+            Some(&snapshot.channel_roles),
         )?;
     }
     let redraw_sheet = full || flags.geometry || flags.layout;
@@ -1756,6 +1947,7 @@ fn render(
         snapshot.scratch_curve_ranges.clear();
         snapshot.curve_offsets.clear();
         snapshot.curve_by_slot.clear();
+        snapshot.curve_key_lod_alpha.clear();
         snapshot.curve_segments.clear();
         snapshot.segment_spans.clear();
         snapshot.m4_points.clear();
@@ -1798,12 +1990,26 @@ fn render(
     }
     if layers.hover {
         snapshot.interaction.hovered = input.overlay.hovered;
+        snapshot.interaction.cursor = input.overlay.cursor;
+        snapshot.interaction.hover_time = input.overlay.hover_time.and_then(|tick| {
+            let time = TickReal::from_tick(tick);
+            input.window.contains(time).then(|| HoverTimeCursor {
+                tick,
+                x_px: input.window.visible_x(time),
+            })
+        });
     }
     if layers.controls {
-        let hover_only = layers.hover && !layers.selection && !layers.curves && !redraw_graph;
+        let hover_only = flags.hover_target && !layers.selection && !layers.curves && !redraw_graph;
         control_rebased = super::graph::controls(doc, input, axis, snapshot, hover_only)?;
     }
-    if full || layers.hover || layers.rows || layers.geometry || layers.curves || layers.controls {
+    if full
+        || flags.hover_target
+        || layers.rows
+        || layers.geometry
+        || layers.curves
+        || layers.controls
+    {
         let before = snapshot.interaction.hovered_indices;
         snapshot.interaction.hovered_indices = resolve_hovered_indices(doc, input, snapshot);
         if snapshot.interaction.hovered_indices != before {
@@ -1812,6 +2018,8 @@ fn render(
     }
     if layers.overlay {
         snapshot.snap_guides_px.clear();
+        snapshot.value_snap_guide_px = None;
+        snapshot.ghost_keys.clear();
         snapshot.ripple_ghosts_px.clear();
         project_overlays(viewport, input, axis, snapshot);
     }
@@ -1829,7 +2037,13 @@ fn project_overlays(
 ) {
     let window = input.window;
     let overlay = input.overlay;
+    snapshot.work_range_x_px = overlay.work_range.and_then(|range| window.range_x(range));
+    snapshot.loop_enabled = overlay.loop_enabled || overlay.loop_range.is_some();
     snapshot.loop_range_x_px = overlay.loop_range.and_then(|range| window.range_x(range));
+    snapshot.loop_selection_x_px = overlay
+        .loop_selection
+        .or(overlay.loop_range)
+        .and_then(|range| window.range_x(range));
     snapshot
         .snap_guides_px
         .extend(overlay.snap_guides.iter().filter_map(|guide| {
@@ -1838,8 +2052,80 @@ fn project_overlays(
                 tick: guide.tick,
                 x_px: window.visible_x(time),
                 kind: guide.kind,
+                target: guide.target,
             })
         }));
+    let curve_axis_for = |track_id: TrackId, base_axis: ValueAxis| -> Option<ValueAxis> {
+        let curve_idx = *snapshot.curve_by_slot.get(track_id.index() as usize)?;
+        snapshot
+            .curve_offsets
+            .get(curve_idx)
+            .filter(|r| r.track_id == track_id)?;
+        Some(
+            snapshot
+                .y_axis_info
+                .normalization_ranges
+                .get(curve_idx)
+                .map_or(base_axis, |r| base_axis.with_range([r.min, r.max])),
+        )
+    };
+    snapshot.value_snap_guide_px = overlay.value_snap_guide.zip(axis).and_then(|(guide, ax)| {
+        if !guide.value.is_finite() {
+            return None;
+        }
+        let target_axis = match guide.track_id {
+            Some(track_id) => curve_axis_for(track_id, ax)?,
+            None => ax,
+        };
+        let y = target_axis.value_to_y(guide.value);
+        (y.is_finite() && y >= target_axis.top_px() && y <= target_axis.bottom_px()).then(|| {
+            VisibleValueSnapGuide {
+                value: guide.value,
+                y_px: finite_pixel(y),
+                kind: guide.kind,
+            }
+        })
+    });
+    if !overlay.ghost_keys.is_empty() {
+        let panes = viewport.pane_y_ranges();
+        let has_sheet = panes.dopesheet.is_some_and(|(a, b)| a < b);
+        for &src in overlay.ghost_keys {
+            let time = TickReal::from_tick(src.tick);
+            if !window.contains(time) {
+                continue;
+            }
+            let x_px = window.visible_x(time);
+            let row_idx = has_sheet
+                .then(|| visible_row_index(input, snapshot, src.track_id))
+                .flatten();
+            let (row_index, sheet_y_px) = row_idx.map_or((None, None), |idx| {
+                let row = snapshot.visible_rows[idx];
+                (
+                    Some(row.row_index),
+                    Some(super::RowAxis::center_px(row.row_y_px, row.height_px)),
+                )
+            });
+            let graph_y_px = src.value.zip(axis).and_then(|(val, base_axis)| {
+                if !val.is_finite() {
+                    return None;
+                }
+                let curve_axis = curve_axis_for(src.track_id, base_axis)?;
+                let y = curve_axis.value_to_y(val);
+                (y.is_finite() && y >= curve_axis.top_px() && y <= curve_axis.bottom_px())
+                    .then(|| finite_pixel(y))
+            });
+            if sheet_y_px.is_some() || graph_y_px.is_some() {
+                snapshot.ghost_keys.push(VisibleGhostKey {
+                    track_id: src.track_id,
+                    key_id: src.key_id,
+                    row_index,
+                    x_px,
+                    sheet_y_px,
+                    graph_y_px,
+                });
+            }
+        }
+    }
     snapshot.selection_rect = overlay.selection_rect;
     snapshot.retime_cage_px = overlay.retime_cage.map(|cage| {
         let sheet_y_range_px = viewport.pane_y_ranges().dopesheet.and_then(|pane| {

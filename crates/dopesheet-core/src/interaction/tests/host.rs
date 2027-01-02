@@ -255,6 +255,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
         InputChanges {
             selection_changed: true,
             preview_changed: true,
+            overlay_changed: true,
             ..Default::default()
         }
     );
@@ -264,6 +265,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
             live.changes,
             InputChanges {
                 preview_changed: true,
+                overlay_changed: true,
                 ..Default::default()
             }
         );
@@ -286,6 +288,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
         out.changes,
         InputChanges {
             preview_changed: true,
+            overlay_changed: true,
             ..Default::default()
         }
     );
@@ -307,6 +310,7 @@ fn exact_changes_on_repeated_rejected_controlled_and_external_edits() {
         sync.changes,
         InputChanges {
             selection_changed: true,
+            overlay_changed: true,
             ..Default::default()
         }
     );

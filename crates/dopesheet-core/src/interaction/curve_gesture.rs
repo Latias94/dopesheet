@@ -8,7 +8,7 @@ use crate::id::{KeyId, LeaseId, SessionId, TrackId};
 use crate::model::preview::{KeyCollisionPolicy, PreviewKey, ReadView, scale_curve_key};
 use crate::model::{CurveKey, TimelineDoc};
 use crate::time::{Tick, TickReal};
-use crate::view::{RetimeCageBounds, SnapGuide, Viewport2D};
+use crate::view::{GhostKeySource, RetimeCageBounds, SnapGuide, TangentSide, Viewport2D};
 
 use super::geometry::{
     Geometry, Pane, Point, ValueAxis, editable, in_pane, rounded_delta, shifted_time,
@@ -16,7 +16,9 @@ use super::geometry::{
 use super::hit::{CageHandle, HandleSide};
 use super::snap::{SnapConfig, SnapContext, SnapEngine, SnapExclusions};
 use super::soft_select::{SoftSelectionConfig, SoftSelectionScope};
-use super::{InteractionProfile, Modifiers, SnapScope, VisibilityQuery};
+use super::{DragFeedbackKind, InteractionProfile, Modifiers, SnapScope, VisibilityQuery};
+
+const MAX_GHOST_KEYS: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum CurveAction {
@@ -52,8 +54,9 @@ pub(super) struct CurveDrag {
     graph: Option<Pane>,
     display_span: f64,
     focus_axis: ValueAxis,
-    focus: TrackId,
+    pub(super) focus: TrackId,
     moving_keys: Vec<(TrackId, KeyId)>,
+    ghost_sources: Vec<GhostKeySource>,
     tracks: Vec<CurveMotion>,
     full_skew: bool,
     last: Transform,
@@ -119,6 +122,86 @@ impl CurveDrag {
         self.last != Transform::Identity
     }
 
+    pub fn ghost_sources(&self) -> &[GhostKeySource] {
+        if self.changed() {
+            &self.ghost_sources
+        } else {
+            &[]
+        }
+    }
+
+    pub fn feedback(&self) -> DragFeedbackKind {
+        match self.last {
+            Transform::Identity => match self.action {
+                CurveAction::Move { value, .. } => DragFeedbackKind::MoveKeys {
+                    delta_ticks: 0,
+                    delta_value: self.graph.and(value).map(|_| 0.0),
+                },
+                CurveAction::Tangent { side } => DragFeedbackKind::Tangent {
+                    side: match side {
+                        HandleSide::In => TangentSide::Incoming,
+                        HandleSide::Out => TangentSide::Outgoing,
+                    },
+                    dt: 0.0,
+                    dv: 0.0,
+                },
+                CurveAction::Cage {
+                    handle,
+                    bounds,
+                    skew,
+                } => match handle {
+                    CageHandle::Move => DragFeedbackKind::MoveKeys {
+                        delta_ticks: 0,
+                        delta_value: self.graph.map(|_| 0.0),
+                    },
+                    CageHandle::Left | CageHandle::Right if skew => {
+                        DragFeedbackKind::SkewTime { delta_ticks: 0 }
+                    }
+                    CageHandle::Left => DragFeedbackKind::ScaleTime {
+                        pivot: bounds.max_tick,
+                        factor: 1.0,
+                    },
+                    CageHandle::Right => DragFeedbackKind::ScaleTime {
+                        pivot: bounds.min_tick,
+                        factor: 1.0,
+                    },
+                    CageHandle::Top | CageHandle::Bottom if skew => {
+                        DragFeedbackKind::SkewValue { delta_value: 0.0 }
+                    }
+                    CageHandle::Top => DragFeedbackKind::ScaleValue {
+                        pivot: self.focus_axis.raw(bounds.min_val.unwrap_or(0.0)),
+                        factor: 1.0,
+                    },
+                    CageHandle::Bottom => DragFeedbackKind::ScaleValue {
+                        pivot: self.focus_axis.raw(bounds.max_val.unwrap_or(0.0)),
+                        factor: 1.0,
+                    },
+                },
+            },
+            Transform::Translate { ticks, value } => DragFeedbackKind::MoveKeys {
+                delta_ticks: ticks,
+                delta_value: self.graph.map(|_| self.focus_axis.raw_delta(value)),
+            },
+            Transform::Tangent { side, dt, dv } => DragFeedbackKind::Tangent {
+                side: match side {
+                    HandleSide::In => TangentSide::Incoming,
+                    HandleSide::Out => TangentSide::Outgoing,
+                },
+                dt,
+                dv: self.focus_axis.raw_delta(dv),
+            },
+            Transform::ScaleTime { pivot, factor } => DragFeedbackKind::ScaleTime { pivot, factor },
+            Transform::ScaleValue { pivot, factor } => DragFeedbackKind::ScaleValue {
+                pivot: self.focus_axis.raw(pivot),
+                factor,
+            },
+            Transform::SkewTime { ticks, .. } => DragFeedbackKind::SkewTime { delta_ticks: ticks },
+            Transform::SkewValue { value, .. } => DragFeedbackKind::SkewValue {
+                delta_value: self.focus_axis.raw_delta(value),
+            },
+        }
+    }
+
     pub fn begin(
         doc: &mut TimelineDoc,
         owner: SessionId,
@@ -168,6 +251,7 @@ impl CurveDrag {
             extremum_lock: prepared.extremum_lock,
             track_extremum_locks: prepared.track_extremum_locks,
             moving_keys: prepared.moving_keys,
+            ghost_sources: prepared.ghost_sources,
             tracks: prepared.tracks,
             full_skew,
             last: Transform::Identity,
@@ -252,7 +336,7 @@ impl CurveDrag {
                 Transform::Identity
             }
             CurveAction::Move { anchor, value } => {
-                let display_delta = value.filter(|_| dy != 0.0).map_or(0.0, |raw| {
+                let display_delta = if let Some(raw) = value.filter(|_| dy != 0.0) {
                     let desired = self.focus_axis.display(raw) + dy;
                     let desired_raw = self.focus_axis.raw(desired);
                     let pixels = self
@@ -275,76 +359,85 @@ impl CurveDrag {
                     } else {
                         dy
                     }
-                });
+                } else {
+                    snap.release_value();
+                    0.0
+                };
                 Transform::Translate {
                     ticks: translate_time(anchor, snap, &mut guide),
                     value: display_delta,
                 }
             }
-            CurveAction::Tangent { side } => Transform::Tangent {
-                side,
-                dt: self.viewport.time_axis()?.delta_ticks_f64(dx),
-                dv: dy,
-            },
+            CurveAction::Tangent { side } => {
+                snap.release_value();
+                Transform::Tangent {
+                    side,
+                    dt: self.viewport.time_axis()?.delta_ticks_f64(dx),
+                    dv: dy,
+                }
+            }
             CurveAction::Cage {
                 handle,
                 bounds,
                 skew,
-            } => match handle {
-                CageHandle::Move => Transform::Translate {
-                    ticks: translate_time(bounds.pivot_tick, snap, &mut guide),
-                    value: dy,
-                },
-                CageHandle::Left | CageHandle::Right => {
-                    let (anchor, pivot) = if handle == CageHandle::Left {
-                        (bounds.min_tick, bounds.max_tick)
-                    } else {
-                        (bounds.max_tick, bounds.min_tick)
-                    };
-                    let ticks = translate_time(anchor, snap, &mut guide);
-                    let span = anchor.diff_i128(pivot);
-                    if skew {
-                        Transform::SkewTime {
-                            ticks,
-                            values: self.graph.and(bounds.min_val.zip(bounds.max_val)),
+            } => {
+                snap.release_value();
+                match handle {
+                    CageHandle::Move => Transform::Translate {
+                        ticks: translate_time(bounds.pivot_tick, snap, &mut guide),
+                        value: dy,
+                    },
+                    CageHandle::Left | CageHandle::Right => {
+                        let (anchor, pivot) = if handle == CageHandle::Left {
+                            (bounds.min_tick, bounds.max_tick)
+                        } else {
+                            (bounds.max_tick, bounds.min_tick)
+                        };
+                        let ticks = translate_time(anchor, snap, &mut guide);
+                        let span = anchor.diff_i128(pivot);
+                        if skew {
+                            Transform::SkewTime {
+                                ticks,
+                                values: self.graph.and(bounds.min_val.zip(bounds.max_val)),
+                            }
+                        } else if span == 0 {
+                            Transform::Translate { ticks, value: 0.0 }
+                        } else {
+                            Transform::ScaleTime {
+                                pivot,
+                                factor: (span + ticks) as f64 / span as f64,
+                            }
                         }
-                    } else if span == 0 {
-                        Transform::Translate { ticks, value: 0.0 }
-                    } else {
-                        Transform::ScaleTime {
-                            pivot,
-                            factor: (span + ticks) as f64 / span as f64,
+                    }
+                    CageHandle::Top | CageHandle::Bottom if skew => Transform::SkewValue {
+                        min: bounds.min_tick,
+                        max: bounds.max_tick,
+                        value: dy,
+                    },
+                    CageHandle::Top | CageHandle::Bottom => {
+                        let (Some(min), Some(max)) = (bounds.min_val, bounds.max_val) else {
+                            return Ok(None);
+                        };
+                        let (anchor, pivot) = if handle == CageHandle::Top {
+                            (max, min)
+                        } else {
+                            (min, max)
+                        };
+                        let span = anchor - pivot;
+                        if span == 0.0 {
+                            Transform::Translate {
+                                ticks: 0,
+                                value: dy,
+                            }
+                        } else {
+                            Transform::ScaleValue {
+                                pivot,
+                                factor: (span + dy) / span,
+                            }
                         }
                     }
                 }
-                CageHandle::Top | CageHandle::Bottom if skew => Transform::SkewValue {
-                    min: bounds.min_tick,
-                    max: bounds.max_tick,
-                    value: dy,
-                },
-                CageHandle::Top | CageHandle::Bottom => {
-                    let (Some(min), Some(max)) = (bounds.min_val, bounds.max_val) else {
-                        return Ok(None);
-                    };
-                    let (anchor, pivot) = if handle == CageHandle::Top {
-                        (max, min)
-                    } else {
-                        (min, max)
-                    };
-                    let span = anchor - pivot;
-                    if span == 0.0 {
-                        Transform::Translate {
-                            ticks: 0,
-                            value: dy,
-                        }
-                    } else {
-                        Transform::ScaleValue {
-                            pivot,
-                            factor: (span + dy) / span,
-                        }
-                    }
-                }
-            },
+            }
         };
         let transform = transform.without_identity();
         if transform != self.last {
@@ -444,6 +537,7 @@ pub(super) struct PreparedCurveDrag {
     extremum_lock: Option<(f64, f64)>,
     track_extremum_locks: Vec<(TrackId, f64, f64)>,
     moving_keys: Vec<(TrackId, KeyId)>,
+    ghost_sources: Vec<GhostKeySource>,
     tracks: Vec<CurveMotion>,
 }
 
@@ -499,6 +593,13 @@ impl PreparedCurveDrag {
         track_ids.sort_unstable();
         track_ids.dedup();
         let mut moving_keys = Vec::with_capacity(keys.len());
+        let collect_ghosts = !matches!(action, CurveAction::Tangent { .. });
+        let mut ghost_sources = if collect_ghosts {
+            Vec::with_capacity(keys.len().min(MAX_GHOST_KEYS))
+        } else {
+            Vec::new()
+        };
+        let mut soft_ghosts = Vec::new();
         let rows: Vec<_> =
             if graph.is_none() && matches!(action, CurveAction::Cage { skew: true, .. }) {
                 geometry
@@ -530,6 +631,23 @@ impl PreparedCurveDrag {
                 });
             if geometry.doc.curve_track(id).is_err() {
                 moving_keys.extend_from_slice(selected);
+                if collect_ghosts {
+                    for &(_, key_id) in selected {
+                        if ghost_sources.len() >= MAX_GHOST_KEYS {
+                            break;
+                        }
+                        if let Some(tick) =
+                            super::geometry::key_tick(geometry.doc, id, key_id, ReadView::Committed)
+                        {
+                            ghost_sources.push(GhostKeySource {
+                                track_id: id,
+                                key_id,
+                                tick,
+                                value: None,
+                            });
+                        }
+                    }
+                }
                 tracks.push(CurveMotion {
                     id,
                     keys: selected
@@ -629,6 +747,26 @@ impl PreparedCurveDrag {
             };
             members.sort_unstable_by_key(|member| member.id);
             moving_keys.extend(members.iter().map(|member| (id, member.id)));
+            if collect_ghosts {
+                for member in &members {
+                    let Some(key) = curve.key(member.id) else {
+                        continue;
+                    };
+                    let src = GhostKeySource {
+                        track_id: id,
+                        key_id: member.id,
+                        tick: key.tick,
+                        value: Some(key.value),
+                    };
+                    if member.weight >= 1.0 {
+                        if ghost_sources.len() < MAX_GHOST_KEYS {
+                            ghost_sources.push(src);
+                        }
+                    } else if soft_ghosts.len() < MAX_GHOST_KEYS {
+                        soft_ghosts.push(src);
+                    }
+                }
+            }
             tracks.push(CurveMotion {
                 id,
                 keys: members,
@@ -636,6 +774,10 @@ impl PreparedCurveDrag {
                 row_fraction,
                 tangent,
             });
+        }
+        let remaining = MAX_GHOST_KEYS.saturating_sub(ghost_sources.len());
+        if remaining > 0 && !soft_ghosts.is_empty() {
+            ghost_sources.extend(soft_ghosts.into_iter().take(remaining));
         }
         let mut track_extremum_locks = Vec::new();
         if graph.is_some() && geometry.normalized() {
@@ -658,6 +800,7 @@ impl PreparedCurveDrag {
             extremum_lock: graph.map(|_| focus_axis.bounds(&viewport)),
             track_extremum_locks,
             moving_keys,
+            ghost_sources,
             tracks,
         })
     }

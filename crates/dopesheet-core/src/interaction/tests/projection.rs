@@ -61,6 +61,7 @@ fn assert_reference(
     assert_eq!(snapshot.summary_keys, reference.summary_keys);
     assert_eq!(snapshot.density_spans, reference.density_spans);
     assert_eq!(snapshot.curve_segments, reference.curve_segments);
+    assert_eq!(snapshot.curve_key_lod_alpha, reference.curve_key_lod_alpha);
     assert_eq!(snapshot.polyline_points, reference.polyline_points);
     assert_eq!(snapshot.m4_strips, reference.m4_strips);
     assert_eq!(snapshot.m4_points, reference.m4_points);
@@ -73,8 +74,13 @@ fn assert_reference(
     assert_eq!(snapshot.markers, reference.markers);
     assert_eq!(snapshot.y_axis_info, reference.y_axis_info);
     assert_eq!(snapshot.playhead_x_px, reference.playhead_x_px);
+    assert_eq!(snapshot.work_range_x_px, reference.work_range_x_px);
     assert_eq!(snapshot.loop_range_x_px, reference.loop_range_x_px);
+    assert_eq!(snapshot.loop_selection_x_px, reference.loop_selection_x_px);
+    assert_eq!(snapshot.loop_enabled, reference.loop_enabled);
     assert_eq!(snapshot.snap_guides_px, reference.snap_guides_px);
+    assert_eq!(snapshot.value_snap_guide_px, reference.value_snap_guide_px);
+    assert_eq!(snapshot.ghost_keys, reference.ghost_keys);
     assert_eq!(snapshot.selection_rect, reference.selection_rect);
     assert_eq!(snapshot.retime_cage_px, reference.retime_cage_px);
     assert_eq!(snapshot.ripple_ghosts_px, reference.ripple_ghosts_px);
@@ -601,13 +607,16 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
         );
         view.handle_input(&mut doc, down((240., 90.), Modifiers::default()))
             .unwrap();
-        for p in [(250., 95.), (260., 98.)] {
+        for (idx, p) in [(250., 95.), (260., 98.)].into_iter().enumerate() {
             view.handle_input(&mut doc, motion(p)).unwrap();
             expect_update(
                 &mut doc,
                 &view,
                 &mut out,
-                overlay,
+                UpdatedLayers {
+                    hover: idx == 0,
+                    ..overlay
+                },
                 &[Damage::Overlay],
                 warmed,
             );
@@ -617,7 +626,10 @@ fn layer_damage_and_allocations_follow_independent_dependencies() {
             &mut doc,
             &view,
             &mut out,
-            overlay,
+            UpdatedLayers {
+                hover: true,
+                ..overlay
+            },
             &[Damage::Overlay],
             warmed,
         );
@@ -2242,4 +2254,310 @@ fn coincident_handles_pick_same_key_in_reverse_selection_order() {
     };
     assert_eq!(view.hit_test(&doc, point), expected);
     assert_eq!(standalone.hit_test(point), expected);
+}
+
+#[test]
+fn hover_time_same_target_zero_alloc_and_skips_controls_and_static() {
+    let mut doc = setup(914);
+    let (_track, _) = add_curve(&mut doc, None, [key(10, 0.), key(390, 1.)]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    };
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    // Warm hover on empty part of row 0.
+    view.handle_input(&mut doc, motion((100., 40.))).unwrap();
+    let warm = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
+    assert!(warm.layers.hover);
+    assert_eq!(
+        out.interaction.hover_time,
+        Some(crate::HoverTimeCursor {
+            tick: Tick(100),
+            x_px: 100.0
+        })
+    );
+    let before_rev = out.layer_revisions;
+    let alloc = allocation_counter::measure(|| {
+        for x in 101..300 {
+            let xf = x as f32;
+            let res = view.handle_input(&mut doc, motion((xf, 40.))).unwrap();
+            assert!(res.needs_redraw);
+            let upd = update_view_snapshot_detailed(&mut doc, &view, &mut out).unwrap();
+            assert_eq!(
+                upd.layers,
+                UpdatedLayers {
+                    hover: true,
+                    ..Default::default()
+                }
+            );
+            assert!(upd.damage.is_empty(), "unexpected damage: {:?}", upd.damage);
+            assert_eq!(
+                out.layer_revisions.static_content,
+                before_rev.static_content
+            );
+            assert_eq!(out.layer_revisions.storage, before_rev.storage);
+            assert_eq!(out.layer_revisions.controls, before_rev.controls);
+            assert_eq!(out.layer_revisions.overlay, before_rev.overlay);
+            assert_eq!(
+                out.interaction.hover_time,
+                Some(crate::HoverTimeCursor {
+                    tick: Tick(x),
+                    x_px: xf
+                })
+            );
+        }
+    });
+    assert_eq!((alloc.count_total, alloc.bytes_total), (0, 0));
+}
+
+#[test]
+fn channel_role_unambiguous_and_effective_solo_dimming() {
+    use crate::ChannelRole;
+    use crate::model::{ChannelGroup, TrackFlags};
+    let mut doc = setup(915);
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let (tx, _) = add_curve(&mut doc, Some(group), [key(20, 0.)]);
+    let (ty, _) = add_curve(&mut doc, Some(group), [key(20, 0.)]);
+    let (tz, _) = add_curve(&mut doc, Some(group), [key(20, 0.)]);
+    let (other, _) = add_curve(&mut doc, None, [key(20, 0.)]);
+    doc.add_channel_group(ChannelGroup::Vec3([tx, ty, tz]))
+        .unwrap();
+
+    // Ambiguous membership: ty is also ColorB in another group -> returns None.
+    let (c0, _) = add_curve(&mut doc, None, [key(20, 0.)]);
+    let (c1, _) = add_curve(&mut doc, None, [key(20, 0.)]);
+    let (c3, _) = add_curve(&mut doc, None, [key(20, 0.)]);
+    doc.add_channel_group(ChannelGroup::ColorRgba([c0, c1, ty, c3]))
+        .unwrap();
+
+    // Solo a muted track: under SoloActivation::Effective it must NOT dim peers.
+    doc.set_track_properties(
+        other,
+        TrackProperties {
+            flags: TrackFlags::SOLO | TrackFlags::MUTE,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut view = session(1);
+    let mut out = TimelineViewSnapshot::default();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    let row = |id| {
+        out.visible_rows
+            .iter()
+            .find(|r| r.track_id == id)
+            .copied()
+            .unwrap()
+    };
+    assert_eq!(row(tx).channel_role, Some(ChannelRole::AxisX));
+    assert_eq!(row(ty).channel_role, None);
+    assert_eq!(row(tz).channel_role, Some(ChannelRole::AxisZ));
+    assert_eq!(row(c0).channel_role, Some(ChannelRole::ColorR));
+    assert!(row(other).inherited_muted && !row(other).solo_dimmed);
+    assert!(!row(tx).solo_dimmed);
+
+    // Solo the unmuted parent group: children become solo_eligible, non-solo peers become dimmed.
+    doc.set_track_properties(
+        group,
+        TrackProperties {
+            flags: TrackFlags::SOLO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    let row = |id| {
+        out.visible_rows
+            .iter()
+            .find(|r| r.track_id == id)
+            .copied()
+            .unwrap()
+    };
+    assert!(!row(tx).solo_dimmed);
+    assert!(row(c0).solo_dimmed && !row(c0).inherited_muted);
+    assert!(row(other).inherited_muted && !row(other).solo_dimmed);
+
+    // Collapsed summary marker reflects group collapsed state.
+    view.collapsed_tracks.push(group);
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    assert!(out.summary_keys.iter().all(|m| m.collapsed));
+}
+
+#[test]
+fn tangent_mode_ghost_keys_value_snap_drag_feedback_and_ranges() {
+    use crate::curve::TangentMode;
+    use crate::interaction::{CursorHint, DragFeedbackKind};
+    let mut doc = setup(916);
+    let mut k0 = key(80, 0.0);
+    k0.tangent.interpolation = Interpolation::CubicBezier;
+    k0.tangent.tangent_mode = TangentMode::Free;
+    k0.tangent.out_dt = 30.0;
+    let mut k1 = key(200, 1.0);
+    k1.tangent.interpolation = Interpolation::CubicBezier;
+    k1.tangent.tangent_mode = TangentMode::Aligned;
+    k1.tangent.in_dt = -30.0;
+    let (track, [a, _b]) = add_curve(&mut doc, None, [k0, k1]);
+
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Raw,
+    };
+    view.profile.drag_threshold_px = 0.0;
+    view.snap_config.enabled_time = false;
+    view.snap_config.enabled_value = true;
+    view.snap_config.value_step = 0.5;
+    view.snap_config.value_radius_px = 16.0;
+    view.set_work_range(Some(range(20, 380)));
+    view.set_loop_range(Some(range(50, 250)));
+    view.set_loop_enabled(false);
+    view.selection.keys.push((track, a));
+
+    view.playback_mut().seek(real(100));
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    assert!(out.work_range_x_px.is_some());
+    assert!(out.loop_selection_x_px.is_some());
+    assert!(out.loop_range_x_px.is_none());
+    assert!(!out.loop_enabled);
+    assert_eq!(out.playhead_offscreen(400.0), core::cmp::Ordering::Equal);
+    assert_eq!(out.curve_key_lod_alpha(0), 255);
+    assert_eq!(out.interaction.tangent_handles.len(), 1);
+    assert_eq!(
+        out.interaction.tangent_handles[0].tangent_mode,
+        TangentMode::Free
+    );
+
+    // Drag key in Graph pane: verify ghost_keys, value_snap_guide_px, cursor, and DragFeedback.
+    let key_px = out.graph_keys[0].position_px;
+    view.handle_input(&mut doc, down((key_px[0], key_px[1]), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((key_px[0] + 40.0, key_px[1] - 18.0)))
+        .unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.interaction.cursor, CursorHint::Grabbing);
+    assert_eq!(out.ghost_keys.len(), 1);
+    assert_eq!(out.ghost_keys[0].key_id, a);
+    assert!(out.ghost_keys[0].sheet_y_px.is_some());
+    assert!(out.ghost_keys[0].graph_y_px.is_some());
+    assert!(out.value_snap_guide_px.is_some());
+    let feedback = view.active_drag_feedback().expect("active drag feedback");
+    assert!(matches!(
+        feedback.kind,
+        DragFeedbackKind::MoveKeys {
+            delta_ticks: 40,
+            delta_value: Some(_)
+        }
+    ));
+
+    // Offscreen playhead check.
+    view.playback_mut().seek(real(500));
+    update_view_snapshot(&mut doc, &view, &mut out).unwrap();
+    assert_eq!(out.playhead_offscreen(400.0), core::cmp::Ordering::Greater);
+}
+
+#[test]
+fn wave1_audit_regressions_normalized_snap_ghost_aba_collapsed_and_empty_group_solo() {
+    use crate::model::TrackFlags;
+    // 1. Normalized value_snap_guide_px projects raw value through focus track's range.
+    let mut doc = setup(917);
+    let (track, [a, b]) = add_curve(&mut doc, None, [key(80, 100.0), key(200, 200.0)]);
+    let mut view = session(1);
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Normalized,
+    };
+    view.profile.drag_threshold_px = 0.0;
+    view.snap_config.enabled_time = false;
+    view.snap_config.enabled_value = true;
+    view.snap_config.value_step = 50.0;
+    view.snap_config.value_radius_px = 20.0;
+    let mut out = TimelineViewSnapshot::default();
+    check_projection(&mut doc, &view, &mut out);
+    let p_a = out.graph_keys[0].position_px;
+    let p_b = out.graph_keys[1].position_px;
+    let mid_y = p_a[1].midpoint(p_b[1]);
+    let start_y = p_a[1] - 1.0;
+    view.handle_input(&mut doc, down((p_a[0], start_y), Modifiers::default()))
+        .unwrap();
+    assert_eq!(
+        view.active_gesture(),
+        Some(crate::interaction::GestureKind::MoveKeys)
+    );
+    view.handle_input(&mut doc, motion((p_a[0] + 10.0, mid_y + 1.0)))
+        .unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    let guide = out
+        .value_snap_guide_px
+        .expect("normalized value snap guide must be visible");
+    assert!((guide.value - 150.0).abs() < 1e-6);
+    assert!((guide.y_px - mid_y).abs() < 2.0);
+    // Moving back to pure horizontal (dy == 0, dx != 0) must clear value_snap_guide_px.
+    view.handle_input(&mut doc, motion((p_a[0] + 20.0, start_y)))
+        .unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert!(out.value_snap_guide_px.is_none());
+    view.handle_input(&mut doc, escape()).unwrap();
+
+    // 2. Consecutive curve drags without intermediate snapshot update must not reuse old ghost (no ABA).
+    view.viewport.mode = ViewMode::DopeSheet;
+    view.snap_config.enabled_value = false;
+    check_projection(&mut doc, &view, &mut out);
+    view.handle_input(&mut doc, down((80., 40.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((95., 40.))).unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.ghost_keys.len(), 1);
+    assert_eq!(out.ghost_keys[0].key_id, a);
+    // Cancel A and immediately start dragging B without updating snapshot in between.
+    view.handle_input(&mut doc, escape()).unwrap();
+    view.handle_input(&mut doc, down((200., 40.), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((215., 40.))).unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert_eq!(out.ghost_keys.len(), 1);
+    assert_eq!(out.ghost_keys[0].key_id, b);
+    view.handle_input(&mut doc, escape()).unwrap();
+
+    // 3. Collapsed group summary drag must NOT project ghosts into Graph pane for hidden child curves.
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let (_child, _) = add_curve(&mut doc, Some(group), [key(120, 50.0)]);
+    view.viewport.mode = ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: YAxisMode::Normalized,
+    };
+    view.collapsed_tracks.push(group);
+    check_projection(&mut doc, &view, &mut out);
+    let summary_y = out
+        .summary_keys
+        .iter()
+        .find(|s| s.group_track_id == group)
+        .unwrap()
+        .row_y_px;
+    view.handle_input(&mut doc, down((120., summary_y), Modifiers::default()))
+        .unwrap();
+    view.handle_input(&mut doc, motion((135., summary_y)))
+        .unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    assert!(out.ghost_keys.iter().all(|g| g.graph_y_px.is_none()));
+    view.handle_input(&mut doc, escape()).unwrap();
+
+    // 4. Empty or all-muted soloed Group must NOT dim sibling playable tracks.
+    let empty_solo_group = doc.add_track(None, TrackKind::Group).unwrap();
+    doc.set_track_properties(
+        empty_solo_group,
+        TrackProperties {
+            flags: TrackFlags::SOLO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check_projection(&mut doc, &view, &mut out);
+    let track_row = out
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == track)
+        .unwrap();
+    assert!(!track_row.solo_dimmed);
 }

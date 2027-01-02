@@ -1,7 +1,8 @@
 //! Constant-size observations of public pane state, including in-place collection edits.
 use super::{
-    DocumentStamp, Gesture, InputOutcome, LeaseId, PlayState, ReadView, RetimeCageBounds,
-    SelectionRectPx, SnapGuide, TickRange, TickReal, TimelineDoc, TimelineSession, Viewport2D,
+    CursorHint, DocumentStamp, Gesture, InputOutcome, LeaseId, PlayState, ReadView,
+    RetimeCageBounds, SelectionRectPx, SnapGuide, Tick, TickRange, TickReal, TimelineDoc,
+    TimelineSession, ValueSnapGuide, Viewport2D,
 };
 #[cfg(feature = "nle")]
 use crate::RipplePreviewMode;
@@ -78,10 +79,13 @@ impl<T> Tracked<T> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OverlayState {
     pub(crate) guide: Option<SnapGuide>,
+    pub(crate) value_guide: Option<ValueSnapGuide>,
     pub(crate) rect: Option<SelectionRectPx>,
     pub(crate) cage: Option<RetimeCageBounds>,
+    work_range: Option<TickRange>,
     loop_selection: Option<TickRange>,
     loop_enabled: bool,
+    pub(crate) ghost_active: Option<LeaseId>,
     pub(crate) locks: Option<LeaseId>,
     pub(crate) placements: Option<(u64, i64)>,
     pub(crate) reflow: bool,
@@ -95,6 +99,8 @@ pub(crate) struct ViewState {
     pub(crate) selection: u64,
     playhead: TickReal,
     pub(crate) hovered: Option<crate::HoverTarget>,
+    pub(crate) cursor: CursorHint,
+    pub(crate) hover_time: Option<Tick>,
     pub(crate) overlay: OverlayState,
     read_view: ReadView,
 }
@@ -172,6 +178,10 @@ impl TimelineSession {
             }
             _ => (None, false),
         };
+        let ghost_active = match &self.gesture {
+            Some(Gesture::Curve(drag)) if !drag.ghost_sources().is_empty() => Some(drag.lease),
+            _ => None,
+        };
         ViewState {
             viewport: self.viewport,
             heights: self.row_height_overrides.version,
@@ -180,12 +190,17 @@ impl TimelineSession {
             playhead: self.playback.playhead(),
             read_view: self.read_view(),
             hovered: self.hovered,
+            cursor: self.cursor,
+            hover_time: self.hover_time,
             overlay: OverlayState {
                 guide: self.guide,
+                value_guide: self.value_guide,
                 rect: self.selection_rect,
                 cage: self.cage.get(),
+                work_range: self.work_range,
                 loop_selection: self.loop_selection(),
                 loop_enabled: self.loop_enabled(),
+                ghost_active,
                 locks,
                 placements,
                 reflow,
@@ -223,6 +238,8 @@ impl TimelineSession {
         bump(
             &mut rev.overlay,
             old.hovered != next.hovered
+                || old.hover_time != next.hover_time
+                || old.cursor != next.cursor
                 || old.overlay != next.overlay
                 || old.read_view != next.read_view,
         );
@@ -297,6 +314,8 @@ impl BeforeInput {
                 || (session.track_filter.selected_only && self.view.selection != after.selection),
             preview_changed: self.preview != doc.active_preview_stamp(),
             overlay_changed: self.view.hovered != after.hovered
+                || self.view.hover_time != after.hover_time
+                || self.view.cursor != after.cursor
                 || self.view.overlay != after.overlay,
         });
         out.needs_redraw |= !out.changes.is_empty();

@@ -47,7 +47,7 @@ pub fn project_track_rows(
 ) -> Result<RowMetrics> {
     out.clear();
     viewport.validate_for_projection()?;
-    project_rows(doc, viewport, overlay, out, None)
+    project_rows(doc, viewport, overlay, out, None, None)
 }
 
 impl crate::interaction::TimelineSession {
@@ -60,7 +60,14 @@ impl crate::interaction::TimelineSession {
         self.check_document(doc)?;
         self.viewport.validate_for_projection()?;
         let rows = self.indexed_rows(doc)?;
-        project_rows(doc, &self.viewport, &self.overlay_input(), out, Some(&rows))
+        project_rows(
+            doc,
+            &self.viewport,
+            &self.overlay_input(),
+            out,
+            Some(&rows),
+            None,
+        )
     }
 }
 
@@ -70,6 +77,7 @@ pub(super) fn project_rows(
     overlay: &super::ViewOverlayInput<'_>,
     out: &mut Vec<VisibleTrackRow>,
     cached: Option<&super::PaneRows>,
+    roles: Option<&super::snapshot::ChannelRoleCache>,
 ) -> Result<RowMetrics> {
     let axis = RowAxis::for_pane(viewport, pane(viewport));
     let row_axis = cached.map_or(axis, |rows| rows.expanded.bind(axis));
@@ -78,6 +86,10 @@ pub(super) fn project_rows(
     if let Some(rows) = cached {
         out.reserve(rows.expanded.window_capacity(row_axis.pane_height_px()));
     }
+    let has_effective_solo = cached.map_or_else(
+        || doc.has_effective_solo(),
+        |rows| rows.topology.has_effective_solo(),
+    );
     let mut extent = 0.0;
     let mut total_rows = 0;
     let mut push =
@@ -101,6 +113,28 @@ pub(super) fn project_rows(
                 );
             if end_y > top {
                 let row_index = u32::try_from(index).unwrap_or(u32::MAX);
+                let (effective_locked, inherited_muted, solo_eligible) = if let Some(rows) = cached
+                {
+                    let node = rows.topology.get(track_id).expect("indexed row");
+                    (
+                        node.effective_locked,
+                        node.inherited_muted,
+                        node.solo_eligible,
+                    )
+                } else {
+                    let (muted, solo) = doc.effective_mix_flags(track_id);
+                    (doc.locking_track(track_id)?.is_some(), muted, solo)
+                };
+                let solo_dimmed = !inherited_muted && has_effective_solo && !solo_eligible;
+                let has_modifiers = matches!(
+                    entry.kind(),
+                    TrackKind::Curve(curve) if !curve.modifiers().is_empty()
+                );
+                let channel_role = if kind == VisibleTrackKind::Curve {
+                    roles.map_or_else(|| doc.channel_role(track_id), |cache| cache.get(track_id))
+                } else {
+                    None
+                };
                 out.push(VisibleTrackRow {
                     track_id,
                     track_rev: entry.revision(),
@@ -112,16 +146,13 @@ pub(super) fn project_rows(
                     kind,
                     collapsed,
                     muted: flags.contains(TrackFlags::MUTE),
+                    inherited_muted,
                     solo: flags.contains(TrackFlags::SOLO),
-                    effective_locked: if let Some(rows) = cached {
-                        rows.topology
-                            .get(track_id)
-                            .expect("indexed row")
-                            .effective_locked
-                    } else {
-                        doc.locking_track(track_id)?.is_some()
-                    },
+                    solo_dimmed,
+                    effective_locked,
                     locked: flags.contains(TrackFlags::LOCKED),
+                    has_modifiers,
+                    channel_role,
                     unit: properties.unit,
                     color_token: track_id.index(),
                 });
@@ -735,6 +766,7 @@ fn project_group(
                 x_px: input.window.visible_x(b.first.into()),
                 row_y_px: y,
                 key_count: b.count,
+                collapsed: row.collapsed,
             }));
     }
     Ok(())

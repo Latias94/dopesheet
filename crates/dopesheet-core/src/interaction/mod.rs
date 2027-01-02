@@ -20,11 +20,11 @@ pub mod visibility;
 pub use crate::view::ViewRevisions;
 pub use hit::{CageHandle, ClipEdge, HandleSide, HitRadii, HitTarget, HitTest, KeyHit, MarkerEdge};
 pub use input::{
-    ArrowStepMode, CaptureEffect, ClipboardCommand, CursorHint, DragModifier, EditCapabilities,
-    EditPolicy, FrameKeyBehavior, GestureCancellation, GestureKind, HistoryCommand, InputChanges,
-    InputOutcome, InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction,
-    PlayheadHitMode, PointerButton, ShiftClickBehavior, SnapTrackScope, TimelineCommand,
-    TimelineInput, TimelineKey,
+    ActiveDragFeedback, ArrowStepMode, CaptureEffect, ClipboardCommand, CursorHint,
+    DragFeedbackKind, DragModifier, EditCapabilities, EditPolicy, FrameKeyBehavior,
+    GestureCancellation, GestureKind, HistoryCommand, InputChanges, InputOutcome,
+    InteractionProfile, LeaseEvent, MarqueeTargetMask, Modifiers, PendingAction, PlayheadHitMode,
+    PointerButton, ShiftClickBehavior, SnapTrackScope, TimelineCommand, TimelineInput, TimelineKey,
 };
 pub use keymap::{KeyBinding, KeyMap, ModifierMask};
 pub use ops::*;

@@ -134,7 +134,10 @@ impl MultiViewHost {
             }
             let axes = link & (Link::TIME_WINDOW | Link::GRAPH_Y);
             if axes != Link::empty() && candidate.validate_for_projection().is_ok() {
-                session.viewport = candidate;
+                if session.viewport != candidate {
+                    session.viewport = candidate;
+                    session.clear_hover();
+                }
                 accepted |= axes;
             }
             if link.contains(Link::PLAYHEAD) {
@@ -173,6 +176,7 @@ impl MultiViewHost {
                 accepted |= Link::COLLAPSE;
                 if *session.collapsed_tracks != *collapse {
                     session.collapsed_tracks.clone_from(collapse);
+                    session.clear_hover();
                     rows_changed = true;
                 }
             }

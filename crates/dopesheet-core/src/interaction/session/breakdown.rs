@@ -27,9 +27,12 @@ impl TimelineSession {
             doc.ensure_track_editable(track)?;
         }
         let lease = doc.begin_breakdown_lease(self.id, tracks, at_tick, tangent_mode)?;
+        self.hovered = None;
+        self.hover_time = None;
         self.gesture = Some(Gesture::Breakdown {
             lease,
             changed: false,
+            factor: 0.5,
         });
         Ok(lease)
     }
@@ -38,12 +41,18 @@ impl TimelineSession {
     /// the committed curves. Values outside the slider's endpoints overshoot the blend.
     pub fn update_breakdown_scrub(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
-        let Some(Gesture::Breakdown { lease, changed }) = &mut self.gesture else {
+        let Some(Gesture::Breakdown {
+            lease,
+            changed,
+            factor: stored_factor,
+        }) = &mut self.gesture
+        else {
             return Err(CoreError::EditRejected("no active breakdown scrub"));
         };
         match doc.update_lease_breakdown(*lease, factor) {
             Ok(next) => {
                 *changed = next;
+                *stored_factor = factor;
                 self.refresh_cage(doc);
                 Ok(next)
             }
@@ -59,7 +68,7 @@ impl TimelineSession {
         doc: &mut TimelineDoc,
     ) -> Result<Option<CommitProposal>> {
         self.check_document(doc)?;
-        let Some(Gesture::Breakdown { lease, changed }) = self.gesture else {
+        let Some(Gesture::Breakdown { lease, changed, .. }) = self.gesture else {
             return Ok(None);
         };
         let proposal = match finish_breakdown(doc, lease, changed) {

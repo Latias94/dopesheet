@@ -219,7 +219,16 @@ proptest! {
         let moving = clip(&mut doc, track, start, end);
         clip(&mut doc, track, end + last_gap, end + last_gap + 10);
         let action = ClipAction::Move(alloc::vec![moving]);
-        let drag = ClipDrag::new(&doc, action, Tick(start), RipplePreviewMode::GhostOverlay, crate::nle::NleEditOptions::default()).unwrap();
+        let drag = ClipDrag::new(
+            &doc,
+            action,
+            Tick(start),
+            moving,
+            range(start, end),
+            RipplePreviewMode::GhostOverlay,
+            crate::nle::NleEditOptions::default(),
+        )
+        .unwrap();
         prop_assert_eq!(drag.feasibility.contiguous_delta_range, (-gap, last_gap));
         prop_assert_eq!(drag.feasibility.max_blocker, Some(ConstraintBlocker::OverlapExceeded(track)));
     }

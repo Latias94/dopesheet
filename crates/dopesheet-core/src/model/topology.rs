@@ -14,12 +14,17 @@ pub struct TopologyNode {
     pub depth: usize,
     pub effective_hidden: bool,
     pub effective_locked: bool,
+    /// True when this track or any ancestor has `TrackFlags::MUTE`.
+    pub inherited_muted: bool,
+    /// True when this track or any ancestor has `TrackFlags::SOLO`.
+    pub solo_eligible: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TopologyIndex {
     nodes: Vec<TopologyNode>,
     by_slot: Vec<Option<usize>>,
+    has_effective_solo: bool,
     source: Option<(InstanceId, u64)>,
 }
 
@@ -34,12 +39,18 @@ impl TopologyIndex {
         self.source == Some((doc.instance_id(), doc.revisions().structure))
     }
 
+    /// True when at least one non-muted track in the document is effectively solo-eligible.
+    pub const fn has_effective_solo(&self) -> bool {
+        self.has_effective_solo
+    }
+
     /// Reuses the preorder and slot buffers, including when the tree grows deeper.
     pub fn rebuild(&mut self, doc: &TimelineDoc) {
         self.nodes.clear();
         self.nodes.reserve(doc.tracks.len());
         self.by_slot.clear();
         self.by_slot.resize(doc.track_slot_count(), None);
+        self.has_effective_solo = false;
         let nodes = &mut self.nodes;
         let mut parent: Option<usize> = None;
         let mut roots = doc.root_tracks().iter();
@@ -65,6 +76,14 @@ impl TopologyIndex {
             let flags = entry.properties().flags;
             let index = nodes.len();
             self.by_slot[track.index() as usize] = Some(index);
+            let inherited_muted = flags.contains(TrackFlags::MUTE)
+                || parent.is_some_and(|i| nodes[i].inherited_muted);
+            let solo_eligible =
+                flags.contains(TrackFlags::SOLO) || parent.is_some_and(|i| nodes[i].solo_eligible);
+            if solo_eligible && !inherited_muted && !matches!(entry.kind(), super::TrackKind::Group)
+            {
+                self.has_effective_solo = true;
+            }
             nodes.push(TopologyNode {
                 track,
                 parent,
@@ -74,6 +93,8 @@ impl TopologyIndex {
                     || parent.is_some_and(|i| nodes[i].effective_hidden),
                 effective_locked: flags.contains(TrackFlags::LOCKED)
                     || parent.is_some_and(|i| nodes[i].effective_locked),
+                inherited_muted,
+                solo_eligible,
             });
             if entry.children().is_empty() {
                 nodes[index].subtree_end = index + 1;

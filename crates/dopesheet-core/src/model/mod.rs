@@ -41,8 +41,8 @@ pub use quat_track::QuatTrack;
 pub use samples::{CurveSamples, PreValues};
 pub use topology::{TopologyIndex, TopologyNode};
 pub use track::{
-    ChannelGroup, TargetBinding, TrackEntry, TrackFlags, TrackKind, TrackProperties, TrackTree,
-    UnitTag,
+    ChannelGroup, ChannelRole, TargetBinding, TrackEntry, TrackFlags, TrackKind, TrackProperties,
+    TrackTree, UnitTag,
 };
 
 fn insertion_index(times: &[Tick], tick: Tick) -> Result<usize> {

@@ -15,6 +15,7 @@ impl TimelineSession {
             live_reflow_markers,
             extremum_lock,
             track_extremum_locks,
+            ghost_keys,
         ) = match &self.gesture {
             Some(Gesture::Curve(drag)) => (
                 &[][..],
@@ -23,6 +24,7 @@ impl TimelineSession {
                 &[][..],
                 drag.extremum_lock,
                 drag.track_extremum_locks.as_slice(),
+                drag.ghost_sources(),
             ),
             #[cfg(feature = "nle")]
             Some(Gesture::Clip { drag, .. }) if drag.mode == RipplePreviewMode::GhostOverlay => (
@@ -31,6 +33,7 @@ impl TimelineSession {
                 &[][..],
                 &[][..],
                 None,
+                &[][..],
                 &[][..],
             ),
             #[cfg(feature = "nle")]
@@ -41,8 +44,9 @@ impl TimelineSession {
                 drag.marker_placements.as_slice(),
                 None,
                 &[][..],
+                &[][..],
             ),
-            _ => (&[][..], &[][..], &[][..], &[][..], None, &[][..]),
+            _ => (&[][..], &[][..], &[][..], &[][..], None, &[][..], &[][..]),
         };
         ViewOverlayInput {
             row_height_overrides: &self.row_height_overrides,
@@ -59,9 +63,16 @@ impl TimelineSession {
             selected_clips: &self.selection.clips,
             selected_markers: &self.selection.markers,
             hovered: self.hovered,
+            cursor: self.cursor,
+            hover_time: self.hover_time,
             playhead: self.playback.playhead(),
+            work_range: self.work_range,
             loop_range: self.playback.loop_mode().range(),
+            loop_selection: self.loop_selection(),
+            loop_enabled: self.loop_enabled(),
             snap_guides: self.guide.as_slice(),
+            value_snap_guide: self.value_guide,
+            ghost_keys,
             selection_rect: self.selection_rect,
             retime_cage: self.cage.get(),
             ripple_ghosts,

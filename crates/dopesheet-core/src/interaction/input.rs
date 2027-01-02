@@ -98,8 +98,67 @@ pub enum CursorHint {
     Grabbing,
     ResizeEw,
     ResizeNs,
+    ResizeNwse,
+    ResizeNesw,
     Crosshair,
     Move,
+    AllScroll,
+    NotAllowed,
+}
+
+/// Real-time direct-manipulation feedback queried from an active [`super::TimelineSession`]
+/// without allocating or mutating snapshot static layers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveDragFeedback {
+    /// Canvas-local pointer anchor in logical pixels for positioning a live HUD capsule.
+    pub anchor_px: [f32; 2],
+    pub kind: DragFeedbackKind,
+}
+
+/// Strongly typed direct-manipulation payload for [`ActiveDragFeedback`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragFeedbackKind {
+    MoveKeys {
+        delta_ticks: i128,
+        delta_value: Option<f64>,
+    },
+    Tangent {
+        side: crate::view::TangentSide,
+        dt: f64,
+        dv: f64,
+    },
+    ScaleTime {
+        pivot: Tick,
+        factor: f64,
+    },
+    ScaleValue {
+        pivot: f64,
+        factor: f64,
+    },
+    SkewTime {
+        delta_ticks: i128,
+    },
+    SkewValue {
+        delta_value: f64,
+    },
+    Breakdown {
+        factor: f64,
+    },
+    MoveMarkers {
+        delta_ticks: i128,
+    },
+    TrimMarker {
+        delta_ticks: i128,
+        duration: Tick,
+    },
+    Clip {
+        delta_ticks: i128,
+        duration: Tick,
+        feasibility: crate::nle::EditFeasibility,
+        clamped_min: bool,
+        clamped_max: bool,
+    },
 }
 
 /// Transition requested of the host's pointer capture for this event.

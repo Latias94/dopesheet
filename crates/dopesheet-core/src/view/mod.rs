@@ -24,22 +24,24 @@ pub use m4::DENSE_SPANS_PER_PX;
 
 pub use rows::{ExpandedRowIndex, FilterWorkspace, RowAxis, ScrollAlignment, TrackFilter};
 pub use snapshot::{
-    CurvePrimitiveRanges, DensitySpan, HoverTarget, HoveredIndices, InteractionSnapshot,
-    LayerRevisions, ProjectionDamage, RowPrimitiveRanges, SegmentEndpointFlags, SegmentEndpoints,
-    SegmentOriginFlags, SnapshotIdentity, SummaryKeyMarker, SummarySelection, TangentSide,
-    TimelineViewSnapshot, TrackNormalizationRange, UpdatedLayers, ViewRevisions, ViewStamp,
-    ViewUpdate, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade, VisibleCurveSegment,
-    VisibleGraphKey, VisibleKeyMarker, VisibleM4Span, VisibleM4Strip, VisibleMarker,
-    VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide, VisibleTangentHandle,
-    VisibleTrackKind, VisibleTrackRow, YAxisInfo, build_view_snapshot, update_view_snapshot,
-    update_view_snapshot_detailed, update_view_snapshot_with_changes,
+    CurvePrimitiveRanges, DensitySpan, HoverTarget, HoverTimeCursor, HoveredIndices,
+    InteractionSnapshot, LayerRevisions, ProjectionDamage, RowPrimitiveRanges,
+    SegmentEndpointFlags, SegmentEndpoints, SegmentOriginFlags, SnapshotIdentity, SummaryKeyMarker,
+    SummarySelection, TangentSide, TimelineViewSnapshot, TrackNormalizationRange, UpdatedLayers,
+    ViewRevisions, ViewStamp, ViewUpdate, VisibleClip, VisibleClipMediaSegment, VisibleCrossfade,
+    VisibleCurveSegment, VisibleGhostKey, VisibleGraphKey, VisibleKeyMarker, VisibleM4Span,
+    VisibleM4Strip, VisibleMarker, VisibleRetimeCage, VisibleRippleGhost, VisibleSnapGuide,
+    VisibleTangentHandle, VisibleTrackKind, VisibleTrackRow, VisibleValueSnapGuide, YAxisInfo,
+    build_view_snapshot, update_view_snapshot, update_view_snapshot_detailed,
+    update_view_snapshot_with_changes,
 };
 
 pub use summary::{RowMetrics, project_track_rows};
 pub use viewport::{
-    DenseCurveOutput, PaneYRanges, RetimeCageBounds, RippleGhostClip, RowHeightPolicy,
-    RowLayoutConfig, SelectionRectPx, SnapGuide, SnapTargetKind, TimeAxis, TrackKindHeights,
-    ViewMode, ViewOverlayInput, Viewport2D, YAxisMode,
+    DenseCurveOutput, GhostKeySource, PaneYRanges, RetimeCageBounds, RippleGhostClip,
+    RowHeightPolicy, RowLayoutConfig, SelectionRectPx, SnapGuide, SnapTargetKind, TimeAxis,
+    TrackKindHeights, ValueSnapGuide, ValueSnapKind, ViewMode, ViewOverlayInput, Viewport2D,
+    YAxisMode,
 };
 pub(crate) use viewport::{PaneRows, TrackVisibility};
 

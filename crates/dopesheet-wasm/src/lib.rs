@@ -49,7 +49,7 @@ mod transport;
 mod viewport;
 
 use buffers::SnapshotBuffers;
-use dopesheet::interaction::{CursorHint, PointerButton};
+use dopesheet::interaction::PointerButton;
 use dopesheet::model::TimelineDoc;
 
 use dopesheet::view::Viewport2D;
@@ -78,7 +78,6 @@ pub struct WasmStudio {
     initialization_error: Option<CoreError>,
     active_button: Option<PointerButton>,
     last_capture: CaptureEffect,
-    cursor: CursorHint,
     modifier_track: Option<TrackId>,
     demo_loop: Option<TickRange>,
 }
@@ -109,7 +108,6 @@ impl WasmStudio {
             initialization_error: None,
             active_button: None,
             last_capture: CaptureEffect::NoChange,
-            cursor: CursorHint::Default,
             modifier_track: None,
             demo_loop: None,
         }
@@ -123,7 +121,7 @@ impl WasmStudio {
         // Safe viewport and profile mutations can interrupt a gesture without
         // returning an InputOutcome. Drain the notification exactly once.
         if let CaptureEffect::Release(_) = self.workspace.take_pending_capture_release() {
-            self.cursor = CursorHint::Default;
+            self.workspace.session_mut().clear_hover();
         }
         self.active_button = self.workspace.captured_button();
         self.last_capture = CaptureEffect::from_transition(before, self.active_button);
