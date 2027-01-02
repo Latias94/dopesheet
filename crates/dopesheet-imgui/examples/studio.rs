@@ -1,4 +1,4 @@
-//! Flagship Dopesheet v0.7.0 Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
+//! Flagship Dopesheet v0.8.0 Studio showcase built on `dopesheet-imgui` + `dear-app` (WGPU).
 //!
 //! Run interactively:
 //! `cargo run -p dopesheet-imgui --example studio`

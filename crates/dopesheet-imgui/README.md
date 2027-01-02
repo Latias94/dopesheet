@@ -2,11 +2,11 @@
 
 Dear ImGui renderer and interactive timeline, dope sheet, and F-Curve studio adapter for [`dopesheet`](https://crates.io/crates/dopesheet), built on [`dear-imgui-rs`](https://crates.io/crates/dear-imgui-rs) (`0.24`) and shared `dopesheet::studio` controllers (MSRV Rust `1.97.1`). See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) for external Undo, host-clock playback, and multi-sequence playbooks.
 
-## Highlights (`0.7.0`)
+## Highlights (`0.8.0`)
 
-- **Zero-Allocation Draw Path**: Streams polylines, dashed extrapolation curves, ghost curves, and on-clip TimeWarp overlays through `DrawListMut::path_clear` / `path_line_to` / `path_stroke` with `0 B` heap allocations on warmed frames, plus `add_rect_filled_multicolor` for `ColorRgba` HDR gradient strips and `DenseCurveOutput::Envelope` M4 columns.
-- **Full Cross-Frontend Studio Parity**: 7-tool NLE & Graph toolbar, `BreadcrumbBar` for `SequenceWorkspace` drill-in (`show_sequence_with_painter_into`), `ViewportRangeBars` (`TimeRangeBar` + `ValueRangeBar`), Outliner with structured filter chips, UTF-8 search highlight, `F2`/double-click inline rename, M/S/L drag-paint, and `Tab` focus ring.
-- **Host-Managed Live Inspector & Menus**: Live `CompoundEditSession` sliders (`ColorRgba` float-precision safe, `Vec2`/`Vec3`/`Vec4`/`Euler`), `DiscreteKind`/`PayloadMeta`, `Quat` `±q` fixup with `CubicHermite` trajectory warning, Marker palette tokens, Clip TimeWarp controls, hit-locked recursive `ContextMenuModel`, `TimelineHistoryPanel`, and inline `CurveField`.
+- **Zero-Allocation Draw Path**: Streams polylines, dashed extrapolation curves, ghost curves, sticky-clipped rows/ghosts, Dual Ruler ticks, `WorkRange` handles, and on-clip TimeWarp overlays through `DrawListMut::path_clear` / `path_line_to` / `path_stroke` with `0 B` heap allocations on warmed frames, plus `add_rect_filled_multicolor` for `ColorRgba` HDR gradient strips and `DenseCurveOutput::Envelope` M4 columns.
+- **Full Cross-Frontend Studio Parity**: 7-tool NLE & Graph toolbar with `Auto-Key`, `Retime Pivot` (`Edge`/`Center`/`Playhead`/`Custom`), and Dual Ruler controls, `BreadcrumbBar` with double-click `SubSequence` drill-in (`show_sequence_with_painter_into`), `ViewportRangeBars`, Outliner with sticky top-row pinning, two-pass non-occluded `F2` inline rename, filter chips, M/S/L drag-paint, and `Tab` focus ring.
+- **Safe Host-Managed Inspector & Menus**: `FrameEditGate`-guarded single-frame external-commit safety, live `CompoundEditSession` sliders with tick invalidation & masked dirty writes, `DiscreteKind`/`PayloadMeta`, `Quat` `±q` fixup, Marker palette tokens, Clip TimeWarp controls, hit-locked recursive `ContextMenuModel` (including empty-area `Paste` & `TimeExtend`), `TimelineHistoryPanel`, and inline `CurveField`.
 - **WGPU Studio Example**: Run `cargo run -p dopesheet-imgui --example studio --release` (interactive window or offscreen `--screenshot <path.png>` capture).
 
 ## Clock Ownership & Output Reuse

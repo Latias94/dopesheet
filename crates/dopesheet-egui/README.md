@@ -2,11 +2,11 @@
 
 Pure-Rust (`#![forbid(unsafe_code)]`) `egui 0.38` renderer and interactive timeline, dope sheet, and F-Curve studio adapter for [`dopesheet`](https://crates.io/crates/dopesheet), built on the shared `#![no_std]` `dopesheet::studio` controllers (MSRV Rust `1.95`). See the [Host Integration Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) for single-stack external Undo, host-clock playback, and multi-sequence playbooks.
 
-## Highlights (`0.7.0`)
+## Highlights (`0.8.0`)
 
-- **Complete Studio UX**: 7-tool NLE & Graph toolbar, clickable `SequenceWorkspace` breadcrumb drill-in, Outliner with structured filter chips, UTF-8 match highlight, `F2`/double-click inline rename, M/S/L drag-paint, curve pinning, and `Tab` region focus traversal.
-- **Rich v0.7 Visuals & Batched Rendering**: All 5 `KeyframeType` glyphs, dashed extrapolated & translucent ghost curves, `ColorRgba` HDR gradient mesh strips, `Discrete` stepped state bands with sticky UTF-8 labels, `QuatTrack` XYZW/angular-velocity curves with `±q` seam badges, `RULER_PINNED` marker ribbons with edge-trim grips, on-clip TimeWarp overlays, SubSequence curtains, media handle rails, and `ViewportBarsController` range bars.
-- **Compound & Multi-Type Inspector**: Host-managed live `CompoundEditSession` sliders (`ColorRgba` HDR-safe, `Vec2`/`Vec3`/`Vec4`/`Euler`) committing in one Undo step, `DiscreteKind`/`PayloadMeta`, `Quat` `±q` fixup with `CubicHermite` trajectory warning, Marker palette tokens, Clip TimeWarp controls, `TimelineHistoryPanel`, and inline `CurveField`.
+- **Complete Studio UX**: 7-tool NLE & Graph toolbar with `Auto-Key`, `Retime Pivot` (`Edge`/`Center`/`Playhead`/`Custom`), and Dual Ruler (`2nd Ruler`) controls, clickable `SequenceWorkspace` breadcrumb drill-in, Outliner with sticky top-row pinning (`pinned_rows`), structured filter chips, UTF-8 match highlight, `F2`/double-click inline rename, M/S/L drag-paint, curve pinning, and `Tab` region focus traversal.
+- **Rich Visuals & Batched Rendering**: Clipped sticky top rows with divider, Dual Ruler strip, interactive `WorkRange` ruler handles & HUD, `TimeExtend` HUD, all 5 `KeyframeType` glyphs, dashed extrapolated & translucent ghost curves, `ColorRgba` HDR gradient mesh strips, `Discrete` stepped state bands with sticky UTF-8 labels, `QuatTrack` XYZW/angular-velocity curves with `±q` seam badges, `RULER_PINNED` marker ribbons, on-clip TimeWarp overlays, SubSequence curtains, and `ViewportBarsController` range bars.
+- **Safe Multi-Type Inspector**: `FrameEditGate`-guarded single-frame external-commit safety, host-managed live `CompoundEditSession` sliders (`ColorRgba` HDR-safe, `Vec2`/`Vec3`/`Vec4`/`Euler`) with masked dirty channel writes, `DiscreteKind`/`PayloadMeta`, `Quat` `±q` fixup, Marker palette tokens, Clip TimeWarp controls, `TimelineHistoryPanel`, and inline `CurveField`.
 
 ## Quick Start
 

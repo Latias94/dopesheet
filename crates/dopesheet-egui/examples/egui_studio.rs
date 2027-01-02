@@ -1,4 +1,4 @@
-//! A host-independent v0.7.0 flagship studio scene.
+//! A host-independent v0.8.0 flagship studio scene.
 //! Run with `cargo run -p dopesheet-egui --example egui_studio`.
 //! An egui backend can call `Studio::ui` from its regular frame loop.
 

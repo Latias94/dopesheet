@@ -14,10 +14,10 @@ Zero-allocation, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` headless nonl
 
 All runtime and authoring profiles build cleanly for `wasm32-unknown-unknown` with MSRV Rust `1.88`.
 
-## Highlights (`0.7.0`)
+## Highlights (`0.8.0`)
 
-- **Curves & keyframes**: Sparse `KeyframeType` side-tables (`KEY_METADATA` bypasses `CurveEnvelopeTree` invalidation), weighted vs. non-weighted `TangentFlags` (`KeyTangent == 40 B`), live `0 B` `CurveSculpt`, exact `plan_euler_filter`, session `GhostCurveBank`, and `Styles`-only `CurveIsolationMode`.
-- **Multi-type tracks & NLE**: `ColorRgba` HDR gradient strips, `DiscreteKind` + Undo-able `PayloadMetaTable` state bands, `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocity`, `±q` badges), `RULER_PINNED` marker ribbons with `MarkerEdge` trimming, and 7-tool linked NLE editing with live `ClipTimeWarp::Curve` validation.
-- **Zero-alloc projection & persistence**: `InteractionSnapshot` static-vs-interactive layering (`0 B` hover/selection/razor), `16 B` `VisibleM4Span` envelopes, `48 B` `VisibleCurveSegment`s, skinless `TimeRangeBar` / `ValueRangeBar`, opaque `TimelineUndoRecord`, and `.dsbin` v2 Tags `5/6/7`.
+- **Curves, authoring & spatial pruning**: Sparse `KeyframeType` side-tables (`KEY_METADATA` bypasses `CurveEnvelopeTree`), weighted/non-weighted `TangentFlags`, live `0 B` `CurveSculpt` and multi-track `TimeExtend`, `AutoKeyMode` + `plan_auto_key`, `plan_insert_keys_at_tick`, `RetimePivotMode::Custom(Tick)`, `plan_set_compound_values_masked`, exact `plan_euler_filter`, session `GhostCurveBank`, `CurveIsolationMode`, and `0 B` `32×16` CSR `GraphSpatialIndex` + `CurveEnvelopeTree` Y-culling.
+- **Sticky layout, dual ruler, multi-type tracks & NLE**: `StickyRowLayout` top-row pinning (`pinned_rows`), Dual Ruler (`secondary_ruler_mode`), ruler-ribbon `WorkRangeEdge`/`WorkRangeBody` live drag, `ColorRgba` HDR gradient strips, `DiscreteKind` + `PayloadMetaTable` state bands, `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocity`, `±q` badges), multi-lane `RULER_PINNED` marker ribbons, and 7-tool linked NLE editing with live `ClipTimeWarp::Curve` validation.
+- **Type-safe lifecycle, zero-alloc projection & persistence**: Compile-time `GestureLifecycle`, `Staging` read/write track separation (`owned ∩ dirty`), `InteractionSnapshot` static-vs-interactive layering (`0 B` hover/selection/razor), `16 B` `VisibleM4Span` envelopes, `48 B` `VisibleCurveSegment`s, skinless `TimeRangeBar`/`ValueRangeBar`, opaque `TimelineUndoRecord`, and `.dsbin` v2 Tags `1..=7`.
 
 See the [Host Integration Best Practices Guide](https://github.com/Latias94/dopesheet/blob/main/docs/HOST_INTEGRATION.md) and [repository README](https://github.com/Latias94/dopesheet) for architecture, integration recipes, and benchmarks.

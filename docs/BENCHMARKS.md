@@ -1,24 +1,20 @@
 # Dopesheet benchmark and verification report
 
-Criterion lists **184 unique benchmarks across 8 suites** in `dopesheet-bench`, paired with **30 Release `0 B` / bounded-memory allocation gates** (`incremental::`) and **5 ignored release soaks**. The v0.7.0 table below records the expanded release allocation gates; the v0.4.0 and v0.1.0 tables preserve historical timings and verification results.
+Criterion lists **184 unique benchmarks across 8 suites** in `dopesheet-bench`, paired with **35 Release `0 B` / bounded-memory allocation gates** (`incremental::`) and **5 ignored release soaks**. The v0.8.0 table below records the expanded release allocation gates; the v0.4.0 and v0.1.0 tables preserve historical timings and verification results.
 
-## v0.7.0 Release `0 B` Allocation Gates (`incremental::`)
+## v0.8.0 Release `0 B` Allocation Gates (`incremental::`)
 
-Measured via `cargo test --release -p dopesheet-bench --lib incremental:: -- --nocapture --test-threads=1` (`allocation-counter`, 30/30 passed):
+Measured via `cargo test --release -p dopesheet-bench --lib incremental:: -- --nocapture --test-threads=1` (`allocation-counter`, 35/35 passed):
 
 | Gate | Workload | Measured Rust Heap |
 |---|---|---:|
-| `v08_color_rgba_strip_and_channel_drag_zero_alloc` | Warmed `ColorRgba` gradient ramp strip + live single-channel drag update | `0 B` |
-| `v08_discrete_bands_and_text_pool_zero_alloc` | Warmed `DiscreteTrack` (`Bool` / `Enum` + `PayloadMetaTable`) state bands + sticky `SnapshotTextPool` labels | `0 B` |
-| `v08_quat_graph_modes_and_discontinuity_zero_alloc` | Warmed `QuatTrack` Graph Editor (`ComponentsXyzw` + `±q` badges & `AngularVelocityDeg`) | `0 B` |
-| `v08_ghost_curve_bank_toggle_zero_alloc` | Warmed `GhostCurveBank` overlay toggle (`Overlay`-only, zero `static_content`/`storage` bumps) | `0 B` |
-| `v08_razor_hover_preview_zero_alloc` | Warmed `Razor` hover preview projection (`interaction`-only damage, zero `static_content`/`storage` bumps) | `0 B` |
-| `v08_curve_isolation_toggle_styles_only_zero_alloc` | Warmed `CurveIsolationMode::Off <-> DimUnpinned` toggle (`Styles`-only, zero curve re-tessellation) | `0 B` |
-| `v08_key_metadata_no_envelope_invalidation_zero_alloc` | Warmed `TrackChangeMask::KEY_METADATA` in-place `KeyframeType` update (zero `CurveEnvelopeTree` invalidation / curve re-tessellation) | `0 B` |
-| `v08_curve_sculpt_local_auto_push_pull_budget` | 100k-key `CurveSculpt` (`LocalAuto` `PushPull`) live lease update & sparse commit | `0 B` live / `5,772 B` commit (`< 64 KiB`) |
-| `v08_slip_and_slide_live_reflow_zero_alloc` | Warmed `Slip` & `Slide` `LiveReflow` preview updates | `0 B` |
-| `v08_sample_motion_path_2d_zero_alloc` | Warmed `sample_motion_path_2d` buffer-reusing 128-sample trajectory evaluation | `0 B` |
-| Existing 20 gates (`local_drag_budget`, `hover_10k_curves_isolated`, `m4_envelope_100k_zero_alloc`, `external_undo_incremental_budget`, `live_drag_overlay_100k_zero_alloc`, etc.) | All existing `0 B` hot paths & `< 64 KiB` sparse commit / external Undo budgets | `0 B` / `5,684–15,323 B` (`< 64 KiB`) |
+| `time_extend_live_update_zero_alloc` | Warmed multi-track (`Curve` + `Quat` + `Discrete`) `TimeExtend` live preview updates | `0 B` |
+| `work_range_drag_zero_alloc` | Warmed `WorkRangeEdge` live resize & `WorkRangeBody` slide (`static_content` untouched) | `0 B` |
+| `sticky_pinned_rows_scroll_and_hit_zero_alloc` | 200-track scene with 5 sticky `pinned_rows`: steady-state `scroll_y` + snapshot + hit-test | `0 B` |
+| `dual_ruler_projection_zero_alloc` | Warmed Dual Ruler (`Frames` + `secondary_ruler_mode: Seconds`) pan/zoom projection | `0 B` |
+| `graph_spatial_index_10k_curves_hover_zero_alloc_and_brute_force_parity` | 10,000-curve Graph Editor `GraphSpatialIndex` hover + 54-point brute-force parity oracle | `0 B` |
+| `wasm_schema_6_hover_and_partial_edit` | WASM Schema 6 (`91` buffers `0..=90`) hover & partial-edit incremental packing | `0 B` |
+| Prior 29 gates (`v08_*`, `local_drag_budget`, `hover_10k_curves_isolated`, `m4_envelope_100k_zero_alloc`, `external_undo_incremental_budget`, `live_drag_overlay_100k_zero_alloc`, etc.) | All existing `0 B` hot paths & `< 64 KiB` sparse commit / external Undo budgets | `0 B` / `5,684–15,323 B` (`< 64 KiB`) |
 
 ## Reproducing Benchmarks & Stress Soaks
 

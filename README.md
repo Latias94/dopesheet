@@ -4,17 +4,16 @@
 
 - **Renderer-agnostic kernel & studio SSOT**: `dopesheet-core` and `dopesheet::studio` both compile under `#![no_std]` + `alloc` with `#![forbid(unsafe_code)]` and zero UI, GPU, threading, async, ambient-clock, math-framework, or copyleft dependencies (enforced in CI).
 - **Zero-allocation hot paths**: pre-warmed scalar/quaternion/group compiled batches, Rayon sharded batches (on a warmed pool), clip/event/motion-path sampling, adaptive rulers, live drag/sculpt/`LiveReflow` previews, and `TimelineViewSnapshot` projection allocate **`0 B`** on the Rust heap.
-- **Verification**: 184 Criterion benchmarks across 8 suites, 30 Release `0 B` / bounded-memory allocation gates, a million-key pipeline, 10,000-step edit and parser soaks, strengthened `.dsbin` round-trip fuzzing, Miri Strict Provenance checks, and concurrent C99 playback.
+- **Verification**: 184 Criterion benchmarks across 8 suites, 35 Release `0 B` / bounded-memory allocation gates, a million-key pipeline, 10,000-step edit and parser soaks, strengthened `.dsbin` round-trip fuzzing, Miri Strict Provenance checks, and concurrent C99 playback.
 
 ---
 
-## What's New in 0.7.0
+## What's New in 0.8.0
 
-- **Advanced curves & keyframes**: Sparse `KeyframeType` markers (`Breakdown`, `Extreme`, `Jitter`, `MovingHold`) with zero-invalidation metadata updates, weighted vs. non-weighted `TangentFlags`, live `0 B` `CurveSculpt` (`PushPull`, `BlendToNeighbor`, `BreakdownSelection`, `BlendToDefault`), exact `plan_euler_filter`, session `GhostCurveBank` overlays, and pane-local curve pinning with `CurveIsolationMode`.
-- **Full 7-tool NLE & multi-host sub-sequences**: Linked `Trim`, `Roll`, `Slip`, `Slide`, `Razor` (with `Shift` multi-track cut and `0 B` hover preview), `RippleDelete`, and `InsertGap`, plus live post-tangent `ClipTimeWarp::Curve` validation and multi-host `SequenceWorkspace` drill-in preserving per-document history, pending approvals, and clocks across all four `CommitPolicy × HistoryPolicy` combinations.
-- **Multi-type tracks, ruler ribbons & outliner**: `ColorRgba` HDR gradient strips, `DiscreteKind` + Undo-able `PayloadMetaTable` state bands, `QuatTrack` Graph Editor (`ComponentsXyzw`, `AngularVelocity`, `±q` badges & fixup), `sample_motion_path_2d`, `TrackFlags::RULER_PINNED` marker ribbons with `MarkerEdge` trimming, `F2` inline rename, UTF-8 filter chips, and `Tab` region focus traversal.
-- **Headless `dopesheet::studio` & WASM Schema 5**: Toolkit-agnostic `#![no_std] + alloc` studio controllers (`ToolbarState`, `BreadcrumbBarModel`, `ViewportBarsController`, `CompoundEditSession`, `ContextMenuModel`, `StudioFocusRing`, `TimelinePalette`) drive `dopesheet-egui`, `dopesheet-imgui`, and `dopesheet-wasm` Schema 5 (`88` typed-array buffers `0..=87` + `serde`-free panel bridge) in lockstep.
-- **Lossless `.dsbin` v2 Tags `5/6/7`**: Required singleton `KEY_TYPES`, `TANGENT_FLAGS`, and `DISCRETE_META` sections read legacy v1/v2/JSON archives losslessly, reject silent metadata loss on older decoders, and enforce strict `encode_doc_v1_compatible` downgrade checks.
+- **Sticky top-row pinning & dual ruler**: Freeze key rows at the top of the DopeSheet and Outliner (`StickyRowLayout`, `pinned_rows`, `pinned_rows_height_px`) across projection, hit-testing, marquee, and scroll navigation at `0 B`, paired with an optional secondary ruler strip (`Viewport2D::secondary_ruler_mode`, `secondary_ruler_ticks`).
+- **Complete keyframe authoring workflow**: Multi-track `InsertKeyAtPlayhead` (`plan_insert_keys_at_tick`), `AutoKeyMode` + `plan_auto_key`, live `0 B` multi-track `TimeExtend` (with strict order-preserving clamping and `CommitPolicy::External` freeze), ruler-ribbon `WorkRangeEdge`/`WorkRangeBody` live dragging, `RetimePivotMode::Custom(Tick)`, and masked compound channel updates (`plan_set_compound_values_masked`).
+- **2D Graph spatial pruning & type-safe host lifecycle**: `CurveEnvelopeTree` Y-culling + `0 B` `32×16` CSR `GraphSpatialIndex` (verified bit-for-bit against brute-force hit-testing across 10k curves), compile-time `GestureLifecycle`, explicit `PendingPreviewOwnership`, `Staging` read/write track separation, and `dopesheet::studio::FrameEditGate` for single-frame external-commit safety.
+- **WASM Schema 6 & cross-frontend hardening**: `dopesheet-wasm` upgrades cleanly to Schema 6 (`91` buffers `0..=90`) with unified Web `ActivePanelDrag`, two-pass ImGui inline rename rendering, and 35 Release `0 B` allocation gates across all 6 crates.
 
 > Building a custom engine, GPU curve renderer, or web studio? Start with the [**Host Integration Best Practices Guide**](docs/HOST_INTEGRATION.md).
 
@@ -25,7 +24,7 @@
 - **Transactional NLE, Loops & Sub-Sequences**: Two-phase connected feasibility (`EditFeasibility`) and deterministic `EditPlan` across `Trim`, `Roll`, `Slip`, `Slide`, `Split`, `Razor`, `Ripple` (`AutoSplit`), `Overwrite`, `Insert`, `InsertGap`, and `RippleDelete`, single-authority crossfades, live TimeWarp validation, half-open `ClipLoopMode` (`Clamp`, `Loop`, `PingPong`), hierarchical `SubSequenceResolver` + multi-host `SequenceWorkspace` drill-in, document-owned `PreviewWorkspace` leases, and branch-safe `HistoryStack` / external `TimelineUndoRecord`.
 - **Compiled & Parallel Runtime Evaluation**: Ownership-first `CompiledCurveBatch` (64 B cache-line `CachedSpan` + L1-tiled blending + animated `LayerCurveRequest` + live `ReadView`), `CompiledQuatBatch`, `CompiledGroupBatch` (shared-axis deduplication), immutable `Compiled*Plan` + per-reader `PlaybackScratch`, and opt-in Rayon `ShardedCurveBatch` / `ShardedQuatBatch` with bitwise parity across shard counts.
 - **Compact Binary & Industry Interchange**: Zero-dependency `#![no_std]` `.dsbin` v2 binary archive (Tags `1..=7`) with v1 compatibility, CRC-32 framing, sparse generation high-water marks, and `DecodeLimits` peak-memory/work budgets; zero-new-dependency glTF 2.0 `CUBICSPLINE` round-trip (`dopesheet::gltf`); OpenTimelineIO JSON including `LinearTimeWarp.1`, `FreezeFrame.1`, and nested `Stack.1` bundles (`dopesheet::otio`).
-- **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) backed by `dopesheet::studio`, strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`), and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm` Schema 5) powering a zero-bundler 3-column 100k-key HTML5 Canvas2D Studio (`examples/web-playground/`).
+- **Multi-View Studio UI & Cross-Language ABIs**: Flagship adapters for Dear ImGui (`dopesheet-imgui`) and pure-Rust `egui` (`dopesheet-egui`) backed by `dopesheet::studio`, strict C99 ABI (`dopesheet-ffi`, `include/dopesheet.h`), and JS-owned typed-array WebAssembly bindings (`dopesheet-wasm` Schema 6) powering a zero-bundler 3-column 100k-key HTML5 Canvas2D Studio (`examples/web-playground/`).
 
 ---
 
@@ -38,8 +37,8 @@
 | [`dopesheet-imgui`](crates/dopesheet-imgui) | Dear ImGui Pro widget suite (`dear-imgui-rs 0.24`) & WGPU studio | `dear-imgui-rs` | No | — | `1.97.1` |
 | [`dopesheet-egui`](crates/dopesheet-egui) | Pure-Rust `egui 0.38` Pro Studio (`#![forbid(unsafe_code)]`) | `egui` | No | Yes | `1.95` |
 | [`dopesheet-ffi`](crates/dopesheet-ffi) | C99 ABI (`cdylib`/`staticlib`/`rlib`, `include/dopesheet.h`, TLS errors) | `eval`, `binary` | No | — | `1.88` |
-| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned Schema 5 WASM bridge (88 buffers `0..=87`, partial `dirty_ranges`, serde-free panel bridge) | `nle` *(default)*, `binary` *(default)*, `demo` *(default)* | No | Yes | `1.88` |
-| [`dopesheet-bench`](crates/dopesheet-bench) | 8-suite Criterion harness (184 cases), 30 Release `0 B` / bounded-memory gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
+| [`dopesheet-wasm`](crates/dopesheet-wasm) | JS-owned Schema 6 WASM bridge (91 buffers `0..=90`, partial `dirty_ranges`, serde-free panel bridge) | `nle` *(default)*, `binary` *(default)*, `demo` *(default)* | No | Yes | `1.88` |
+| [`dopesheet-bench`](crates/dopesheet-bench) | 8-suite Criterion harness (184 cases), 35 Release `0 B` / bounded-memory gates & soak suite *(unpublished)* | `criterion`, `allocation-counter` | No | — | `1.88` |
 
 Standalone companions (excluded from the main workspace): [`examples/web-playground/`](examples/web-playground/README.md) (100k-key zero-bundler 3-column Canvas2D Studio) and [`fuzz/`](fuzz/README.md) (5 `cargo-fuzz` libFuzzer targets).
 
@@ -83,7 +82,7 @@ flowchart TB
         ImGui["dopesheet-imgui (dear-imgui-rs 0.24 WGPU Studio, show_into, PlaybackDrive)"]
         Egui["dopesheet-egui (egui 0.38 Pure-Rust Studio, Batched Mesh, show_into)"]
         FFI["dopesheet-ffi (C99 ABI v1, include/dopesheet.h)"]
-        WASM["dopesheet-wasm Schema 5 + examples/web-playground (88 Buffers 0..=87, Partial Patches)"]
+        WASM["dopesheet-wasm Schema 6 + examples/web-playground (91 Buffers 0..=90, Partial Patches)"]
     end
 
     Facade --> Core
@@ -101,7 +100,7 @@ flowchart TB
 
 ```toml
 [dependencies]
-dopesheet-core = { version = "0.7", default-features = false, features = ["eval", "binary"] }
+dopesheet-core = { version = "0.8", default-features = false, features = ["eval", "binary"] }
 ```
 
 ```rust
@@ -148,7 +147,7 @@ assert!((out[0] - 5.0).abs() < 1e-12);
 ```toml
 [dependencies]
 # Omit "nle" for a leaner curve/dopesheet-only build while keeping .dsbin v2 lossless:
-dopesheet = { version = "0.7", default-features = false, features = ["edit", "binary", "std"] }
+dopesheet = { version = "0.8", default-features = false, features = ["edit", "binary", "std"] }
 ```
 
 ```rust
@@ -226,7 +225,7 @@ gcc -std=c99 -pedantic-errors -Wall -Wextra -Werror \
 
 ## Performance & Verification
 
-The release allocation suite enforces **30 Release `0 B` / bounded-memory gates** across **184 Criterion benchmarks** (covering 10k-curve hover, `Razor` hover preview, `GhostCurveBank` toggles, `CurveIsolationMode::Off <-> DimUnpinned`, `KEY_METADATA` in-place updates without envelope invalidation, `ColorRgba` strips + live channel drags, `DiscreteTrack` state bands + text pool, `QuatTrack` Graph Editor modes + `±q` badges, `CurveSculpt` `LocalAuto` `PushPull`, `Slip`/`Slide` `LiveReflow`, `sample_motion_path_2d`, 100k-key M4 `Envelope`, 100k-key Local Live, and two-pane external Undo/Redo). [Benchmark report](docs/BENCHMARKS.md)
+The release allocation suite enforces **35 Release `0 B` / bounded-memory gates** across **184 Criterion benchmarks** (covering 10k-curve `GraphSpatialIndex` hover & brute-force parity, sticky `pinned_rows` scroll/hit, Dual Ruler projection, `WorkRange` drag, multi-track `TimeExtend` live updates, `Razor` hover preview, `GhostCurveBank` toggles, `CurveIsolationMode::Off <-> DimUnpinned`, `KEY_METADATA` in-place updates, `ColorRgba` strips + live channel drags, `DiscreteTrack` bands, `QuatTrack` Graph modes, `CurveSculpt` `LocalAuto` `PushPull`, `Slip`/`Slide` `LiveReflow`, `sample_motion_path_2d`, 100k-key M4 `Envelope`, 100k-key Local Live, and two-pane external Undo/Redo). [Benchmark report](docs/BENCHMARKS.md)
 
 ### Historical v0.1.0 release medians
 
@@ -271,7 +270,7 @@ The following measurements and hardening results were recorded for v0.1.0 on a d
   - [`ADR-0005`](docs/adr/0005-curve-processing-and-authoring-ops.md): Curve Processing and Authoring Ops
   - [`ADR-0006`](docs/adr/0006-composition-modifiers-loops-hermite-and-instance-identity.md): Composition, Modifiers, Loops, Hermite Rotations, and Instance Identity
   - [`ADR-0007`](docs/adr/0007-dsbin-compact-binary-format.md): `.dsbin` Compact Binary Archive Format (v1 & v2 Tags `1..=7`)
-  - [`ADR-0008`](docs/adr/0008-c99-ffi-and-wasm-abi-boundaries.md): C99 FFI and WASM Schema 5 ABI Boundaries
+  - [`ADR-0008`](docs/adr/0008-c99-ffi-and-wasm-abi-boundaries.md): C99 FFI and WASM Schema 6 ABI Boundaries
   - [`ADR-0009`](docs/adr/0009-headless-studio-controllers-and-cross-frontend-parity.md): Headless `dopesheet::studio` Controllers and Cross-Frontend Parity
 
 ## License
