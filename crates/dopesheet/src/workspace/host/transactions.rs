@@ -156,8 +156,14 @@ impl PendingTransaction {
         }
         if let Some(id) = self.origin {
             host.require_capabilities(id, self.required)?;
+            let owns_compound_lease = |lease| {
+                host.compound_edit
+                    .as_ref()
+                    .is_some_and(|(owner, session)| *owner == id && session.lease() == Some(lease))
+            };
             if let Some(stamp) = self.preview_stamp()
                 && host.panes[&id].session.read_view() != ReadView::Preview(stamp.lease)
+                && !owns_compound_lease(stamp.lease)
             {
                 return Err(CoreError::EditRejected("stale preview"));
             }
@@ -333,6 +339,18 @@ impl MultiViewHost {
         let Some(tx) = self.pending.take() else {
             return Ok(GestureCancellation::default());
         };
+        if let Some((owner, session)) = self.compound_edit.take() {
+            let matches_origin = tx.origin == Some(owner);
+            let matches_lease = tx
+                .preview_stamp()
+                .is_some_and(|stamp| session.lease() == Some(stamp.lease));
+            if matches_origin || matches_lease {
+                let _ = session.cancel(&mut self.doc);
+                self.observe_preview();
+            } else {
+                self.compound_edit = Some((owner, session));
+            }
+        }
         if let Some(id) = tx.origin
             && let Some(pane) = self.panes.get_mut(&id)
             && self.doc.instance_id() == tx.base.document.instance_id
@@ -392,6 +410,7 @@ impl MultiViewHost {
             payload,
             ..
         } = self.pending.take().expect("staged transaction");
+        let is_prepared = matches!(payload, Payload::Prepared(_));
         let edit = match (prepared, payload) {
             (Some(outcome), _) => {
                 if let Some(edit) = outcome.into_inner() {
@@ -408,8 +427,12 @@ impl MultiViewHost {
         if let Some((_, Some((lease, _)))) = frozen_gesture {
             let _ = self.doc.cancel_lease(lease);
         }
+        if !is_prepared && let Some((_, session)) = self.compound_edit.take() {
+            let _ = session.cancel(&mut self.doc);
+        }
         let applied = self.doc.publish_prepared(edit)?;
         if let Some(edit) = applied.into_inner() {
+            self.compound_edit = None;
             self.publish_applied(origin, edit, kind, &label, coalesce)
                 .map(Some)
         } else {
@@ -423,6 +446,9 @@ impl MultiViewHost {
         frozen_gesture: Option<(u64, Option<(crate::LeaseId, u64)>)>,
         preview_lease: Option<crate::LeaseId>,
     ) -> Result<()> {
+        if let Some((_, session)) = self.compound_edit.take() {
+            let _ = session.cancel(&mut self.doc);
+        }
         if let Some(id) = origin
             && let Some(pane) = self.panes.get_mut(&id)
             && pane.session.is_awaiting_commit()

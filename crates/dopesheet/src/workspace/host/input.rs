@@ -948,6 +948,13 @@ impl MultiViewHost {
 
     pub fn cancel_gesture(&mut self, id: SessionId) -> Result<GestureCancellation> {
         self.reconcile_external_doc_edit()?;
+        if self
+            .compound_edit
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            let _ = self.cancel_compound_edit();
+        }
         let cancelled = self
             .panes
             .get_mut(&id)

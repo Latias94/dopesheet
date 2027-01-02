@@ -358,6 +358,10 @@ pub struct DiscreteTrackInspectorSnapshot {
 pub struct QuatTrackInspectorSnapshot {
     pub track_id: TrackId,
     pub discontinuity_count: usize,
+    /// `true` when at least one opposite-hemisphere adjacent pair lies on a
+    /// [`crate::curve::QuatInterp::CubicHermite`] segment, where hemisphere alignment
+    /// may alter the interpolated trajectory (still undoable as a single fixup).
+    pub has_cubic_hermite_opposite_hemisphere: bool,
 }
 
 /// Aggregated inspector snapshot for one or more selected clips.
@@ -949,7 +953,8 @@ impl InspectorModel {
     }
 
     /// Inspects a [`TrackKind::Quat`] track and counts adjacent opposite-hemisphere seams
-    /// (`dot(q[i-1], q[i]) < 0`).
+    /// (`dot(q[i-1], q[i]) < 0`), noting whether any seam lies on a
+    /// [`crate::curve::QuatInterp::CubicHermite`] segment.
     pub fn inspect_quat_track(
         doc: &TimelineDoc,
         track_id: TrackId,
@@ -959,13 +964,21 @@ impl InspectorModel {
             return None;
         };
         let qs = quat.quats();
-        let discontinuity_count = qs
-            .windows(2)
-            .filter(|pair| quat_dot(pair[0], pair[1]) < 0.0)
-            .count();
+        let interps = quat.interps();
+        let mut discontinuity_count = 0usize;
+        let mut has_cubic_hermite_opposite_hemisphere = false;
+        for i in 0..qs.len().saturating_sub(1) {
+            if quat_dot(qs[i], qs[i + 1]) < 0.0 {
+                discontinuity_count += 1;
+                if interps[i] == crate::curve::QuatInterp::CubicHermite {
+                    has_cubic_hermite_opposite_hemisphere = true;
+                }
+            }
+        }
         Some(QuatTrackInspectorSnapshot {
             track_id,
             discontinuity_count,
+            has_cubic_hermite_opposite_hemisphere,
         })
     }
 

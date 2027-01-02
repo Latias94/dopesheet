@@ -579,7 +579,7 @@ impl SequenceWorkspace {
     }
 
     fn ensure_host_idle(host: &MultiViewHost, action: &'static str) -> Result<()> {
-        if host.pending_transaction().is_some() {
+        if host.pending_transaction().is_some() || host.active_compound_edit().is_some() {
             return Err(CoreError::EditRejected(action));
         }
         for id in host.pane_ids() {
@@ -594,10 +594,11 @@ impl SequenceWorkspace {
     }
 
     fn host_has_any_gesture(host: &MultiViewHost) -> bool {
-        host.pane_ids().any(|id| {
-            host.pane(id)
-                .is_some_and(|pane| pane.session().active_gesture().is_some())
-        })
+        host.active_compound_edit().is_some()
+            || host.pane_ids().any(|id| {
+                host.pane(id)
+                    .is_some_and(|pane| pane.session().active_gesture().is_some())
+            })
     }
 
     /// Drills into the sub-sequence bound to `(track, clip)` on the currently active document.

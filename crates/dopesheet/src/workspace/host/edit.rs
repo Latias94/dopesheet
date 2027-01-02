@@ -17,6 +17,7 @@ impl MultiViewHost {
             return Ok(());
         }
         self.expected_head = self.doc.stamp();
+        self.compound_edit = None;
         self.observe_preview();
         let mut restored = Vec::new();
         for (&id, pane) in &mut self.panes {
@@ -123,6 +124,138 @@ impl MultiViewHost {
             None,
         )?;
         self.route_pending()
+    }
+
+    /// Returns the currently active host-managed compound inspector live-edit session, if any.
+    pub fn active_compound_edit(&self) -> Option<(SessionId, &crate::studio::CompoundEditSession)> {
+        self.compound_edit
+            .as_ref()
+            .map(|(owner, session)| (*owner, session))
+    }
+
+    /// Starts a pane-owned [`crate::studio::CompoundEditSession`] registered with this host so
+    /// live preview updates are visible across all panes and survive snapshot rebuilds.
+    pub fn begin_compound_edit(
+        &mut self,
+        id: SessionId,
+        snapshot: &crate::studio::CompoundInspectorSnapshot,
+    ) -> Result<()> {
+        self.ensure_available()?;
+        self.sync_pane(id)?;
+        self.require_capabilities(id, EditCapabilities::KEY_EDIT)?;
+        if self.compound_edit.is_some() {
+            let _ = self.cancel_compound_edit();
+        }
+        let session = crate::studio::CompoundEditSession::begin(&mut self.doc, id, snapshot)?;
+        self.compound_edit = Some((id, session));
+        self.observe_preview();
+        Ok(())
+    }
+
+    /// Applies live preview values to the active host-managed compound edit session owned by `id`.
+    pub fn update_compound_edit(
+        &mut self,
+        id: SessionId,
+        values: &[f64],
+        dirty_mask: u8,
+    ) -> Result<bool> {
+        self.reconcile_external_doc_edit()?;
+        self.require_capabilities(id, EditCapabilities::KEY_EDIT)?;
+        let Some((owner, _)) = self.compound_edit.as_ref() else {
+            return Err(CoreError::EditRejected("no active compound edit"));
+        };
+        if *owner != id {
+            return Err(CoreError::EditRejected(
+                "compound edit owned by another pane",
+            ));
+        }
+        let (_, session) = self
+            .compound_edit
+            .as_mut()
+            .expect("validated active compound edit");
+        let changed = session.update(&mut self.doc, values, dirty_mask)?;
+        self.observe_preview();
+        Ok(changed)
+    }
+
+    /// Commits (or freezes under [`crate::CommitPolicy::External`]) the active host-managed
+    /// compound edit session owned by `id`, preserving exact [`crate::PreviewStamp`] validation
+    /// and emitting a single Undo step.
+    pub fn commit_compound_edit(
+        &mut self,
+        id: SessionId,
+        label: &str,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.reconcile_external_doc_edit()?;
+        self.require_capabilities(id, EditCapabilities::KEY_EDIT)?;
+        let Some((owner, _)) = self.compound_edit.as_ref() else {
+            return Err(CoreError::EditRejected("no active compound edit"));
+        };
+        if *owner != id {
+            return Err(CoreError::EditRejected(
+                "compound edit owned by another pane",
+            ));
+        }
+        let plan_result = {
+            let (_, session) = self
+                .compound_edit
+                .as_mut()
+                .expect("validated active compound edit");
+            session.prepare_commit(&self.doc)
+        };
+        let plan = match plan_result {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                let _ = self.cancel_compound_edit();
+                return Ok(None);
+            }
+            Err(err) => {
+                let _ = self.cancel_compound_edit();
+                return Err(err);
+            }
+        };
+        let stage_res = match plan {
+            crate::studio::CompoundCommitPlan::Prepared(prepared) => self.stage(
+                Some(id),
+                Payload::Prepared(alloc::boxed::Box::new(prepared)),
+                CommitKind::Edited,
+                label,
+                EditCapabilities::KEY_EDIT,
+                None,
+            ),
+            crate::studio::CompoundCommitPlan::Delta(delta) => self.stage(
+                Some(id),
+                Payload::Delta(delta),
+                CommitKind::Edited,
+                label,
+                EditCapabilities::KEY_EDIT,
+                None,
+            ),
+        };
+        if let Err(err) = stage_res {
+            let _ = self.cancel_compound_edit();
+            return Err(err);
+        }
+        self.route_pending()
+    }
+
+    /// Cancels the active host-managed compound edit session and any frozen pending transaction
+    /// bound to it, restoring Begin preview state.
+    pub fn cancel_compound_edit(&mut self) -> Result<bool> {
+        let Some((owner, session)) = self.compound_edit.take() else {
+            return Ok(false);
+        };
+        let lease = session.lease();
+        let was_frozen = session.is_frozen();
+        let cancelled = session.cancel(&mut self.doc)?;
+        if self.pending.as_ref().is_some_and(|tx| {
+            tx.origin() == Some(owner)
+                && ((lease.is_some() && tx.preview_stamp().map(|s| s.lease) == lease) || was_frozen)
+        }) {
+            self.pending = None;
+        }
+        self.observe_preview();
+        Ok(cancelled || lease.is_none())
     }
 
     /// Submit a pre-validated [`crate::PreparedEdit`] (preserving any live `PreviewStamp`
@@ -362,6 +495,16 @@ impl MultiViewHost {
         position: usize,
     ) -> Result<Option<ApplyReceipt>> {
         self.jump_from(None, stamp, position)
+    }
+
+    /// Jumps history on behalf of pane `id`, enforcing `EditCapabilities::HISTORY`.
+    pub fn jump_history_stamped_from(
+        &mut self,
+        id: SessionId,
+        stamp: HistoryJumpStamp,
+        position: usize,
+    ) -> Result<Option<ApplyReceipt>> {
+        self.jump_from(Some(id), stamp, position)
     }
     pub(in crate::workspace) fn jump_from(
         &mut self,

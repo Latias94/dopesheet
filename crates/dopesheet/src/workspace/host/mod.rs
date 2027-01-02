@@ -67,6 +67,7 @@ pub struct MultiViewHost {
     pending_undos: VecDeque<crate::TimelineUndoRecord>,
     clocks: BTreeMap<crate::ClockGroupId, clocks::GroupClock>,
     expected_preview: Option<(LeaseId, u64)>,
+    compound_edit: Option<(SessionId, crate::studio::CompoundEditSession)>,
     clipboard: Option<KeyClipboard>,
     last_commit: Option<CommitSummary>,
     panes: BTreeMap<SessionId, TimelinePaneView>,
@@ -111,6 +112,7 @@ impl MultiViewHost {
             history,
             last_commit: None,
             expected_preview: None,
+            compound_edit: None,
             clipboard: None,
             panes: BTreeMap::new(),
             pane_id_scratch: Vec::new(),
@@ -131,6 +133,7 @@ impl MultiViewHost {
         self.reset_clocks();
         self.doc = doc;
         self.expected_preview = None;
+        self.compound_edit = None;
         self.last_commit = None;
         self.publications.clear();
         self.reset_history();
@@ -255,6 +258,13 @@ impl MultiViewHost {
         if !self.contains_pane(id) {
             return Ok(false);
         }
+        if self
+            .compound_edit
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            let _ = self.cancel_compound_edit();
+        }
         self.cancel_gesture(id)?;
 
         self.set_clock_binding(id, crate::ClockBinding::Independent)?;
@@ -278,7 +288,10 @@ impl MultiViewHost {
             return Ok(());
         }
         if preview_changed || self.instance_replaced() {
+            self.compound_edit = None;
             prepare(&mut self.doc)?;
+        } else if disconnected {
+            self.compound_edit = None;
         }
         if self.instance_replaced() {
             Self::replace_sessions(&mut self.panes, &mut self.doc)?;

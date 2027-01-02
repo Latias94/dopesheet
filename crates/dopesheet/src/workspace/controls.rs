@@ -192,6 +192,39 @@ macro_rules! pane_controls {
                 let (host, id) = self.parts_mut();
                 host.cancel_curve_sculpt(id)
             }
+            pub fn active_compound_edit(
+                &self,
+            ) -> Option<(SessionId, &crate::studio::CompoundEditSession)> {
+                let (host, _) = self.parts();
+                host.active_compound_edit()
+            }
+            pub fn begin_compound_edit(
+                &mut self,
+                snapshot: &crate::studio::CompoundInspectorSnapshot,
+            ) -> Result<()> {
+                let (host, id) = self.parts_mut();
+                host.begin_compound_edit(id, snapshot)
+            }
+            pub fn update_compound_edit(&mut self, values: &[f64], dirty_mask: u8) -> Result<bool> {
+                let (host, id) = self.parts_mut();
+                host.update_compound_edit(id, values, dirty_mask)
+            }
+            pub fn commit_compound_edit(&mut self, label: &str) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.commit_compound_edit(id, label)
+            }
+            pub fn cancel_compound_edit(&mut self) -> Result<bool> {
+                let (host, _) = self.parts_mut();
+                host.cancel_compound_edit()
+            }
+            pub fn jump_history_stamped_from(
+                &mut self,
+                stamp: crate::HistoryJumpStamp,
+                position: usize,
+            ) -> Result<Option<ApplyReceipt>> {
+                let (host, id) = self.parts_mut();
+                host.jump_history_stamped_from(id, stamp, position)
+            }
             pub fn capture_ghost_curves(&mut self, tracks: &[TrackId]) -> Result<usize> {
                 let (host, id) = self.parts_mut();
                 host.capture_ghost_curves(id, tracks)
