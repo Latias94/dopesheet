@@ -1002,6 +1002,15 @@ fn drag_feedback_capsule_formats_all_variants_with_zero_allocations() {
             start: Tick(0),
             end: Tick(FLICKS_PER_SECOND * 4),
         },
+        DragFeedbackKind::WorkRange {
+            start: Tick(FLICKS_PER_SECOND),
+            end: Tick(FLICKS_PER_SECOND * 3),
+        },
+        DragFeedbackKind::TimeExtend {
+            pivot: Tick(FLICKS_PER_SECOND * 2),
+            side: crate::interaction::TimeExtendSide::Right,
+            delta: Tick(FLICKS_PER_SECOND / 2),
+        },
     ];
 
     let alloc = allocation_counter::measure(|| {
@@ -2847,4 +2856,229 @@ fn s4_p2_2_multitrack_breakdown_skips_locked_tracks_and_v08_pin_and_time_extend(
         !OutlinerController::apply_action(&mut host, pane, OutlinerAction::ClearPinnedRows)
             .unwrap()
     );
+}
+
+#[test]
+fn w5b_drag_feedback_work_range_and_time_extend_frames_and_musical_zero_alloc() {
+    use crate::interaction::TimeExtendSide;
+
+    let doc = TimelineDoc::new(DocId(607));
+    let frames_vp = Viewport2D {
+        ruler_mode: RulerMode::Frames,
+        ..Viewport2D::default()
+    };
+    let musical_vp = Viewport2D {
+        ruler_mode: RulerMode::Musical,
+        ..Viewport2D::default()
+    };
+
+    let alloc = allocation_counter::measure(|| {
+        // 1. WorkRange in Frames mode (default 60 fps): 1s..3s => 60 – 180.
+        let wr_frames = format_drag_feedback(
+            &doc,
+            &frames_vp,
+            ActiveDragFeedback {
+                anchor_px: [50.0, 20.0],
+                kind: DragFeedbackKind::WorkRange {
+                    start: Tick(FLICKS_PER_SECOND),
+                    end: Tick(FLICKS_PER_SECOND * 3),
+                },
+            },
+        );
+        assert_eq!(wr_frames.title.as_str(), "Work Range");
+        assert_eq!(wr_frames.detail.as_str(), "60 – 180");
+        assert_eq!(wr_frames.tone, FeedbackTone::Accent);
+
+        // 2. WorkRange in Musical mode uses absolute ruler formatting for start & end.
+        let wr_mus = format_drag_feedback(
+            &doc,
+            &musical_vp,
+            ActiveDragFeedback {
+                anchor_px: [50.0, 20.0],
+                kind: DragFeedbackKind::WorkRange {
+                    start: Tick::ZERO,
+                    end: Tick(FLICKS_PER_SECOND * 2),
+                },
+            },
+        );
+        assert_eq!(wr_mus.title.as_str(), "Work Range");
+        assert!(wr_mus.detail.as_str().contains(" – "));
+        assert_eq!(wr_mus.tone, FeedbackTone::Accent);
+
+        // 3. TimeExtend in Frames mode (default 60 fps: Right +30f, Left -30f).
+        let te_right = format_drag_feedback(
+            &doc,
+            &frames_vp,
+            ActiveDragFeedback {
+                anchor_px: [100.0, 40.0],
+                kind: DragFeedbackKind::TimeExtend {
+                    pivot: Tick(FLICKS_PER_SECOND),
+                    side: TimeExtendSide::Right,
+                    delta: Tick(FLICKS_PER_SECOND / 2),
+                },
+            },
+        );
+        assert_eq!(te_right.title.as_str(), "Time Extend Right");
+        assert_eq!(te_right.detail.as_str(), "Δt +30  @ 60");
+        assert_eq!(te_right.tone, FeedbackTone::Accent);
+
+        let te_left = format_drag_feedback(
+            &doc,
+            &frames_vp,
+            ActiveDragFeedback {
+                anchor_px: [100.0, 40.0],
+                kind: DragFeedbackKind::TimeExtend {
+                    pivot: Tick(FLICKS_PER_SECOND * 2),
+                    side: TimeExtendSide::Left,
+                    delta: Tick(-FLICKS_PER_SECOND / 2),
+                },
+            },
+        );
+        assert_eq!(te_left.title.as_str(), "Time Extend Left");
+        assert_eq!(te_left.detail.as_str(), "Δt -30  @ 120");
+        assert_eq!(te_left.tone, FeedbackTone::Accent);
+
+        // 4. TimeExtend in Musical mode (120 BPM): Tick(0) delta formats as "0b" (never "+1.2.00"
+        //    or 1-based bar:beat), +1s formats as "+2b", -0.5s formats as "-1b", while pivot uses
+        //    absolute musical ruler formatting.
+        let te_mus_zero = format_drag_feedback(
+            &doc,
+            &musical_vp,
+            ActiveDragFeedback {
+                anchor_px: [100.0, 40.0],
+                kind: DragFeedbackKind::TimeExtend {
+                    pivot: Tick::ZERO,
+                    side: TimeExtendSide::Right,
+                    delta: Tick::ZERO,
+                },
+            },
+        );
+        assert_eq!(te_mus_zero.title.as_str(), "Time Extend Right");
+        assert!(te_mus_zero.detail.as_str().starts_with("Δt 0b  @ "));
+        assert!(!te_mus_zero.detail.as_str().starts_with("Δt +1."));
+
+        let te_mus_pos = format_drag_feedback(
+            &doc,
+            &musical_vp,
+            ActiveDragFeedback {
+                anchor_px: [100.0, 40.0],
+                kind: DragFeedbackKind::TimeExtend {
+                    pivot: Tick(FLICKS_PER_SECOND),
+                    side: TimeExtendSide::Right,
+                    delta: Tick(FLICKS_PER_SECOND),
+                },
+            },
+        );
+        assert!(te_mus_pos.detail.as_str().starts_with("Δt +2b  @ "));
+
+        let te_mus_neg = format_drag_feedback(
+            &doc,
+            &musical_vp,
+            ActiveDragFeedback {
+                anchor_px: [100.0, 40.0],
+                kind: DragFeedbackKind::TimeExtend {
+                    pivot: Tick(FLICKS_PER_SECOND),
+                    side: TimeExtendSide::Left,
+                    delta: Tick(-FLICKS_PER_SECOND / 2),
+                },
+            },
+        );
+        assert!(te_mus_neg.detail.as_str().starts_with("Δt -1b  @ "));
+    });
+    assert_eq!(alloc.bytes_total, 0);
+}
+
+#[test]
+fn w5b_frame_edit_gate_sync_host_and_workspace_latch_new_pending_vs_started_blocked() {
+    use crate::transaction::EditOp;
+    use crate::{CommitPolicy, DopesheetWorkspace, EditDelta, MultiViewHost};
+
+    let mut host = MultiViewHost::new(DocId(608));
+    host.set_commit_policy(CommitPolicy::External);
+
+    let add_group = |doc: &TimelineDoc| {
+        EditDelta::new(
+            doc,
+            vec![EditOp::AddTrack {
+                parent: None,
+                kind: TrackKind::Group,
+            }],
+        )
+    };
+
+    // 1. Started available -> direct edit stages pending -> sync_host latches submitted = true.
+    //    Even if host synchronously accepts or rejects within the same UI frame, gate stays closed!
+    let mut gate = FrameEditGate::from_host(&host);
+    assert!(gate.can_submit());
+    assert!(!gate.is_submitted());
+
+    let d1 = add_group(host.doc());
+    host.apply_edit(&d1, "External edit 1").unwrap();
+    gate.sync_host(&host);
+    assert!(!gate.can_submit());
+    assert!(gate.is_submitted());
+
+    // Host synchronously accepts within the same frame -> sync_host must STILL keep gate latched!
+    host.accept_pending().unwrap().unwrap();
+    assert!(host.pending_transaction().is_none());
+    gate.sync_host(&host);
+    assert!(!gate.can_submit());
+    assert!(gate.is_submitted());
+
+    // 2. Started blocked (pending already present at frame start): sync_host while still pending
+    //    does NOT falsely latch submitted = true. Once resolved in this frame, gate opens for one
+    //    new submission, and THAT new submission latches on sync_host!
+    let d2 = add_group(host.doc());
+    host.apply_edit(&d2, "Carry-over pending").unwrap();
+    let mut blocked_gate = FrameEditGate::from_host(&host);
+    assert!(!blocked_gate.can_submit());
+    assert!(!blocked_gate.is_submitted());
+    blocked_gate.sync_host(&host);
+    assert!(!blocked_gate.can_submit());
+    assert!(!blocked_gate.is_submitted());
+
+    // Resolving carry-over pending opens the gate (not latched yet).
+    host.reject_pending().unwrap();
+    blocked_gate.sync_host(&host);
+    assert!(blocked_gate.can_submit());
+    assert!(!blocked_gate.is_submitted());
+
+    // Now staging a NEW pending transaction latches submitted = true even after sync reject!
+    let d3 = add_group(host.doc());
+    host.apply_edit(&d3, "New pending in frame").unwrap();
+    blocked_gate.sync_host(&host);
+    assert!(!blocked_gate.can_submit());
+    assert!(blocked_gate.is_submitted());
+    host.reject_pending().unwrap();
+    blocked_gate.sync_host(&host);
+    assert!(!blocked_gate.can_submit());
+    assert!(blocked_gate.is_submitted());
+
+    // 3. CommitPolicy::Immediate still permits multiple direct edits + sync_host in one frame.
+    host.set_commit_policy(CommitPolicy::Immediate);
+    let mut imm_gate = FrameEditGate::from_host(&host);
+    let d4 = add_group(host.doc());
+    host.apply_edit(&d4, "Immediate 1").unwrap();
+    imm_gate.sync_host(&host);
+    assert!(imm_gate.can_submit());
+    assert!(!imm_gate.is_submitted());
+    let d5 = add_group(host.doc());
+    host.apply_edit(&d5, "Immediate 2").unwrap();
+    imm_gate.sync_host(&host);
+    assert!(imm_gate.can_submit());
+    assert!(!imm_gate.is_submitted());
+
+    // 4. DopesheetWorkspace sync_workspace behaves identically.
+    let mut ws = DopesheetWorkspace::new(DocId(609), Viewport2D::default());
+    ws.set_commit_policy(CommitPolicy::External);
+    let mut ws_gate = FrameEditGate::from_workspace(&ws);
+    let wd = add_group(ws.doc());
+    ws.apply_edit(&wd, "WS direct external").unwrap();
+    ws_gate.sync_workspace(&ws);
+    assert!(!ws_gate.can_submit());
+    assert!(ws_gate.is_submitted());
+    ws.accept_pending().unwrap().unwrap();
+    ws_gate.sync_workspace(&ws);
+    assert!(!ws_gate.can_submit());
+    assert!(ws_gate.is_submitted());
 }

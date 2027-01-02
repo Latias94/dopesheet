@@ -498,7 +498,7 @@ impl MultiViewHost {
                 out.lease_event = Some(LeaseEvent::ProposedCommit(lease));
                 out.proposal_id = self.panes[&id].session.active_gesture_token();
             }
-        } else if self.panes[&id].session.active_gesture() == Some(GestureKind::DuplicateKeys) {
+        } else if active_gesture == Some(GestureKind::DuplicateKeys) {
             match self.panes[&id].session.plan_duplicate_commit(&self.doc) {
                 Ok(Some(delta)) => {
                     self.panes
@@ -506,24 +506,40 @@ impl MultiViewHost {
                         .unwrap()
                         .session
                         .enter_awaiting_commit();
+                    let token = self.panes[&id].session.active_gesture_token();
                     let affected_tracks = delta.dirty_tracks.clone();
-                    out.pending_action = Some(PendingAction::Timeline {
-                        plan: crate::nle::EditPlan {
-                            stamp: delta.stamp,
-                            affected_tracks,
-                            splits: crate::nle::SplitMap::default(),
-                            delta,
-                        },
+                    let plan = crate::nle::EditPlan {
+                        stamp: delta.stamp,
+                        affected_tracks,
+                        splits: crate::nle::SplitMap::default(),
+                        delta,
+                    };
+                    if let Err(err) = self.stage_with_ownership(
+                        Some(id),
+                        Payload::Plan(plan),
                         kind,
                         label,
-                        required_capabilities: EditCapabilities::KEY_EDIT,
-                    });
+                        EditCapabilities::KEY_EDIT,
+                        None,
+                        PendingPreviewOwnership::FrozenGesture {
+                            token,
+                            preview: None,
+                        },
+                    ) {
+                        out.lease_event = self.cancel_release(id)?;
+                        return Err(err.into());
+                    }
+                    if self.pending.is_none() {
+                        out.lease_event = self.cancel_release(id)?;
+                    } else {
+                        out.proposal_id = token;
+                    }
                 }
                 Ok(None) => {
-                    self.cancel_release(id)?;
+                    out.lease_event = self.cancel_release(id)?;
                 }
                 Err(err) => {
-                    self.cancel_release(id)?;
+                    out.lease_event = self.cancel_release(id)?;
                     return Err(err.into());
                 }
             }
@@ -1025,39 +1041,61 @@ impl MultiViewHost {
                     None,
                     PendingPreviewOwnership::FrozenGesture { token, preview },
                 ) {
-                    self.cancel_gesture(id)?;
+                    let _ = self.cancel_time_extend(id)?;
                     return Err(err);
                 }
                 if self.pending.is_none() {
-                    self.cancel_gesture(id)?;
+                    let _ = self.cancel_time_extend(id)?;
                     return Ok(None);
                 }
                 self.route_pending()
             }
             Ok(None) => {
-                self.cancel_gesture(id)?;
+                let _ = self.cancel_time_extend(id)?;
                 Ok(None)
             }
             Err(err) => {
-                self.cancel_gesture(id)?;
+                let _ = self.cancel_time_extend(id)?;
                 Err(err)
             }
         }
     }
 
-    /// Cancels an active or frozen `TimeExtend` gesture on pane `id` and releases its lease.
+    /// Cancels an active or frozen `TimeExtend` gesture on pane `id` and releases its lease,
+    /// leaving any independent compound edit session and unrelated pending transaction untouched.
     pub fn cancel_time_extend(&mut self, id: SessionId) -> Result<bool> {
         self.reconcile_external_doc_edit()?;
-        let active = self
-            .pane(id)
-            .ok_or(MISSING_PANE)?
-            .session()
-            .active_gesture();
+        let (active, token, lease) = {
+            let session = self.pane(id).ok_or(MISSING_PANE)?.session();
+            let lease = match session.read_view() {
+                ReadView::Preview(lease) => Some(lease),
+                _ => None,
+            };
+            (
+                session.active_gesture(),
+                session.active_gesture_token(),
+                lease,
+            )
+        };
         if active != Some(GestureKind::TimeExtend) {
             return Ok(false);
         }
-        let cancelled = self.cancel_gesture(id)?;
-        Ok(cancelled.gesture == Some(GestureKind::TimeExtend))
+        let cancelled = self
+            .panes
+            .get_mut(&id)
+            .ok_or(MISSING_PANE)?
+            .session
+            .cancel_time_extend(&mut self.doc)?;
+        self.observe_preview();
+        let clear_pending = self.pending.as_ref().is_some_and(|tx| {
+            tx.origin() == Some(id)
+                && (tx.frozen_gesture_token() == Some(token)
+                    || lease.is_some_and(|l| tx.preview_stamp().map(|s| s.lease) == Some(l)))
+        });
+        if clear_pending {
+            self.pending = None;
+        }
+        Ok(cancelled)
     }
     /// Drain a pending release once. A closed pane has no pending capture.
     pub fn take_pending_capture_release(&mut self, id: SessionId) -> CaptureEffect {

@@ -2945,3 +2945,331 @@ fn v08_host_workspace_auto_key_pin_row_retime_pivot_and_time_extend() {
         Tick(200)
     );
 }
+
+#[test]
+fn w5b_duplicate_keys_direct_staging_never_deadlocks_on_controlled_release() {
+    use crate::Modifiers;
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::{CurveKey, CurveTrack, TrackKind};
+
+    let mut doc = TimelineDoc::new(DocId(8201));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut curve = CurveTrack::default();
+    curve
+        .insert_key(CurveKey::new(Tick(80), 1.0, linear))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+    let vp = Viewport2D {
+        time_spanned: 400.0,
+        canvas_px: (400.0, 200.0),
+        ..Viewport2D::default()
+    };
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    let pane = host.create_pane(vp).unwrap();
+    host.pane_mut(pane)
+        .unwrap()
+        .session_mut()
+        .snap_config
+        .enabled_time = false;
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+
+    let drag_duplicate = |host: &mut MultiViewHost, pane: SessionId| {
+        let snap = host.rebuild_snapshot(pane).unwrap();
+        let key_px = (snap.dopesheet_keys[0].x_px, snap.dopesheet_keys[0].row_y_px);
+        host.handle_input(
+            pane,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: key_px,
+                modifiers: alt,
+            },
+        )
+        .unwrap();
+        host.handle_input(
+            pane,
+            TimelineInput::PointerMove {
+                pointer_px: (key_px.0 + 40.0, key_px.1),
+                modifiers: alt,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            host.pane(pane).unwrap().session().active_gesture(),
+            Some(GestureKind::DuplicateKeys)
+        );
+        host.handle_input(
+            pane,
+            TimelineInput::PointerUp {
+                button: PointerButton::Primary,
+                pointer_px: (key_px.0 + 40.0, key_px.1),
+                modifiers: alt,
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. Controlled handle_input stages self.pending directly (no PendingAction::Timeline)
+    //    and Escape cleanly unfreezes even if apply_input_outcome is skipped!
+    let out = drag_duplicate(&mut host, pane);
+    assert!(out.pending_action.is_none());
+    assert_ne!(out.proposal_id, 0);
+    assert!(host.pane(pane).unwrap().session().is_awaiting_commit());
+    assert_eq!(
+        host.pending_transaction().unwrap().label(),
+        "Duplicate keys"
+    );
+    let esc = host
+        .handle_input(
+            pane,
+            TimelineInput::KeyDown {
+                key: crate::TimelineKey::Escape,
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert!(esc.consumed);
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(pane).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.pane(pane).unwrap().session().active_gesture(), None);
+    assert_eq!(host.doc().curve_track(track).unwrap().times().len(), 1);
+
+    // 2. Skipping apply_input_outcome and calling reject_pending() directly also unblocks cleanly.
+    let _out2 = drag_duplicate(&mut host, pane);
+    assert!(host.pending_transaction().is_some());
+    host.reject_pending().unwrap();
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(pane).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.doc().curve_track(track).unwrap().times().len(), 1);
+
+    // 3. Controlled handle_input + direct accept_pending() commits the duplicated key.
+    let _out3 = drag_duplicate(&mut host, pane);
+    assert!(host.pending_transaction().is_some());
+    let published = host.accept_pending().unwrap().unwrap();
+    assert_eq!(published.summary.label, "Duplicate keys");
+    assert!(host.pending_transaction().is_none());
+    assert!(!host.pane(pane).unwrap().session().is_awaiting_commit());
+    assert_eq!(host.doc().curve_track(track).unwrap().times().len(), 2);
+
+    // 4. Immediate dispatch_input still commits seamlessly via proposal_id handoff.
+    host.undo().unwrap();
+    assert_eq!(host.doc().curve_track(track).unwrap().times().len(), 1);
+    let snap = host.rebuild_snapshot(pane).unwrap();
+    let key_px = (snap.dopesheet_keys[0].x_px, snap.dopesheet_keys[0].row_y_px);
+    host.dispatch_input(
+        pane,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: key_px,
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    host.dispatch_input(
+        pane,
+        TimelineInput::PointerMove {
+            pointer_px: (key_px.0 + 60.0, key_px.1),
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    let up = host
+        .dispatch_input(
+            pane,
+            TimelineInput::PointerUp {
+                button: PointerButton::Primary,
+                pointer_px: (key_px.0 + 60.0, key_px.1),
+                modifiers: alt,
+            },
+        )
+        .unwrap();
+    assert!(up.committed.is_some());
+    assert!(host.pending_transaction().is_none());
+    assert_eq!(host.doc().curve_track(track).unwrap().times().len(), 2);
+}
+
+#[test]
+fn w5b_compound_commit_guard_targeted_cancel_time_extend_and_scoped_no_change_cleanup() {
+    use crate::TimeExtendSide;
+    use crate::curve::{Interpolation, KeyTangent};
+    use crate::model::{ChannelGroup, CurveKey, CurveTrack, TrackKind};
+    use crate::studio::InspectorModel;
+    use crate::transaction::EditOp;
+    use alloc::vec;
+
+    let mut doc = TimelineDoc::new(DocId(8202));
+    let linear = KeyTangent {
+        interpolation: Interpolation::Linear,
+        ..Default::default()
+    };
+    let mut c_x = CurveTrack::default();
+    let kx = c_x
+        .insert_key(CurveKey::new(Tick(100), 1.0, linear))
+        .unwrap();
+    let kx2 = c_x
+        .insert_key(CurveKey::new(Tick(200), 2.0, linear))
+        .unwrap();
+    let mut c_y = CurveTrack::default();
+    let _ky = c_y
+        .insert_key(CurveKey::new(Tick(100), 3.0, linear))
+        .unwrap();
+    let tx = doc.add_track(None, TrackKind::Curve(c_x)).unwrap();
+    let ty = doc.add_track(None, TrackKind::Curve(c_y)).unwrap();
+    doc.add_channel_group(ChannelGroup::Vec2([tx, ty])).unwrap();
+
+    let vp = Viewport2D {
+        time_spanned: 400.0,
+        canvas_px: (400.0, 200.0),
+        ..Viewport2D::default()
+    };
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    host.set_commit_policy(CommitPolicy::External);
+    let a = host.create_pane(vp).unwrap();
+    let b = host.create_pane(vp).unwrap();
+
+    // 1. Duplicate commit_compound_edit while frozen pending awaits approval returns
+    //    Err(EditRejected) WITHOUT cancelling the frozen CompoundEditSession or wiping pending.
+    host.pane_mut(a)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .push((tx, kx));
+    let sel_a = host.pane(a).unwrap().session().selection.clone();
+    let snap_at_100 = InspectorModel::inspect_compound(host.doc(), &sel_a, Tick(100)).unwrap();
+    host.begin_compound_edit(a, &snap_at_100).unwrap();
+    host.update_compound_edit(a, &[4.5, 6.5], 0b11).unwrap();
+    assert!(
+        host.commit_compound_edit(a, "Compound edit")
+            .unwrap()
+            .is_none()
+    );
+    assert!(host.pending_transaction().is_some());
+    assert!(host.active_compound_edit().is_some());
+    let dup = host.commit_compound_edit(a, "Compound edit duplicate");
+    assert!(matches!(
+        dup,
+        Err(CoreError::EditRejected("transaction awaiting approval"))
+    ));
+    assert!(host.pending_transaction().is_some());
+    assert!(host.active_compound_edit().is_some());
+    assert!(host.active_compound_edit().unwrap().1.is_frozen());
+    assert!(host.doc().active_preview_stamp().is_some());
+    // Accepting the preserved pending transaction still commits cleanly!
+    host.accept_pending().unwrap().unwrap();
+    assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 4.5).abs() < 1e-9);
+    assert!(host.active_compound_edit().is_none());
+
+    // 2. Targeted cancel_time_extend on pane `a` preserves an independent CompoundEditSession
+    //    and its External pending transaction on the same pane!
+    assert!(
+        host.begin_time_extend(a, TimeExtendSide::Right, Tick(150))
+            .unwrap()
+    );
+    assert!(host.update_time_extend(a, 40).unwrap());
+    let te_lease = host.doc().active_preview_stamp();
+    assert!(te_lease.is_some());
+    // Start a lease-free CompoundEditSession at Tick(50) (inserts new keys) and freeze it.
+    let track_sel = crate::interaction::SelectionSet {
+        tracks: vec![tx],
+        ..Default::default()
+    };
+    let snap_at_50 = InspectorModel::inspect_compound(host.doc(), &track_sel, Tick(50)).unwrap();
+    assert_eq!(snap_at_50.tick, Tick(50));
+    host.begin_compound_edit(a, &snap_at_50).unwrap();
+    assert!(host.active_compound_edit().unwrap().1.lease().is_none());
+    host.update_compound_edit(a, &[7.0, 8.0], 0b11).unwrap();
+    assert!(
+        host.commit_compound_edit(a, "Compound insert at 50")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        host.pending_transaction().unwrap().label(),
+        "Compound insert at 50"
+    );
+    assert_eq!(
+        host.pane(a).unwrap().session().active_gesture(),
+        Some(GestureKind::TimeExtend)
+    );
+    // Cancelling TimeExtend must clear ONLY TimeExtend + its preview lease, NOT compound_edit!
+    assert!(host.cancel_time_extend(a).unwrap());
+    assert_eq!(host.pane(a).unwrap().session().active_gesture(), None);
+    assert!(host.doc().active_preview_stamp().is_none());
+    assert!(host.active_compound_edit().is_some());
+    assert!(host.active_compound_edit().unwrap().1.is_frozen());
+    assert_eq!(
+        host.pending_transaction().unwrap().label(),
+        "Compound insert at 50"
+    );
+    // Accepting the preserved compound pending transaction succeeds cleanly.
+    host.accept_pending().unwrap().unwrap();
+    assert!(
+        host.doc()
+            .curve_track(tx)
+            .unwrap()
+            .times()
+            .contains(&Tick(50))
+    );
+    assert_eq!(
+        host.doc().curve_track(tx).unwrap().key(kx2).unwrap().tick,
+        Tick(200)
+    );
+
+    // 3. Frozen TimeExtend cancelled via cancel_time_extend clears its own frozen pending.
+    assert!(
+        host.begin_time_extend(a, TimeExtendSide::Right, Tick(150))
+            .unwrap()
+    );
+    assert!(host.update_time_extend(a, 25).unwrap());
+    assert!(host.commit_time_extend(a).unwrap().is_none());
+    assert_eq!(host.pending_transaction().unwrap().label(), "Time extend");
+    assert!(host.cancel_time_extend(a).unwrap());
+    assert!(host.pending_transaction().is_none());
+    assert_eq!(host.pane(a).unwrap().session().active_gesture(), None);
+    assert!(host.doc().active_preview_stamp().is_none());
+
+    // 4. accept_pending on a NoChange pending transaction from pane `b` preserves pane `a`'s
+    //    active CompoundEditSession and its live preview lease!
+    let snap_a2 = InspectorModel::inspect_compound(host.doc(), &sel_a, Tick(100)).unwrap();
+    host.begin_compound_edit(a, &snap_a2).unwrap();
+    host.update_compound_edit(a, &[9.5, 10.5], 0b11).unwrap();
+    let compound_preview = host.doc().active_preview_stamp();
+    assert!(compound_preview.is_some());
+    // Stage a NoChange delta from unrelated pane `b` (writes exact current value of kx2).
+    let current_kx2 = host.doc().curve_track(tx).unwrap().key(kx2).unwrap();
+    let noop_delta = EditDelta::new(
+        host.doc(),
+        vec![EditOp::UpdateCurveKey {
+            track: tx,
+            id: kx2,
+            key: current_kx2,
+        }],
+    );
+    assert!(
+        host.apply_edit_from(Some(b), &noop_delta, "Pane-b no-op")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host.pending_transaction().unwrap().label(), "Pane-b no-op");
+    // Accepting the NoChange pending transaction returns Ok(None) AND preserves pane `a`'s compound edit!
+    assert!(host.accept_pending().unwrap().is_none());
+    assert!(host.pending_transaction().is_none());
+    assert!(host.active_compound_edit().is_some());
+    assert_eq!(host.active_compound_edit().unwrap().0, a);
+    assert_eq!(host.doc().active_preview_stamp(), compound_preview);
+    // Clean up: commit pane `a`'s preserved compound edit and accept.
+    assert!(
+        host.commit_compound_edit(a, "Commit preserved compound")
+            .unwrap()
+            .is_none()
+    );
+    host.accept_pending().unwrap().unwrap();
+    assert!((host.doc().curve_track(tx).unwrap().key(kx).unwrap().value - 9.5).abs() < 1e-9);
+}
