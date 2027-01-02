@@ -7,16 +7,17 @@ use dopesheet::error::Result;
 use dopesheet::eval::EvalInterval;
 use dopesheet::interaction::SelectionIntent;
 use dopesheet::interaction::{
-    CursorHint, EditCapabilities as Caps, EditToolMode, HitTarget, InputChanges, InputOutcome,
-    Modifiers, PlayheadFollowMode, PointerButton, RepaintHint, TimelineCommand, TimelineInput,
-    TimelineKey, TimelineSession, WheelGranularity,
+    AutoKeyMode, CursorHint, EditCapabilities as Caps, EditToolMode, HitTarget, InputChanges,
+    InputOutcome, Modifiers, PlayheadFollowMode, PointerButton, RepaintHint, RetimePivotMode,
+    TimelineCommand, TimelineInput, TimelineKey, TimelineSession, WheelGranularity,
 };
 use dopesheet::model::{TimelineDoc, TrackFlags, TrackKind};
 use dopesheet::nle::PlanResult;
 use dopesheet::studio::{
     BreadcrumbBarModel, DEFAULT_SPLIT_RATIO, DropZone, FilterChipState, FocusArbitration,
-    FocusState, InlineRenameState, OutlinerController, OutlinerFlag, SplitLayout, StudioFocusRing,
-    StudioRegion, ToolbarAction, ToolbarState, ViewportBarsController, key_allows_repeat,
+    FocusState, InlineRenameState, OutlinerAction, OutlinerController, OutlinerFlag, SplitLayout,
+    StudioFocusRing, StudioRegion, ToolbarAction, ToolbarState, ViewportBarsController,
+    key_allows_repeat,
 };
 use dopesheet::time::ruler::RulerMode;
 use dopesheet::view::{
@@ -33,7 +34,7 @@ use egui::{
 };
 
 use crate::draw::{
-    header_rect, header_row_layout, header_rows_clip, render_drag_feedback,
+    header_rect, header_row_clips, header_row_layout, header_rows_clip, render_drag_feedback,
     render_headers_with_state, render_timeline,
 };
 use crate::theme::alpha;
@@ -374,16 +375,23 @@ fn reconcile_modes(editor: &mut TimelineEditor<'_>) -> dopesheet::Result<bool> {
     let ruler = viewport
         .ruler_mode
         .resolve_for_timebase(editor.doc().timebase());
+    let secondary_ruler = viewport
+        .secondary_ruler_mode
+        .map(|mode| mode.resolve_for_timebase(editor.doc().timebase()));
     let mut mode = viewport.mode;
     if let ViewMode::Split { split_ratio, .. } = &mut mode {
         *split_ratio = Viewport2D::clamp_split_ratio(*split_ratio);
     }
-    if mode == viewport.mode && ruler == viewport.ruler_mode {
+    if mode == viewport.mode
+        && ruler == viewport.ruler_mode
+        && secondary_ruler == viewport.secondary_ruler_mode
+    {
         return Ok(false);
     }
     editor.mutate_viewport(|view| {
         view.mode = mode;
         view.ruler_mode = ruler;
+        view.secondary_ruler_mode = secondary_ruler;
     })
 }
 
@@ -761,7 +769,7 @@ impl TimelineWidget {
             if target.pending_transaction().is_some() {
                 ui.weak("Awaiting approval");
             }
-            self.view_controls(ui, target, out)?;
+            self.view_controls(ui, target, out, &mut pending_action)?;
             let snap_btn = ui
                 .selectable_label(tb.snap_enabled, "Snap")
                 .on_hover_text("Toggle magnetic time & value snapping");
@@ -909,6 +917,65 @@ impl TimelineWidget {
                 {
                     pending_action = Some(ToolbarAction::CycleFollowMode);
                 }
+                ui.separator();
+                let auto_key_label = match tb.auto_key_mode {
+                    AutoKeyMode::Off => "Auto-Key: Off",
+                    AutoKeyMode::ReplaceOnly => "Auto-Key: Replace",
+                    AutoKeyMode::InsertOrReplace | _ => "Auto-Key: Insert",
+                };
+                if ui
+                    .add_enabled(
+                        target.edit_capabilities().contains(Caps::KEY_EDIT),
+                        Button::selectable(tb.auto_key_mode != AutoKeyMode::Off, auto_key_label),
+                    )
+                    .on_hover_text(
+                        "Cycle Auto-Key mode (Off / Replace Existing / Insert or Replace)",
+                    )
+                    .clicked()
+                {
+                    let next = match tb.auto_key_mode {
+                        AutoKeyMode::Off => AutoKeyMode::ReplaceOnly,
+                        AutoKeyMode::ReplaceOnly => AutoKeyMode::InsertOrReplace,
+                        AutoKeyMode::InsertOrReplace | _ => AutoKeyMode::Off,
+                    };
+                    pending_action = Some(ToolbarAction::SetAutoKeyMode(next));
+                }
+                let pivot_short = match tb.retime_pivot_mode {
+                    RetimePivotMode::SelectionCenter => "Pivot: Center",
+                    RetimePivotMode::Playhead => "Pivot: Head",
+                    RetimePivotMode::Custom(_) => "Pivot: Custom",
+                    RetimePivotMode::OppositeEdge | _ => "Pivot: Opp",
+                };
+                let playhead_tick = target.playback().playhead().floor_tick();
+                let mut next_pivot = None;
+                ComboBox::from_id_salt("retime-pivot")
+                    .width(92.0)
+                    .selected_text(pivot_short)
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in [
+                            (RetimePivotMode::OppositeEdge, "Opposite Edge"),
+                            (RetimePivotMode::SelectionCenter, "Selection Center"),
+                            (RetimePivotMode::Playhead, "Playhead"),
+                            (RetimePivotMode::Custom(playhead_tick), "Custom (Playhead)"),
+                        ] {
+                            let is_selected = matches!(
+                                (tb.retime_pivot_mode, choice),
+                                (RetimePivotMode::OppositeEdge, RetimePivotMode::OppositeEdge)
+                                    | (
+                                        RetimePivotMode::SelectionCenter,
+                                        RetimePivotMode::SelectionCenter
+                                    )
+                                    | (RetimePivotMode::Playhead, RetimePivotMode::Playhead)
+                                    | (RetimePivotMode::Custom(_), RetimePivotMode::Custom(_))
+                            );
+                            if ui.selectable_label(is_selected, label).clicked() {
+                                next_pivot = Some(choice);
+                            }
+                        }
+                    });
+                if let Some(pivot) = next_pivot {
+                    pending_action = Some(ToolbarAction::SetRetimePivotMode(pivot));
+                }
             });
         }
 
@@ -924,6 +991,7 @@ impl TimelineWidget {
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
         out: &mut TimelineWidgetOutput,
+        pending_action: &mut Option<ToolbarAction>,
     ) -> PlanResult<()> {
         let mut view = match target.session().viewport.mode {
             ViewMode::GraphEditor { y_mode } => {
@@ -1009,6 +1077,40 @@ impl TimelineWidget {
             });
         if ruler != target.session().viewport.ruler_mode {
             out.needs_redraw |= target.set_ruler_mode(ruler)?;
+        }
+        let cur_secondary = target.session().viewport.secondary_ruler_mode;
+        let mut next_secondary = cur_secondary;
+        let sec_selected_text = match cur_secondary {
+            None => "2nd: Off",
+            Some(RulerMode::Seconds) => "2nd: Sec",
+            Some(RulerMode::Frames) => "2nd: Frames",
+            Some(RulerMode::Smpte { drop_frame: false }) => "2nd: SMPTE",
+            Some(RulerMode::Smpte { drop_frame: true }) => "2nd: SMPTE DF",
+            Some(RulerMode::Musical) => "2nd: Musical",
+        };
+        ComboBox::from_id_salt("secondary-ruler")
+            .width(86.0)
+            .selected_text(sec_selected_text)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut next_secondary, None, "Off");
+                for mode in [
+                    RulerMode::Seconds,
+                    RulerMode::Frames,
+                    RulerMode::Smpte { drop_frame: false },
+                    RulerMode::Smpte { drop_frame: true },
+                    RulerMode::Musical,
+                ] {
+                    let supported = mode.resolve_for_timebase(target.doc().timebase()) == mode;
+                    ui.add_enabled_ui(supported, |ui| {
+                        ui.selectable_value(&mut next_secondary, Some(mode), ruler_label(mode))
+                            .on_disabled_hover_text(
+                                "Drop-frame timecode requires 29.97 or 59.94 fps",
+                            );
+                    });
+                }
+            });
+        if next_secondary != cur_secondary {
+            *pending_action = Some(ToolbarAction::SetSecondaryRulerMode(next_secondary));
         }
         Ok(())
     }
@@ -1234,7 +1336,7 @@ impl TimelineWidget {
                     }
                 }
                 Divider::Split(offset) => {
-                    let ruler = target.session().viewport.layout.ruler_height_px;
+                    let ruler = target.session().viewport.effective_ruler_height_px();
                     if main_h > ruler && !pressed {
                         let ratio = Viewport2D::clamp_split_ratio(
                             (p.y - offset - ruler) / (main_h - ruler),
@@ -1473,12 +1575,24 @@ impl TimelineWidget {
         // 3-zone reparent drag visual indicator
         if let Some(dragged) = self.outliner.dragging_track() {
             let header = header_rect(canvas, viewport);
-            let clip = header_rows_clip(header, viewport);
+            let pinned_h = target.snapshot().pinned_rows_height_px;
+            let (sticky_clip, scroll_clip) = header_row_clips(header, viewport, pinned_h);
             if let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
-                && let Some((row, zone)) =
-                    reparent_drop_target(target.header_rows(), dragged, header, clip, pointer)
+                && let Some((row, zone)) = reparent_drop_target(
+                    target.header_rows(),
+                    dragged,
+                    header,
+                    sticky_clip,
+                    scroll_clip,
+                    pointer,
+                )
             {
                 let rect = header_row_layout(header, row).row;
+                let clip = if row.row_pinned {
+                    sticky_clip
+                } else {
+                    scroll_clip
+                };
                 let p = ui.painter().with_clip_rect(clip);
                 match zone {
                     DropZone::Above => {
@@ -2327,11 +2441,16 @@ impl TimelineWidget {
     ) -> PlanResult<()> {
         let viewport = &target.session().viewport;
         let header = header_rect(canvas, viewport);
+        let pinned_h = target.snapshot().pinned_rows_height_px;
+        let (sticky_clip_raw, scroll_clip_raw) = header_row_clips(header, viewport, pinned_h);
+        let sticky_clip = sticky_clip_raw.intersect(ui.clip_rect());
+        let scroll_clip = scroll_clip_raw.intersect(ui.clip_rect());
         let clip = header_rows_clip(header, viewport).intersect(ui.clip_rect());
         let mut command_action: Option<OutlinerCommand> = None;
         let mut range_select: Option<Vec<TrackId>> = None;
         let mut started_reparent = None;
         let mut started_flag_paint: Option<(TrackId, OutlinerFlag, bool)> = None;
+        let mut outliner_action: Option<OutlinerAction> = None;
         let mut toggle_curve_pin: Option<TrackId> = None;
         let mut toggle_ruler_pin: Option<TrackId> = None;
         let mut begin_rename: Option<TrackId> = None;
@@ -2365,7 +2484,12 @@ impl TimelineWidget {
 
         for &row in &rows {
             let layout = header_row_layout(header, row);
-            let row_clip = clip.intersect(layout.row);
+            let band_clip = if row.row_pinned {
+                sticky_clip
+            } else {
+                scroll_clip
+            };
+            let row_clip = band_clip.intersect(layout.row);
             let id = ui.scope_id().with(("track", row.track_id));
             if let Some(rect) = layout.collapse
                 && interact_rect(ui, rect, row_clip, id.with("collapse"), Sense::click())
@@ -2438,6 +2562,20 @@ impl TimelineWidget {
                         .clicked()
                     {
                         begin_rename = Some(row.track_id);
+                        ui.close();
+                    }
+                    if ui
+                        .add(Button::selectable(
+                            row.row_pinned,
+                            if row.row_pinned {
+                                "Unpin row from top"
+                            } else {
+                                "Pin row to top"
+                            },
+                        ))
+                        .clicked()
+                    {
+                        outliner_action = Some(OutlinerAction::TogglePinRow(row.track_id));
                         ui.close();
                     }
                     if matches!(row.kind, VisibleTrackKind::Curve | VisibleTrackKind::Quat)
@@ -2514,6 +2652,24 @@ impl TimelineWidget {
                     ));
                 }
             }
+            if let Some(row_pin_rect) = layout.row_pin
+                && let Some(response) = interact_rect(
+                    ui,
+                    row_pin_rect,
+                    row_clip,
+                    id.with("row-pin"),
+                    Sense::click(),
+                )
+            {
+                if response.clicked() {
+                    outliner_action = Some(OutlinerAction::TogglePinRow(row.track_id));
+                }
+                response.on_hover_text(if row.row_pinned {
+                    "Unpin row from top"
+                } else {
+                    "Pin row to top"
+                });
+            }
             if let Some(pin_rect) = layout.pin
                 && let Some(response) =
                     interact_rect(ui, pin_rect, row_clip, id.with("pin"), Sense::click())
@@ -2579,6 +2735,12 @@ impl TimelineWidget {
             self.begin_inline_rename(target.doc(), track);
             out.needs_redraw = true;
         }
+        if let Some(action) = outliner_action
+            && apply_outliner_action(target, action)?
+        {
+            out.needs_redraw = true;
+            out.project(target)?;
+        }
         if let Some(track) = toggle_curve_pin {
             target.toggle_pin_curve(track);
             out.needs_redraw = true;
@@ -2617,14 +2779,28 @@ impl TimelineWidget {
                 && clip.contains(pos)
             {
                 let bit = active_flag.to_track_flags();
-                for &row in &rows {
-                    let layout = header_row_layout(header, row);
-                    if layout.row.contains(pos) && flag_editable(target, row, bit) {
-                        if self.outliner.paint_visit_track(target.doc(), row.track_id) {
-                            out.needs_redraw = true;
-                        }
-                        break;
+                let mut visit = |want_pinned: bool, band_clip: Rect| -> bool {
+                    if !band_clip.contains(pos) {
+                        return false;
                     }
+                    for &row in &rows {
+                        if row.row_pinned != want_pinned {
+                            continue;
+                        }
+                        let layout = header_row_layout(header, row);
+                        if layout.row.intersect(band_clip).contains(pos)
+                            && flag_editable(target, row, bit)
+                        {
+                            if self.outliner.paint_visit_track(target.doc(), row.track_id) {
+                                out.needs_redraw = true;
+                            }
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if !visit(true, sticky_clip) {
+                    let _ = visit(false, scroll_clip);
                 }
             }
             if primary_released || !primary_down {
@@ -2674,8 +2850,9 @@ impl TimelineWidget {
                 .take()
                 .is_some_and(|s| target.doc().validate_stamp(s).is_ok());
             if valid
-                && let Some((target_row, zone)) =
-                    pointer.and_then(|p| reparent_drop_target(&rows, dragged, header, clip, p))
+                && let Some((target_row, zone)) = pointer.and_then(|p| {
+                    reparent_drop_target(&rows, dragged, header, sticky_clip, scroll_clip, p)
+                })
             {
                 match self
                     .outliner
@@ -2826,6 +3003,42 @@ fn apply_editor_toolbar_action(
             Ok(target.set_retime_cage_enabled(next)?)
         }
         ToolbarAction::SetViewMode(mode) => Ok(target.set_view_mode(mode)?),
+        ToolbarAction::SetAutoKeyMode(mode) => {
+            if target.auto_key_mode() == mode {
+                return Ok(false);
+            }
+            target.set_auto_key_mode(mode);
+            Ok(true)
+        }
+        ToolbarAction::SetRetimePivotMode(mode) => {
+            if target.retime_pivot_mode() == mode {
+                return Ok(false);
+            }
+            target.set_retime_pivot_mode(mode);
+            Ok(true)
+        }
+        ToolbarAction::SetSecondaryRulerMode(mode) => {
+            let resolved = mode.map(|m| m.resolve_for_timebase(target.doc().timebase()));
+            Ok(target.set_secondary_ruler_mode(resolved)?)
+        }
+    }
+}
+
+fn apply_outliner_action(
+    target: &mut TimelineEditor<'_>,
+    action: OutlinerAction,
+) -> PlanResult<bool> {
+    match target {
+        TimelineEditor::Pane { host, pane } => {
+            Ok(OutlinerController::apply_action(host, *pane, action)?)
+        }
+        TimelineEditor::Workspace(ws) => {
+            let changed = OutlinerController::apply_session_action(ws.session_mut(), action);
+            if changed {
+                ws.reconcile_viewport()?;
+            }
+            Ok(changed)
+        }
     }
 }
 
@@ -2833,27 +3046,31 @@ fn reparent_drop_target(
     rows: &[VisibleTrackRow],
     dragged: TrackId,
     header: Rect,
-    clip: Rect,
+    sticky_clip: Rect,
+    scroll_clip: Rect,
     pointer: Pos2,
 ) -> Option<(VisibleTrackRow, DropZone)> {
-    if !clip.contains(pointer) {
-        return None;
-    }
-    rows.iter()
-        .copied()
-        .filter(|row| row.track_id != dragged)
-        .find_map(|row| {
-            let rect = header_row_layout(header, row).row;
-            rect.contains(pointer).then(|| {
-                let zone = OutlinerController::compute_drop_zone(
-                    rect.top(),
-                    rect.height(),
-                    pointer.y,
-                    row.kind,
-                );
-                (row, zone)
+    let find_in_band = |want_pinned: bool, band_clip: Rect| {
+        if !band_clip.contains(pointer) {
+            return None;
+        }
+        rows.iter()
+            .copied()
+            .filter(|row| row.row_pinned == want_pinned && row.track_id != dragged)
+            .find_map(|row| {
+                let rect = header_row_layout(header, row).row;
+                rect.intersect(band_clip).contains(pointer).then(|| {
+                    let zone = OutlinerController::compute_drop_zone(
+                        rect.top(),
+                        rect.height(),
+                        pointer.y,
+                        row.kind,
+                    );
+                    (row, zone)
+                })
             })
-        })
+    };
+    find_in_band(true, sticky_clip).or_else(|| find_in_band(false, scroll_clip))
 }
 
 fn track_flag_actions(row: VisibleTrackRow) -> [(TrackFlags, &'static str, bool); 3] {
@@ -2986,13 +3203,19 @@ fn inline_rename_edit_rect(
         return None;
     }
     let header = header_rect(canvas, viewport);
-    let clip = header_rows_clip(header, viewport);
+    let (sticky_clip, scroll_clip) =
+        header_row_clips(header, viewport, target.snapshot().pinned_rows_height_px);
     let &row = target
         .snapshot()
         .visible_rows
         .iter()
         .find(|r| r.track_id == track_id)?;
     let layout = header_row_layout(header, row);
+    let clip = if row.row_pinned {
+        sticky_clip
+    } else {
+        scroll_clip
+    };
     let edit_rect = layout.name.intersect(clip).shrink2(vec2(1.0, 2.0));
     edit_rect.is_positive().then_some(edit_rect)
 }

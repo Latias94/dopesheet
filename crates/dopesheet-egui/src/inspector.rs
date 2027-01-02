@@ -12,9 +12,9 @@ use dopesheet::model::{
 };
 use dopesheet::studio::{
     ClipInspectorSnapshot, CompoundInspectorSnapshot, CurveFieldSpec,
-    FieldValue as StudioFieldValue, InspectorModel, KeyInspectorSnapshot, ScopedTextEdit,
-    SelectionInspection, SelectionKey, TextEditOutcome, TimelinePalette, drag_speed_for_unit,
-    parse_curve_value,
+    FieldValue as StudioFieldValue, FrameEditGate, InspectorModel, KeyInspectorSnapshot,
+    ScopedTextEdit, SelectionInspection, SelectionKey, TextEditOutcome, TimelinePalette,
+    drag_speed_for_unit, parse_curve_value,
 };
 use dopesheet::transaction::{EditDelta, EditOp};
 use dopesheet::{
@@ -223,7 +223,8 @@ impl TimelineInspector {
     /// Returns true for published field edits. With external approval, inspect
     /// [`DopesheetWorkspace::pending_transaction`] for an unpublished edit.
     pub fn show(&mut self, ui: &mut Ui, workspace: &mut DopesheetWorkspace) -> Result<bool> {
-        self.show_target(ui, &mut TimelineEditor::Workspace(workspace))
+        let mut gate = FrameEditGate::from_workspace(workspace);
+        self.show_target(ui, &mut TimelineEditor::Workspace(workspace), &mut gate)
     }
 
     /// Inspects the pane's selection using the shared host's commit and history policies.
@@ -233,7 +234,8 @@ impl TimelineInspector {
         host: &mut MultiViewHost,
         pane: SessionId,
     ) -> Result<bool> {
-        self.show_target(ui, &mut host.editor(pane)?)
+        let mut gate = FrameEditGate::from_host(host);
+        self.show_target(ui, &mut host.editor(pane)?, &mut gate)
     }
 
     /// Discards an uncommitted field when the inspector is hidden.
@@ -244,7 +246,13 @@ impl TimelineInspector {
         self.scoped_edit.cancel();
     }
 
-    fn show_target(&mut self, ui: &mut Ui, target: &mut TimelineEditor<'_>) -> Result<bool> {
+    fn show_target(
+        &mut self,
+        ui: &mut Ui,
+        target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
+    ) -> Result<bool> {
+        sync_gate(gate, target);
         let stamp = target.doc().stamp();
         let session = target.session().id();
         let sel_key = SelectionKey::from_selection(&target.session().selection);
@@ -278,7 +286,7 @@ impl TimelineInspector {
                 || drag.policy != target.commit_policy()
                 || drag.session != session
                 || item != Some(drag.item)
-                || !can_edit(target, drag.item)
+                || !can_edit(target, drag.item, *gate)
                 || drag.field.value(target.doc(), drag.item).is_err()
                 || !ui.input(|input| {
                     input.pointer.primary_down() || input.pointer.primary_released()
@@ -291,13 +299,13 @@ impl TimelineInspector {
                 || draft.stamp != stamp
                 || draft.instance != stamp.instance_id
                 || draft.session != session
-                || !can_edit(target, draft.item)
+                || !can_edit(target, draft.item, *gate)
                 || draft.field.value(target.doc(), draft.item).is_err()
             {
                 self.cancel(ui.ctx());
             } else if item != Some(draft.item) {
                 let id = draft.id;
-                let changed = self.commit(target)?;
+                let changed = self.commit(target, gate)?;
                 self.frame_changed |= changed;
                 ui.memory_mut(|memory| memory.surrender_focus(id));
             }
@@ -326,12 +334,12 @@ impl TimelineInspector {
         }
         if let Some(compound) = compound {
             self.frame_changed |=
-                Self::show_compound_section(ui, target, &compound, width, cancelled)?;
+                Self::show_compound_section(ui, target, gate, &compound, width, cancelled)?;
             ui.separator();
         }
 
         let Some(item) = item else {
-            self.frame_changed |= self.show_multi_selection(ui, target, sel_key)?;
+            self.frame_changed |= self.show_multi_selection(ui, target, gate, sel_key)?;
             return Ok(self.frame_changed);
         };
         if let Some(entry) = target.doc().track(item.track()) {
@@ -349,8 +357,8 @@ impl TimelineInspector {
             SelectedItem::Clip(_, _) => "Clip · Times in ticks",
             SelectedItem::Marker(..) => "Marker · Times in ticks",
         });
-        let editable = can_edit(target, item);
-        if target.pending_transaction().is_some() {
+        let editable = can_edit(target, item, *gate);
+        if target.pending_transaction().is_some() || !gate.can_submit() {
             ui.weak("Awaiting approval");
         } else if !target
             .edit_capabilities()
@@ -378,17 +386,17 @@ impl TimelineInspector {
                         .show(ui, |ui| -> Result<bool> {
                             let mut changed = false;
                             for &field in fields {
-                                changed |= self.field(ui, target, item, field, width)?;
+                                changed |= self.field(ui, target, gate, item, field, width)?;
                             }
                             Ok(changed)
                         })
                         .inner?;
                     if let SelectedItem::Key(track, key_id) = item {
                         changed |=
-                            self.single_key_tangent_fields(ui, target, track, key_id, width)?;
+                            self.single_key_tangent_fields(ui, target, gate, track, key_id, width)?;
                     }
                     if let SelectedItem::Marker(track, marker_id) = item {
-                        changed |= self.marker_extra_fields(ui, target, track, marker_id)?;
+                        changed |= self.marker_extra_fields(ui, target, gate, track, marker_id)?;
                     }
                     if let SelectedItem::Clip(_, id) = item {
                         for incoming in [true, false] {
@@ -402,7 +410,7 @@ impl TimelineInspector {
                                         field_grid("envelope")
                                             .show(ui, |ui| {
                                                 self.fade_fields(
-                                                    ui, target, item, incoming, fade, width,
+                                                    ui, target, gate, item, incoming, fade, width,
                                                 )
                                             })
                                             .inner
@@ -410,7 +418,7 @@ impl TimelineInspector {
                                     .inner?;
                             }
                         }
-                        changed |= self.clip_fields(ui, target, item, id, width)?;
+                        changed |= self.clip_fields(ui, target, gate, item, id, width)?;
                     }
                     Ok(changed)
                 })
@@ -424,16 +432,18 @@ impl TimelineInspector {
     fn show_compound_section(
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         snap: &CompoundInspectorSnapshot,
         width: f32,
         cancelled: bool,
     ) -> Result<bool> {
+        sync_gate(gate, target);
         let palette = TimelinePalette::dark_studio();
         let session = target.session().id();
         let blocked_by_other_or_frozen = target
             .active_compound_edit()
             .is_some_and(|(owner, cs)| owner != session || cs.is_frozen());
-        let all_editable = target.pending_transaction().is_none()
+        let all_editable = gate.can_submit()
             && !blocked_by_other_or_frozen
             && target
                 .edit_capabilities()
@@ -591,9 +601,11 @@ impl TimelineInspector {
                 || any_lost_focus
                 || (!any_dragged && !any_focused && !ui.input(|i| i.pointer.primary_down())));
         if should_commit {
-            published |= target
-                .commit_compound_edit("Edit compound values")?
-                .is_some();
+            published |= try_submit_editor(gate, target, |target| {
+                target.commit_compound_edit("Edit compound values")
+            })?
+            .flatten()
+            .is_some();
         }
         Ok(published)
     }
@@ -602,6 +614,7 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         track: TrackId,
         key_id: KeyId,
         width: f32,
@@ -740,46 +753,44 @@ impl TimelineInspector {
 
         let mut changed = false;
         if let Some(kt) = next_key_type {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let delta = plan_set_key_types(target.doc(), &[(track, key_id)], kt)?;
             if !delta.forward_ops.is_empty() {
-                changed |= target.apply_edit(&delta, "Set keyframe type")?.is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_edit(&delta, "Set keyframe type")
+                })?
+                .flatten()
+                .is_some();
             }
         }
         if next_interp.is_some() || next_tangent.is_some() {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let outcome = InspectorModel::plan_set_curve_key_tangent(
                 target.doc(),
                 &[(track, key_id)],
                 next_interp,
                 next_tangent,
             )?;
-            changed |= target.apply_outcome(outcome, "Set key tangent")?.is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_outcome(outcome, "Set key tangent")
+            })?
+            .flatten()
+            .is_some();
         }
         if let Some((weighted, mirrored)) = next_weighted {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let delta =
                 plan_set_tangent_weighted(target.doc(), &[(track, key_id)], weighted, mirrored)?;
             if !delta.forward_ops.is_empty() {
-                changed |= target
-                    .apply_edit(&delta, "Set tangent weighting")?
-                    .is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_edit(&delta, "Set tangent weighting")
+                })?
+                .flatten()
+                .is_some();
             }
         }
         if let Some(op) = handle_op {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let (delta, label) = match op {
                 1 => (
                     plan_break_tangents(target.doc(), &[(track, key_id)])?,
@@ -795,7 +806,10 @@ impl TimelineInspector {
                 ),
             };
             if !delta.forward_ops.is_empty() {
-                changed |= target.apply_edit(&delta, label)?.is_some();
+                changed |=
+                    try_submit_editor(gate, target, |target| target.apply_edit(&delta, label))?
+                        .flatten()
+                        .is_some();
             }
         }
         Ok(changed)
@@ -805,6 +819,7 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         track: TrackId,
         marker_id: MarkerId,
     ) -> Result<bool> {
@@ -850,10 +865,7 @@ impl TimelineInspector {
 
         let mut changed = false;
         if let Some(token) = chosen_token {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let mut next = marker;
             next.color_token = token;
             let mut delta = EditDelta::new(
@@ -865,16 +877,21 @@ impl TimelineInspector {
                 }],
             );
             delta.dirty_tracks.push(track);
-            changed |= target.apply_edit(&delta, "Set marker color")?.is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Set marker color")
+            })?
+            .flatten()
+            .is_some();
         }
         if toggle_pin {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
+            changed |= self.commit(target, gate)?;
             let delta = plan_set_track_ruler_pinned(target.doc(), track, !pinned)?;
             if !delta.forward_ops.is_empty() {
-                changed |= target.apply_edit(&delta, "Toggle ruler pin")?.is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_edit(&delta, "Toggle ruler pin")
+                })?
+                .flatten()
+                .is_some();
             }
         }
         Ok(changed)
@@ -884,6 +901,7 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         sel_key: SelectionKey,
     ) -> Result<bool> {
         let inspection = InspectorModel::inspect(target.doc(), &target.session().selection);
@@ -894,10 +912,10 @@ impl TimelineInspector {
                 Ok(false)
             }
             SelectionInspection::Keys(snap) => {
-                self.show_multi_keys(ui, target, snap, sel_key, width)
+                self.show_multi_keys(ui, target, gate, snap, sel_key, width)
             }
             SelectionInspection::Clips(snap) => {
-                self.show_multi_clips(ui, target, snap, sel_key, width)
+                self.show_multi_clips(ui, target, gate, snap, sel_key, width)
             }
             SelectionInspection::Markers(snap) => {
                 ui.strong(format!("{} markers selected", snap.count));
@@ -928,11 +946,13 @@ impl TimelineInspector {
                     && let Some(track_id) = target.session().selection.primary_track()
                 {
                     if InspectorModel::inspect_quat_track(target.doc(), track_id).is_some() {
-                        return Self::show_quat_track_section(ui, target, track_id, None, width);
+                        return Self::show_quat_track_section(
+                            ui, target, gate, track_id, None, width,
+                        );
                     }
                     if InspectorModel::inspect_discrete_track(target.doc(), track_id).is_some() {
                         return self.show_discrete_track_section(
-                            ui, target, track_id, None, sel_key, width,
+                            ui, target, gate, track_id, None, sel_key, width,
                         );
                     }
                 }
@@ -956,14 +976,16 @@ impl TimelineInspector {
     fn show_quat_track_section(
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         track_id: TrackId,
         key_id: Option<KeyId>,
         width: f32,
     ) -> Result<bool> {
+        sync_gate(gate, target);
         let Some(qsnap) = InspectorModel::inspect_quat_track(target.doc(), track_id) else {
             return Ok(false);
         };
-        let editable = target.pending_transaction().is_none()
+        let editable = gate.can_submit()
             && target
                 .edit_capabilities()
                 .contains(Caps::KEY_EDIT | Caps::HISTORY)
@@ -1071,34 +1093,41 @@ impl TimelineInspector {
                 }],
             );
             delta.dirty_tracks.push(track_id);
-            changed |= target
-                .apply_edit(&delta, "Set quaternion interpolation")?
-                .is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Set quaternion interpolation")
+            })?
+            .flatten()
+            .is_some();
         }
         if align_clicked {
             let delta = plan_align_quat_hemispheres(target.doc(), track_id)?;
             if !delta.forward_ops.is_empty() {
-                changed |= target
-                    .apply_edit(&delta, "Align quaternion hemispheres")?
-                    .is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_edit(&delta, "Align quaternion hemispheres")
+                })?
+                .flatten()
+                .is_some();
             }
         }
         Ok(changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_discrete_track_section(
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         track_id: TrackId,
         key_id: Option<KeyId>,
         sel_key: SelectionKey,
         width: f32,
     ) -> Result<bool> {
+        sync_gate(gate, target);
         let Some(dsnap) = InspectorModel::inspect_discrete_track(target.doc(), track_id) else {
             return Ok(false);
         };
-        let editable = target.pending_transaction().is_none()
+        let editable = gate.can_submit()
             && target
                 .edit_capabilities()
                 .contains(Caps::KEY_EDIT | Caps::HISTORY)
@@ -1109,7 +1138,8 @@ impl TimelineInspector {
         ui.strong("Discrete Track");
         let mut next_kind: Option<DiscreteKind> = None;
         let mut next_payload: Option<PayloadId> = None;
-        let mut upsert_meta: Option<(PayloadMetaKey, PayloadMeta)> = None;
+        let mut flushed_meta_upserts: Vec<(PayloadMetaKey, PayloadMeta)> = Vec::new();
+        let mut meta_upserts: Vec<(PayloadMetaKey, PayloadMeta)> = Vec::new();
 
         field_grid("discrete-track-fields").show(ui, |ui| {
             ui.label("Kind");
@@ -1194,47 +1224,78 @@ impl TimelineInspector {
         // Inline PayloadMeta label & color editor
         if !dsnap.meta_entries.is_empty() {
             ui.weak("Payload labels");
-            for (idx, (meta_key, meta)) in dsnap.meta_entries.iter().take(6).enumerate() {
-                ui.horizontal(|ui| {
-                    let col = from_rgba8(palette.discrete_color(meta.color_token));
-                    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
-                    ui.painter().rect_filled(rect, 3, col);
-                    if editable && resp.on_hover_text("Cycle badge color").clicked() {
-                        let next_token = (meta.color_token.wrapping_add(1)) % 8;
-                        upsert_meta = Some((
-                            *meta_key,
-                            PayloadMeta {
-                                label: meta.label.clone(),
-                                color_token: next_token,
-                            },
-                        ));
-                    }
-                    let field_id = DISCRETE_META_LABEL_BASE + idx as u64;
-                    let (_, committed) = self.scoped_text_field(
-                        ui,
-                        target.doc(),
-                        sel_key,
-                        field_id,
-                        &meta.label,
-                        (width - 20.0).max(60.0),
-                    );
-                    if editable
-                        && let Some(new_label) = committed
-                        && new_label != meta.label
-                    {
-                        upsert_meta = Some((
-                            *meta_key,
-                            PayloadMeta {
-                                label: new_label,
-                                color_token: meta.color_token,
-                            },
-                        ));
-                    }
-                });
-            }
+            ui.add_enabled_ui(editable, |ui| {
+                for (idx, (meta_key, meta)) in dsnap.meta_entries.iter().take(6).enumerate() {
+                    ui.horizontal(|ui| {
+                        let col = from_rgba8(palette.discrete_color(meta.color_token));
+                        let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                        ui.painter().rect_filled(rect, 3, col);
+                        if editable && resp.on_hover_text("Cycle badge color").clicked() {
+                            let next_token = (meta.color_token.wrapping_add(1)) % 8;
+                            meta_upserts.push((
+                                *meta_key,
+                                PayloadMeta {
+                                    label: meta.label.clone(),
+                                    color_token: next_token,
+                                },
+                            ));
+                        }
+                        let field_id = DISCRETE_META_LABEL_BASE + idx as u64;
+                        let (flushed, committed) = self.scoped_text_field(
+                            ui,
+                            target.doc(),
+                            sel_key,
+                            field_id,
+                            &meta.label,
+                            (width - 20.0).max(60.0),
+                        );
+                        if editable
+                            && let Some((prev_field_id, prev_label)) = flushed
+                            && let Some(prev_idx) = prev_field_id
+                                .checked_sub(DISCRETE_META_LABEL_BASE)
+                                .and_then(|offset| usize::try_from(offset).ok())
+                            && prev_idx < 6
+                            && let Some((prev_key, prev_meta)) = dsnap.meta_entries.get(prev_idx)
+                            && prev_label != prev_meta.label
+                        {
+                            flushed_meta_upserts.push((
+                                *prev_key,
+                                PayloadMeta {
+                                    label: prev_label,
+                                    color_token: prev_meta.color_token,
+                                },
+                            ));
+                        }
+                        if editable
+                            && let Some(new_label) = committed
+                            && new_label != meta.label
+                        {
+                            meta_upserts.push((
+                                *meta_key,
+                                PayloadMeta {
+                                    label: new_label,
+                                    color_token: meta.color_token,
+                                },
+                            ));
+                        }
+                    });
+                }
+            });
         }
 
         let mut changed = false;
+        // Apply any flushed text draft first so switching directly from entry #1 to entry #0
+        // commits the previous entry cleanly before any other edit runs.
+        for (key, meta) in flushed_meta_upserts {
+            let mut delta =
+                EditDelta::new(target.doc(), vec![EditOp::UpsertPayloadMeta { key, meta }]);
+            delta.dirty_tracks.push(track_id);
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Update payload metadata")
+            })?
+            .flatten()
+            .is_some();
+        }
         if let Some(kind) = next_kind {
             let mut delta = EditDelta::new(
                 target.doc(),
@@ -1244,9 +1305,11 @@ impl TimelineInspector {
                 }],
             );
             delta.dirty_tracks.push(track_id);
-            changed |= target
-                .apply_edit(&delta, "Set discrete track kind")?
-                .is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Set discrete track kind")
+            })?
+            .flatten()
+            .is_some();
         }
         if let Some(payload) = next_payload
             && let Some(kid) = key_id
@@ -1266,17 +1329,21 @@ impl TimelineInspector {
                 }],
             );
             delta.dirty_tracks.push(track_id);
-            changed |= target
-                .apply_edit(&delta, "Set discrete key payload")?
-                .is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Set discrete key payload")
+            })?
+            .flatten()
+            .is_some();
         }
-        if let Some((key, meta)) = upsert_meta {
+        for (key, meta) in meta_upserts {
             let mut delta =
                 EditDelta::new(target.doc(), vec![EditOp::UpsertPayloadMeta { key, meta }]);
             delta.dirty_tracks.push(track_id);
-            changed |= target
-                .apply_edit(&delta, "Update payload metadata")?
-                .is_some();
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_edit(&delta, "Update payload metadata")
+            })?
+            .flatten()
+            .is_some();
         }
         Ok(changed)
     }
@@ -1285,12 +1352,14 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         snap: KeyInspectorSnapshot,
         sel_key: SelectionKey,
         width: f32,
     ) -> Result<bool> {
+        sync_gate(gate, target);
         ui.strong(format!("{} keys selected", snap.count));
-        let not_pending = target.pending_transaction().is_none() && snap.editable_count > 0;
+        let not_pending = gate.can_submit() && snap.editable_count > 0;
         let key_editable = not_pending
             && target
                 .edit_capabilities()
@@ -1443,14 +1512,22 @@ impl TimelineInspector {
             let keys = target.session().selection.keys.clone();
             let delta = plan_set_key_types(target.doc(), &keys, kt)?;
             if !delta.forward_ops.is_empty() {
-                changed |= target.apply_edit(&delta, "Set keyframe types")?.is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_edit(&delta, "Set keyframe types")
+                })?
+                .flatten()
+                .is_some();
             }
         }
         if commit_value.is_some() || next_interp.is_some() || next_tangent.is_some() {
             let keys = target.session().selection.keys.clone();
             if let Some(val) = commit_value {
                 let outcome = InspectorModel::plan_set_curve_key_value(target.doc(), &keys, val)?;
-                changed |= target.apply_outcome(outcome, "Set keys value")?.is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_outcome(outcome, "Set keys value")
+                })?
+                .flatten()
+                .is_some();
             }
             if next_interp.is_some() || next_tangent.is_some() {
                 let outcome = InspectorModel::plan_set_curve_key_tangent(
@@ -1459,7 +1536,11 @@ impl TimelineInspector {
                     next_interp,
                     next_tangent,
                 )?;
-                changed |= target.apply_outcome(outcome, "Set keys tangent")?.is_some();
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_outcome(outcome, "Set keys tangent")
+                })?
+                .flatten()
+                .is_some();
             }
         }
 
@@ -1469,11 +1550,12 @@ impl TimelineInspector {
         {
             if snap.is_quat {
                 changed |=
-                    Self::show_quat_track_section(ui, target, track_id, Some(key_id), width)?;
+                    Self::show_quat_track_section(ui, target, gate, track_id, Some(key_id), width)?;
             } else if snap.is_discrete {
                 changed |= self.show_discrete_track_section(
                     ui,
                     target,
+                    gate,
                     track_id,
                     Some(key_id),
                     sel_key,
@@ -1488,12 +1570,14 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         snap: ClipInspectorSnapshot,
         sel_key: SelectionKey,
         width: f32,
     ) -> Result<bool> {
+        sync_gate(gate, target);
         ui.strong(format!("{} clips selected", snap.count));
-        let editable = target.pending_transaction().is_none()
+        let editable = gate.can_submit()
             && snap.editable_count > 0
             && target
                 .edit_capabilities()
@@ -1568,9 +1652,11 @@ impl TimelineInspector {
                 commit_fade_in,
                 commit_fade_out,
             )?;
-            return Ok(target
-                .apply_outcome(outcome, "Set clips fade durations")?
-                .is_some());
+            return Ok(try_submit_editor(gate, target, |target| {
+                target.apply_outcome(outcome, "Set clips fade durations")
+            })?
+            .flatten()
+            .is_some());
         }
         Ok(false)
     }
@@ -1631,6 +1717,7 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         item: SelectedItem,
         id: ClipId,
         width: f32,
@@ -1659,7 +1746,9 @@ impl TimelineInspector {
                     });
                 ui.end_row();
                 match warp {
-                    ClipTimeWarp::Linear(_) => self.field(ui, target, item, Field::Speed, width),
+                    ClipTimeWarp::Linear(_) => {
+                        self.field(ui, target, gate, item, Field::Speed, width)
+                    }
                     ClipTimeWarp::Curve(reference) => {
                         ui.label("Warp");
                         let name = target
@@ -1674,13 +1763,12 @@ impl TimelineInspector {
             })
             .inner?;
         if mode != before {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
-                return Ok(changed);
-            }
-            changed |= target
-                .apply_clip_field_edit(id, ClipFieldEdit::LoopMode(mode), None)?
-                .is_some();
+            changed |= self.commit(target, gate)?;
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_clip_field_edit(id, ClipFieldEdit::LoopMode(mode), None)
+            })?
+            .flatten()
+            .is_some();
         }
         match warp {
             ClipTimeWarp::Linear(_) => {
@@ -1689,19 +1777,18 @@ impl TimelineInspector {
                     .on_hover_text("Create a dedicated speed-ramp TimeWarp curve for this clip")
                     .clicked()
                 {
-                    changed |= self.commit(target)?;
-                    if target.pending_transaction().is_some() {
-                        return Ok(changed);
-                    }
+                    changed |= self.commit(target, gate)?;
                     let delta = plan_enable_clip_time_warp_curve(
                         target.doc(),
                         id,
                         TimeWarpConvertPolicy::Approximate,
                     )?;
                     if !delta.forward_ops.is_empty() {
-                        changed |= target
-                            .apply_edit(&delta, "Enable TimeWarp curve")?
-                            .is_some();
+                        changed |= try_submit_editor(gate, target, |target| {
+                            target.apply_edit(&delta, "Enable TimeWarp curve")
+                        })?
+                        .flatten()
+                        .is_some();
                     }
                 }
             }
@@ -1714,12 +1801,12 @@ impl TimelineInspector {
                         )
                         .clicked()
                     {
-                        changed |= self.commit(target)?;
-                        if target.pending_transaction().is_none() {
-                            changed |= target
-                                .apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)?
-                                .is_some();
-                        }
+                        changed |= self.commit(target, gate)?;
+                        changed |= try_submit_editor(gate, target, |target| {
+                            target.apply_clip_field_edit(id, ClipFieldEdit::ConvertToLinear, None)
+                        })?
+                        .flatten()
+                        .is_some();
                     }
                     let overlay_on = target.session().show_clip_warp_overlay;
                     if ui
@@ -1737,10 +1824,12 @@ impl TimelineInspector {
         Ok(changed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fade_fields(
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         item: SelectedItem,
         incoming: bool,
         fade: FadeEnvelope,
@@ -1792,15 +1881,16 @@ impl TimelineInspector {
                         .on_hover_text("Drag the label to adjust the value")
                 })
                 .inner;
-            changed |= self.scrub_fade(ui, target, item, binding, &response)?;
+            changed |= self.scrub_fade(ui, target, gate, item, binding, &response)?;
             let id = ui.make_persistent_id(field.id());
-            changed |= self.text_field(ui, target, item, binding, id, width)?;
+            changed |= self.text_field(ui, target, gate, item, binding, id, width)?;
         }
         if let Some(curve) = curve
             && let SelectedItem::Clip(_, id) = item
         {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
+            changed |= self.commit(target, gate)?;
+            sync_gate(gate, target);
+            if !gate.can_submit() {
                 return Ok(changed);
             }
             self.end_fade_drag(target);
@@ -1812,13 +1902,15 @@ impl TimelineInspector {
                 curve,
                 ..fade_envelope(clip, incoming)?
             });
-            changed |= target
-                .apply_clip_field_edit(
+            changed |= try_submit_editor(gate, target, |target| {
+                target.apply_clip_field_edit(
                     id,
                     ClipFieldEdit::FadeEnvelope { incoming, envelope },
                     None,
-                )?
-                .is_some();
+                )
+            })?
+            .flatten()
+            .is_some();
         }
         Ok(changed)
     }
@@ -1827,6 +1919,7 @@ impl TimelineInspector {
         &mut self,
         ui: &Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         item: SelectedItem,
         field: Field,
         response: &egui::Response,
@@ -1837,8 +1930,9 @@ impl TimelineInspector {
             && ui.input(|input| input.focused && !input.key_pressed(Key::Escape))
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
         {
-            changed |= self.commit(target)?;
-            if target.pending_transaction().is_some() {
+            changed |= self.commit(target, gate)?;
+            sync_gate(gate, target);
+            if !gate.can_submit() {
                 return Ok(changed);
             }
             self.end_fade_drag(target);
@@ -1854,7 +1948,8 @@ impl TimelineInspector {
                 draft: None,
             });
         }
-        if target.pending_transaction().is_none()
+        sync_gate(gate, target);
+        if gate.can_submit()
             && let Some(drag) = &mut self.fade_drag
             && drag.id == response.id
             && (response.dragged() || response.drag_stopped())
@@ -1871,13 +1966,12 @@ impl TimelineInspector {
                 && let Field::Fade(incoming, field) = field
             {
                 let edit = fade_edit(target.doc(), clip, incoming, field, value)?;
-                changed |= target
-                    .apply_clip_field_edit(
-                        clip,
-                        edit,
-                        immediate.then_some(CoalesceKey(drag.id.value())),
-                    )?
-                    .is_some();
+                let coalesce = immediate.then_some(CoalesceKey(drag.id.value()));
+                changed |= try_submit_editor(gate, target, |target| {
+                    target.apply_clip_field_edit(clip, edit, coalesce)
+                })?
+                .flatten()
+                .is_some();
                 drag.stamp = target.doc().stamp();
             }
             if response.drag_stopped() {
@@ -1897,19 +1991,22 @@ impl TimelineInspector {
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         item: SelectedItem,
         field: Field,
         width: f32,
     ) -> Result<bool> {
         ui.label(field.label());
         let id = ui.make_persistent_id(field);
-        self.text_field(ui, target, item, field, id, width)
+        self.text_field(ui, target, gate, item, field, id, width)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn text_field(
         &mut self,
         ui: &mut Ui,
         target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
         item: SelectedItem,
         field: Field,
         id: Id,
@@ -1944,7 +2041,7 @@ impl TimelineInspector {
                 draft.text = text;
             }
         } else if response.has_focus() || response.changed() {
-            changed |= self.commit(target)?;
+            changed |= self.commit(target, gate)?;
             self.draft = Some(FieldDraft {
                 id,
                 stamp: target.doc().stamp(),
@@ -1958,16 +2055,21 @@ impl TimelineInspector {
         if self.draft.as_ref().is_some_and(|draft| draft.id == id)
             && (!response.has_focus() || response.lost_focus())
         {
-            changed |= self.commit(target)?;
+            changed |= self.commit(target, gate)?;
         }
         Ok(changed)
     }
 
-    fn commit(&mut self, target: &mut TimelineEditor<'_>) -> Result<bool> {
+    fn commit(
+        &mut self,
+        target: &mut TimelineEditor<'_>,
+        gate: &mut FrameEditGate,
+    ) -> Result<bool> {
         let Some(draft) = self.draft.take() else {
             return Ok(false);
         };
-        if target.pending_transaction().is_some() {
+        sync_gate(gate, target);
+        if !gate.can_submit() {
             return Ok(false);
         }
         let doc = target.doc();
@@ -1982,41 +2084,43 @@ impl TimelineInspector {
             return Ok(false);
         }
         let coalesce = Some(CoalesceKey(draft.id.value()));
-        let receipt = match (draft.item, draft.field, value) {
-            (SelectedItem::Key(track, id), Field::KeyTime, FieldValue::Ticks(v)) => {
-                target.apply_key_field_edit(track, id, KeyFieldEdit::Tick(v), coalesce)
+        let receipt = try_submit_editor(gate, target, |target| {
+            match (draft.item, draft.field, value) {
+                (SelectedItem::Key(track, id), Field::KeyTime, FieldValue::Ticks(v)) => {
+                    target.apply_key_field_edit(track, id, KeyFieldEdit::Tick(v), coalesce)
+                }
+                (SelectedItem::Key(track, id), Field::Value, FieldValue::Scalar(v)) => {
+                    target.apply_key_field_edit(track, id, KeyFieldEdit::Value(v), coalesce)
+                }
+                (SelectedItem::Marker(_, id), field, value) => {
+                    let edit = match (field, value) {
+                        (Field::Label, FieldValue::Label(v)) => MarkerFieldEdit::Label(v),
+                        (Field::Start, FieldValue::Ticks(v)) => MarkerFieldEdit::Start(v),
+                        (Field::Duration, FieldValue::Ticks(v)) => MarkerFieldEdit::Duration(v),
+                        _ => return Err(CoreError::EditRejected("invalid marker field")),
+                    };
+                    target.apply_marker_field_edit(id, edit, coalesce)
+                }
+                (SelectedItem::Clip(_, id), field, value) => {
+                    let edit = match (field, value) {
+                        (Field::Start, FieldValue::Ticks(v)) => ClipFieldEdit::Start(v),
+                        (Field::Duration, FieldValue::Ticks(v)) => ClipFieldEdit::Duration(v),
+                        (Field::SourceIn, FieldValue::Ticks(v)) => ClipFieldEdit::SourceIn(v),
+                        (Field::FadeIn, FieldValue::Ticks(v)) => ClipFieldEdit::FadeIn(v),
+                        (Field::FadeOut, FieldValue::Ticks(v)) => ClipFieldEdit::FadeOut(v),
+                        (Field::Speed, FieldValue::Scalar(v)) => ClipFieldEdit::LinearSpeed(v),
+                        (Field::Fade(incoming, field), value) => {
+                            fade_edit(target.doc(), id, incoming, field, value)?
+                        }
+                        _ => return Err(CoreError::EditRejected("invalid clip field")),
+                    };
+                    target.apply_clip_field_edit(id, edit, coalesce)
+                }
+                _ => Err(CoreError::EditRejected("invalid key field")),
             }
-            (SelectedItem::Key(track, id), Field::Value, FieldValue::Scalar(v)) => {
-                target.apply_key_field_edit(track, id, KeyFieldEdit::Value(v), coalesce)
-            }
-            (SelectedItem::Marker(_, id), field, value) => {
-                let edit = match (field, value) {
-                    (Field::Label, FieldValue::Label(v)) => MarkerFieldEdit::Label(v),
-                    (Field::Start, FieldValue::Ticks(v)) => MarkerFieldEdit::Start(v),
-                    (Field::Duration, FieldValue::Ticks(v)) => MarkerFieldEdit::Duration(v),
-                    _ => return Err(CoreError::EditRejected("invalid marker field")),
-                };
-                target.apply_marker_field_edit(id, edit, coalesce)
-            }
-            (SelectedItem::Clip(_, id), field, value) => {
-                let edit = match (field, value) {
-                    (Field::Start, FieldValue::Ticks(v)) => ClipFieldEdit::Start(v),
-                    (Field::Duration, FieldValue::Ticks(v)) => ClipFieldEdit::Duration(v),
-                    (Field::SourceIn, FieldValue::Ticks(v)) => ClipFieldEdit::SourceIn(v),
-                    (Field::FadeIn, FieldValue::Ticks(v)) => ClipFieldEdit::FadeIn(v),
-                    (Field::FadeOut, FieldValue::Ticks(v)) => ClipFieldEdit::FadeOut(v),
-                    (Field::Speed, FieldValue::Scalar(v)) => ClipFieldEdit::LinearSpeed(v),
-                    (Field::Fade(incoming, field), value) => {
-                        fade_edit(doc, id, incoming, field, value)?
-                    }
-                    _ => return Err(CoreError::EditRejected("invalid clip field")),
-                };
-                target.apply_clip_field_edit(id, edit, coalesce)
-            }
-            _ => return Err(CoreError::EditRejected("invalid key field")),
-        };
+        })?;
         target.break_history_coalescing();
-        Ok(receipt?.is_some())
+        Ok(receipt.flatten().is_some())
     }
 }
 
@@ -2103,8 +2207,32 @@ fn loop_label(mode: ClipLoopMode) -> &'static str {
     }
 }
 
-fn can_edit(target: &TimelineEditor<'_>, item: SelectedItem) -> bool {
-    target.pending_transaction().is_none()
+fn sync_gate(gate: &mut FrameEditGate, target: &TimelineEditor<'_>) {
+    match target {
+        TimelineEditor::Workspace(ws) => gate.sync_workspace(ws),
+        TimelineEditor::Pane { host, .. } => gate.sync_host(host),
+    }
+    if target.pending_transaction().is_some() {
+        gate.mark_submitted();
+    }
+}
+
+fn try_submit_editor<T>(
+    gate: &mut FrameEditGate,
+    target: &mut TimelineEditor<'_>,
+    submit: impl FnOnce(&mut TimelineEditor<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    sync_gate(gate, target);
+    if !gate.can_submit() {
+        return Ok(None);
+    }
+    let result = submit(target);
+    sync_gate(gate, target);
+    result.map(Some)
+}
+
+fn can_edit(target: &TimelineEditor<'_>, item: SelectedItem, gate: FrameEditGate) -> bool {
+    gate.can_submit()
         && target
             .edit_capabilities()
             .contains(item.capability() | Caps::HISTORY)

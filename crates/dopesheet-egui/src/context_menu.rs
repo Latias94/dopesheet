@@ -4,7 +4,7 @@ use dopesheet::curve::{
 use dopesheet::error::{CoreError, Result};
 use dopesheet::interaction::{
     EditCapabilities as Caps, HitTarget, KeyClipboard, MirrorAxis, PasteOptions, PasteTimeMode,
-    QuantizeGrid, TimelineSession, TrackMapping, plan_breakdown_tween,
+    QuantizeGrid, TimelineSession, TrackMapping, plan_breakdown_tween, plan_time_extend,
 };
 use dopesheet::model::{TimelineDoc, TrackKind};
 use dopesheet::studio::{
@@ -298,10 +298,67 @@ impl ContextMenuState {
                     ..Default::default()
                 });
             }
+            StudioContextAction::TogglePinRow(track) => {
+                target
+                    .doc()
+                    .track(track)
+                    .ok_or(CoreError::InvalidHandle("track"))?;
+                target.toggle_pin_row(track);
+                return Ok(ContextExecutionResult {
+                    session_changed: true,
+                    ..Default::default()
+                });
+            }
             StudioContextAction::SetCurveIsolation(mode) => {
                 target.set_curve_isolation(mode);
                 return Ok(ContextExecutionResult {
                     session_changed: true,
+                    ..Default::default()
+                });
+            }
+            StudioContextAction::TimeExtend(spec) => {
+                if !caps.contains(Caps::KEY_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+                if spec.delta == Tick::ZERO {
+                    return Ok(ContextExecutionResult::default());
+                }
+                let delta = {
+                    let doc = target.doc();
+                    let session = target.session();
+                    let query = session.pane_query(doc)?;
+                    let mut tracks = Vec::new();
+                    for row in 0..query.row_count() {
+                        let Some(t) = query.track_at_row(row) else {
+                            continue;
+                        };
+                        let Some(entry) = doc.track(t) else {
+                            continue;
+                        };
+                        if matches!(
+                            entry.kind(),
+                            TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
+                        ) && doc.ensure_track_editable(t).is_ok()
+                            && !tracks.contains(&t)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                    if tracks.is_empty() {
+                        return Ok(ContextExecutionResult::default());
+                    }
+                    let delta = plan_time_extend(doc, spec, &tracks)?;
+                    if delta.forward_ops.is_empty() {
+                        return Ok(ContextExecutionResult::default());
+                    }
+                    if !caps.allows_delta(doc, &delta) {
+                        return Err(CoreError::EditRejected("missing edit capability"));
+                    }
+                    delta
+                };
+                let published = target.apply_edit(&delta, "Time extend")?.is_some();
+                return Ok(ContextExecutionResult {
+                    published,
                     ..Default::default()
                 });
             }
@@ -355,7 +412,7 @@ impl ContextMenuState {
                                 .doc()
                                 .track(t)
                                 .map(dopesheet::model::TrackEntry::kind),
-                            Some(TrackKind::Curve(_))
+                            Some(TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_))
                         )
                     })
                     .map_or(TrackMapping::SameTracks, TrackMapping::SingleTargetTrack);
