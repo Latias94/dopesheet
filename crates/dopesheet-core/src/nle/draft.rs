@@ -63,6 +63,10 @@ impl<'a> Draft<'a> {
         }
     }
 
+    pub(super) const fn follow_links(&self) -> bool {
+        matches!(self.options.link_policy, LinkEditPolicy::FollowLinks)
+    }
+
     /// Clones `orig_warp_track` into a fresh hidden [`CurveTrack`] and binds `right_clip`
     /// to the newly allocated track ID upon plan emission.
     pub fn clone_warp_curve_for_clip(
@@ -76,8 +80,12 @@ impl<'a> Draft<'a> {
             .ok_or(CoreError::InvalidHandle("clip warp curve"))?;
         let orig_curve = self.doc.curve_track(orig_warp_track)?.clone();
         let parent = orig_entry.parent();
+        if let Some(parent_id) = parent {
+            self.doc.ensure_track_editable(parent_id)?;
+        }
         let mut props = orig_entry.properties().clone();
         props.flags |= TrackFlags::HIDDEN;
+        props.flags.set(TrackFlags::SOLO, false);
         let allocator = self.track_alloc.get_or_insert_with(|| self.doc.clone());
         let new_track_id = allocator.add_track(parent, TrackKind::Curve(orig_curve.clone()))?;
         self.cloned_warps

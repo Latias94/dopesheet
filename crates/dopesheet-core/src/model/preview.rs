@@ -1233,6 +1233,7 @@ impl TimelineDoc {
             if slots.insert(track, index).is_some() {
                 return Err(CoreError::EditRejected("duplicate preview track"));
             }
+            self.ensure_track_editable(track)?;
         }
         let seq = self.next_preview_seq()?;
         self.prewarm_preview(tracks)?;
@@ -1276,6 +1277,9 @@ impl TimelineDoc {
         }
         if tracks.is_empty() {
             return Err(CoreError::EditRejected("breakdown needs a curve track"));
+        }
+        for &track in tracks {
+            self.ensure_track_editable(track)?;
         }
         let breakdowns = tracks
             .iter()
@@ -2060,5 +2064,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.preview.track_index(tracks[1]), None);
+    }
+
+    #[test]
+    fn begin_lease_and_begin_breakdown_lease_reject_locked_tracks() {
+        use crate::model::{TrackFlags, TrackProperties};
+
+        let mut doc = TimelineDoc::new(DocId(922));
+        let group = doc.add_track(None, TrackKind::Group).unwrap();
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+            .unwrap();
+        curve
+            .insert_key(CurveKey::new(Tick(20), 20.0, KeyTangent::default()))
+            .unwrap();
+        let track = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
+
+        // Direct lock on track rejects both begin_lease and begin_breakdown_lease.
+        doc.set_track_properties(
+            track,
+            TrackProperties {
+                flags: TrackFlags::LOCKED,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc.begin_lease(SessionId(1), &[track], KeyCollisionPolicy::Reject),
+            Err(CoreError::LockedTrack(track))
+        );
+        assert_eq!(
+            doc.begin_breakdown_lease(SessionId(1), &[track], Tick(10), None),
+            Err(CoreError::LockedTrack(track))
+        );
+        assert_eq!(doc.preview().active_lease(), None);
+
+        // Unlock track, lock ancestor group -> still rejected with LockedTrack(group).
+        doc.set_track_properties(track, TrackProperties::default())
+            .unwrap();
+        doc.set_track_properties(
+            group,
+            TrackProperties {
+                flags: TrackFlags::LOCKED,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc.begin_lease(SessionId(1), &[track], KeyCollisionPolicy::Reject),
+            Err(CoreError::LockedTrack(group))
+        );
+        assert_eq!(
+            doc.begin_breakdown_lease(SessionId(1), &[track], Tick(10), None),
+            Err(CoreError::LockedTrack(group))
+        );
+        assert_eq!(doc.preview().active_lease(), None);
     }
 }

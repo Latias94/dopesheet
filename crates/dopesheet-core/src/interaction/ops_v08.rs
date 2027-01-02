@@ -10,10 +10,11 @@ use alloc::{
 use core::f64::consts::{PI, TAU};
 
 use crate::curve::{
-    AngleUnit, EulerOrder, Interpolation, KeyTangent, TangentFlags, TangentMode, euler_to_quat,
-    quat_dot,
+    AngleUnit, EulerOrder, Interpolation, KeyTangent, QuatInterp, TangentFlags, TangentMode,
+    euler_to_quat, normalize_quat, quat_dot,
 };
 use crate::error::{CoreError, Result};
+use crate::eval::{evaluate_curve_at, evaluate_quat_at};
 use crate::id::{ClipId, KeyId, PayloadId, ScalarCurveRef, TrackId};
 use crate::model::doc::edit::same_modifiers;
 use crate::model::preview::{TangentRecalc, validate_curve_key};
@@ -25,7 +26,9 @@ use crate::time::{Tick, TickReal};
 use crate::transaction::{EditDelta, EditOp, same_key};
 use crate::view::GhostCurveSnapshot;
 
-use super::super::input::CurveSculptMode;
+use super::super::input::{AutoKeyMode, CurveSculptMode, TimeExtend, TimeExtendSide};
+pub use super::super::property::plan_set_compound_values_masked;
+use super::super::property::stage_curve_value_at_tick;
 use super::{
     KeyTrack, coincident, curve_key, curve_keys, finite, key_track, plan_insert_bezier_key_on_span,
 };
@@ -1618,6 +1621,412 @@ pub fn plan_set_track_ruler_pinned(
     Ok(delta)
 }
 
+// ============================================================================
+// v0.8.0 Core Authoring Planners — Multi-Track Insert, Auto-Key & Time Extend
+// ============================================================================
+
+fn stage_quat_value_at_tick(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    tick: Tick,
+    quat: [f64; 4],
+    allow_insert: bool,
+) -> Result<()> {
+    let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+    let TrackKind::Quat(quats) = entry.kind() else {
+        return Err(CoreError::TrackKindMismatch { track });
+    };
+    if let Ok(idx) = quats.times().binary_search(&tick) {
+        let normalized = quats.normalized_update(idx, quat)?;
+        doc.ensure_track_editable(track)?;
+        if quats.quats()[idx].map(f64::to_bits) == normalized.map(f64::to_bits) {
+            return Ok(());
+        }
+        let id = quats.dense_to_key()[idx];
+        let interp = quats.interps()[idx];
+        if quats.in_tangents().is_empty() {
+            delta.forward_ops.push(EditOp::UpdateQuatKey {
+                track,
+                id,
+                tick,
+                quat: normalized,
+                interp,
+            });
+        } else {
+            delta.forward_ops.push(EditOp::UpdateQuatHermiteKey {
+                track,
+                id,
+                tick,
+                quat: normalized,
+                interp,
+                in_tangent: quats.in_tangents()[idx],
+                out_tangent: quats.out_tangents()[idx],
+            });
+        }
+        delta.dirty_tracks.push(track);
+    } else {
+        let normalized = normalize_quat(quat)?;
+        if allow_insert {
+            doc.ensure_track_editable(track)?;
+            delta.forward_ops.push(EditOp::InsertQuatKey {
+                track,
+                tick,
+                quat: normalized,
+                interp: QuatInterp::Slerp,
+            });
+            delta.dirty_tracks.push(track);
+        }
+    }
+    Ok(())
+}
+
+fn stage_discrete_value_at_tick(
+    doc: &TimelineDoc,
+    delta: &mut EditDelta,
+    track: TrackId,
+    tick: Tick,
+    payload: PayloadId,
+    allow_insert: bool,
+) -> Result<()> {
+    let entry = doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+    let TrackKind::Discrete(discrete) = entry.kind() else {
+        return Err(CoreError::TrackKindMismatch { track });
+    };
+    if let Ok(idx) = discrete.times().binary_search(&tick) {
+        doc.ensure_track_editable(track)?;
+        if discrete.payloads()[idx] == payload {
+            return Ok(());
+        }
+        delta.forward_ops.push(EditOp::UpdateDiscreteKey {
+            track,
+            id: discrete.dense_to_key()[idx],
+            tick,
+            payload,
+        });
+        delta.dirty_tracks.push(track);
+    } else if allow_insert {
+        doc.ensure_track_editable(track)?;
+        delta.forward_ops.push(EditOp::InsertDiscreteKey {
+            track,
+            tick,
+            payload,
+        });
+        delta.dirty_tracks.push(track);
+    }
+    Ok(())
+}
+
+/// Inserts (or updates if a key already exists at `tick`) keys across `tracks` (`Curve`, `Quat`,
+/// and `Discrete`) by sampling each track's current evaluated value at `tick`.
+///
+/// - `Curve`: evaluates [`evaluate_curve_at`] and recalculates automatic tangents.
+/// - `Quat`: evaluates [`evaluate_quat_at`].
+/// - `Discrete`: captures the active/previous payload at or before `tick`, or `PayloadId(0)`.
+pub fn plan_insert_keys_at_tick(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    tick: Tick,
+) -> Result<EditDelta> {
+    let mut seen = BTreeSet::new();
+    let mut unique_tracks = Vec::with_capacity(tracks.len());
+    for &track in tracks {
+        if seen.insert(track) {
+            key_track(doc, track)?;
+            doc.ensure_track_editable(track)?;
+            unique_tracks.push(track);
+        }
+    }
+    let mut delta = EditDelta::new(doc, Vec::new());
+    let mut tangent_recalc = TangentRecalc::default();
+    for track in unique_tracks {
+        match key_track(doc, track)? {
+            KeyTrack::Curve(_) => {
+                let value = evaluate_curve_at(doc, track, tick.into(), None)?;
+                stage_curve_value_at_tick(
+                    doc,
+                    &mut delta,
+                    track,
+                    tick,
+                    value,
+                    true,
+                    &mut tangent_recalc,
+                )?;
+            }
+            KeyTrack::Quat(_) => {
+                let quat = evaluate_quat_at(doc, track, tick.into(), None)?;
+                stage_quat_value_at_tick(doc, &mut delta, track, tick, quat, true)?;
+            }
+            KeyTrack::Discrete(discrete) => {
+                let times = discrete.times();
+                let pos = times.partition_point(|&t| t <= tick);
+                let payload = if pos > 0 {
+                    discrete.payloads()[pos - 1]
+                } else {
+                    PayloadId(0)
+                };
+                stage_discrete_value_at_tick(doc, &mut delta, track, tick, payload, true)?;
+            }
+        }
+    }
+    Ok(delta)
+}
+
+/// Typed property value recorded by [`plan_auto_key`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutoKeyValue {
+    Scalar(f64),
+    Quat([f64; 4]),
+    Discrete(PayloadId),
+}
+
+/// One track value change supplied to [`plan_auto_key`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoKeyChange {
+    pub track: TrackId,
+    pub value: AutoKeyValue,
+}
+
+/// Plans an atomic Auto-Key update or insertion at `tick` according to `mode`.
+///
+/// - [`AutoKeyMode::Off`] returns `Ok(None)`.
+/// - [`AutoKeyMode::ReplaceOnly`] updates only tracks that already have a key at `tick`.
+/// - [`AutoKeyMode::InsertOrReplace`] updates existing keys at `tick` or inserts new keys.
+pub fn plan_auto_key(
+    doc: &TimelineDoc,
+    mode: AutoKeyMode,
+    tick: Tick,
+    changes: &[AutoKeyChange],
+) -> Result<Option<EditDelta>> {
+    let allow_insert = match mode {
+        AutoKeyMode::Off => return Ok(None),
+        AutoKeyMode::ReplaceOnly => false,
+        AutoKeyMode::InsertOrReplace => true,
+    };
+
+    // Validate all inputs up front and coalesce duplicate tracks (last-write-wins).
+    let mut coalesced = BTreeMap::<TrackId, (usize, AutoKeyValue)>::new();
+    for (order, &change) in changes.iter().enumerate() {
+        let entry = doc
+            .track(change.track)
+            .ok_or(CoreError::InvalidHandle("track"))?;
+        match (entry.kind(), change.value) {
+            (TrackKind::Curve(_), AutoKeyValue::Scalar(v)) => {
+                finite(v, "auto-key scalar value")?;
+            }
+            (TrackKind::Quat(_), AutoKeyValue::Quat(q)) => {
+                normalize_quat(q)?;
+            }
+            (TrackKind::Discrete(_), AutoKeyValue::Discrete(_)) => {}
+            _ => {
+                return Err(CoreError::TrackKindMismatch {
+                    track: change.track,
+                });
+            }
+        }
+        if allow_insert {
+            doc.ensure_track_editable(change.track)?;
+        }
+        coalesced.insert(change.track, (order, change.value));
+    }
+
+    let mut ordered: Vec<(usize, TrackId, AutoKeyValue)> = coalesced
+        .into_iter()
+        .map(|(track, (order, value))| (order, track, value))
+        .collect();
+    ordered.sort_unstable_by_key(|&(order, _, _)| order);
+
+    let mut delta = EditDelta::new(doc, Vec::new());
+    let mut tangent_recalc = TangentRecalc::default();
+    for (_, track, value) in ordered {
+        match value {
+            AutoKeyValue::Scalar(v) => {
+                stage_curve_value_at_tick(
+                    doc,
+                    &mut delta,
+                    track,
+                    tick,
+                    v,
+                    allow_insert,
+                    &mut tangent_recalc,
+                )?;
+            }
+            AutoKeyValue::Quat(q) => {
+                stage_quat_value_at_tick(doc, &mut delta, track, tick, q, allow_insert)?;
+            }
+            AutoKeyValue::Discrete(payload) => {
+                stage_discrete_value_at_tick(doc, &mut delta, track, tick, payload, allow_insert)?;
+            }
+        }
+    }
+
+    if delta.forward_ops.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(delta))
+    }
+}
+
+/// Translates all keys strictly on `spec.side` of `spec.pivot` across `tracks` (`Curve`, `Quat`,
+/// and `Discrete`) by `spec.delta`, rejecting track locks, tick overflow, and key-order
+/// collisions/inversions.
+pub fn plan_time_extend(
+    doc: &TimelineDoc,
+    spec: TimeExtend,
+    tracks: &[TrackId],
+) -> Result<EditDelta> {
+    let mut seen = BTreeSet::new();
+    let mut unique_tracks = Vec::with_capacity(tracks.len());
+    for &track in tracks {
+        if seen.insert(track) {
+            key_track(doc, track)?;
+            doc.ensure_track_editable(track)?;
+            unique_tracks.push(track);
+        }
+    }
+    let mut delta = EditDelta::new(doc, Vec::new());
+    if spec.delta == Tick::ZERO {
+        return Ok(delta);
+    }
+
+    let matches_side = |tick: Tick| match spec.side {
+        TimeExtendSide::Left => tick < spec.pivot,
+        TimeExtendSide::Right => tick > spec.pivot,
+    };
+
+    let mut tangent_recalc = TangentRecalc::default();
+    for track in unique_tracks {
+        let view = key_track(doc, track)?;
+        let (times, ids) = view.layout();
+        let n = times.len();
+        if n == 0 {
+            continue;
+        }
+        let mut new_times = Vec::with_capacity(n);
+        let mut shifted_indices = Vec::new();
+        for (i, &t) in times.iter().enumerate() {
+            if matches_side(t) {
+                let shifted = t
+                    .checked_add(spec.delta)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                new_times.push(shifted);
+                shifted_indices.push(i);
+            } else {
+                new_times.push(t);
+            }
+        }
+        if shifted_indices.is_empty() {
+            continue;
+        }
+        for pair in new_times.windows(2) {
+            if pair[1] <= pair[0] {
+                return Err(coincident());
+            }
+        }
+
+        match view {
+            KeyTrack::Curve(curve) => {
+                let mut keys = curve_keys(curve);
+                for &i in &shifted_indices {
+                    keys[i].tick = new_times[i];
+                }
+                let mut touched = BTreeSet::new();
+                let first = shifted_indices[0];
+                let last = shifted_indices[shifted_indices.len() - 1];
+                touched.insert(first);
+                touched.insert(last);
+                if let Some(prev) = first.checked_sub(1) {
+                    touched.insert(prev);
+                }
+                if last + 1 < n {
+                    touched.insert(last + 1);
+                }
+                if curve.cyclic_handles {
+                    touched.insert(0);
+                    touched.insert(n - 1);
+                }
+                tangent_recalc.run(&mut keys, touched, curve.smooth_mode, curve.cyclic_handles)?;
+                for &key in &keys {
+                    validate_curve_key(key)?;
+                }
+                let min_tick = times[0].min(new_times[0]);
+                let max_tick = times[n - 1].max(new_times[n - 1]);
+                let replacement = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, key)| (Some(ids[i]), key))
+                    .collect();
+                delta.forward_ops.push(EditOp::ReplaceCurveRange {
+                    track,
+                    min_tick,
+                    max_tick,
+                    keys: replacement,
+                });
+                delta.dirty_tracks.push(track);
+            }
+            KeyTrack::Quat(quats) => {
+                let has_tangents = !quats.in_tangents().is_empty();
+                let emit = |i: usize, ops: &mut Vec<EditOp>| {
+                    let id = ids[i];
+                    let tick = new_times[i];
+                    let quat = quats.quats()[i];
+                    let interp = quats.interps()[i];
+                    if has_tangents {
+                        ops.push(EditOp::UpdateQuatHermiteKey {
+                            track,
+                            id,
+                            tick,
+                            quat,
+                            interp,
+                            in_tangent: quats.in_tangents()[i],
+                            out_tangent: quats.out_tangents()[i],
+                        });
+                    } else {
+                        ops.push(EditOp::UpdateQuatKey {
+                            track,
+                            id,
+                            tick,
+                            quat,
+                            interp,
+                        });
+                    }
+                };
+                if spec.delta < Tick::ZERO {
+                    for &i in &shifted_indices {
+                        emit(i, &mut delta.forward_ops);
+                    }
+                } else {
+                    for &i in shifted_indices.iter().rev() {
+                        emit(i, &mut delta.forward_ops);
+                    }
+                }
+                delta.dirty_tracks.push(track);
+            }
+            KeyTrack::Discrete(discrete) => {
+                let emit = |i: usize, ops: &mut Vec<EditOp>| {
+                    ops.push(EditOp::UpdateDiscreteKey {
+                        track,
+                        id: ids[i],
+                        tick: new_times[i],
+                        payload: discrete.payloads()[i],
+                    });
+                };
+                if spec.delta < Tick::ZERO {
+                    for &i in &shifted_indices {
+                        emit(i, &mut delta.forward_ops);
+                    }
+                } else {
+                    for &i in shifted_indices.iter().rev() {
+                        emit(i, &mut delta.forward_ops);
+                    }
+                }
+                delta.dirty_tracks.push(track);
+            }
+        }
+    }
+    Ok(delta)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::{string::String, vec, vec::Vec};
@@ -2419,5 +2828,321 @@ mod tests {
             plan_insert_speed_ramp_point(&doc, cid, Tick(150), false),
             Err(CoreError::EditRejected(_))
         ));
+    }
+
+    fn quat_track_ref(doc: &TimelineDoc, id: TrackId) -> &QuatTrack {
+        let TrackKind::Quat(q) = doc.track(id).unwrap().kind() else {
+            panic!("expected quat track");
+        };
+        q
+    }
+
+    fn discrete_track_ref(doc: &TimelineDoc, id: TrackId) -> &DiscreteTrack {
+        let TrackKind::Discrete(d) = doc.track(id).unwrap().kind() else {
+            panic!("expected discrete track");
+        };
+        d
+    }
+
+    #[test]
+    fn v08_insert_keys_at_tick_samples_curve_quat_and_discrete_tracks() {
+        let mut doc = TimelineDoc::new(DocId(850));
+        let (ct, _) = add_curve(&mut doc, &[linear(0, 0.0), linear(100, 100.0)]);
+        let mut qt = QuatTrack::default();
+        qt.insert_key(Tick(0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+            .unwrap();
+        qt.insert_key(Tick(100), [0.0, 1.0, 0.0, 0.0], QuatInterp::Slerp)
+            .unwrap();
+        let qtrack = doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+        let empty_qtrack = doc
+            .add_track(None, TrackKind::Quat(QuatTrack::default()))
+            .unwrap();
+        let mut dt = DiscreteTrack::default();
+        dt.insert_key(Tick(10), PayloadId(42)).unwrap();
+        let dtrack = doc.add_track(None, TrackKind::Discrete(dt)).unwrap();
+        let empty_dtrack = doc
+            .add_track(None, TrackKind::Discrete(DiscreteTrack::default()))
+            .unwrap();
+
+        let delta = plan_insert_keys_at_tick(
+            &doc,
+            &[ct, ct, qtrack, empty_qtrack, dtrack, empty_dtrack],
+            Tick(50),
+        )
+        .unwrap();
+        let mut history = HistoryStack::default();
+        apply_and_record(&mut doc, &mut history, &delta);
+
+        assert_eq!(
+            doc.curve_track(ct).unwrap().times(),
+            &[Tick(0), Tick(50), Tick(100)]
+        );
+        assert!((doc.curve_track(ct).unwrap().values()[1] - 50.0).abs() < 1e-12);
+
+        let q = quat_track_ref(&doc, qtrack);
+        assert_eq!(q.times(), &[Tick(0), Tick(50), Tick(100)]);
+        // Halfway slerp between identity and 180° around Y is ~90° around Y: [0, sin(45°), 0, cos(45°)].
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        assert!((q.quats()[1][1] - s).abs() < 1e-9);
+        assert!((q.quats()[1][3] - s).abs() < 1e-9);
+
+        let eq = quat_track_ref(&doc, empty_qtrack);
+        assert_eq!(eq.times(), &[Tick(50)]);
+        assert_eq!(eq.quats()[0], [0.0, 0.0, 0.0, 1.0]);
+
+        let d = discrete_track_ref(&doc, dtrack);
+        assert_eq!(d.times(), &[Tick(10), Tick(50)]);
+        assert_eq!(d.payloads(), &[PayloadId(42), PayloadId(42)]);
+
+        let ed = discrete_track_ref(&doc, empty_dtrack);
+        assert_eq!(ed.times(), &[Tick(50)]);
+        assert_eq!(ed.payloads(), &[PayloadId(0)]);
+
+        // Re-inserting at the same tick produces a clean no-op.
+        let noop = plan_insert_keys_at_tick(&doc, &[ct, qtrack, dtrack], Tick(50)).unwrap();
+        assert!(noop.forward_ops.is_empty());
+
+        // Locked track rejects cleanly.
+        let mut props = doc.track(dtrack).unwrap().properties().clone();
+        props.flags.set(TrackFlags::LOCKED, true);
+        doc.set_track_properties(dtrack, props).unwrap();
+        assert!(matches!(
+            plan_insert_keys_at_tick(&doc, &[ct, dtrack], Tick(75)),
+            Err(CoreError::LockedTrack(t)) if t == dtrack
+        ));
+    }
+
+    #[test]
+    fn v08_plan_auto_key_supports_off_replace_only_and_insert_or_replace() {
+        let mut doc = TimelineDoc::new(DocId(851));
+        let (ct, _) = add_curve(&mut doc, &[linear(10, 5.0)]);
+        let mut qt = QuatTrack::default();
+        qt.insert_key(Tick(10), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+            .unwrap();
+        let qtrack = doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+        let dtrack = doc
+            .add_track(None, TrackKind::Discrete(DiscreteTrack::default()))
+            .unwrap();
+
+        let changes = [
+            AutoKeyChange {
+                track: ct,
+                value: AutoKeyValue::Scalar(12.0),
+            },
+            AutoKeyChange {
+                track: qtrack,
+                value: AutoKeyValue::Quat([0.0, 2.0, 0.0, 0.0]), // unnormalized -> normalized
+            },
+            AutoKeyChange {
+                track: dtrack,
+                value: AutoKeyValue::Discrete(PayloadId(9)),
+            },
+        ];
+
+        // 1. Off -> Ok(None).
+        assert!(
+            plan_auto_key(&doc, AutoKeyMode::Off, Tick(10), &changes)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. ReplaceOnly at Tick(20) where no track has a key -> Ok(None).
+        assert!(
+            plan_auto_key(&doc, AutoKeyMode::ReplaceOnly, Tick(20), &changes)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. ReplaceOnly at Tick(10) updates ct & qtrack, leaves empty dtrack untouched.
+        let delta = plan_auto_key(&doc, AutoKeyMode::ReplaceOnly, Tick(10), &changes)
+            .unwrap()
+            .unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        assert_eq!(doc.curve_track(ct).unwrap().values(), &[12.0]);
+        assert_eq!(
+            quat_track_ref(&doc, qtrack).quats()[0],
+            [0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(discrete_track_ref(&doc, dtrack).times(), []);
+
+        // 4. InsertOrReplace at Tick(20) inserts across all three tracks atomically.
+        let delta2 = plan_auto_key(&doc, AutoKeyMode::InsertOrReplace, Tick(20), &changes)
+            .unwrap()
+            .unwrap();
+        apply_delta(&mut doc, &delta2)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(doc.curve_track(ct).unwrap().times(), &[Tick(10), Tick(20)]);
+        assert_eq!(quat_track_ref(&doc, qtrack).times(), &[Tick(10), Tick(20)]);
+        assert_eq!(discrete_track_ref(&doc, dtrack).times(), &[Tick(20)]);
+        assert_eq!(discrete_track_ref(&doc, dtrack).payloads(), &[PayloadId(9)]);
+
+        // 5. Rejects non-finite scalar, zero quat, and mismatched track kind.
+        assert!(matches!(
+            plan_auto_key(
+                &doc,
+                AutoKeyMode::InsertOrReplace,
+                Tick(30),
+                &[AutoKeyChange {
+                    track: ct,
+                    value: AutoKeyValue::Scalar(f64::NAN),
+                }]
+            ),
+            Err(CoreError::NonFiniteOrOutOfDomain(_))
+        ));
+        assert!(matches!(
+            plan_auto_key(
+                &doc,
+                AutoKeyMode::InsertOrReplace,
+                Tick(30),
+                &[AutoKeyChange {
+                    track: qtrack,
+                    value: AutoKeyValue::Quat([0.0; 4]),
+                }]
+            ),
+            Err(CoreError::InvalidQuaternion)
+        ));
+        assert!(matches!(
+            plan_auto_key(
+                &doc,
+                AutoKeyMode::InsertOrReplace,
+                Tick(30),
+                &[AutoKeyChange {
+                    track: dtrack,
+                    value: AutoKeyValue::Scalar(1.0),
+                }]
+            ),
+            Err(CoreError::TrackKindMismatch { track }) if track == dtrack
+        ));
+    }
+
+    #[test]
+    fn v08_plan_time_extend_shifts_strict_sides_validates_locks_overflow_and_collisions() {
+        let mut doc = TimelineDoc::new(DocId(852));
+        let (ct, _) = add_curve(
+            &mut doc,
+            &[
+                linear(0, 0.0),
+                linear(10, 10.0),
+                linear(20, 20.0),
+                linear(30, 30.0),
+            ],
+        );
+        let mut qt = QuatTrack::default();
+        qt.insert_hermite_key(
+            Tick(0),
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.1, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        qt.insert_hermite_key(Tick(10), [0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4])
+            .unwrap();
+        qt.insert_hermite_key(Tick(20), [0.0, 1.0, 0.0, 0.0], [0.0; 4], [0.0; 4])
+            .unwrap();
+        let qtrack = doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+        let mut dt = DiscreteTrack::default();
+        dt.insert_key(Tick(0), PayloadId(1)).unwrap();
+        dt.insert_key(Tick(10), PayloadId(2)).unwrap();
+        dt.insert_key(Tick(20), PayloadId(3)).unwrap();
+        let dtrack = doc.add_track(None, TrackKind::Discrete(dt)).unwrap();
+
+        let tracks = [ct, qtrack, dtrack];
+        let mut history = HistoryStack::default();
+
+        // 1. Right side expand (+15): keys strictly > 10 move, key AT pivot 10 stays stationary!
+        let expand = plan_time_extend(
+            &doc,
+            TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick(15)),
+            &tracks,
+        )
+        .unwrap();
+        apply_and_record(&mut doc, &mut history, &expand);
+        assert_eq!(
+            doc.curve_track(ct).unwrap().times(),
+            &[Tick(0), Tick(10), Tick(35), Tick(45)]
+        );
+        assert_eq!(
+            quat_track_ref(&doc, qtrack).times(),
+            &[Tick(0), Tick(10), Tick(35)]
+        );
+        assert_eq!(
+            discrete_track_ref(&doc, dtrack).times(),
+            &[Tick(0), Tick(10), Tick(35)]
+        );
+
+        // 2. Right side contract (-10): safe without hitting pivot 10 -> [0, 10, 25, 35].
+        let contract = plan_time_extend(
+            &doc,
+            TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick(-10)),
+            &tracks,
+        )
+        .unwrap();
+        apply_and_record(&mut doc, &mut history, &contract);
+        assert_eq!(
+            doc.curve_track(ct).unwrap().times(),
+            &[Tick(0), Tick(10), Tick(25), Tick(35)]
+        );
+        assert_eq!(
+            discrete_track_ref(&doc, dtrack).times(),
+            &[Tick(0), Tick(10), Tick(25)]
+        );
+
+        // 3. Collision with stationary pivot key (25 - 15 = 10) rejected cleanly.
+        assert!(matches!(
+            plan_time_extend(
+                &doc,
+                TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick(-15)),
+                &tracks,
+            ),
+            Err(CoreError::EditRejected(_))
+        ));
+
+        // 4. Left side shift (-5): key strictly < 10 moves to -5, pivot 10 stays at 10.
+        let left = plan_time_extend(
+            &doc,
+            TimeExtend::new(Tick(10), TimeExtendSide::Left, Tick(-5)),
+            &tracks,
+        )
+        .unwrap();
+        apply_and_record(&mut doc, &mut history, &left);
+        assert_eq!(
+            doc.curve_track(ct).unwrap().times(),
+            &[Tick(-5), Tick(10), Tick(25), Tick(35)]
+        );
+
+        // 5. Overflow rejected cleanly.
+        assert_eq!(
+            plan_time_extend(
+                &doc,
+                TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick::MAX),
+                &tracks,
+            )
+            .unwrap_err(),
+            CoreError::ArithmeticOverflow
+        );
+
+        // 6. delta == 0 still validates locks before returning empty delta!
+        let noop = plan_time_extend(
+            &doc,
+            TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick::ZERO),
+            &tracks,
+        )
+        .unwrap();
+        assert!(noop.forward_ops.is_empty());
+
+        let mut props = doc.track(qtrack).unwrap().properties().clone();
+        props.flags.set(TrackFlags::LOCKED, true);
+        doc.set_track_properties(qtrack, props).unwrap();
+        assert_eq!(
+            plan_time_extend(
+                &doc,
+                TimeExtend::new(Tick(10), TimeExtendSide::Right, Tick::ZERO),
+                &tracks,
+            )
+            .unwrap_err(),
+            CoreError::LockedTrack(qtrack)
+        );
     }
 }

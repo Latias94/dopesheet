@@ -404,6 +404,12 @@ pub fn plan_bake_curve(
         };
         if keys.len() == 1 {
             keys[0].tangent.tangent_mode = old.tangent.tangent_mode;
+            keys[0].tangent.flags = old.tangent.flags;
+        } else if old.tangent.is_weighted() {
+            keys[0]
+                .tangent
+                .flags
+                .set(crate::curve::TangentFlags::WEIGHTED, true);
         }
     }
     if let Some(old) = range
@@ -415,6 +421,11 @@ pub fn plan_bake_curve(
         last.tangent.out_dt = old.tangent.out_dt;
         last.tangent.out_dv = old.tangent.out_dv;
         last.tangent.interpolation = old.tangent.interpolation;
+        if old.tangent.is_weighted() {
+            last.tangent
+                .flags
+                .set(crate::curve::TangentFlags::WEIGHTED, true);
+        }
     }
     validate_keys(&keys)?;
     let replacement = match_ids(curve, range, keys, options.preserve_key_ids);
@@ -2486,5 +2497,52 @@ mod tests {
         assert_eq!(history.redo_label(), Some("Set default value"));
         history.redo(&mut doc).unwrap().unwrap();
         assert!(error_at(doc.curve_track(track).unwrap().default_value(), 25.0) < f64::EPSILON);
+    }
+
+    #[test]
+    fn plan_bake_curve_preserves_weighted_flag_on_boundary_handles() {
+        let weighted_in = CurveKey::new(
+            Tick(10),
+            1.0,
+            KeyTangent {
+                in_dt: -6.0,
+                in_dv: -2.0,
+                out_dt: 4.0,
+                out_dv: 1.5,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Aligned,
+                flags: crate::curve::TangentFlags::WEIGHTED
+                    | crate::curve::TangentFlags::MIRRORED_WEIGHT,
+            },
+        );
+        let weighted_out = CurveKey::new(
+            Tick(30),
+            5.0,
+            KeyTangent {
+                in_dt: -4.0,
+                in_dv: -1.0,
+                out_dt: 8.0,
+                out_dv: 3.0,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Free,
+                flags: crate::curve::TangentFlags::WEIGHTED,
+            },
+        );
+        let (mut doc, track) = fixture(&[key(0, 0.0), weighted_in, weighted_out, key(50, 9.0)]);
+        let mut opts = BakeOptions::new(BakeStep::FixedTickStep(Tick(10)));
+        opts.range = Some((Tick(10), Tick(30)));
+        let plan = plan_bake_curve(&doc, track, ReadView::Committed, opts).unwrap();
+        let after = round_trip(&mut doc, track, plan);
+        let left_boundary = after.iter().find(|(_, k)| k.tick == Tick(10)).unwrap().1;
+        let right_boundary = after.iter().find(|(_, k)| k.tick == Tick(30)).unwrap().1;
+        assert!(left_boundary.tangent.is_weighted());
+        assert!(!left_boundary.tangent.is_mirrored_weight());
+        assert_eq!(left_boundary.tangent.in_dt, -6.0);
+        assert!(right_boundary.tangent.is_weighted());
+        assert_eq!(right_boundary.tangent.out_dt, 8.0);
+        assert_eq!(
+            right_boundary.tangent.interpolation,
+            Interpolation::CubicBezier
+        );
     }
 }

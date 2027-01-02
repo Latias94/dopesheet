@@ -157,10 +157,42 @@ pub fn plan_slip_with_options(
     edit_options: NleEditOptions,
 ) -> PlanResult<PlanOutcome> {
     if delta == 0 {
-        ensure_clip_editable_with_links(doc, clip, edit_options.link_policy)?;
+        let item = doc.clip(clip).ok_or(CoreError::InvalidHandle("clip"))?;
+        doc.ensure_track_editable(owner_of(doc, clip)?)?;
+        if edit_options.link_policy == LinkEditPolicy::FollowLinks
+            && let Some(group) = item.link_group
+        {
+            let links = doc
+                .link_group(group)
+                .ok_or(CoreError::InvalidHandle("link group"))?;
+            let allow_curve = links.clips().len() <= 1;
+            for &member in links.clips() {
+                doc.ensure_track_editable(owner_of(doc, member)?)?;
+                let peer = doc.clip(member).ok_or(CoreError::InvalidHandle("clip"))?;
+                validate_slip_member(member, peer.time_warp, allow_curve)?;
+            }
+        } else {
+            validate_slip_member(clip, item.time_warp, true)?;
+        }
         return Ok(PlanOutcome::NoChange);
     }
     slip(doc, clip, edit_options)?.plan(delta)
+}
+
+fn validate_slip_member(
+    id: ClipId,
+    time_warp: ClipTimeWarp,
+    allow_curve: bool,
+) -> super::geometry::GeometryResult<MotionKind> {
+    match time_warp {
+        ClipTimeWarp::Linear(_) => match slip_rate(time_warp) {
+            Some(rate) if rate.to_bits() == 1.0_f64.to_bits() => Ok(MotionKind::Slip),
+            Some(rate) => Ok(MotionKind::SlipScaled(rate.to_bits())),
+            None => Err(ConstraintBlocker::WarpBoundsExceeded(id)),
+        },
+        ClipTimeWarp::Curve(_) if allow_curve => Ok(MotionKind::Slip),
+        ClipTimeWarp::Curve(_) => Err(ConstraintBlocker::WarpBoundsExceeded(id)),
+    }
 }
 
 fn slip_motion_kind(
@@ -169,18 +201,10 @@ fn slip_motion_kind(
     time_warp: ClipTimeWarp,
     allow_curve: bool,
 ) -> MotionKind {
-    match time_warp {
-        ClipTimeWarp::Linear(_) => match slip_rate(time_warp) {
-            Some(rate) if rate.to_bits() == 1.0_f64.to_bits() => MotionKind::Slip,
-            Some(rate) => MotionKind::SlipScaled(rate.to_bits()),
-            None => {
-                edit.block(ConstraintBlocker::WarpBoundsExceeded(id));
-                MotionKind::Fixed
-            }
-        },
-        ClipTimeWarp::Curve(_) if allow_curve => MotionKind::Slip,
-        ClipTimeWarp::Curve(_) => {
-            edit.block(ConstraintBlocker::WarpBoundsExceeded(id));
+    match validate_slip_member(id, time_warp, allow_curve) {
+        Ok(kind) => kind,
+        Err(blocker) => {
+            edit.block(blocker);
             MotionKind::Fixed
         }
     }
@@ -338,13 +362,17 @@ pub fn plan_slide_with_options(
     edit_options: NleEditOptions,
 ) -> PlanResult<PlanOutcome> {
     if delta == 0 {
-        doc.ensure_track_editable(owner_of(doc, clip)?)?;
+        let (track, _, _) = slide_neighbors(doc, clip)?;
+        doc.ensure_track_editable(track)?;
         return Ok(PlanOutcome::NoChange);
     }
     slide(doc, clip, edit_options)?.plan(delta)
 }
 
-fn slide(doc: &TimelineDoc, id: ClipId, edit_options: NleEditOptions) -> PlanResult<Draft<'_>> {
+fn slide_neighbors(
+    doc: &TimelineDoc,
+    id: ClipId,
+) -> PlanResult<(crate::TrackId, Option<ClipId>, Option<ClipId>)> {
     let track = owner_of(doc, id)?;
     let clips = doc.clip_track(track)?.clips();
     let pos = clips
@@ -353,6 +381,33 @@ fn slide(doc: &TimelineDoc, id: ClipId, edit_options: NleEditOptions) -> PlanRes
         .ok_or(CoreError::InvalidHandle("clip"))?;
     let left_id = pos.checked_sub(1).map(|i| clips[i]);
     let right_id = clips.get(pos + 1).copied();
+    let b = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+    let b_end = b.range()?.end();
+    if let Some(a_id) = left_id {
+        let a_end = doc
+            .clip(a_id)
+            .ok_or(CoreError::InvalidHandle("clip"))?
+            .range()?
+            .end();
+        if a_end > b_end {
+            return Err(ConstraintBlocker::SlideUnorderedBoundaries.into());
+        }
+    }
+    if let Some(c_id) = right_id {
+        let c_end = doc
+            .clip(c_id)
+            .ok_or(CoreError::InvalidHandle("clip"))?
+            .range()?
+            .end();
+        if b_end > c_end {
+            return Err(ConstraintBlocker::SlideUnorderedBoundaries.into());
+        }
+    }
+    Ok((track, left_id, right_id))
+}
+
+fn slide(doc: &TimelineDoc, id: ClipId, edit_options: NleEditOptions) -> PlanResult<Draft<'_>> {
+    let (track, left_id, right_id) = slide_neighbors(doc, id)?;
 
     let mut edit = Draft::new(doc, edit_options);
     let b = edit.clip(id)?.clone();
@@ -363,10 +418,6 @@ fn slide(doc: &TimelineDoc, id: ClipId, edit_options: NleEditOptions) -> PlanRes
 
     if let Some(a_id) = left_id {
         let a = edit.clip(a_id)?.clone();
-        let a_end = a.range()?.end();
-        if a_end > b_end {
-            return Err(ConstraintBlocker::SlideUnorderedBoundaries.into());
-        }
         min_bound = a.start.diff_i128(b.start);
         edit.put(track, a, MotionKind::Tail)?;
     }
@@ -376,9 +427,6 @@ fn slide(doc: &TimelineDoc, id: ClipId, edit_options: NleEditOptions) -> PlanRes
     if let Some(c_id) = right_id {
         let c = edit.clip(c_id)?.clone();
         let c_end = c.range()?.end();
-        if b_end > c_end {
-            return Err(ConstraintBlocker::SlideUnorderedBoundaries.into());
-        }
         max_bound = c_end.diff_i128(b_end);
         edit.put(track, c, MotionKind::Head)?;
     }

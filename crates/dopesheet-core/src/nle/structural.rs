@@ -18,8 +18,8 @@ use super::{
     PlanOutcome, PlanResult, RippleOptions, SpanningClipPolicy, SplitRecord,
 };
 
-/// Clones a warp [`CurveTrack`] and its [`TrackProperties`] (marking it [`TrackFlags::HIDDEN`])
-/// for an independent right split fragment.
+/// Clones a warp [`CurveTrack`] and its [`TrackProperties`] (marking it [`TrackFlags::HIDDEN`]
+/// and stripping [`TrackFlags::SOLO`]) for an independent right split fragment.
 pub fn clone_warp_curve_on_split(
     doc: &TimelineDoc,
     warp_track: TrackId,
@@ -30,7 +30,53 @@ pub fn clone_warp_curve_on_split(
     let curve = doc.curve_track(warp_track)?.clone();
     let mut properties = entry.properties().clone();
     properties.flags |= TrackFlags::HIDDEN;
+    properties.flags.set(TrackFlags::SOLO, false);
     Ok((curve, properties))
+}
+
+/// Resolves clip participants from `seeds`, expanding link groups only under
+/// [`LinkEditPolicy::FollowLinks`].
+fn resolve_linked_scope(
+    doc: &TimelineDoc,
+    seeds: impl IntoIterator<Item = ClipId>,
+    link_policy: LinkEditPolicy,
+) -> Result<BTreeSet<ClipId>> {
+    expand_members(doc, seeds, link_policy)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpanRelation {
+    Disjoint,
+    Contained,
+    PartialOverlap,
+}
+
+/// Classifies `placement` against a sorted, disjoint slice of excised `spans`.
+fn classify_span_relation(placement: TickRange, spans: &[TickRange]) -> SpanRelation {
+    let mut overlaps = false;
+    let mut cursor = placement.start();
+    let end = placement.end();
+    for &span in spans {
+        if span.end() <= cursor {
+            continue;
+        }
+        if span.start() >= end {
+            break;
+        }
+        overlaps = true;
+        if span.start() > cursor {
+            return SpanRelation::PartialOverlap;
+        }
+        cursor = cursor.max(span.end());
+        if cursor >= end {
+            return SpanRelation::Contained;
+        }
+    }
+    if overlaps {
+        SpanRelation::PartialOverlap
+    } else {
+        SpanRelation::Disjoint
+    }
 }
 
 fn validate_scope_track(doc: &TimelineDoc, track: TrackId) -> Result<()> {
@@ -140,15 +186,32 @@ pub fn plan_ripple_with_options(
         for &track in scope.selected.iter() {
             doc.ensure_track_editable(track)?;
         }
+        let mut blocked = None;
+        let mut span_blocked = None;
         scope.visit_ripple_participants(
             pivot,
             options.spanning,
-            |_| {},
-            |id| doc.ensure_track_editable(owner_of(doc, id)?),
+            edit_options.link_policy,
+            |id| {
+                blocked.get_or_insert(ConstraintBlocker::SpanningClipBlocked(id));
+            },
+            |id| {
+                doc.ensure_track_editable(owner_of(doc, id)?)?;
+                if options.spanning != SpanningClipPolicy::AutoSplit {
+                    let clip = doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+                    if spans(clip, pivot)? {
+                        span_blocked.get_or_insert(ConstraintBlocker::SpanningClipBlocked(id));
+                    }
+                }
+                Ok(())
+            },
         )?;
         scope.visit_markers(pivot, None, options.markers, |track, _, _| {
             doc.ensure_track_editable(track)
         })?;
+        if let Some(blocker) = blocked.or(span_blocked) {
+            return Err(blocker.into());
+        }
         return Ok(PlanOutcome::NoChange);
     }
     ripple(doc, tracks, pivot, options, edit_options)?.plan(delta)
@@ -166,22 +229,26 @@ fn ripple<'a>(
     for &track in scope.selected.iter() {
         draft.check_lock(track);
     }
-    let mut participants = BTreeSet::new();
-    scope.visit_ripple_participants(
+    let mut seeds = BTreeSet::new();
+    scope.visit_ripple_seeds(
         pivot,
         options.spanning,
         |id| draft.block(ConstraintBlocker::SpanningClipBlocked(id)),
         |id| {
-            participants.insert(id);
+            seeds.insert(id);
             Ok(())
         },
     )?;
+    let participants = resolve_linked_scope(doc, seeds, edit_options.link_policy)?;
+    let follow_links = draft.follow_links();
     let mut split_groups = BTreeSet::new();
     for &id in &participants {
         let clip = draft.clip(id)?;
         if spans(clip, pivot)? {
             if options.spanning == SpanningClipPolicy::AutoSplit {
-                split_groups.extend(clip.link_group);
+                if follow_links {
+                    split_groups.extend(clip.link_group);
+                }
             } else {
                 draft.block(ConstraintBlocker::SpanningClipBlocked(id));
             }
@@ -202,7 +269,9 @@ fn ripple<'a>(
                     &mut right_groups,
                 )?;
             }
-        } else if let Some(group) = clip.link_group.filter(|id| split_groups.contains(id)) {
+        } else if follow_links
+            && let Some(group) = clip.link_group.filter(|id| split_groups.contains(id))
+        {
             if clip.start >= pivot {
                 let mut right = clip.clone();
                 right.link_group = None;
@@ -288,7 +357,7 @@ fn split_many<'a>(
 ) -> PlanResult<Draft<'a>> {
     let mut draft = Draft::new(doc, options);
     let mut groups = RightGroups::new();
-    for member in expand_members(doc, ids.iter().copied(), options.link_policy)? {
+    for member in resolve_linked_scope(doc, ids.iter().copied(), options.link_policy)? {
         let peer = draft.clip(member)?;
         if spans(peer, cut)? {
             let owner = owner_of(doc, member)?;
@@ -671,7 +740,7 @@ fn ripple_delete_clips<'a>(
     edit: NleEditOptions,
 ) -> PlanResult<Option<Draft<'a>>> {
     let scope = Scope::new(doc, ripple_tracks)?;
-    let delete_set = expand_members(doc, clips.iter().copied(), edit.link_policy)?;
+    let delete_set = resolve_linked_scope(doc, clips.iter().copied(), edit.link_policy)?;
     if delete_set.is_empty() {
         for &track in scope.selected.iter() {
             doc.ensure_track_editable(track)?;
@@ -717,9 +786,10 @@ fn ripple_delete_clips<'a>(
             }
         }
     }
-    let participants = expand_members(doc, seeds, edit.link_policy)?;
+    let participants = resolve_linked_scope(doc, seeds, edit.link_policy)?;
+    let follow_links = draft.follow_links();
     let mut group_info = BTreeMap::<LinkGroupId, MultiSpanGroupInfo>::new();
-    if edit.link_policy == LinkEditPolicy::FollowLinks {
+    if follow_links {
         for &id in &participants {
             if delete_set.contains(&id) {
                 continue;
@@ -729,22 +799,28 @@ fn ripple_delete_clips<'a>(
                 continue;
             };
             let placement = clip.range()?;
-            let overlaps_any = spans.iter().any(|&span| placement.overlaps(span));
+            let relation = classify_span_relation(placement, &spans);
             let info = group_info.entry(group).or_default();
-            if overlaps_any {
-                info.cuts_group = true;
-                match options.spanning {
-                    SpanningClipPolicy::AutoSplit => {
-                        for (piece_s, _) in subtract_spans(placement, &spans) {
-                            info.record_bucket(span_bucket(piece_s, &spans));
+            match relation {
+                SpanRelation::Disjoint => {
+                    info.record_bucket(span_bucket(placement.start(), &spans));
+                }
+                SpanRelation::Contained => {
+                    info.cuts_group = true;
+                }
+                SpanRelation::PartialOverlap => {
+                    info.cuts_group = true;
+                    match options.spanning {
+                        SpanningClipPolicy::AutoSplit => {
+                            for (piece_s, _) in subtract_spans(placement, &spans) {
+                                info.record_bucket(span_bucket(piece_s, &spans));
+                            }
+                        }
+                        SpanningClipPolicy::ShiftDownstreamOnly | SpanningClipPolicy::Block => {
+                            info.record_bucket(span_bucket(placement.start(), &spans));
                         }
                     }
-                    SpanningClipPolicy::ShiftDownstreamOnly | SpanningClipPolicy::Block => {
-                        info.record_bucket(span_bucket(placement.start(), &spans));
-                    }
                 }
-            } else {
-                info.record_bucket(span_bucket(placement.start(), &spans));
             }
         }
     }
@@ -758,48 +834,52 @@ fn ripple_delete_clips<'a>(
         let clip = draft.clip(id)?;
         let owner = owner_of(doc, id)?;
         let placement = clip.range()?;
-        let overlaps_any = spans.iter().any(|&span| placement.overlaps(span));
+        let relation = classify_span_relation(placement, &spans);
         let info = clip
             .link_group
-            .filter(|_| edit.link_policy == LinkEditPolicy::FollowLinks)
+            .filter(|_| follow_links)
             .and_then(|group| group_info.get(&group));
-        if !overlaps_any {
-            if let Some(info) = info {
-                if info.cuts_group {
-                    let bucket = span_bucket(placement.start(), &spans);
-                    let shift = shift_for_bucket(bucket, &spans)?;
-                    if options.spanning == SpanningClipPolicy::AutoSplit
-                        && info.min_bucket != info.max_bucket
-                        && Some(bucket) != info.min_bucket
-                    {
-                        let group = clip.link_group.expect("grouped clip");
-                        let motion = if shift == 0 {
-                            MotionKind::Fixed
-                        } else {
-                            MotionKind::FixedShift(shift)
-                        };
-                        let mut moved = clip.clone();
-                        moved.link_group = None;
-                        right_groups.entry((group, bucket)).or_default().push(id);
-                        draft.put(owner, moved, motion)?;
-                    } else if shift != 0 {
-                        draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+        match relation {
+            SpanRelation::Disjoint => {
+                if let Some(info) = info {
+                    if info.cuts_group {
+                        let bucket = span_bucket(placement.start(), &spans);
+                        let shift = shift_for_bucket(bucket, &spans)?;
+                        if info.min_bucket != info.max_bucket && Some(bucket) != info.min_bucket {
+                            let group = clip.link_group.expect("grouped clip");
+                            let motion = if shift == 0 {
+                                MotionKind::Fixed
+                            } else {
+                                MotionKind::FixedShift(shift)
+                            };
+                            let mut moved = clip.clone();
+                            moved.link_group = None;
+                            right_groups.entry((group, bucket)).or_default().push(id);
+                            draft.put(owner, moved, motion)?;
+                        } else if shift != 0 {
+                            draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                        }
+                    } else {
+                        // Uncut link group moves rigidly together (mirroring `ripple_delete`).
+                        let group_bucket = info.max_bucket.unwrap_or(0);
+                        let shift = shift_for_bucket(group_bucket, &spans)?;
+                        if shift != 0 {
+                            draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
+                        }
                     }
                 } else {
-                    // Uncut link group moves rigidly together (mirroring `ripple_delete`).
-                    let group_bucket = info.max_bucket.unwrap_or(0);
-                    let shift = shift_for_bucket(group_bucket, &spans)?;
+                    let shift = cumulative_closed_shift(placement.start(), &spans)?;
                     if shift != 0 {
                         draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
                     }
                 }
-            } else {
-                let shift = cumulative_closed_shift(placement.start(), &spans)?;
-                if shift != 0 {
-                    draft.put(owner, clip.clone(), MotionKind::FixedShift(shift))?;
-                }
+                continue;
             }
-            continue;
+            SpanRelation::Contained => {
+                draft.remove(owner, id)?;
+                continue;
+            }
+            SpanRelation::PartialOverlap => {}
         }
         match options.spanning {
             SpanningClipPolicy::Block => {
@@ -829,7 +909,8 @@ fn ripple_delete_clips<'a>(
                     } else {
                         MotionKind::FixedShift(first_shift)
                     };
-                    if let Some(group) = clip.link_group
+                    if follow_links
+                        && let Some(group) = clip.link_group
                         && info.is_some_and(|info| {
                             info.min_bucket != info.max_bucket
                                 && Some(first_bucket) != info.min_bucket
@@ -858,7 +939,7 @@ fn ripple_delete_clips<'a>(
                             draft.clone_warp_curve_for_clip(right_id, warp_track)?;
                         }
                         let split_idx = draft.splits.len();
-                        if let Some(group) = clip.link_group {
+                        if follow_links && let Some(group) = clip.link_group {
                             right_groups
                                 .entry((group, piece_bucket))
                                 .or_default()
@@ -913,11 +994,6 @@ fn ripple_delete_clips<'a>(
     Ok(Some(draft))
 }
 
-fn spans_range(placement: TickRange, range: TickRange) -> bool {
-    placement.overlaps(range)
-        && (placement.start() < range.start() || placement.end() > range.end())
-}
-
 fn ripple_delete<'a>(
     doc: &'a TimelineDoc,
     tracks: &[TrackId],
@@ -932,13 +1008,14 @@ fn ripple_delete<'a>(
     for &track in scope.selected.iter() {
         draft.check_lock(track);
     }
+    let spans = [range];
     let mut seeds = BTreeSet::new();
     for id in scope.selected_clips() {
         let placement = draft.clip(id)?.range()?;
         if placement.end() <= range.start() {
             continue;
         }
-        if spans_range(placement, range) {
+        if classify_span_relation(placement, &spans) == SpanRelation::PartialOverlap {
             match spanning {
                 SpanningClipPolicy::Block => {
                     draft.block(ConstraintBlocker::SpanningClipBlocked(id));
@@ -950,38 +1027,49 @@ fn ripple_delete<'a>(
         }
         seeds.insert(id);
     }
-    let participants = expand_members(doc, seeds, edit_options.link_policy)?;
+    let participants = resolve_linked_scope(doc, seeds, edit_options.link_policy)?;
+    let follow_links = draft.follow_links();
     if spanning != SpanningClipPolicy::AutoSplit {
         for &id in &participants {
-            if spans_range(draft.clip(id)?.range()?, range) {
+            if classify_span_relation(draft.clip(id)?.range()?, &spans)
+                == SpanRelation::PartialOverlap
+            {
                 draft.block(ConstraintBlocker::SpanningClipBlocked(id));
             }
         }
     }
     let mut group_sides = BTreeMap::<LinkGroupId, (bool, bool, bool)>::new();
-    for &id in &participants {
-        let clip = draft.clip(id)?;
-        if let Some(group) = clip.link_group {
-            let placement = clip.range()?;
-            let (left, right, cut) = group_sides.entry(group).or_default();
-            *left |= clip.start < range.start();
-            *right |= placement.end() > range.end();
-            *cut |= placement.overlaps(range);
+    if follow_links {
+        for &id in &participants {
+            let clip = draft.clip(id)?;
+            if let Some(group) = clip.link_group {
+                let placement = clip.range()?;
+                let (left, right, cut) = group_sides.entry(group).or_default();
+                *left |= clip.start < range.start();
+                *right |= placement.end() > range.end();
+                *cut |= placement.overlaps(range);
+            }
         }
     }
     let mut right_groups = RightGroups::new();
     for id in participants {
         let clip = draft.clip(id)?;
         let placement = clip.range()?;
-        if spanning != SpanningClipPolicy::AutoSplit && spans_range(placement, range) {
+        let relation = classify_span_relation(placement, &spans);
+        if spanning != SpanningClipPolicy::AutoSplit && relation == SpanRelation::PartialOverlap {
             continue;
         }
         let owner = owner_of(doc, id)?;
-        let (left, right, cuts_group) = clip
+        let (left, right, cuts_group) = if follow_links {
+            clip.link_group
+                .map_or((false, false, false), |group| group_sides[&group])
+        } else {
+            (false, false, false)
+        };
+        let divided = clip
             .link_group
-            .map_or((false, false, false), |group| group_sides[&group]);
-        let divided = clip.link_group.filter(|_| left && right && cuts_group);
-        if placement.overlaps(range) {
+            .filter(|_| follow_links && left && right && cuts_group);
+        if relation != SpanRelation::Disjoint {
             cut_overlap(
                 &mut draft,
                 owner,
@@ -1092,7 +1180,9 @@ fn split_clip(
         draft.clone_warp_curve_for_clip(right, warp_track)?;
     }
     draft.put(track, left, MotionKind::Fixed)?;
-    if let Some(group) = clip.link_group {
+    if draft.follow_links()
+        && let Some(group) = clip.link_group
+    {
         groups.entry(group).or_default().push(right);
     }
     draft.splits.push(SplitRecord {
@@ -1115,7 +1205,9 @@ fn finish_groups(draft: &mut Draft<'_>, right_groups: RightGroups) -> Result<()>
         ids.insert(old, draft.link_right_fragments(clips)?);
     }
     for split in &mut draft.splits {
-        split.right_link_group = split.old_link_group.map(|group| ids[&group]);
+        split.right_link_group = split
+            .old_link_group
+            .and_then(|group| ids.get(&group).copied());
     }
     Ok(())
 }
@@ -1148,14 +1240,13 @@ impl<'a> Scope<'a> {
             .flat_map(|track| track.clips().iter().copied())
     }
 
-    fn visit_ripple_participants(
+    fn visit_ripple_seeds(
         &self,
         pivot: Tick,
         spanning: SpanningClipPolicy,
         mut blocked: impl FnMut(ClipId),
         mut visit: impl FnMut(ClipId) -> Result<()>,
     ) -> Result<()> {
-        let mut expanded = BTreeSet::new();
         for id in self.selected_clips() {
             let clip = self.doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
             if clip.start < pivot {
@@ -1171,7 +1262,25 @@ impl<'a> Scope<'a> {
                     SpanningClipPolicy::AutoSplit => (),
                 }
             }
-            if let Some(group) = clip.link_group {
+            visit(id)?;
+        }
+        Ok(())
+    }
+
+    fn visit_ripple_participants(
+        &self,
+        pivot: Tick,
+        spanning: SpanningClipPolicy,
+        link_policy: LinkEditPolicy,
+        blocked: impl FnMut(ClipId),
+        mut visit: impl FnMut(ClipId) -> Result<()>,
+    ) -> Result<()> {
+        let mut expanded = BTreeSet::new();
+        self.visit_ripple_seeds(pivot, spanning, blocked, |id| {
+            let clip = self.doc.clip(id).ok_or(CoreError::InvalidHandle("clip"))?;
+            if link_policy == LinkEditPolicy::FollowLinks
+                && let Some(group) = clip.link_group
+            {
                 if expanded.insert(group) {
                     let links = self
                         .doc
@@ -1184,8 +1293,8 @@ impl<'a> Scope<'a> {
             } else {
                 visit(id)?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn marker_motion(

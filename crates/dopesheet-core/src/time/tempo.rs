@@ -172,7 +172,10 @@ impl TempoMap {
             Some(ramp) => ramp.beats_at(scale, point.bpm, elapsed),
             None => elapsed * (point.bpm / scale),
         };
-        let beat = point.beat + beats;
+        let mut beat = point.beat + beats;
+        if let Some(next) = self.points.get(index + 1) {
+            beat = beat.min(next.beat);
+        }
         if !beat.is_finite() {
             return Err(CoreError::ArithmeticOverflow);
         }
@@ -332,5 +335,35 @@ impl TryFrom<TempoMapDto> for TempoMap {
 
     fn try_from(dto: TempoMapDto) -> Result<Self> {
         Self::try_new(dto.ticks_per_second, dto.points)
+    }
+}
+
+#[cfg(test)]
+mod monotonicity_tests {
+    use super::*;
+
+    #[test]
+    fn tick_real_to_beat_is_monotonic_across_constant_segment_boundaries() {
+        for bpm in [93.333_333_333_333_33, 137.0, 173.7, 299.97, 71.111_111_1] {
+            let map = TempoMap::try_new(
+                FLICKS_PER_SECOND,
+                vec![
+                    TempoPoint::try_new(0.0, bpm, TempoCurve::Constant).unwrap(),
+                    TempoPoint::try_new(17.0, 120.0, TempoCurve::Constant).unwrap(),
+                    TempoPoint::try_new(41.0, 88.3, TempoCurve::Constant).unwrap(),
+                ],
+            )
+            .unwrap();
+            for boundary in [17.0, 41.0] {
+                let exact_tick = map.beat_to_tick_real(boundary).unwrap();
+                let before = TickReal(exact_tick.raw_q64_64() - 1);
+                let b_before = map.tick_real_to_beat(before).unwrap();
+                let b_at = map.tick_real_to_beat(exact_tick).unwrap();
+                assert!(
+                    b_before <= b_at,
+                    "non-monotonic constant boundary at bpm={bpm}, beat={boundary}: {b_before} > {b_at}"
+                );
+            }
+        }
     }
 }

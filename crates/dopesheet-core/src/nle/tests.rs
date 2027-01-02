@@ -799,10 +799,14 @@ fn zero_edits_and_empty_scopes_leave_the_redo_branch_and_peer_lease_intact() {
             plan_slip(&doc, a, 0),
             plan_slide(&doc, a, 0),
             plan_roll(&doc, a, b, 0),
-            plan_ripple(&doc, &[t], Tick(5), 0, RippleOptions::default()),
+            plan_ripple(&doc, &[t], Tick(10), 0, RippleOptions::default()),
         ] {
             assert!(outcome.unwrap().is_no_change());
         }
+        assert_eq!(
+            plan_ripple(&doc, &[t], Tick(5), 0, RippleOptions::default()).unwrap_err(),
+            PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(a))
+        );
     });
     assert_eq!(warm.bytes_total, 0);
     for outcome in [
@@ -1827,4 +1831,279 @@ fn slip_uses_timeline_ticks_across_speeds_and_frozen_linked_primary() {
         .unwrap();
     assert_eq!(doc.clip(frozen_id).unwrap().source_in, Tick(19));
     assert_eq!(doc.clip(peer_id).unwrap().source_in, Tick(14));
+}
+
+#[test]
+fn ignore_links_enforced_across_all_ripple_insert_gap_and_delete_apis() {
+    let mut doc = TimelineDoc::new(DocId(311));
+    let v = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let a = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let vc = add(&mut doc, v, 20, 40);
+    let ac = add(&mut doc, a, 20, 40);
+    let group = doc.add_link_group(&[vc, ac]).unwrap();
+    // Lock audio track so FollowLinks fails with LockedTrack(a) while IgnoreLinks succeeds!
+    doc.set_track_properties(
+        a,
+        TrackProperties {
+            flags: TrackFlags::LOCKED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ignore = NleEditOptions::default().ignore_links();
+    let auto_opts = RippleOptions {
+        spanning: SpanningClipPolicy::AutoSplit,
+        ..RippleOptions::default()
+    };
+
+    // 1. ripple_feasibility_with_options / check_ripple_with_options / plan_ripple_with_options
+    assert_eq!(
+        ripple_feasibility(&doc, &[v], Tick(10), auto_opts)
+            .unwrap()
+            .max_blocker,
+        Some(ConstraintBlocker::LockedTrack(a))
+    );
+    let feas_ignore =
+        ripple_feasibility_with_options(&doc, &[v], Tick(10), auto_opts, ignore).unwrap();
+    assert!(feas_ignore.contiguous_delta_range.1 > 0);
+    assert_ne!(
+        feas_ignore.max_blocker,
+        Some(ConstraintBlocker::LockedTrack(a))
+    );
+    check_ripple_with_options(&doc, &[v], Tick(10), 15, auto_opts, ignore).unwrap();
+    check_ripple_with_options(&doc, &[v], Tick(10), 0, auto_opts, ignore).unwrap();
+
+    let mut d1 = doc.clone();
+    let p1 = plan_ripple_with_options(&d1, &[v], Tick(10), 15, auto_opts, ignore)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut d1, &p1).unwrap().into_inner().unwrap();
+    assert_eq!(d1.clip(vc).unwrap().range().unwrap(), range(35, 55));
+    assert_eq!(d1.clip(ac).unwrap().range().unwrap(), range(20, 40));
+
+    // 2. check_insert_with_options / plan_insert_with_options
+    let new_clip = media(10, 20);
+    assert_eq!(
+        check_insert(&doc, v, &new_clip).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::LockedTrack(a))
+    );
+    check_insert_with_options(&doc, v, &new_clip, ignore).unwrap();
+    let mut d2 = doc.clone();
+    let p2 = plan_insert_with_options(&d2, v, &new_clip, ignore)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut d2, &p2).unwrap().into_inner().unwrap();
+    assert_eq!(d2.clip(vc).unwrap().range().unwrap(), range(30, 50));
+    assert_eq!(d2.clip(ac).unwrap().range().unwrap(), range(20, 40));
+
+    // 3. check_insert_gap / plan_insert_gap
+    check_insert_gap(&doc, &[v], Tick(10), Tick(5), auto_opts, ignore).unwrap();
+    let mut d3 = doc.clone();
+    let p3 = plan_insert_gap(&d3, &[v], Tick(10), Tick(5), auto_opts, ignore)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    apply_plan(&mut d3, &p3).unwrap().into_inner().unwrap();
+    assert_eq!(d3.clip(vc).unwrap().range().unwrap(), range(25, 45));
+    assert_eq!(d3.clip(ac).unwrap().range().unwrap(), range(20, 40));
+
+    // 4. ripple_delete under IgnoreLinks must NOT split link groups into new right link groups.
+    let mut d4 = TimelineDoc::new(DocId(312));
+    let v4 = track(&mut d4, ClipPlacementPolicy::StrictNonOverlapping);
+    let a4 = track(&mut d4, ClipPlacementPolicy::StrictNonOverlapping);
+    let vc4 = add(&mut d4, v4, 0, 100);
+    let ac4 = add(&mut d4, a4, 60, 100);
+    let g4 = d4.add_link_group(&[vc4, ac4]).unwrap();
+    let p4 = plan_ripple_delete_with_options(
+        &d4,
+        &[v4, a4],
+        range(20, 40),
+        MarkerRipplePolicy::Fixed,
+        ignore,
+    )
+    .unwrap()
+    .into_inner()
+    .unwrap();
+    assert_eq!(p4.splits.len(), 1);
+    assert_eq!(p4.splits[0].right_link_group, None);
+    apply_plan(&mut d4, &p4).unwrap().into_inner().unwrap();
+    // Original downstream peer `ac4` retains its original link group `g4` rather than being split off.
+    assert_eq!(d4.clip(ac4).unwrap().link_group, Some(g4));
+    assert_eq!(d4.clip(p4.splits[0].right).unwrap().link_group, None);
+    let _ = group;
+}
+
+#[test]
+fn ripple_delete_clips_deletes_wholly_contained_clips_under_block_and_shift_downstream() {
+    let mut doc = TimelineDoc::new(DocId(313));
+    let t1 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t2 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let target = add(&mut doc, t1, 10, 40);
+    let contained = add(&mut doc, t2, 15, 30);
+    let downstream = add(&mut doc, t2, 50, 60);
+
+    for policy in [
+        SpanningClipPolicy::Block,
+        SpanningClipPolicy::ShiftDownstreamOnly,
+    ] {
+        let mut copy = doc.clone();
+        let opts = RippleOptions {
+            spanning: policy,
+            ..RippleOptions::default()
+        };
+        check_ripple_delete_clips(&copy, &[target], &[t1, t2], opts, NleEditOptions::default())
+            .unwrap();
+        let plan =
+            plan_ripple_delete_clips(&copy, &[target], &[t1, t2], opts, NleEditOptions::default())
+                .unwrap()
+                .into_inner()
+                .unwrap();
+        apply_plan(&mut copy, &plan).unwrap().into_inner().unwrap();
+        assert!(copy.clip(target).is_none());
+        assert!(
+            copy.clip(contained).is_none(),
+            "wholly-contained clip must be deleted under {policy:?}"
+        );
+        assert_eq!(
+            copy.clip(downstream).unwrap().range().unwrap(),
+            range(20, 30)
+        );
+    }
+}
+
+#[test]
+fn delta_zero_nle_fast_paths_validate_preconditions_before_noop() {
+    // 1. plan_slip_with_options(delta = 0) rejects linked curve warp just like delta != 0.
+    let mut doc = TimelineDoc::new(DocId(314));
+    let t1 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let t2 = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let warp = quadratic(&mut doc);
+    let mut c1 = media(0, 20);
+    c1.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    let id1 = doc.add_clip(t1, c1).unwrap();
+    let id2 = add(&mut doc, t2, 0, 20);
+    doc.add_link_group(&[id1, id2]).unwrap();
+    assert_eq!(
+        plan_slip(&doc, id1, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::WarpBoundsExceeded(id1))
+    );
+    assert_eq!(
+        check_slip(&doc, id1, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::WarpBoundsExceeded(id1))
+    );
+    // Standalone (IgnoreLinks) curve slip at delta = 0 succeeds as NoChange.
+    assert!(
+        plan_slip_with_options(&doc, id1, 0, NleEditOptions::default().ignore_links())
+            .unwrap()
+            .into_inner()
+            .is_none()
+    );
+
+    // 2. plan_slide(delta = 0) rejects unordered outer clip boundaries.
+    let mut doc2 = TimelineDoc::new(DocId(315));
+    let overlap_track = track(&mut doc2, ClipPlacementPolicy::AllowCrossfadeOverlap);
+    let wide = add(&mut doc2, overlap_track, 0, 50);
+    let inner = add(&mut doc2, overlap_track, 10, 30);
+    assert_eq!(
+        plan_slide(&doc2, inner, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SlideUnorderedBoundaries)
+    );
+    assert_eq!(
+        check_slide(&doc2, inner, 0).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SlideUnorderedBoundaries)
+    );
+    let _ = wide;
+
+    // 3. plan_ripple(delta = 0) & plan_insert_gap(duration = 0) enforce SpanningClipPolicy::Block.
+    let mut doc3 = TimelineDoc::new(DocId(316));
+    let t3 = track(&mut doc3, ClipPlacementPolicy::StrictNonOverlapping);
+    let spanning = add(&mut doc3, t3, 0, 40);
+    let block_opts = RippleOptions {
+        spanning: SpanningClipPolicy::Block,
+        ..RippleOptions::default()
+    };
+    assert_eq!(
+        plan_ripple(&doc3, &[t3], Tick(20), 0, block_opts).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(spanning))
+    );
+    assert_eq!(
+        plan_insert_gap(
+            &doc3,
+            &[t3],
+            Tick(20),
+            Tick::ZERO,
+            block_opts,
+            NleEditOptions::default()
+        )
+        .unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::SpanningClipBlocked(spanning))
+    );
+}
+
+#[test]
+fn split_cloned_warp_strips_solo_and_respects_parent_track_lock() {
+    let mut doc = TimelineDoc::new(DocId(317));
+    let group = doc.add_track(None, TrackKind::Group).unwrap();
+    let mut curve = CurveTrack::default();
+    curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    curve
+        .insert_key(CurveKey::new(Tick(100), 100.0, KeyTangent::default()))
+        .unwrap();
+    let warp = doc.add_track(Some(group), TrackKind::Curve(curve)).unwrap();
+    doc.set_track_properties(
+        warp,
+        TrackProperties {
+            flags: TrackFlags::SOLO,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let clips = track(&mut doc, ClipPlacementPolicy::StrictNonOverlapping);
+    let mut c = media(0, 100);
+    c.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+    let cid = doc.add_clip(clips, c).unwrap();
+
+    // Direct helper strips SOLO and sets HIDDEN.
+    let (_, cloned_props) = clone_warp_curve_on_split(&doc, warp).unwrap();
+    assert!(cloned_props.flags.contains(TrackFlags::HIDDEN));
+    assert!(!cloned_props.flags.contains(TrackFlags::SOLO));
+
+    // Split on unlocked parent succeeds and cloned warp has HIDDEN and NO SOLO.
+    let mut unlocked = doc.clone();
+    let plan = plan_split(&unlocked, cid, Tick(50))
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let right_id = plan.splits[0].right;
+    apply_plan(&mut unlocked, &plan)
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    let ClipTimeWarp::Curve(ScalarCurveRef(right_warp)) =
+        unlocked.clip(right_id).unwrap().time_warp
+    else {
+        panic!("expected curve warp on right split fragment");
+    };
+    let right_flags = unlocked.track(right_warp).unwrap().properties().flags;
+    assert!(right_flags.contains(TrackFlags::HIDDEN));
+    assert!(!right_flags.contains(TrackFlags::SOLO));
+
+    // Locking the warp curve's parent group rejects the split with LockedTrack(group).
+    doc.set_track_properties(
+        group,
+        TrackProperties {
+            flags: TrackFlags::LOCKED,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        plan_split(&doc, cid, Tick(50)).unwrap_err(),
+        PlanError::Blocked(ConstraintBlocker::LockedTrack(group))
+    );
 }
