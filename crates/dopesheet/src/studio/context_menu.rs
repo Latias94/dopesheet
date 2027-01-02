@@ -12,12 +12,13 @@ use crate::error::{CoreError, Result};
 use crate::id::{ClipId, DocumentStamp, KeyId, MarkerId, TrackId};
 use crate::interaction::{
     CurveSettings, EditCapabilities as Caps, EulerFilterOptions, HitTarget, KeyClipboard,
-    MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet, TimeWarpConvertPolicy,
-    TimelineSession, TrackMapping, plan_align_quat_hemispheres, plan_break_tangents,
-    plan_breakdown_tween, plan_copy_keys, plan_enable_clip_time_warp_curve, plan_euler_filter,
-    plan_flatten_tangents, plan_insert_speed_ramp_point, plan_mirror_keys, plan_paste_keys,
-    plan_quantize_keys, plan_set_curve_settings, plan_set_key_tangents, plan_set_key_types,
-    plan_set_tangent_weighted, plan_set_track_ruler_pinned, plan_unify_tangents,
+    MirrorAxis, PasteOptions, PasteTimeMode, QuantizeGrid, SelectionSet, TimeExtend,
+    TimeExtendSide, TimeWarpConvertPolicy, TimelineSession, TrackMapping,
+    plan_align_quat_hemispheres, plan_break_tangents, plan_breakdown_tween, plan_copy_keys,
+    plan_enable_clip_time_warp_curve, plan_euler_filter, plan_flatten_tangents,
+    plan_insert_speed_ramp_point, plan_mirror_keys, plan_paste_keys, plan_quantize_keys,
+    plan_set_curve_settings, plan_set_key_tangents, plan_set_key_types, plan_set_tangent_weighted,
+    plan_set_track_ruler_pinned, plan_time_extend, plan_unify_tangents,
 };
 use crate::model::{
     ChannelGroup, ClipFades, ClipTimeWarp, KeyframeType, TimelineDoc, TrackFlags, TrackKind,
@@ -82,6 +83,7 @@ pub enum StudioContextAction {
     RestoreGhostCurve(TrackId),
     ClearGhostCurves,
     TogglePinCurve(TrackId),
+    TogglePinRow(TrackId),
     SetCurveIsolation(CurveIsolationMode),
     AlignQuatHemispheres(TrackId),
     EnableClipTimeWarpCurve,
@@ -101,6 +103,7 @@ pub enum StudioContextAction {
         factor: f64,
     },
     QuantizeKeys(QuantizeGrid),
+    TimeExtend(TimeExtend),
     SimplifyTrack(SimplifyOptions),
     SmoothTrack(SmoothOptions),
     BakeTrack(BakeOptions),
@@ -545,6 +548,7 @@ impl ContextMenuModel {
                     false,
                 ));
                 let playhead = session.playback().playhead().floor_tick();
+                let pivot = locked.map_or(playhead, |l| l.tick);
                 let all_curve_keys = locked.is_some_and(|l| {
                     !l.target_keys.is_empty()
                         && l.target_keys.iter().all(|&(t, _)| {
@@ -554,6 +558,17 @@ impl ContextMenuModel {
                             )
                         })
                 });
+                let any_editable_curve_key = locked.is_some_and(|l| {
+                    l.target_keys.iter().any(|&(t, _)| {
+                        doc.ensure_track_editable(t).is_ok()
+                            && matches!(
+                                doc.track(t).map(crate::model::TrackEntry::kind),
+                                Some(TrackKind::Curve(_))
+                            )
+                    })
+                });
+                let can_time_extend =
+                    caps.contains(Caps::KEY_EDIT) && has_any_editable_key_track(doc);
                 entries.push(MenuEntry::Submenu {
                     label: "Transform Keys",
                     entries: vec![
@@ -575,7 +590,7 @@ impl ContextMenuModel {
                             StudioContextAction::Breakdown { factor: 0.5 },
                             "Breakdown Tween (50%)",
                             None,
-                            can_edit_keys && all_curve_keys,
+                            caps.contains(Caps::KEY_EDIT) && any_editable_curve_key,
                             false,
                         ),
                         action_item(
@@ -587,6 +602,7 @@ impl ContextMenuModel {
                             can_edit_keys,
                             false,
                         ),
+                        time_extend_submenu(doc, pivot, can_time_extend),
                     ],
                 });
                 if has_euler {
@@ -843,6 +859,18 @@ impl ContextMenuModel {
                         can_edit_props,
                         false,
                     ));
+                    let row_pinned = session.is_row_pinned(track);
+                    entries.push(action_item(
+                        StudioContextAction::TogglePinRow(track),
+                        if row_pinned {
+                            "Unpin Track Row"
+                        } else {
+                            "Pin Track Row"
+                        },
+                        None,
+                        true,
+                        row_pinned,
+                    ));
                     if let Some(entry) = doc.track(track) {
                         match entry.kind() {
                             TrackKind::Curve(_) => {
@@ -896,12 +924,19 @@ impl ContextMenuModel {
                 }
             }
             ContextKind::Empty => {
+                let pivot =
+                    locked.map_or_else(|| session.playback().playhead().floor_tick(), |l| l.tick);
                 entries.push(action_item(
                     StudioContextAction::PasteKeys,
                     "Paste Keys Here",
                     Some("Ctrl+V"),
                     can_clipboard && caps.contains(Caps::KEY_EDIT),
                     false,
+                ));
+                entries.push(time_extend_submenu(
+                    doc,
+                    pivot,
+                    caps.contains(Caps::KEY_EDIT) && has_any_editable_key_track(doc),
                 ));
                 if has_ghosts {
                     entries.push(ghost_submenu(None, session, caps.contains(Caps::KEY_EDIT)));
@@ -978,9 +1013,54 @@ impl ContextMenuModel {
                 session.toggle_pin_curve(track);
                 return Ok(ContextExecutionPlan::SessionOnly);
             }
+            StudioContextAction::TogglePinRow(track) => {
+                doc.track(track).ok_or(CoreError::InvalidHandle("track"))?;
+                session.toggle_pin_row(track);
+                return Ok(ContextExecutionPlan::SessionOnly);
+            }
             StudioContextAction::SetCurveIsolation(mode) => {
                 session.set_curve_isolation(mode);
                 return Ok(ContextExecutionPlan::SessionOnly);
+            }
+            StudioContextAction::TimeExtend(spec) => {
+                if !caps.contains(Caps::KEY_EDIT) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+                if spec.delta == Tick::ZERO {
+                    return Ok(ContextExecutionPlan::NoChange);
+                }
+                let query = session.pane_query(doc)?;
+                let mut tracks = Vec::new();
+                for row in 0..query.row_count() {
+                    let Some(t) = query.track_at_row(row) else {
+                        continue;
+                    };
+                    let Some(entry) = doc.track(t) else {
+                        continue;
+                    };
+                    if matches!(
+                        entry.kind(),
+                        TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
+                    ) && doc.ensure_track_editable(t).is_ok()
+                        && !tracks.contains(&t)
+                    {
+                        tracks.push(t);
+                    }
+                }
+                if tracks.is_empty() {
+                    return Ok(ContextExecutionPlan::NoChange);
+                }
+                let delta = plan_time_extend(doc, spec, &tracks)?;
+                if delta.forward_ops.is_empty() {
+                    return Ok(ContextExecutionPlan::NoChange);
+                }
+                if !caps.allows_delta(doc, &delta) {
+                    return Err(CoreError::EditRejected("missing edit capability"));
+                }
+                return Ok(ContextExecutionPlan::Edit {
+                    delta,
+                    label: "Time extend",
+                });
             }
             StudioContextAction::RenameTrack(track) => {
                 if !caps.contains(Caps::TRACK_PROPERTIES) {
@@ -1380,11 +1460,37 @@ impl ContextMenuModel {
                 "Mirror keys",
             )),
             StudioContextAction::Breakdown { factor } => {
-                let track = target
-                    .track
-                    .ok_or(CoreError::EditRejected("context target has no track"))?;
+                let mut tracks = Vec::new();
+                if target.target_keys.is_empty() {
+                    let track = target
+                        .track
+                        .ok_or(CoreError::EditRejected("context target has no track"))?;
+                    if doc.ensure_track_editable(track).is_ok()
+                        && matches!(
+                            doc.track(track).map(crate::model::TrackEntry::kind),
+                            Some(TrackKind::Curve(_))
+                        )
+                    {
+                        tracks.push(track);
+                    }
+                } else {
+                    for &(track, _) in &target.target_keys {
+                        if doc.ensure_track_editable(track).is_ok()
+                            && matches!(
+                                doc.track(track).map(crate::model::TrackEntry::kind),
+                                Some(TrackKind::Curve(_))
+                            )
+                            && !tracks.contains(&track)
+                        {
+                            tracks.push(track);
+                        }
+                    }
+                }
+                if tracks.is_empty() {
+                    return Ok(ContextActionPlan::NoChange);
+                }
                 Ok(outcome(
-                    plan_breakdown_tween(doc, &[track], target.tick, factor, None)?,
+                    plan_breakdown_tween(doc, &tracks, target.tick, factor, None)?,
                     "Breakdown tween",
                 ))
             }
@@ -1397,6 +1503,39 @@ impl ContextMenuModel {
                 )?,
                 "Quantize keys",
             )),
+            StudioContextAction::TimeExtend(spec) => {
+                if spec.delta == Tick::ZERO {
+                    return Ok(ContextActionPlan::NoChange);
+                }
+                let mut tracks = Vec::new();
+                let push_editable_key_track = |tracks: &mut Vec<TrackId>, track: TrackId| {
+                    if doc.ensure_track_editable(track).is_ok()
+                        && matches!(
+                            doc.track(track).map(crate::model::TrackEntry::kind),
+                            Some(TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_))
+                        )
+                        && !tracks.contains(&track)
+                    {
+                        tracks.push(track);
+                    }
+                };
+                if !target.target_keys.is_empty() {
+                    for &(track, _) in &target.target_keys {
+                        push_editable_key_track(&mut tracks, track);
+                    }
+                } else if let Some(track) = target.track {
+                    push_editable_key_track(&mut tracks, track);
+                } else {
+                    for (track, _) in doc.tracks() {
+                        push_editable_key_track(&mut tracks, track);
+                    }
+                }
+                if tracks.is_empty() {
+                    return Ok(ContextActionPlan::NoChange);
+                }
+                let delta = plan_time_extend(doc, spec, &tracks)?;
+                Ok(delta_plan(delta, "Time extend"))
+            }
             StudioContextAction::SimplifyTrack(opts) => {
                 let track = target
                     .track
@@ -1476,6 +1615,7 @@ impl ContextMenuModel {
             | StudioContextAction::RestoreGhostCurve(_)
             | StudioContextAction::ClearGhostCurves
             | StudioContextAction::TogglePinCurve(_)
+            | StudioContextAction::TogglePinRow(_)
             | StudioContextAction::SetCurveIsolation(_)
             | StudioContextAction::RippleDeleteSelection
             | StudioContextAction::InsertGapAtPlayhead
@@ -1498,6 +1638,69 @@ fn action_item(
         shortcut,
         enabled,
         checked,
+    }
+}
+
+fn has_any_editable_key_track(doc: &TimelineDoc) -> bool {
+    doc.tracks().any(|(track, entry)| {
+        matches!(
+            entry.kind(),
+            TrackKind::Curve(_) | TrackKind::Quat(_) | TrackKind::Discrete(_)
+        ) && doc.ensure_track_editable(track).is_ok()
+    })
+}
+
+fn time_extend_submenu(doc: &TimelineDoc, pivot: Tick, enabled: bool) -> MenuEntry {
+    let step = doc
+        .timebase()
+        .frame_rate
+        .frame_to_tick(1, doc.timebase().ticks_per_second)
+        .unwrap_or_else(|_| Tick(doc.timebase().ticks_per_second.max(1)));
+    let neg_step = Tick(step.0.saturating_neg());
+    MenuEntry::Submenu {
+        label: "Time Extend",
+        entries: vec![
+            action_item(
+                StudioContextAction::TimeExtend(TimeExtend::new(
+                    pivot,
+                    TimeExtendSide::Right,
+                    step,
+                )),
+                "Extend Right (+1 Frame)",
+                None,
+                enabled,
+                false,
+            ),
+            action_item(
+                StudioContextAction::TimeExtend(TimeExtend::new(
+                    pivot,
+                    TimeExtendSide::Right,
+                    neg_step,
+                )),
+                "Contract Right (-1 Frame)",
+                None,
+                enabled,
+                false,
+            ),
+            action_item(
+                StudioContextAction::TimeExtend(TimeExtend::new(
+                    pivot,
+                    TimeExtendSide::Left,
+                    neg_step,
+                )),
+                "Extend Left (-1 Frame)",
+                None,
+                enabled,
+                false,
+            ),
+            action_item(
+                StudioContextAction::TimeExtend(TimeExtend::new(pivot, TimeExtendSide::Left, step)),
+                "Contract Left (+1 Frame)",
+                None,
+                enabled,
+                false,
+            ),
+        ],
     }
 }
 
