@@ -3,9 +3,8 @@ use super::{
     abi::{checked_u8, checked_u16, js_error},
 };
 use dopesheet::interaction::{EditToolMode, PlayheadFollowMode, RetimePivotMode};
-use dopesheet::studio::{Rgba8, TimelinePalette};
+use dopesheet::studio::TimelinePalette;
 use dopesheet::{EditCapabilities, KeyMap, Tick};
-use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -62,29 +61,44 @@ impl WasmStudio {
         }
     }
 
-    /// Active direct-manipulation tool mode: `0` = Select, `1` = Trim, `2` = Roll, `3` = Ripple, `4` = Razor.
+    /// Active direct-manipulation tool mode:
+    /// `0` = Select, `1` = Trim, `2` = Roll, `3` = Ripple, `4` = Razor, `5` = Slip, `6` = Slide.
     pub fn set_tool_mode(&mut self, mode: f64) -> Result<(), JsValue> {
         self.mutate(|studio| {
-            let mode = match checked_u8(mode)? {
-                0 => EditToolMode::Select,
-                1 => EditToolMode::Trim,
-                2 => EditToolMode::Roll,
-                3 => EditToolMode::Ripple,
-                4 => EditToolMode::Razor,
-                _ => return Err(js_error("invalid tool mode")),
-            };
-            studio.workspace.session_mut().tool_mode = mode;
+            let mode = decode_tool_mode(checked_u8(mode)?)?;
+            let session = studio.workspace.session_mut();
+            let leaving_razor =
+                session.tool_mode == EditToolMode::Razor && mode != EditToolMode::Razor;
+            session.tool_mode = mode;
+            if leaving_razor {
+                session.clear_razor_preview();
+            }
             Ok(())
         })
     }
 
     pub fn tool_mode(&self) -> u8 {
-        match self.workspace.session().tool_mode {
-            EditToolMode::Trim => 1,
-            EditToolMode::Roll => 2,
-            EditToolMode::Ripple => 3,
-            EditToolMode::Razor => 4,
-            _ => 0,
+        encode_tool_mode(self.workspace.session().tool_mode)
+    }
+
+    /// Sets NLE ripple preview presentation: `0` = `GhostOverlay` (populates buffers `68..=69`),
+    /// `1` = `LiveReflow`.
+    pub fn set_ripple_preview_mode(&mut self, mode: f64) -> Result<(), JsValue> {
+        self.mutate(|studio| {
+            let preview = match checked_u8(mode)? {
+                0 => dopesheet::nle::RipplePreviewMode::GhostOverlay,
+                1 => dopesheet::nle::RipplePreviewMode::LiveReflow,
+                _ => return Err(js_error("invalid ripple preview mode")),
+            };
+            studio.workspace.session_mut().ripple_options.preview = preview;
+            Ok(())
+        })
+    }
+
+    pub fn ripple_preview_mode(&self) -> u8 {
+        match self.workspace.session().ripple_options.preview {
+            dopesheet::nle::RipplePreviewMode::GhostOverlay => 0,
+            dopesheet::nle::RipplePreviewMode::LiveReflow => 1,
         }
     }
 
@@ -120,7 +134,7 @@ impl WasmStudio {
             2 => TimelinePalette::high_contrast(),
             _ => return Err(js_error("invalid palette preset")),
         };
-        Ok(serialize_palette(&palette))
+        Ok(palette.to_json_string())
     }
 
     /// Switch keyboard bindings to Default (0), Blender (1), Maya (2), or DAW (3).
@@ -150,6 +164,7 @@ impl WasmStudio {
             Ok(())
         })
     }
+
     pub fn set_interaction_profile(
         &mut self,
         drag_threshold: f32,
@@ -238,109 +253,27 @@ impl WasmStudio {
     }
 }
 
-fn push_css_color(out: &mut String, color: Rgba8) {
-    if color.a == 255 {
-        let _ = write!(out, "\"#{:02x}{:02x}{:02x}\"", color.r, color.g, color.b);
-    } else {
-        let alpha = f32::from(color.a) / 255.0;
-        let _ = write!(
-            out,
-            "\"rgba({},{},{},{:.3})\"",
-            color.r, color.g, color.b, alpha
-        );
+pub(super) fn decode_tool_mode(code: u8) -> Result<EditToolMode, JsValue> {
+    match code {
+        0 => Ok(EditToolMode::Select),
+        1 => Ok(EditToolMode::Trim),
+        2 => Ok(EditToolMode::Roll),
+        3 => Ok(EditToolMode::Ripple),
+        4 => Ok(EditToolMode::Razor),
+        5 => Ok(EditToolMode::Slip),
+        6 => Ok(EditToolMode::Slide),
+        _ => Err(js_error("invalid tool mode")),
     }
 }
 
-fn serialize_palette(p: &TimelinePalette) -> String {
-    let mut out = String::with_capacity(1400);
-    out.push('{');
-    let fields: [(&str, Rgba8); 41] = [
-        ("canvas", p.canvas),
-        ("header", p.header),
-        ("row", p.row),
-        ("alternate_row", p.alternate_row),
-        ("group_row", p.group_row),
-        ("selected_row", p.selected_row),
-        ("hover_row", p.hover_row),
-        ("border", p.border),
-        ("grid", p.grid),
-        ("grid_minor", p.grid_minor),
-        ("text", p.text),
-        ("muted_text", p.muted_text),
-        ("playhead", p.playhead),
-        ("selection", p.selection),
-        ("selection_fill", p.selection_fill),
-        ("hover_accent", p.hover_accent),
-        ("snap", p.snap),
-        ("value_snap", p.value_snap),
-        ("retime", p.retime),
-        ("marquee_fill", p.marquee_fill),
-        ("marquee_stroke", p.marquee_stroke),
-        ("constraint_wall", p.constraint_wall),
-        ("loop_active", p.loop_active),
-        ("loop_inactive", p.loop_inactive),
-        ("work_range", p.work_range),
-        ("hold_span", p.hold_span),
-        ("ghost_key", p.ghost_key),
-        ("mute_active", p.mute_active),
-        ("solo_active", p.solo_active),
-        ("lock_active", p.lock_active),
-        ("modifier", p.modifier),
-        ("clip", p.clip),
-        ("clip_fade", p.clip_fade),
-        ("crossfade", p.crossfade),
-        ("marker", p.marker),
-        ("tangent_auto_clamped", p.tangent_auto_clamped),
-        ("tangent_auto", p.tangent_auto),
-        ("tangent_vector", p.tangent_vector),
-        ("tangent_aligned", p.tangent_aligned),
-        ("tangent_free", p.tangent_free),
-        ("axis_x", p.axis_x),
-    ];
-    for (name, color) in fields {
-        let _ = write!(out, "\"{name}\":");
-        push_css_color(&mut out, color);
-        out.push(',');
+pub(super) fn encode_tool_mode(mode: EditToolMode) -> u8 {
+    match mode {
+        EditToolMode::Trim => 1,
+        EditToolMode::Roll => 2,
+        EditToolMode::Ripple => 3,
+        EditToolMode::Razor => 4,
+        EditToolMode::Slip => 5,
+        EditToolMode::Slide => 6,
+        _ => 0,
     }
-    for (name, color) in [
-        ("axis_y", p.axis_y),
-        ("axis_z", p.axis_z),
-        ("axis_w", p.axis_w),
-    ] {
-        let _ = write!(out, "\"{name}\":");
-        push_css_color(&mut out, color);
-        out.push(',');
-    }
-    out.push_str("\"axis_colors\":[");
-    for (i, color) in [p.axis_x, p.axis_y, p.axis_z, p.axis_w].iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_css_color(&mut out, *color);
-    }
-    out.push_str("],\"tangent_colors\":[");
-    for (i, color) in [
-        p.tangent_auto_clamped,
-        p.tangent_auto,
-        p.tangent_vector,
-        p.tangent_aligned,
-        p.tangent_free,
-    ]
-    .iter()
-    .enumerate()
-    {
-        if i > 0 {
-            out.push(',');
-        }
-        push_css_color(&mut out, *color);
-    }
-    out.push_str("],\"curve_colors\":[");
-    for (i, color) in p.curve_colors.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_css_color(&mut out, *color);
-    }
-    out.push_str("]}");
-    out
 }

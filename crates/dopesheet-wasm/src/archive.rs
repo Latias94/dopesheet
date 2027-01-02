@@ -7,6 +7,7 @@ use dopesheet::binary::{DecodeLimits, decode_doc_with_limits, encode_doc};
 use dopesheet::model::TrackKind;
 use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
+
 #[wasm_bindgen]
 impl WasmStudio {
     /// Tighten the default byte limit without relaxing other decoder budgets.
@@ -21,6 +22,7 @@ impl WasmStudio {
             )
         })
     }
+
     /// Each cap can only tighten the corresponding default decoder budget.
     #[allow(clippy::too_many_arguments)]
     pub fn load_dsbin_with_limits(
@@ -53,12 +55,14 @@ impl WasmStudio {
             )
         })
     }
+
     /// Returns a JS-owned copy of the committed document's binary archive.
     pub fn export_dsbin(&self) -> Result<Uint8Array, JsValue> {
         let bytes = encode_doc(self.workspace.doc()).map_err(js_error)?;
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 }
+
 impl WasmStudio {
     fn import(&mut self, bytes: &[u8], caps: DecodeLimits) -> Result<(), JsValue> {
         let doc = decode_doc_with_limits(bytes, DecodeLimits::default().tighten(caps))
@@ -77,8 +81,8 @@ impl WasmStudio {
             (track.properties().name == "Pos.X" && matches!(track.kind(), TrackKind::Curve(_)))
                 .then_some(id)
         });
-        self.workspace.reload_doc(doc).map_err(js_error)?;
-        self.workspace.session_mut().viewport = viewport;
+        self.reset_transient_panels();
+        self.workspace.reload_doc(doc, viewport).map_err(js_error)?;
         self.workspace.session_mut().clear_hover();
         self.modifier_track = modifier_track;
         self.initialization_error = None;

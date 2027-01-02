@@ -2,15 +2,18 @@ use super::SnapshotBuffers;
 use dopesheet::curve::{Interpolation, TangentMode};
 use dopesheet::format::{StackLabel, format_grid_label};
 use dopesheet::id::RawSlotId;
-use dopesheet::interaction::{ActiveDragFeedback, DragFeedbackKind};
+use dopesheet::interaction::{ActiveDragFeedback, ClipEditKind, CurveSculptMode, DragFeedbackKind};
 use dopesheet::model::{
-    ChannelRole, ClipLoopMode, FadeCurve, TimelineDoc, TrackKind, TransitionCurve,
+    ChannelRole, ClipLoopMode, DiscreteKind, FadeCurve, TimelineDoc, TrackFlags, TrackKind,
+    TransitionCurve,
 };
 use dopesheet::time::{Timebase, ruler::TickTier};
 use dopesheet::view::{
-    RowPrimitiveRanges, SnapTargetKind, TangentSide, TimelineViewSnapshot, ValueSnapKind,
-    VisibleClip, VisibleClipFade, VisibleCrossfade, VisibleCurveSegment, VisibleGraphKey,
-    VisibleTrackKind, VisibleTrackRow,
+    GraphSeriesKind, QuatDiscontinuityKind, RowPrimitiveRanges, SnapTargetKind, TangentSide,
+    TimelineViewSnapshot, ValueSnapKind, VisibleClip, VisibleClipFade, VisibleClipWarpPoint,
+    VisibleColorRampStrip, VisibleColorStop, VisibleCrossfade, VisibleCurveSegment,
+    VisibleDiscreteSpan, VisibleGraphKey, VisibleQuatDiscontinuity, VisibleRazorGuide,
+    VisibleRulerMarker, VisibleTrackKind, VisibleTrackRow,
 };
 use dopesheet::{
     CurvePrimitiveRanges, FadeSide, HoverTarget, ProjectionDamage, Tick, TickReal, UpdatedLayers,
@@ -50,7 +53,10 @@ impl SnapshotBuffers {
                 | (u32::from(row.inherited_muted) << 6)
                 | (u32::from(row.solo_dimmed) << 7)
                 | (u32::from(row.has_modifiers) << 8)
+                | (u32::from(row.curve_pinned) << 9)
+                | (u32::from(row.ruler_pinned) << 10)
                 | (channel_role_code(row.channel_role) << 12);
+            let (match_start, match_end) = row.name_match.unwrap_or((u32::MAX, u32::MAX));
             self.row_indices.push(row.row_index);
             self.row_content_y.push(row.content_y_px);
             self.rows.extend([row.row_y_px, row.height_px]);
@@ -63,6 +69,8 @@ impl SnapshotBuffers {
                 count as u32,
                 offset,
                 len,
+                match_start,
+                match_end,
             ]);
         }
     }
@@ -87,38 +95,53 @@ impl SnapshotBuffers {
             self.dirty_ranges.clear();
             return UpdatedLayers::default();
         }
-        let local = damage
+        let has_rebase = damage.iter().any(|d| {
+            matches!(
+                d,
+                ProjectionDamage::FullRebuild
+                    | ProjectionDamage::Layout
+                    | ProjectionDamage::Transform
+                    | ProjectionDamage::StorageRebased
+            )
+        });
+        let has_track = damage
             .iter()
-            .any(|d| matches!(d, ProjectionDamage::Track(_)))
-            && !damage.iter().any(|d| {
-                matches!(
-                    d,
-                    ProjectionDamage::FullRebuild
-                        | ProjectionDamage::Layout
-                        | ProjectionDamage::Transform
-                        | ProjectionDamage::StorageRebased
-                )
-            });
-        let patch_curves = local && layers.curves && self.can_patch_curves(snapshot);
+            .any(|d| matches!(d, ProjectionDamage::Track(_)));
+        let has_styles = damage.contains(&ProjectionDamage::Styles);
+
+        // Lightweight Styles-only curve pass (e.g. Off <-> DimUnpinned or curve pin toggle):
+        // rewrite only buffer 84 (`curve_flags`) in place without touching curve geometry.
+        let styles_only_curves = !has_rebase
+            && !has_track
+            && has_styles
+            && layers.curves
+            && self.curve_flags.len() == snapshot.curve_flags.len();
+
+        let local = has_track && !has_rebase;
+        let patch_curves = local && layers.curves && self.can_patch_curves(doc, snapshot, damage);
         let patch_geometry =
             local && layers.geometry && self.can_patch_geometry(doc, snapshot, damage);
-        layers.curves &= !patch_curves;
+
+        layers.curves &= !(patch_curves || styles_only_curves);
         layers.geometry &= !patch_geometry;
         self.begin_update(layers);
+
+        if styles_only_curves {
+            self.patch_curve_flags(snapshot);
+        }
         if local {
             for &item in damage {
                 let ProjectionDamage::Track(track) = item else {
                     continue;
                 };
-                if patch_curves
-                    && let Some(curve_index) = (0..snapshot.curve_count()).find(|&idx| {
-                        snapshot
-                            .curve_ranges(idx)
-                            .is_some_and(|r| r.track_id == track)
-                    })
-                    && let Some(ranges) = snapshot.curve_ranges(curve_index)
-                {
-                    self.pack_graph(snapshot, Some((curve_index, ranges)));
+                if patch_curves {
+                    for curve_index in 0..snapshot.curve_count() {
+                        if let Some(ranges) = snapshot.curve_ranges(curve_index)
+                            && ranges.track_id == track
+                        {
+                            self.pack_graph(snapshot, Some((curve_index, ranges)));
+                        }
+                    }
                 }
                 if patch_geometry
                     && let Some(index) = snapshot
@@ -131,20 +154,53 @@ impl SnapshotBuffers {
                     self.pack_media_partial(doc, snapshot, &ranges);
                 }
             }
+            if patch_curves && has_styles {
+                self.patch_curve_flags(snapshot);
+            }
         }
         layers
     }
 
-    fn can_patch_curves(&self, snapshot: &TimelineViewSnapshot) -> bool {
-        self.curve_lines.len() == snapshot.curve_segments.len() * 8
-            && self.curve_data.len() == snapshot.curve_segments.len() * 6
-            && self.polyline_points.len() == snapshot.polyline_points.len() * 2
-            && self.m4_strips.len() == snapshot.m4_strips.len() * 4
-            && self.m4_points.len() == snapshot.m4_points.len() * 2
-            && self.graph_keys.len() == snapshot.graph_keys.len() * 2
-            && self.graph_key_ids.len() == snapshot.graph_keys.len() * 6
-            && self.m4_spans.len() == snapshot.m4_spans.len() * 4
-            && self.curve_key_lod_alpha.len() == snapshot.curve_key_lod_alpha.len()
+    fn patch_curve_flags(&mut self, snapshot: &TimelineViewSnapshot) {
+        for (dst, src) in self.curve_flags.iter_mut().zip(&snapshot.curve_flags) {
+            *dst = src.bits();
+        }
+        let len = self.curve_flags.len() as u32;
+        self.dirty_ranges.extend([84, 0, len, len]);
+    }
+
+    fn can_patch_curves(
+        &self,
+        doc: &TimelineDoc,
+        snapshot: &TimelineViewSnapshot,
+        damage: &[ProjectionDamage],
+    ) -> bool {
+        if self.curve_lines.len() != snapshot.curve_segments.len() * 8
+            || self.curve_data.len() != snapshot.curve_segments.len() * 6
+            || self.polyline_points.len() != snapshot.polyline_points.len() * 2
+            || self.m4_strips.len() != snapshot.m4_strips.len() * 4
+            || self.m4_points.len() != snapshot.m4_points.len() * 2
+            || self.graph_keys.len() != snapshot.graph_keys.len() * 2
+            || self.graph_key_ids.len() != snapshot.graph_keys.len() * 6
+            || self.m4_spans.len() != snapshot.m4_spans.len() * 4
+            || self.curve_key_lod_alpha.len() != snapshot.curve_key_lod_alpha.len()
+            || self.curve_flags.len() != snapshot.curve_flags.len()
+            || self.quat_discontinuities.len() != snapshot.quat_discontinuities.len()
+            || self.quat_discontinuity_data.len() != snapshot.quat_discontinuities.len() * 5
+        {
+            return false;
+        }
+        // Any damaged Quat track may alter `quat_discontinuities` in place; rebuild curves layer.
+        for &item in damage {
+            if let ProjectionDamage::Track(track) = item
+                && doc
+                    .track(track)
+                    .is_some_and(|e| matches!(e.kind(), TrackKind::Quat(_)))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn can_patch_geometry(
@@ -163,6 +219,14 @@ impl SnapshotBuffers {
             || self.media_segments.len() != snapshot.clip_media_segments.len() * 2
             || self.crossfades.len() != snapshot.crossfades.len() * 4
             || self.markers.len() != snapshot.markers.len() * 3
+            || self.color_strips.len() != snapshot.color_ramp_strips.len() * 4
+            || self.color_strip_data.len() != snapshot.color_ramp_strips.len() * 5
+            || self.color_stops.len() != snapshot.color_ramp_stops.len() * 6
+            || self.discrete_bands.len() != snapshot.discrete_spans.len() * 4
+            || self.discrete_band_data.len() != snapshot.discrete_spans.len() * 13
+            || self.clip_warp_points.len() != snapshot.clip_warp_points.len() * 3
+            || self.clip_warp_point_data.len() != snapshot.clip_warp_points.len() * 8
+            || self.ruler_markers.len() != snapshot.ruler_markers.len() * 10
         {
             return false;
         }
@@ -170,6 +234,13 @@ impl SnapshotBuffers {
             let ProjectionDamage::Track(track) = item else {
                 continue;
             };
+            // Ruler-pinned marker tracks rebuild `ruler_markers` + `ruler_marker_labels` cleanly.
+            if doc.track(track).is_some_and(|e| {
+                matches!(e.kind(), TrackKind::Marker(_))
+                    && e.properties().flags.contains(TrackFlags::RULER_PINNED)
+            }) {
+                return false;
+            }
             let Some(index) = snapshot
                 .visible_rows
                 .iter()
@@ -200,6 +271,21 @@ impl SnapshotBuffers {
                 let authored = doc.marker(snapshot.markers[marker_idx].marker_id);
                 let label = authored.map_or("Marker", |marker| marker.label.as_str());
                 if self.marker_labels.get(offset..offset + len) != Some(label.as_bytes()) {
+                    return false;
+                }
+            }
+            for disc_idx in ranges.discrete_spans {
+                let m = disc_idx * 13;
+                let Some(existing) = self.discrete_band_data.get(m..m + 13) else {
+                    return false;
+                };
+                let offset = existing[9] as usize;
+                let len = existing[10] as usize;
+                let label = snapshot.discrete_spans[disc_idx]
+                    .label_range
+                    .and_then(|r| snapshot.text_pool.slice(r))
+                    .unwrap_or("");
+                if self.discrete_labels.get(offset..offset + len) != Some(label.as_bytes()) {
                     return false;
                 }
             }
@@ -234,6 +320,11 @@ impl SnapshotBuffers {
                         .extend([range.start as u32, range.len() as u32]);
                 }
             }
+            for qd in &snapshot.quat_discontinuities {
+                self.quat_discontinuities.push(qd.x_px);
+                self.quat_discontinuity_data
+                    .extend(quat_discontinuity_words(qd));
+            }
         }
         let interaction = &snapshot.interaction;
         if layers.selection {
@@ -257,7 +348,13 @@ impl SnapshotBuffers {
             }
         }
         if layers.hover {
-            if let Some(target) = interaction.hovered {
+            if let Some(razor) = interaction.razor_guide {
+                self.hover_target
+                    .extend(razor_hover_words(razor, interaction.hovered_indices));
+                self.razor_guide
+                    .extend([razor.x_px, razor.y_top, razor.y_bottom]);
+                self.razor_guide_data.extend(razor_guide_words(razor));
+            } else if let Some(target) = interaction.hovered {
                 self.hover_target
                     .extend(hover_words(target, interaction.hovered_indices));
             }
@@ -322,6 +419,8 @@ impl SnapshotBuffers {
             let [ti, tg] = id_words(k.track_id.raw());
             let [ki, kg] = id_words(k.key_id.raw());
             let [lo, hi] = tick_words(k.tick);
+            let flags = (u32::from(k.has_dual_value()) << 2)
+                | (u32::from(k.key_type().as_u8() & 0x07) << 8);
             [
                 ti,
                 tg,
@@ -330,7 +429,7 @@ impl SnapshotBuffers {
                 lo,
                 hi,
                 interpolation_code(k.interpolation),
-                u32::from(k.has_dual_value()) << 2,
+                flags,
             ]
         });
         let summaries = ranges.map(|r| &r.summary_keys);
@@ -375,56 +474,46 @@ impl SnapshotBuffers {
             &mut self.curve_lines,
             &s.curve_segments,
             segments,
-            |&segment| {
-                let points = match segment {
-                    VisibleCurveSegment::Line { p0, p1, .. } => [p0, p1, [0.; 2], [0.; 2]],
-                    VisibleCurveSegment::Step { p0, p1, p2, .. } => [p0, p1, p2, [0.; 2]],
-                    VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => [p0, p1, p2, p3],
-                    VisibleCurveSegment::Polyline { .. } => [[0.; 2]; 4],
-                };
-                let [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = points;
-                [x0, y0, x1, y1, x2, y2, x3, y3]
-            },
+            |&segment| segment_line_floats(segment),
         );
-        writer.write(
-            10,
-            &mut self.curve_data,
-            &s.curve_segments,
-            segments,
-            |&segment| {
-                let (track, endpoints, origin, kind, start, len) = match segment {
-                    VisibleCurveSegment::Line {
-                        track_id,
-                        endpoints,
-                        origin,
-                        ..
-                    } => (track_id, endpoints, origin, 0, 0, 0),
-                    VisibleCurveSegment::Step {
-                        track_id,
-                        endpoints,
-                        origin,
-                        ..
-                    } => (track_id, endpoints, origin, 1, 0, 0),
-                    VisibleCurveSegment::CubicBezier {
-                        track_id,
-                        endpoints,
-                        origin,
-                        ..
-                    } => (track_id, endpoints, origin, 2, 0, 0),
-                    VisibleCurveSegment::Polyline {
-                        track_id,
-                        endpoints,
-                        origin,
-                        point_start,
-                        point_len,
-                        ..
-                    } => (track_id, endpoints, origin, 3, point_start, point_len),
-                };
-                let [ti, tg] = id_words(track.raw());
-                let flags = u32::from_le_bytes([endpoints.start.0, endpoints.end.0, origin.0, 0]);
-                [ti, tg, kind, flags, start as u32, len as u32]
-            },
-        );
+        if let Some(range) = segments {
+            if !range.is_empty() {
+                let series_code = series_kind_code(partial.expect("partial ranges").1.series_kind);
+                let start = range.start * 6;
+                let end = range.end * 6;
+                for (record, &segment) in self.curve_data[start..end]
+                    .as_chunks_mut::<6>()
+                    .0
+                    .iter_mut()
+                    .zip(&s.curve_segments[range.clone()])
+                {
+                    *record = segment_data_words(segment, series_code);
+                }
+                writer.0.extend([
+                    10,
+                    start as u32,
+                    (end - start) as u32,
+                    self.curve_data.len() as u32,
+                ]);
+            }
+        } else {
+            self.curve_data.reserve(s.curve_segments.len() * 6);
+            let mut cursor = 0usize;
+            for (seg_idx, &segment) in s.curve_segments.iter().enumerate() {
+                while cursor < s.curve_count()
+                    && s.curve_ranges(cursor)
+                        .is_some_and(|r| seg_idx >= r.curve_segments.end)
+                {
+                    cursor += 1;
+                }
+                let series_code = s
+                    .curve_ranges(cursor)
+                    .filter(|r| r.curve_segments.contains(&seg_idx))
+                    .map_or(0, |r| series_kind_code(r.series_kind));
+                self.curve_data
+                    .extend(segment_data_words(segment, series_code));
+            }
+        }
         writer.write(
             11,
             &mut self.polyline_points,
@@ -467,13 +556,20 @@ impl SnapshotBuffers {
             ranges.map(|r| &r.m4_spans),
             |span| [span.x0, span.x1, span.min_y, span.max_y],
         );
-        let lod_range = partial.map(|(curve_index, _)| curve_index..curve_index + 1);
+        let curve_slot_range = partial.map(|(curve_index, _)| curve_index..curve_index + 1);
         writer.write(
             58,
             &mut self.curve_key_lod_alpha,
             &s.curve_key_lod_alpha,
-            lod_range.as_ref(),
+            curve_slot_range.as_ref(),
             |&alpha| [alpha],
+        );
+        writer.write(
+            84,
+            &mut self.curve_flags,
+            &s.curve_flags,
+            curve_slot_range.as_ref(),
+            |&flags| [flags.bits()],
         );
     }
 
@@ -486,7 +582,8 @@ impl SnapshotBuffers {
             self.dense_graph_keys.extend(key.position_px);
             let mut words = graph_key_words(key);
             let hovered = hover == Some((key.track_id, key.key_id));
-            words[5] = selection_flags(interaction.is_dense_graph_key_selected(index), hovered);
+            // Preserve KeyframeType bits 8..=10 via bitwise OR (never overwrite!).
+            words[5] |= selection_flags(interaction.is_dense_graph_key_selected(index), hovered);
             self.dense_graph_key_ids.extend(words);
         }
         for handle in &snapshot.interaction.tangent_handles {
@@ -496,6 +593,7 @@ impl SnapshotBuffers {
             let [ki, kg] = id_words(handle.key_id.raw());
             let side = u32::from(handle.side == TangentSide::Outgoing);
             let flags = selection_flags(handle.selected(), handle.hovered())
+                | (u32::from(handle.weighted()) << 2)
                 | (tangent_mode_code(handle.tangent_mode) << 4);
             self.tangent_data.extend([ti, tg, ki, kg, side, flags]);
         }
@@ -510,6 +608,8 @@ impl SnapshotBuffers {
                 101 => "Establishing",
                 102 => "Hero Action",
                 103 => "Audio Bed",
+                104 => "Hero Stunt [SubSeq]",
+                105 => "Stunt Foley",
                 _ => {
                     let _ = write!(fallback, "Clip {}", clip.payload.0);
                     fallback.as_str()
@@ -540,6 +640,33 @@ impl SnapshotBuffers {
             self.markers.extend([marker.x0, marker.x1, marker.row_y]);
             self.marker_data
                 .extend(marker_data_words(marker, range, offset, len));
+        }
+        for strip in &snapshot.color_ramp_strips {
+            self.color_strips.extend(color_strip_floats(strip));
+            self.color_strip_data.extend(color_strip_words(strip));
+        }
+        for stop in &snapshot.color_ramp_stops {
+            self.color_stops.extend(color_stop_floats(stop));
+        }
+        for span in &snapshot.discrete_spans {
+            let label = span
+                .label_range
+                .and_then(|r| snapshot.text_pool.slice(r))
+                .unwrap_or("");
+            let [offset, len] = push_label(&mut self.discrete_labels, label);
+            self.discrete_bands.extend(discrete_band_floats(span));
+            self.discrete_band_data
+                .extend(discrete_band_words(span, offset, len));
+        }
+        for rm in &snapshot.ruler_markers {
+            let label = snapshot.text_pool.slice(rm.label_range).unwrap_or("");
+            let [offset, len] = push_label(&mut self.ruler_marker_labels, label);
+            self.ruler_markers
+                .extend(ruler_marker_words(rm, offset, len));
+        }
+        for wp in &snapshot.clip_warp_points {
+            self.clip_warp_points.extend(clip_warp_point_floats(wp));
+            self.clip_warp_point_data.extend(clip_warp_point_words(wp));
         }
     }
 
@@ -644,6 +771,78 @@ impl SnapshotBuffers {
                 self.marker_data.len() as u32,
             ]);
         }
+        if !ranges.color_ramp_strips.is_empty() {
+            let r = Some(&ranges.color_ramp_strips);
+            writer.write(
+                74,
+                &mut self.color_strips,
+                &s.color_ramp_strips,
+                r,
+                color_strip_floats,
+            );
+            writer.write(
+                75,
+                &mut self.color_strip_data,
+                &s.color_ramp_strips,
+                r,
+                color_strip_words,
+            );
+        }
+        if !ranges.color_ramp_stops.is_empty() {
+            let r = Some(&ranges.color_ramp_stops);
+            writer.write(
+                76,
+                &mut self.color_stops,
+                &s.color_ramp_stops,
+                r,
+                color_stop_floats,
+            );
+        }
+        if !ranges.discrete_spans.is_empty() {
+            let r = Some(&ranges.discrete_spans);
+            writer.write(
+                77,
+                &mut self.discrete_bands,
+                &s.discrete_spans,
+                r,
+                discrete_band_floats,
+            );
+            let start = ranges.discrete_spans.start * 13;
+            let end = ranges.discrete_spans.end * 13;
+            for (record, span) in self.discrete_band_data[start..end]
+                .as_chunks_mut::<13>()
+                .0
+                .iter_mut()
+                .zip(&s.discrete_spans[ranges.discrete_spans.clone()])
+            {
+                let offset = record[9];
+                let len = record[10];
+                *record = discrete_band_words(span, offset, len);
+            }
+            writer.0.extend([
+                78,
+                start as u32,
+                (end - start) as u32,
+                self.discrete_band_data.len() as u32,
+            ]);
+        }
+        if !ranges.clip_warp_points.is_empty() {
+            let r = Some(&ranges.clip_warp_points);
+            writer.write(
+                86,
+                &mut self.clip_warp_points,
+                &s.clip_warp_points,
+                r,
+                clip_warp_point_floats,
+            );
+            writer.write(
+                87,
+                &mut self.clip_warp_point_data,
+                &s.clip_warp_points,
+                r,
+                clip_warp_point_words,
+            );
+        }
     }
 
     fn pack_ruler(&mut self, timebase: &Timebase, snapshot: &TimelineViewSnapshot) {
@@ -737,7 +936,233 @@ impl SnapshotBuffers {
             self.drag_feedback.extend(floats);
             self.drag_feedback_data.extend(words);
         }
+        for rg in &snapshot.ripple_ghosts_px {
+            self.ripple_ghosts
+                .extend([rg.x0, rg.x1, rg.row_y, rg.height]);
+            let [ti, tg] = id_words(rg.track_id.raw());
+            let [ci, cg] = id_words(rg.clip_id.raw());
+            self.ripple_ghost_data
+                .extend([ti, tg, ci, cg, rg.row_index]);
+        }
+        for &seg in &snapshot.ghost_curve_segments {
+            let meta = segment_data_words(seg, 0);
+            let pts = segment_line_floats(seg);
+            self.ghost_curve_segments.extend([
+                meta[0],
+                meta[1],
+                meta[2],
+                meta[3],
+                meta[4],
+                meta[5],
+                pts[0].to_bits(),
+                pts[1].to_bits(),
+                pts[2].to_bits(),
+                pts[3].to_bits(),
+                pts[4].to_bits(),
+                pts[5].to_bits(),
+                pts[6].to_bits(),
+                pts[7].to_bits(),
+            ]);
+        }
+        for &pt in &snapshot.ghost_polyline_points {
+            self.ghost_polyline_points.extend(pt);
+        }
+        if snapshot.context_range_x_px.is_some() || snapshot.clip_media_bounds_px.is_some() {
+            let (ctx_x0, ctx_x1) = snapshot.context_range_x_px.unwrap_or((0.0, 0.0));
+            let (media_x0, media_x1) = snapshot.clip_media_bounds_px.unwrap_or((0.0, 0.0));
+            self.overlay_ranges.extend([
+                f32::from(snapshot.context_range_x_px.is_some()),
+                ctx_x0,
+                ctx_x1,
+                f32::from(snapshot.clip_media_bounds_px.is_some()),
+                media_x0,
+                media_x1,
+            ]);
+        }
     }
+}
+
+fn segment_line_floats(segment: VisibleCurveSegment) -> [f32; 8] {
+    let points = match segment {
+        VisibleCurveSegment::Line { p0, p1, .. } => [p0, p1, [0.; 2], [0.; 2]],
+        VisibleCurveSegment::Step { p0, p1, p2, .. } => [p0, p1, p2, [0.; 2]],
+        VisibleCurveSegment::CubicBezier { p0, p1, p2, p3, .. } => [p0, p1, p2, p3],
+        VisibleCurveSegment::Polyline { .. } => [[0.; 2]; 4],
+    };
+    let [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = points;
+    [x0, y0, x1, y1, x2, y2, x3, y3]
+}
+
+fn segment_data_words(segment: VisibleCurveSegment, series_code: u8) -> [u32; 6] {
+    let (track, endpoints, origin, kind, start, len) = match segment {
+        VisibleCurveSegment::Line {
+            track_id,
+            endpoints,
+            origin,
+            ..
+        } => (track_id, endpoints, origin, 0, 0, 0),
+        VisibleCurveSegment::Step {
+            track_id,
+            endpoints,
+            origin,
+            ..
+        } => (track_id, endpoints, origin, 1, 0, 0),
+        VisibleCurveSegment::CubicBezier {
+            track_id,
+            endpoints,
+            origin,
+            ..
+        } => (track_id, endpoints, origin, 2, 0, 0),
+        VisibleCurveSegment::Polyline {
+            track_id,
+            endpoints,
+            origin,
+            point_start,
+            point_len,
+            ..
+        } => (track_id, endpoints, origin, 3, point_start, point_len),
+    };
+    let [ti, tg] = id_words(track.raw());
+    let flags = u32::from_le_bytes([endpoints.start.0, endpoints.end.0, origin.0, series_code]);
+    [ti, tg, kind, flags, start as u32, len as u32]
+}
+
+const fn series_kind_code(kind: GraphSeriesKind) -> u8 {
+    match kind {
+        GraphSeriesKind::ScalarCurve => 0,
+        GraphSeriesKind::QuatComponent(0) => 1,
+        GraphSeriesKind::QuatComponent(1) => 2,
+        GraphSeriesKind::QuatComponent(2) => 3,
+        GraphSeriesKind::QuatComponent(_) => 4,
+        GraphSeriesKind::QuatAngularVelocity => 5,
+    }
+}
+
+fn color_strip_floats(strip: &VisibleColorRampStrip) -> [f32; 4] {
+    [strip.x0, strip.x1, strip.row_y_px, strip.height_px]
+}
+
+fn color_strip_words(strip: &VisibleColorRampStrip) -> [u32; 5] {
+    let [gi, gg] = id_words(strip.group_id.raw());
+    [gi, gg, strip.row_index, strip.stop_start, strip.stop_len]
+}
+
+fn color_stop_floats(stop: &VisibleColorStop) -> [f32; 6] {
+    [
+        stop.u_frac,
+        f32::from(stop.rgba[0]) / 255.0,
+        f32::from(stop.rgba[1]) / 255.0,
+        f32::from(stop.rgba[2]) / 255.0,
+        f32::from(stop.rgba[3]) / 255.0,
+        f32::from(stop.hdr),
+    ]
+}
+
+fn discrete_band_floats(span: &VisibleDiscreteSpan) -> [f32; 4] {
+    [span.x0, span.x1, span.row_y_px, span.height_px]
+}
+
+fn discrete_band_words(span: &VisibleDiscreteSpan, offset: u32, len: u32) -> [u32; 13] {
+    let [ti, tg] = id_words(span.track_id.raw());
+    let [ki, kg] = id_words(span.key_id.raw());
+    let [p_lo, p_hi] = u64_words(span.payload.0);
+    let [t_lo, t_hi] = tick_words(span.start_tick);
+    let kind_code = match span.kind {
+        DiscreteKind::Opaque => 0u32,
+        DiscreteKind::Bool => 1,
+        DiscreteKind::Enum => 2,
+        DiscreteKind::String => 3,
+    };
+    let kind_flags = kind_code
+        | (u32::from(span.end_tick.is_some()) << 8)
+        | (u32::from(span.label_range.is_some()) << 9);
+    [
+        ti,
+        tg,
+        ki,
+        kg,
+        span.row_index,
+        kind_flags,
+        span.color_token,
+        p_lo,
+        p_hi,
+        offset,
+        len,
+        t_lo,
+        t_hi,
+    ]
+}
+
+fn quat_discontinuity_words(qd: &VisibleQuatDiscontinuity) -> [u32; 5] {
+    let [ti, tg] = id_words(qd.track_id.raw());
+    let [ki, kg] = id_words(qd.key_id.raw());
+    let kind = match qd.kind {
+        QuatDiscontinuityKind::DoubleCoverAutoAligned => 0,
+        QuatDiscontinuityKind::DoubleCoverHermiteFlip => 1,
+    };
+    [ti, tg, ki, kg, kind]
+}
+
+fn ruler_marker_words(rm: &VisibleRulerMarker, offset: u32, len: u32) -> [u32; 10] {
+    let [ti, tg] = id_words(rm.track_id.raw());
+    let [mi, mg] = id_words(rm.marker_id.raw());
+    [
+        rm.x0.to_bits(),
+        rm.x1.to_bits(),
+        ti,
+        tg,
+        mi,
+        mg,
+        u32::from(rm.lane),
+        rm.color_token,
+        offset,
+        len,
+    ]
+}
+
+fn clip_warp_point_floats(wp: &VisibleClipWarpPoint) -> [f32; 3] {
+    [wp.x_px, wp.y_norm, wp.speed_ratio]
+}
+
+fn clip_warp_point_words(wp: &VisibleClipWarpPoint) -> [u32; 8] {
+    let [ti, tg] = id_words(wp.track_id.raw());
+    let [ci, cg] = id_words(wp.clip_id.raw());
+    let [wi, wg] = id_words(wp.warp_track_id.raw());
+    let [ki, kg] = id_words(wp.key_id.raw());
+    [ti, tg, ci, cg, wi, wg, ki, kg]
+}
+
+fn razor_guide_words(razor: VisibleRazorGuide) -> [u32; 7] {
+    let [lo, hi] = tick_words(razor.tick);
+    let flags = u32::from(razor.allowed)
+        | (u32::from(razor.all_tracks) << 1)
+        | (u32::from(razor.track_id.is_some()) << 2)
+        | (u32::from(razor.clip_id.is_some()) << 3);
+    let [ti, tg] = razor.track_id.map_or([0, 0], |track| id_words(track.raw()));
+    let [ci, cg] = razor.clip_id.map_or([0, 0], |clip| id_words(clip.raw()));
+    [lo, hi, flags, ti, tg, ci, cg]
+}
+
+fn razor_hover_words(razor: VisibleRazorGuide, indices: dopesheet::HoveredIndices) -> [u32; 13] {
+    let [ti, tg] = razor.track_id.map_or([0, 0], |track| id_words(track.raw()));
+    let [ci, cg] = razor.clip_id.map_or([0, 0], |clip| id_words(clip.raw()));
+    let detail = u32::from(razor.allowed) | (u32::from(razor.all_tracks) << 1);
+    let slot = |index: Option<u32>| index.unwrap_or(u32::MAX);
+    [
+        11,
+        ti,
+        tg,
+        ci,
+        cg,
+        detail,
+        slot(indices.row),
+        slot(indices.dopesheet_key),
+        slot(indices.graph_key),
+        slot(indices.dense_graph_key),
+        slot(indices.clip),
+        slot(indices.marker),
+        slot(indices.tangent_handle),
+    ]
 }
 
 fn clip_data_words(clip: &VisibleClip, offset: u32, len: u32) -> [u32; 12] {
@@ -870,13 +1295,37 @@ fn clamp_i128_tick(delta: i128) -> Tick {
     Tick(delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
 }
 
-fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 6]) {
+fn clip_edit_kind_code(kind: ClipEditKind) -> u32 {
+    match kind {
+        ClipEditKind::TrimStart => 1,
+        ClipEditKind::TrimEnd => 2,
+        ClipEditKind::Roll => 3,
+        ClipEditKind::Slip => 4,
+        ClipEditKind::Slide => 5,
+        ClipEditKind::Ripple => 6,
+        _ => 0, // ClipEditKind::Move and future variants
+    }
+}
+
+fn sculpt_mode_code(mode: CurveSculptMode) -> u32 {
+    match mode {
+        CurveSculptMode::BlendToNeighbor => 1,
+        CurveSculptMode::PushPull => 2,
+        CurveSculptMode::BlendToDefault => 3,
+        _ => 0, // CurveSculptMode::BreakdownSelection and future variants
+    }
+}
+
+fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 11]) {
     let [ax, ay] = feedback.anchor_px;
     let mut floats = [ax, ay, 0.0, 0.0, 0.0, 0.0];
     let mut kind_code = 0u32;
     let mut flags = 0u32;
     let mut tick0 = Tick::ZERO;
     let mut tick1 = Tick::ZERO;
+    let mut tick2 = Tick::ZERO;
+    let mut tick3 = Tick::ZERO;
+    let mut aux = 0u32;
     match feedback.kind {
         DragFeedbackKind::MoveKeys {
             delta_ticks,
@@ -928,20 +1377,27 @@ fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 6]) {
             tick1 = duration;
         }
         DragFeedbackKind::Clip {
+            action,
             delta_ticks,
             duration,
+            secondary_duration,
+            source_in,
             feasibility,
             clamped_min,
             clamped_max,
-            ..
         } => {
             kind_code = 10;
             flags = u32::from(clamped_min)
                 | (u32::from(clamped_max) << 1)
                 | (u32::from(feasibility.min_blocker.is_some()) << 2)
-                | (u32::from(feasibility.max_blocker.is_some()) << 3);
+                | (u32::from(feasibility.max_blocker.is_some()) << 3)
+                | (u32::from(secondary_duration.is_some()) << 4)
+                | (u32::from(source_in.is_some()) << 5);
             tick0 = clamp_i128_tick(delta_ticks);
             tick1 = duration;
+            tick2 = secondary_duration.unwrap_or(Tick::ZERO);
+            tick3 = source_in.unwrap_or(Tick::ZERO);
+            aux = clip_edit_kind_code(action);
         }
         DragFeedbackKind::ClipFade {
             side,
@@ -959,11 +1415,23 @@ fn encode_drag_feedback(feedback: ActiveDragFeedback) -> ([f32; 6], [u32; 6]) {
             tick0 = start;
             tick1 = end;
         }
+        DragFeedbackKind::CurveSculpt { mode, factor } => {
+            kind_code = 13;
+            aux = sculpt_mode_code(mode);
+            floats[2] = factor as f32;
+        }
         _ => {}
     }
     let [t0_lo, t0_hi] = tick_words(tick0);
     let [t1_lo, t1_hi] = tick_words(tick1);
-    (floats, [kind_code, flags, t0_lo, t0_hi, t1_lo, t1_hi])
+    let [t2_lo, t2_hi] = tick_words(tick2);
+    let [t3_lo, t3_hi] = tick_words(tick3);
+    (
+        floats,
+        [
+            kind_code, flags, t0_lo, t0_hi, t1_lo, t1_hi, t2_lo, t2_hi, t3_lo, t3_hi, aux,
+        ],
+    )
 }
 
 fn channel_role_code(role: Option<ChannelRole>) -> u32 {
@@ -1067,7 +1535,8 @@ impl RecordWriter<'_> {
 fn graph_key_words(key: &VisibleGraphKey) -> [u32; 6] {
     let [ti, tg] = id_words(key.track_id.raw());
     let [ki, kg] = id_words(key.key_id.raw());
-    [ti, tg, ki, kg, interpolation_code(key.interpolation), 0]
+    let flags = u32::from(key.key_type.as_u8() & 0x07) << 8;
+    [ti, tg, ki, kg, interpolation_code(key.interpolation), flags]
 }
 
 fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32; 13] {
@@ -1116,8 +1585,11 @@ fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32;
             is_end,
         } => (10, track_id, id_words(marker_id.raw()), u32::from(is_end)),
         HoverTarget::ClipWarpKey {
-            track_id, clip_id, ..
-        } => (12, track_id, id_words(clip_id.raw()), 0),
+            track_id,
+            clip_id,
+            key_id,
+            ..
+        } => (12, track_id, id_words(clip_id.raw()), key_id.raw().index),
         HoverTarget::Row { track_id } => (6, track_id, [0, 0], 0),
     };
     let [ti, tg] = id_words(track.raw());

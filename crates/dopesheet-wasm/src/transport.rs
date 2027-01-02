@@ -108,18 +108,15 @@ impl WasmStudio {
             {
                 return Ok(());
             }
-            // This studio owns one pane. Mirroring an advanced shared clock
-            // through adopt_state_preserving_revisions would count it as a seek.
-            let rate = studio.ticks_per_second();
             studio
                 .workspace
-                .session_mut()
-                .playback_mut()
-                .step_seconds(dt_secs, rate)
+                .host_mut()
+                .step_playback(dt_secs)
                 .map_err(js_error)?;
             Ok(())
         })
     }
+
     pub fn toggle_play(&mut self) {
         self.mutate(|studio| {
             if studio
@@ -127,10 +124,11 @@ impl WasmStudio {
                 .edit_capabilities()
                 .contains(EditCapabilities::TRANSPORT)
             {
-                studio.workspace.editor().toggle_playback();
+                studio.workspace.toggle_playback();
             }
         });
     }
+
     pub fn stop_playback(&mut self) -> Result<(), JsValue> {
         self.mutate(|studio| {
             if studio
@@ -138,7 +136,7 @@ impl WasmStudio {
                 .edit_capabilities()
                 .contains(EditCapabilities::TRANSPORT)
             {
-                studio.workspace.editor().stop().map_err(js_error)?;
+                studio.workspace.stop_playback().map_err(js_error)?;
             }
             Ok(())
         })
@@ -151,7 +149,7 @@ impl WasmStudio {
                 .edit_capabilities()
                 .contains(EditCapabilities::TRANSPORT)
             {
-                studio.workspace.editor().seek(Tick(tick).into());
+                studio.workspace.seek(Tick(tick).into());
             }
         });
     }
@@ -225,11 +223,11 @@ impl WasmStudio {
             }
             studio.refresh_metrics();
             if !enabled {
-                studio.workspace.editor().set_loop_enabled(false);
+                studio.workspace.set_loop_enabled(false);
                 return Ok(());
             }
             if studio.workspace.session().loop_selection().is_some() {
-                studio.workspace.editor().set_loop_enabled(true);
+                studio.workspace.set_loop_enabled(true);
                 return Ok(());
             }
             let range = studio
@@ -242,7 +240,7 @@ impl WasmStudio {
                         .filter(|range| !range.is_empty())
                 })
                 .ok_or_else(|| js_error(CoreError::EditRejected("no nonempty loop range")))?;
-            studio.workspace.editor().set_loop_range(Some(range));
+            studio.workspace.set_loop_range(Some(range));
             Ok(())
         })
     }
@@ -250,6 +248,7 @@ impl WasmStudio {
     pub fn loop_enabled(&self) -> bool {
         self.workspace.session().loop_enabled()
     }
+
     /// Projected canvas X coordinate of the playhead from the latest snapshot.
     pub fn playhead_x_px(&self) -> f32 {
         self.workspace.snapshot().playhead_x_px

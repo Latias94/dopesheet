@@ -1,4 +1,4 @@
-use super::{WasmStudio, abi::checked_u32};
+use super::{BUFFER_COUNT, WasmStudio, abi::checked_u32};
 use dopesheet::UpdatedLayers;
 use js_sys::{Float32Array, Uint8Array, Uint32Array};
 use wasm_bindgen::prelude::*;
@@ -13,9 +13,15 @@ macro_rules! changed {
     };
 }
 
+macro_rules! count_buffers {
+    ($($id:literal)*) => { 0u32 $(+ { let _ = $id; 1u32 })* };
+}
+
 // Each declaration ties one Rust buffer to its element count, stride, and copy API.
 macro_rules! snapshot_buffers {
     ($($id:literal $layer:ident $field:ident: $element:ty, $array:ty, $stride:literal, $len:ident, $step:ident, $copy:ident;)*) => {
+        const _: () = assert!(count_buffers!($($id)*) == BUFFER_COUNT);
+
         #[derive(Debug, Default, PartialEq)]
         pub(super) struct SnapshotBuffers {
             $(pub(super) $field: Vec<$element>,)*
@@ -145,7 +151,7 @@ macro_rules! snapshot_buffers {
 
 snapshot_buffers! {
     0 rows rows: f32, Float32Array, 2, rows_len, rows_stride, copy_rows_into;
-    1 rows row_data: u32, Uint32Array, 8, row_data_len, row_data_stride, copy_row_data_into;
+    1 rows row_data: u32, Uint32Array, 10, row_data_len, row_data_stride, copy_row_data_into;
     2 rows track_names: u8, Uint8Array, 1, track_names_len, track_names_stride, copy_track_names_into;
     3 geometry keys_xy: f32, Float32Array, 2, keys_xy_len, keys_xy_stride, copy_keys_xy_into;
     4 geometry key_ids: u32, Uint32Array, 8, key_ids_len, key_ids_stride, copy_key_ids_into;
@@ -211,7 +217,27 @@ snapshot_buffers! {
     64 hover hover_time: f32, Float32Array, 1, hover_time_len, hover_time_stride, copy_hover_time_into;
     65 hover hover_time_data: u32, Uint32Array, 2, hover_time_data_len, hover_time_data_stride, copy_hover_time_data_into;
     66 overlay drag_feedback: f32, Float32Array, 6, drag_feedback_len, drag_feedback_stride, copy_drag_feedback_into;
-    67 overlay drag_feedback_data: u32, Uint32Array, 6, drag_feedback_data_len, drag_feedback_data_stride, copy_drag_feedback_data_into;
+    67 overlay drag_feedback_data: u32, Uint32Array, 11, drag_feedback_data_len, drag_feedback_data_stride, copy_drag_feedback_data_into;
+    68 overlay ripple_ghosts: f32, Float32Array, 4, ripple_ghosts_len, ripple_ghosts_stride, copy_ripple_ghosts_into;
+    69 overlay ripple_ghost_data: u32, Uint32Array, 5, ripple_ghost_data_len, ripple_ghost_data_stride, copy_ripple_ghost_data_into;
+    70 overlay ghost_curve_segments: u32, Uint32Array, 14, ghost_curve_segments_len, ghost_curve_segments_stride, copy_ghost_curve_segments_into;
+    71 overlay ghost_polyline_points: f32, Float32Array, 2, ghost_polyline_points_len, ghost_polyline_points_stride, copy_ghost_polyline_points_into;
+    72 hover razor_guide: f32, Float32Array, 3, razor_guide_len, razor_guide_stride, copy_razor_guide_into;
+    73 hover razor_guide_data: u32, Uint32Array, 7, razor_guide_data_len, razor_guide_data_stride, copy_razor_guide_data_into;
+    74 geometry color_strips: f32, Float32Array, 4, color_strips_len, color_strips_stride, copy_color_strips_into;
+    75 geometry color_strip_data: u32, Uint32Array, 5, color_strip_data_len, color_strip_data_stride, copy_color_strip_data_into;
+    76 geometry color_stops: f32, Float32Array, 6, color_stops_len, color_stops_stride, copy_color_stops_into;
+    77 geometry discrete_bands: f32, Float32Array, 4, discrete_bands_len, discrete_bands_stride, copy_discrete_bands_into;
+    78 geometry discrete_band_data: u32, Uint32Array, 13, discrete_band_data_len, discrete_band_data_stride, copy_discrete_band_data_into;
+    79 geometry discrete_labels: u8, Uint8Array, 1, discrete_labels_len, discrete_labels_stride, copy_discrete_labels_into;
+    80 curves quat_discontinuities: f32, Float32Array, 1, quat_discontinuities_len, quat_discontinuities_stride, copy_quat_discontinuities_into;
+    81 curves quat_discontinuity_data: u32, Uint32Array, 5, quat_discontinuity_data_len, quat_discontinuity_data_stride, copy_quat_discontinuity_data_into;
+    82 geometry ruler_markers: u32, Uint32Array, 10, ruler_markers_len, ruler_markers_stride, copy_ruler_markers_into;
+    83 geometry ruler_marker_labels: u8, Uint8Array, 1, ruler_marker_labels_len, ruler_marker_labels_stride, copy_ruler_marker_labels_into;
+    84 curves curve_flags: u8, Uint8Array, 1, curve_flags_len, curve_flags_stride, copy_curve_flags_into;
+    85 overlay overlay_ranges: f32, Float32Array, 6, overlay_ranges_len, overlay_ranges_stride, copy_overlay_ranges_into;
+    86 geometry clip_warp_points: f32, Float32Array, 3, clip_warp_points_len, clip_warp_points_stride, copy_clip_warp_points_into;
+    87 geometry clip_warp_point_data: u32, Uint32Array, 8, clip_warp_point_data_len, clip_warp_point_data_stride, copy_clip_warp_point_data_into;
 }
 
 #[cfg(test)]

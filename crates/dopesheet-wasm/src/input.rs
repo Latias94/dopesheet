@@ -36,7 +36,8 @@ impl WasmStudio {
         })
     }
 
-    /// Dispatches a pointer double-click (for example, to insert a shape-preserving key on a Bézier curve segment).
+    /// Dispatches a pointer double-click (for example, to insert a shape-preserving key on a
+    /// Bézier curve segment or drill into a bound `SubSequence` clip).
     pub fn pointer_double_click(
         &mut self,
         x: f32,
@@ -107,12 +108,19 @@ impl WasmStudio {
     /// Cancels capture and any document-owned preview, for example after `pointercancel`.
     pub fn cancel_interaction(&mut self) -> Result<bool, JsValue> {
         self.mutate(|studio| {
-            Ok(studio
-                .dispatch(TimelineInput::KeyDown {
-                    key: TimelineKey::Escape,
-                    modifiers: Modifiers::default(),
-                })?
-                .needs_redraw)
+            let pane = studio.workspace.active_pane();
+            let outcome = studio
+                .workspace
+                .host_mut()
+                .dispatch_input(
+                    pane,
+                    TimelineInput::KeyDown {
+                        key: TimelineKey::Escape,
+                        modifiers: Modifiers::default(),
+                    },
+                )
+                .map_err(js_error)?;
+            Ok(outcome.needs_redraw)
         })
     }
 
@@ -216,13 +224,24 @@ impl WasmStudio {
                 5 => TimelineCommand::SplitAtPlayhead,
                 6 => TimelineCommand::JumpPrevMarker,
                 7 => TimelineCommand::JumpNextMarker,
+                #[cfg(feature = "nle")]
+                8 => TimelineCommand::RippleDeleteSelection,
+                #[cfg(feature = "nle")]
+                9 => TimelineCommand::InsertGapAtPlayhead,
+                10 => TimelineCommand::PopSubSequence,
+                11 => TimelineCommand::ToggleRetimeCage,
                 _ => return Err(js_error("invalid command code")),
             };
-            let outcome = studio
+            let seq_outcome = studio
                 .workspace
                 .execute_command(command)
                 .map_err(js_error)?;
-            Ok(outcome.consumed)
+            if seq_outcome.drilled_into.is_some() || seq_outcome.popped_to.is_some() {
+                studio.on_sequence_switched();
+            }
+            Ok(seq_outcome.input.consumed
+                || seq_outcome.drilled_into.is_some()
+                || seq_outcome.popped_to.is_some())
         })
     }
 
@@ -267,23 +286,42 @@ impl WasmStudio {
 }
 
 impl WasmStudio {
+    pub(super) fn on_sequence_switched(&mut self) {
+        self.reset_transient_panels();
+        self.clear_projection();
+        self.metrics = super::metrics::DocumentMetrics::read(self.workspace.doc());
+    }
+
     fn dispatch(&mut self, input: TimelineInput) -> Result<InputOutcome, JsValue> {
         let previous = self.workspace.session().viewport;
+        let active_doc = self.workspace.sequences().active_doc_id();
         let result = self
             .workspace
             .dispatch_input(input)
             .map_err(js_error)
-            .and_then(|outcome| {
+            .and_then(|seq_outcome| {
+                let switched = seq_outcome.drilled_into.is_some()
+                    || seq_outcome.popped_to.is_some()
+                    || self.workspace.sequences().active_doc_id() != active_doc;
+                if switched {
+                    self.on_sequence_switched();
+                    let mut out = seq_outcome.input;
+                    out.consumed = true;
+                    out.needs_redraw = true;
+                    return Ok(out);
+                }
                 let viewport = self.workspace.session().viewport;
                 if viewport != previous {
                     viewport.time_max().map_err(js_error)?;
                 }
-                Ok(outcome)
+                Ok(seq_outcome.input)
             });
         match result {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
-                self.workspace.session_mut().viewport = previous;
+                if self.workspace.sequences().active_doc_id() == active_doc {
+                    self.workspace.session_mut().viewport = previous;
+                }
                 Err(error)
             }
         }
@@ -323,6 +361,8 @@ fn map_key_code(code: &str) -> Option<TimelineKey> {
         "ArrowDown" => TimelineKey::Down,
         "Home" => TimelineKey::Home,
         "End" => TimelineKey::End,
+        "F2" => TimelineKey::F2,
+        "Tab" => TimelineKey::Tab,
         _ => return None,
     })
 }
