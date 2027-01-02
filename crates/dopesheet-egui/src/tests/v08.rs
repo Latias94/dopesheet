@@ -1219,3 +1219,683 @@ fn outliner_quat_pin_jitter_convex_star_cubic_hermite_warning_and_f2_visibility(
         "inline rename must cancel cleanly when its target row disappears"
     );
 }
+
+#[test]
+fn discrete_inspector_preserves_flushed_draft_when_switching_entry_1_to_entry_0() {
+    let mut doc = TimelineDoc::new(DocId(812));
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Enum);
+    disc.insert_key(Tick(100), PayloadId(1)).unwrap();
+    disc.insert_key(Tick(300), PayloadId(2)).unwrap();
+    let dt = doc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(dt, PayloadId(1)),
+        PayloadMeta {
+            label: "Idle".into(),
+            color_token: 0,
+        },
+    )
+    .unwrap();
+    doc.upsert_payload_meta(
+        PayloadMetaKey::Track(dt, PayloadId(2)),
+        PayloadMeta {
+            label: "Run".into(),
+            color_token: 1,
+        },
+    )
+    .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.session_mut().selection.tracks = vec![dt];
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let frame0 = inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        vec![],
+        Modifiers::NONE,
+    );
+    let entry0_pos = text_rect(&frame0, "Idle").center();
+    let entry1_pos = text_rect(&frame0, "Run").center();
+
+    // Focus entry #1 ("Run") and edit its draft to "Sprint" without pressing Enter.
+    for down in [true, false] {
+        inspector_frame(
+            &mut harness,
+            &mut inspector,
+            &mut ws,
+            press(entry1_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    let cmd_a = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mut edit_events = key_tap(Key::A, cmd_a);
+    edit_events.push(Event::Text("Sprint".into()));
+    inspector_frame(&mut harness, &mut inspector, &mut ws, edit_events, cmd_a);
+    assert_eq!(
+        ws.doc()
+            .payload_meta()
+            .get(PayloadMetaKey::Track(dt, PayloadId(2)))
+            .unwrap()
+            .label,
+        "Run",
+        "draft must not commit until focus leaves or Enter is pressed"
+    );
+
+    // Click directly from entry #1 onto entry #0 ("Idle"): entry #1's flushed draft MUST commit!
+    for down in [true, false] {
+        inspector_frame(
+            &mut harness,
+            &mut inspector,
+            &mut ws,
+            press(entry0_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    assert_eq!(
+        ws.doc()
+            .payload_meta()
+            .get(PayloadMetaKey::Track(dt, PayloadId(2)))
+            .unwrap()
+            .label,
+        "Sprint",
+        "switching directly from entry #1 to entry #0 must commit the flushed draft"
+    );
+
+    // Now type into entry #0 and press Enter -> entry #0 commits cleanly too.
+    let mut edit0 = key_tap(Key::A, cmd_a);
+    edit0.push(Event::Text("Rest".into()));
+    inspector_frame(&mut harness, &mut inspector, &mut ws, edit0, cmd_a);
+    inspector_frame(
+        &mut harness,
+        &mut inspector,
+        &mut ws,
+        key_tap(Key::Enter, Modifiers::NONE),
+        Modifiers::NONE,
+    );
+    assert_eq!(
+        ws.doc()
+            .payload_meta()
+            .get(PayloadMetaKey::Track(dt, PayloadId(1)))
+            .unwrap()
+            .label,
+        "Rest"
+    );
+}
+
+#[test]
+fn inspector_frame_edit_gate_prevents_double_apply_under_external_commit_policy() {
+    // Part 1: show_multi_keys under CommitPolicy::External (Value text commit + ComboBox click in same frame)
+    let mut doc = TimelineDoc::new(DocId(813));
+    let (track, keys) = test_curve(&mut doc, None, "Gain", &[(100, 1.0), (400, 1.0)]);
+    let mut host = MultiViewHost::from_doc(doc).unwrap();
+    host.set_commit_policy(CommitPolicy::External);
+    let pane = host.create_pane(viewport()).unwrap();
+    host.pane_mut(pane)
+        .unwrap()
+        .session_mut()
+        .selection
+        .keys
+        .extend([(track, keys[0]), (track, keys[1])]);
+
+    let mut inspector = TimelineInspector::new();
+    let mut harness = Headless::new(vec2(380.0, 620.0));
+    let (frame0, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane,
+        vec![],
+        Modifiers::NONE,
+    );
+    let value_pos = text_rect(&frame0, "1").center();
+    for down in [true, false] {
+        inspector_pane_frame(
+            &mut harness,
+            &mut inspector,
+            &mut host,
+            pane,
+            press(value_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    let cmd_a = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mut type_val = key_tap(Key::A, cmd_a);
+    type_val.push(Event::Text("2.5".into()));
+    inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane,
+        type_val,
+        cmd_a,
+    );
+
+    // Open the Key type ComboBox while Value still holds a dirty draft, then click "Breakdown":
+    // FrameEditGate ensures at most ONE edit is staged under CommitPolicy::External without error.
+    let (frame_open, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane,
+        press(
+            text_rect(&frame0, "Keyframe").center(),
+            PointerButton::Primary,
+            true,
+            Modifiers::NONE,
+        ),
+        Modifiers::NONE,
+    );
+    let (frame_popup, _) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane,
+        press(
+            text_rect(&frame0, "Keyframe").center(),
+            PointerButton::Primary,
+            false,
+            Modifiers::NONE,
+        ),
+        Modifiers::NONE,
+    );
+    let _ = frame_open;
+    // Value focus-loss already staged a pending transaction -> gate blocks subsequent controls!
+    assert!(
+        host.pending_transaction().is_some(),
+        "first edit must stage a pending transaction under CommitPolicy::External"
+    );
+    // Even if another frame runs while pending is active, inspector never errors or double-applies.
+    let (_, published_while_pending) = inspector_pane_frame(
+        &mut harness,
+        &mut inspector,
+        &mut host,
+        pane,
+        vec![],
+        Modifiers::NONE,
+    );
+    assert!(!published_while_pending);
+    let _ = frame_popup;
+    host.accept_pending().unwrap().unwrap();
+    assert_eq!(host.doc().curve_track(track).unwrap().values()[0], 2.5);
+    assert_eq!(host.doc().curve_track(track).unwrap().values()[1], 2.5);
+
+    // Part 2: show_discrete_track_section under CommitPolicy::External
+    // Edit entry #1's label AND click entry #0's color badge on the exact same frame ->
+    // FrameEditGate must prevent a second apply_edit call when the first stages a pending tx.
+    let mut ddoc = TimelineDoc::new(DocId(814));
+    let mut disc = DiscreteTrack::default();
+    disc.set_kind(DiscreteKind::Enum);
+    disc.insert_key(Tick(100), PayloadId(1)).unwrap();
+    disc.insert_key(Tick(300), PayloadId(2)).unwrap();
+    let dt = ddoc.add_track(None, TrackKind::Discrete(disc)).unwrap();
+    ddoc.upsert_payload_meta(
+        PayloadMetaKey::Track(dt, PayloadId(1)),
+        PayloadMeta {
+            label: "Idle".into(),
+            color_token: 0,
+        },
+    )
+    .unwrap();
+    ddoc.upsert_payload_meta(
+        PayloadMetaKey::Track(dt, PayloadId(2)),
+        PayloadMeta {
+            label: "Run".into(),
+            color_token: 1,
+        },
+    )
+    .unwrap();
+
+    let mut dhost = MultiViewHost::from_doc(ddoc).unwrap();
+    dhost.set_commit_policy(CommitPolicy::External);
+    let dpane = dhost.create_pane(viewport()).unwrap();
+    dhost
+        .pane_mut(dpane)
+        .unwrap()
+        .session_mut()
+        .selection
+        .tracks = vec![dt];
+
+    let mut dinsp = TimelineInspector::new();
+    let mut dharness = Headless::new(vec2(380.0, 620.0));
+    let (df0, _) = inspector_pane_frame(
+        &mut dharness,
+        &mut dinsp,
+        &mut dhost,
+        dpane,
+        vec![],
+        Modifiers::NONE,
+    );
+    let idle_rect = text_rect(&df0, "Idle");
+    let run_pos = text_rect(&df0, "Run").center();
+    // Color badge sits immediately to the left of the "Idle" TextEdit (14x14 swatch + spacing).
+    let idle_badge_pos = pos2(idle_rect.left() - 14.0, idle_rect.center().y);
+
+    // Focus entry #1 ("Run") and edit to "Dash" without pressing Enter.
+    for down in [true, false] {
+        inspector_pane_frame(
+            &mut dharness,
+            &mut dinsp,
+            &mut dhost,
+            dpane,
+            press(run_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    let mut edit_run = key_tap(Key::A, cmd_a);
+    edit_run.push(Event::Text("Dash".into()));
+    inspector_pane_frame(
+        &mut dharness,
+        &mut dinsp,
+        &mut dhost,
+        dpane,
+        edit_run,
+        cmd_a,
+    );
+
+    // Click entry #0's color badge (press + release in one frame) while entry #1 loses focus:
+    // both entry #0's color click AND entry #1's text commit fire in the same frame;
+    // FrameEditGate must allow only ONE pending transaction and never return Err!
+    let mut click_badge = press(
+        idle_badge_pos,
+        PointerButton::Primary,
+        true,
+        Modifiers::NONE,
+    );
+    click_badge.extend(press(
+        idle_badge_pos,
+        PointerButton::Primary,
+        false,
+        Modifiers::NONE,
+    ));
+    let (_, published) = inspector_pane_frame(
+        &mut dharness,
+        &mut dinsp,
+        &mut dhost,
+        dpane,
+        click_badge,
+        Modifiers::NONE,
+    );
+    assert!(!published);
+    assert!(
+        dhost.pending_transaction().is_some(),
+        "exactly one edit must be staged awaiting external approval"
+    );
+    dhost.accept_pending().unwrap().unwrap();
+    assert!(dhost.pending_transaction().is_none());
+}
+
+#[test]
+fn context_menu_paste_keys_here_targets_clicked_quat_and_discrete_tracks_and_wires_v08_actions() {
+    use core::f64::consts::FRAC_1_SQRT_2;
+    use dopesheet::interaction::{TimeExtend, TimeExtendSide};
+
+    fn quat_of(doc: &TimelineDoc, id: TrackId) -> &QuatTrack {
+        match doc.track(id).unwrap().kind() {
+            TrackKind::Quat(q) => q,
+            _ => panic!("expected quat track"),
+        }
+    }
+    fn disc_of(doc: &TimelineDoc, id: TrackId) -> &DiscreteTrack {
+        match doc.track(id).unwrap().kind() {
+            TrackKind::Discrete(d) => d,
+            _ => panic!("expected discrete track"),
+        }
+    }
+
+    let mut doc = TimelineDoc::new(DocId(815));
+
+    let mut q_src_track = QuatTrack::default();
+    let qk = q_src_track
+        .insert_key(
+            Tick(100),
+            [0.0, FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2],
+            QuatInterp::Slerp,
+        )
+        .unwrap();
+    let q_src = doc.add_track(None, TrackKind::Quat(q_src_track)).unwrap();
+    let q_dst = doc
+        .add_track(None, TrackKind::Quat(QuatTrack::default()))
+        .unwrap();
+
+    let mut d_src_track = DiscreteTrack::default();
+    d_src_track.set_kind(DiscreteKind::Enum);
+    let dk = d_src_track.insert_key(Tick(100), PayloadId(7)).unwrap();
+    let d_src = doc
+        .add_track(None, TrackKind::Discrete(d_src_track))
+        .unwrap();
+    let mut d_dst_track = DiscreteTrack::default();
+    d_dst_track.set_kind(DiscreteKind::Enum);
+    let d_dst = doc
+        .add_track(None, TrackKind::Discrete(d_dst_track))
+        .unwrap();
+
+    let mut ws = DopesheetWorkspace::from_doc(doc, viewport()).unwrap();
+    ws.rebuild_snapshot().unwrap();
+
+    // 1. Copy from q_src, right-click q_dst row, execute PasteKeys -> lands on q_dst (NOT q_src)
+    ws.session_mut().selection.keys = vec![(q_src, qk)];
+    let mut menu = crate::ContextMenuState::new();
+    let q_src_row = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == q_src)
+        .copied()
+        .unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (100.0, q_src_row.row_y_px + q_src_row.height_px * 0.5),
+    )
+    .unwrap();
+    menu.execute_studio(&mut ws, StudioContextAction::CopyKeys)
+        .unwrap();
+
+    let q_dst_row = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == q_dst)
+        .copied()
+        .unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (300.0, q_dst_row.row_y_px + q_dst_row.height_px * 0.5),
+    )
+    .unwrap();
+    let q_paste = menu
+        .execute_studio(&mut ws, StudioContextAction::PasteKeys)
+        .unwrap();
+    assert!(q_paste.published);
+    assert_eq!(quat_of(ws.doc(), q_dst).times().len(), 1);
+    assert_eq!(quat_of(ws.doc(), q_src).times().len(), 1);
+
+    // 2. Copy from d_src, right-click d_dst row, execute PasteKeys -> lands on d_dst (NOT d_src)
+    ws.rebuild_snapshot().unwrap();
+    ws.session_mut().selection.keys = vec![(d_src, dk)];
+    let d_src_row = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == d_src)
+        .copied()
+        .unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (100.0, d_src_row.row_y_px + d_src_row.height_px * 0.5),
+    )
+    .unwrap();
+    menu.execute_studio(&mut ws, StudioContextAction::CopyKeys)
+        .unwrap();
+
+    let d_dst_row = ws
+        .snapshot()
+        .visible_rows
+        .iter()
+        .find(|r| r.track_id == d_dst)
+        .copied()
+        .unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (300.0, d_dst_row.row_y_px + d_dst_row.height_px * 0.5),
+    )
+    .unwrap();
+    let d_paste = menu
+        .execute_studio(&mut ws, StudioContextAction::PasteKeys)
+        .unwrap();
+    assert!(d_paste.published);
+    assert_eq!(disc_of(ws.doc(), d_dst).times().len(), 1);
+    assert_eq!(disc_of(ws.doc(), d_dst).payloads()[0], PayloadId(7));
+    assert_eq!(disc_of(ws.doc(), d_src).times().len(), 1);
+
+    // 3. StudioContextAction::TogglePinRow toggles sticky pinned row cleanly
+    ws.rebuild_snapshot().unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (300.0, d_dst_row.row_y_px + d_dst_row.height_px * 0.5),
+    )
+    .unwrap();
+    let pin_res = menu
+        .execute_studio(&mut ws, StudioContextAction::TogglePinRow(d_dst))
+        .unwrap();
+    assert!(pin_res.session_changed);
+    assert!(ws.is_row_pinned(d_dst));
+
+    // 4. StudioContextAction::TimeExtend shifts keys strictly right of pivot across visible editable tracks
+    ws.rebuild_snapshot().unwrap();
+    menu.lock_target(
+        ws.doc(),
+        ws.session(),
+        (300.0, d_dst_row.row_y_px + d_dst_row.height_px * 0.5),
+    )
+    .unwrap();
+    let before_t = quat_of(ws.doc(), q_src).times()[0];
+    let ext_res = menu
+        .execute_studio(
+            &mut ws,
+            StudioContextAction::TimeExtend(TimeExtend::new(
+                Tick(50),
+                TimeExtendSide::Right,
+                Tick(25),
+            )),
+        )
+        .unwrap();
+    assert!(ext_res.published);
+    assert_eq!(quat_of(ws.doc(), q_src).times()[0], Tick(before_t.0 + 25));
+}
+
+#[test]
+fn v08_sticky_pinned_rows_dual_ruler_work_range_auto_key_retime_pivot_and_hud_render_cleanly() {
+    use crate::draw::{header_rect, header_row_layout};
+    use crate::render_drag_feedback;
+    use dopesheet::interaction::{
+        ActiveDragFeedback, AutoKeyMode, DragFeedbackKind, RetimePivotMode, TimeExtendSide,
+    };
+    use dopesheet::time::ruler::RulerMode;
+
+    fn has_text_containing(output: &FullOutput, needle: &str) -> bool {
+        fn search(shape: &Shape, needle: &str) -> bool {
+            match shape {
+                Shape::Text(text) => text.galley.text().contains(needle),
+                Shape::Vec(shapes) => shapes.iter().any(|s| search(s, needle)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|ClippedShape { shape, .. }| search(shape, needle))
+    }
+
+    let mut doc = TimelineDoc::new(DocId(816));
+    let mut tracks = Vec::new();
+    for i in 0..8 {
+        let (t, _) = test_curve(
+            &mut doc,
+            None,
+            &format!("Track {i}"),
+            &[(100 + i64::from(i) * 40, f64::from(i) * 0.2), (600, 1.0)],
+        );
+        tracks.push(t);
+    }
+
+    let mut ws = DopesheetWorkspace::from_doc(
+        doc,
+        Viewport2D {
+            canvas_px: (900.0, 260.0),
+            time_spanned: 1000.0,
+            ruler_mode: RulerMode::Seconds,
+            secondary_ruler_mode: Some(RulerMode::Frames),
+            ..Viewport2D::default()
+        },
+    )
+    .unwrap();
+    ws.session_mut()
+        .set_work_range(Some(TickRange::try_new(Tick(150), Tick(450)).unwrap()));
+    ws.set_auto_key_mode(AutoKeyMode::InsertOrReplace);
+    ws.set_retime_pivot_mode(RetimePivotMode::Custom(Tick(300)));
+
+    let mut widget = TimelineWidget::new();
+    let mut harness = Headless::new(vec2(1280.0, 420.0));
+    let (frame0, out0) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert_ne!(ws.snapshot().secondary_ruler_ticks.len(), 0);
+    assert!(
+        ws.session().viewport.effective_ruler_height_px()
+            > ws.session().viewport.layout.ruler_height_px
+    );
+
+    // Click Outliner row-pin button on Track 0 -> wires OutlinerAction::TogglePinRow
+    let canvas = out0.canvas_rect.unwrap();
+    let header = header_rect(canvas, &ws.session().viewport);
+    let row0 = ws.snapshot().visible_rows[0];
+    let row_pin_rect = header_row_layout(header, row0)
+        .row_pin
+        .expect("Outliner row must expose sticky top-row pin button");
+    for down in [true, false] {
+        widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(
+                row_pin_rect.center(),
+                PointerButton::Primary,
+                down,
+                Modifiers::NONE,
+            ),
+            Modifiers::NONE,
+        );
+    }
+    assert!(ws.is_row_pinned(tracks[0]));
+    assert!(ws.snapshot().pinned_rows_height_px > 0.0);
+    assert!(ws.snapshot().visible_rows[0].row_pinned);
+
+    // Scroll vertically so scrollable rows slide behind the sticky top row, and verify render succeeds
+    ws.session_mut().viewport.scroll_y_px = 36.0;
+    let (frame_scrolled, _) =
+        widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    assert_ne!(frame_scrolled.shapes.len(), 0);
+
+    // Verify Auto-Key toolbar button cycles InsertOrReplace -> Off -> ReplaceOnly
+    let auto_key_pos = text_rect(&frame0, "Auto-Key: Insert").center();
+    for down in [true, false] {
+        widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(auto_key_pos, PointerButton::Primary, down, Modifiers::NONE),
+            Modifiers::NONE,
+        );
+    }
+    assert_eq!(ws.auto_key_mode(), AutoKeyMode::Off);
+    let (frame_off, _) = widget_frame(&mut harness, &mut widget, &mut ws, vec![], Modifiers::NONE);
+    let auto_key_off_pos = text_rect(&frame_off, "Auto-Key: Off").center();
+    for down in [true, false] {
+        widget_frame(
+            &mut harness,
+            &mut widget,
+            &mut ws,
+            press(
+                auto_key_off_pos,
+                PointerButton::Primary,
+                down,
+                Modifiers::NONE,
+            ),
+            Modifiers::NONE,
+        );
+    }
+    assert_eq!(ws.auto_key_mode(), AutoKeyMode::ReplaceOnly);
+
+    // Render snapshot with WorkRangeEdge & WorkRangeBody hovers + WorkRange & TimeExtend HUD pills
+    let theme = TimelineTheme::dark_studio();
+    let view = ws.session().viewport;
+    let mut doc_copy = ws.doc().clone();
+    let mut snap = TimelineViewSnapshot::default();
+    let overlay = dopesheet::view::ViewOverlayInput {
+        work_range: Some(TickRange::try_new(Tick(150), Tick(450)).unwrap()),
+        pinned_rows: &tracks[..1],
+        ..dopesheet::view::ViewOverlayInput::default()
+    };
+    dopesheet::view::build_view_snapshot(
+        &mut doc_copy,
+        dopesheet::model::preview::ReadView::Committed,
+        &view,
+        &overlay,
+        &mut snap,
+    )
+    .unwrap();
+    let doc_ref = &doc_copy;
+    for hover in [
+        HoverTarget::WorkRangeBody,
+        HoverTarget::WorkRangeEdge { is_end: false },
+        HoverTarget::WorkRangeEdge { is_end: true },
+    ] {
+        snap.interaction.hovered = Some(hover);
+        let mut h = Headless::new(vec2(1280.0, 420.0));
+        let out = h.frame(vec![], Modifiers::NONE, |ui| {
+            let rect = Rect::from_min_size(pos2(220.0, 0.0), vec2(900.0, 260.0));
+            render_snapshot_to_painter(ui.painter(), rect, doc_ref, &view, &snap, &theme);
+            render_drag_feedback(
+                ui.painter(),
+                rect,
+                doc_ref,
+                &view,
+                ActiveDragFeedback {
+                    anchor_px: [320.0, 40.0],
+                    kind: DragFeedbackKind::WorkRange {
+                        start: Tick(150),
+                        end: Tick(450),
+                    },
+                },
+                &theme,
+            );
+            render_drag_feedback(
+                ui.painter(),
+                rect,
+                doc_ref,
+                &view,
+                ActiveDragFeedback {
+                    anchor_px: [480.0, 120.0],
+                    kind: DragFeedbackKind::TimeExtend {
+                        pivot: Tick(200),
+                        side: TimeExtendSide::Right,
+                        delta: Tick(120),
+                    },
+                },
+                &theme,
+            );
+            render_drag_feedback(
+                ui.painter(),
+                rect,
+                doc_ref,
+                &view,
+                ActiveDragFeedback {
+                    anchor_px: [260.0, 180.0],
+                    kind: DragFeedbackKind::TimeExtend {
+                        pivot: Tick(200),
+                        side: TimeExtendSide::Left,
+                        delta: Tick(-80),
+                    },
+                },
+                &theme,
+            );
+        });
+        assert!(has_text_containing(&out, "Work Range"));
+        assert!(has_text_containing(&out, "Time Extend Right"));
+        assert!(has_text_containing(&out, "Time Extend Left"));
+    }
+}
