@@ -920,6 +920,9 @@ pub struct GhostCurveSnapshot {
     pub track_id: TrackId,
     pub source_doc_id: crate::id::DocId,
     pub source_instance: crate::id::InstanceId,
+    /// Original key IDs aligned 1:1 with `times` / `values` / `tangents` so one-way restore
+    /// preserves surviving `KeyId` handles.
+    pub key_ids: alloc::vec::Vec<KeyId>,
     pub times: alloc::vec::Vec<Tick>,
     pub values: alloc::vec::Vec<f64>,
     pub tangents: alloc::vec::Vec<crate::curve::KeyTangent>,
@@ -928,6 +931,50 @@ pub struct GhostCurveSnapshot {
     pub pre_extrapolation: crate::curve::Extrapolation,
     pub post_extrapolation: crate::curve::Extrapolation,
     pub modifiers: alloc::vec::Vec<crate::curve::CurveModifier>,
+}
+
+impl GhostCurveSnapshot {
+    /// Maximum number of tracks permitted in a session's ephemeral Ghost bank.
+    pub const MAX_TRACKS: usize = 64;
+    /// Maximum cumulative keys permitted across all tracks in a session's Ghost bank.
+    pub const MAX_TOTAL_KEYS: usize = 200_000;
+
+    /// Validates `SoA` alignment, strictly increasing ticks, finite values, tangents, and `pre_values`.
+    pub fn validate(&self) -> Result<()> {
+        let n = self.times.len();
+        if self.key_ids.len() != n || self.values.len() != n || self.tangents.len() != n {
+            return Err(CoreError::InvariantViolation(
+                "ghost curve column length mismatch",
+            ));
+        }
+        if !self.default_value.is_finite() {
+            return Err(CoreError::NonFiniteOrOutOfDomain("ghost default_value"));
+        }
+        for i in 0..n {
+            if i > 0 && self.times[i] <= self.times[i - 1] {
+                return Err(CoreError::InvariantViolation(
+                    "ghost curve times must strictly increase",
+                ));
+            }
+            if !self.values[i].is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("ghost curve value"));
+            }
+            self.tangents[i].validate()?;
+        }
+        let mut prev_pre: Option<usize> = None;
+        for &(idx, pv) in &self.pre_values {
+            if idx >= n || prev_pre.is_some_and(|p| idx <= p) {
+                return Err(CoreError::InvariantViolation(
+                    "ghost curve pre_values out of bounds or unsorted",
+                ));
+            }
+            if !pv.is_finite() {
+                return Err(CoreError::NonFiniteOrOutOfDomain("ghost curve pre_value"));
+            }
+            prev_pre = Some(idx);
+        }
+        Ok(())
+    }
 }
 
 /// Snapped Razor / Blade tool hover preview state.
@@ -1005,6 +1052,8 @@ impl<'a> ViewOverlayInput<'a> {
             overrides: self.row_height_overrides,
             collapsed: self.collapsed_tracks,
             filter: self.track_filter.filter(|filter| filter.is_active()),
+            pinned_curves: self.pinned_curves,
+            curve_isolation: self.curve_isolation,
             selected_tracks: self.selected_tracks,
             selected_keys: self.selected_keys,
             selected_clips: self.selected_clips,
@@ -1034,7 +1083,7 @@ impl<'a> ViewOverlayInput<'a> {
     }
 }
 
-type RowVersions = (u64, u64, Option<u64>);
+type RowVersions = (u64, u64, Option<u64>, Option<u64>);
 
 /// Shared by session projection, hit testing, navigation and snap queries.
 #[derive(Debug, Default)]

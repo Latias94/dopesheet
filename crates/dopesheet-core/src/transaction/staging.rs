@@ -526,6 +526,12 @@ fn run_key_metadata_op(track: TrackId, kind: &mut TrackKind, op: &EditOp) -> Res
     let EditOp::SetKeyTypes { entries, .. } = op else {
         unreachable!("classified key metadata operation");
     };
+    let mut seen = BTreeSet::new();
+    for &(id, _) in entries {
+        if !seen.insert(id) {
+            return Err(CoreError::EditRejected("duplicate key in SetKeyTypes"));
+        }
+    }
     match kind {
         TrackKind::Curve(c) => {
             for &(id, kt) in entries {
@@ -991,8 +997,13 @@ impl<'a> Staging<'a> {
                             }
                         }
                     }
-                } else if let crate::model::PayloadMetaKey::Track(track, _) = *key {
-                    self.doc.require_track(track)?;
+                } else if let crate::model::PayloadMetaKey::Track(track, _) = *key
+                    && !matches!(
+                        self.doc.require_track(track)?.kind(),
+                        TrackKind::Discrete(_)
+                    )
+                {
+                    return Err(CoreError::TrackKindMismatch { track });
                 }
             }
             EditOp::RemovePayloadMeta { key } => {
@@ -1192,6 +1203,7 @@ impl<'a> Staging<'a> {
         if changes.roots && old.root_tracks != next.root_tracks
             || changes.track_arena && old.explicit_layer_order != next.explicit_layer_order
             || changes.timebase && !same_timebase(&old.timebase, &next.timebase)
+            || changes.payload_meta && old.payload_meta != next.payload_meta
         {
             return false;
         }
@@ -1333,6 +1345,11 @@ fn set_curve_keys(curve: &mut CurveTrack, keys: &[(KeyId, CurveKey)]) -> Result<
         keep
     });
     index.remap_from(0);
+    if !curve.key_types.is_empty() {
+        curve
+            .key_types
+            .retain(|&(id, _)| curve.keys.key_slots.get(id).is_some());
+    }
     curve.times.truncate(keys.len());
     curve.values.truncate(keys.len());
     curve.tangents.truncate(keys.len());
@@ -1595,6 +1612,8 @@ fn stage_sparse(
     hierarchy: &mut bool,
 ) -> Result<bool> {
     let mut keyed = BTreeSet::new();
+    let mut key_layout = BTreeSet::new();
+    let mut key_meta = BTreeSet::new();
     let mut properties = BTreeSet::new();
     for op in ops {
         if matches!(op, EditOp::UpdateCurveKeys { changes, .. } if changes.is_empty())
@@ -1603,24 +1622,49 @@ fn stage_sparse(
             continue;
         }
         let domain = Domain::of(op);
-        // Property and key records can coexist on a track. Repeated writes in
-        // either domain need an overlay to see the intermediate state.
+        let preserves_key_ids = matches!(
+            op,
+            EditOp::UpdateCurveKey { .. }
+                | EditOp::UpdateCurveKeys { .. }
+                | EditOp::UpdateQuatKey { .. }
+                | EditOp::UpdateDiscreteKey { .. }
+                | EditOp::AddCurveModifier { .. }
+                | EditOp::UpdateCurveModifier { .. }
+                | EditOp::RemoveCurveModifier { .. }
+                | EditOp::ReorderCurveModifiers { .. }
+                | EditOp::SetDiscreteKind { .. }
+        );
+        // Property, key-value, and key-metadata records can coexist on a track as long as
+        // key identities are preserved; repeated writes or key insertion/removal use an overlay.
         let handled = match domain {
             Domain::Properties(track) => {
                 properties.insert(track)
                     && stage_sparse_hierarchy(doc, op, patch, dirty, hierarchy)?
             }
             Domain::Curve(track) | Domain::Modifiers(track) => {
-                keyed.insert(track)
+                (preserves_key_ids || !key_meta.contains(&track))
+                    && keyed.insert(track)
                     && (!matches!(domain, Domain::Curve(_))
                         || !doc.warp_dependents.contains_key(&track))
-                    && stage_sparse_curve(doc, op, patch, dirty)?
+                    && {
+                        if !preserves_key_ids {
+                            key_layout.insert(track);
+                        }
+                        stage_sparse_curve(doc, op, patch, dirty)?
+                    }
             }
             Domain::Quat(track) | Domain::Discrete(track) => {
-                keyed.insert(track) && stage_sparse_timed(doc, op, patch, dirty)?
+                (preserves_key_ids || !key_meta.contains(&track)) && keyed.insert(track) && {
+                    if !preserves_key_ids {
+                        key_layout.insert(track);
+                    }
+                    stage_sparse_timed(doc, op, patch, dirty)?
+                }
             }
             Domain::KeyMetadata(track) => {
-                keyed.insert(track) && stage_sparse_key_metadata(doc, op, patch, dirty)?
+                !key_layout.contains(&track)
+                    && key_meta.insert(track)
+                    && stage_sparse_key_metadata(doc, op, patch, dirty)?
             }
             Domain::ClipMarker if ops.len() == 1 => {
                 stage_sparse_clip_marker(doc, op, patch, dirty)?
@@ -2003,8 +2047,10 @@ fn stage_sparse_hierarchy(
             return Ok(true);
         }
         EditOp::UpsertPayloadMeta { key, meta } => {
-            if let crate::model::PayloadMetaKey::Track(track, _) = *key {
-                doc.require_track(track)?;
+            if let crate::model::PayloadMetaKey::Track(track, _) = *key
+                && !matches!(doc.require_track(track)?.kind(), TrackKind::Discrete(_))
+            {
+                return Err(CoreError::TrackKindMismatch { track });
             }
             if doc.payload_meta.get(*key) == Some(meta) {
                 return Ok(true);

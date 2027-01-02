@@ -200,8 +200,9 @@ pub(super) fn project(
     partial: bool,
 ) -> Result<bool> {
     let tree = doc.track_tree();
-    let mut offsets = [0; 8];
+    let mut offsets = [0; 12];
     let mut media_changed = false;
+    let mut color_stops_changed = false;
     let mut storage_rebased = !partial;
     if partial {
         snapshot.row_offsets.clear();
@@ -211,7 +212,7 @@ pub(super) fn project(
         let old = if partial {
             snapshot.row_sizes[index]
         } else {
-            [0; 8]
+            [0; 12]
         };
         snapshot.row_offsets.push(offsets);
         let dirty = !partial || snapshot.dirty_tracks.binary_search(&row.track_id).is_ok();
@@ -231,6 +232,10 @@ pub(super) fn project(
                 s.crossfades.len(),
                 s.markers.len(),
                 s.hold_spans.len(),
+                s.clip_warp_points.len(),
+                s.color_ramp_strips.len(),
+                s.color_ramp_stops.len(),
+                s.discrete_spans.len(),
             ]
         };
         let before = sizes(snapshot);
@@ -302,6 +307,7 @@ pub(super) fn project(
             kind => {
                 if let Some(keys) = key_series(doc, input, row.track_id, kind)? {
                     project_leaf(
+                        doc,
                         input,
                         row,
                         keys,
@@ -340,7 +346,32 @@ pub(super) fn project(
             replace_tail(&mut snapshot.crossfades, offsets[5], old[5], before[5]);
             replace_tail(&mut snapshot.markers, offsets[6], old[6], before[6]);
             replace_tail(&mut snapshot.hold_spans, offsets[7], old[7], before[7]);
+            replace_tail(
+                &mut snapshot.clip_warp_points,
+                offsets[8],
+                old[8],
+                before[8],
+            );
+            replace_tail(
+                &mut snapshot.color_ramp_strips,
+                offsets[9],
+                old[9],
+                before[9],
+            );
+            replace_tail(
+                &mut snapshot.color_ramp_stops,
+                offsets[10],
+                old[10],
+                before[10],
+            );
+            replace_tail(
+                &mut snapshot.discrete_spans,
+                offsets[11],
+                old[11],
+                before[11],
+            );
             media_changed |= added[3] != 0 || old[3] != 0;
+            color_stops_changed |= added[9] != 0 || old[9] != 0 || added[10] != 0 || old[10] != 0;
             snapshot.row_sizes[index] = added;
         } else {
             snapshot.row_sizes.push(added);
@@ -354,6 +385,13 @@ pub(super) fn project(
         for clip in &mut snapshot.clips {
             clip.media_segment_start = start;
             start += clip.media_segment_len;
+        }
+    }
+    if color_stops_changed {
+        let mut start = 0u32;
+        for strip in &mut snapshot.color_ramp_strips {
+            strip.stop_start = start;
+            start = start.saturating_add(strip.stop_len);
         }
     }
     Ok(storage_rebased)
@@ -786,7 +824,9 @@ fn density_bounds_px(window: TimeWindow, first: Tick, last: Tick, pixel: f64) ->
 /// O(W log N) leaf row projection: emits local density clusters only where adjacent keys fall
 /// below `MIN_KEY_GAP_PX` (or a same-tick preview stack exceeds `MAX_ISOLATED_SAME_TICK_KEYS`),
 /// while preserving sparse individual keys on the same track.
+#[allow(clippy::too_many_arguments)]
 fn project_leaf(
+    doc: &TimelineDoc,
     input: ProjectionInput<'_>,
     row: VisibleTrackRow,
     keys: KeySeries<'_>,
@@ -860,7 +900,7 @@ fn project_leaf(
                     row_y_px,
                     interpolation: key.interpolation,
                     flags: super::KeyMarkerFlags::new(
-                        crate::model::KeyframeType::Keyframe,
+                        doc.key_type(row.track_id, key.id),
                         key.has_dual_value,
                     ),
                 }

@@ -11,12 +11,22 @@ use crate::error::{CoreError, Result};
 /// Bitmask of leaf track kinds accepted by [`TrackFilter`]. An empty mask (`0`) matches all kinds.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(transparent)
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(transparent))]
 pub struct TrackKindFilter(u8);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TrackKindFilter {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let bits = u8::deserialize(deserializer)?;
+        if (bits & !0x1F) != 0 {
+            return Err(serde::de::Error::custom("unknown TrackKindFilter bits"));
+        }
+        Ok(Self(bits))
+    }
+}
 
 impl TrackKindFilter {
     pub const ALL: Self = Self(0);
@@ -146,6 +156,8 @@ pub(crate) struct TrackVisibility<'a> {
     pub overrides: &'a [(TrackId, f32)],
     pub collapsed: &'a [TrackId],
     pub filter: Option<&'a TrackFilter>,
+    pub pinned_curves: &'a [TrackId],
+    pub curve_isolation: super::CurveIsolationMode,
     pub selected_tracks: &'a [TrackId],
     pub selected_keys: &'a [(TrackId, KeyId)],
     pub selected_clips: &'a [ClipId],
@@ -198,8 +210,17 @@ impl<'a> TrackVisibility<'a> {
     }
 
     fn matches(self, row: TrackRow<'_>) -> bool {
+        let is_pinned = self.pinned_curves.contains(&row.id);
+        if self.curve_isolation == super::CurveIsolationMode::SoloPinned
+            && matches!(row.entry.kind(), TrackKind::Curve(_))
+            && !is_pinned
+        {
+            return false;
+        }
         self.filter.is_none_or(|filter| {
-            filter.matches(row.entry, || self.has_selection(row.id, row.entry.kind()))
+            filter.matches(row.entry, || {
+                is_pinned || self.has_selection(row.id, row.entry.kind())
+            })
         })
     }
 
@@ -330,9 +351,14 @@ impl FilterWorkspace {
                 continue;
             }
             let entry = doc.track(node.track).expect("current topology");
-            if input
-                .filter
-                .is_none_or(|filter| filter.matches(entry, || self.selected_owner.get(i)))
+            let is_pinned = input.pinned_curves.contains(&node.track);
+            let solo_ok = input.curve_isolation != super::CurveIsolationMode::SoloPinned
+                || !matches!(entry.kind(), TrackKind::Curve(_))
+                || is_pinned;
+            if solo_ok
+                && input.filter.is_none_or(|filter| {
+                    filter.matches(entry, || is_pinned || self.selected_owner.get(i))
+                })
             {
                 self.self_match.insert(i);
                 self.subtree_match.insert(i);

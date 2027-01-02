@@ -992,4 +992,50 @@ fn dsbin_v2_tags_5_6_7_round_trip_and_strict_v1_rejection() {
         )
         .unwrap();
     assert!(encode_doc_v1_compatible(&with_meta).is_err());
+
+    // 5. Bounded JSON decoding enforces max_total_keys and max_string_bytes on payload_meta.
+    #[cfg(feature = "serde")]
+    {
+        let mut meta_doc = TimelineDoc::new(DocId(91));
+        meta_doc
+            .upsert_payload_meta(
+                PayloadMetaKey::Global(PayloadId(1)),
+                PayloadMeta {
+                    label: "LongLabel".into(),
+                    color_token: 1,
+                },
+            )
+            .unwrap();
+        meta_doc
+            .upsert_payload_meta(
+                PayloadMetaKey::Global(PayloadId(2)),
+                PayloadMeta {
+                    label: "B".into(),
+                    color_token: 2,
+                },
+            )
+            .unwrap();
+        let json =
+            serde_json::to_string(&crate::model::dto::TimelineDocDto::from(&meta_doc)).unwrap();
+        let tight_keys = DecodeLimits {
+            max_total_keys: 1,
+            ..DecodeLimits::default()
+        };
+        assert!(TimelineDoc::from_json_str_with_limits(&json, &tight_keys).is_err());
+        let tight_str = DecodeLimits {
+            max_string_bytes: 4,
+            ..DecodeLimits::default()
+        };
+        assert!(TimelineDoc::from_json_str_with_limits(&json, &tight_str).is_err());
+
+        // Reject tangent_flags_explicit: false.
+        let bad_explicit = json.replace(
+            "\"tangent_flags_explicit\":true",
+            "\"tangent_flags_explicit\":false",
+        );
+        assert!(
+            TimelineDoc::from_json_str_with_limits(&bad_explicit, &DecodeLimits::default())
+                .is_err()
+        );
+    }
 }

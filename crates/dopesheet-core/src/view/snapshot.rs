@@ -158,6 +158,10 @@ pub struct RowPrimitiveRanges {
     pub crossfades: Range<usize>,
     pub markers: Range<usize>,
     pub hold_spans: Range<usize>,
+    pub clip_warp_points: Range<usize>,
+    pub color_ramp_strips: Range<usize>,
+    pub color_ramp_stops: Range<usize>,
+    pub discrete_spans: Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -432,11 +436,17 @@ impl HoverTarget {
             | Self::TangentHandle {
                 track_id, key_id, ..
             } => Some((track_id, key_id)),
+            _ => None,
+        }
+    }
+    pub const fn clip_warp_key(self) -> Option<(TrackId, ClipId, TrackId, KeyId)> {
+        match self {
             Self::ClipWarpKey {
+                track_id,
+                clip_id,
                 warp_track_id,
                 key_id,
-                ..
-            } => Some((warp_track_id, key_id)),
+            } => Some((track_id, clip_id, warp_track_id, key_id)),
             _ => None,
         }
     }
@@ -1308,9 +1318,10 @@ pub struct TimelineViewSnapshot {
     projected_playhead: TickReal,
     standalone_rows: PaneRows,
     channel_roles: ChannelRoleCache,
-    // Each visible row owns consecutive keys, summaries, densities, clips, media, crossfades, markers, and holds.
-    pub(super) row_sizes: Vec<[usize; 8]>,
-    pub(super) row_offsets: Vec<[usize; 8]>,
+    // Each visible row owns consecutive keys, summaries, densities, clips, media, crossfades,
+    // markers, holds, clip warp points, color ramp strips, color ramp stops, and discrete spans.
+    pub(super) row_sizes: Vec<[usize; 12]>,
+    pub(super) row_offsets: Vec<[usize; 12]>,
     pub(super) segment_spans: Vec<Option<core::num::NonZeroUsize>>,
     pub(super) scratch_graph: super::graph::GraphBuffers,
     pub(super) selected_owners: crate::interaction::SelectionSet,
@@ -1499,7 +1510,29 @@ impl TimelineViewSnapshot {
             crossfades: offsets[5]..offsets[5] + sizes[5],
             markers: offsets[6]..offsets[6] + sizes[6],
             hold_spans: offsets[7]..offsets[7] + sizes[7],
+            clip_warp_points: offsets[8]..offsets[8] + sizes[8],
+            color_ramp_strips: offsets[9]..offsets[9] + sizes[9],
+            color_ramp_stops: offsets[10]..offsets[10] + sizes[10],
+            discrete_spans: offsets[11]..offsets[11] + sizes[11],
         })
+    }
+
+    pub fn row_clip_warp_points(&self, visible_row_index: usize) -> &[VisibleClipWarpPoint] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.clip_warp_points.get(r.clip_warp_points))
+            .unwrap_or_default()
+    }
+
+    pub fn row_color_ramp_strips(&self, visible_row_index: usize) -> &[VisibleColorRampStrip] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.color_ramp_strips.get(r.color_ramp_strips))
+            .unwrap_or_default()
+    }
+
+    pub fn row_discrete_spans(&self, visible_row_index: usize) -> &[VisibleDiscreteSpan] {
+        self.row_ranges(visible_row_index)
+            .and_then(|r| self.discrete_spans.get(r.discrete_spans))
+            .unwrap_or_default()
     }
 
     pub fn row_dopesheet_keys(&self, visible_row_index: usize) -> &[VisibleKeyMarker] {
@@ -1831,8 +1864,16 @@ fn update<'c>(
         let sheet_scroll = row_transform && vp.pane_y_ranges().dopesheet.is_some();
         let axis = old.viewport.value_min.to_bits() != vp.value_min.to_bits()
             || old.viewport.value_max.to_bits() != vp.value_max.to_bits();
-        flags.layout =
-            y || old.visibility.0 != state.visibility.0 || old.visibility.1 != state.visibility.1;
+        let solo_membership_changed = (old.curve_isolation
+            == super::CurveIsolationMode::SoloPinned)
+            != (state.curve_isolation == super::CurveIsolationMode::SoloPinned)
+            || (old.pinned_curves != state.pinned_curves
+                && (state.curve_isolation == super::CurveIsolationMode::SoloPinned
+                    || session.track_filter.selected_only));
+        flags.layout = y
+            || old.visibility.0 != state.visibility.0
+            || old.visibility.1 != state.visibility.1
+            || solo_membership_changed;
         if session.track_filter.selected_only
             && stamp_before.view.visibility != stamp.view.visibility
         {
@@ -1859,22 +1900,26 @@ fn update<'c>(
             || old.hover_time != state.hover_time
             || old.razor_preview != state.razor_preview
             || old.cursor != state.cursor;
-        flags.styles = flags.selection || flags.hover_target;
+        let curve_style_changed = old.pinned_curves != state.pinned_curves
+            || old.curve_isolation != state.curve_isolation;
+        flags.styles = flags.selection || flags.hover_target || curve_style_changed;
         flags.overlay = flags.transform || sheet_scroll || old.overlay != state.overlay;
         if flags.layout
             && (!out.ripple_ghosts_px.is_empty()
                 || !session.overlay_input().ripple_ghosts.is_empty()
                 || !out.ghost_keys.is_empty()
                 || !session.overlay_input().ghost_keys.is_empty()
+                || !out.ghost_curve_segments.is_empty()
+                || !session.overlay_input().ghost_curves.is_empty()
                 || out.value_snap_guide_px.is_some()
                 || session.overlay_input().value_snap_guide.is_some())
         {
             flags.overlay = true;
         }
-        let curve_display_changed = old.pinned_curves != state.pinned_curves
-            || old.curve_isolation != state.curve_isolation
-            || old.viewport.extrapolation_visibility != vp.extrapolation_visibility
-            || old.viewport.quat_graph_mode != vp.quat_graph_mode;
+        let curve_display_changed = old.viewport.extrapolation_visibility
+            != vp.extrapolation_visibility
+            || old.viewport.quat_graph_mode != vp.quat_graph_mode
+            || solo_membership_changed;
         flags.curves = old.viewport.dense_curve_output != vp.dense_curve_output
             || curve_display_changed
             || x
@@ -1911,7 +1956,6 @@ fn update<'c>(
             flags.ruler |= change.changes.timebase_changed;
             if change.changes.payload_meta_changed {
                 flags.geometry = true;
-                flags.ruler = true;
             }
             for item in &change.changes.tracks {
                 let mask = item.mask;
@@ -2065,6 +2109,8 @@ fn update<'c>(
                         || (dirty_graph && state.overlay.locks.is_none()))
                     && (!out.ghost_keys.is_empty()
                         || !session.overlay_input().ghost_keys.is_empty()
+                        || !out.ghost_curve_segments.is_empty()
+                        || !session.overlay_input().ghost_curves.is_empty()
                         || out.value_snap_guide_px.is_some()
                         || session.overlay_input().value_snap_guide.is_some()))
                 || (flags.layout

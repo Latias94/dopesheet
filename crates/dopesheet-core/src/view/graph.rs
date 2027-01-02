@@ -574,7 +574,7 @@ fn project_curve(
         while index < visible.end {
             let skip = skip_block(index, visible.start);
             if skip == 0
-                && let Some(key) = graph.key(curve, index)
+                && let Some(key) = graph.key(doc, curve, index)
             {
                 out.graph_keys.push(key);
             }
@@ -1419,7 +1419,12 @@ fn key_id(curve: ResolvedCurveTrack<'_>, i: usize) -> KeyId {
     }
 }
 impl GraphCurve<'_> {
-    fn key(self, curve: ResolvedCurveTrack<'_>, i: usize) -> Option<VisibleGraphKey> {
+    fn key(
+        self,
+        doc: &TimelineDoc,
+        curve: ResolvedCurveTrack<'_>,
+        i: usize,
+    ) -> Option<VisibleGraphKey> {
         let samples = curve.samples();
         let tick = samples.times()[i];
         let value = samples.values()[i];
@@ -1427,7 +1432,7 @@ impl GraphCurve<'_> {
         let key = key_id(curve, i);
         let key_type = match curve {
             ResolvedCurveTrack::Committed(c) => c.key_type(key),
-            ResolvedCurveTrack::Preview(_) => crate::model::KeyframeType::Keyframe,
+            ResolvedCurveTrack::Preview(_) => doc.key_type(self.style.track_id, key),
         };
         self.rect().contains(p).then(|| VisibleGraphKey {
             track_id: self.style.track_id,
@@ -1531,7 +1536,7 @@ fn append_controls(
         return Ok(());
     }
     if range.dense
-        && let Some(key) = graph.key(curve, index)
+        && let Some(key) = graph.key(doc, curve, index)
     {
         state.dense_graph_keys.push(key);
     }

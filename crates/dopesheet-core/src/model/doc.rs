@@ -938,6 +938,16 @@ impl TimelineDoc {
             .filter(move |(_, group)| group.tracks().contains(&track))
     }
 
+    /// Looks up the sparse [`super::KeyframeType`] of a committed key on any keyed track.
+    pub fn key_type(&self, track: TrackId, key: crate::id::KeyId) -> super::KeyframeType {
+        match self.track(track).map(TrackEntry::kind) {
+            Some(TrackKind::Curve(c)) => c.key_type(key),
+            Some(TrackKind::Quat(q)) => q.key_type(key),
+            Some(TrackKind::Discrete(d)) => d.key_type(key),
+            _ => super::KeyframeType::Keyframe,
+        }
+    }
+
     /// Document-level discrete payload display metadata table.
     pub fn payload_meta(&self) -> &PayloadMetaTable {
         &self.payload_meta
@@ -958,8 +968,10 @@ impl TimelineDoc {
         key: PayloadMetaKey,
         meta: PayloadMeta,
     ) -> Result<Option<PayloadMeta>> {
-        if let PayloadMetaKey::Track(track, _) = key {
-            self.require_track(track)?;
+        if let PayloadMetaKey::Track(track, _) = key
+            && !matches!(self.require_track(track)?.kind(), TrackKind::Discrete(_))
+        {
+            return Err(CoreError::TrackKindMismatch { track });
         }
         if self.payload_meta.get(key) == Some(&meta) {
             return Ok(Some(meta));

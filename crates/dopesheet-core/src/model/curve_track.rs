@@ -384,13 +384,18 @@ impl CurveTrack {
         }
 
         // Remove unpreserved keys in ascending dense order so slot recycling is deterministic.
+        let mut any_removed = false;
         for offset in 0..range_len {
             if !preserved[offset] {
                 let id = self.keys.dense_to_key[lo + offset];
                 self.keys.vacancies.remove(&mut self.keys.key_slots, id);
                 self.write_pre_value(id, None);
-                write_key_type(&mut self.key_types, id, KeyframeType::Keyframe);
+                any_removed = true;
             }
+        }
+        if any_removed && !self.key_types.is_empty() {
+            self.key_types
+                .retain(|&(id, _)| self.keys.key_slots.get(id).is_some());
         }
 
         let mut new_ids = Vec::with_capacity(replacement.len());

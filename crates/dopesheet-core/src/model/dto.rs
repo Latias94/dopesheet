@@ -649,23 +649,20 @@ pub(crate) fn try_from_dto_with_work_budget(
     for (_, members) in &dto.link_groups.live {
         charge(members.len() as u64)?;
     }
-    let explicit_tangent_flags = dto.tangent_flags_explicit == Some(true);
+    let explicit_tangent_flags = match dto.tangent_flags_explicit {
+        None => false,
+        Some(true) => true,
+        Some(false) => {
+            return Err(CoreError::InvariantViolation(
+                "invalid explicit tangent_flags marker",
+            ));
+        }
+    };
     let payload_meta_entries = dto.payload_meta;
     doc.root_tracks = dto.root_tracks;
     (doc.tracks, doc.vacancies.tracks) = dto
         .tracks
         .try_map(|mut track| {
-            if !explicit_tangent_flags && let TrackKindDto::Curve(ref mut c) = track.kind {
-                for tan in &mut c.tangents {
-                    if matches!(
-                        tan.tangent_mode,
-                        crate::curve::TangentMode::Aligned | crate::curve::TangentMode::Free
-                    ) && tan.flags.is_empty()
-                    {
-                        tan.flags = crate::curve::TangentFlags::WEIGHTED;
-                    }
-                }
-            }
             let units = match &track.kind {
                 TrackKindDto::Group => 1,
                 TrackKindDto::Curve(c) => (c.times.len() as u64)
@@ -691,6 +688,17 @@ pub(crate) fn try_from_dto_with_work_budget(
             charge(units)?;
             charge(vacant as u64)?;
             charge(track.children.len() as u64)?;
+            if !explicit_tangent_flags && let TrackKindDto::Curve(ref mut c) = track.kind {
+                for tan in &mut c.tangents {
+                    if matches!(
+                        tan.tangent_mode,
+                        crate::curve::TangentMode::Aligned | crate::curve::TangentMode::Free
+                    ) && tan.flags.is_empty()
+                    {
+                        tan.flags = crate::curve::TangentFlags::WEIGHTED;
+                    }
+                }
+            }
             TrackEntry::try_from(track)
         })?
         .restore(|| TrackEntry {
@@ -830,9 +838,13 @@ pub(crate) fn try_from_dto_with_work_budget(
     )?;
     for (key, _) in &payload_meta_entries {
         if let super::PayloadMetaKey::Track(tid, _) = *key {
-            validated(
+            let entry = validated(
                 doc.require_track(tid),
                 "payload metadata references missing track",
+            )?;
+            ensure(
+                matches!(entry.kind(), TrackKind::Discrete(_)),
+                "track-scoped payload metadata requires a discrete track",
             )?;
         }
     }
@@ -1572,6 +1584,10 @@ mod bounded_json {
         )?;
         for (_, marker) in &dto.markers.live {
             check(marker.label.len(), limits.max_string_bytes)?;
+        }
+        check(dto.payload_meta.len(), limits.max_total_keys)?;
+        for (_, meta) in &dto.payload_meta {
+            check(meta.label.len(), limits.max_string_bytes)?;
         }
         let mut keys = 0usize;
         for (_, track) in &dto.tracks.live {

@@ -74,11 +74,14 @@ impl Knot {
     }
 }
 
-/// 16-byte reduced row for open tridiagonal back-substitution (`rhs = rhs_norm - upper_norm * next`).
+/// Reduced row for partial-pivoting open tridiagonal elimination (`diag * x_k + u1 * x_{k+1} + u2 * x_{k+2} = rhs`).
 #[derive(Clone, Copy, Debug, Default)]
 struct OpenRow {
-    upper_norm: f64,
-    rhs_norm: f64,
+    lower: f64,
+    diag: f64,
+    u1: f64,
+    u2: f64,
+    rhs: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -171,6 +174,10 @@ pub fn recalc_tangents_with_scratch(
             Span::default()
         };
         let t = tangents[i];
+        t.validate_flags()?;
+        if matches!(t.tangent_mode, TangentMode::Aligned | TangentMode::Free) {
+            t.validate()?;
+        }
         knots.push(Knot {
             after,
             in_dt: t.in_dt,
@@ -300,6 +307,7 @@ fn try_recalc_local_in_place(
         if value.abs() > SAFE_IN_PLACE_VALUE_BOUND || incoming.abs() > SAFE_IN_PLACE_VALUE_BOUND {
             safe_magnitudes = false;
         }
+        tangents[i].validate_flags()?;
         if matches!(
             tangents[i].tangent_mode,
             TangentMode::Aligned | TangentMode::Free
@@ -388,10 +396,32 @@ fn renorm_non_weighted_side(dt: &mut f64, dv: &mut f64, span_ticks: f64, sign: f
     if span_ticks <= 0.0 || *dt == 0.0 {
         return;
     }
-    let slope = *dv / *dt;
     let next_dt = sign * (span_ticks / 3.0);
-    let next_dv = next_dt * slope;
-    if slope.is_finite() && next_dt.is_finite() && next_dv.is_finite() {
+    if !next_dt.is_finite() || next_dt.to_bits() == (*dt).to_bits() {
+        return;
+    }
+    // Scale via `ratio = next_dt / *dt` first so subnormal/tiny `dt` (e.g. `1e-308`) with
+    // finite target `next_dv` never overflows an intermediate `dv / dt` slope.
+    let next_dv = {
+        let ratio = next_dt / *dt;
+        if ratio.is_finite() && ratio != 0.0 {
+            let candidate = *dv * ratio;
+            if candidate.is_finite() {
+                candidate
+            } else {
+                (*dv / *dt) * next_dt
+            }
+        } else {
+            let slope = *dv / *dt;
+            if slope.is_finite() {
+                slope * next_dt
+            } else {
+                let scale = if dt.abs() < 1.0 { 1e154 } else { 1e-154 };
+                ((*dv * scale) / (*dt * scale)) * next_dt
+            }
+        }
+    };
+    if next_dv.is_finite() {
         *dt = next_dt;
         *dv = next_dv;
     }
@@ -571,32 +601,20 @@ fn smooth(
             }
             let end = pos;
             open_rows.clear();
-            let mut prev_upper_norm = 0.0;
-            let mut prev_rhs_norm = 0.0;
             for i in start..end {
-                let (lower, mut diag, upper, mut rhs) = smoothing_coeffs(knots, i);
-                if i > start {
-                    diag -= lower * prev_upper_norm;
-                    rhs -= lower * prev_rhs_norm;
-                }
-                let inv_diag = 1.0 / diag;
-                let upper_norm = upper * inv_diag;
-                let rhs_norm = rhs * inv_diag;
+                let (lower, diag, upper, rhs) = smoothing_coeffs(knots, i);
                 open_rows.push(OpenRow {
-                    upper_norm,
-                    rhs_norm,
+                    lower: if i > start { lower } else { 0.0 },
+                    diag,
+                    u1: if i + 1 < end { upper } else { 0.0 },
+                    u2: 0.0,
+                    rhs,
                 });
-                prev_upper_norm = upper_norm;
-                prev_rhs_norm = rhs_norm;
             }
-            let mut rhs = 0.0;
-            for row in open_rows.iter_mut().rev() {
-                rhs = row.rhs_norm - row.upper_norm * rhs;
-                row.rhs_norm = rhs;
-            }
+            solve_open_pivoted(open_rows);
             let mut constrained = false;
             for (knot, row) in knots[start..end].iter_mut().zip(open_rows.iter()) {
-                let solved = row.rhs_norm;
+                let solved = row.rhs;
                 if solved.is_nan() {
                     return Err(CoreError::NonFiniteOrOutOfDomain("continuous acceleration"));
                 }
@@ -628,39 +646,30 @@ fn smooth(
         }
         let start_off = offset;
         open_rows.clear();
-        let mut prev_upper_norm = 0.0;
-        let mut prev_rhs_norm = 0.0;
         while offset < n {
             let k = (cut + offset) % n;
             if !knots[k].is_smooth() {
                 break;
             }
-            let (lower, mut diag, upper, mut rhs) = smoothing_coeffs(knots, k);
-            if offset > start_off {
-                diag -= lower * prev_upper_norm;
-                rhs -= lower * prev_rhs_norm;
-            }
-            let inv_diag = 1.0 / diag;
-            let upper_norm = upper * inv_diag;
-            let rhs_norm = rhs * inv_diag;
+            let (lower, diag, upper, rhs) = smoothing_coeffs(knots, k);
             open_rows.push(OpenRow {
-                upper_norm,
-                rhs_norm,
+                lower: if offset > start_off { lower } else { 0.0 },
+                diag,
+                u1: upper,
+                u2: 0.0,
+                rhs,
             });
-            prev_upper_norm = upper_norm;
-            prev_rhs_norm = rhs_norm;
             offset += 1;
         }
-        let mut rhs = 0.0;
-        for row in open_rows.iter_mut().rev() {
-            rhs = row.rhs_norm - row.upper_norm * rhs;
-            row.rhs_norm = rhs;
+        if let Some(last_row) = open_rows.last_mut() {
+            last_row.u1 = 0.0;
         }
+        solve_open_pivoted(open_rows);
         let mut constrained = false;
         for (row_idx, row) in open_rows.iter().enumerate() {
             let k = (cut + start_off + row_idx) % n;
             let knot = &mut knots[k];
-            let solved = row.rhs_norm;
+            let solved = row.rhs;
             if solved.is_nan() {
                 return Err(CoreError::NonFiniteOrOutOfDomain("continuous acceleration"));
             }
@@ -676,6 +685,53 @@ fn smooth(
         }
     }
     Ok(())
+}
+
+/// Partial-pivoting O(n) tridiagonal solver (`dgtsv`-style) reusing `rows` with zero allocations.
+/// Stores the solved unknowns back into each row's `rhs` field.
+fn solve_open_pivoted(rows: &mut [OpenRow]) {
+    let m = rows.len();
+    for k in 0..m {
+        if k + 1 < m && rows[k + 1].lower.abs() > rows[k].diag.abs() {
+            let d_k = rows[k].diag;
+            let u1_k = rows[k].u1;
+            let u2_k = rows[k].u2;
+            let b_k = rows[k].rhs;
+
+            rows[k].diag = rows[k + 1].lower;
+            rows[k].u1 = rows[k + 1].diag;
+            rows[k].u2 = rows[k + 1].u1;
+            rows[k].rhs = rows[k + 1].rhs;
+
+            rows[k + 1].lower = d_k;
+            rows[k + 1].diag = u1_k;
+            rows[k + 1].u1 = u2_k;
+            rows[k + 1].u2 = 0.0;
+            rows[k + 1].rhs = b_k;
+        }
+        let pivot = rows[k].diag;
+        if k + 1 < m && pivot != 0.0 && pivot.is_finite() {
+            let factor = rows[k + 1].lower / pivot;
+            rows[k + 1].diag -= factor * rows[k].u1;
+            rows[k + 1].u1 -= factor * rows[k].u2;
+            rows[k + 1].rhs -= factor * rows[k].rhs;
+        }
+    }
+    for k in (0..m).rev() {
+        let mut sum = rows[k].rhs;
+        if k + 1 < m {
+            sum -= rows[k].u1 * rows[k + 1].rhs;
+        }
+        if k + 2 < m {
+            sum -= rows[k].u2 * rows[k + 2].rhs;
+        }
+        let pivot = rows[k].diag;
+        rows[k].rhs = if pivot.abs() > 1e-14 && pivot.is_finite() {
+            sum / pivot
+        } else {
+            0.0
+        };
+    }
 }
 
 /// Computes `(lower, diagonal, upper, rhs)` for a smooth knot `i`.
@@ -733,7 +789,7 @@ fn smoothing_coeffs(knots: &[Knot], i: usize) -> (f64, f64, f64, f64) {
         diagonal += weight_r * ((after.ticks + dt) / after.ticks);
         rhs += weight_r * (dv / after.ticks);
     }
-    if diagonal == 0.0 {
+    if lower == 0.0 && upper == 0.0 && diagonal == 0.0 {
         // Two full-span fixed handles make acceleration matching independent of this slope.
         return (0.0, 1.0, 0.0, knots[i].out_dv / knots[i].out_dt);
     }

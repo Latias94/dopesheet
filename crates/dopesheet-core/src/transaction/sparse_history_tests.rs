@@ -847,3 +847,145 @@ fn key_metadata_tangent_flags_discrete_kind_and_payload_meta_commit_and_undo() {
             .is_weighted()
     );
 }
+
+#[test]
+fn wave1_audit_regressions_multi_payload_meta_set_curve_keys_and_dup_key_types() {
+    use crate::{KeyframeType, PayloadMeta, PayloadMetaKey};
+    let mut doc = TimelineDoc::new(DocId(88));
+    let mut curve = CurveTrack::default();
+    let k0 = curve
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    let k1 = curve
+        .insert_key(CurveKey::new(Tick(100), 1.0, KeyTangent::default()))
+        .unwrap();
+    curve.set_key_type(k1, KeyframeType::Extreme).unwrap();
+    let tc = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+    let td = doc
+        .add_track(None, TrackKind::Discrete(DiscreteTrack::default()))
+        .unwrap();
+
+    // P0-1: Multi-op UpsertPayloadMeta in a single EditDelta must commit (not NoChange).
+    let delta_multi_meta = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::UpsertPayloadMeta {
+                key: PayloadMetaKey::Track(td, PayloadId(1)),
+                meta: PayloadMeta {
+                    label: "Off".into(),
+                    color_token: 1,
+                },
+            },
+            EditOp::UpsertPayloadMeta {
+                key: PayloadMetaKey::Track(td, PayloadId(2)),
+                meta: PayloadMeta {
+                    label: "On".into(),
+                    color_token: 2,
+                },
+            },
+        ],
+    );
+    let mut history = HistoryStack::default();
+    let applied = doc
+        .apply_owned(delta_multi_meta)
+        .unwrap()
+        .into_inner()
+        .expect("multi-op payload_meta must commit");
+    assert!(applied.receipt.changes.payload_meta_changed);
+    history.record(applied, "Multi payload meta").unwrap();
+    assert_eq!(doc.payload_meta().len(), 2);
+
+    // P2-H: Track-scoped payload_meta rejects non-Discrete track.
+    assert!(
+        doc.upsert_payload_meta(
+            PayloadMetaKey::Track(tc, PayloadId(1)),
+            PayloadMeta {
+                label: "Bad".into(),
+                color_token: 0,
+            },
+        )
+        .is_err()
+    );
+
+    // P2-F: RemoveTrack prunes track-scoped payload_meta and sets payload_meta_changed.
+    let del_td = EditDelta::new(&doc, vec![EditOp::RemoveTrack { track: td }]);
+    let removed = doc.apply_owned(del_td).unwrap().into_inner().unwrap();
+    assert!(removed.receipt.changes.payload_meta_changed);
+    assert!(doc.payload_meta().is_empty());
+    history.record(removed, "Remove discrete track").unwrap();
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(doc.payload_meta().len(), 2);
+
+    // P0-2: SetCurveTrackKeys removing k1 must prune k1 from curve.key_types.
+    let k0_data = doc.curve_track(tc).unwrap().key(k0).unwrap();
+    let prune_delta = EditDelta::new(
+        &doc,
+        vec![EditOp::SetCurveTrackKeys {
+            track: tc,
+            keys: vec![(k0, k0_data)],
+        }],
+    );
+    let pruned = doc.apply_owned(prune_delta).unwrap().into_inner().unwrap();
+    history.record(pruned, "Prune k1").unwrap();
+    assert_eq!(doc.curve_track(tc).unwrap().key_types(), []);
+    #[cfg(feature = "binary")]
+    {
+        let bytes = crate::binary::encode_doc(&doc).unwrap();
+        let decoded = crate::binary::decode_doc(&bytes).unwrap();
+        assert_eq!(decoded.curve_track(tc).unwrap().key_types().len(), 0);
+    }
+
+    // P1-3: Duplicate KeyId in SetKeyTypes rejected in both sparse and multi-op full paths.
+    let dup_sparse = EditDelta::new(
+        &doc,
+        vec![EditOp::SetKeyTypes {
+            track: tc,
+            entries: vec![(k0, KeyframeType::Extreme), (k0, KeyframeType::Breakdown)],
+        }],
+    );
+    assert!(doc.apply_owned(dup_sparse).is_err());
+    let dup_full = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::UpdateCurveKey {
+                track: tc,
+                id: k0,
+                key: CurveKey::new(Tick(0), 2.0, KeyTangent::default()),
+            },
+            EditOp::SetKeyTypes {
+                track: tc,
+                entries: vec![(k0, KeyframeType::Extreme), (k0, KeyframeType::Breakdown)],
+            },
+        ],
+    );
+    assert!(doc.apply_owned(dup_full).is_err());
+
+    // P2-I: Combined single-key UpdateCurveKey + SetKeyTypes stays sparse (no full-track clone).
+    let combined = EditDelta::new(
+        &doc,
+        vec![
+            EditOp::UpdateCurveKey {
+                track: tc,
+                id: k0,
+                key: CurveKey::new(Tick(0), 3.0, KeyTangent::default()),
+            },
+            EditOp::SetKeyTypes {
+                track: tc,
+                entries: vec![(k0, KeyframeType::Jitter)],
+            },
+        ],
+    );
+    let combined_applied = doc.apply_owned(combined).unwrap().into_inner().unwrap();
+    assert_eq!(
+        doc.curve_track(tc).unwrap().key_type(k0),
+        KeyframeType::Jitter
+    );
+    assert_eq!(doc.curve_track(tc).unwrap().key(k0).unwrap().value, 3.0);
+    history.record(combined_applied, "Combined edit").unwrap();
+    history.undo(&mut doc).unwrap().unwrap();
+    assert_eq!(
+        doc.curve_track(tc).unwrap().key_type(k0),
+        KeyframeType::Keyframe
+    );
+    assert_eq!(doc.curve_track(tc).unwrap().key(k0).unwrap().value, 0.0);
+}

@@ -785,6 +785,14 @@ pub(crate) fn merge_curve_knot(earliest: CurveKey, mut latest: CurveKey) -> Curv
     latest.pre_value = Some(earliest.pre_value.unwrap_or(earliest.value));
     latest.tangent.in_dt = earliest.tangent.in_dt;
     latest.tangent.in_dv = earliest.tangent.in_dv;
+    if earliest.tangent.is_weighted() || latest.tangent.is_weighted() {
+        latest.tangent.flags = crate::curve::TangentFlags::WEIGHTED;
+    } else {
+        latest
+            .tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
+    }
     latest
 }
 

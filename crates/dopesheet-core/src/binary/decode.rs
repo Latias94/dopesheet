@@ -244,6 +244,9 @@ fn read_key_types_section(
     live_tracks: &mut [(TrackId, TrackDto)],
 ) -> Result<()> {
     let track_count = r.read_len()?;
+    if track_count == 0 {
+        return Err(CoreError::InvariantViolation("empty key_types section"));
+    }
     if track_count > live_tracks.len() {
         return Err(CoreError::InvariantViolation(
             "key_types track count exceeds live tracks",
@@ -430,6 +433,9 @@ fn read_discrete_meta_section(
     }
 
     let meta_count = r.read_len()?;
+    if kind_count == 0 && meta_count == 0 {
+        return Err(CoreError::InvariantViolation("empty discrete_meta section"));
+    }
     if meta_count > r.limits.max_total_keys {
         return Err(CoreError::CapacityExceeded {
             required: meta_count,

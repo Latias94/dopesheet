@@ -503,8 +503,16 @@ impl ChangeSet {
                     add(*track, mask, TimeDamage::None, TimeDamage::None);
                     continue;
                 }
+                EditOp::RemoveTrack { track } => {
+                    hierarchy = structure;
+                    if doc.payload_meta().entries().iter().any(|(k, _)| {
+                        matches!(k, crate::model::PayloadMetaKey::Track(t, _) if *t == *track)
+                    }) {
+                        payload_meta_changed = true;
+                    }
+                    continue;
+                }
                 EditOp::AddTrack { .. }
-                | EditOp::RemoveTrack { .. }
                 | EditOp::MoveTrack { .. }
                 | EditOp::ReparentTrack { .. } => {
                     hierarchy = structure;

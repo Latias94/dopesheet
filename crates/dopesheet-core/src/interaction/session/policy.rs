@@ -334,6 +334,9 @@ impl SessionPreferences {
             return Err(CoreError::NonFiniteOrOutOfDomain("arrow step"));
         }
         let row_height_overrides = &mut self.row_height_overrides;
+        if (self.track_filter.kind_mask.bits() & !0x1F) != 0 {
+            return Err(CoreError::NonFiniteOrOutOfDomain("track kind filter"));
+        }
         if row_height_overrides
             .iter()
             .any(|&(_, h)| !h.is_finite() || h < 1.0)

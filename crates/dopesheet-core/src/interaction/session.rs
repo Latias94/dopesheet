@@ -329,9 +329,30 @@ impl TimelineSession {
         &self.ghost_curves
     }
 
-    /// Replace captured ephemeral ghost reference curves for this pane.
-    pub fn set_ghost_curves(&mut self, snapshots: Vec<GhostCurveSnapshot>) {
+    /// Validates and atomically replaces captured ephemeral ghost reference curves for this pane.
+    /// Enforces `GhostCurveSnapshot::MAX_TRACKS` (64) and `MAX_TOTAL_KEYS` (200,000).
+    pub fn set_ghost_curves(&mut self, snapshots: Vec<GhostCurveSnapshot>) -> Result<()> {
+        if snapshots.len() > GhostCurveSnapshot::MAX_TRACKS {
+            return Err(CoreError::CapacityExceeded {
+                required: snapshots.len(),
+                available: GhostCurveSnapshot::MAX_TRACKS,
+            });
+        }
+        let mut total_keys = 0usize;
+        for snap in &snapshots {
+            snap.validate()?;
+            total_keys = total_keys
+                .checked_add(snap.times.len())
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            if total_keys > GhostCurveSnapshot::MAX_TOTAL_KEYS {
+                return Err(CoreError::CapacityExceeded {
+                    required: total_keys,
+                    available: GhostCurveSnapshot::MAX_TOTAL_KEYS,
+                });
+            }
+        }
         *self.ghost_curves = snapshots;
+        Ok(())
     }
 
     /// Drop all captured ghost reference curves in this pane.

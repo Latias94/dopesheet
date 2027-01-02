@@ -251,18 +251,28 @@ impl KeyTangent {
         self
     }
 
+    /// Validates only flag invariants (`flags` known bits, `MIRRORED_WEIGHT` requires `WEIGHTED`).
+    #[inline]
+    pub fn validate_flags(&self) -> Result<()> {
+        if (self.flags.bits() & !TangentFlags::ALL.bits()) != 0
+            || (self.flags.contains(TangentFlags::MIRRORED_WEIGHT)
+                && !self.flags.contains(TangentFlags::WEIGHTED))
+        {
+            return Err(CoreError::NonFiniteOrOutOfDomain("KeyTangent"));
+        }
+        Ok(())
+    }
+
     /// Validates handle invariants (`in_dt <= 0`, `out_dt >= 0`, all finite, known flags).
     #[inline]
     pub fn validate(&self) -> Result<()> {
+        self.validate_flags()?;
         if !self.in_dt.is_finite()
             || !self.in_dv.is_finite()
             || !self.out_dt.is_finite()
             || !self.out_dv.is_finite()
             || self.in_dt > 0.0
             || self.out_dt < 0.0
-            || (self.flags.bits() & !TangentFlags::ALL.bits()) != 0
-            || (self.flags.contains(TangentFlags::MIRRORED_WEIGHT)
-                && !self.flags.contains(TangentFlags::WEIGHTED))
         {
             return Err(CoreError::NonFiniteOrOutOfDomain("KeyTangent"));
         }

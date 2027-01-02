@@ -803,13 +803,10 @@ impl HeapFootprint for StatePatch {
         }
         bytes
             + self.channels.as_ref().map_or(0, HeapFootprint::heap_bytes)
-            + self.payload_meta.as_ref().map_or(0, |t| {
-                size_of_val(t.entries())
-                    + t.entries()
-                        .iter()
-                        .map(|(_, m)| m.label.capacity())
-                        .sum::<usize>()
-            })
+            + self
+                .payload_meta
+                .as_ref()
+                .map_or(0, crate::model::PayloadMetaTable::retained_bytes)
             + self.timebase.as_ref().map_or(0, HeapFootprint::heap_bytes)
     }
 }

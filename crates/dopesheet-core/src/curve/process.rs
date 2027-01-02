@@ -686,23 +686,23 @@ impl Span {
         self.right.tangent.in_dt = in_dt;
         self.right.tangent.in_dv = in_dv;
         self.right.tangent.tangent_mode = TangentMode::Free;
+        self.left
+            .tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
+        self.right
+            .tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
         if !self.uniform_time() {
             self.left
                 .tangent
                 .flags
                 .set(crate::curve::TangentFlags::WEIGHTED, true);
-            self.left
-                .tangent
-                .flags
-                .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
             self.right
                 .tangent
                 .flags
                 .set(crate::curve::TangentFlags::WEIGHTED, true);
-            self.right
-                .tangent
-                .flags
-                .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
         }
     }
 
@@ -725,13 +725,13 @@ impl Span {
         left.tangent.out_dv = self.left.tangent.out_dv;
         left.tangent.interpolation = self.left.tangent.interpolation;
         left.tangent.tangent_mode = self.left.tangent.tangent_mode;
+        left.tangent
+            .flags
+            .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
         if self.left.tangent.is_weighted() {
             left.tangent
                 .flags
                 .set(crate::curve::TangentFlags::WEIGHTED, true);
-            left.tangent
-                .flags
-                .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
         }
     }
 

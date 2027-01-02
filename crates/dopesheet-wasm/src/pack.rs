@@ -1117,7 +1117,7 @@ fn hover_words(target: HoverTarget, indices: dopesheet::HoveredIndices) -> [u32;
         } => (10, track_id, id_words(marker_id.raw()), u32::from(is_end)),
         HoverTarget::ClipWarpKey {
             track_id, clip_id, ..
-        } => (11, track_id, id_words(clip_id.raw()), 0),
+        } => (12, track_id, id_words(clip_id.raw()), 0),
         HoverTarget::Row { track_id } => (6, track_id, [0, 0], 0),
     };
     let [ti, tg] = id_words(track.raw());

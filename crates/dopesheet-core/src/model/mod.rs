@@ -199,6 +199,15 @@ impl PayloadMetaTable {
     pub(crate) fn from_sorted_unique(entries: Vec<(PayloadMetaKey, PayloadMeta)>) -> Self {
         Self { entries }
     }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * core::mem::size_of::<(PayloadMetaKey, PayloadMeta)>()
+            + self
+                .entries
+                .iter()
+                .map(|(_, m)| m.label.capacity())
+                .sum::<usize>()
+    }
 }
 
 pub(super) fn read_key_type(table: &[(KeyId, KeyframeType)], key: KeyId) -> KeyframeType {

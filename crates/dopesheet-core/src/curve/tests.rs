@@ -838,6 +838,90 @@ fn non_weighted_aligned_and_free_handles_renormalize_and_continuous_accel_matche
     let left_acc = eval_acc(10.0, 0.0, 2.0, c2_keys[0], c2_keys[1]);
     let right_acc = eval_acc(10.0, 2.0, 6.0, c2_keys[1], c2_keys[2]);
     near(left_acc[1], right_acc[0], 1e-12);
+
+    // Exact zero-diagonal counterexamples from dual-model audit (pivoted tridiagonal solver).
+    let auto = KeyTangent {
+        tangent_mode: TangentMode::Auto,
+        ..KeyTangent::default()
+    };
+    let mut gemini_ce = [
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            out_dt: 29.0,
+            out_dv: 0.0,
+            flags: TangentFlags::WEIGHTED,
+            ..KeyTangent::default()
+        },
+        auto,
+        auto,
+        auto,
+    ];
+    recalc(
+        [0, 24, 96, 120],
+        [0.0, 1.0, 2.0, 3.0],
+        [None; 4],
+        &mut gemini_ce,
+        CurveSmoothMode::ContinuousAccel,
+        false,
+    );
+    for t in &gemini_ce {
+        assert!(t.validate().is_ok());
+    }
+
+    let mut codex_ce = [
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            out_dt: 50.0 / 21.0,
+            out_dv: 0.0,
+            flags: TangentFlags::WEIGHTED,
+            ..KeyTangent::default()
+        },
+        auto,
+        auto,
+        auto,
+    ];
+    recalc(
+        [0, 2, 9, 16],
+        [0.0, 0.0, 0.0, 7.0],
+        [None; 4],
+        &mut codex_ce,
+        CurveSmoothMode::ContinuousAccel,
+        false,
+    );
+    let a0 = eval_acc(2.0, 0.0, 0.0, codex_ce[0], codex_ce[1]);
+    let a1 = eval_acc(7.0, 0.0, 0.0, codex_ce[1], codex_ce[2]);
+    let a2 = eval_acc(7.0, 0.0, 7.0, codex_ce[2], codex_ce[3]);
+    near(a0[1], a1[0], 1e-10);
+    near(a1[1], a2[0], 1e-10);
+
+    // Non-weighted subnormal scaling (dt = 1e-308, dv = 2.0) & zero-drift when dt == span/3.
+    let mut extreme = [
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            out_dt: 1e-308,
+            out_dv: 2.0,
+            flags: TangentFlags::empty(),
+            ..KeyTangent::default()
+        },
+        KeyTangent {
+            tangent_mode: TangentMode::Free,
+            in_dt: -1.0 / 3.0,
+            in_dv: -1.7,
+            flags: TangentFlags::empty(),
+            ..KeyTangent::default()
+        },
+    ];
+    recalc(
+        [0, 1],
+        [0.0, 1.0],
+        [None; 2],
+        &mut extreme,
+        CurveSmoothMode::LocalAuto,
+        false,
+    );
+    near(extreme[0].out_dt, 1.0 / 3.0, 1e-15);
+    assert!(extreme[0].out_dv.is_finite() && extreme[0].out_dv > 6e307);
+    assert_eq!(extreme[1].in_dv.to_bits(), (-1.7_f64).to_bits());
 }
 
 fn check_periodic<const N: usize>(times: [i64; N], values: [f64; N], fixed: Option<usize>) {
