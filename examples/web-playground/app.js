@@ -117,7 +117,8 @@ const buffers = {};
 const bufferList = [];
 const trackColorMap = new Map();
 const rowDimMap = new Map();
-const pinnedTrackSet = new Set();
+const pinnedTrackIdSet = new Set();
+const pinnedRowIndexSet = new Set();
 const curveSegmentFlagsMap = new Map();
 
 let studio;
@@ -408,16 +409,20 @@ function resolveSeriesColor(trackIdx, seriesKind) {
 function rebuildTrackColors() {
   trackColorMap.clear();
   rowDimMap.clear();
-  pinnedTrackSet.clear();
+  pinnedTrackIdSet.clear();
+  pinnedRowIndexSet.clear();
   if (!palette || !buffers.row_data) return;
-  const { row_data: info } = buffers;
-  for (let m = 0; m < info.length; m += info.stride) {
+  const { row_data: info, row_indices: indices } = buffers;
+  for (let r = 0, m = 0; m < info.length; r++, m += info.stride) {
     const idx = info.data[m];
     const kind = info.data[m + 3];
     const flags = info.data[m + 4];
     trackColorMap.set(idx, resolveRowColor(idx, kind, flags));
     rowDimMap.set(idx, Boolean(flags & ((1 << 6) | (1 << 7))));
-    if (flags & (1 << 11)) pinnedTrackSet.add(idx);
+    if (flags & (1 << 11)) {
+      pinnedTrackIdSet.add(idx);
+      if (r < indices.length) pinnedRowIndexSet.add(indices.data[r]);
+    }
   }
 }
 
@@ -675,13 +680,12 @@ function drawKey(x, y, size, interpolation, color, flags, alpha = 1) {
 }
 
 function drawColorStrips(wantPinned = null) {
-  const { color_strips: strips, color_strip_data: sdata, color_stops: stops, row_data: rowInfo } = buffers;
+  const { color_strips: strips, color_strip_data: sdata, color_stops: stops } = buffers;
   if (!strips.length) return;
   for (let i = 0, m = 0; i < strips.length; i += strips.stride, m += sdata.stride) {
     if (wantPinned !== null) {
       const rowIdx = sdata.data[m + 2];
-      const rm = rowIdx * rowInfo.stride;
-      if (rm < rowInfo.length && Boolean(rowInfo.data[rm + 4] & (1 << 11)) !== wantPinned) continue;
+      if (pinnedRowIndexSet.has(rowIdx) !== wantPinned) continue;
     }
     const x0 = strips.data[i];
     const x1 = strips.data[i + 1];
@@ -729,7 +733,7 @@ function drawDiscreteBands(wantPinned = null) {
   context.textBaseline = "middle";
   for (let i = 0, m = 0; i < bands.length; i += bands.stride, m += bdata.stride) {
     const trackIdx = bdata.data[m];
-    if (wantPinned !== null && pinnedTrackSet.has(trackIdx) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(trackIdx) !== wantPinned) continue;
     const x0 = bands.data[i];
     const x1 = bands.data[i + 1];
     const y = bands.data[i + 2] + 4;
@@ -769,7 +773,7 @@ function drawClipWarpPoints(wantPinned = null) {
   if (!pts.length) return;
   const clipBounds = new Map();
   for (let i = 0, m = 0; i < clips.length; i += clips.stride, m += cdata.stride) {
-    if (wantPinned !== null && pinnedTrackSet.has(cdata.data[m]) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(cdata.data[m]) !== wantPinned) continue;
     clipBounds.set(`${cdata.data[m + 2]}:${cdata.data[m + 3]}`, {
       y: clips.data[i + 2] + 6,
       h: Math.max(4, clips.data[i + 3] - 12),
@@ -821,7 +825,7 @@ function drawHoldSpans(wantPinned = null) {
   if (!holds.length) return;
   context.lineWidth = 2;
   for (let i = 0, m = 0; i < holds.length; i += holds.stride, m += data.stride) {
-    if (wantPinned !== null && pinnedTrackSet.has(data.data[m]) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(data.data[m]) !== wantPinned) continue;
     const x0 = holds.data[i];
     const x1 = holds.data[i + 1];
     const y = holds.data[i + 2];
@@ -839,7 +843,7 @@ function drawHoldSpans(wantPinned = null) {
 
 function drawSheetPass(wantPinned) {
   const { density_spans: density, density_data: densityInfo, summary_keys: summaries, summary_data: summaryInfo, keys_xy: keys, key_ids: ids } = buffers;
-  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackSet.has(trackIdx) === wantPinned;
+  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackIdSet.has(trackIdx) === wantPinned;
   drawColorStrips(wantPinned);
   drawDiscreteBands(wantPinned);
   drawHoldSpans(wantPinned);
@@ -965,7 +969,7 @@ function drawClips(wantPinned = null) {
   } = buffers;
   for (let idx = 0, i = 0, m = 0; i < clips.length; idx++, i += clips.stride, m += info.stride) {
     const trackIdx = info.data[m];
-    if (wantPinned !== null && pinnedTrackSet.has(trackIdx) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(trackIdx) !== wantPinned) continue;
     const x0 = clips.data[i];
     const x1 = clips.data[i + 1];
     const y = clips.data[i + 2] + 3;
@@ -1065,7 +1069,7 @@ function drawClips(wantPinned = null) {
 
   const { crossfades: fades, crossfade_data: fadeInfo } = buffers;
   for (let i = 0, m = 0; i < fades.length; i += fades.stride, m += fadeInfo.stride) {
-    if (wantPinned !== null && pinnedTrackSet.has(fadeInfo.data[m]) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(fadeInfo.data[m]) !== wantPinned) continue;
     const x0 = fades.data[i];
     const x1 = fades.data[i + 1];
     const y = fades.data[i + 2] + 3;
@@ -1114,7 +1118,7 @@ function drawMarkers(wantPinned = null) {
     rowOffsets.set(rowInfo.data[r], i);
   }
   for (let i = 0, m = 0; i < markers.length; i += markers.stride, m += info.stride) {
-    if (wantPinned !== null && pinnedTrackSet.has(info.data[m]) !== wantPinned) continue;
+    if (wantPinned !== null && pinnedTrackIdSet.has(info.data[m]) !== wantPinned) continue;
     const row = rowOffsets.get(info.data[m]);
     if (row === undefined) continue;
     const rowTop = rows.data[row];
@@ -1490,7 +1494,7 @@ function drawDopesheetInteractionPass(wantPinned) {
     const rm = rowIdx * rowInfo.stride;
     return rm < rowInfo.length && Boolean(rowInfo.data[rm + 4] & (1 << 11)) === wantPinned;
   };
-  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackSet.has(trackIdx) === wantPinned;
+  const matchTrack = (trackIdx) => wantPinned === null || pinnedTrackIdSet.has(trackIdx) === wantPinned;
 
   highlightRecords(buffers.selected_rows, 0, (index, flags) => {
     if (!matchRow(index)) return;
@@ -1715,13 +1719,9 @@ function drawLoopRibbon(primaryTop) {
   context.restore();
 }
 
-function drawGhostKeys(rulerHeight, sheetBottom, graphTop) {
+function drawGhostKeys(rulerHeight, sheetBottom, graphTop, pinnedH = 0) {
   const { ghost_keys: ghosts, ghost_key_data: data } = buffers;
   if (!ghosts.length) return;
-  context.save();
-  context.strokeStyle = palette.ghost_key;
-  context.fillStyle = palette.ghost_key;
-  context.lineWidth = 1.25;
   const drawDiamond = (x, y, r) => {
     context.beginPath();
     context.moveTo(x, y - r);
@@ -1734,19 +1734,59 @@ function drawGhostKeys(rulerHeight, sheetBottom, graphTop) {
     context.globalAlpha = 0.85;
     context.stroke();
   };
-  for (let i = 0, m = 0; i < ghosts.length; i += ghosts.stride, m += data.stride) {
-    const x = ghosts.data[i];
-    const flags = data.data[m + 5];
-    if ((flags & 1) && sheetBottom !== undefined) {
+  const drawSheetPass = (wantPinned) => {
+    context.strokeStyle = palette.ghost_key;
+    context.fillStyle = palette.ghost_key;
+    context.lineWidth = 1.25;
+    for (let i = 0, m = 0; i < ghosts.length; i += ghosts.stride, m += data.stride) {
+      const flags = data.data[m + 5];
+      if (!(flags & 1)) continue;
+      if (wantPinned !== null) {
+        const hasRowIdx = (flags & 4) !== 0 && data.data[m + 4] !== HOVER_NONE;
+        const isPinned = hasRowIdx
+          ? pinnedRowIndexSet.has(data.data[m + 4])
+          : pinnedTrackIdSet.has(data.data[m]);
+        if (isPinned !== wantPinned) continue;
+      }
       const sy = ghosts.data[i + 1];
-      if (sy >= rulerHeight && sy <= sheetBottom) drawDiamond(x, sy, 4.8);
+      if (sy >= rulerHeight && sy <= sheetBottom) drawDiamond(ghosts.data[i], sy, 4.8);
     }
-    if ((flags & 2) && graphTop !== undefined) {
-      const gy = ghosts.data[i + 2];
-      if (gy >= graphTop && gy <= height) drawDiamond(x, gy, 4.4);
+  };
+  if (sheetBottom !== undefined) {
+    const scrollTop = Math.min(sheetBottom, rulerHeight + Math.max(0, pinnedH));
+    if (pinnedH <= 0) {
+      context.save();
+      clipRect(0, rulerHeight, width, sheetBottom - rulerHeight);
+      drawSheetPass(null);
+      context.restore();
+    } else {
+      if (sheetBottom > scrollTop) {
+        context.save();
+        clipRect(0, scrollTop, width, sheetBottom - scrollTop);
+        drawSheetPass(false);
+        context.restore();
+      }
+      if (scrollTop > rulerHeight) {
+        context.save();
+        clipRect(0, rulerHeight, width, scrollTop - rulerHeight);
+        drawSheetPass(true);
+        context.restore();
+      }
     }
   }
-  context.restore();
+  if (graphTop !== undefined) {
+    context.save();
+    clipRect(0, graphTop, width, height - graphTop);
+    context.strokeStyle = palette.ghost_key;
+    context.fillStyle = palette.ghost_key;
+    context.lineWidth = 1.25;
+    for (let i = 0, m = 0; i < ghosts.length; i += ghosts.stride, m += data.stride) {
+      if (!(data.data[m + 5] & 2)) continue;
+      const gy = ghosts.data[i + 2];
+      if (gy >= graphTop && gy <= height) drawDiamond(ghosts.data[i], gy, 4.4);
+    }
+    context.restore();
+  }
 }
 
 function drawOverlayRanges(rulerHeight) {
@@ -1783,16 +1823,17 @@ function drawOverlayRanges(rulerHeight) {
   }
 }
 
-function drawRippleGhosts(rulerHeight, sheetBottom) {
-  const { ripple_ghosts: ghosts } = buffers;
-  if (!ghosts.length || sheetBottom === undefined) return;
-  context.save();
-  clipRect(0, rulerHeight, width, sheetBottom - rulerHeight);
+function drawRippleGhostsPass(wantPinned) {
+  const { ripple_ghosts: ghosts, ripple_ghost_data: rdata } = buffers;
   context.strokeStyle = palette.retime;
   context.fillStyle = palette.retime;
   context.lineWidth = 1.5;
   context.setLineDash(guideDash);
-  for (let i = 0; i < ghosts.length; i += ghosts.stride) {
+  for (let i = 0, m = 0; i < ghosts.length; i += ghosts.stride, m += rdata.stride) {
+    if (wantPinned !== null) {
+      const isPinned = pinnedRowIndexSet.has(rdata.data[m + 4]) || pinnedTrackIdSet.has(rdata.data[m]);
+      if (isPinned !== wantPinned) continue;
+    }
     const x0 = ghosts.data[i];
     const x1 = ghosts.data[i + 1];
     const y = ghosts.data[i + 2] + 4;
@@ -1803,7 +1844,32 @@ function drawRippleGhosts(rulerHeight, sheetBottom) {
     context.strokeRect(x0, y, x1 - x0, h);
   }
   context.setLineDash(solid);
-  context.restore();
+  context.globalAlpha = 1;
+}
+
+function drawRippleGhosts(rulerHeight, sheetBottom, pinnedH = 0) {
+  const { ripple_ghosts: ghosts } = buffers;
+  if (!ghosts.length || sheetBottom === undefined) return;
+  const scrollTop = Math.min(sheetBottom, rulerHeight + Math.max(0, pinnedH));
+  if (pinnedH <= 0) {
+    context.save();
+    clipRect(0, rulerHeight, width, sheetBottom - rulerHeight);
+    drawRippleGhostsPass(null);
+    context.restore();
+    return;
+  }
+  if (sheetBottom > scrollTop) {
+    context.save();
+    clipRect(0, scrollTop, width, sheetBottom - scrollTop);
+    drawRippleGhostsPass(false);
+    context.restore();
+  }
+  if (scrollTop > rulerHeight) {
+    context.save();
+    clipRect(0, rulerHeight, width, scrollTop - rulerHeight);
+    drawRippleGhostsPass(true);
+    context.restore();
+  }
 }
 
 function drawRazorGuide() {
@@ -1934,7 +2000,7 @@ function drawDragFeedbackPill() {
   context.restore();
 }
 
-function drawOverlays(primaryTop, effTop) {
+function drawOverlays(primaryTop, effTop, pinnedH = 0) {
   const {
     marquee_rect: marquee, snap_guides: guides, value_snap_guide: vguide,
     retime_cage: cage, hover_time: hoverTime,
@@ -1945,7 +2011,7 @@ function drawOverlays(primaryTop, effTop) {
   drawOverlayRanges(effTop);
   drawLoopRibbon(primaryTop);
   drawGhostCurves(graphTop);
-  drawRippleGhosts(effTop, sheetBottom);
+  drawRippleGhosts(effTop, sheetBottom, pinnedH);
 
   if (hoverTime.length >= 1) {
     const hx = Math.floor(hoverTime.data[0]) + 0.5;
@@ -1962,7 +2028,7 @@ function drawOverlays(primaryTop, effTop) {
   }
 
   drawRazorGuide();
-  drawGhostKeys(effTop, sheetBottom, graphTop);
+  drawGhostKeys(effTop, sheetBottom, graphTop, pinnedH);
 
   if (cage.length) {
     drawCagePane(cage.data, 6, effTop, sheetBottom);
@@ -2102,7 +2168,7 @@ function renderSnapshot() {
     }
     if (interactionChanged) drawInteraction(studio.effective_ruler_height_px(), stats.pinned_rows_height_px);
     if (interactionChanged || overlayDirty || playhead !== lastPlayheadRev) {
-      drawOverlays(studio.ruler_height_px(), studio.effective_ruler_height_px());
+      drawOverlays(studio.ruler_height_px(), studio.effective_ruler_height_px(), stats.pinned_rows_height_px);
     }
     if (staticChanged || fresh) updateRangeBars();
     lastInteractionRev = interaction;
@@ -2410,6 +2476,32 @@ function cancelTransientPanelDrags() {
   ActivePanelDrag.cancel();
 }
 
+const SLIDER_STEP_KEYS = new Set([
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End",
+]);
+
+function handleKeyboardSliderBlur(kind, target, event) {
+  if (!ActivePanelDrag.matches(kind, target) || !ActivePanelDrag.active?.meta?.keyboard) return;
+  // Window lost OS focus (e.g. Alt+Tab): never commit unconfirmed edits.
+  if (!document.hasFocus()) {
+    ActivePanelDrag.cancel();
+    return;
+  }
+  // Intra-page focus transfer to another focusable control in this document: commit immediately.
+  if (event.relatedTarget instanceof Node && document.contains(event.relatedTarget)) {
+    ActivePanelDrag.commit();
+    return;
+  }
+  // `relatedTarget === null`: could be a click on non-focusable page background OR a browser
+  // firing element `blur` slightly before `window.blur` flips `document.hasFocus()`.
+  const activeDrag = ActivePanelDrag.active;
+  setTimeout(() => {
+    if (ActivePanelDrag.active !== activeDrag) return;
+    if (document.hasFocus()) ActivePanelDrag.commit();
+    else ActivePanelDrag.cancel();
+  }, 0);
+}
+
 function makeInspRow(labelText, valueText) {
   const row = document.createElement("div");
   row.className = "insp-row";
@@ -2474,6 +2566,11 @@ function renderInspector() {
   if (ActivePanelDrag.isKind("compoundSlider") || ActivePanelDrag.isKind("colorPicker")) {
     return; // Don't rebuild DOM sliders mid-drag!
   }
+  const focusedEl = document.activeElement;
+  const restoreSliderKey = focusedEl && container.contains(focusedEl)
+    && focusedEl.dataset.compoundSliderKey
+    ? focusedEl.dataset.compoundSliderKey
+    : null;
   const data = JSON.parse(studio.inspector_json());
   lastInspectorStampToken = data.stamp_token;
   inspectorUsesFallbackTick = Boolean(data.compound?.uses_fallback_tick);
@@ -2519,6 +2616,8 @@ function renderInspector() {
       const hexLabel = document.createElement("span");
       hexLabel.className = "insp-val";
       hexLabel.textContent = picker.value.toUpperCase();
+      let lastCommittedRgb = [vals[0], vals[1], vals[2]];
+      let lastCommittedHex = picker.value;
       picker.addEventListener("input", () => {
         if (!ActivePanelDrag.matches("colorPicker", picker)) {
           if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
@@ -2531,20 +2630,31 @@ function renderInspector() {
           if (perform(() => {
             began = studio.begin_compound_edit(stamp, cmp.group_index, cmp.group_gen) === true;
           }) && began) {
+            const startRgb = [...lastCommittedRgb];
+            const startHex = lastCommittedHex;
             ActivePanelDrag.begin({
               kind: "colorPicker",
               target: picker,
               pointerId: null,
               onCommit: () => {
+                lastCommittedRgb = [vals[0], vals[1], vals[2]];
+                lastCommittedHex = picker.value;
                 perform(() => studio.commit_compound_edit());
                 refreshAfterCompound();
               },
               onCancel: () => {
+                vals[0] = startRgb[0];
+                vals[1] = startRgb[1];
+                vals[2] = startRgb[2];
+                picker.value = startHex;
+                hexLabel.textContent = startHex.toUpperCase();
                 perform(() => studio.cancel_compound_edit());
                 refreshAfterCompound();
               },
             });
           } else {
+            picker.value = lastCommittedHex;
+            hexLabel.textContent = lastCommittedHex.toUpperCase();
             return;
           }
         }
@@ -2555,6 +2665,11 @@ function renderInspector() {
           ActivePanelDrag.cancel();
         }
       });
+      picker.addEventListener("cancel", () => {
+        if (ActivePanelDrag.matches("colorPicker", picker)) {
+          ActivePanelDrag.cancel();
+        }
+      });
       picker.addEventListener("change", () => {
         if (ActivePanelDrag.matches("colorPicker", picker)) {
           ActivePanelDrag.commit();
@@ -2562,6 +2677,9 @@ function renderInspector() {
           if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
           const [r, g, b] = hexToRgbFloats(picker.value);
           vals[0] = r; vals[1] = g; vals[2] = b;
+          lastCommittedRgb = [r, g, b];
+          lastCommittedHex = picker.value;
+          hexLabel.textContent = picker.value.toUpperCase();
           const stamp = freshStampToken();
           perform(() => studio.apply_inspector_compound(
             stamp, cmp.group_index, cmp.group_gen, new Float64Array(vals), 0b0111,
@@ -2573,6 +2691,7 @@ function renderInspector() {
     }
 
     const chNames = cmp.is_color_rgba ? ["R", "G", "B", "A"] : cmp.track_names;
+    let sliderToRefocus = null;
     for (let i = 0; i < vals.length; i++) {
       const row = document.createElement("div");
       row.className = "channel-slider";
@@ -2584,39 +2703,101 @@ function renderInspector() {
       slider.max = cmp.is_color_rgba ? (i < 3 ? "2" : "1") : cmp.is_euler ? "360" : "2";
       slider.step = cmp.is_euler ? "1" : "0.01";
       slider.value = String(vals[i]);
+      const sliderKey = `${cmp.group_index}:${cmp.group_gen}:${i}`;
+      slider.dataset.compoundSliderKey = sliderKey;
+      if (restoreSliderKey === sliderKey) sliderToRefocus = slider;
       const out = document.createElement("output");
       out.textContent = vals[i].toFixed(2);
       const maskBit = 1 << i;
       let lastAppliedValue = vals[i];
-      slider.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0) return;
+      let suppressedPointerGesture = false;
+
+      const restoreSliderDom = () => {
+        vals[i] = lastAppliedValue;
+        slider.value = String(lastAppliedValue);
+        out.textContent = lastAppliedValue.toFixed(2);
+      };
+
+      const beginCompoundDrag = (pointerId, keyboard = false) => {
+        suppressedPointerGesture = false;
         if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
         if (inspectorUsesFallbackTick && studio.playhead_tick() !== inspectorRenderedTick) {
           renderInspector();
-          return;
+          return false;
         }
         let began = false;
         const stamp = freshStampToken();
         if (perform(() => {
           began = studio.begin_compound_edit(stamp, cmp.group_index, cmp.group_gen) === true;
         }) && began) {
+          const startValue = lastAppliedValue;
           ActivePanelDrag.begin({
             kind: "compoundSlider",
             target: slider,
-            pointerId: ev.pointerId,
+            pointerId,
+            meta: { keyboard },
             onCommit: () => {
               lastAppliedValue = vals[i];
               perform(() => studio.commit_compound_edit());
               refreshAfterCompound();
             },
             onCancel: () => {
+              lastAppliedValue = startValue;
+              restoreSliderDom();
+              if (!keyboard) {
+                suppressedPointerGesture = true;
+                const clearSuppressed = () => {
+                  setTimeout(() => { suppressedPointerGesture = false; }, 0);
+                };
+                window.addEventListener("pointerup", clearSuppressed, { once: true, capture: true });
+                window.addEventListener("pointercancel", clearSuppressed, { once: true, capture: true });
+              }
               perform(() => studio.cancel_compound_edit());
               refreshAfterCompound();
             },
           });
+          return true;
+        }
+        return false;
+      };
+
+      slider.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        if (!beginCompoundDrag(ev.pointerId, false)) {
+          ev.preventDefault();
+          restoreSliderDom();
+        }
+      });
+      slider.addEventListener("keydown", (ev) => {
+        if (ev.code === "Escape") {
+          if (ActivePanelDrag.matches("compoundSlider", slider)) {
+            ActivePanelDrag.handleEscape(ev);
+          }
+          return;
+        }
+        if (ev.code === "Enter") {
+          if (ActivePanelDrag.matches("compoundSlider", slider)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            ActivePanelDrag.commit();
+          }
+          return;
+        }
+        if (SLIDER_STEP_KEYS.has(ev.code)) {
+          ev.stopPropagation();
+          if (!ActivePanelDrag.matches("compoundSlider", slider)) {
+            if (!beginCompoundDrag(null, true)) {
+              ev.preventDefault();
+              restoreSliderDom();
+            }
+          }
         }
       });
       slider.addEventListener("input", () => {
+        if (suppressedPointerGesture) {
+          restoreSliderDom();
+          return;
+        }
         const nextVal = Number(slider.value);
         vals[i] = nextVal;
         out.textContent = nextVal.toFixed(2);
@@ -2633,9 +2814,19 @@ function renderInspector() {
           ));
         }
       });
+      slider.addEventListener("blur", (ev) => {
+        handleKeyboardSliderBlur("compoundSlider", slider, ev);
+      });
       slider.addEventListener("change", () => {
+        if (suppressedPointerGesture) {
+          suppressedPointerGesture = false;
+          restoreSliderDom();
+          return;
+        }
         if (ActivePanelDrag.matches("compoundSlider", slider)) {
-          ActivePanelDrag.commit();
+          if (!ActivePanelDrag.active?.meta?.keyboard) {
+            ActivePanelDrag.commit();
+          }
           return;
         }
         const nextVal = Number(slider.value);
@@ -2664,6 +2855,9 @@ function renderInspector() {
       card.append(btn);
     }
     container.append(card);
+    if (sliderToRefocus) {
+      sliderToRefocus.focus({ preventScroll: true });
+    }
   }
 
   // 2. Selection card (Keys / Clips / Markers / Tracks)
@@ -3228,7 +3422,7 @@ function canvasPoint(sample) {
 function sampleHover(sample) {
   const [x, y] = canvasPoint(sample);
   if (x < 0 || x >= width || y < 0 || y >= height) {
-    cancelPointer();
+    clearCanvasHover();
     return false;
   }
   const changed = mutate(() => studio.pointer_move(x, y, sample.shift, sample.ctrl, sample.alt));
@@ -3243,8 +3437,24 @@ function finishPointer(sample) {
   canvas.style.cursor = studio.cursor();
 }
 
-function cancelPointer() {
+// 1. Clear Canvas hover only — NEVER cancels ActivePanelDrag, compound edits, or curve sculpts.
+function clearCanvasHover() {
   lastPointer = null;
+  try {
+    if (mutate(() => studio.clear_hover())) requestRender();
+    canvas.style.cursor = "default";
+  } catch (error) {
+    status(error);
+  }
+}
+
+// 2. Cancel an active Canvas pointer capture/drag (ONLY when Canvas owns capture).
+function cancelCanvasDrag() {
+  lastPointer = null;
+  if (pointer === null && studio.captured_button_code() < 0) {
+    clearCanvasHover();
+    return;
+  }
   try {
     if (mutate(() => studio.cancel_interaction())) requestRender();
     canvas.style.cursor = "default";
@@ -3256,6 +3466,7 @@ function cancelPointer() {
 function bindCanvas() {
   canvas.addEventListener("contextmenu", (event) => {
     event.preventDefault();
+    ActivePanelDrag.settlePrior("auto");
     const [x, y] = canvasPoint(event);
     openContextMenu(event.clientX, event.clientY, x, y);
   });
@@ -3272,7 +3483,7 @@ function bindCanvas() {
   canvas.addEventListener("pointerdown", (event) => {
     if (pointer !== null || (event.button !== 0 && event.button !== 1)) return;
     event.preventDefault();
-    cancelTransientPanelDrags();
+    ActivePanelDrag.settlePrior("auto");
     studio.set_focus_region(3);
     applyFocusRegion(3);
     const sample = rememberPointer(event);
@@ -3285,7 +3496,7 @@ function bindCanvas() {
   canvas.addEventListener("dblclick", (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
-    cancelTransientPanelDrags();
+    ActivePanelDrag.settlePrior("auto");
     const sample = rememberPointer(event);
     const [x, y] = canvasPoint(sample);
     perform(() => {
@@ -3312,7 +3523,8 @@ function bindCanvas() {
         canvas.style.cursor = studio.cursor();
       }
     } catch (error) {
-      cancelPointer();
+      if (pointer !== null) cancelCanvasDrag();
+      else clearCanvasHover();
       status(error);
     }
   });
@@ -3322,11 +3534,11 @@ function bindCanvas() {
     }
   });
   canvas.addEventListener("pointerleave", () => {
-    if (pointer === null) cancelPointer();
+    if (pointer === null) clearCanvasHover();
   });
   for (const type of ["pointercancel", "lostpointercapture"]) {
     canvas.addEventListener(type, (event) => {
-      if (pointer === event.pointerId) cancelPointer();
+      if (pointer === event.pointerId) cancelCanvasDrag();
     });
   }
   canvas.addEventListener("wheel", (event) => {
@@ -3351,8 +3563,22 @@ function bindCanvas() {
     syncFocusRegionState(code, false);
   });
   window.addEventListener("blur", () => {
-    cancelPointer();
-    cancelTransientPanelDrags();
+    if (pointer !== null || studio.captured_button_code() >= 0) cancelCanvasDrag();
+    else clearCanvasHover();
+    // Native OS color dialogs can blur the window while open; settle them on cancel/change/window focus.
+    if (!ActivePanelDrag.isKind("colorPicker")) {
+      cancelTransientPanelDrags();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (!ActivePanelDrag.isKind("colorPicker")) return;
+    const activeDrag = ActivePanelDrag.active;
+    // Defer one macrotask so a legitimate `change` or `cancel` event from the OS color dialog fires first.
+    setTimeout(() => {
+      if (ActivePanelDrag.active === activeDrag) {
+        ActivePanelDrag.settlePrior("auto");
+      }
+    }, 0);
   });
   window.addEventListener("keydown", (event) => {
     const inText = Boolean(event.target.matches?.("input, textarea, [contenteditable]"));
@@ -3503,6 +3729,7 @@ function syncTimebase() {
 }
 
 function applyOutlinerFilters() {
+  ActivePanelDrag.settlePrior("auto");
   const query = element("track-search").value;
   const act = element("track-filter").value;
   perform(() => studio.set_filter_chips(
@@ -3534,34 +3761,47 @@ function bindControls() {
     simplify: () => studio.simplify_selected_track(0.01),
     bake: () => studio.bake_selected_track(),
   };
+  const explicitCancelActions = new Set(["undo", "redo", "breadcrumb-pop"]);
   for (const [id, action] of Object.entries(actions)) {
-    element(id).addEventListener("click", () => perform(action));
+    element(id).addEventListener("click", () => {
+      if (!explicitCancelActions.has(id)) ActivePanelDrag.settlePrior("auto");
+      perform(action);
+    });
   }
 
-  element("theme-preset").addEventListener("change", (e) => applyTheme(Number(e.target.value)));
-  element("follow-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(9, Number(e.target.value))));
-  element("tool-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(0, Number(e.target.value))));
-  element("ripple-preview").addEventListener("change", (e) => perform(() => studio.set_ripple_preview_mode(Number(e.target.value))));
-  element("y-axis-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(13, Number(e.target.value))));
-  element("extrap-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(2, Number(e.target.value))));
-  element("quat-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(3, Number(e.target.value))));
-  element("isolation-mode").addEventListener("change", (e) => perform(() => studio.apply_toolbar_action(4, Number(e.target.value))));
-  element("ruler-mode").addEventListener("change", (e) => perform(() => studio.set_ruler_mode(Number(e.target.value))));
-  element("secondary-ruler-mode").addEventListener("change", (e) => perform(() => studio.set_secondary_ruler_mode(Number(e.target.value))));
-  element("auto-key-mode").addEventListener("change", (e) => perform(() => studio.set_auto_key_mode(Number(e.target.value))));
+  const performToolbar = (fn) => {
+    ActivePanelDrag.settlePrior("auto");
+    perform(fn);
+  };
+  element("theme-preset").addEventListener("change", (e) => {
+    ActivePanelDrag.settlePrior("auto");
+    applyTheme(Number(e.target.value));
+  });
+  element("follow-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(9, Number(e.target.value))));
+  element("tool-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(0, Number(e.target.value))));
+  element("ripple-preview").addEventListener("change", (e) => performToolbar(() => studio.set_ripple_preview_mode(Number(e.target.value))));
+  element("y-axis-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(13, Number(e.target.value))));
+  element("extrap-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(2, Number(e.target.value))));
+  element("quat-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(3, Number(e.target.value))));
+  element("isolation-mode").addEventListener("change", (e) => performToolbar(() => studio.apply_toolbar_action(4, Number(e.target.value))));
+  element("ruler-mode").addEventListener("change", (e) => performToolbar(() => studio.set_ruler_mode(Number(e.target.value))));
+  element("secondary-ruler-mode").addEventListener("change", (e) => performToolbar(() => studio.set_secondary_ruler_mode(Number(e.target.value))));
+  element("auto-key-mode").addEventListener("change", (e) => performToolbar(() => studio.set_auto_key_mode(Number(e.target.value))));
   element("retime-pivot-mode").addEventListener("change", (e) => {
+    ActivePanelDrag.settlePrior("auto");
     const mode = Number(e.target.value);
     const customTick = mode === 3 ? studio.playhead_tick() : undefined;
     perform(() => studio.set_retime_pivot_mode(mode, customTick));
   });
-  element("modifiers").addEventListener("change", (e) => perform(() => studio.set_modifier_mode(Number(e.target.value))));
+  element("modifiers").addEventListener("change", (e) => performToolbar(() => studio.set_modifier_mode(Number(e.target.value))));
 
   for (const btn of element("view-modes").querySelectorAll("button")) {
-    btn.addEventListener("click", () => perform(() => studio.apply_toolbar_action(12, Number(btn.dataset.mode))));
+    btn.addEventListener("click", () => performToolbar(() => studio.apply_toolbar_action(12, Number(btn.dataset.mode))));
   }
 
   // Interactive Curve Sculpt slider (Begin -> Live -> Commit / Cancel, pointer + keyboard via ActivePanelDrag)
   const sculptSlider = element("sculpt-slider");
+  element("sculpt-mode").addEventListener("change", () => ActivePanelDrag.settlePrior("auto"));
   const beginSculptDrag = (pointerId, keyboard = false) => {
     if (ActivePanelDrag.isActive()) ActivePanelDrag.settlePrior("auto");
     const mode = Number(element("sculpt-mode").value);
@@ -3575,20 +3815,25 @@ function bindControls() {
         meta: { keyboard },
         onCommit: () => {
           perform(() => studio.commit_curve_sculpt());
-          sculptSlider.value = "0";
         },
         onCancel: () => {
           perform(() => studio.cancel_curve_sculpt());
+        },
+        onCleanup: () => {
           sculptSlider.value = "0";
         },
       });
       return true;
     }
+    sculptSlider.value = "0";
     return false;
   };
   sculptSlider.addEventListener("pointerdown", (ev) => {
     if (ev.button !== 0) return;
-    beginSculptDrag(ev.pointerId, false);
+    if (!beginSculptDrag(ev.pointerId, false)) {
+      ev.preventDefault();
+      sculptSlider.value = "0";
+    }
   });
   sculptSlider.addEventListener("keydown", (ev) => {
     if (ev.code === "Escape") {
@@ -3605,15 +3850,21 @@ function bindControls() {
       }
       return;
     }
-    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(ev.code)) {
+    if (SLIDER_STEP_KEYS.has(ev.code)) {
       ev.stopPropagation();
       if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
-        beginSculptDrag(null, true);
+        if (!beginSculptDrag(null, true)) {
+          ev.preventDefault();
+          sculptSlider.value = "0";
+        }
       }
     }
   });
   sculptSlider.addEventListener("input", () => {
-    if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) return;
+    if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
+      sculptSlider.value = "0";
+      return;
+    }
     const mode = Number(element("sculpt-mode").value);
     const raw = Number(sculptSlider.value);
     const factor = mode === 2 ? 1 + raw : mode === 0 || mode === 3 ? (raw + 1) * 0.5 : raw;
@@ -3621,13 +3872,15 @@ function bindControls() {
       ActivePanelDrag.cancel();
     }
   });
-  sculptSlider.addEventListener("blur", () => {
-    if (ActivePanelDrag.matches("sculptSlider", sculptSlider) && ActivePanelDrag.active?.meta?.keyboard) {
-      ActivePanelDrag.commit();
-    }
+  sculptSlider.addEventListener("blur", (ev) => {
+    handleKeyboardSliderBlur("sculptSlider", sculptSlider, ev);
   });
   sculptSlider.addEventListener("change", () => {
-    if (ActivePanelDrag.matches("sculptSlider", sculptSlider) && !ActivePanelDrag.active?.meta?.keyboard) {
+    if (!ActivePanelDrag.matches("sculptSlider", sculptSlider)) {
+      sculptSlider.value = "0";
+      return;
+    }
+    if (!ActivePanelDrag.active?.meta?.keyboard) {
       ActivePanelDrag.commit();
     }
   });
@@ -3635,6 +3888,7 @@ function bindControls() {
   // Right Drawer tabs (Inspector / History)
   for (const tab of document.querySelectorAll(".drawer-tab")) {
     tab.addEventListener("click", () => {
+      ActivePanelDrag.settlePrior("auto");
       activeDrawerTab = tab.dataset.tab;
       for (const other of document.querySelectorAll(".drawer-tab")) {
         other.setAttribute("aria-selected", String(other === tab));
@@ -3712,6 +3966,7 @@ function bindControls() {
     if (event.target.closest(".flag-btn, .pin-btn, .row-pin-btn, .track-chevron, .rename-input")) return;
     const row = event.target.closest(".track-row");
     if (!row) return;
+    ActivePanelDrag.settlePrior("auto");
     startInlineRename(Number(row.dataset.track), Number(row.dataset.generation));
   });
 
@@ -3724,12 +3979,14 @@ function bindControls() {
         event.stopPropagation();
         return;
       }
+      ActivePanelDrag.settlePrior("auto");
       const row = flagBtn.closest(".track-row");
       if (row) perform(() => studio.toggle_track_flag(Number(row.dataset.track), Number(row.dataset.generation), Number(flagBtn.dataset.flag)));
       return;
     }
     const row = event.target.closest(".track-row");
     if (!row) return;
+    ActivePanelDrag.settlePrior("auto");
     const index = Number(row.dataset.track);
     const gen = Number(row.dataset.generation);
     if (event.target.closest(".track-chevron")) {

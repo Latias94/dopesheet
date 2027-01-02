@@ -3831,6 +3831,107 @@ fn schema6_secondary_ruler_pinned_rows_work_range_and_v08_apis() {
     );
 }
 
+#[test]
+fn clear_hover_preserves_active_sculpt_and_compound_leases() {
+    let (mut studio, track) = small_studio();
+    studio.set_view_mode(2.0).unwrap();
+    studio.rebuild_snapshot().unwrap();
+
+    // Select a key and establish a canvas hover state.
+    let key_id = studio
+        .workspace
+        .doc()
+        .curve_track(track)
+        .unwrap()
+        .dense_to_key()[1];
+    studio.workspace.session_mut().selection.select_key(
+        track,
+        key_id,
+        dopesheet::interaction::SelectionIntent::Replace,
+    );
+    let y = studio.ruler_height_px() + 16.0;
+    studio.pointer_move(200.0, y, false, false, false).unwrap();
+    studio.update_snapshot().unwrap();
+    assert!(studio.hover_time_len() > 0);
+
+    // 1. Start a CurveSculpt lease, then clear canvas hover (e.g., canvas pointerleave).
+    assert!(studio.begin_curve_sculpt(1.0).unwrap());
+    assert!(studio.clear_hover());
+    assert!(!studio.clear_hover());
+    studio.update_snapshot().unwrap();
+    assert_eq!(studio.hover_time_len(), 0);
+    assert_eq!(studio.hover_target_len(), 0);
+    assert!(studio.update_curve_sculpt(0.5).unwrap());
+    assert!(studio.commit_curve_sculpt().unwrap());
+    assert!(studio.workspace.can_undo());
+
+    // 2. Also verify clear_hover does not cancel an active CompoundEditSession.
+    let mut doc = TimelineDoc::new(DocId(91));
+    let mut tracks = Vec::new();
+    for i in 0..3 {
+        let mut curve = CurveTrack::default();
+        curve
+            .insert_key(CurveKey::new(
+                seconds(0.0),
+                0.2 * f64::from(i + 1),
+                KeyTangent::default(),
+            ))
+            .unwrap();
+        tracks.push(doc.add_track(None, TrackKind::Curve(curve)).unwrap());
+    }
+    let group_id = doc
+        .add_channel_group(dopesheet::model::ChannelGroup::Vec3([
+            tracks[0], tracks[1], tracks[2],
+        ]))
+        .unwrap();
+    let mut compound_studio = WasmStudio::from_doc(doc, Viewport2D::default());
+    compound_studio.fit_all().unwrap();
+    compound_studio.rebuild_snapshot().unwrap();
+    compound_studio
+        .select_track(
+            f64::from(tracks[0].index()),
+            f64::from(tracks[0].generation()),
+            false,
+            false,
+        )
+        .unwrap();
+    let insp = compound_studio.inspector_json();
+    let stamp = extract_json_str(&insp, "stamp_token").unwrap();
+    let [gi, gg] = id_words(group_id.raw()).map(f64::from);
+    compound_studio
+        .pointer_move(
+            180.0,
+            compound_studio.ruler_height_px() + 16.0,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    compound_studio.update_snapshot().unwrap();
+    assert!(compound_studio.hover_time_len() > 0);
+    assert!(compound_studio.begin_compound_edit(&stamp, gi, gg).unwrap());
+    assert!(compound_studio.clear_hover());
+    compound_studio.update_snapshot().unwrap();
+    assert_eq!(compound_studio.hover_time_len(), 0);
+    assert!(
+        compound_studio
+            .update_compound_edit(&[0.9, 0.4, 0.6], 1.0)
+            .unwrap()
+    );
+    assert!(compound_studio.commit_compound_edit().unwrap());
+    assert!(
+        (compound_studio
+            .workspace
+            .doc()
+            .curve_track(tracks[0])
+            .unwrap()
+            .values()[0]
+            - 0.9)
+            .abs()
+            < 1e-6
+    );
+}
+
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let start = json.find(&needle)? + needle.len();
