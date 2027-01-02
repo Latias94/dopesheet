@@ -40,12 +40,18 @@
 |  - `transaction` : EditDelta, PreparedEdit, TimelineUndoRecord, sparse restore, |
 |                    HistoryLimits, `EditOutcome::NoChange`, `jump_to_into`,      |
 |                    `PayloadMetaTable` / `SetKeyTypes` atomic ops                |
-|  - `interaction` : TimelineSession, PreviewWorkspace leases, TransportRevisions,|
-|                    SoftSelection, CurveSculpt (PushPull/Breakdown/Blend),       |
-|                    exact `plan_euler_filter`, GhostCurveBank, pane-local curve  |
-|                    pinning / CurveIsolationMode, extended PasteOptions, HitTest |
+|  - `interaction` : TimelineSession, GestureLifecycle (Idle|Active|Frozen),       |
+|                    PreviewWorkspace leases, TransportRevisions, SoftSelection,  |
+|                    CurveSculpt (PushPull/Breakdown/Blend), TimeExtend,          |
+|                    WorkRangeEdge/Body, AutoKeyMode/plan_auto_key,               |
+|                    RetimePivotMode::Custom(Tick), masked compound edits,        |
+|                    exact `plan_euler_filter`, GhostCurveBank, curve pinning /   |
+|                    CurveIsolationMode, PasteOptions, HitTest + 32x16 CSR        |
+|                    GraphSpatialIndex (CurveEnvelopeTree Y-cull)                 |
 |  - `view`        : Static geometry vs InteractionSnapshot layering, 48 B curve  |
 |                    endpoints, M4 Polyline/Envelope spans, 3-tier Y-cull,        |
+|                    StickyRowLayout SSOT (`pinned_rows`, `pinned_rows_height_px`)|
+|                    Dual Ruler (`secondary_ruler_mode`, `effective_ruler_height`),|
 |                    ColorRgba gradient strips, DiscreteTrack state bands +       |
 |                    sticky SnapshotTextPool labels, QuatTrack Graph Editor       |
 |                    (ComponentsXyzw / AngularVelocity + ±q badges), RULER_PINNED |
@@ -72,6 +78,21 @@
 |    `parallel` (Rayon shards) | |                              | |                              |
 +------------------------------+ +------------------------------+ +------------------------------+
 ```
+
+## v0.8.0 Architecture Contracts & First-Principles Abstractions
+
+- **Type-Safe Gesture & Host Preview Lifecycle (`ADR-0003`)**:
+  - `GestureLifecycle` (`Idle | Active(Gesture) | Frozen(Gesture)`) makes `gesture == None && awaiting_commit == true` unrepresentable at compile time.
+  - `PendingPreviewOwnership` (`None | FrozenGesture { token, preview } | CompoundEdit { preview }`) explicitly binds every `PendingTransaction` to its live preview or frozen gesture; `MultiViewHost::clear_transient_state` clears pending approval, preview, compound-edit, commit-summary, and incremental publication state atomically on document replacement; `MultiViewHost::advance_view` observes edge-auto-pan preview mutations and synchronizes linked panes; `MultiViewHost::close_pane` rejects pane-owned pending transactions and cancels active compound/gesture sessions before removing the pane.
+- **Staging Read-Only vs. Mutated Track Separation (`ADR-0003`)**: `StatePatch::from_staged` snapshots only `owned ∩ dirty` into `Tracks::Entries`, excluding read-only staging dependencies (such as clip warp curves inspected during media validation) from Undo records and keeping `TrackEntry.revision` strictly monotonic.
+- **Paint / Hit / Marquee SSOT & 2D Spatial Pruning (`ADR-0004`)**:
+  - `StickyRowLayout` is the single layout source of truth shared across projection, hit-testing, and marquee selection: `pinned_rows` render in a scroll-invariant sticky band (`pinned_rows_height_px`) above a contiguous scrollable band with zero vertical gaps (`0 B` steady state).
+  - Dual Ruler (`Viewport2D::secondary_ruler_mode`, `effective_ruler_height_px()`) projects synchronized `ruler_ticks` + `secondary_ruler_ticks` across pan/zoom at `0 B`.
+  - `GraphSpatialIndex` (`32×16` flat CSR screen-tile grid combined with `CurveEnvelopeTree` Y-culling) accelerates 10k-curve Graph Editor key and cubic Bézier hit-testing at `0 B` with bit-for-bit parity against `hit_test_brute_force`.
+- **v0.8.0 Authoring Primitives & Studio Frame Gate (`ADR-0005`, `ADR-0009`)**:
+  - Direct ruler-ribbon `WorkRangeEdge` / `WorkRangeBody` live drag (`0 B`) and multi-track (`Curve`/`Quat`/`Discrete`) `TimeExtend` live shift (`0 B`).
+  - `AutoKeyMode::{Off, ReplaceOnly, InsertOrReplace}` + `plan_auto_key`, `RetimePivotMode::Custom(Tick)`, and `plan_set_compound_values_masked(dirty_mask)` (mutating/keying only touched channels).
+  - `dopesheet::studio::FrameEditGate` guards native and web studio widgets against same-frame double-submit while a `PendingTransaction` awaits approval under `CommitPolicy::External`.
 
 ## Five-Pillar v0.7.0 Architecture Contracts
 
@@ -108,7 +129,7 @@
 
 ## Core Ownership & Lifecycle Invariants
 
-1. **Single Authoritative Document + Document-Owned Preview (`ADR-0003`)**: `TimelineDoc` owns committed tracks/clips/markers and one reusable `PreviewWorkspace` (`Curve`, `Quat`, `Discrete`, `Marker`, and `Clip` `LiveReflow` leases). `MultiViewHost` decouples `ClockBinding` from `PaneLinkPolicy` and separates `CommitPolicy` (`Immediate` / `External`) from `HistoryPolicy` (`Internal` / `External`), tracking monotonic `TransportRevisions` and routing persistent writes through one `PendingTransaction` gate.
+1. **Single Authoritative Document + Document-Owned Preview (`ADR-0003`)**: `TimelineDoc` owns committed tracks/clips/markers and one reusable `PreviewWorkspace` (`Curve`, `Quat`, `Discrete`, `Marker`, `TimeExtend`, and `Clip` `LiveReflow` leases). Sessions enforce `GestureLifecycle` (`Idle | Active | Frozen`); `Staging` snapshots only `owned ∩ dirty` into `Tracks::Entries` so `TrackEntry.revision` stays monotonic. `MultiViewHost` decouples `ClockBinding` from `PaneLinkPolicy`, separates `CommitPolicy` (`Immediate` / `External`) from `HistoryPolicy` (`Internal` / `External`), tracks monotonic `TransportRevisions`, and binds `PendingTransaction` previews explicitly via `PendingPreviewOwnership` with full cleanup across `clear_transient_state`, `advance_view`, and `close_pane`.
 2. **Gesture Buffer vs. Strictly Increasing Projected Eval Spans (`ADR-0002`, `ADR-0003`, `ADR-0005`)**: Coincident keys during box-scale through `0.0` preserve every `KeyId` in the gesture buffer while projecting into a strictly increasing (`t[i] < t[i+1]`) eval view shared identically across 3D eval, GraphEditor, DopeSheet, and M4 envelopes.
 3. **Concurrent Compiled Playback (`ADR-0006`, `ADR-0008`)**: Immutable publication-bound `CompiledCurvePlan`, `CompiledQuatPlan`, and `CompiledGroupPlan` share across concurrent readers with one exclusive `PlaybackScratch` per player and unified `EvalPolicy::playback()` semantics across Rust batches, Rayon shards, and C99 FFI (`DS_ABI_VERSION = 1`).
 

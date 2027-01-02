@@ -1,4 +1,4 @@
-# Dopesheet Host Integration Best Practices (`v0.7.0`)
+# Dopesheet Host Integration Best Practices (`v0.8.0`)
 
 This guide captures production patterns for embedding `dopesheet` inside a game engine, custom GPU/SDF curve editor, desktop DCC tool, browser WebAssembly studio, or native C/C++ runtime. Every pattern below maps directly to a zero-allocation, branch-safe contract enforced by the release-allocation gates.
 
@@ -36,11 +36,13 @@ host.set_history_policy(HistoryPolicy::External);
 
 ### Pattern A — Deferred Approval (`CommitPolicy::External`)
 
-1. Route events through `dispatch_input` / `execute_command` / `execute_outliner_command` / `apply_*_field_edit`. Under `CommitPolicy::External`, persistent edits (including NLE `Move`/`Trim`/`Roll`/`Slip`/`Slide`/`Ripple`, `CurveSculpt`, and `CompoundEditSession`) stage a single non-consuming `PendingTransaction` while keeping live preview frozen.
-2. Inspect `host.pending_transaction()` (`delta()`, `edit_plan()`, `origin()`, `kind()`, `label()`, `required_capabilities()`, `base_stamp()`).
-3. Run host validation:
-   - **Accept**: `let Some(published) = host.accept_pending()? else { ... };` — atomically publishes the sparse `PreparedEdit` (`< 64 KiB` even on 100k-key curves), broadcasts `ApplyReceipt` through `PublicationLog` to all panes incrementally, and returns `published.undo: Option<TimelineUndoRecord>`.
-   - **Reject**: `let cancelled = host.reject_pending()?;` — validates the matching `LeaseId`, rolls back live preview across all linked `ActivePreview` observers, clears overlays/capture, and leaves the committed document and Redo branch untouched.
+1. Route events through `dispatch_input` / `execute_command` / `execute_outliner_command` / `apply_*_field_edit`. Under `CommitPolicy::External`, persistent edits (including NLE `Move`/`Trim`/`Roll`/`Slip`/`Slide`/`Ripple`, `CurveSculpt`, `TimeExtend`, and `CompoundEditSession`) stage a single non-consuming `PendingTransaction` bound via `PendingPreviewOwnership` while `GestureLifecycle::Frozen` keeps live preview intact.
+2. Guard multi-widget UI frames with `dopesheet::studio::FrameEditGate` (`FrameEditGate::from_host(&host)` + `gate.try_submit_with(&mut host, ...)`): once a widget stages a `PendingTransaction`, the gate latches closed for all remaining widgets in that frame while staying open for multiple edits under `CommitPolicy::Immediate`.
+3. Inspect `host.pending_transaction()` (`delta()`, `edit_plan()`, `origin()`, `kind()`, `label()`, `required_capabilities()`, `base_stamp()`).
+4. Run host validation:
+   - **Accept**: `let Some(published) = host.accept_pending()? else { ... };` — atomically publishes the sparse `PreparedEdit` (`< 64 KiB` even on 100k-key curves; `Staging` snapshots only `owned ∩ dirty` tracks into `Tracks::Entries`, keeping `TrackEntry.revision` monotonic), broadcasts `ApplyReceipt` through `PublicationLog` to all panes incrementally, and returns `published.undo: Option<TimelineUndoRecord>`.
+   - **Reject**: `let cancelled = host.reject_pending()?;` — validates the matching `LeaseId` / `PendingPreviewOwnership`, rolls back live preview across all linked `ActivePreview` observers, clears overlays/capture, and leaves the committed document and Redo branch untouched.
+   - **Pane & document lifecycle cleanup**: `host.close_pane(id)` automatically rejects any pane-owned `PendingTransaction` and cancels pane-owned compound/gesture sessions; `host.reload_doc(doc)` calls `clear_transient_state()` atomically; `host.advance_view(id, dt)` observes edge-auto-pan preview mutations and synchronizes linked panes.
 
 ### Pattern B — Synchronous Gate (`dispatch_input_with_gate`)
 
@@ -170,6 +172,8 @@ if let Some(snapshot) = InspectorModel::inspect_compound(host.doc(), selection, 
 }
 ```
 
+- **One-shot masked updates & Auto-Key**: For non-drag numeric edits (e.g., typing into a single X/Y/Z or R/G/B/A field), call `plan_set_compound_values_masked(doc, group_id, tick, &values, dirty_mask)` so untouched channels are neither modified nor spuriously keyed. For engine-driven property listeners (3D Gizmo / Inspector changes), route batches through `plan_auto_key(doc, AutoKeyMode::{Off, ReplaceOnly, InsertOrReplace}, tick, &changes)`. Retime Cage scaling supports `RetimePivotMode::Custom(Tick)` alongside edge/center/playhead pivots, and `begin_time_extend` / `update_time_extend` shift `Curve`, `Quat`, and `Discrete` keys live at `0 B` relative to a stationary pivot.
+
 ---
 
 ## 5. Headless `dopesheet::studio` Controllers (`no_std + alloc`)
@@ -185,6 +189,7 @@ All Studio interaction state machines live in `dopesheet::studio` so `dopesheet-
 | **`FilterChipState`** | Round-trips structured Outliner filter chips (`name_query`, `animated_only`, `selected_only`, `has_modifiers_only`, `locked_filter`, `kind_mask`) with `TrackFilter` | `from_filter`, `to_filter`, `toggle_kind`, `cycle_locked_filter` |
 | **`StudioFocusRing`** | Cyclic `Tab` / `Shift+Tab` panel focus traversal (`Toolbar -> [Breadcrumb] -> Outliner -> TimelineCanvas -> Inspector`), skipping `Breadcrumb` when unnested | `StudioFocusRing::new`, `set_has_breadcrumb`, `next`, `prev` |
 | **`ContextMenuModel`** | Right-click target locking (`DocumentStamp`-bound) + declarative `MenuEntry` tree + unified execution across session toggles, clipboard copy, `BeginRename`, `DrillIntoClip`, and document `EditDelta`s | `lock_target`, `build_menu_entries`, `execute_action` |
+| **`FrameEditGate`** | Per-frame submission latch preventing same-frame double-apply while a `PendingTransaction` awaits approval under `CommitPolicy::External` | `from_host`, `from_workspace`, `can_submit`, `try_submit_with`, `sync_host` |
 
 ```rust
 use dopesheet::studio::{
@@ -247,15 +252,21 @@ Call `let update = editor.update_snapshot_detailed()?;` once per frame and key G
 
 | Pass | Cache Key (`LayerRevisions`) | What to Upload / Draw | Typical Frequency |
 |---|---|---|---|
-| **Pass 1 — Static Base** | `(snapshot_id, static_content, storage)` | `ruler_ticks`, `visible_rows`, `dopesheet_keys`, `summary_keys`, `density_spans`, `color_ramp_strips`/`color_ramp_stops`, `discrete_spans` (+ `text_pool`), `curve_segments`, `curve_flags`, `polyline_points`, `m4_strips`/`m4_points`/`m4_spans`, `graph_keys`, `quat_discontinuities`, `clips`, `clip_warp_points`, `crossfades`, `markers`, `ruler_markers` | Only on doc edit, zoom/pan/scroll, or filter/collapse change |
-| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`, incl. `MarkerEdge`), O(1) `hovered_indices`, `razor_guide`, `selected_*` index lists, `summary_selections`, `dense_graph_keys`, `tangent_handles` (`TangentHandleFlags` incl. weighted bit) | Hover, Razor hover & selection (**0 B**, never touches Pass 1!) |
-| **Pass 3 — Transient Overlays** | `(snapshot_id, overlay)` | `loop_range_x_px`, `work_range_x_px`, `context_range_x_px`, `clip_media_bounds_px`, `ghost_curve_segments` / `ghost_polyline_points`, `snap_guides_px`, `selection_rect`, `retime_cage_px`, `ripple_ghosts_px` | Marquee drags, Ghost curve toggles, Slip rails, subsequence curtains (**0 B**, never touches Pass 1!) |
+| **Pass 1 — Static Base** | `(snapshot_id, static_content, storage)` | `ruler_ticks`, `secondary_ruler_ticks` (when `secondary_ruler_mode` is `Some`), `visible_rows` (`row_pinned`, `pinned_rows_height_px` via `StickyRowLayout` SSOT), `dopesheet_keys`, `summary_keys`, `density_spans`, `color_ramp_strips`/`color_ramp_stops`, `discrete_spans` (+ `text_pool`), `curve_segments`, `curve_flags`, `polyline_points`, `m4_strips`/`m4_points`/`m4_spans`, `graph_keys`, `quat_discontinuities`, `clips`, `clip_warp_points`, `crossfades`, `markers`, `ruler_markers` | Only on doc edit, zoom/pan/scroll, or filter/collapse change |
+| **Pass 2 — Dynamic Interaction** | `(snapshot_id, interaction, control_storage)` | `snapshot.interaction`: `hovered` (`HoverTarget`, incl. `MarkerEdge`, `WorkRangeEdge`/`WorkRangeBody`), O(1) `hovered_indices`, `razor_guide`, `selected_*` index lists, `summary_selections`, `dense_graph_keys`, `tangent_handles` (`TangentHandleFlags` incl. weighted bit) | Hover (`GraphSpatialIndex` 32×16 CSR + Y-cull), Razor hover & selection (**0 B**, never touches Pass 1!) |
+| **Pass 3 — Transient Overlays** | `(snapshot_id, overlay)` | `loop_range_x_px`, `work_range_x_px` (live `WorkRangeEdge`/`WorkRangeBody` drag), `context_range_x_px`, `clip_media_bounds_px`, `ghost_curve_segments` / `ghost_polyline_points`, `snap_guides_px`, `selection_rect`, `retime_cage_px`, `ripple_ghosts_px` | Marquee drags, WorkRange drags, Ghost curve toggles, Slip rails, subsequence curtains (**0 B**, never touches Pass 1!) |
 | **Pass 4 — Playhead** | `(snapshot_id, playhead)` | `playhead_x_px` | 60–240 Hz playback & scrub (**O(1)**, **0 B**) |
 
 Fine-grained GPU sub-buffer patching via `update.damage`:
 - `ProjectionDamage::Styles` only (e.g., `CurveIsolationMode::Off <-> DimUnpinned`): upload `curve_flags` only — zero curve re-tessellation, zero `storage` rebase!
 - `TrackChangeMask::KEY_METADATA` only (`EditOp::SetKeyTypes`): `CurveEnvelopeTree` stays valid and curve segments stay untouched — patch key glyphs in place at `0 B`.
 - `ProjectionDamage::Track(track_id)` (same-length edit): look up `snapshot.curve_ranges_for_track(track_id)` or `snapshot.row_ranges(row_idx)` in O(1) and `queue.write_buffer` only that sub-slice.
+
+### Sticky Rows, Dual Ruler & 10k-Curve Spatial Hit-Testing
+
+- **Sticky top-row pinning (`StickyRowLayout` SSOT)**: Pin tracks with `session.toggle_pin_row(track_id)`. `snapshot.pinned_rows_height_px` reserves the scroll-invariant sticky band at the top of the `DopeSheet`/Outliner pane; render rows with `row.row_pinned == true` above the clip line `pane_top + snapshot.pinned_rows_height_px` and clip unpinned scrolled rows strictly below it so Paint, Hit-Test, and Marquee stay aligned at `0 B`.
+- **Dual Ruler**: Configure `viewport.secondary_ruler_mode = Some(RulerMode::Seconds)` (or `host.set_secondary_ruler_mode(...)`) and reserve `viewport.effective_ruler_height_px()` at the top of the canvas; `snapshot.secondary_ruler_ticks` populates alongside `snapshot.ruler_ticks` at `0 B`.
+- **10k-Curve Graph Editor Hover**: `TimelineSession::hit_test` / `hit_test_point` automatically maintains a reusable `32×16` flat CSR `GraphSpatialIndex` paired with `CurveEnvelopeTree` Y-culling, executing steady-state hover sweeps over 10,000 curves at `0 B` with bit-for-bit parity against `hit_test_brute_force`.
 
 ### GPU SDF Cubic Bézier Caps (`SegmentEndpoints`) & Direct Column Envelopes (`DenseCurveOutput::Envelope`)
 
@@ -272,9 +283,11 @@ Fine-grained GPU sub-buffer patching via `update.damage`:
 
 ---
 
-## 8. WASM Schema 5 (`0..=87`) & C99 FFI Integration
+## 8. WASM Typed-Array Bridge & C99 FFI Integration
 
-### Browser WASM (`dopesheet-wasm` Schema 5, 88 Buffers)
+### Browser WASM (`dopesheet-wasm`)
+
+> Note: The buffer indices below reflect the current Schema 5 bridge (`schema_version() === 5`, `buffer_count() === 88`, `0..=87`); verify `studio.schema_version()` and `studio.buffer_count()` at runtime against your JS registry when upgrading across schema revisions.
 
 1. Verify `studio.schema_version() === 5` and `studio.buffer_count() === 88` at boot against your JS typed-array registry (`0..=87`).
 2. Call `studio.update_snapshot()` and read `studio.dirty_ranges_len()` + `studio.copy_dirty_ranges_into(patchBuf)`.
@@ -302,6 +315,8 @@ Fine-grained GPU sub-buffer patching via `update.damage`:
 | Use `DenseCurveOutput::Envelope` for GPU dense curves | Re-bucket `m4_points` with `x.floor()` in the renderer |
 | Use `Compiled*Plan` + per-thread `PlaybackScratch` | Call one-shot `evaluate_layers_batch` or `evaluate_subsequence_*` in a 240 Hz loop |
 | Reuse caller `Vec<MotionPathSample>` with `sample_motion_path_2d` | Allocate fresh path vectors every frame |
-| Use `CompoundEditSession` for RGBA / XYZ pickers | Push one Undo step per slider drag tick |
+| Use `CompoundEditSession` for RGBA / XYZ drags and `plan_set_compound_values_masked` for single-field edits | Push one Undo step per slider drag tick or spuriously key untouched channels |
+| Guard multi-widget frames with `studio::FrameEditGate` under `CommitPolicy::External` | Allow two widgets in one frame to collide on `PendingTransaction` |
+| Render `visible_rows` clipped by `snapshot.pinned_rows_height_px` (`StickyRowLayout` SSOT) and reserve `viewport.effective_ruler_height_px()` | Recompute row Y offsets or ruler heights separately in frontend code |
 | Use `replay_undo` / `try_replay_undo` for external Undo/Redo | Mutate `doc_mut()` + `reconcile_external_doc_edit()` for Undo |
 | Compare `playhead_seek_revision()` to reset RAF/audio clocks | Compare `playhead` timestamps to guess whether a seek occurred |
