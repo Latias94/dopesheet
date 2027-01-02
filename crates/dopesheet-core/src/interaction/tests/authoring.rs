@@ -327,15 +327,16 @@ fn check_hermite_roundtrip(incoming: f64, outgoing: f64) {
 fn zero_and_vector_clamped_tangent_drags_skip_publication() {
     use crate::view::{ViewMode, YAxisMode};
     let mut doc = setup(911);
+    let third = 40.0 / 3.0;
     let middle = CurveKey::new(
         Tick(100),
         2.0,
         KeyTangent {
-            in_dt: -10.0,
-            in_dv: -0.5,
-            out_dt: 10.0,
-            out_dv: 0.5,
-            tangent_mode: TangentMode::Vector,
+            in_dt: -third,
+            in_dv: 0.0,
+            out_dt: third,
+            out_dv: 0.0,
+            tangent_mode: TangentMode::Free,
             interpolation: Interpolation::CubicBezier,
             flags: crate::curve::TangentFlags::empty(),
         },
@@ -348,9 +349,11 @@ fn zero_and_vector_clamped_tangent_drags_skip_publication() {
     view.selection.keys.push((t, id));
     let mut history = HistoryStack::default();
     let stamp = doc.stamp();
-    for y in [122.5, 110.0] {
-        begin(&mut view, &mut doc, (110.0, 122.5));
-        view.handle_input(&mut doc, motion((110.0, y))).unwrap();
+    let handle_x = (100.0 + third) as f32;
+    let handle_y = 148.0_f32;
+    for x in [handle_x, handle_x + 12.0] {
+        begin(&mut view, &mut doc, (handle_x, handle_y));
+        view.handle_input(&mut doc, motion((x, handle_y))).unwrap();
         assert!(
             view.commit_and_apply_uncontrolled(&mut doc, &mut history)
                 .unwrap()

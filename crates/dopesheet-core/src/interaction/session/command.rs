@@ -412,14 +412,18 @@ impl TimelineSession {
                     else {
                         return Ok(());
                     };
-                    let mut tracks = self.ripple_tracks.clone();
-                    for (t, entry) in self.geometry(doc).rows() {
-                        if matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
-                            && editable(doc, t)
-                        {
-                            tracks.push(t);
-                        }
-                    }
+                    let mut tracks = if self.ripple_tracks.is_empty() {
+                        self.geometry(doc)
+                            .rows()
+                            .filter_map(|(t, entry)| {
+                                (matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                                    && editable(doc, t))
+                                .then_some(t)
+                            })
+                            .collect()
+                    } else {
+                        self.ripple_tracks.clone()
+                    };
                     tracks.sort_unstable();
                     tracks.dedup();
                     if !tracks.is_empty()
@@ -453,14 +457,18 @@ impl TimelineSession {
                     }
                     let at = self.playback.playhead().floor_tick();
                     let duration = Tick(doc.timebase().ticks_per_second.max(1));
-                    let mut tracks = self.ripple_tracks.clone();
-                    for (t, entry) in self.geometry(doc).rows() {
-                        if matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
-                            && editable(doc, t)
-                        {
-                            tracks.push(t);
-                        }
-                    }
+                    let mut tracks = if self.ripple_tracks.is_empty() {
+                        self.geometry(doc)
+                            .rows()
+                            .filter_map(|(t, entry)| {
+                                (matches!(entry.kind(), TrackKind::Clip(_) | TrackKind::Marker(_))
+                                    && editable(doc, t))
+                                .then_some(t)
+                            })
+                            .collect()
+                    } else {
+                        self.ripple_tracks.clone()
+                    };
                     tracks.sort_unstable();
                     tracks.dedup();
                     if !tracks.is_empty()
@@ -486,7 +494,7 @@ impl TimelineSession {
                     }
                 }
             }
-            TimelineCommand::PopSubSequence => {}
+            TimelineCommand::PopSubSequence => return Ok(()),
             _ if !self.capabilities.contains(Caps::TRANSPORT) => return Ok(()),
             TimelineCommand::JumpPrevKeyOfType(kt) | TimelineCommand::JumpNextKeyOfType(kt) => {
                 let forward = matches!(cmd, TimelineCommand::JumpNextKeyOfType(_));
@@ -630,21 +638,10 @@ impl TimelineSession {
         let geometry = self.geometry(doc);
         let mut best: Option<(u128, TickReal)> = None;
         for (track_id, entry) in geometry.rows() {
-            let keys = geometry.keys(track_id, entry);
-            let matching_tick = if forward {
-                keys.within(now.floor_tick(), Tick::MAX)
-                    .find(|k| {
-                        TickReal::from_tick(k.tick) > now && doc.key_type(track_id, k.id) == kind
-                    })
-                    .map(|k| TickReal::from_tick(k.tick))
-            } else {
-                keys.within(Tick::MIN, now.ceil_tick().unwrap_or(Tick::MAX))
-                    .filter(|k| {
-                        TickReal::from_tick(k.tick) < now && doc.key_type(track_id, k.id) == kind
-                    })
-                    .last()
-                    .map(|k| TickReal::from_tick(k.tick))
-            };
+            let matching_tick = geometry
+                .keys(track_id, entry)
+                .adjacent_matching(now, forward, |id| doc.key_type(track_id, id) == kind)
+                .map(TickReal::from_tick);
             if let Some(time) = matching_tick {
                 let dist = time.diff_signed_u128(now).1;
                 if best.is_none_or(|(best_dist, _)| dist < best_dist) {

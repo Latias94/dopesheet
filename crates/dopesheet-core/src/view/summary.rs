@@ -1662,8 +1662,7 @@ fn project_discrete_spans(
     let window = input.window;
     let visible = window.key_indices(times);
 
-    let mut emit_span = |idx: usize, end_tick: Option<Tick>| {
-        let start_tick = times[idx];
+    let mut emit_span = |idx: usize, start_tick: Tick, end_tick: Option<Tick>| {
         let vis_start = TickReal::from_tick(start_tick).max(window.min);
         let vis_end = end_tick.map_or(window.max, |t| TickReal::from_tick(t).min(window.max));
         if vis_start >= vis_end {
@@ -1698,11 +1697,15 @@ fn project_discrete_spans(
             visible.start
         };
         for idx in start_idx..visible.end {
-            emit_span(idx, times.get(idx + 1).copied());
+            emit_span(idx, times[idx], times.get(idx + 1).copied());
         }
     } else {
         if visible.start > 0 {
-            emit_span(visible.start - 1, Some(times[visible.start]));
+            emit_span(
+                visible.start - 1,
+                times[visible.start - 1],
+                Some(times[visible.start]),
+            );
         }
         snapshot.scratch_buckets.clear();
         collect_time_buckets(
@@ -1720,7 +1723,7 @@ fn project_discrete_spans(
                 .get(bi + 1)
                 .map(|nb| nb.first)
                 .or_else(|| times.get(visible.end).copied());
-            emit_span(idx, end_tick);
+            emit_span(idx, b.first, end_tick);
         }
     }
     Ok(())
@@ -1822,10 +1825,30 @@ fn project_clip_warp_points(
         ResolvedCurveTrack::Committed(c) => c.dense_to_key()[i],
         ResolvedCurveTrack::Preview(p) => p.projected().dense_to_key()[i],
     };
-    let count = end_in_clip - first_in_clip;
-    let stride = (count / MAX_CLIP_WARP_POINTS).max(1);
-    let mut i = first_in_clip;
-    while i < end_in_clip {
+    let clip_times = &times[first_in_clip..end_in_clip];
+    let vis_first = first_in_clip
+        + clip_times.partition_point(|&t| {
+            let tl = i128::from(clip.start.0) + (i128::from(t.0) - phase);
+            match i64::try_from(tl) {
+                Ok(v) => TickReal::from_tick(Tick(v)) < vis_min,
+                Err(_) => tl < 0,
+            }
+        });
+    let vis_end = first_in_clip
+        + clip_times.partition_point(|&t| {
+            let tl = i128::from(clip.start.0) + (i128::from(t.0) - phase);
+            match i64::try_from(tl) {
+                Ok(v) => TickReal::from_tick(Tick(v)) <= vis_max,
+                Err(_) => tl < 0,
+            }
+        });
+    if vis_first >= vis_end {
+        return Ok(());
+    }
+    let visible_count = vis_end - vis_first;
+    let stride = visible_count.div_ceil(MAX_CLIP_WARP_POINTS).max(1);
+    let mut i = vis_first;
+    while i < vis_end {
         let u_ticks = i128::from(times[i].0) - phase;
         let tl_i128 = i128::from(clip.start.0) + u_ticks;
         if let Ok(tl_tick) = i64::try_from(tl_i128) {

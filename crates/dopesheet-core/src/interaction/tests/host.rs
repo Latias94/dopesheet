@@ -693,12 +693,15 @@ fn cage_move_excludes_soft_neighbors_outside_the_box() {
 #[test]
 fn clamped_tangent_proposal_neither_publishes_nor_reports_a_preview_update() {
     let mut doc = setup(115);
+    let third = 40.0 / 3.0;
     let tangent = KeyTangent {
-        out_dt: 10.,
-        out_dv: 0.5,
-        tangent_mode: TangentMode::Vector,
+        in_dt: -third,
+        in_dv: 0.0,
+        out_dt: third,
+        out_dv: 0.0,
+        tangent_mode: TangentMode::Free,
         interpolation: Interpolation::CubicBezier,
-        ..KeyTangent::default()
+        flags: crate::curve::TangentFlags::empty(),
     };
     let (track, [_, b, _]) = add_curve(
         &mut doc,
@@ -714,11 +717,17 @@ fn clamped_tangent_proposal_neither_publishes_nor_reports_a_preview_update() {
         y_mode: YAxisMode::Normalized,
     };
     view.selection.keys.push((track, b));
-    begin(&mut view, &mut doc, (110., 122.5));
+    let handle_x = (100.0 + third) as f32;
+    let handle_y = 148.0_f32;
+    begin(&mut view, &mut doc, (handle_x, handle_y));
     let head = doc.history_head();
-    let update = view.handle_input(&mut doc, motion((110., 96.))).unwrap();
+    let update = view
+        .handle_input(&mut doc, motion((handle_x + 12.0, handle_y)))
+        .unwrap();
     assert!(!update.changes.preview_changed);
-    let mut out = view.handle_input(&mut doc, up((110., 96.))).unwrap();
+    let mut out = view
+        .handle_input(&mut doc, up((handle_x + 12.0, handle_y)))
+        .unwrap();
     assert!(out.commit_proposal().is_some());
     let mut history = HistoryStack::default();
     assert!(

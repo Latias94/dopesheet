@@ -769,30 +769,64 @@ fn project_curve(
             }
         } else {
             let t0 = TickReal::from_tick(times[0]);
-            let y = axis.value_to_y(samples.held_value_at(window.min, curve.default_value()));
-            if show_pre && show_post {
-                bezier_clip::emit_line(
-                    [[0., y], [window.width_px, y]],
-                    graph.rect(),
-                    style.exterior(false, false),
-                    &mut out.curve_segments,
-                );
-            } else if show_pre && window.min < t0 {
-                let end = window.max.min(t0);
-                bezier_clip::emit_line(
-                    [[0., y], [window.x(end), y]],
-                    graph.rect(),
-                    style.exterior(false, end == t0),
-                    &mut out.curve_segments,
-                );
-            } else if show_post && window.max > t0 {
-                let start = window.min.max(t0);
-                bezier_clip::emit_line(
-                    [[window.x(start), y], [window.width_px, y]],
-                    graph.rect(),
-                    style.exterior(start == t0, false),
-                    &mut out.curve_segments,
-                );
+            let incoming = samples.right_in_value(0).unwrap_or(samples.values()[0]);
+            let outgoing = samples.values()[0];
+            if incoming.to_bits() == outgoing.to_bits() {
+                let y = axis.value_to_y(outgoing);
+                if show_pre && show_post {
+                    bezier_clip::emit_line(
+                        [[0., y], [window.width_px, y]],
+                        graph.rect(),
+                        style.exterior(false, false),
+                        &mut out.curve_segments,
+                    );
+                } else if show_pre && window.min < t0 {
+                    let end = window.max.min(t0);
+                    bezier_clip::emit_line(
+                        [[0., y], [window.x(end), y]],
+                        graph.rect(),
+                        style.exterior(false, end == t0),
+                        &mut out.curve_segments,
+                    );
+                } else if show_post && window.max > t0 {
+                    let start = window.min.max(t0);
+                    bezier_clip::emit_line(
+                        [[window.x(start), y], [window.width_px, y]],
+                        graph.rect(),
+                        style.exterior(start == t0, false),
+                        &mut out.curve_segments,
+                    );
+                }
+            } else {
+                let y_in = axis.value_to_y(incoming);
+                let y_out = axis.value_to_y(outgoing);
+                if show_pre && window.min < t0 {
+                    let end = window.max.min(t0);
+                    bezier_clip::emit_line(
+                        [[0., y_in], [window.x(end), y_in]],
+                        graph.rect(),
+                        style.exterior(false, end == t0),
+                        &mut out.curve_segments,
+                    );
+                }
+                if show_pre && window.contains(t0) {
+                    let x0 = window.x(t0);
+                    bezier_clip::emit_line(
+                        [[x0, y_in], [x0, y_out]],
+                        graph.rect(),
+                        style.exterior(true, true).jump(End::AUTHORED_KNOT),
+                        &mut out.curve_segments,
+                    );
+                }
+                if show_post && window.max > t0 {
+                    let start = window.min.max(t0);
+                    bezier_clip::emit_line(
+                        [[window.x(start), y_out], [window.width_px, y_out]],
+                        graph.rect(),
+                        style.exterior(start == t0, false),
+                        &mut out.curve_segments,
+                    );
+                }
             }
         }
         return Ok((dense, key_lod_alpha));
@@ -2133,6 +2167,7 @@ fn quat_angular_speed_at(
     time: TickReal,
     ticks_per_sec: f64,
     degrees: bool,
+    segment_idx: Option<usize>,
     cursor: &mut EvalCursor,
 ) -> Result<f64> {
     let times = track.times();
@@ -2144,7 +2179,9 @@ fn quat_angular_speed_at(
     if time < first || time > last {
         return Ok(0.0);
     }
-    let idx = if time == last {
+    let idx = if let Some(explicit) = segment_idx {
+        explicit.min(times.len() - 2)
+    } else if time == last {
         times.len() - 2
     } else {
         times
@@ -2169,7 +2206,9 @@ fn quat_angular_speed_at(
             quat_hermite_angular_speed_rad_s(track, idx, u, dt_ticks, ticks_per_sec)
         }
         QuatInterp::Squad => {
-            let eps_ticks = (dt_ticks * 1e-4).clamp(1.0, dt_ticks * 0.25);
+            let hi = (dt_ticks * 0.25).max(1e-6);
+            let lo = 1.0_f64.min(hi);
+            let eps_ticks = (dt_ticks * 1e-4).clamp(lo, hi);
             let eps = TickReal::try_from_f64(eps_ticks).unwrap_or(TickReal::from_tick(Tick(1)));
             let r0 = TickReal::from_tick(t0);
             let r1 = TickReal::from_tick(t1);
@@ -2225,6 +2264,7 @@ fn quat_velocity_normalization_range(
             t,
             ticks_per_sec,
             degrees,
+            None,
             &mut cursor,
         )?;
         lo = lo.min(v);
@@ -2476,6 +2516,7 @@ fn project_quat_angular_velocity(
                 tick.into(),
                 ticks_per_sec,
                 degrees,
+                None,
                 &mut cursor,
             )?;
             let p = graph.point(tick.into(), value);
@@ -2552,6 +2593,7 @@ fn project_quat_angular_velocity(
                         t,
                         ticks_per_sec,
                         degrees,
+                        None,
                         &mut cursor,
                     )
                 },
@@ -2613,6 +2655,7 @@ fn project_quat_angular_velocity(
                                 t,
                                 ticks_per_sec,
                                 degrees,
+                                Some(idx),
                                 &mut cursor,
                             )
                         },
@@ -2857,30 +2900,64 @@ pub(super) fn project_ghost_curve(
             }
         } else {
             let t0 = TickReal::from_tick(ghost.times[0]);
-            let y = axis.value_to_y(sample_ghost_base(ghost, window.min));
-            if show_pre && show_post {
-                bezier_clip::emit_line(
-                    [[0., y], [window.width_px, y]],
-                    rect,
-                    style.exterior(false, false),
-                    out_segments,
-                );
-            } else if show_pre && window.min < t0 {
-                let end = window.max.min(t0);
-                bezier_clip::emit_line(
-                    [[0., y], [window.x(end), y]],
-                    rect,
-                    style.exterior(false, end == t0),
-                    out_segments,
-                );
-            } else if show_post && window.max > t0 {
-                let start = window.min.max(t0);
-                bezier_clip::emit_line(
-                    [[window.x(start), y], [window.width_px, y]],
-                    rect,
-                    style.exterior(start == t0, false),
-                    out_segments,
-                );
+            let incoming = ghost_incoming(ghost, 0);
+            let outgoing = ghost.values[0];
+            if incoming.to_bits() == outgoing.to_bits() {
+                let y = axis.value_to_y(outgoing);
+                if show_pre && show_post {
+                    bezier_clip::emit_line(
+                        [[0., y], [window.width_px, y]],
+                        rect,
+                        style.exterior(false, false),
+                        out_segments,
+                    );
+                } else if show_pre && window.min < t0 {
+                    let end = window.max.min(t0);
+                    bezier_clip::emit_line(
+                        [[0., y], [window.x(end), y]],
+                        rect,
+                        style.exterior(false, end == t0),
+                        out_segments,
+                    );
+                } else if show_post && window.max > t0 {
+                    let start = window.min.max(t0);
+                    bezier_clip::emit_line(
+                        [[window.x(start), y], [window.width_px, y]],
+                        rect,
+                        style.exterior(start == t0, false),
+                        out_segments,
+                    );
+                }
+            } else {
+                let y_in = axis.value_to_y(incoming);
+                let y_out = axis.value_to_y(outgoing);
+                if show_pre && window.min < t0 {
+                    let end = window.max.min(t0);
+                    bezier_clip::emit_line(
+                        [[0., y_in], [window.x(end), y_in]],
+                        rect,
+                        style.exterior(false, end == t0),
+                        out_segments,
+                    );
+                }
+                if show_pre && window.contains(t0) {
+                    let x0 = window.x(t0);
+                    bezier_clip::emit_line(
+                        [[x0, y_in], [x0, y_out]],
+                        rect,
+                        style.exterior(true, true).jump(End::AUTHORED_KNOT),
+                        out_segments,
+                    );
+                }
+                if show_post && window.max > t0 {
+                    let start = window.min.max(t0);
+                    bezier_clip::emit_line(
+                        [[window.x(start), y_out], [window.width_px, y_out]],
+                        rect,
+                        style.exterior(start == t0, false),
+                        out_segments,
+                    );
+                }
             }
         }
         return;

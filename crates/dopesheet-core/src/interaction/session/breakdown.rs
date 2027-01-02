@@ -110,7 +110,9 @@ impl TimelineSession {
         keys: &[(TrackId, super::KeyId)],
         mode: crate::CurveSculptMode,
     ) -> Result<LeaseId> {
-        self.require_editable()?;
+        if !self.capabilities.contains(super::Caps::KEY_EDIT) {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
         self.sync_document(doc)?;
         if self.gesture.is_some() {
             return Err(CoreError::EditRejected(
@@ -120,21 +122,50 @@ impl TimelineSession {
         let mut sorted_keys = keys.to_vec();
         sorted_keys.sort_unstable();
         sorted_keys.dedup();
+        let mut curves: alloc::vec::Vec<(TrackId, alloc::vec::Vec<super::KeyId>)> =
+            alloc::vec::Vec::new();
         let mut tracks = alloc::vec::Vec::new();
-        for &(track, key) in &sorted_keys {
+        let mut max_per_track = 0usize;
+        let mut total_keys = 0usize;
+        for group in sorted_keys.chunk_by(|a, b| a.0 == b.0) {
+            let track = group[0].0;
             doc.ensure_track_editable(track)?;
             let curve = doc.curve_track(track)?;
-            if curve.dense_index(key).is_none() {
-                return Err(CoreError::InvalidHandle("key"));
+            let mut dense_pairs = alloc::vec::Vec::with_capacity(group.len());
+            for &(_, key) in group {
+                let dense = curve
+                    .dense_index(key)
+                    .ok_or(CoreError::InvalidHandle("key"))?;
+                dense_pairs.push((dense, key));
             }
-            if tracks.last() != Some(&track) {
-                tracks.push(track);
-            }
+            dense_pairs.sort_unstable_by_key(|&(dense, _)| dense);
+            let track_ids: alloc::vec::Vec<super::KeyId> =
+                dense_pairs.into_iter().map(|(_, id)| id).collect();
+            max_per_track = max_per_track.max(track_ids.len());
+            total_keys += track_ids.len();
+            tracks.push(track);
+            curves.push((track, track_ids));
         }
-        if tracks.is_empty() {
+        if curves.is_empty() {
             return Err(CoreError::EditRejected("no curve keys to sculpt"));
         }
-        let lease = doc.begin_lease(self.id, &tracks, self.key_collision_policy)?;
+        let lease = doc.begin_multi_key_lease(
+            self.id,
+            &curves,
+            &[],
+            &[],
+            self.key_collision_policy,
+            crate::model::preview::LocalEditIntent {
+                collision_policy: self.key_collision_policy,
+                recalculate_tangents: true,
+            },
+        )?;
+        let mut ordered_keys = alloc::vec::Vec::with_capacity(total_keys);
+        for (track, ids) in &curves {
+            for &id in ids {
+                ordered_keys.push((*track, id));
+            }
+        }
         let initial_factor = match mode {
             crate::CurveSculptMode::BreakdownSelection => 0.5,
             crate::CurveSculptMode::BlendToNeighbor | crate::CurveSculptMode::BlendToDefault => 0.0,
@@ -146,8 +177,12 @@ impl TimelineSession {
             lease,
             mode,
             factor: initial_factor,
-            keys: sorted_keys,
+            last_applied_factor: None,
+            keys: ordered_keys,
             tracks,
+            updates: alloc::vec::Vec::with_capacity(total_keys),
+            track_updates: alloc::vec::Vec::with_capacity(max_per_track),
+            track_key_ids: alloc::vec::Vec::with_capacity(max_per_track),
             changed: false,
         });
         Ok(lease)
@@ -156,6 +191,9 @@ impl TimelineSession {
     /// Updates the live curve sculpt lease from its Begin values at `factor`.
     pub fn update_curve_sculpt(&mut self, doc: &mut TimelineDoc, factor: f64) -> Result<bool> {
         self.check_document(doc)?;
+        if !self.capabilities.contains(super::Caps::KEY_EDIT) {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
         if !factor.is_finite() {
             return Err(CoreError::NonFiniteOrOutOfDomain("curve sculpt factor"));
         }
@@ -163,8 +201,12 @@ impl TimelineSession {
             lease,
             mode,
             factor: stored_factor,
+            last_applied_factor,
             keys,
             tracks,
+            updates,
+            track_updates,
+            track_key_ids,
             changed,
         }) = &mut self.gesture
         else {
@@ -172,52 +214,89 @@ impl TimelineSession {
         };
         let lease_id = *lease;
         let sculpt_mode = *mode;
-        let mut per_track_updates = alloc::collections::BTreeMap::<
-            TrackId,
-            alloc::vec::Vec<(super::KeyId, crate::model::CurveKey)>,
-        >::new();
-        let mut track_key_ids = alloc::vec::Vec::new();
-        let mut any_diff = false;
-        for &track in tracks.iter() {
-            let curve = doc.curve_track(track)?;
-            track_key_ids.clear();
-            track_key_ids.extend(
-                keys.iter()
-                    .filter_map(|&(t, id)| (t == track).then_some(id)),
-            );
-            let mut sculpted = alloc::vec::Vec::with_capacity(track_key_ids.len());
-            super::super::ops::sculpt_curve_keys_into(
-                curve,
-                &track_key_ids,
-                sculpt_mode,
-                factor,
-                &mut sculpted,
-            )?;
-            if sculpted
-                .iter()
-                .any(|&(id, next)| curve.key(id).is_some_and(|orig| orig != next))
-            {
-                any_diff = true;
-            }
-            per_track_updates.insert(track, sculpted);
-        }
-        let res = doc.update_lease_curves(lease_id, |track, key, _| {
-            if let Some(updates) = per_track_updates.get(&track)
-                && let Ok(pos) = updates.binary_search_by_key(&key.id, |&(id, _)| id)
-            {
-                return Ok(updates[pos].1);
+        let any_diff = compute_curve_sculpt_updates(
+            doc,
+            tracks,
+            keys,
+            sculpt_mode,
+            factor,
+            updates,
+            track_updates,
+            track_key_ids,
+        )?;
+        let res = doc.update_local_lease(lease_id, |track, key| {
+            if let Ok(pos) = updates.binary_search_by_key(&(track, key.id), |&(t, id, _)| (t, id)) {
+                return Ok(updates[pos].2);
             }
             Ok(key.begin)
         });
-        match res {
-            Ok(()) => {
-                *stored_factor = factor;
-                *changed = any_diff;
-                self.refresh_cage(doc);
-                Ok(any_diff)
-            }
-            Err(error) => self.breakdown_error(doc, error),
+        if let Err(error) = res {
+            return self.breakdown_error(doc, error);
         }
+        let mut warp_ok = true;
+        for &track in tracks.iter() {
+            if !super::super::curve_gesture::validate_preview_warp_track(doc, lease_id, track)? {
+                warp_ok = false;
+                break;
+            }
+        }
+        if !warp_ok {
+            if let Some(prev_factor) = *last_applied_factor {
+                let _ = compute_curve_sculpt_updates(
+                    doc,
+                    tracks,
+                    keys,
+                    sculpt_mode,
+                    prev_factor,
+                    updates,
+                    track_updates,
+                    track_key_ids,
+                );
+                let _ = doc.update_local_lease(lease_id, |track, key| {
+                    if let Ok(pos) =
+                        updates.binary_search_by_key(&(track, key.id), |&(t, id, _)| (t, id))
+                    {
+                        return Ok(updates[pos].2);
+                    }
+                    Ok(key.begin)
+                });
+            } else {
+                let _ = doc.update_local_lease(lease_id, |_, key| Ok(key.begin));
+            }
+            let prev_changed = *changed;
+            self.refresh_cage(doc);
+            return Ok(prev_changed);
+        }
+        *stored_factor = factor;
+        *last_applied_factor = Some(factor);
+        *changed = any_diff;
+        self.refresh_cage(doc);
+        Ok(any_diff)
+    }
+
+    /// Prepares a validated edit from an active curve sculpt lease without consuming
+    /// the lease (for `CommitPolicy::External` host approval).
+    pub fn prepare_curve_sculpt_commit(
+        &self,
+        doc: &TimelineDoc,
+    ) -> Result<Option<crate::transaction::PreparedEdit>> {
+        self.check_document(doc)?;
+        let Some(Gesture::CurveSculpt { lease, changed, .. }) = self.gesture else {
+            return Ok(None);
+        };
+        if !self.capabilities.contains(super::Caps::KEY_EDIT) {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let edit = doc.prepare_lease(lease)?.into_inner();
+        if let Some(ref prepared) = edit
+            && !self.capabilities.allows_delta(doc, prepared.delta())
+        {
+            return Err(CoreError::EditRejected("read-only session"));
+        }
+        Ok(edit)
     }
 
     /// Ends the curve sculpt lease and returns a commit proposal if keys changed.
@@ -248,6 +327,43 @@ impl TimelineSession {
         self.refresh_cage(doc);
         Ok(cancelled)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_curve_sculpt_updates(
+    doc: &TimelineDoc,
+    tracks: &[TrackId],
+    keys: &[(TrackId, super::KeyId)],
+    mode: crate::CurveSculptMode,
+    factor: f64,
+    updates: &mut alloc::vec::Vec<(TrackId, super::KeyId, crate::model::CurveKey)>,
+    track_updates: &mut alloc::vec::Vec<(super::KeyId, crate::model::CurveKey)>,
+    track_key_ids: &mut alloc::vec::Vec<super::KeyId>,
+) -> Result<bool> {
+    updates.clear();
+    let mut any_diff = false;
+    for &track in tracks {
+        let curve = doc.curve_track(track)?;
+        track_key_ids.clear();
+        let start = keys.partition_point(|&(t, _)| t < track);
+        let end = keys.partition_point(|&(t, _)| t <= track);
+        track_key_ids.extend(keys[start..end].iter().map(|&(_, id)| id));
+        super::super::ops::sculpt_curve_keys_into(
+            curve,
+            track_key_ids,
+            mode,
+            factor,
+            track_updates,
+        )?;
+        for &(id, next) in track_updates.iter() {
+            if curve.key(id).is_some_and(|orig| orig != next) {
+                any_diff = true;
+            }
+            updates.push((track, id, next));
+        }
+    }
+    updates.sort_unstable_by_key(|&(t, id, _)| (t, id));
+    Ok(any_diff)
 }
 pub(super) fn finish_breakdown(
     doc: &mut TimelineDoc,

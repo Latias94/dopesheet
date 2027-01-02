@@ -2237,3 +2237,471 @@ mod wave2c {
         assert_eq!(snap.graph_keys[0].key_type, KeyframeType::Extreme);
     }
 }
+
+mod w2fix_audit {
+    use super::*;
+    use crate::curve::{Extrapolation, QuatInterp};
+    use crate::interaction::TimelineSession;
+    use crate::model::{DiscreteKind, DiscreteTrack, QuatTrack, TrackFlags};
+    use crate::time::Timebase;
+    use crate::transaction::{EditDelta, EditOp, EditOutcome, apply_delta};
+    use crate::view::{
+        CurveIsolationMode, CurveVisualFlags, QuatGraphMode, TrackFilter, update_view_snapshot,
+        update_view_snapshot_with_changes,
+    };
+
+    #[test]
+    fn p0_1_squad_angular_velocity_short_spans_never_panic_and_right_endpoint_uses_left_limit() {
+        // 1-, 2-, and 3-tick Squad spans must never panic in `f64::clamp`.
+        for dt in [1_i64, 2, 3] {
+            let mut doc = TimelineDoc::new(DocId(9100 + dt as u64));
+            let mut qt = QuatTrack::default();
+            qt.insert_key(Tick(0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Squad)
+                .unwrap();
+            qt.insert_key(
+                Tick(dt),
+                [0.0, 0.0, libm::sin(0.2), libm::cos(0.2)],
+                QuatInterp::Squad,
+            )
+            .unwrap();
+            doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+            for mode in [
+                QuatGraphMode::AngularVelocityDeg,
+                QuatGraphMode::AngularVelocityRad,
+            ] {
+                let vp = Viewport2D {
+                    time_min: TickReal::ZERO,
+                    time_spanned: 10.0,
+                    value_min: 0.0,
+                    value_max: 1e10,
+                    mode: ViewMode::GraphEditor {
+                        y_mode: YAxisMode::Normalized,
+                    },
+                    quat_graph_mode: mode,
+                    ..Viewport2D::default()
+                };
+                let mut snap = TimelineViewSnapshot::default();
+                build_view_snapshot(
+                    &mut doc,
+                    ReadView::Committed,
+                    &vp,
+                    &ViewOverlayInput::default(),
+                    &mut snap,
+                )
+                .unwrap();
+                assert_ne!(snap.curve_segments.len(), 0);
+                assert!(
+                    snap.polyline_points
+                        .iter()
+                        .all(|p| p[0].is_finite() && p[1].is_finite())
+                );
+            }
+        }
+
+        // Right-endpoint sampling of Squad angular velocity must stay on segment 0's
+        // left-limit rather than jumping to segment 1's velocity.
+        let mut doc = TimelineDoc::new(DocId(9109));
+        let mut qt = QuatTrack::default();
+        let q0 = [0.0, 0.0, 0.0, 1.0];
+        let q1 = [0.0, 0.0, libm::sin(0.5), libm::cos(0.5)];
+        // Segment 0: Squad (fast spin, > 0 rad/s); Segment 1: Constant (0 rad/s).
+        qt.insert_key(Tick(0), q0, QuatInterp::Squad).unwrap();
+        qt.insert_key(Tick(FLICKS_PER_SECOND), q1, QuatInterp::Constant)
+            .unwrap();
+        qt.insert_key(Tick(FLICKS_PER_SECOND * 2), q1, QuatInterp::Constant)
+            .unwrap();
+        doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: (FLICKS_PER_SECOND * 2) as f64,
+            value_min: 0.0,
+            value_max: 4.0,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            quat_graph_mode: QuatGraphMode::AngularVelocityRad,
+            ..Viewport2D::default()
+        };
+        let mut snap = TimelineViewSnapshot::default();
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &vp,
+            &ViewOverlayInput::default(),
+            &mut snap,
+        )
+        .unwrap();
+        let poly = snap
+            .curve_segments
+            .iter()
+            .find_map(|seg| match *seg {
+                VisibleCurveSegment::Polyline {
+                    point_start,
+                    point_len,
+                    ..
+                } => Some(&snap.polyline_points[point_start..point_start + point_len]),
+                _ => None,
+            })
+            .expect("hermite angular velocity polyline");
+        assert!(poly.len() >= 2);
+        let y_zero = vp.value_axis().unwrap().value_to_y(0.0) as f32;
+        let last_y = poly.last().unwrap()[1];
+        // Left-limit of segment 0 at t = 1s must not collapse down to segment 1's 0.0 rad/s!
+        assert!(
+            (last_y - y_zero).abs() > 1.0,
+            "expected non-zero left-limit at right endpoint of Hermite segment, got last_y={last_y} vs y_zero={y_zero}"
+        );
+    }
+
+    #[test]
+    fn p2_5_single_key_dual_valued_curve_and_ghost_project_pre_jump_and_post() {
+        let mut doc = TimelineDoc::new(DocId(9110));
+        let mut curve = CurveTrack::default();
+        curve.pre_extrapolation = Extrapolation::Hold;
+        curve.post_extrapolation = Extrapolation::Hold;
+        let mut k = CurveKey::new(Tick(100), 1.0, linear_tangent());
+        k.pre_value = Some(-1.0);
+        curve.insert_key(k).unwrap();
+        let track = doc.add_track(None, TrackKind::Curve(curve)).unwrap();
+
+        let mut session = TimelineSession::new(
+            SessionId(91),
+            Viewport2D {
+                time_min: TickReal::ZERO,
+                time_spanned: 200.0,
+                value_min: -2.0,
+                value_max: 2.0,
+                mode: ViewMode::GraphEditor {
+                    y_mode: YAxisMode::Raw,
+                },
+                ..Viewport2D::default()
+            },
+        );
+        session.capture_ghost_curves(&doc, &[track]).unwrap();
+
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+
+        let check_segments = |segs: &[VisibleCurveSegment]| {
+            // Expect 3 segments: pre-line at -1.0, vertical jump at x(100), post-line at +1.0.
+            assert_eq!(
+                segs.len(),
+                3,
+                "expected pre + jump + post segments: {segs:?}"
+            );
+            let lines: alloc::vec::Vec<([f32; 2], [f32; 2])> = segs
+                .iter()
+                .map(|s| match *s {
+                    VisibleCurveSegment::Line { p0, p1, .. } => (p0, p1),
+                    other => panic!("expected Line, got {other:?}"),
+                })
+                .collect();
+            // Pre segment horizontal, jump vertical, post segment horizontal at different Y.
+            assert!((lines[0].0[1] - lines[0].1[1]).abs() < 1e-3);
+            assert!((lines[1].0[0] - lines[1].1[0]).abs() < 1e-3);
+            assert!((lines[1].0[1] - lines[1].1[1]).abs() > 10.0);
+            assert!((lines[2].0[1] - lines[2].1[1]).abs() < 1e-3);
+            assert!((lines[0].0[1] - lines[2].0[1]).abs() > 10.0);
+        };
+        check_segments(&snap.curve_segments);
+        check_segments(&snap.ghost_curve_segments);
+    }
+
+    #[test]
+    fn p1_6_p1_b_layout_flags_discrete_kind_timebase_row_versions_and_quat_hover() {
+        // 1. set_track_properties flags refresh ruler_markers & curve_flags without ChangeScope.
+        let mut doc = TimelineDoc::new(DocId(9111));
+        let mut ct = CurveTrack::default();
+        ct.insert_key(CurveKey::new(Tick(0), 0.0, linear_tangent()))
+            .unwrap();
+        ct.insert_key(CurveKey::new(Tick(100), 1.0, linear_tangent()))
+            .unwrap();
+        let curve_id = doc.add_track(None, TrackKind::Curve(ct)).unwrap();
+        let marker_id = doc
+            .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+            .unwrap();
+        doc.add_marker(
+            marker_id,
+            Marker::new(
+                TickRange::try_new(Tick(10), Tick(40)).unwrap(),
+                PayloadId(1),
+                "Intro".into(),
+            ),
+        )
+        .unwrap();
+
+        let mut session = TimelineSession::new(
+            SessionId(92),
+            Viewport2D {
+                time_min: TickReal::ZERO,
+                time_spanned: 200.0,
+                mode: ViewMode::Split {
+                    split_ratio: 0.5,
+                    y_mode: YAxisMode::Raw,
+                },
+                ..Viewport2D::default()
+            },
+        );
+        let mut snap = TimelineViewSnapshot::default();
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        assert_eq!(snap.ruler_markers.len(), 0);
+        assert!(!snap.curve_flags(0).contains(CurveVisualFlags::MUTED));
+
+        doc.set_track_properties(
+            marker_id,
+            TrackProperties {
+                flags: TrackFlags::RULER_PINNED,
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+        doc.set_track_properties(
+            curve_id,
+            TrackProperties {
+                flags: TrackFlags::MUTE,
+                ..TrackProperties::default()
+            },
+        )
+        .unwrap();
+        session.sync_document(&mut doc).unwrap();
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        assert_eq!(snap.ruler_markers.len(), 1);
+        assert!(snap.curve_flags(0).contains(CurveVisualFlags::MUTED));
+
+        // 2. SetDiscreteKind via ChangeScope refreshes DiscreteSpan kind/color/label.
+        let mut dt = DiscreteTrack::default();
+        dt.set_kind(DiscreteKind::Enum);
+        dt.insert_key(Tick(20), PayloadId(1)).unwrap();
+        let disc_id = doc.add_track(None, TrackKind::Discrete(dt)).unwrap();
+        session.sync_document(&mut doc).unwrap();
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        let before_span = snap
+            .discrete_spans
+            .iter()
+            .find(|s| s.track_id == disc_id)
+            .copied()
+            .unwrap();
+        assert_eq!(before_span.kind, DiscreteKind::Enum);
+        assert_eq!(
+            snap.text_pool.slice(before_span.label_range.unwrap()),
+            Some("1")
+        );
+
+        let delta = EditDelta::new(
+            &doc,
+            vec![EditOp::SetDiscreteKind {
+                track: disc_id,
+                kind: DiscreteKind::Bool,
+            }],
+        );
+        let EditOutcome::Changed(applied) = apply_delta(&mut doc, &delta).unwrap() else {
+            panic!("expected discrete kind change");
+        };
+        session.sync_document(&mut doc).unwrap();
+        update_view_snapshot_with_changes(
+            &mut doc,
+            &session,
+            &mut snap,
+            [applied.receipt.change_scope()],
+        )
+        .unwrap();
+        let after_span = snap
+            .discrete_spans
+            .iter()
+            .find(|s| s.track_id == disc_id)
+            .copied()
+            .unwrap();
+        assert_eq!(after_span.kind, DiscreteKind::Bool);
+        assert_eq!(after_span.color_token, 1);
+        assert_eq!(
+            snap.text_pool.slice(after_span.label_range.unwrap()),
+            Some("True")
+        );
+
+        // 3. Timebase change invalidates curves in AngularVelocityDeg mode.
+        let mut qt = QuatTrack::default();
+        let qk = qt
+            .insert_key(Tick(0), [0.0, 0.0, 0.0, 1.0], QuatInterp::Slerp)
+            .unwrap();
+        qt.insert_key(
+            Tick(100),
+            [0.0, 0.0, libm::sin(0.5), libm::cos(0.5)],
+            QuatInterp::Slerp,
+        )
+        .unwrap();
+        let quat_id = doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+        session.viewport.quat_graph_mode = QuatGraphMode::AngularVelocityDeg;
+        session.sync_document(&mut doc).unwrap();
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+
+        let new_tps = FLICKS_PER_SECOND / 2;
+        let mut tb = doc.timebase().clone();
+        tb.ticks_per_second = new_tps;
+        tb.tempo_map = crate::time::TempoMap::try_new(
+            new_tps,
+            vec![
+                crate::time::TempoPoint::try_new(0.0, 120.0, crate::time::TempoCurve::default())
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        doc.set_timebase(tb).unwrap();
+        session.sync_document(&mut doc).unwrap();
+        let layers = update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        assert!(layers.curves);
+
+        // 4. RowVersions invalidates PaneRows when toggling Off <-> SoloPinned with selected_only.
+        let mut c2 = CurveTrack::default();
+        c2.insert_key(CurveKey::new(Tick(0), 0.0, linear_tangent()))
+            .unwrap();
+        let curve2_id = doc.add_track(None, TrackKind::Curve(c2)).unwrap();
+        session.sync_document(&mut doc).unwrap();
+        *session.track_filter = TrackFilter {
+            selected_only: true,
+            ..TrackFilter::default()
+        };
+        session.selection.tracks.clear();
+        session.selection.tracks.push(curve_id);
+        session.selection.tracks.push(curve2_id);
+        session.toggle_pin_curve(curve_id);
+        session.set_curve_isolation(CurveIsolationMode::Off);
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        assert!(snap.visible_rows.iter().any(|r| r.track_id == curve2_id));
+
+        session.set_curve_isolation(CurveIsolationMode::SoloPinned);
+        update_view_snapshot(&mut doc, &session, &mut snap).unwrap();
+        assert!(snap.visible_rows.iter().any(|r| r.track_id == curve_id));
+        assert!(!snap.visible_rows.iter().any(|r| r.track_id == curve2_id));
+
+        // 5. find_graph_key resolves multi-series QuatTrack keys even if component X is clipped.
+        let mut qdoc = TimelineDoc::new(DocId(9112));
+        let mut q2 = QuatTrack::default();
+        let key_id = q2
+            .insert_key(
+                Tick(50),
+                [0.0, 0.5, 0.0, libm::sqrt(0.75)],
+                QuatInterp::Slerp,
+            )
+            .unwrap();
+        let qtrack = qdoc.add_track(None, TrackKind::Quat(q2)).unwrap();
+        let _ = (quat_id, qk, Timebase::default());
+        let vp = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 100.0,
+            // Clip X=0.0 out of range while keeping Y=0.5 inside [0.25, 0.75].
+            value_min: 0.25,
+            value_max: 0.75,
+            mode: ViewMode::GraphEditor {
+                y_mode: YAxisMode::Raw,
+            },
+            quat_graph_mode: QuatGraphMode::ComponentsXyzw,
+            ..Viewport2D::default()
+        };
+        let overlay = ViewOverlayInput {
+            hovered: Some(crate::view::HoverTarget::Key {
+                track_id: qtrack,
+                key_id,
+            }),
+            ..ViewOverlayInput::default()
+        };
+        let mut qsnap = TimelineViewSnapshot::default();
+        build_view_snapshot(&mut qdoc, ReadView::Committed, &vp, &overlay, &mut qsnap).unwrap();
+        assert!(qsnap.interaction.hovered_indices.graph_key.is_some());
+    }
+
+    #[test]
+    fn summary_warp_point_sampling_and_dense_discrete_spans_have_no_gaps_or_overflow() {
+        // 1. Warp point overlay: filter visible first, then downsample with div_ceil(512).
+        let mut doc = TimelineDoc::new(DocId(9113));
+        let mut warp = CurveTrack::default();
+        for i in 0..1023_i64 {
+            warp.insert_key(CurveKey::new(
+                Tick(i * 10),
+                (i * 10) as f64,
+                linear_tangent(),
+            ))
+            .unwrap();
+        }
+        let warp_id = doc.add_track(None, TrackKind::Curve(warp)).unwrap();
+        let clip_track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let mut c = Clip::new(
+            TickRange::try_new(Tick(0), Tick(10_230)).unwrap(),
+            Tick::ZERO,
+            FrameRate::FPS_24,
+            PayloadId(1),
+        )
+        .unwrap();
+        c.time_warp = crate::model::ClipTimeWarp::Curve(crate::ScalarCurveRef(warp_id));
+        doc.add_clip(clip_track, c).unwrap();
+
+        // Full window (1023 visible keys) must emit <= 512 points!
+        let vp_full = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 10_240.0,
+            mode: ViewMode::DopeSheet,
+            ..Viewport2D::default()
+        };
+        let overlay = ViewOverlayInput {
+            show_clip_warp_overlay: true,
+            ..ViewOverlayInput::default()
+        };
+        let mut snap = TimelineViewSnapshot::default();
+        build_view_snapshot(&mut doc, ReadView::Committed, &vp_full, &overlay, &mut snap).unwrap();
+        assert!(snap.clip_warp_points.len() <= 512);
+        assert_ne!(snap.clip_warp_points.len(), 0);
+
+        // Narrow window containing a single interior key (t=5000) must NEVER skip it!
+        let vp_single = Viewport2D {
+            time_min: TickReal::from_tick(Tick(4995)),
+            time_spanned: 10.0,
+            mode: ViewMode::DopeSheet,
+            ..Viewport2D::default()
+        };
+        build_view_snapshot(
+            &mut doc,
+            ReadView::Committed,
+            &vp_single,
+            &overlay,
+            &mut snap,
+        )
+        .unwrap();
+        assert_eq!(snap.clip_warp_points.len(), 1);
+
+        // 2. Dense discrete spans cover adjacent buckets continuously without gaps.
+        let mut ddoc = TimelineDoc::new(DocId(9114));
+        let mut dt = DiscreteTrack::default();
+        dt.set_kind(DiscreteKind::Enum);
+        for i in 0..4000_i64 {
+            dt.insert_key(Tick(i), PayloadId((i % 7) as u64)).unwrap();
+        }
+        ddoc.add_track(None, TrackKind::Discrete(dt)).unwrap();
+        let vp_dense = Viewport2D {
+            time_min: TickReal::ZERO,
+            time_spanned: 4000.0,
+            canvas_px: (200.0, 200.0),
+            mode: ViewMode::DopeSheet,
+            ..Viewport2D::default()
+        };
+        build_view_snapshot(
+            &mut ddoc,
+            ReadView::Committed,
+            &vp_dense,
+            &ViewOverlayInput::default(),
+            &mut snap,
+        )
+        .unwrap();
+        assert!(snap.discrete_spans.len() >= 10);
+        for pair in snap.discrete_spans.windows(2) {
+            assert_eq!(
+                pair[0].end_tick,
+                Some(pair[1].start_tick),
+                "gap between dense discrete spans: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}

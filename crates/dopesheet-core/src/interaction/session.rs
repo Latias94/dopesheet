@@ -294,13 +294,18 @@ enum Gesture {
         lease: LeaseId,
         mode: super::CurveSculptMode,
         factor: f64,
+        last_applied_factor: Option<f64>,
         keys: Vec<(TrackId, KeyId)>,
         tracks: Vec<TrackId>,
+        updates: Vec<(TrackId, KeyId, crate::model::CurveKey)>,
+        track_updates: Vec<(KeyId, crate::model::CurveKey)>,
+        track_key_ids: Vec<KeyId>,
         changed: bool,
     },
     #[cfg(feature = "nle")]
     Clip {
         drag: ClipDrag,
+        begin_stamp: crate::PublicationStamp,
         origin: Point,
         origin_tick: TickReal,
         begin_viewport: Viewport2D,
@@ -376,8 +381,9 @@ impl TimelineSession {
     /// (deduplicated; ignores non-curve tracks), enforcing `MAX_TRACKS` (64) and `MAX_TOTAL_KEYS` (200k).
     pub fn capture_ghost_curves(&mut self, doc: &TimelineDoc, tracks: &[TrackId]) -> Result<usize> {
         self.check_document(doc)?;
-        let mut captured = Vec::new();
+        let mut valid_tracks = Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
+        let mut total_keys = 0usize;
         for &track in tracks {
             if !seen.insert(track) {
                 continue;
@@ -385,6 +391,26 @@ impl TimelineSession {
             let Ok(curve) = doc.curve_track(track) else {
                 continue;
             };
+            if valid_tracks.len() >= GhostCurveSnapshot::MAX_TRACKS {
+                return Err(CoreError::CapacityExceeded {
+                    required: valid_tracks.len() + 1,
+                    available: GhostCurveSnapshot::MAX_TRACKS,
+                });
+            }
+            total_keys = total_keys
+                .checked_add(curve.times().len())
+                .ok_or(CoreError::ArithmeticOverflow)?;
+            if total_keys > GhostCurveSnapshot::MAX_TOTAL_KEYS {
+                return Err(CoreError::CapacityExceeded {
+                    required: total_keys,
+                    available: GhostCurveSnapshot::MAX_TOTAL_KEYS,
+                });
+            }
+            valid_tracks.push(track);
+        }
+        let mut captured = Vec::with_capacity(valid_tracks.len());
+        for track in valid_tracks {
+            let curve = doc.curve_track(track)?;
             let mut pre_values = Vec::new();
             for (dense, &key_id) in curve.dense_to_key().iter().enumerate() {
                 if let Some(pv) = curve.pre_value_by_key(key_id) {
@@ -992,11 +1018,18 @@ impl TimelineSession {
     /// frozen reflow/overlay state (for `CommitPolicy::External` host approval).
     #[cfg(feature = "nle")]
     pub fn plan_clip_commit(&self, doc: &TimelineDoc) -> PlanResult<Option<EditPlan>> {
-        let Some(Gesture::Clip { drag, .. }) = &self.gesture else {
+        let Some(Gesture::Clip {
+            drag, begin_stamp, ..
+        }) = &self.gesture
+        else {
             return Ok(None);
         };
+        begin_stamp.validate(doc.publication_stamp())?;
         if !self.capabilities.contains(Caps::CLIP_EDIT) {
             return Err(CoreError::EditRejected("clip edits disabled").into());
+        }
+        if !self.capabilities.contains(Caps::MARKER_EDIT) && !drag.exclusions().markers.is_empty() {
+            return Err(CoreError::EditRejected("marker edits disabled").into());
         }
         drag.finish(doc)
     }

@@ -347,7 +347,8 @@ impl TimelineSession {
             TrackVisibility {
                 cache: Some(&self.rows),
                 ..TrackVisibility::default()
-            },
+            }
+            .with_curve_isolation(&self.pinned_curves, self.curve_isolation),
         );
         self.selection.update(|set| {
             let (rect, changed) = marquee.update(geometry, set, pointer, threshold);
@@ -997,23 +998,50 @@ impl TimelineSession {
                     let can_edit = self.capabilities.contains(super::Caps::CLIP_EDIT);
                     let allowed = can_edit
                         && if all_tracks {
-                            self.geometry(doc).rows().any(|(t, entry)| {
-                                matches!(entry.kind(), crate::model::TrackKind::Clip(_))
-                                    && super::editable(doc, t)
-                                    && doc.clip_track(t).is_ok_and(|ct| {
-                                        ct.clips().iter().any(|&cid| {
-                                            doc.clip(cid)
-                                                .and_then(|c| c.range().ok())
-                                                .is_some_and(|r| tick > r.start() && tick < r.end())
-                                        })
-                                    })
-                            })
+                            let mut any_spanning = false;
+                            let mut all_valid = true;
+                            for (t, entry) in self.geometry(doc).rows() {
+                                if !matches!(entry.kind(), crate::model::TrackKind::Clip(_))
+                                    || !super::editable(doc, t)
+                                {
+                                    continue;
+                                }
+                                let Ok(ct) = doc.clip_track(t) else {
+                                    continue;
+                                };
+                                for &cid in ct.clips() {
+                                    let Some(r) = doc.clip(cid).and_then(|c| c.range().ok()) else {
+                                        continue;
+                                    };
+                                    if tick > r.start() && tick < r.end() {
+                                        any_spanning = true;
+                                        if crate::nle::check_split_with_options(
+                                            doc,
+                                            cid,
+                                            tick,
+                                            self.profile.nle_options,
+                                        )
+                                        .is_err()
+                                        {
+                                            all_valid = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !all_valid {
+                                    break;
+                                }
+                            }
+                            any_spanning && all_valid
                         } else if let (Some(t), Some(c)) = (track_id, clip_id) {
                             super::editable(doc, t)
-                                && doc
-                                    .clip(c)
-                                    .and_then(|data| data.range().ok())
-                                    .is_some_and(|r| tick > r.start() && tick < r.end())
+                                && crate::nle::check_split_with_options(
+                                    doc,
+                                    c,
+                                    tick,
+                                    self.profile.nle_options,
+                                )
+                                .is_ok()
                         } else {
                             false
                         };
@@ -1029,9 +1057,13 @@ impl TimelineSession {
             None
         };
         #[cfg(not(feature = "nle"))]
-        let next_razor_preview = None;
-        let next_cursor = if next_razor_preview.is_some() {
-            CursorHint::Crosshair
+        let next_razor_preview: Option<crate::view::RazorPreview> = None;
+        let next_cursor = if let Some(preview) = next_razor_preview {
+            if preview.allowed {
+                CursorHint::Crosshair
+            } else {
+                CursorHint::NotAllowed
+            }
         } else {
             hint(hit)
         };

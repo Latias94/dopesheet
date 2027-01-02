@@ -423,16 +423,22 @@ fn tangent_drag_preserves_mode_and_locks_the_normalized_axis() {
         assert_eq!(view.overlay_input().extremum_lock, Some((0.0, 4.0)));
         view.handle_input(&mut doc, motion((120.0, 100.0))).unwrap();
         let edited = preview_keys(&doc, track, view.read_view())[1].1.tangent;
-        assert_eq!(edited.tangent_mode, mode);
+        let expected_mode = match mode {
+            TangentMode::Free => TangentMode::Free,
+            TangentMode::Aligned
+            | TangentMode::Vector
+            | TangentMode::Auto
+            | TangentMode::AutoClamped => TangentMode::Aligned,
+        };
+        assert_eq!(edited.tangent_mode, expected_mode);
         assert_eq!(edited.out_dt.to_bits(), 20.0_f64.to_bits());
-        match mode {
+        match expected_mode {
             TangentMode::Free => assert_eq!(edited.in_dv.to_bits(), tangent.in_dv.to_bits()),
-            TangentMode::Vector => assert_eq!(edited.out_dv.to_bits(), 1.0_f64.to_bits()),
-            TangentMode::Aligned | TangentMode::AutoClamped => assert_eq!(
+            TangentMode::Aligned => assert_eq!(
                 (edited.in_dv / edited.in_dt).to_bits(),
                 (edited.out_dv / edited.out_dt).to_bits()
             ),
-            TangentMode::Auto => unreachable!(),
+            _ => unreachable!(),
         }
         assert_eq!(view.overlay_input().extremum_lock, Some((0.0, 4.0)));
         view.handle_input(&mut doc, escape()).unwrap();

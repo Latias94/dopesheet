@@ -132,11 +132,11 @@ pub(super) struct CageDependencies {
 }
 
 impl TimelineSession {
-    pub(super) fn row_versions(&self) -> (u64, u64, Option<u64>, Option<u64>) {
+    pub(super) fn row_versions(&self) -> (u64, u64, Option<u64>, Option<u64>, bool) {
         let (collapse, filter, baseline) = self.visibility_versions();
-        let pin_version = (self.curve_isolation == CurveIsolationMode::SoloPinned
-            || self.track_filter.selected_only)
-            .then_some(self.pinned_curves.version);
+        let solo_pinned = self.curve_isolation == CurveIsolationMode::SoloPinned;
+        let pin_version =
+            (solo_pinned || self.track_filter.selected_only).then_some(self.pinned_curves.version);
         (
             collapse,
             filter,
@@ -146,6 +146,7 @@ impl TimelineSession {
                     .then_some(self.selection.version)
             }),
             pin_version,
+            solo_pinned,
         )
     }
     fn visibility_versions(&self) -> (u64, u64, Option<u64>) {

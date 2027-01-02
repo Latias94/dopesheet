@@ -381,3 +381,791 @@ fn breakdown_publishes_one_insert_with_the_scrub_label() {
     assert_eq!(summary.counts.keys, 1);
     assert_eq!(summary.primary, Some(crate::CommitPrimary::Track(track)));
 }
+
+#[test]
+fn p0_2_p1_8_curve_sculpt_local_lease_zero_alloc_sorted_keys_caps_tangents_prepare_and_warp() {
+    let mut doc = TimelineDoc::new(crate::DocId(730));
+    let mut ct = CurveTrack::default();
+    // Insert keys out of chronological order so KeyId order != dense time order!
+    let k_late = ct
+        .insert_key(CurveKey::new(Tick(300), 10.0, KeyTangent::default()))
+        .unwrap();
+    let k_early = ct
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    let k_mid2 = ct
+        .insert_key(CurveKey::new(Tick(200), 8.0, KeyTangent::default()))
+        .unwrap();
+    let k_mid1 = ct
+        .insert_key(CurveKey::new(Tick(100), 4.0, KeyTangent::default()))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(ct)).unwrap();
+
+    let mut view = session();
+    // Requires Caps::KEY_EDIT.
+    view.set_edit_capabilities(&mut doc, Caps::SELECTION)
+        .unwrap();
+    assert!(
+        view.begin_curve_sculpt(
+            &mut doc,
+            &[(track, k_mid1), (track, k_mid2)],
+            crate::CurveSculptMode::PushPull
+        )
+        .is_err()
+    );
+    view.set_edit_capabilities(&mut doc, Caps::full()).unwrap();
+
+    let lease = view
+        .begin_curve_sculpt(
+            &mut doc,
+            &[(track, k_mid1), (track, k_mid2)],
+            crate::CurveSculptMode::PushPull,
+        )
+        .unwrap();
+    // Warm once, then verify 0 B allocation on repeated updates.
+    assert!(view.update_curve_sculpt(&mut doc, 1.5).unwrap());
+    let allocs = allocation_counter::measure(|| {
+        assert!(view.update_curve_sculpt(&mut doc, 1.25).unwrap());
+        assert!(view.update_curve_sculpt(&mut doc, 1.75).unwrap());
+    });
+    assert_eq!((allocs.count_total, allocs.bytes_total), (0, 0));
+
+    // Verify BOTH out-of-order KeyIds were actually sculpted (none silently dropped by binary search!).
+    let preview = doc
+        .resolve_curve_track(track, ReadView::Preview(lease))
+        .unwrap();
+    let samples = preview.samples();
+    assert_ne!(samples.values()[1], 4.0);
+    assert_ne!(samples.values()[2], 8.0);
+    // Automatic tangents recalculated by local lease.
+    assert_ne!(samples.tangents()[1].out_dv, 0.0);
+
+    // Non-consuming prepare_curve_sculpt_commit works and publishes cleanly.
+    let prepared = view
+        .prepare_curve_sculpt_commit(&doc)
+        .unwrap()
+        .expect("prepared sculpt edit");
+    assert_eq!(doc.preview().active_lease(), Some(lease));
+    let _ = (k_early, k_late);
+    doc.publish_prepared(prepared).unwrap();
+    view.sync_document(&mut doc).unwrap();
+    assert_eq!(view.active_gesture(), None);
+
+    // Warp dependent validation rolls back to previous valid factor on out-of-bounds overshoot.
+    let mut wdoc = TimelineDoc::new(crate::DocId(731));
+    let mut warp = CurveTrack::default();
+    let wk0 = warp
+        .insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    let wk1 = warp
+        .insert_key(CurveKey::new(Tick(50), 60.0, KeyTangent::default()))
+        .unwrap();
+    let wk2 = warp
+        .insert_key(CurveKey::new(Tick(100), 100.0, KeyTangent::default()))
+        .unwrap();
+    let wtrack = wdoc.add_track(None, TrackKind::Curve(warp)).unwrap();
+    let clip_track = wdoc
+        .add_track(None, TrackKind::Clip(crate::model::ClipTrack::default()))
+        .unwrap();
+    let mut clip = crate::model::Clip::new(
+        TickRange::try_new(Tick(0), Tick(100)).unwrap(),
+        Tick::ZERO,
+        crate::time::FrameRate::FPS_24,
+        crate::id::PayloadId(1),
+    )
+    .unwrap();
+    clip.available_range = Some(TickRange::try_new(Tick(0), Tick(120)).unwrap());
+    clip.time_warp = crate::model::ClipTimeWarp::Curve(crate::ScalarCurveRef(wtrack));
+    wdoc.add_clip(clip_track, clip).unwrap();
+
+    let mut wview = session();
+    let wlease = wview
+        .begin_curve_sculpt(
+            &mut wdoc,
+            &[(wtrack, wk1)],
+            crate::CurveSculptMode::PushPull,
+        )
+        .unwrap();
+    let _ = (wk0, wk2);
+    // Valid update inside [0, 120]: chord=50, 50 + (60 - 50) * 2.0 = 70.0.
+    assert!(wview.update_curve_sculpt(&mut wdoc, 2.0).unwrap());
+    let valid_val = wdoc
+        .resolve_curve_track(wtrack, ReadView::Preview(wlease))
+        .unwrap()
+        .samples()
+        .values()[1];
+    assert!((valid_val - 70.0).abs() < 1e-6);
+    // Extreme overshoot (50 + 10*10 = 150 > 120) -> rolled back to previous valid value!
+    let _ = wview.update_curve_sculpt(&mut wdoc, 10.0).unwrap();
+    let after_rollback = wdoc
+        .resolve_curve_track(wtrack, ReadView::Preview(wlease))
+        .unwrap()
+        .samples()
+        .values()[1];
+    assert_eq!(after_rollback, valid_val);
+}
+
+#[cfg(feature = "nle")]
+#[test]
+fn p0_3_p1_9_single_draft_shift_razor_pane_guard_and_hover_validation() {
+    use crate::model::{Clip, ClipPlacementPolicy, ClipTrack};
+    use crate::nle::{CrossfadeEditPolicy, NleEditOptions, apply_plan};
+    use crate::time::FrameRate;
+
+    let mut doc = TimelineDoc::new(crate::DocId(732));
+    let t1 = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let t2 = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let c1 = doc
+        .add_clip(
+            t1,
+            Clip::new(
+                TickRange::try_new(Tick(0), Tick(200)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let c2 = doc
+        .add_clip(
+            t2,
+            Clip::new(
+                TickRange::try_new(Tick(0), Tick(200)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    doc.add_link_group(&[c1, c2]).unwrap();
+
+    let mut view = session();
+    view.viewport.mode = crate::view::ViewMode::Split {
+        split_ratio: 0.5,
+        y_mode: crate::view::YAxisMode::Raw,
+    };
+    view.tool_mode = EditToolMode::Razor;
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    // Shift-Razor in Graph pane (lower half) must NOT trigger a razor split.
+    let graph_y = view.viewport.pane_y_ranges().graph.unwrap().0 + 20.0;
+    let out_graph = view
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (100.0, graph_y),
+                modifiers: shift,
+            },
+        )
+        .unwrap();
+    assert!(out_graph.pending_action.is_none());
+    view.cancel_gesture(&mut doc).unwrap();
+
+    // Shift-Razor in DopeSheet pane splits linked clips across both tracks in ONE Draft!
+    let sheet_y = view.viewport.pane_y_ranges().dopesheet.unwrap().0 + 10.0;
+    let out_sheet = view
+        .handle_input(
+            &mut doc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (100.0, sheet_y),
+                modifiers: shift,
+            },
+        )
+        .unwrap();
+    let plan = out_sheet.nle_plan().expect("single-draft shift-razor plan");
+    apply_plan(&mut doc, plan).unwrap().into_inner().unwrap();
+    assert_eq!(doc.clip_track(t1).unwrap().clips().len(), 2);
+    assert_eq!(doc.clip_track(t2).unwrap().clips().len(), 2);
+
+    // Hover validation inside crossfade under CrossfadeEditPolicy::RejectInsideTransition => allowed=false, NotAllowed.
+    let mut xdoc = TimelineDoc::new(crate::DocId(733));
+    let xt = xdoc
+        .add_track(
+            None,
+            TrackKind::Clip(ClipTrack::new(ClipPlacementPolicy::AllowCrossfadeOverlap)),
+        )
+        .unwrap();
+    let _xl = xdoc
+        .add_clip(
+            xt,
+            Clip::new(
+                TickRange::try_new(Tick(0), Tick(120)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let _xr = xdoc
+        .add_clip(
+            xt,
+            Clip::new(
+                TickRange::try_new(Tick(80), Tick(120)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut xview = session();
+    xview.tool_mode = EditToolMode::Razor;
+    xview.profile.nle_options = NleEditOptions {
+        crossfade_edit: CrossfadeEditPolicy::RejectInsideTransition,
+        ..NleEditOptions::default()
+    };
+    let hover_blocked = xview
+        .handle_input(
+            &mut xdoc,
+            TimelineInput::PointerMove {
+                pointer_px: (100.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(hover_blocked.cursor, CursorHint::NotAllowed);
+    assert_eq!(xview.razor_preview().map(|r| r.allowed), Some(false));
+
+    let hover_ok = xview
+        .handle_input(
+            &mut xdoc,
+            TimelineInput::PointerMove {
+                pointer_px: (40.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(hover_ok.cursor, CursorHint::Crosshair);
+    assert_eq!(xview.razor_preview().map(|r| r.allowed), Some(true));
+}
+
+#[test]
+fn p1_c_geometry_grouped_by_unit_quat_parity() {
+    use crate::model::{QuatTrack, TrackProperties, UnitTag};
+    use crate::view::{QuatGraphMode, ViewMode, YAxisMode};
+
+    let mut doc = TimelineDoc::new(crate::DocId(734));
+    let mut ct = CurveTrack::default();
+    ct.insert_key(CurveKey::new(Tick(0), 0.0, KeyTangent::default()))
+        .unwrap();
+    let curve_id = doc.add_track(None, TrackKind::Curve(ct)).unwrap();
+    doc.set_track_properties(
+        curve_id,
+        TrackProperties {
+            unit: UnitTag::Degrees,
+            ..TrackProperties::default()
+        },
+    )
+    .unwrap();
+    let mut qt = QuatTrack::default();
+    qt.insert_key(
+        Tick(0),
+        [0.0, 0.0, 0.0, 1.0],
+        crate::curve::QuatInterp::Slerp,
+    )
+    .unwrap();
+    doc.add_track(None, TrackKind::Quat(qt)).unwrap();
+
+    let mut view = session();
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::GroupedByUnit,
+    };
+    // Degrees + ComponentsXyzw (Unitless) -> heterogeneous -> normalized!
+    view.viewport.quat_graph_mode = QuatGraphMode::ComponentsXyzw;
+    assert!(view.geometry(&doc).normalized());
+    // Degrees + AngularVelocityDeg (Degrees) -> homogeneous -> NOT normalized!
+    view.viewport.quat_graph_mode = QuatGraphMode::AngularVelocityDeg;
+    assert!(!view.geometry(&doc).normalized());
+    // Degrees + AngularVelocityRad (Radians) -> heterogeneous -> normalized!
+    view.viewport.quat_graph_mode = QuatGraphMode::AngularVelocityRad;
+    assert!(view.geometry(&doc).normalized());
+}
+
+#[test]
+fn p1_d_tangent_drag_non_weighted_mirrored_auto_promote_and_alt_break() {
+    use crate::curve::TangentFlags;
+    use crate::view::{ViewMode, YAxisMode};
+
+    // 1. Non-weighted Aligned keeps dt locked at ±span/3 while updating dv from pointer slope.
+    let mut doc = TimelineDoc::new(crate::DocId(735));
+    let third = 40.0 / 3.0;
+    let mut ct = CurveTrack::default();
+    ct.insert_key(CurveKey::new(Tick(60), 0.0, KeyTangent::default()))
+        .unwrap();
+    let mid = ct
+        .insert_key(CurveKey::new(
+            Tick(100),
+            2.0,
+            KeyTangent {
+                in_dt: -third,
+                in_dv: 0.0,
+                out_dt: third,
+                out_dv: 0.0,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Aligned,
+                flags: TangentFlags::empty(),
+            },
+        ))
+        .unwrap();
+    ct.insert_key(CurveKey::new(Tick(140), 4.0, KeyTangent::default()))
+        .unwrap();
+    let track = doc.add_track(None, TrackKind::Curve(ct)).unwrap();
+
+    let mut view = session();
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.value_min = 0.0;
+    view.viewport.value_max = 4.0;
+    view.selection.keys.push((track, mid));
+    let pane = view.viewport.pane_y_ranges().graph.unwrap();
+    let mid_y = view
+        .viewport
+        .value_to_y_f64(2.0, f64::from(pane.0), f64::from(pane.1 - pane.0)) as f32;
+    let hx = (100.0 + third) as f32;
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (hx, mid_y),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: (hx + 20.0, mid_y - 30.0),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    let edited = doc
+        .resolve_curve_track(track, view.read_view())
+        .unwrap()
+        .samples()
+        .tangents()[1];
+    assert!((edited.out_dt - third).abs() < 1e-6);
+    assert!((edited.in_dt + third).abs() < 1e-6);
+    assert!(edited.out_dv > 0.0);
+    assert!((edited.in_dv + edited.out_dv).abs() < 1e-6);
+    view.cancel_gesture(&mut doc).unwrap();
+
+    // 2. MIRRORED_WEIGHT + Aligned mirrors dt length & colinear dv, and Alt clears MIRRORED_WEIGHT.
+    let mut doc2 = TimelineDoc::new(crate::DocId(736));
+    let mut ct2 = CurveTrack::default();
+    ct2.insert_key(CurveKey::new(Tick(60), 0.0, KeyTangent::default()))
+        .unwrap();
+    let mid2 = ct2
+        .insert_key(CurveKey::new(
+            Tick(100),
+            2.0,
+            KeyTangent {
+                in_dt: -10.0,
+                in_dv: 0.0,
+                out_dt: 10.0,
+                out_dv: 0.0,
+                interpolation: Interpolation::CubicBezier,
+                tangent_mode: TangentMode::Aligned,
+                flags: TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT,
+            },
+        ))
+        .unwrap();
+    ct2.insert_key(CurveKey::new(Tick(140), 4.0, KeyTangent::default()))
+        .unwrap();
+    let t2 = doc2.add_track(None, TrackKind::Curve(ct2)).unwrap();
+    let mut view2 = session();
+    view2.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view2.viewport.value_min = 0.0;
+    view2.viewport.value_max = 4.0;
+    view2.selection.keys.push((t2, mid2));
+    view2
+        .handle_input(
+            &mut doc2,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (110.0, mid_y),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    view2
+        .handle_input(
+            &mut doc2,
+            TimelineInput::PointerMove {
+                pointer_px: (125.0, mid_y - 20.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    let mirrored = doc2
+        .resolve_curve_track(t2, view2.read_view())
+        .unwrap()
+        .samples()
+        .tangents()[1];
+    assert_eq!(mirrored.out_dt, 25.0);
+    assert_eq!(mirrored.in_dt, -25.0);
+    assert!((mirrored.in_dv + mirrored.out_dv).abs() < 1e-6);
+    assert!(mirrored.flags.contains(TangentFlags::MIRRORED_WEIGHT));
+
+    // Holding Alt breaks to Free and clears MIRRORED_WEIGHT.
+    view2
+        .handle_input(
+            &mut doc2,
+            TimelineInput::PointerMove {
+                pointer_px: (122.0, mid_y - 15.0),
+                modifiers: Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let broken = doc2
+        .resolve_curve_track(t2, view2.read_view())
+        .unwrap()
+        .samples()
+        .tangents()[1];
+    assert_eq!(broken.tangent_mode, TangentMode::Free);
+    assert!(!broken.flags.contains(TangentFlags::MIRRORED_WEIGHT));
+    view2.cancel_gesture(&mut doc2).unwrap();
+}
+
+#[test]
+fn p1_10_p2_session_commands_marquee_dim_unpinned_and_ghost_limits() {
+    use crate::model::KeyframeType;
+    use crate::view::{ViewMode, YAxisMode};
+
+    // 1. PopSubSequence returns consumed=false.
+    let mut doc = TimelineDoc::new(crate::DocId(737));
+    let (track, [k0, k1, k2]) = curve(
+        &mut doc,
+        [(10, 0.0), (50, 1.0), (90, 2.0)],
+        TangentMode::Free,
+    );
+    let delta = EditDelta::new(
+        &doc,
+        vec![EditOp::SetKeyTypes {
+            track,
+            entries: vec![(k0, KeyframeType::Extreme), (k2, KeyframeType::Extreme)],
+        }],
+    );
+    apply_delta(&mut doc, &delta).unwrap();
+    let _ = k1;
+    let mut view = session();
+    let pop_out = view
+        .execute_command(&mut doc, TimelineCommand::PopSubSequence)
+        .unwrap();
+    assert!(!pop_out.consumed);
+
+    // 2. adjacent_key_of_type backward jump finds exact nearest prior Extreme key.
+    view.playback_mut().seek(Tick(100).into());
+    view.execute_command(
+        &mut doc,
+        TimelineCommand::JumpPrevKeyOfType(KeyframeType::Extreme),
+    )
+    .unwrap();
+    assert_eq!(view.playback().playhead(), TickReal::from_tick(Tick(90)));
+    view.execute_command(
+        &mut doc,
+        TimelineCommand::JumpPrevKeyOfType(KeyframeType::Extreme),
+    )
+    .unwrap();
+    assert_eq!(view.playback().playhead(), TickReal::from_tick(Tick(10)));
+
+    // 3. DimUnpinned marquee in Graph pane skips unpinned curves.
+    let (pinned_track, [pk0, _]) = curve(&mut doc, [(20, 1.0), (80, 1.0)], TangentMode::Free);
+    view.sync_document(&mut doc).unwrap();
+    view.viewport.mode = ViewMode::GraphEditor {
+        y_mode: YAxisMode::Raw,
+    };
+    view.viewport.value_min = -1.0;
+    view.viewport.value_max = 3.0;
+    view.toggle_pin_curve(pinned_track);
+    view.set_curve_isolation(CurveIsolationMode::DimUnpinned);
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (5.0, 35.0),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerMove {
+            pointer_px: (150.0, 260.0),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (150.0, 260.0),
+            modifiers: Modifiers::default(),
+        },
+    )
+    .unwrap();
+    assert!(view.selection.keys.contains(&(pinned_track, pk0)));
+    assert!(view.selection.keys.iter().all(|&(t, _)| t == pinned_track));
+
+    // 4. capture_ghost_curves enforces MAX_TRACKS pre-clone.
+    let mut gdoc = TimelineDoc::new(crate::DocId(738));
+    let mut many_tracks = Vec::new();
+    for _ in 0..=GhostCurveSnapshot::MAX_TRACKS {
+        many_tracks.push(
+            gdoc.add_track(None, TrackKind::Curve(CurveTrack::default()))
+                .unwrap(),
+        );
+    }
+    let mut gview = session();
+    assert!(matches!(
+        gview.capture_ghost_curves(&gdoc, &many_tracks),
+        Err(CoreError::CapacityExceeded { .. })
+    ));
+}
+
+#[cfg(feature = "nle")]
+#[test]
+fn p1_10_p1_11_alt_ignore_links_roll_clip_body_ripple_tracks_and_plan_clip_commit() {
+    use crate::model::{Clip, ClipTrack, Marker, MarkerTrack};
+    use crate::time::FrameRate;
+
+    // 1. Alt+Drag clip ignores links (moves only dragged clip).
+    let mut doc = TimelineDoc::new(crate::DocId(739));
+    let t1 = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let t2 = doc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let c1 = doc
+        .add_clip(
+            t1,
+            Clip::new(
+                TickRange::try_new(Tick(50), Tick(80)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let c2 = doc
+        .add_clip(
+            t2,
+            Clip::new(
+                TickRange::try_new(Tick(50), Tick(80)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    doc.add_link_group(&[c1, c2]).unwrap();
+
+    let mut view = session();
+    let mut history = HistoryStack::default();
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    view.handle_input(
+        &mut doc,
+        TimelineInput::PointerDown {
+            button: PointerButton::Primary,
+            pointer_px: (90.0, 40.0),
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    view.handle_input_uncontrolled(
+        &mut doc,
+        &mut history,
+        TimelineInput::PointerUp {
+            button: PointerButton::Primary,
+            pointer_px: (110.0, 40.0),
+            modifiers: alt,
+        },
+    )
+    .unwrap();
+    assert_eq!(doc.clip(c1).unwrap().start, Tick(70));
+    assert_eq!(doc.clip(c2).unwrap().start, Tick(50));
+
+    // 2. EditToolMode::Roll on ClipBody picks nearest feasible seam and never falls through to MoveClips.
+    let mut rdoc = TimelineDoc::new(crate::DocId(740));
+    let rt = rdoc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let _alone = rdoc
+        .add_clip(
+            rt,
+            Clip::new(
+                TickRange::try_new(Tick(50), Tick(100)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut rview = session();
+    rview.tool_mode = EditToolMode::Roll;
+    rview
+        .handle_input(
+            &mut rdoc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (100.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    // Isolated clip has no feasible roll seam -> clean no-op, NOT MoveClips!
+    assert_eq!(rview.active_gesture(), None);
+
+    // Adjacent clip makes End seam feasible when clicking ClipBody!
+    let _right = rdoc
+        .add_clip(
+            rt,
+            Clip::new(
+                TickRange::try_new(Tick(150), Tick(100)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    rview.sync_document(&mut rdoc).unwrap();
+    rview
+        .handle_input(
+            &mut rdoc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (100.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(rview.active_gesture(), Some(GestureKind::Roll));
+    rview.cancel_gesture(&mut rdoc).unwrap();
+
+    // 3. RippleDeleteLoopRange & InsertGapAtPlayhead respect non-empty ripple_tracks.
+    let mut rpdoc = TimelineDoc::new(crate::DocId(741));
+    let rp1 = rpdoc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let rp2 = rpdoc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let rpc1 = rpdoc
+        .add_clip(
+            rp1,
+            Clip::new(
+                TickRange::try_new(Tick(100), Tick(50)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let rpc2 = rpdoc
+        .add_clip(
+            rp2,
+            Clip::new(
+                TickRange::try_new(Tick(100), Tick(50)).unwrap(),
+                Tick::ZERO,
+                FrameRate::FPS_24,
+                crate::id::PayloadId(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut rpview = session();
+    rpview.ripple_tracks.push(rp1);
+    rpview.set_loop_range(Some(TickRange::try_new(Tick(20), Tick(30)).unwrap()));
+    let mut rphist = HistoryStack::default();
+    let mut out = rpview
+        .execute_command(&mut rpdoc, TimelineCommand::RippleDeleteLoopRange)
+        .unwrap();
+    rpview
+        .apply_input_outcome(&mut rpdoc, &mut rphist, &mut out)
+        .unwrap();
+    assert_eq!(rpdoc.clip(rpc1).unwrap().start, Tick(70));
+    assert_eq!(rpdoc.clip(rpc2).unwrap().start, Tick(100));
+
+    // 4. plan_clip_commit validates begin_stamp and Caps::MARKER_EDIT.
+    let mut mdoc = TimelineDoc::new(crate::DocId(742));
+    let mt_clip = mdoc
+        .add_track(None, TrackKind::Clip(ClipTrack::default()))
+        .unwrap();
+    let mt_mark = mdoc
+        .add_track(None, TrackKind::Marker(MarkerTrack::default()))
+        .unwrap();
+    mdoc.add_clip(
+        mt_clip,
+        Clip::new(
+            TickRange::try_new(Tick(40), Tick(60)).unwrap(),
+            Tick::ZERO,
+            FrameRate::FPS_24,
+            crate::id::PayloadId(1),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    mdoc.add_marker(
+        mt_mark,
+        Marker::new(
+            TickRange::try_new(Tick(120), Tick::ZERO).unwrap(),
+            crate::id::PayloadId(2),
+            "M".into(),
+        ),
+    )
+    .unwrap();
+    let mut mview = session();
+    mview.tool_mode = EditToolMode::Ripple;
+    mview.ripple_tracks.push(mt_mark);
+    mview
+        .handle_input(
+            &mut mdoc,
+            TimelineInput::PointerDown {
+                button: PointerButton::Primary,
+                pointer_px: (70.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    mview
+        .handle_input(
+            &mut mdoc,
+            TimelineInput::PointerMove {
+                pointer_px: (90.0, 40.0),
+                modifiers: Modifiers::default(),
+            },
+        )
+        .unwrap();
+    // Stale publication stamp must fail plan_clip_commit!
+    mdoc.add_track(None, TrackKind::Group).unwrap();
+    assert!(mview.plan_clip_commit(&mdoc).is_err());
+}
