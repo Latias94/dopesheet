@@ -228,11 +228,11 @@ impl CanvasInput {
         if ws.pending_transaction().is_some() {
             return Ok(());
         }
-        let owner = self.keyboard == Some(canvas_id)
+        let mut owner = self.keyboard == Some(canvas_id)
             && ui.with_current_state_storage(|storage| {
                 storage.get_int(owner_key, 0) as u32 == canvas_id.raw()
             });
-        let focus_state = FocusState {
+        let mut focus_state = FocusState {
             active_gesture: self.has_capture(),
             active_text_input: io.want_text_input()
                 || (!self.has_capture() && ui.is_any_item_active()),
@@ -240,10 +240,9 @@ impl CanvasInput {
             canvas_hovered: hovered,
             canvas_focused: owner,
         };
-        let focus = FocusArbitration::decide_with_inline_rename(focus_state, inline_rename_active);
-        self.last_focus_owner = Some(focus.owner);
 
         // Route Tab / Shift+Tab across StudioFocusRing when no gesture/rename/text/popup owns focus.
+        let mut tab_consumed = false;
         if ui.is_key_pressed_with_repeat(Key::Tab, false)
             && let Some(next_region) = FocusArbitration::handle_tab(
                 focus_ring,
@@ -252,14 +251,23 @@ impl CanvasInput {
                 modifiers.shift,
             )
         {
+            tab_consumed = true;
             if next_region == StudioRegion::TimelineCanvas {
                 self.keyboard = Some(canvas_id);
                 ui.with_current_state_storage(|mut storage| {
                     storage.set_int(owner_key, canvas_id.raw() as i32);
                 });
+                owner = true;
+            } else {
+                self.clear_keyboard(ui, canvas_id);
+                owner = false;
             }
+            focus_state.canvas_focused = owner;
             out.needs_redraw = true;
         }
+
+        let focus = FocusArbitration::decide_with_inline_rename(focus_state, inline_rename_active);
+        self.last_focus_owner = Some(focus.owner);
 
         let wheel = (io.mouse_wheel_h(), io.mouse_wheel());
         if focus.allow_wheel_zoom && self.grabbed.is_none() && wheel != (0.0, 0.0) {
@@ -277,7 +285,7 @@ impl CanvasInput {
         // In a shared ImGui window with multiple timelines, require explicit canvas ownership
         // alongside FocusArbitration so destructive keys never leak to an unfocused hovered canvas.
         if owner && focus.allow_shortcuts {
-            self.shortcuts(ui, ws, modifiers, out)?;
+            self.shortcuts(ui, ws, modifiers, tab_consumed, out)?;
             if ws.pending_transaction().is_some() {
                 return Ok(());
             }
@@ -323,6 +331,7 @@ impl CanvasInput {
         ui: &Ui,
         ws: &mut TimelineEditor<'_>,
         modifiers: Modifiers,
+        tab_consumed: bool,
         out: &mut TimelineWidgetOutput,
     ) -> PlanResult<()> {
         for (key, mapped) in [
@@ -363,6 +372,9 @@ impl CanvasInput {
             (Key::UpArrow, TimelineKey::Up),
             (Key::DownArrow, TimelineKey::Down),
         ] {
+            if tab_consumed && key == Key::Tab {
+                continue;
+            }
             let repeat = key_allows_repeat(mapped);
             if ui.is_key_pressed_with_repeat(key, repeat) {
                 out.accept(&ws.dispatch_input(TimelineInput::KeyDown {

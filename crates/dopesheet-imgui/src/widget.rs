@@ -18,7 +18,8 @@ use dopesheet::view::{
     CurveIsolationMode, ExtrapolationVisibility, QuatGraphMode, ViewMode, Viewport2D, YAxisMode,
 };
 use dopesheet::{
-    ClipId, DopesheetWorkspace, MultiViewHost, SequenceWorkspace, SessionId, TimelineEditor,
+    ClipId, DocumentStamp, DopesheetWorkspace, MultiViewHost, SequenceWorkspace, SessionId,
+    TimelineEditor, TrackId,
 };
 
 use crate::breadcrumb::BreadcrumbBar;
@@ -161,6 +162,7 @@ pub struct TimelineWidget {
     outliner: OutlinerController,
     inline_rename: InlineRenameState,
     rename_focus_pending: bool,
+    rename_stamp: Option<DocumentStamp>,
     viewport_bars: ViewportRangeBars,
     focus_ring: StudioFocusRing,
     split_layout: SplitLayout,
@@ -295,10 +297,31 @@ impl TimelineWidget {
     pub fn begin_inline_rename(&mut self, doc: &TimelineDoc, track: dopesheet::TrackId) -> bool {
         if self.inline_rename.begin(doc, track) {
             self.rename_focus_pending = true;
+            self.rename_stamp = Some(doc.stamp());
             true
         } else {
             false
         }
+    }
+
+    fn cancel_inline_rename(&mut self) {
+        self.inline_rename.cancel();
+        self.rename_focus_pending = false;
+        self.rename_stamp = None;
+    }
+
+    fn is_track_visible_in_header(ws: &TimelineEditor<'_>, track: TrackId) -> bool {
+        let panes = ws.session().viewport.pane_y_ranges();
+        let Some((top, bottom)) = panes.dopesheet.or(panes.graph) else {
+            return false;
+        };
+        if top >= bottom {
+            return false;
+        }
+        ws.header_rows().iter().any(|row| {
+            row.track_id == track
+                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+        })
     }
 
     /// Access to the interactive horizontal/vertical viewport range-bar controller.
@@ -526,8 +549,7 @@ impl TimelineWidget {
     pub fn cancel_input(&mut self, ws: &mut DopesheetWorkspace) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
-        self.inline_rename.cancel();
-        self.rename_focus_pending = false;
+        self.cancel_inline_rename();
         self.outliner.cancel_flag_paint();
         self.outliner.cancel_reparent_drag();
         let mut editor = ws.editor();
@@ -544,8 +566,7 @@ impl TimelineWidget {
     ) -> PlanResult<()> {
         self.resizing = None;
         self.context_menu.close();
-        self.inline_rename.cancel();
-        self.rename_focus_pending = false;
+        self.cancel_inline_rename();
         self.outliner.cancel_flag_paint();
         self.outliner.cancel_reparent_drag();
         let mut editor = host.editor(pane)?;
@@ -1182,6 +1203,28 @@ impl TimelineWidget {
         };
         out.canvas_hovered =
             divider.is_none() && !self.viewport_bars.is_dragging() && canvas_hovered;
+        // Cancel any active inline rename whose target row is hidden, locked, or stale before
+        // input arbitration so FocusOwner::InlineRename can never trap keyboard shortcuts.
+        if let Some(active_track) = self.inline_rename.active_track() {
+            // Refresh header rows first so track filters, collapses, or scroll changes made since
+            // last frame are reflected before FocusArbitration sees `inline_rename_active`.
+            out.project(ws)?;
+            let stale_stamp = self
+                .rename_stamp
+                .is_some_and(|expected| expected != ws.doc().stamp());
+            let hidden_row = !Self::is_track_visible_in_header(ws, active_track);
+            if headers <= 0.0
+                || blocked
+                || stale_stamp
+                || hidden_row
+                || !ws
+                    .edit_capabilities()
+                    .contains(dopesheet::EditCapabilities::TRACK_PROPERTIES)
+                || ws.doc().ensure_track_editable(active_track).is_err()
+            {
+                self.cancel_inline_rename();
+            }
+        }
         self.input.update(
             ui,
             ws,
@@ -1256,6 +1299,11 @@ impl TimelineWidget {
         }
 
         out.project(ws)?;
+        if let Some(active_track) = self.inline_rename.active_track()
+            && (headers <= 0.0 || blocked || !Self::is_track_visible_in_header(ws, active_track))
+        {
+            self.cancel_inline_rename();
+        }
         let row_action =
             if !blocked && headers > 0.0 && divider.is_none() && ws.captured_button().is_none() {
                 ui.with_window_draw_list(|draw| {
@@ -1271,6 +1319,7 @@ impl TimelineWidget {
                         &mut self.outliner,
                         &mut self.inline_rename,
                         &mut self.rename_focus_pending,
+                        &mut self.rename_stamp,
                     )
                 })
             } else {
@@ -1299,18 +1348,24 @@ impl TimelineWidget {
                         changed = true;
                     }
                 }
-                OutlinerAction::Delta { delta, label } => {
-                    if ws.apply_edit(&delta, label)?.is_some() {
-                        changed = true;
+                OutlinerAction::Delta { delta, label } => match ws.apply_edit(&delta, label) {
+                    Ok(Some(_)) => changed = true,
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.cancel_inline_rename();
+                        return Err(err.into());
                     }
-                }
+                },
                 OutlinerAction::ToggleCurvePin(track) => {
                     let _ = ws.toggle_pin_curve(track);
                     changed = true;
                 }
                 OutlinerAction::BeginRename(track) => {
-                    if self.inline_rename.begin(ws.doc(), track) {
+                    if Self::is_track_visible_in_header(ws, track)
+                        && self.inline_rename.begin(ws.doc(), track)
+                    {
                         self.rename_focus_pending = true;
+                        self.rename_stamp = Some(ws.doc().stamp());
                         changed = true;
                     }
                 }
@@ -1320,9 +1375,11 @@ impl TimelineWidget {
             let popup = self.context_menu.show_popup(ui, ws)?;
             changed |= popup.changed;
             if let Some(track) = popup.begin_rename
+                && Self::is_track_visible_in_header(ws, track)
                 && self.inline_rename.begin(ws.doc(), track)
             {
                 self.rename_focus_pending = true;
+                self.rename_stamp = Some(ws.doc().stamp());
                 changed = true;
             }
             if let Some(clip_id) = popup.drill_into_clip {
@@ -1449,7 +1506,9 @@ fn history_button(
 }
 
 pub(crate) fn toggle(ui: &Ui, label: &str, on: bool, width: f32, hint: &str) -> bool {
-    let _active = on.then(|| ui.push_style_color(StyleColor::Button, [0.19, 0.31, 0.40, 1.0]));
+    let _active = on.then(|| ui.push_style_color(StyleColor::Button, [0.20, 0.42, 0.62, 1.0]));
+    let _active_hover =
+        on.then(|| ui.push_style_color(StyleColor::ButtonHovered, [0.25, 0.49, 0.70, 1.0]));
     let clicked = ui.button_with_size(label, [width, 0.0]);
     tooltip(ui, hint);
     clicked

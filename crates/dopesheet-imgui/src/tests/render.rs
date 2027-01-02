@@ -1481,8 +1481,16 @@ fn v08_inspector_compound_single_undo_quat_discrete_and_breadcrumb_sequence() {
         .unwrap()
     );
     assert!(ws.pending_transaction().is_some());
-    assert!(ws.doc().active_preview_stamp().is_none());
+    assert!(ws.doc().active_preview_stamp().is_some());
+    assert_eq!(
+        ws.pending_transaction()
+            .unwrap()
+            .preview_stamp()
+            .map(|stamp| (stamp.lease, stamp.preview_seq)),
+        ws.doc().active_preview_stamp()
+    );
     ws.accept_pending().unwrap().unwrap();
+    assert!(ws.doc().active_preview_stamp().is_none());
     assert!((ws.doc().curve_track(ch_tracks[0]).unwrap().values()[0] - 0.9).abs() < 1e-9);
     ws.set_commit_policy(CommitPolicy::Immediate);
 

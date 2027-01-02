@@ -38,7 +38,9 @@ use dopesheet::view::{
     DenseCurveOutput, ExtrapolationVisibility, ViewMode, Viewport2D, VisibleClip,
     VisibleClipMediaSegment, YAxisMode,
 };
-use dopesheet::{DocId, MultiViewHost, PayloadId, ScalarCurveRef, SequenceWorkspace};
+use dopesheet::{
+    DocId, MultiViewHost, PanePlaybackInterval, PayloadId, ScalarCurveRef, SequenceWorkspace,
+};
 use dopesheet_imgui::{
     ClipContentPainter, CurveField, CurveFieldConfig, CurvePreset, PlaybackDrive,
     TimelineHistoryPanel, TimelineInspector, TimelineTheme, TimelineWidget, TimelineWidgetConfig,
@@ -182,6 +184,7 @@ struct StudioState {
     subseq_clip: (dopesheet::TrackId, dopesheet::ClipId),
     timeline: TimelineWidget,
     output: TimelineWidgetOutput,
+    intervals: Vec<PanePlaybackInterval>,
     inspector: TimelineInspector,
     history: TimelineHistoryPanel,
     waveform: Waveform,
@@ -781,6 +784,7 @@ impl StudioState {
             subseq_clip: (clip_track, c2),
             timeline: TimelineWidget::new(),
             output: TimelineWidgetOutput::default(),
+            intervals: Vec::new(),
             inspector: TimelineInspector::new(),
             history: TimelineHistoryPanel,
             waveform: Waveform,
@@ -798,18 +802,33 @@ impl StudioState {
     }
 
     fn draw_ui(&mut self, ui: &Ui) {
-        let mut intervals = Vec::new();
+        self.intervals.clear();
         if let Err(error) = self
             .sequence
             .active_host_mut()
-            .advance_frame_into(f64::from(ui.io().delta_time()), &mut intervals)
+            .advance_frame_into(f64::from(ui.io().delta_time()), &mut self.intervals)
         {
             self.status = Some(error.to_string());
         }
         let display = ui.io().display_size();
         let _pad = ui.push_style_var(StyleVar::WindowPadding([10.0, 10.0]));
         let _rounding = ui.push_style_var(StyleVar::WindowRounding(0.0));
+        let _frame_rounding = ui.push_style_var(StyleVar::FrameRounding(4.0));
+        let _window_bg = ui.push_style_color(StyleColor::WindowBg, [0.086, 0.094, 0.114, 1.0]);
+        let _child_bg = ui.push_style_color(StyleColor::ChildBg, [0.098, 0.106, 0.130, 1.0]);
+        let _border = ui.push_style_color(StyleColor::Border, [0.20, 0.23, 0.28, 0.85]);
         let _popup = ui.push_style_color(StyleColor::PopupBg, [0.08, 0.10, 0.14, 1.0]);
+        // Subtle neutral surface for inactive toolbar/filter buttons so bright accent fill is
+        // reserved strictly for toggled-on controls (Select/Snap/Warp/Loop/etc.).
+        let _btn = ui.push_style_color(StyleColor::Button, [0.15, 0.17, 0.21, 1.0]);
+        let _btn_hover = ui.push_style_color(StyleColor::ButtonHovered, [0.21, 0.24, 0.29, 1.0]);
+        let _btn_active = ui.push_style_color(StyleColor::ButtonActive, [0.25, 0.29, 0.36, 1.0]);
+        let _frame_bg = ui.push_style_color(StyleColor::FrameBg, [0.13, 0.15, 0.19, 1.0]);
+        let _frame_hover = ui.push_style_color(StyleColor::FrameBgHovered, [0.18, 0.21, 0.26, 1.0]);
+        let _frame_active = ui.push_style_color(StyleColor::FrameBgActive, [0.22, 0.26, 0.33, 1.0]);
+        let _header = ui.push_style_color(StyleColor::Header, [0.20, 0.26, 0.34, 1.0]);
+        let _header_hover = ui.push_style_color(StyleColor::HeaderHovered, [0.24, 0.34, 0.46, 1.0]);
+        let _header_active = ui.push_style_color(StyleColor::HeaderActive, [0.26, 0.40, 0.56, 1.0]);
         ui.window("##DopesheetStudioRoot")
             .position([0.0, 0.0], Condition::Always)
             .size(display, Condition::Always)

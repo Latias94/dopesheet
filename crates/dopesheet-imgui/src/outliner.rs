@@ -1,4 +1,4 @@
-use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, Key, MouseButton, Ui};
+use dear_imgui_rs::{DragDropPayloadCond, DragDropTargetFlags, ItemFlags, Key, MouseButton, Ui};
 use dopesheet::DocumentStamp;
 use dopesheet::format::format_unit_suffix as append_unit;
 use dopesheet::interaction::{EditCapabilities as Caps, Modifiers, SelectionSet};
@@ -46,10 +46,13 @@ pub(crate) fn filter_chip_bar(ui: &Ui, chips: &mut FilterChipState) -> bool {
     let search_width = toolbar.width.clamp(1.0, 184.0);
     toolbar.item(search_width);
     ui.set_next_item_width(search_width);
-    let mut changed = ui
-        .input_text("##track-search", &mut chips.name_query)
-        .hint("Search tracks")
-        .build();
+    let mut changed = {
+        // Keep Tab reserved for StudioFocusRing panel cycling instead of hijacking focus into search.
+        let _no_tab = ui.push_item_flag(ItemFlags::NO_TAB_STOP, true);
+        ui.input_text("##track-search", &mut chips.name_query)
+            .hint("Search tracks")
+            .build()
+    };
 
     toolbar.item(43.0);
     if toggle(
@@ -335,11 +338,24 @@ pub(crate) fn header_input(
     controller: &mut OutlinerController,
     rename: &mut InlineRenameState,
     rename_focus_pending: &mut bool,
+    rename_stamp: &mut Option<DocumentStamp>,
 ) -> Option<OutlinerAction> {
     let panes = ws.session().viewport.pane_y_ranges();
-    let (top, bottom) = panes.dopesheet.or(panes.graph)?;
+    let Some((top, bottom)) = panes.dopesheet.or(panes.graph) else {
+        if rename.is_active() {
+            rename.cancel();
+            *rename_focus_pending = false;
+            *rename_stamp = None;
+        }
+        return None;
+    };
     let right = (width - 4.0).max(0.0);
     if top >= bottom || right <= 0.0 {
+        if rename.is_active() {
+            rename.cancel();
+            *rename_focus_pending = false;
+            *rename_stamp = None;
+        }
         return None;
     }
     let min = panel.point([0.0, top]);
@@ -347,17 +363,41 @@ pub(crate) fn header_input(
     let _clip = ui.push_clip_rect(min, max, true);
     let mut action = None;
     let rows = ws.header_rows();
+    let row_is_visible = |track: TrackId| {
+        rows.iter().any(|row| {
+            row.track_id == track
+                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+        })
+    };
 
-    // F2 begins inline rename for the primary selected track when no rename is active.
+    // Cancel any active inline rename whose target row is no longer visible, editable, or fresh.
+    if let Some(active_track) = rename.active_track()
+        && (!row_is_visible(active_track)
+            || !ws.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
+            || ws.doc().ensure_track_editable(active_track).is_err()
+            || rename_stamp.is_some_and(|stamp| stamp != ws.doc().stamp()))
+    {
+        rename.cancel();
+        *rename_focus_pending = false;
+        *rename_stamp = None;
+    }
+
+    // F2 begins inline rename for the primary selected track only when its row is visible.
     if !rename.is_active()
         && ui.is_window_focused()
         && !ui.io().want_text_input()
         && ui.is_key_pressed_with_repeat(Key::F2, false)
         && ws.edit_capabilities().contains(Caps::TRACK_PROPERTIES)
         && let Some(track) = ws.session().selection.primary_track()
+        && rows.iter().any(|row| {
+            row.track_id == track
+                && !row.effective_locked
+                && row.row_y_px.max(top) < (row.row_y_px + row.height_px).min(bottom)
+        })
         && rename.begin(ws.doc(), track)
     {
         *rename_focus_pending = true;
+        *rename_stamp = Some(ws.doc().stamp());
     }
 
     for &row in rows {
@@ -375,6 +415,7 @@ pub(crate) fn header_input(
                 controller,
                 rename,
                 rename_focus_pending,
+                rename_stamp,
                 [right, row_top, row_bottom],
             )
             .or(action);
@@ -436,6 +477,7 @@ fn row_input(
     controller: &mut OutlinerController,
     rename: &mut InlineRenameState,
     rename_focus_pending: &mut bool,
+    rename_stamp: &mut Option<DocumentStamp>,
     [right, row_top, row_bottom]: [f32; 3],
 ) -> Option<OutlinerAction> {
     let doc = ws.doc();
@@ -470,7 +512,11 @@ fn row_input(
         let deactivated = ui.is_item_deactivated();
         if escaped {
             rename.cancel();
+            *rename_focus_pending = false;
+            *rename_stamp = None;
         } else if enter_pressed || deactivated {
+            *rename_focus_pending = false;
+            *rename_stamp = None;
             match rename.commit(doc) {
                 Ok(Some(delta)) => {
                     action = Some(OutlinerAction::Delta {
