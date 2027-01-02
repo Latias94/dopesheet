@@ -1635,6 +1635,15 @@ fn map_parent_to_child_core(
     }
 }
 
+fn in_media_domain(source: Exact, media: TickRange, mode: ClipLoopMode) -> bool {
+    let lo = Exact::ticks(media.start());
+    let hi = Exact::ticks(media.end());
+    match mode {
+        ClipLoopMode::Loop => source >= lo && source < hi,
+        ClipLoopMode::PingPong | ClipLoopMode::Clamp => source >= lo && source <= hi,
+    }
+}
+
 fn unfold_for_lap(
     source: Exact,
     media: TickRange,
@@ -1755,6 +1764,9 @@ fn map_child_to_parent_linear(
             ParentTimeMap::OutOfBounds(parent)
         });
     };
+    if !in_media_domain(source_exact, media, clip.loop_mode) {
+        return None;
+    }
 
     if let Some((lap, reversed)) = pinned_lap {
         let unfolded = unfold_for_lap(source_exact, media, clip.loop_mode, lap, reversed)?;
@@ -1899,22 +1911,34 @@ fn collect_monotone_breakpoints(clip: &Clip, curve: &CurveTrack) -> Vec<TickReal
             continue;
         }
         let tan1 = tangents[i + 1];
-        let x0 = t_i as f64;
-        let x3 = t_next as f64;
+        let span_i128 = t_next - t_i;
+        let span = span_i128 as f64;
+        if !(span > 0.0 && span.is_finite()) {
+            continue;
+        }
+        let ((out_dt, out_dv), (in_dt, in_dv)) =
+            crate::curve::monotone_span_handles(span, &tan0, &tan1);
         let y0 = values[i];
         let y3 = curve.pre_value_by_key(keys[i + 1]).unwrap_or(values[i + 1]);
-        let x1 = x0 + tan0.out_dt;
-        let y1 = y0 + tan0.out_dv;
-        let x2 = x3 + tan1.in_dt;
-        let y2 = y3 + tan1.in_dv;
+        let y1 = y0 + out_dv;
+        let y2 = y3 + in_dv;
         let (roots, count) = cubic_bezier_extrema_t(y0, y1, y2, y3);
+        let base_local_ticks = t_i - phase;
         for &t in &roots[..count] {
-            let x = eval_cubic_1d(x0, x1, x2, x3, t);
-            if x.is_finite() {
-                let local_f = x - phase as f64;
-                if local_f > 0.0
-                    && local_f < clip.duration.0 as f64
-                    && let Ok(local_tr) = TickReal::try_from_f64(local_f)
+            let dx = eval_cubic_1d(0.0, out_dt, span + in_dt, span, t);
+            if !dx.is_finite() {
+                continue;
+            }
+            let whole = libm::floor(dx);
+            let frac = dx - whole;
+            if let Ok(frac_tr) = TickReal::try_from_f64(frac) {
+                let local_whole = base_local_ticks.saturating_add(whole as i128);
+                if local_whole >= 0
+                    && local_whole <= i128::from(clip.duration.0)
+                    && let Some(local_tr) =
+                        TickReal::from_tick(Tick(local_whole as i64)).checked_add(frac_tr)
+                    && local_tr > TickReal::ZERO
+                    && local_tr < dur
                 {
                     pts.push(local_tr);
                 }
@@ -1926,6 +1950,37 @@ fn collect_monotone_breakpoints(clip: &Clip, curve: &CurveTrack) -> Vec<TickReal
     pts
 }
 
+fn left_limit_source_tick_at(clip: &Clip, curve: &CurveTrack, u: TickReal) -> Option<TickReal> {
+    let phase = TickReal::from_tick(clip.warp_phase_offset);
+    let pos = phase.checked_add(u)?;
+    if (pos.raw_q64_64() as u64) == 0 {
+        let tick = pos.floor_tick();
+        if let Ok(idx) = curve.times().binary_search(&tick) {
+            let offset = if idx == 0 {
+                if curve.times().len() <= 1 {
+                    curve.values()[0]
+                } else {
+                    curve
+                        .pre_value_by_key(curve.dense_to_key()[0])
+                        .unwrap_or(curve.values()[0])
+                }
+            } else if curve.tangents()[idx - 1].interpolation
+                == crate::curve::Interpolation::Constant
+            {
+                curve.values()[idx - 1]
+            } else {
+                curve
+                    .pre_value_by_key(curve.dense_to_key()[idx])
+                    .unwrap_or(curve.values()[idx])
+            };
+            let origin = TickReal::from_tick(clip.source_in);
+            let off_tr = TickReal::try_from_f64(offset).ok()?;
+            return origin.checked_add(off_tr);
+        }
+    }
+    clip.source_tick_at(u, Some(curve)).ok()
+}
+
 fn map_child_to_parent_curve(
     clip: &Clip,
     curve: &CurveTrack,
@@ -1933,13 +1988,21 @@ fn map_child_to_parent_curve(
     pinned_lap: Option<(i128, bool)>,
     anchor: TickReal,
 ) -> Option<ParentTimeMap> {
+    const MAX_INVERSE_RESIDUAL_Q64_64: u128 = 1u128 << TickReal::FRAC_BITS;
+
     let clip_range = clip.range().ok()?;
     let clip_start = TickReal::from_tick(clip_range.start());
+    let clip_end = TickReal::from_tick(clip_range.end());
+    let dur = TickReal::from_tick(clip.duration);
     let breakpoints = collect_monotone_breakpoints(clip, curve);
 
     // Build target unfolded source values to solve against.
     let mut targets = Vec::new();
+    let mut window_truncated = false;
     if let Some(media) = clip.loop_range().ok()? {
+        if !in_media_domain(source_exact, media, clip.loop_mode) {
+            return None;
+        }
         if let Some((lap, reversed)) = pinned_lap {
             let unfolded = unfold_for_lap(source_exact, media, clip.loop_mode, lap, reversed)?;
             targets.push(unfolded.quantize().ok()?);
@@ -1958,9 +2021,31 @@ fn map_child_to_parent_curve(
             let m0 = i128::from(media.start().0);
             let lap_lo = (min_s - m0).div_euclid(width);
             let lap_hi = (max_s - m0).div_euclid(width);
-            let max_span = lap_hi.saturating_sub(lap_lo).min(32);
-            for offset in 0..=max_span {
-                let lap = lap_lo + offset;
+
+            // Center the 33-lap search window around the anchor's unfolded lap.
+            let anchor_local = anchor
+                .clamp(clip_start, clip_end)
+                .checked_sub(clip_start)
+                .unwrap_or(TickReal::ZERO);
+            let anchor_unfolded = clip.source_tick_at(anchor_local, Some(curve)).ok()?;
+            let anchor_lap = (i128::from(anchor_unfolded.floor_tick().0) - m0).div_euclid(width);
+            let (search_lo, search_hi) = if lap_hi.saturating_sub(lap_lo) <= 32 {
+                (lap_lo, lap_hi)
+            } else {
+                window_truncated = true;
+                let center = anchor_lap.clamp(lap_lo, lap_hi);
+                let mut lo = center.saturating_sub(16);
+                let mut hi = lo.saturating_add(32);
+                if lo < lap_lo {
+                    lo = lap_lo;
+                    hi = lap_lo.saturating_add(32).min(lap_hi);
+                } else if hi > lap_hi {
+                    hi = lap_hi;
+                    lo = lap_hi.saturating_sub(32).max(lap_lo);
+                }
+                (lo, hi)
+            };
+            for lap in search_lo..=search_hi {
                 let reversed = clip.loop_mode == ClipLoopMode::PingPong && (lap & 1) != 0;
                 if let Some(unfolded) =
                     unfold_for_lap(source_exact, media, clip.loop_mode, lap, reversed)
@@ -1982,30 +2067,54 @@ fn map_child_to_parent_curve(
         for pair in breakpoints.windows(2) {
             let (u_a, u_b) = (pair[0], pair[1]);
             let va = clip.source_tick_at(u_a, Some(curve)).ok()?;
-            let vb = clip.source_tick_at(u_b, Some(curve)).ok()?;
-            for (u_end, v_end) in [(u_a, va), (u_b, vb)] {
+            let vb_left = left_limit_source_tick_at(clip, curve, u_b)?;
+            let vb_right = clip.source_tick_at(u_b, Some(curve)).ok()?;
+            let has_right_jump = vb_right != vb_left;
+            if has_right_jump {
+                all_constant = false;
+            }
+            let u_b_in = if has_right_jump {
+                TickReal(u_b.0 - 1)
+            } else {
+                u_b
+            };
+            for (u_end, v_end) in [(u_a, va), (u_b_in, vb_left)] {
                 let err = v_end.0.abs_diff(target.0);
                 let parent_end = clip_start.checked_add(u_end)?;
                 if closest_endpoint.is_none_or(|(e, _)| err < e) {
                     closest_endpoint = Some((err, parent_end));
                 }
             }
-            if va == vb {
+            if u_b == dur && has_right_jump {
+                let err = vb_right.0.abs_diff(target.0);
+                let parent_end = clip_start.checked_add(dur)?;
+                if closest_endpoint.is_none_or(|(e, _)| err < e) {
+                    closest_endpoint = Some((err, parent_end));
+                }
+                if *target == vb_right {
+                    matches.push(parent_end);
+                }
+            }
+            if va == vb_left {
                 if *target == va {
                     let parent_a = clip_start.checked_add(u_a)?;
-                    let parent_b = clip_start.checked_add(u_b)?;
+                    let parent_b = clip_start.checked_add(u_b_in)?;
                     matches.push(anchor.clamp(parent_a, parent_b));
                 }
                 continue;
             }
             all_constant = false;
-            let (v_lo, v_hi) = if va <= vb { (va, vb) } else { (vb, va) };
+            let (v_lo, v_hi) = if va <= vb_left {
+                (va, vb_left)
+            } else {
+                (vb_left, va)
+            };
             if *target < v_lo || *target > v_hi {
                 continue;
             }
-            let ascending = va < vb;
+            let ascending = va < vb_left;
             let mut lo = u_a.0;
-            let mut hi = u_b.0;
+            let mut hi = u_b_in.0;
             for _ in 0..96 {
                 if hi - lo <= 1 {
                     break;
@@ -2030,12 +2139,16 @@ fn map_child_to_parent_curve(
             }
             let v_lo_f = clip.source_tick_at(TickReal(lo), Some(curve)).ok()?;
             let v_hi_f = clip.source_tick_at(TickReal(hi), Some(curve)).ok()?;
-            let best_u = if v_lo_f.0.abs_diff(target.0) <= v_hi_f.0.abs_diff(target.0) {
-                TickReal(lo)
+            let err_lo = v_lo_f.0.abs_diff(target.0);
+            let err_hi = v_hi_f.0.abs_diff(target.0);
+            let (best_u, best_err) = if err_lo <= err_hi {
+                (TickReal(lo), err_lo)
             } else {
-                TickReal(hi)
+                (TickReal(hi), err_hi)
             };
-            matches.push(clip_start.checked_add(best_u)?);
+            if best_err <= MAX_INVERSE_RESIDUAL_Q64_64 {
+                matches.push(clip_start.checked_add(best_u)?);
+            }
         }
     }
 
@@ -2048,7 +2161,7 @@ fn map_child_to_parent_curve(
         let (_, closest) = closest_endpoint?;
         return Some(ParentTimeMap::OutOfBounds(closest));
     }
-    if matches.len() == 1 {
+    if matches.len() == 1 && !window_truncated {
         return Some(ParentTimeMap::Unique(matches[0]));
     }
     let best = matches
@@ -2115,6 +2228,20 @@ pub fn compute_child_active_range_for_child(
             let f_hi = fold_media_tick(u_hi, media.start(), media.end(), clip.loop_mode).ok()?;
             if f_lo.lap == f_hi.lap {
                 (f_lo.folded.min(f_hi.folded), f_lo.folded.max(f_hi.folded))
+            } else if clip.loop_mode == ClipLoopMode::PingPong && f_hi.lap == f_lo.lap + 1 {
+                // Spanning < 1 media period across a single PingPong turn boundary stays bounded
+                // by the folded endpoints and the turn extremum (media.end() or media.start()).
+                if (f_lo.lap & 1) == 0 {
+                    (
+                        f_lo.folded.min(f_hi.folded),
+                        TickReal::from_tick(media.end()),
+                    )
+                } else {
+                    (
+                        TickReal::from_tick(media.start()),
+                        f_lo.folded.max(f_hi.folded),
+                    )
+                }
             } else {
                 (
                     TickReal::from_tick(media.start()),
@@ -2302,5 +2429,223 @@ mod mapping_tests {
         let inv = map_child_to_parent_detailed(&doc, None, clip_ref, child_t, None, Some(p_left))
             .unwrap();
         assert!(inv.time().0.abs_diff(p_left.0) <= (1_u128 << 50));
+    }
+
+    #[test]
+    fn curve_warp_inverse_handles_media_domain_high_laps_jumps_relative_bezier_and_pingpong_range()
+    {
+        // 1. Out-of-media child_time on looped curve clip returns None (never falsely parent = 15).
+        let mut doc = TimelineDoc::new(DocId(11));
+        let mut lin = CurveTrack::default();
+        lin.insert_key(CurveKey::new(
+            Tick(0),
+            0.0,
+            KeyTangent {
+                interpolation: Interpolation::Linear,
+                ..KeyTangent::default()
+            },
+        ))
+        .unwrap();
+        lin.insert_key(CurveKey::new(Tick(1_000), 1_000.0, KeyTangent::default()))
+            .unwrap();
+        let warp = doc.add_track(None, TrackKind::Curve(lin)).unwrap();
+        let track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let mut looped =
+            Clip::new(tr(0, 1_000), Tick(0), FrameRate::default(), PayloadId(1)).unwrap();
+        looped.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp));
+        looped.available_range = Some(tr(0, 10));
+        looped.loop_mode = ClipLoopMode::Loop;
+        let looped_id = doc.add_clip(track, looped).unwrap();
+        let looped_ref = doc.clip(looped_id).unwrap();
+
+        assert_eq!(
+            map_child_to_parent_detailed(
+                &doc,
+                None,
+                looped_ref,
+                TickReal::from_tick(Tick(15)),
+                None,
+                Some(TickReal::from_tick(Tick(15))),
+            ),
+            None
+        );
+
+        // 2. >32-lap looped clip (100 laps) inverts around anchor's lap (lap 60 -> parent ~604).
+        let anchor_lap60 = TickReal::from_tick(Tick(604));
+        let inv60 = map_child_to_parent_detailed(
+            &doc,
+            None,
+            looped_ref,
+            TickReal::from_tick(Tick(4)),
+            None,
+            Some(anchor_lap60),
+        )
+        .unwrap();
+        assert!(matches!(inv60, ParentTimeMap::NearestBranch(_)));
+        assert!(inv60.time().0.abs_diff(anchor_lap60.0) <= (1_u128 << 40));
+
+        // 3. Constant span & pre_value jump: unreachable jump value returns OutOfBounds, not Unique!
+        let mut jump_curve = CurveTrack::default();
+        jump_curve
+            .insert_key(CurveKey::new(
+                Tick(0),
+                0.0,
+                KeyTangent {
+                    interpolation: Interpolation::Constant,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        let mut k1 = CurveKey::new(
+            Tick(100),
+            80.0,
+            KeyTangent {
+                interpolation: Interpolation::Linear,
+                ..KeyTangent::default()
+            },
+        );
+        k1.pre_value = Some(20.0);
+        jump_curve.insert_key(k1).unwrap();
+        jump_curve
+            .insert_key(CurveKey::new(Tick(200), 100.0, KeyTangent::default()))
+            .unwrap();
+        let jump_warp = doc.add_track(None, TrackKind::Curve(jump_curve)).unwrap();
+        let mut jc = Clip::new(tr(0, 200), Tick(0), FrameRate::default(), PayloadId(2)).unwrap();
+        jc.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(jump_warp));
+        let jc_track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let jc_id = doc.add_clip(jc_track, jc).unwrap();
+        let jc_ref = doc.clip(jc_id).unwrap();
+
+        let unreachable = map_child_to_parent_detailed(
+            &doc,
+            None,
+            jc_ref,
+            TickReal::from_tick(Tick(50)),
+            None,
+            Some(TickReal::from_tick(Tick(100))),
+        )
+        .unwrap();
+        assert!(matches!(unreachable, ParentTimeMap::OutOfBounds(_)));
+
+        // Linear span into dual-valued pre_value (0 -> -20, jump to +80): -10 is Unique(50), 50 is OutOfBounds.
+        let mut dual_curve = CurveTrack::default();
+        dual_curve
+            .insert_key(CurveKey::new(
+                Tick(0),
+                0.0,
+                KeyTangent {
+                    interpolation: Interpolation::Linear,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        let mut dk1 = CurveKey::new(
+            Tick(100),
+            80.0,
+            KeyTangent {
+                interpolation: Interpolation::Linear,
+                ..KeyTangent::default()
+            },
+        );
+        dk1.pre_value = Some(-20.0);
+        dual_curve.insert_key(dk1).unwrap();
+        dual_curve
+            .insert_key(CurveKey::new(Tick(200), 100.0, KeyTangent::default()))
+            .unwrap();
+        let dual_warp = doc.add_track(None, TrackKind::Curve(dual_curve)).unwrap();
+        let mut dc = Clip::new(tr(0, 200), Tick(0), FrameRate::default(), PayloadId(6)).unwrap();
+        dc.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(dual_warp));
+        let dc_track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let dc_id = doc.add_clip(dc_track, dc).unwrap();
+        let dc_ref = doc.clip(dc_id).unwrap();
+        let hit_pre = map_child_to_parent_detailed(
+            &doc,
+            None,
+            dc_ref,
+            TickReal::from_tick(Tick(-10)),
+            None,
+            Some(TickReal::from_tick(Tick(50))),
+        )
+        .unwrap();
+        assert!(matches!(hit_pre, ParentTimeMap::Unique(_)));
+        assert!(hit_pre.time().0.abs_diff(TickReal::from_tick(Tick(50)).0) <= (1_u128 << 40));
+        let miss_gap = map_child_to_parent_detailed(
+            &doc,
+            None,
+            dc_ref,
+            TickReal::from_tick(Tick(50)),
+            None,
+            Some(TickReal::from_tick(Tick(100))),
+        )
+        .unwrap();
+        assert!(matches!(miss_gap, ParentTimeMap::OutOfBounds(_)));
+
+        // 4. Relative Bezier breakpoints near 2^60 preserve interior extrema precision,
+        // and over-long weighted handles use monotone_span_handles clamping.
+        let base = 1i64 << 60;
+        let mut high_curve = CurveTrack::default();
+        high_curve
+            .insert_key(CurveKey::new(
+                Tick(base),
+                0.0,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    out_dt: 300.0,
+                    out_dv: 1200.0,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        high_curve
+            .insert_key(CurveKey::new(
+                Tick(base + 100),
+                50.0,
+                KeyTangent {
+                    in_dt: -300.0,
+                    in_dv: 500.0,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        let high_warp = doc.add_track(None, TrackKind::Curve(high_curve)).unwrap();
+        let mut hc = Clip::new(tr(0, 100), Tick(0), FrameRate::default(), PayloadId(3)).unwrap();
+        hc.warp_phase_offset = Tick(base);
+        hc.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(high_warp));
+        let hc_track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let hc_id = doc.add_clip(hc_track, hc).unwrap();
+        let hc_ref = doc.clip(hc_id).unwrap();
+        let bps = collect_monotone_breakpoints(hc_ref, doc.curve_track(high_warp).unwrap());
+        assert!(
+            bps.len() >= 3,
+            "expected interior Bezier extremum breakpoint near 2^60, got {bps:?}"
+        );
+        // Verify inversion on the descending half after the extremum near 2^60 succeeds!
+        let p_desc = TickReal::from_tick(Tick(80));
+        let c_desc = map_parent_to_child_with_doc(&doc, None, hc_ref, p_desc).unwrap();
+        let inv_desc =
+            map_child_to_parent_detailed(&doc, None, hc_ref, c_desc, None, Some(p_desc)).unwrap();
+        assert!(inv_desc.time().0.abs_diff(p_desc.0) <= (1_u128 << 50));
+
+        // 5. PingPong active range across a single turn boundary ([90, 110] on [0, 100)) -> [90, 100].
+        let mut pp = Clip::new(tr(0, 20), Tick(90), FrameRate::default(), PayloadId(4)).unwrap();
+        pp.available_range = Some(tr(0, 100));
+        pp.loop_mode = ClipLoopMode::PingPong;
+        let pp_active = compute_child_active_range(&doc, &pp).unwrap();
+        assert_eq!(pp_active, tr(90, 100));
+
+        // Turn at media.start() ([190, 210] on [0, 100)) -> [0, 10].
+        let mut pp2 = Clip::new(tr(0, 20), Tick(190), FrameRate::default(), PayloadId(5)).unwrap();
+        pp2.available_range = Some(tr(0, 100));
+        pp2.loop_mode = ClipLoopMode::PingPong;
+        let pp2_active = compute_child_active_range(&doc, &pp2).unwrap();
+        assert_eq!(pp2_active, tr(0, 10));
     }
 }

@@ -306,7 +306,14 @@ pub fn plan_paste_keys(
                 },
                 KeyTrack::Curve(_),
             ) => {
-                let mut effective_anchor = *anchor_value;
+                let mut effective_anchor = if options.reverse_time
+                    && let Some(&(_, last_orig)) = keys.last()
+                {
+                    let prev_orig = keys.len().checked_sub(2).map(|i| keys[i].1);
+                    reverse_curve_key(last_orig, prev_orig).value
+                } else {
+                    *anchor_value
+                };
                 let mirror_pivot = if options.mirror_value {
                     Some(if let Some(p) = options.mirror_pivot {
                         p
@@ -909,6 +916,11 @@ pub fn plan_set_key_tangents(
             let tangent = &mut keys[index].tangent;
             tangent.interpolation = interp.unwrap_or(tangent.interpolation);
             tangent.tangent_mode = tangent_mode.unwrap_or(tangent.tangent_mode);
+            if tangent.tangent_mode != TangentMode::Aligned {
+                tangent
+                    .flags
+                    .set(crate::curve::TangentFlags::MIRRORED_WEIGHT, false);
+            }
         }
         if recalc_neighbors {
             scratch.run(&mut keys, indices, curve.smooth_mode, curve.cyclic_handles)?;
@@ -2345,5 +2357,69 @@ mod tests {
             ),
             Err(CoreError::NonFiniteOrOutOfDomain(_))
         ));
+    }
+
+    #[test]
+    fn set_key_tangents_clears_mirrored_weight_off_aligned_and_reverse_relative_paste_aligns() {
+        use crate::curve::TangentFlags;
+
+        let mut doc = TimelineDoc::new(DocId(811));
+        let mut weighted = scalar(0, 2.0);
+        weighted.tangent = KeyTangent {
+            in_dt: -2.0,
+            in_dv: -2.0,
+            out_dt: 2.0,
+            out_dv: 2.0,
+            interpolation: Interpolation::CubicBezier,
+            tangent_mode: TangentMode::Aligned,
+            flags: TangentFlags::WEIGHTED | TangentFlags::MIRRORED_WEIGHT,
+        };
+        let (src, [k0, k1]) = add_curve(&mut doc, [weighted, scalar(10, 8.0)]);
+
+        // Switching tangent_mode away from Aligned must clear MIRRORED_WEIGHT.
+        let delta = plan_set_key_tangents(
+            &doc,
+            &selection([(src, k0)]),
+            None,
+            Some(TangentMode::Free),
+            false,
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        let after = doc.curve_track(src).unwrap().key(k0).unwrap().tangent;
+        assert_eq!(after.tangent_mode, TangentMode::Free);
+        assert!(after.is_weighted());
+        assert!(!after.is_mirrored_weight());
+
+        // Reverse + RelativeToTrackAtTarget aligns the reversed first key (last copied key)
+        // with the destination track's value at target_tick.
+        let clipboard = plan_copy_keys(&doc, &selection([(src, k0), (src, k1)])).unwrap();
+        let (dst, _) = add_curve(&mut doc, [scalar(0, 100.0), scalar(200, 100.0)]);
+        let paste = plan_paste_keys(
+            &doc,
+            &clipboard,
+            PasteOptions {
+                time_mode: PasteTimeMode::AtPlayhead(Tick(50)),
+                value_mode: PasteValueMode::RelativeToTrackAtTarget,
+                track_mapping: TrackMapping::SingleTargetTrack(dst),
+                reverse_time: true,
+                mirror_value: true,
+                mirror_pivot: Some(5.0),
+                ..PasteOptions::default()
+            },
+        )
+        .unwrap()
+        .into_delta()
+        .unwrap();
+        apply_delta(&mut doc, &paste).unwrap().into_inner().unwrap();
+        let out = doc.curve_track(dst).unwrap();
+        // Key landing at target_tick = 50 (from k1=8.0, mirrored around 5.0 -> 2.0) aligns to 100.0.
+        // Key landing at tick = 60 (from k0=2.0, mirrored around 5.0 -> 8.0) shifts by +98.0 -> 106.0.
+        let idx50 = out.times().binary_search(&Tick(50)).unwrap();
+        let idx60 = out.times().binary_search(&Tick(60)).unwrap();
+        assert!((out.values()[idx50] - 100.0).abs() < 1e-12);
+        assert!((out.values()[idx60] - 106.0).abs() < 1e-12);
     }
 }

@@ -120,6 +120,27 @@ fn resolved_curve_times(doc: &TimelineDoc, track: TrackId, read_view: ReadView) 
     }
 }
 
+#[inline]
+fn component_velocity(p0: f64, p1: f64, dt_sec: f64) -> f64 {
+    let diff = p1 - p0;
+    if diff.is_finite() {
+        diff / dt_sec
+    } else {
+        (p1 / dt_sec) - (p0 / dt_sec)
+    }
+}
+
+#[inline]
+fn instantaneous_speed(p0: [f64; 2], p1: [f64; 2], dt_sec: f64) -> f64 {
+    if !(dt_sec > 0.0 && dt_sec.is_finite()) {
+        return 0.0;
+    }
+    let vx = component_velocity(p0[0], p1[0], dt_sec);
+    let vy = component_velocity(p0[1], p1[1], dt_sec);
+    let speed = libm::hypot(vx, vy);
+    if speed.is_finite() { speed } else { 0.0 }
+}
+
 /// Samples a 2D motion path `(x(t), y(t))` over `range` into `out`, clearing and reusing its
 /// existing allocation (`0 B` heap allocation once warmed up).
 ///
@@ -153,18 +174,20 @@ pub fn sample_motion_path_2d(
         let y = sample_track(doc, tracks[1], read_view, t, &mut cursor_y)?;
         let is_keyframe = x_times.binary_search(&range.start()).is_ok()
             || y_times.binary_search(&range.start()).is_ok();
-        let speed = if let Some(next_tick) = range.start().checked_add(Tick(1)) {
-            let t2 = TickReal::from_tick(next_tick);
-            let x2 = sample_track(doc, tracks[0], read_view, t2, &mut cursor_x)?;
-            let y2 = sample_track(doc, tracks[1], read_view, t2, &mut cursor_y)?;
-            let s = libm::hypot(x2 - x, y2 - y) * tps;
-            if s.is_finite() { s } else { 0.0 }
-        } else if let Some(prev_tick) = range.start().checked_sub(Tick(1)) {
-            let t0 = TickReal::from_tick(prev_tick);
-            let x0 = sample_track(doc, tracks[0], read_view, t0, &mut cursor_x)?;
-            let y0 = sample_track(doc, tracks[1], read_view, t0, &mut cursor_y)?;
-            let s = libm::hypot(x - x0, y - y0) * tps;
-            if s.is_finite() { s } else { 0.0 }
+        let speed = if tps > 0.0 {
+            if let Some(next_tick) = range.start().checked_add(Tick(1)) {
+                let t2 = TickReal::from_tick(next_tick);
+                let x2 = sample_track(doc, tracks[0], read_view, t2, &mut cursor_x)?;
+                let y2 = sample_track(doc, tracks[1], read_view, t2, &mut cursor_y)?;
+                instantaneous_speed([x, y], [x2, y2], 1.0 / tps)
+            } else if let Some(prev_tick) = range.start().checked_sub(Tick(1)) {
+                let t0 = TickReal::from_tick(prev_tick);
+                let x0 = sample_track(doc, tracks[0], read_view, t0, &mut cursor_x)?;
+                let y0 = sample_track(doc, tracks[1], read_view, t0, &mut cursor_y)?;
+                instantaneous_speed([x0, y0], [x, y], 1.0 / tps)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -226,12 +249,7 @@ pub fn sample_motion_path_2d(
                 (i - 1, i + 1)
             };
             let dt_sec = out[b].tick.diff_f64(out[a].tick) / tps;
-            if dt_sec > 0.0 && dt_sec.is_finite() {
-                let dx = out[b].position[0] - out[a].position[0];
-                let dy = out[b].position[1] - out[a].position[1];
-                let speed = libm::hypot(dx, dy) / dt_sec;
-                out[i].speed = if speed.is_finite() { speed } else { 0.0 };
-            }
+            out[i].speed = instantaneous_speed(out[a].position, out[b].position, dt_sec);
         }
     }
 
@@ -362,5 +380,27 @@ mod tests {
         .unwrap();
         assert!((committed[4].position[0] - 3.0).abs() < 1e-12);
         assert!((preview[4].position[0] - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overflow_safe_velocity_handles_extreme_positions_with_representable_speed() {
+        let mut doc = TimelineDoc::new(DocId(702));
+        let mut x = CurveTrack::default();
+        x.insert_key(linear_key(0, -1e308)).unwrap();
+        x.insert_key(linear_key(10 * FLICKS_PER_SECOND, 1e308))
+            .unwrap();
+        let mut y = CurveTrack::default();
+        y.insert_key(linear_key(0, 0.0)).unwrap();
+        y.insert_key(linear_key(10 * FLICKS_PER_SECOND, 0.0))
+            .unwrap();
+        let tx = doc.add_track(None, TrackKind::Curve(x)).unwrap();
+        let ty = doc.add_track(None, TrackKind::Curve(y)).unwrap();
+
+        let range = TickRange::try_new(Tick(0), Tick(10 * FLICKS_PER_SECOND)).unwrap();
+        let mut buf = Vec::new();
+        sample_motion_path_2d(&doc, [tx, ty], range, 2, ReadView::Committed, &mut buf).unwrap();
+        assert_eq!(buf.len(), 2);
+        assert!((buf[0].speed - 2e307).abs() / 2e307 < 1e-12);
+        assert!((buf[1].speed - 2e307).abs() / 2e307 < 1e-12);
     }
 }

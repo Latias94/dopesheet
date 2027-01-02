@@ -726,20 +726,39 @@ pub fn plan_euler_filter(
                 continue;
             }
 
-            let Some(prev) = prev_aligned else {
+            let Some(prev_al) = prev_aligned else {
                 prev_aligned = Some(cur);
                 i0 += 1;
                 i1 += 1;
                 i2 += 1;
                 continue;
             };
+            // Reference each axis's actual predecessor so staggered intermediate keys
+            // (e.g. [0, 120, 240, 360]) are never pulled back to an earlier aligned knot.
+            let prev = [
+                if i0 > 0 {
+                    staged[0][i0 - 1].value
+                } else {
+                    prev_al[0]
+                },
+                if i1 > 0 {
+                    staged[1][i1 - 1].value
+                } else {
+                    prev_al[1]
+                },
+                if i2 > 0 {
+                    staged[2][i2 - 1].value
+                } else {
+                    prev_al[2]
+                },
+            ];
 
             let cand_keep = [
                 unwrap_angle_near(cur[0], prev[0], turn),
                 unwrap_angle_near(cur[1], prev[1], turn),
                 unwrap_angle_near(cur[2], prev[2], turn),
             ];
-            let mut chosen = cand_keep;
+            let mut chosen = cur;
             let mut did_flip = false;
 
             if libm::cos(cur[middle] * to_rad).abs() > 1e-8 {
@@ -763,18 +782,20 @@ pub fn plan_euler_filter(
                 }
             }
 
-            for a in 0..3 {
-                let key = &mut staged[a][idxs[a]];
-                key.value = chosen[a];
-                if key.pre_value.is_some() {
-                    key.pre_value = Some(chosen[a]);
+            if did_flip {
+                for a in 0..3 {
+                    let key = &mut staged[a][idxs[a]];
+                    key.value = chosen[a];
+                    if key.pre_value.is_some() {
+                        key.pre_value = Some(chosen[a]);
+                    }
+                    if a == middle {
+                        key.tangent.in_dv = -key.tangent.in_dv;
+                        key.tangent.out_dv = -key.tangent.out_dv;
+                    }
                 }
-                if did_flip && a == middle {
-                    key.tangent.in_dv = -key.tangent.in_dv;
-                    key.tangent.out_dv = -key.tangent.out_dv;
-                }
+                flipped_any = true;
             }
-            flipped_any |= did_flip;
             prev_aligned = Some(chosen);
             i0 += 1;
             i1 += 1;
@@ -791,9 +812,22 @@ pub fn plan_euler_filter(
     }
 
     let mut delta = EditDelta::new(doc, Vec::new());
+    let mut tangent_recalc = TangentRecalc::default();
     for axis in 0..3 {
         let track = tracks[axis];
         let curve = curves[axis];
+        let touched: Vec<usize> = (0..staged[axis].len())
+            .filter(|&idx| !same_key(curve_key(curve, idx), staged[axis][idx]))
+            .collect();
+        if touched.is_empty() {
+            continue;
+        }
+        tangent_recalc.run(
+            &mut staged[axis],
+            touched,
+            curve.smooth_mode,
+            curve.cyclic_handles,
+        )?;
         let ids = curve.dense_to_key();
         let mut changes = Vec::new();
         for (idx, &updated) in staged[axis].iter().enumerate() {
@@ -999,6 +1033,68 @@ fn validate_warp_track_candidate(
     Ok(())
 }
 
+fn linear_warp_is_provably_f64_exact(
+    window: (Tick, Tick),
+    speed: f64,
+    origin: TickReal,
+    linear_ends: (TickReal, TickReal),
+    curve_ends: (f64, f64),
+) -> bool {
+    const MAX_EXACT_TICK: u64 = 1u64 << 52;
+    let (t_start, t_end) = window;
+    let (linear_start, linear_end) = linear_ends;
+    let (v_start, v_end) = curve_ends;
+    if t_start.0.unsigned_abs() > MAX_EXACT_TICK || t_end.0.unsigned_abs() > MAX_EXACT_TICK {
+        return false;
+    }
+    let Some(t_start_plus_one) = t_start.checked_add(Tick(1)) else {
+        return false;
+    };
+    if (t_start.0 as f64) as i64 != t_start.0
+        || (t_end.0 as f64) as i64 != t_end.0
+        || (t_start_plus_one.0 as f64) as i64 != t_start_plus_one.0
+    {
+        return false;
+    }
+    let v_start_exact = TickReal::try_from_f64(v_start)
+        .ok()
+        .and_then(|off| origin.checked_add(off))
+        == Some(linear_start);
+    let v_end_exact = TickReal::try_from_f64(v_end)
+        .ok()
+        .and_then(|off| origin.checked_add(off))
+        == Some(linear_end);
+    if !v_start_exact || !v_end_exact {
+        return false;
+    }
+    if speed == 0.0 {
+        return v_start == 0.0 && v_end == 0.0;
+    }
+    if !speed.is_finite() || speed.is_subnormal() {
+        return false;
+    }
+    let bits = speed.to_bits();
+    let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let tz = mantissa.trailing_zeros();
+    let sig = u128::from(mantissa >> tz);
+    let exp = (((bits >> 52) & 0x7ff) as i32) - 1075 + tz as i32;
+    // Must remain exact in Q64.64 per tick and fit inside f64's 53-bit significand across all
+    // integer ticks and half-ticks in [t_start, t_end] (conservatively rejects e.g. 0.1 or 1/3).
+    if exp < -64 {
+        return false;
+    }
+    let max_abs_t = u128::from(t_start.0.unsigned_abs().max(t_end.0.unsigned_abs()).max(2));
+    let span = t_end.diff_i128(t_start) as u128;
+    if max_abs_t.checked_mul(sig).is_none_or(|p| p > (1u128 << 52))
+        || span.checked_mul(sig).is_none_or(|p| p > (1u128 << 53))
+    {
+        return false;
+    }
+    // Check that v_end - v_start itself is exact in f64 without rounding.
+    let dv = v_end - v_start;
+    dv.is_finite() && (v_start + dv).to_bits() == v_end.to_bits()
+}
+
 /// Converts a clip's [`ClipTimeWarp::Linear`] warp into a linked hidden [`CurveTrack`] covering
 /// the clip's full extended crossfade/fade window, honoring [`TimeWarpConvertPolicy`].
 pub fn plan_enable_clip_time_warp_curve(
@@ -1068,11 +1164,38 @@ pub fn plan_enable_clip_time_warp_curve(
     updated_clip.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(curve_track_id));
 
     if policy == TimeWarpConvertPolicy::ExactOnly {
+        if !linear_warp_is_provably_f64_exact(
+            (t_start, t_end),
+            speed,
+            origin,
+            (linear_start, linear_end),
+            (v_start, v_end),
+        ) {
+            return Err(CoreError::EditRejected(
+                "linear time warp cannot be represented losslessly as an f64 curve",
+            ));
+        }
         let mid_local = Tick(
             i64::try_from(i128::from(min_local.0) + max_local.diff_i128(min_local) / 2)
                 .map_err(|_| CoreError::ArithmeticOverflow)?,
         );
-        for sample_local in [min_local, Tick::ZERO, mid_local, clip.duration, max_local] {
+        let min_plus_one = min_local
+            .checked_add(Tick(1))
+            .filter(|&t| t <= max_local)
+            .unwrap_or(max_local);
+        let max_minus_one = max_local
+            .checked_sub(Tick(1))
+            .filter(|&t| t >= min_local)
+            .unwrap_or(min_local);
+        for sample_local in [
+            min_local,
+            min_plus_one,
+            Tick::ZERO,
+            mid_local,
+            clip.duration,
+            max_minus_one,
+            max_local,
+        ] {
             let expected = clip.source_tick_at(sample_local.into(), None)?;
             let actual = updated_clip.source_tick_at(sample_local.into(), Some(&curve))?;
             if actual != expected {
@@ -1175,35 +1298,52 @@ pub fn plan_insert_speed_ramp_point(
         return Err(coincident());
     };
 
-    // If inside an existing CubicBezier span, subdivide via De Casteljau to preserve exact shape.
+    // Inspect enclosing span interpolation before inserting.
+    let mut enclosing_constant = false;
     if insert_idx > 0 && insert_idx < curve.times().len() {
         let left_idx = insert_idx - 1;
         let right_idx = insert_idx;
         let left_key = curve_key(curve, left_idx);
-        if left_key.tangent.interpolation == Interpolation::CubicBezier {
-            let left_id = curve.dense_to_key()[left_idx];
-            let right_id = curve.dense_to_key()[right_idx];
-            let outcome =
-                plan_insert_bezier_key_on_span(doc, warp_track_id, left_id, right_id, curve_tick)?;
-            let delta = outcome
-                .into_delta()
-                .ok_or(CoreError::InvariantViolation("expected bezier split delta"))?;
-            let mut candidate = curve.clone();
-            for op in &delta.forward_ops {
-                match op {
-                    EditOp::UpdateCurveKeys { changes, .. } => {
-                        for &(id, key) in changes {
-                            candidate.update_key(id, key)?;
+        match left_key.tangent.interpolation {
+            Interpolation::CubicBezier => {
+                let left_id = curve.dense_to_key()[left_idx];
+                let right_id = curve.dense_to_key()[right_idx];
+                let outcome = plan_insert_bezier_key_on_span(
+                    doc,
+                    warp_track_id,
+                    left_id,
+                    right_id,
+                    curve_tick,
+                )?;
+                let delta = outcome
+                    .into_delta()
+                    .ok_or(CoreError::InvariantViolation("expected bezier split delta"))?;
+                let mut candidate = curve.clone();
+                for op in &delta.forward_ops {
+                    match op {
+                        EditOp::UpdateCurveKeys { changes, .. } => {
+                            for &(id, key) in changes {
+                                candidate.update_key(id, key)?;
+                            }
                         }
+                        EditOp::InsertCurveKey { key, .. } => {
+                            candidate.insert_key(*key)?;
+                        }
+                        _ => {}
                     }
-                    EditOp::InsertCurveKey { key, .. } => {
-                        candidate.insert_key(*key)?;
-                    }
-                    _ => {}
                 }
+                validate_warp_track_candidate(doc, warp_track_id, &candidate)?;
+                return Ok(delta);
             }
-            validate_warp_track_candidate(doc, warp_track_id, &candidate)?;
-            return Ok(delta);
+            Interpolation::Easing(_) => {
+                return Err(CoreError::EditRejected(
+                    "cannot split easing time warp span without altering shape",
+                ));
+            }
+            Interpolation::Constant => {
+                enclosing_constant = true;
+            }
+            Interpolation::Linear => {}
         }
     }
 
@@ -1228,7 +1368,13 @@ pub fn plan_insert_speed_ramp_point(
         0.0
     };
 
-    let tangent = if smooth {
+    let tangent = if enclosing_constant {
+        KeyTangent {
+            interpolation: Interpolation::Constant,
+            tangent_mode: TangentMode::Free,
+            ..KeyTangent::default()
+        }
+    } else if smooth {
         let in_dt = if insert_idx > 0 {
             -(curve_tick.diff_i128(curve.times()[insert_idx - 1]) as f64) / 3.0
         } else {
@@ -2111,5 +2257,167 @@ mod tests {
                 .flags
                 .contains(TrackFlags::RULER_PINNED)
         );
+    }
+
+    #[test]
+    fn euler_filter_pass2_preserves_staggered_unwrap_and_recalculates_auto_tangents() {
+        // Staggered X keys [0, 120, 240, 360] with Y/Z aligned only at t=0 and t=30.
+        let mut doc = TimelineDoc::new(DocId(809));
+        let auto_key = |t: i64, v: f64| {
+            key_with(
+                t,
+                v,
+                KeyTangent {
+                    interpolation: Interpolation::CubicBezier,
+                    tangent_mode: TangentMode::Auto,
+                    ..KeyTangent::default()
+                },
+            )
+        };
+        let (tx, _) = add_curve(
+            &mut doc,
+            &[
+                auto_key(0, 0.0),
+                auto_key(10, 120.0),
+                auto_key(20, 240.0),
+                auto_key(30, 0.0), // wraps by -360 -> Pass 1 unwraps to 360
+            ],
+        );
+        let (ty, _) = add_curve(&mut doc, &[auto_key(0, 0.0), auto_key(30, 0.0)]);
+        let (tz, _) = add_curve(&mut doc, &[auto_key(0, 0.0), auto_key(30, 0.0)]);
+
+        let opts = EulerFilterOptions {
+            unit: AngleUnit::Degrees,
+            try_coupled_branch_flip: true,
+            rotation_order: Some(EulerOrder::Xyz),
+        };
+        let delta = plan_euler_filter(&doc, [tx, ty, tz], opts).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+
+        let cx = doc.curve_track(tx).unwrap();
+        // Pass 2 must preserve Pass 1's lossless unwrap [0, 120, 240, 360].
+        assert!((cx.values()[0] - 0.0).abs() < 1e-12);
+        assert!((cx.values()[1] - 120.0).abs() < 1e-12);
+        assert!((cx.values()[2] - 240.0).abs() < 1e-12);
+        assert!((cx.values()[3] - 360.0).abs() < 1e-12);
+        // Auto tangents on X must have been recalculated to match the positive +12 deg/tick ramp.
+        assert!(cx.tangents()[2].out_dv > 10.0);
+        assert!(cx.tangents()[3].in_dv < -10.0);
+
+        // Also verify staggered [0, 170, 340, 350] stays untouched by Pass 2.
+        let mut doc2 = TimelineDoc::new(DocId(810));
+        let (sx, _) = add_curve(
+            &mut doc2,
+            &[
+                linear(0, 0.0),
+                linear(10, 170.0),
+                linear(20, 340.0),
+                linear(30, 350.0),
+            ],
+        );
+        let (sy, _) = add_curve(&mut doc2, &[linear(0, 0.0), linear(30, 0.0)]);
+        let (sz, _) = add_curve(&mut doc2, &[linear(0, 0.0), linear(30, 0.0)]);
+        let noop = plan_euler_filter(&doc2, [sx, sy, sz], opts).unwrap();
+        assert!(noop.forward_ops.is_empty());
+    }
+
+    #[test]
+    fn time_warp_exact_only_rejects_large_phase_and_non_dyadic_speed_and_ramp_preserves_constant() {
+        use crate::curve::{EasingDir, EasingKind, EasingSpec};
+
+        let mut doc = TimelineDoc::new(DocId(811));
+        let track = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+
+        // warp_phase_offset = 2^53, duration = 4 -> 2^53 + 1 loses precision in f64; ExactOnly rejects!
+        let mut high_phase = Clip::new(
+            TickRange::try_new(Tick(0), Tick(4)).unwrap(),
+            Tick(0),
+            FrameRate::FPS_24,
+            PayloadId(1),
+        )
+        .unwrap();
+        high_phase.warp_phase_offset = Tick(1i64 << 53);
+        let high_id = doc.add_clip(track, high_phase).unwrap();
+        assert!(matches!(
+            plan_enable_clip_time_warp_curve(&doc, high_id, TimeWarpConvertPolicy::ExactOnly),
+            Err(CoreError::EditRejected(_))
+        ));
+
+        // Linear(0.1) even over duration = 4 -> ExactOnly conservatively rejects!
+        let mut non_dyadic = Clip::new(
+            TickRange::try_new(Tick(100), Tick(4)).unwrap(),
+            Tick(0),
+            FrameRate::FPS_24,
+            PayloadId(2),
+        )
+        .unwrap();
+        non_dyadic.time_warp = ClipTimeWarp::Linear(0.1);
+        let nd_id = doc.add_clip(track, non_dyadic).unwrap();
+        assert!(matches!(
+            plan_enable_clip_time_warp_curve(&doc, nd_id, TimeWarpConvertPolicy::ExactOnly),
+            Err(CoreError::EditRejected(_))
+        ));
+
+        // Speed ramp insertion on Constant span preserves Constant (does not turn hold into ramp).
+        let mut const_curve = CurveTrack::default();
+        const_curve
+            .insert_key(key_with(
+                0,
+                10.0,
+                KeyTangent {
+                    interpolation: Interpolation::Constant,
+                    tangent_mode: TangentMode::Free,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        const_curve
+            .insert_key(key_with(
+                100,
+                90.0,
+                KeyTangent {
+                    interpolation: Interpolation::Easing(EasingSpec {
+                        kind: EasingKind::Quad,
+                        dir: EasingDir::InOut,
+                    }),
+                    tangent_mode: TangentMode::Free,
+                    ..KeyTangent::default()
+                },
+            ))
+            .unwrap();
+        const_curve.insert_key(linear(200, 200.0)).unwrap();
+        let warp_id = doc.add_track(None, TrackKind::Curve(const_curve)).unwrap();
+        let mut c = Clip::new(
+            TickRange::try_new(Tick(0), Tick(200)).unwrap(),
+            Tick(0),
+            FrameRate::FPS_24,
+            PayloadId(3),
+        )
+        .unwrap();
+        c.time_warp = ClipTimeWarp::Curve(ScalarCurveRef(warp_id));
+        let track2 = doc
+            .add_track(None, TrackKind::Clip(ClipTrack::default()))
+            .unwrap();
+        let cid = doc.add_clip(track2, c).unwrap();
+
+        let delta = plan_insert_speed_ramp_point(&doc, cid, Tick(50), true).unwrap();
+        apply_delta(&mut doc, &delta).unwrap().into_inner().unwrap();
+        let curve = doc.curve_track(warp_id).unwrap();
+        assert_eq!(curve.times(), &[Tick(0), Tick(50), Tick(100), Tick(200)]);
+        assert_eq!(curve.tangents()[1].interpolation, Interpolation::Constant);
+        // At t = 75 (after inserted key), curve must still hold 10.0 rather than ramping to 90.0!
+        assert_eq!(
+            doc.clip_source_tick_at(cid, TickReal::from_tick(Tick(75)))
+                .unwrap(),
+            TickReal::from_tick(Tick(10))
+        );
+
+        // Speed ramp insertion inside an Easing span is rejected cleanly.
+        assert!(matches!(
+            plan_insert_speed_ramp_point(&doc, cid, Tick(150), false),
+            Err(CoreError::EditRejected(_))
+        ));
     }
 }

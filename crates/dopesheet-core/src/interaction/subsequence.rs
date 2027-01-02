@@ -168,9 +168,9 @@ impl SubSequenceNavStack {
         let mut time = root_time;
         for frame in &self.frames {
             let parent_doc = resolve_doc(frame.parent_doc_id)?;
-            let child_doc = resolve_doc(frame.child_doc_id);
+            let child_doc = resolve_doc(frame.child_doc_id)?;
             let clip = parent_doc.clip(frame.clip_id)?;
-            time = map_parent_to_child_with_doc(parent_doc, child_doc, clip, time)?;
+            time = map_parent_to_child_with_doc(parent_doc, Some(child_doc), clip, time)?;
         }
         Some(time)
     }
@@ -187,11 +187,11 @@ impl SubSequenceNavStack {
         let mut time = current_time;
         for frame in self.frames.iter().rev() {
             let parent_doc = resolve_doc(frame.parent_doc_id)?;
-            let child_doc = resolve_doc(frame.child_doc_id);
+            let child_doc = resolve_doc(frame.child_doc_id)?;
             let clip = parent_doc.clip(frame.clip_id)?;
             time = map_child_to_parent_with_doc(
                 parent_doc,
-                child_doc,
+                Some(child_doc),
                 clip,
                 time,
                 Some(frame.saved_parent_playhead),
@@ -482,5 +482,17 @@ mod tests {
         // Round-trip back to root -> exact 150.
         let back = stack.map_current_to_root(leaf_t, resolve).unwrap();
         assert_eq!(back, TickReal::from_tick(Tick(150)));
+
+        // Missing child doc must return None instead of silently falling back to same-timebase.
+        let missing_leaf = |id: DocId| match id {
+            DocId(1) => Some(&root),
+            DocId(2) => Some(&mid),
+            _ => None,
+        };
+        assert_eq!(
+            stack.map_root_to_current(TickReal::from_tick(Tick(150)), missing_leaf),
+            None
+        );
+        assert_eq!(stack.map_current_to_root(leaf_t, missing_leaf), None);
     }
 }
